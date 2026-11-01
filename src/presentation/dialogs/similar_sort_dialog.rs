@@ -1,20 +1,27 @@
-//! 似た名前のフォルダーへの自動仕分け（#1368）のプレビュー。
+//! The preview of the automatic sort into similarly named folders (#1368).
 //!
-//! 選んだ項目ごとに、照合（[`similar_name`](crate::domain::similar_name)）が選んだ仕分け先と
-//! 一致度を一覧に出し、利用者がチェックで個別に外してから確定する。転送はここでは行わない
-//! ——確定した「どの行をどのフォルダーへ」を返すだけで、投入は呼び出し側
-//! （`FileOperationController::finish_similar_sort`）が通常の転送の合流点へ渡す。
+//! For each selected item, it lists the destination that the matching
+//! ([`similar_name`](crate::domain::similar_name)) chose and the degree of match, and the user
+//! confirms after unchecking individual rows. The transfer is not done here — the dialog only
+//! returns the confirmed "which row goes to which folder", and the caller
+//! (`FileOperationController::finish_similar_sort`) hands the submission to the merge point of the
+//! ordinary transfer.
 //!
-//! - **走査対象**（候補のフォルダーをどこから採るか）はコンボで選ぶ。切り替えたら照合を
-//!   引き直し、チェックも候補の有無に合わせて置き直す（前の対象で外したチェックは持ち越さない
-//!   ——行の仕分け先がまるごと変わるので、外した理由も同じとは限らない）。
-//! - **候補の無い行**は「（候補なし）」と出してチェックを外し、付けられないようにする
-//!   （`LVN_ITEMCHANGING` で拒否）。付けられると、押しても何も運ばない行が「選んだ」側に数えられる。
-//! - **操作**（移動 / コピー）は毎回「移動」から始まる——散らかった場所を片付ける操作が主用途。
-//!   出所から消せない選択（読み取り専用の場所・同期フォルダーのルート）ではコピーしか並べない。
+//! - The **scan target** (where the candidate folders are taken from) is chosen in the combo box.
+//!   When it is switched, the matching is redone and the checks are set again to match whether
+//!   there is a candidate (a check removed for the previous target is not carried over — the
+//!   destinations of the rows change completely, so the reason for removing it is not necessarily
+//!   the same).
+//! - A **row without a candidate** shows "(no match)" and has its check removed, so that it cannot
+//!   be checked (rejected in `LVN_ITEMCHANGING`). If it could be checked, a row that carries
+//!   nothing when run would be counted on the "chosen" side.
+//! - The **operation** (Move / Copy) starts from "Move" every time — the main use is an operation
+//!   that tidies up a messy place. For a selection that cannot be removed from the source (a
+//!   read-only place, the root of a synced folder), only Copy is listed.
 //!
-//! 行の組み立てと確定値は純関数（[`initial_checks`] / [`build_choice`] / [`sort_counts`]）へ
-//! 落としてあり、Win32 のコントロールを作らずにテストできる（`transfer_report_dialog` と同じ形）。
+//! The assembly of the rows and the confirmed value are dropped into pure functions
+//! ([`initial_checks`] / [`build_choice`] / [`sort_counts`]), and can be tested without creating
+//! Win32 controls (the same shape as `transfer_report_dialog`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,44 +54,48 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 
-/// 候補のフォルダーを採る場所（走査対象）の 1 つ。
+/// One of the places from which candidate folders are taken (the scan targets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimilarSortTarget {
-    /// コンボに出す文言（解決済み）。
+    /// The wording shown in the combo box (already resolved).
     pub label: String,
-    /// 候補になりうるフォルダーの名前（その場所の直下）。
+    /// The names of the folders that can become candidates (directly under that place).
     pub folders: Vec<String>,
-    /// 候補にしない `folders` の添字（仕分ける項目そのもの）。
+    /// The indexes into `folders` that are not made candidates (the items being sorted
+    /// themselves).
     pub excluded: Vec<usize>,
 }
 
-/// ダイアログへ渡す材料。
+/// The material handed to the dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimilarSortRequest {
-    /// 仕分ける項目（選択の順）。
+    /// The items to sort (in selection order).
     pub items: Vec<SortItem>,
-    /// 走査対象。先頭が初期値。空にはしない（呼び出し側が断る）。
+    /// The scan targets. The first is the initial value. Never empty (the caller refuses).
     pub targets: Vec<SimilarSortTarget>,
-    /// 移動を選べるか。偽ならコピーだけを並べる。
+    /// Whether Move can be chosen. If false, only Copy is listed.
     pub move_allowed: bool,
 }
 
-/// 確定した仕分け。
+/// The confirmed sort.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimilarSortChoice {
-    /// 選んだ走査対象（`targets` の添字）。
+    /// The chosen scan target (an index into `targets`).
     pub target: usize,
     pub is_move: bool,
-    /// 運ぶ行: `(items の添字, その対象の folders の添字)`。チェックの付いた行だけで、空にはならない。
+    /// The rows to carry: (index into `items`, index into `folders` of that target). Only the rows
+    /// with a check, and never empty.
     pub rows: Vec<(usize, usize)>,
 }
 
-/// 照合の結果からチェックの初期値を決める（候補のある行だけ付ける）。
+/// Decides the initial values of the checks from the result of the matching (only the rows with a
+/// candidate get one).
 pub fn initial_checks(plan: &[Option<SortMatch>]) -> Vec<bool> {
     plan.iter().map(Option::is_some).collect()
 }
 
-/// 確定値を組む。運ぶ行が 1 つも無ければ `None`（実行を押させない）。
+/// Builds the confirmed value. `None` if there is not a single row to carry (so "Run" cannot be
+/// pressed).
 pub fn build_choice(
     plan: &[Option<SortMatch>],
     checks: &[bool],
@@ -107,7 +118,8 @@ pub fn build_choice(
     })
 }
 
-/// 要約の件数: (運ぶ行, 仕分け先のフォルダー数, 候補の無い行)。
+/// The counts of the summary: (rows to carry, number of destination folders, rows without a
+/// candidate).
 pub fn sort_counts(plan: &[Option<SortMatch>], checks: &[bool]) -> (usize, usize, usize) {
     let mut folders = std::collections::BTreeSet::new();
     let mut sorted = 0;
@@ -125,7 +137,8 @@ pub fn sort_counts(plan: &[Option<SortMatch>], checks: &[bool]) -> (usize, usize
     (sorted, folders.len(), none)
 }
 
-/// `LVN_ITEMCHANGING` で拒否すべきか: 候補の無い行にチェックが**新たに付く**変更だけ。
+/// Whether to reject in `LVN_ITEMCHANGING`: only a change in which a check is **newly set** on a
+/// row without a candidate.
 pub fn blocks_check(plan: &[Option<SortMatch>], item: i32, old_state: u32, new_state: u32) -> bool {
     let checked = |state: u32| (state & LVIS_STATEIMAGEMASK.0) >> 12 == 2;
     checked(new_state)
@@ -136,7 +149,7 @@ pub fn blocks_check(plan: &[Option<SortMatch>], item: i32, old_state: u32, new_s
             .is_some_and(Option::is_none)
 }
 
-/// `LVN_ITEMCHANGED` がチェック（状態イメージ）の変化を含むか。
+/// Whether `LVN_ITEMCHANGED` includes a change of the check (the state image).
 pub fn check_changed(changed: u32, old_state: u32, new_state: u32) -> bool {
     changed & LVIF_STATE.0 != 0 && (old_state ^ new_state) & LVIS_STATEIMAGEMASK.0 != 0
 }
@@ -148,14 +161,14 @@ const ID_OP_COMBO: i32 = 104;
 const ID_LISTVIEW: i32 = 105;
 const ID_SUMMARY: i32 = 106;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
 const COL_NAME: i32 = 0;
 const COL_DEST: i32 = 1;
 const COL_SCORE: i32 = 2;
 
-// レイアウト（96 DPI 基準）。
+// Layout (relative to 96 DPI).
 const DIALOG_WIDTH: i32 = 640;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
@@ -168,14 +181,15 @@ const OP_Y: i32 = TARGET_Y + 32;
 const OP_COMBO_W: i32 = 140;
 const LIST_Y: i32 = OP_Y + 34;
 const LIST_H: i32 = 260;
-/// 仕分け先・一致度の列幅。名前列は残り。
+/// The widths of the Destination and Match columns. The Name column gets the rest.
 const FIXED_COLUMN_WIDTHS: [i32; 2] = [200, 70];
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 4;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
-/// 状態イメージの添字（1 = 未チェック、2 = チェック済み）を `LVIS_STATEIMAGEMASK` の位置へ。
+/// Puts the state image index (1 = unchecked, 2 = checked) at the position of
+/// `LVIS_STATEIMAGEMASK`.
 fn state_image(checked: bool) -> u32 {
     (if checked { 2 } else { 1 }) << 12
 }
@@ -220,13 +234,15 @@ fn set_combo_index(window: HWND, ctrl_id: i32, index: usize) {
 
 struct DialogState {
     request: SimilarSortRequest,
-    /// 今の走査対象での照合結果（`request.items` と同順・同数）。
+    /// The matching result for the current scan target (in the same order and number as
+    /// `request.items`).
     plan: Vec<Option<SortMatch>>,
-    /// 行ごとのチェック。`LVN_ITEMCHANGED` で ListView から写す。
+    /// The check of each row. Mirrored from the ListView by `LVN_ITEMCHANGED`.
     ///
-    /// 作り直し（[`rebuild`](Self::rebuild)）で ListView が同期に送る通知はここへ届かない——
-    /// `rebuild` は `on_create` / `on_command` の中、つまり `dialog_wnd_proc` が状態を借りている
-    /// 最中に走るので、再入した `WM_NOTIFY` は借用に失敗して `DefWindowProcW` へ落ちる。
+    /// The notifications that the ListView sends synchronously during a rebuild
+    /// ([`rebuild`](Self::rebuild)) do not reach here — `rebuild` runs inside `on_create` /
+    /// `on_command`, i.e. while `dialog_wnd_proc` is borrowing the state, so the re-entered
+    /// `WM_NOTIFY` fails to borrow and falls through to `DefWindowProcW`.
     checks: Vec<bool>,
     result: Option<SimilarSortChoice>,
     h_font: HFONT,
@@ -238,7 +254,7 @@ impl DialogState {
         combo_index(window, ID_TARGET_COMBO).unwrap_or(0)
     }
 
-    /// 操作コンボの並びは「移動、コピー」（移動を選べないときは「コピー」だけ）。
+    /// The operation combo box lists "Move, Copy" (only "Copy" when Move cannot be chosen).
     fn is_move(&self, window: HWND) -> bool {
         self.request.move_allowed && combo_index(window, ID_OP_COMBO).unwrap_or(0) == 0
     }
@@ -286,7 +302,8 @@ impl DialogState {
         }
         add_string(op, &crate::fl!("similar-sort-op-copy"));
 
-        // チェックボックスで外す（`LVS_EX_CHECKBOXES`、`transfer_report_dialog` と同じ）。
+        // Rows are removed with check boxes (`LVS_EX_CHECKBOXES`, the same as
+        // `transfer_report_dialog`).
         let lv = ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -304,7 +321,8 @@ impl DialogState {
                     (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES) as isize,
                 )),
             );
-            // 名前列は残り幅。縦スクロールバーが出ても横スクロールにならないよう、その幅を引く。
+            // The Name column gets the remaining width. Subtract the width of the vertical scroll
+            // bar so that a horizontal scroll does not appear even when it shows.
             let scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
             let fixed: i32 = FIXED_COLUMN_WIDTHS.iter().map(|w| s(*w, dpi)).sum();
             let name_w = s(CONTENT_W, dpi) - fixed - scrollbar - s(4, dpi);
@@ -446,7 +464,7 @@ impl DialogState {
         (state.0 as u32) >> 12 == 2
     }
 
-    /// 今の走査対象で照合し直し、一覧とチェックを作り直す。
+    /// Redoes the matching for the current scan target and rebuilds the list and the checks.
     fn rebuild(&mut self, window: HWND) {
         let target = Self::target(window);
         let Some(t) = self.request.targets.get(target) else {
@@ -477,7 +495,7 @@ impl DialogState {
         self.refresh_summary(window);
     }
 
-    /// 要約と実行ボタンの有効・無効を今のチェックに合わせる。
+    /// Matches the summary and the enabled/disabled state of the Run button to the current checks.
     fn refresh_summary(&self, window: HWND) {
         let (sorted, folders, none) = sort_counts(&self.plan, &self.checks);
         set_text(
@@ -497,10 +515,11 @@ impl DialogState {
         }
     }
 
-    /// 1 行のチェックの変化を `checks` へ写す（`LVN_ITEMCHANGED` の後）。
+    /// Mirrors the change of the check of 1 row into `checks` (after `LVN_ITEMCHANGED`).
     ///
-    /// **変わった行だけを読む。** 選択（ハイライト）の変化でも同じ通知が来るので、通知のたびに
-    /// 全行を読み直すと、数千行で Ctrl+A を押しただけで行数の 2 乗の問い合わせになる。
+    /// **Read only the row that changed.** The same notification also arrives for a change of the
+    /// selection (highlight), so re-reading every row at each notification would turn just
+    /// pressing Ctrl+A with thousands of rows into a number of queries quadratic in the row count.
     fn sync_check(&mut self, window: HWND, nm: &NMLISTVIEW) {
         if !check_changed(nm.uChanged.0, nm.uOldState, nm.uNewState) {
             return;
@@ -509,7 +528,7 @@ impl DialogState {
             return;
         };
         let Some(index) = usize::try_from(nm.iItem).ok() else {
-            // -1 は全行への変更。
+            // -1 is a change to every row.
             for (index, check) in self.checks.iter_mut().enumerate() {
                 *check = Self::is_row_checked(lv, index);
             }
@@ -567,12 +586,13 @@ impl DialogHandler for DialogState {
         _wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        // ListView の通知は WM_COMMAND に来ない（`duplicate_dialog` と同じ）。
+        // ListView notifications do not arrive as WM_COMMAND (the same as `duplicate_dialog`).
         if message == WM_NOTIFY {
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize {
                 if header.code == LVN_ITEMCHANGING {
-                    // 候補の無い行にチェックを付ける変更を拒否する（TRUE で取り消し）。
+                    // Reject a change that sets a check on a row without a candidate (TRUE cancels
+                    // it).
                     let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                     if blocks_check(&self.plan, nm.iItem, nm.uOldState, nm.uNewState) {
                         return Some(LRESULT(1));
@@ -601,7 +621,7 @@ impl SimilarSortDialog {
         Self { parent }
     }
 
-    /// 仕分けのプレビューを見せて確定させる。`None` は中断（キャンセル・閉じる）。
+    /// Shows the preview of the sort and has it confirmed. `None` means abort (cancel or close).
     pub fn show(&self, request: &SimilarSortRequest, h_font: HFONT) -> Option<SimilarSortChoice> {
         if request.targets.is_empty() {
             return None;
@@ -716,7 +736,8 @@ mod tests {
         let off = state_image(false);
         assert!(blocks_check(&plan, 1, off, on));
         assert!(!blocks_check(&plan, 0, off, on));
-        // 外す変更・状態の変わらない変更・範囲外は通す。
+        // A change that removes a check, a change that leaves the state unchanged, and an
+        // out-of-range item are let through.
         assert!(!blocks_check(&plan, 1, on, off));
         assert!(!blocks_check(&plan, 1, off, off));
         assert!(!blocks_check(&plan, -1, off, on));
@@ -727,9 +748,9 @@ mod tests {
         let on = state_image(true);
         let off = state_image(false);
         assert!(check_changed(LVIF_STATE.0, off, on));
-        // 選択（LVIS_SELECTED = 2）だけの変化はチェックの変化ではない。
+        // A change of the selection only (LVIS_SELECTED = 2) is not a change of the check.
         assert!(!check_changed(LVIF_STATE.0, off, off | 2));
-        // 状態以外の変化（テキスト等）。
+        // A change other than the state (text, and so on).
         assert!(!check_changed(LVIF_TEXT.0, off, on));
     }
 }

@@ -1,26 +1,32 @@
-//! ファイルタイプサマリーの一覧（#1467、メニューバー「ツール > ファイルタイプサマリー」／
-//! コマンドパレット）。
+//! The list of the file type summary (#1467, the menu bar "Tools > File Type Summary..." / the
+//! command palette).
 //!
-//! 集計そのものは [`file_type_summary`](crate::application::file_type_summary) が済ませており、
-//! ここは**受け取った結果を並べるだけ**の読むだけの画面である（`notification_history_dialog` /
-//! `transfer_report_dialog` と同じ形）。行の組み立ては [`display_rows`] / [`summary_line`] という
-//! 純粋関数に落としてあるので、Win32 のコントロールを作らずに書式と並びをテストできる。
+//! The aggregation itself is already done by
+//! [`file_type_summary`](crate::application::file_type_summary), and this is a read-only screen
+//! that **only lines up the results it receives** (the same shape as
+//! `notification_history_dialog` / `transfer_report_dialog`). The assembly of the rows is dropped
+//! into the pure functions [`display_rows`] / [`summary_line`], so the format and the order can be
+//! tested without creating Win32 controls.
 //!
-//! # 対象の切替（「選択項目のみ」）
+//! # Switching the target ("Selected items only")
 //!
-//! **全件と選択の集計は、開く前に両方できあがっている。** チェックの切替で集計し直さないのは、
-//! モーダルループの間もナビゲーション・自動更新は配送されており（`popup_host` のモジュール
-//! コメント）、閉じた後や切替時に一覧を引き直すと**別の場所を数える**ためである。開いた時点の
-//! 写しを 2 つ持って表示を差し替えるだけなら、その食い違いが構造的に起こらない。
+//! **The aggregations of all items and of the selection are both finished before the dialog
+//! opens.** The reason for not aggregating again when the check is toggled is that navigation and
+//! automatic refresh are still delivered during the modal loop (see the module comment of
+//! `popup_host`), and re-fetching the list after closing or at the time of the switch would
+//! **count a different place**. If it just holds 2 snapshots taken at the moment of opening and
+//! swaps the display, that mismatch cannot occur structurally.
 //!
-//! ここでの「選択項目」は**チェック集合**（`Space` / `Ctrl`・`Shift` クリックで入るもの）で、
-//! 他のコマンドが対象にするものと同じである。ハイライトは一覧を差し替えるたび先頭行へ、矢印で
-//! カーソル行へ移る**実質カーソル**なので、そちらを数えると「選択項目のみ」が既定でカーソル
-//! 1 行だけの表になり、`Space` で選んだ項目は 1 件も入らない。
+//! The "selected items" here are the **check set** (what enters with `Space` / `Ctrl`·`Shift`
+//! click), the same as what the other commands act on. The highlight is effectively the
+//! **cursor**: it moves to the first row each time the list is replaced, and to the cursor row
+//! with the arrows. If that were counted, "Selected items only" would by default be a table of
+//! just the 1 cursor row, and no item chosen with `Space` would be in it.
 //!
-//! チェックが無いときはチェックボックスを無効にする。`Pane::get_selected_file_items` の
-//! 「チェックが空ならフォーカス行 1 件」というフォールバックも持ち込まない——操作の対象を
-//! 1 つに決めるための規則であって、集計の対象ではない。
+//! When there is no check, the check box is disabled. The fallback of
+//! `Pane::get_selected_file_items`, "if the checks are empty, the 1 focused row", is not brought in
+//! either — it is a rule for deciding the target of an operation as 1 item, not the target of an
+//! aggregation.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,25 +59,28 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::utils::format_size;
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates long wording in the middle and keeps the
+/// end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
-/// 数えていない値のセル（フォルダー行のサイズ・割合）。
+/// The cell for a value that is not counted (the size and share of a folder row).
 ///
-/// `0 B` / `0.0%` と書くと「フォルダーはすべて空」に読める。配下を数えるのはフォルダーサイズ
-/// 計算（#39）の役目なので、ここは**数えていないことを示す**。
+/// Writing `0 B` / `0.0%` would read as "every folder is empty". Counting what is under a folder
+/// is the job of the folder size calculation (#39), so this cell **shows that it is not
+/// counted**.
 const NOT_COUNTED: &str = "—";
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 const ID_CHK_SELECTION_ONLY: i32 = 102;
-/// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける
-/// （`notification_history_dialog` と同じ扱い。`Enter` は `IDOK` で届きうるため両方閉じる）。
+/// The Close button. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received with this
+/// id (handled the same as `notification_history_dialog`; `Enter` can arrive as `IDOK`, so both
+/// close).
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
-// レイアウト（96 DPI 基準）。幅は `notification_history_dialog` / `transfer_report_dialog` /
-// `file_verify_dialog` に揃える——**広げて解決しない**（#643 が 880 まで広げて 150% の実機で
-// 画面外へはみ出した）。
+// Layout (relative to 96 DPI). The width is aligned with `notification_history_dialog` /
+// `transfer_report_dialog` / `file_verify_dialog` — **do not solve it by widening** (#643 widened
+// it to 880 and it stuck out of the screen on a 150% real machine).
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -83,23 +92,26 @@ const CHECK_W: i32 = 300;
 const SUMMARY_Y: i32 = CHECK_Y + ROW_H + 6;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
-/// ならない**（独自の値を置いた `transfer_report_dialog` は 144 DPI の実機で 3px はみ出していた）。
+/// The width of the button. **It must be the same value as
+/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**
+/// (`transfer_report_dialog`, which put its own value, stuck out by 3px on a 144 DPI real machine).
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「種類 / グループ / 件数 / サイズ / 割合」の初期幅。
+/// The initial widths of "Type / Group / Count / Size / Share".
 ///
-/// 種類は `.jpeg` 程度、グループは 1 語、件数・サイズ・割合は右寄せの数字なので、余りは
-/// 読みたい左 2 列へ回す。合計を [`CONTENT_W`] より小さくしてあるのは縦スクロールバーのぶん。
+/// The type is about `.jpeg`, the group is 1 word, and the count, size and share are right-aligned
+/// numbers, so the surplus goes to the 2 left columns that are meant to be read. The total is made
+/// smaller than [`CONTENT_W`] by the amount of the vertical scroll bar.
 const COL_WIDTHS: [i32; 5] = [170, 150, 110, 150, 110];
 
-/// 数字の列は右寄せにする（桁が揃わないと大小が読めない）。ListView の**先頭列は右寄せに
-/// できない**（`LVCFMT_RIGHT` を指定しても無視される）ので、先頭は必ず左寄せ。
+/// Number columns are right-aligned (if the digits do not line up, the magnitudes cannot be read).
+/// The **first column of a ListView cannot be right-aligned** (`LVCFMT_RIGHT` is ignored if
+/// specified), so the first one is always left-aligned.
 const COL_RIGHT_ALIGNED: [bool; 5] = [false, false, true, true, true];
 
-/// 表示 1 行ぶんのセル。
+/// The cells of 1 display row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryDisplayRow {
     pub kind: String,
@@ -121,16 +133,19 @@ impl SummaryDisplayRow {
     }
 }
 
-/// 集計結果を表示行へ落とす（純粋）。並びは [`FileTypeSummary::rows`] のまま変えない。
+/// Drops the aggregation result into display rows (pure). The order of [`FileTypeSummary::rows`]
+/// is kept as it is.
 ///
-/// 文言は**呼ぶたびに**現在のロケールで解決する（`fl!` はローダー未初期化時に message-id を
-/// そのまま返すため、テストからも並びと書式だけは検証できる）。
+/// The wording is resolved in the current locale **at every call** (`fl!` returns the message-id
+/// as it is when the loader is not initialized, so the order and the format alone can be verified
+/// from tests too).
 pub fn display_rows(summary: &FileTypeSummary) -> Vec<SummaryDisplayRow> {
     summary
         .rows
         .iter()
         .map(|row| {
-            // フォルダー行はサイズを数えていないので、割合も出さない（分子が無い）。
+            // A folder row does not count the size, so it shows no share either (there is no
+            // numerator).
             let counted = row.key != SummaryKey::Folder;
             SummaryDisplayRow {
                 kind: kind_label(&row.key),
@@ -151,12 +166,13 @@ pub fn display_rows(summary: &FileTypeSummary) -> Vec<SummaryDisplayRow> {
         .collect()
 }
 
-/// 一覧の下に出す 1 行（純粋）。
+/// The 1 line shown under the list (pure).
 ///
-/// フォルダーが 1 件でもあれば「配下は数えていない」と必ず添える。但し書き無しで合計を出すと、
-/// フォルダーの中身ごと数えた値に見える（#39 の「一部読み取れず」と同じ理由）。
-/// 数えるものが 1 件も無い一覧は**そもそもここへ来ない**（`FileOpsHandler` が開かずに
-/// トーストで返す）ので、空の場合の専用文言は持たない。
+/// If there is even 1 folder, the caveat "not counted below themselves" is always added. A total
+/// shown without the caveat looks like a value that counted the contents of the folders as well
+/// (the same reason as "partly unreadable" of #39). A list with nothing to count **does not come
+/// here in the first place** (`FileOpsHandler` returns with a toast without opening), so there is
+/// no dedicated wording for the empty case.
 pub fn summary_line(summary: &FileTypeSummary) -> String {
     let count = format_with_commas(summary.total_count as u64);
     let size = format_size(summary.total_size);
@@ -176,16 +192,19 @@ fn kind_label(key: &SummaryKey) -> String {
     match key {
         SummaryKey::Folder => crate::fl!("file-type-summary-kind-folder"),
         SummaryKey::NoExtension => crate::fl!("file-type-summary-kind-no-extension"),
-        // 拡張子はドット付きで出す（`jpg` 単体だと列の見出しが無い状態で何の値か読めない）。
+        // The extension is shown with its dot (a bare `jpg` cannot be read as to what kind of
+        // value it is without a column heading).
         SummaryKey::Extension(ext) => format!(".{ext}"),
     }
 }
 
-/// グループの表示名。表に無い拡張子（`group` が `None`）は空欄にする——「その他」と書くと
-/// 分類したように見えるが、実際は表に載っていないだけである。
+/// The display name of a group. An extension that is not in the table (`group` is `None`) is left
+/// blank — writing "Other" would look as if it were classified, but in fact it is merely not in
+/// the table.
 ///
-/// ワイルドカードで受けないのは、[`FileTypeGroup`] にグループを 1 行足したときにここが
-/// コンパイルエラーになるようにするため（表と表示が割れると片方だけ更新して素通りする）。
+/// It is not received with a wildcard so that this becomes a compile error when a group is added to
+/// [`FileTypeGroup`] (if the table and the display split apart, updating only one of them would
+/// slip through).
 fn group_label(group: Option<FileTypeGroup>) -> String {
     let Some(group) = group else {
         return String::new();
@@ -198,24 +217,27 @@ fn group_label(group: Option<FileTypeGroup>) -> String {
         FileTypeGroup::Document => crate::fl!("file-type-group-document"),
         FileTypeGroup::Archive => crate::fl!("file-type-group-archive"),
         FileTypeGroup::Folder => crate::fl!("file-type-group-folder"),
-        // 検索専用の擬似グループ（`type=file`）。集計行の見出しにはならない。
+        // A pseudo group for search only (`type=file`). It never becomes the heading of an
+        // aggregation row.
         FileTypeGroup::File => String::new(),
     }
 }
 
 struct DialogState {
-    /// 一覧に出ている全項目の集計（フィルター適用後＝画面に見えているもの）。
+    /// The aggregation of all items shown in the list (after the filter is applied, i.e. what is
+    /// visible on the screen).
     all: FileTypeSummary,
-    /// チェックした項目だけの集計。チェックが無ければ `None`（チェックボックスは無効になる）。
+    /// The aggregation of only the checked items. `None` if nothing is checked (the check box is
+    /// disabled).
     selected: Option<FileTypeSummary>,
-    /// 今どちらを出しているか。
+    /// Which of the two is being shown now.
     showing_selected: bool,
     h_font: HFONT,
     dpi: u32,
 }
 
 impl DialogState {
-    /// 今出すべき集計。
+    /// The aggregation to show now.
     fn current(&self) -> &FileTypeSummary {
         match (self.showing_selected, self.selected.as_ref()) {
             (true, Some(selected)) => selected,
@@ -225,7 +247,7 @@ impl DialogState {
 
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Calling it several times is harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -233,8 +255,9 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // 行のチェックボックス（`LVS_EX_CHECKBOXES`）は付けない——行を選んで起こせる操作は
-        // 無く、読むだけの一覧なので（下の「選択項目のみ」は対象の切替であって行の選択ではない）。
+        // No row check boxes (`LVS_EX_CHECKBOXES`) — there is no operation that can be started by
+        // choosing rows, and the list is read-only (the "Selected items only" below is a switch of
+        // the target, not a selection of rows).
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -243,7 +266,7 @@ impl DialogState {
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization messages to the ListView created just before.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -321,10 +344,10 @@ impl DialogState {
         Ok(())
     }
 
-    /// 一覧とサマリー行を、今の対象（[`Self::current`]）で作り直す。
+    /// Rebuilds the list and the summary line for the current target ([`Self::current`]).
     fn refresh(&self, window: HWND) {
         let rows = display_rows(self.current());
-        // SAFETY: `window` の子として作った ListView を入れ替える。
+        // SAFETY: Replaces the ListView created as a child of `window`.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
@@ -360,7 +383,7 @@ impl DialogState {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
+        // SAFETY: `wide` is null-terminated. It is passed only for the duration of the call.
         unsafe {
             if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -375,7 +398,7 @@ impl DialogHandler for DialogState {
             log::error!("{e}");
             return LRESULT(-1);
         }
-        // SAFETY: 直前に作ったチェックボックスへ初期状態を送る。
+        // SAFETY: Sends the initial state to the check box created just before.
         unsafe {
             if let Ok(chk) = GetDlgItem(Some(window), ID_CHK_SELECTION_ONLY) {
                 let has_selection = self.selected.is_some();
@@ -394,22 +417,22 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         if ctrl_id == ID_CHK_SELECTION_ONLY {
-            // `BS_AUTOCHECKBOX` は通知を送る**前に**自分のチェック状態を反転させるので、
-            // 通知コードで場合分けせず実物を読めばよい（`BS_NOTIFY` を付けていないため、
-            // ここへ来るのは `BN_CLICKED` / `BN_DBLCLK` だけ）。コメントの想定ではなく
-            // 実際の状態を読むのは #1946 の教訓。
-            // SAFETY: 自分の子コントロールへ問い合わせる。
+            // `BS_AUTOCHECKBOX` toggles its own check state **before** sending the notification, so
+            // the real state can simply be read without branching on the notification code (since
+            // `BS_NOTIFY` is not set, only `BN_CLICKED` / `BN_DBLCLK` come here). Reading the
+            // actual state rather than the state a comment assumes is the lesson of #1946.
+            // SAFETY: Queries our own child control.
             let checked = unsafe {
                 GetDlgItem(Some(window), ID_CHK_SELECTION_ONLY)
                     .is_ok_and(|chk| SendMessageW(chk, BM_GETCHECK, None, None).0 != 0)
             };
-            // チェックが無ければ `selected` は `None` で、`current()` は全件へ落ちる。
+            // Without checks, `selected` is `None` and `current()` falls to all items.
             self.showing_selected = checked;
             self.refresh(window);
             return LRESULT(0);
         }
-        // `Esc` は `IDCANCEL`、`Enter` は `IDOK`（[`ID_BTN_CLOSE`] の doc を参照）。
-        // 読むだけの画面なのでどちらも閉じるだけ。
+        // `Esc` is `IDCANCEL` and `Enter` is `IDOK` (see the doc of [`ID_BTN_CLOSE`]). It is a
+        // read-only screen, so both just close.
         if ctrl_id == ID_BTN_CLOSE || ctrl_id == id::ID_OK {
             DialogHelper::restore_parent_and_close(window);
         }
@@ -421,14 +444,15 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// ファイルタイプサマリーを開く（モーダル）。
+/// Opens the file type summary (modal).
 ///
-/// `all` は一覧に出ている全項目、`selected` はチェックした項目だけの集計（チェックが無ければ
-/// `None`）。**どちらも開く前に確定した写し**である（モジュールドキュメント参照）。
-/// チェックがあるときは選択側から出す——チェックは明示の操作なので、それについて尋ねていると
-/// みなしてよい（ハイライトを既定にできないのはモジュールドキュメントのとおり）。
+/// `all` is the aggregation of all items shown in the list, and `selected` is the aggregation of
+/// only the checked items (`None` if nothing is checked). **Both are snapshots fixed before
+/// opening** (see the module documentation). When there are checks, the selection side is shown
+/// first — a check is an explicit operation, so it can be taken that the user is asking about it
+/// (that the highlight cannot be the default is as the module documentation says).
 pub fn show(parent: HWND, all: FileTypeSummary, selected: Option<FileTypeSummary>, h_font: HFONT) {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `parent` is a valid window. 0 means failure to obtain it (falls to the default 96).
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -457,8 +481,8 @@ pub fn show(parent: HWND, all: FileTypeSummary, selected: Option<FileTypeSummary
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!("ファイルタイプサマリーを作成できませんでした: {e}");
-            // SAFETY: `register_and_create_window` が失敗した場合、所有権は移っていない。
+            log::error!("Could not create the file type summary: {e}");
+            // SAFETY: If `register_and_create_window` failed, ownership has not been transferred.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -467,7 +491,8 @@ pub fn show(parent: HWND, all: FileTypeSummary, selected: Option<FileTypeSummary
     };
 
     DialogHelper::run_modal_loop(parent, handle);
-    // SAFETY: モーダルループを抜けた時点でウィンドウは破棄済み。ここで所有権を回収する。
+    // SAFETY: By the time the modal loop is left, the window has been destroyed. Ownership is taken
+    // back here.
     unsafe {
         let _ = Rc::from_raw(state_ptr);
     }
@@ -512,7 +537,7 @@ mod tests {
 
     #[test]
     fn the_folder_row_says_it_is_not_counted() {
-        // `0 B` / `0.0%` と書くと「フォルダーはすべて空」に読める。
+        // Writing `0 B` / `0.0%` would read as "every folder is empty".
         let items = [item("src", FileType::Directory, 4096), file("a.txt", 10)];
         let rows = display_rows(&summarize(items.iter()));
 
@@ -532,12 +557,13 @@ mod tests {
 
     #[test]
     fn shares_stay_finite_for_an_all_zero_listing() {
-        // 合計 0 バイトでも `NaN%` にならない（割るのは `size_ratio` の 1 か所）。
+        // Even with a total of 0 bytes it does not become `NaN%` (the division happens in 1 place,
+        // `size_ratio`).
         let items = [file("a.txt", 0), file("b.zip", 0)];
         let rows = display_rows(&summarize(items.iter()));
 
         for row in &rows {
-            assert_eq!(row.share, "0.0%", "{:?} の割合が壊れている", row.kind);
+            assert_eq!(row.share, "0.0%", "the share of {:?} is broken", row.kind);
         }
     }
 
@@ -548,13 +574,14 @@ mod tests {
 
         assert_eq!(
             rows[0].group, "",
-            "表に無い拡張子へ分類名を書くと、分類したように見える"
+            "writing a group name for an extension not in the table makes it look classified"
         );
     }
 
-    /// **ボタンがクライアント領域からはみ出さないこと。** 位置は
-    /// [`DialogHelper::calc_right_aligned_buttons`] が、描画の幅は [`BUTTON_W`] が決めるので、
-    /// 両者が同じ値を見ていないと静かにずれる（`transfer_report_dialog` の 3px はみ出し）。
+    /// **The button does not stick out of the client area.** The position is decided by
+    /// [`DialogHelper::calc_right_aligned_buttons`] and the drawn width by [`BUTTON_W`], so unless
+    /// both look at the same value they silently drift apart (the 3px overhang of
+    /// `transfer_report_dialog`).
     #[test]
     fn the_close_button_fits_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -564,62 +591,64 @@ mod tests {
             assert_eq!(xs.len(), 1);
             assert!(
                 xs[0] >= 0,
-                "{dpi} DPI: ボタンがクライアント左端より外に出ている（x={}）",
+                "{dpi} DPI: the button is outside the left edge of the client area (x={})",
                 xs[0]
             );
             assert!(
                 xs[0] + width <= client,
-                "{dpi} DPI: ボタンがクライアント右端 {client} を {} はみ出している",
+                "{dpi} DPI: the button sticks out {} past the right edge {client} of the client area",
                 xs[0] + width - client
             );
         }
     }
 
-    /// 列の合計幅がリストの幅を超えないこと。超えると初期表示で横スクロールバーが出て、
-    /// いちばん右の「割合」が隠れる。
+    /// The total width of the columns does not exceed the width of the list. If it did, a
+    /// horizontal scroll bar would appear in the initial display and hide the rightmost "Share".
     #[test]
     fn the_columns_fit_inside_the_list() {
         let total: i32 = COL_WIDTHS.iter().sum();
         assert!(
             total <= CONTENT_W,
-            "列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+            "the total of the columns {total}px exceeds the list width {CONTENT_W}px"
         );
     }
 
-    /// ListView の先頭列は右寄せにできない（指定しても無視される）ので、右寄せの指定が
-    /// 先頭に入っていないこと。
+    /// The first column of a ListView cannot be right-aligned (it is ignored if specified), so the
+    /// right-alignment must not be specified for the first column.
     #[test]
     fn the_first_column_is_left_aligned() {
         assert!(!COL_RIGHT_ALIGNED[0]);
         assert_eq!(COL_RIGHT_ALIGNED.len(), COL_WIDTHS.len());
     }
 
-    /// 縦に積む要素が上から順に重ならず、ボタン帯までクライアント内に収まること。
+    /// The vertically stacked elements do not overlap from the top down, and fit inside the client
+    /// area down to the button band.
     ///
-    /// **DPI ごとにスケール後の値で見る。** 96 基準の定数だけを比べると式が定数畳み込みで
-    /// 潰れて何も測らない一方、実機で効くのは `scale_to_dpi` を通した後の値である。
+    /// **Look at the scaled values for each DPI.** Comparing only the constants relative to 96
+    /// makes the expression collapse by constant folding and measure nothing, whereas what matters
+    /// on a real machine is the value after `scale_to_dpi`.
     #[test]
     fn the_rows_stack_downward_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {
             assert!(
                 s(LIST_Y, dpi) + s(LIST_H, dpi) <= s(CHECK_Y, dpi),
-                "{dpi} DPI: 一覧がチェックボックスへ食い込んでいる"
+                "{dpi} DPI: the list runs into the check box"
             );
             assert!(
                 s(CHECK_Y, dpi) + s(ROW_H, dpi) <= s(SUMMARY_Y, dpi),
-                "{dpi} DPI: チェックボックスがサマリー行へ食い込んでいる"
+                "{dpi} DPI: the check box runs into the summary line"
             );
             assert!(
                 s(SUMMARY_Y, dpi) + s(ROW_H, dpi) <= s(BUTTON_AREA_TOP, dpi),
-                "{dpi} DPI: サマリー行がボタン帯へ食い込んでいる"
+                "{dpi} DPI: the summary line runs into the button band"
             );
             assert!(
                 s(BUTTON_AREA_TOP, dpi) <= s(BUTTON_Y, dpi),
-                "{dpi} DPI: ボタンが帯の上辺より上に出ている"
+                "{dpi} DPI: the button sticks out above the top edge of the band"
             );
             assert!(
                 s(BUTTON_Y, dpi) + s(BUTTON_H, dpi) <= s(DIALOG_CLIENT_HEIGHT, dpi),
-                "{dpi} DPI: ボタンがクライアント下端をはみ出している"
+                "{dpi} DPI: the button sticks out past the bottom edge of the client area"
             );
         }
     }

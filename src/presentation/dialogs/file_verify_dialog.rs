@@ -1,24 +1,27 @@
-//! ファイル検証（#643 / #1240）の結果ダイアログ。
+//! The result dialog of file verification (#643 / #1240).
 //!
-//! 計算済みの [`FileHashEntry`] を受け取って一覧で見せ、期待ハッシュを貼り付けると
-//! その場で照合する。計算・署名検証はここでは行わない（`FileHashJob` が済ませている）ので、
-//! ダイアログの中で固まることはない（署名検証は失効確認でネットワークに出る）。
+//! It receives the computed [`FileHashEntry`] values, shows them in a list, and checks them on the
+//! spot when an expected hash is pasted. Neither the computation nor the signature verification is
+//! done here (`FileHashJob` has already finished them), so the dialog never freezes (signature
+//! verification goes out to the network for the revocation check).
 //!
-//! **一覧は「ファイル / 項目 / 値」**で、ハッシュ値とデジタル署名（#1240）を同じ表に並べる。
-//! タブや別セクションに分けないのは、配布物の検証を 1 画面で完結させるためであり、
-//! かつこのコードベースにタブコントロールの前例が無く（ダークテーマ追随の実績も無い #833）、
-//! ダイアログを縦に伸ばす方向は #643 が幅で踏んだ失敗（画面外へはみ出す）と同型になるため。
+//! **The list is "File / Item / Value"**, and lines up the hash values and the digital signature
+//! (#1240) in the same table. It is not split into tabs or separate sections because the
+//! verification of a distributed product is meant to be completed on 1 screen, because this code
+//! base has no precedent of a tab control (and no record of it following the dark theme either,
+//! #833), and because stretching the dialog vertically would be the same kind of failure as the
+//! one #643 stepped on with the width (sticking out of the screen).
 //!
-//! **プロパティシートのタブではなく独立したダイアログにしてある。** NextFiler の
-//! 「プロパティ」（`I`）は `ShellExecuteEx`（`verb="properties"` + `SEE_MASK_INVOKEIDLIST`,
-//! #1514）で OS のシェルプロパティシートを開いているだけで、
-//! そこへタブを足すには `IShellPropSheetExt` のシェル拡張 DLL を
-//! 登録するほかなく、Win32 直叩き単一 exe という構成から外れる（Issue #643 の実装方針は
-//! 自前のプロパティダイアログがある前提だったが、実装は存在しない）。
+//! **It is an independent dialog rather than a tab of the property sheet.** NextFiler's
+//! "Properties" (`I`) only opens the OS shell property sheet with `ShellExecuteEx`
+//! (`verb="properties"` + `SEE_MASK_INVOKEIDLIST`, #1514), and adding a tab there would require
+//! registering a shell extension DLL for `IShellPropSheetExt`, which departs from the
+//! configuration of a single exe built directly on Win32 (the implementation policy of Issue #643
+//! assumed there was a property dialog of our own, but no such implementation exists).
 //!
-//! 表示・照合の組み立ては [`verify_rows`] / [`verdict_text`] / [`copy_all_text`] という
-//! 純粋関数へ落としてある（`sync_preview_dialog` と同じ形）。Win32 のコントロールを作らずに
-//! 行の並びと文言をユニットテストで押さえられる。
+//! The assembly of the display and the check is dropped into the pure functions [`verify_rows`] /
+//! [`verdict_text`] / [`copy_all_text`] (the same shape as `sync_preview_dialog`). The order of the
+//! rows and the wording can be pinned by unit tests without creating Win32 controls.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -54,7 +57,8 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::itemviews::clipboard::set_clipboard_text;
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates long wording in the middle and keeps the
+/// end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_LISTVIEW: i32 = 100;
@@ -65,10 +69,11 @@ const ID_VERDICT: i32 = 104;
 const ID_COPY: i32 = 105;
 const ID_COPY_ALL: i32 = 106;
 
-// レイアウト（96 DPI 基準）
-/// ダイアログ幅。**広げて解決してはいけない**——880 まで広げたところ、150% の実機で親
-/// ウィンドウ中央に寄せた結果が画面の左外へ出て、左端の文言と下端のボタンが切れた。
-/// 64 桁を収めるのは幅ではなく**列の配分**と実行時の詰め直しでやる。
+// Layout (relative to 96 DPI)
+/// The dialog width. **It must not be solved by widening** — when widened to 880, the result of
+/// centering on the parent window went off the left of the screen on a 150% real machine, and the
+/// text at the left edge and the buttons at the bottom were cut off. Fitting the 64 digits is done
+/// not by the width but by the **distribution of the columns** and the re-packing at run time.
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -86,43 +91,51 @@ const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// ファイル名 / 項目 / 値の初期幅。
+/// The initial widths of File name / Item / Value.
 ///
-/// 項目列と値列は行を流し込んだあと [`LVSCW_AUTOSIZE`] で内容ちょうどへ詰め直すので、ここは
-/// 「詰め直す前に見えている幅」でしかない。**固定幅では足りない**——96 DPI 基準で 480 を
-/// 与えたところ、150%（144 DPI）の実機で SHA-256 の 64 桁が省略記号で切れた。1 文字あたりの
-/// 幅は UI フォントと DPI で変わるので、桁数から幅を決め打つ方法自体が成立しない。
+/// The Item and Value columns are re-packed to exactly fit their content with [`LVSCW_AUTOSIZE`]
+/// after the rows are fed in, so this is only "the width visible before the re-packing". **A fixed
+/// width is not enough** — when 480 relative to 96 DPI was given, the 64 digits of SHA-256 were cut
+/// off with an ellipsis on a 150% (144 DPI) real machine. The width per character changes with the
+/// UI font and the DPI, so the approach of fixing the width from the number of digits does not
+/// work in the first place.
 ///
-/// **項目列も同じ理由で決め打てない**（#1240）。`SHA-256` には 78 で足りるが、そこへ
-/// 「デジタル署名」が並ぶと入らず、実機で省略記号になった（項目名は翻訳されるので、
-/// どの言語でも収まる幅というものが存在しない）。
+/// **The Item column cannot be fixed in advance for the same reason** (#1240). 78 is enough for
+/// `SHA-256`, but when "Digital signature" lines up next to it, it does not fit and turned into an
+/// ellipsis on a real machine (item names are translated, so there is no width that fits in every
+/// language).
 ///
-/// 値が切れることは、この画面の用途（配布物のハッシュを目で突き合わせる）を丸ごと壊す。
-/// 詰め直した結果が表示域を超えるときは横スクロールバーが出る——**黙って切るよりは出す**。
-/// 逆にファイル名の列は溢れても省略記号で済ませてよい（何のファイルかは並びからも辿れる）。
+/// A cut-off value wholly breaks the purpose of this screen (comparing the hash of a distributed
+/// product by eye). When the re-packed result exceeds the display area, a horizontal scroll bar
+/// appears — **showing it is better than cutting silently**. Conversely, the File name column may
+/// settle for an ellipsis when it overflows (what file it is can also be traced from the order).
 ///
-/// 合計は [`CONTENT_W`] ちょうど。実測（150% の実機）で SHA-256 の 64 桁に要るのは論理
-/// 幅で約 500 なので、詰め直したあとは横スクロールバー無しで収まる。
+/// The total is exactly [`CONTENT_W`]. By measurement (a 150% real machine), what the 64 digits of
+/// SHA-256 need is about 500 in logical width, so after the re-packing it fits without a
+/// horizontal scroll bar.
 const COL_WIDTHS: [i32; 3] = [150, 78, 520];
 
-/// `LVSCW_AUTOSIZE`。列幅を**内容**（ヘッダーは含まない）ちょうどに合わせる。
-/// `windows` クレートが定数を公開していないため実値で持つ。
+/// `LVSCW_AUTOSIZE`. Fits the column width to exactly the **content** (the header is not
+/// included). The `windows` crate does not expose the constant, so the real value is held here.
 const LVSCW_AUTOSIZE: isize = -1;
 
-/// 詰め直した値の列に足す余白（96 DPI 基準）。
+/// The slack added to the re-packed Value column (relative to 96 DPI).
 ///
-/// 「ちょうど」では実機で 1 行だけ末尾が省略記号になった——UI フォントが比例フォントで
-/// 16 進 64 桁でも行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる。
+/// With "exactly" the tail of only 1 row turned into an ellipsis on a real machine — the UI font is
+/// proportional, so the real width differs per row even for 64 hexadecimal digits, and in the dark
+/// theme the drawing area is also narrower by the scroll bar.
 const HASH_COLUMN_SLACK: i32 = 24;
 
-/// 詰め直した項目列に足す余白（96 DPI 基準）。値の列より小さくてよい（項目名は短く、
-/// 行ごとの実幅の差も小さい）。
+/// The slack added to the re-packed Item column (relative to 96 DPI). It may be smaller than that
+/// of the Value column (item names are short, and the difference in real width between rows is
+/// small too).
 const ITEM_COLUMN_SLACK: i32 = 12;
 
-/// ファイル名の列をこれ以上は縮めない幅（96 DPI 基準）。
+/// The width below which the File name column is not shrunk (relative to 96 DPI).
 ///
-/// はみ出しはこの列で吸収するが、切り詰めきると名前が 1 文字も読めなくなる。ここで諦めて
-/// 横スクロールバーに任せる。
+/// The overflow is absorbed by this column, but if it were truncated all the way, not even 1
+/// character of the name could be read. It gives up here and leaves it to the horizontal scroll
+/// bar.
 const NAME_COLUMN_MIN_W: i32 = 90;
 
 fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
@@ -149,18 +162,21 @@ fn get_control_text(window: HWND, ctrl_id: i32) -> String {
     }
 }
 
-/// 一覧 1 行分（ファイル名 / 項目 / 値）。
+/// One row of the list (File name / Item / Value).
 ///
-/// **ファイル名は行ごとに繰り返す。** 1 ファイルにつき複数行出るので先頭行だけに置く方が
-/// 見た目は静かだが、行を単独で読んだときに何のファイルか分からなくなる（支援技術は
-/// 行単位で読み上げる。#802 / #1222）。コピーした 1 行を貼り付けたときも同じ。
+/// **The file name is repeated on every row.** Each file produces several rows, so putting it only
+/// on the first row would look calmer, but when a row is read on its own it would not be clear what
+/// file it is (assistive technology reads row by row; #802 / #1222). The same holds when a copied
+/// single row is pasted.
 ///
-/// 読めなかったファイルは伏せず、項目欄をダッシュにして値の欄へ理由を出す。
-/// 一覧から落とすと「選んだのに出てこない」だけになり、失敗したことが伝わらない。
+/// A file that could not be read is not hidden: the item field is a dash and the reason goes in
+/// the value field. If it were dropped from the list, only "I chose it but it does not appear"
+/// would remain, and the failure would not be conveyed.
 ///
-/// ハッシュ行のあとにデジタル署名の行が続く（#1240）。署名を先に置かないのは、既定で選ばれる
-/// 先頭行が「コピー」の対象になるため——この画面の主用途である「ハッシュ値を 1 つコピーする」を
-/// 崩さない。署名の要約は一覧の直下（[`summary_text`]）に出るので一目で分かる。
+/// The digital signature rows follow the hash rows (#1240). The signature is not placed first
+/// because the first row, selected by default, is the target of "Copy" — this keeps the main use of
+/// this screen, "copy one hash value", intact. The summary of the signatures appears directly under
+/// the list ([`summary_text`]), so it can be seen at a glance.
 pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
     let mut rows = Vec::new();
     for entry in entries {
@@ -185,12 +201,13 @@ pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
     rows
 }
 
-/// 1 ファイル分のデジタル署名の行（#1240）。未検証・表示に値しない結果なら空。
+/// The digital signature rows for 1 file (#1240). Empty for a result that is unverified or not
+/// worth showing.
 ///
-/// **「署名されていません」は署名され得る形式にだけ出す。** 写真やテキストにまで出すと、
-/// 実行形式が未署名だという本当に見るべき事実がその中に埋もれる（OS のプロパティシートも
-/// 署名を持つファイルにしか「デジタル署名」タブを出さない）。署名が実際に付いていれば、
-/// 拡張子にかかわらず必ず出す。
+/// **"Not signed" is shown only for formats that can be signed.** Showing it even for photos and
+/// text would bury the fact that really deserves attention, that an executable is unsigned (the OS
+/// property sheet also shows the "Digital Signatures" tab only for files that carry a signature).
+/// If a signature is actually attached, it is always shown regardless of the extension.
 fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
     let Some(signature) = &entry.signature else {
         return Vec::new();
@@ -198,8 +215,8 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
     let name = &entry.target.name;
     let report = match signature {
         Ok(report) => report,
-        // 検証そのものができなかった。伏せると「署名を見なかった」のか「署名が無い」のかが
-        // 区別できなくなる。
+        // The verification itself could not be done. If hidden, "the signature was not looked at"
+        // could no longer be told apart from "there is no signature".
         Err(message) => {
             return vec![[
                 name.clone(),
@@ -219,9 +236,10 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
         crate::fl!("file-verify-item-signature"),
         trust_text(report.trust),
     ]];
-    // カタログ署名であることは伏せない。**ファイルに付いて回らない署名**なので、別のマシンへ
-    // コピーした同じファイルは「署名されていません」になる——配布物の検証という用途では
-    // 埋め込み署名と同じには扱えない。
+    // The fact that it is a catalog signature is not hidden. It is a **signature that does not
+    // travel with the file**, so the same file copied to another machine becomes "Not signed" — for
+    // the purpose of verifying a distributed product it cannot be treated the same as an embedded
+    // signature.
     if report.catalog {
         rows.push([
             name.clone(),
@@ -229,8 +247,9 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
             crate::fl!("file-verify-signature-catalog"),
         ]);
     }
-    // 署名者を先頭に、上位の証明書が続く。1 行 1 証明書にするのは、連結すると値の列が
-    // 極端に広がり（ハッシュ 64 桁より長くなる）横スクロールを強いるため。
+    // The signer comes first, followed by the higher certificates. One certificate per row is used
+    // because concatenating them would make the Value column extremely wide (longer than the 64
+    // hash digits) and force a horizontal scroll.
     for (index, subject) in report.chain.iter().enumerate() {
         let label = if index == 0 {
             crate::fl!("file-verify-item-signer")
@@ -249,16 +268,18 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
     rows
 }
 
-/// 信頼判定の文言。
+/// The wording of the trust judgment.
 ///
-/// **「有効／無効」の二値に畳まない。** 「署名が無い」「署名後に改変されている」「ルートが
-/// 信頼されていない」で利用者が取るべき行動は違う。判定できなかった場合は HRESULT を添える
-/// （潰すと「なぜ駄目なのか分からない」だけが残る）。
+/// **It is not collapsed into the two values "valid / invalid".** The action the user should take
+/// differs between "there is no signature", "modified after signing" and "the root is not trusted".
+/// When the judgment could not be made, the HRESULT is attached (if it were collapsed, only "I do
+/// not know why it is bad" would remain).
 fn trust_text(trust: SignatureTrust) -> String {
     match trust {
         SignatureTrust::Trusted => crate::fl!("file-verify-signature-trusted"),
         SignatureTrust::NoSignature => crate::fl!("file-verify-signature-none"),
-        // 表示しない側（`signature_rows` が先に落とす）。到達しても嘘にはならない文言。
+        // The side that is not shown (`signature_rows` drops it first). Wording that is not a lie
+        // even if it is reached.
         SignatureTrust::NotApplicable => crate::fl!("file-verify-signature-not-applicable"),
         SignatureTrust::Malformed => crate::fl!("file-verify-signature-malformed"),
         SignatureTrust::BadDigest => crate::fl!("file-verify-signature-bad-digest"),
@@ -277,17 +298,19 @@ fn trust_text(trust: SignatureTrust) -> String {
     }
 }
 
-/// タイムスタンプの表示。一覧の更新日時（`item_model`）と同じ書式に揃える。
+/// The display of a timestamp. Aligned to the same format as the modified date of the list
+/// (`item_model`).
 fn format_timestamp(time: std::time::SystemTime) -> String {
     let local: chrono::DateTime<chrono::Local> = time.into();
     local.format("%Y/%m/%d %H:%M").to_string()
 }
 
-/// 署名の件数内訳（#1240）。
+/// The breakdown of the signature counts (#1240).
 ///
-/// `problem` には失効・改変だけでなく**判定が付かなかったもの**も入る。「有効」と言えない
-/// ものをまとめて 1 つの数に束ねるのは、要約として「確かめるべきものがいくつあるか」を
-/// 伝えるため——内訳は一覧の行が持っている。
+/// `problem` includes not only revocation and modification but also **those for which no
+/// judgment could be made**. Bundling everything that cannot be called "valid" into 1 number is
+/// meant to convey, as a summary, "how many things need to be checked" — the breakdown is held by
+/// the rows of the list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SignatureCounts {
     pub trusted: usize,
@@ -301,8 +324,9 @@ impl SignatureCounts {
     }
 }
 
-/// 署名の件数を数える。**一覧に出る行と同じ基準**で数える（未署名は署名され得る形式だけ）。
-/// 要約と一覧が食い違うと、どちらが正しいのか読み手には決められない。
+/// Counts the signatures. They are counted by **the same criterion as the rows shown in the list**
+/// (unsigned only for formats that can be signed). If the summary and the list disagreed, the
+/// reader could not decide which one is correct.
 pub fn signature_counts(entries: &[FileHashEntry]) -> SignatureCounts {
     let mut counts = SignatureCounts::default();
     for entry in entries {
@@ -324,15 +348,17 @@ pub fn signature_counts(entries: &[FileHashEntry]) -> SignatureCounts {
     counts
 }
 
-/// 件数サマリ。読めなかったファイルがあれば必ず添える。
+/// The count summary. If there are files that could not be read, they are always appended.
 ///
-/// 黙って伏せると、一覧に出ている分だけを見て「選んだファイルは全部検証できた」と
-/// 受け取られる（`sync_preview_dialog` の `unreadable` と同じ考え方）。
+/// If silently hidden, someone looking only at what is in the list would take it that "all the
+/// chosen files could be verified" (the same idea as `unreadable` of `sync_preview_dialog`).
 ///
-/// `signature_checked` は署名検証を行う対象だったか（#1240）。行わなかったときにその旨を
-/// 添えるのは、**署名の行が 1 つも無い理由が結果からは読み取れない**ため——「ローカルでは
-/// ないので見ていない」と「見たが署名が無かった」を取り違えさせない。トーストで別途知らせる
-/// 形は採らない（ハッシュの計算は成功しているのに警告が出ると、全体が失敗したように読める）。
+/// `signature_checked` is whether signature verification was performed for the targets (#1240).
+/// The note is appended when it was not, because **the reason there is not a single signature row
+/// cannot be read from the result** — so that "not looked at because it is not local" is not
+/// mistaken for "looked at but there was no signature". Notifying separately with a toast is not
+/// adopted (if a warning appears although the hash computation succeeded, the whole thing reads as
+/// if it failed).
 pub fn summary_text(entries: &[FileHashEntry], signature_checked: bool) -> String {
     let failed = entries.iter().filter(|e| e.outcome.is_err()).count();
     let succeeded = entries.len() - failed;
@@ -346,8 +372,8 @@ pub fn summary_text(entries: &[FileHashEntry], signature_checked: bool) -> Strin
     }
     let counts = signature_counts(entries);
     if counts.is_empty() {
-        // 署名を持ちようがないファイルばかりだった。無理に「署名 0 件」と書いても
-        // 伝わる情報が無い。
+        // They were all files that cannot carry a signature. Forcing "0 signatures" to be written
+        // would convey no information.
         return text;
     }
     if counts.trusted > 0 {
@@ -371,20 +397,21 @@ pub fn summary_text(entries: &[FileHashEntry], signature_checked: bool) -> Strin
     text
 }
 
-/// 期待ハッシュと計算結果の照合文言。
+/// The wording of the check of the expected hash against the computed results.
 ///
-/// **どのアルゴリズムで比べるかは貼られた値の桁数から決まる**ので、ユーザーに選ばせない。
-/// 複数ファイルを選んでいるときは「どのファイルの値か」を突き止める用途になるため、
-/// 一致したファイル名を返す。
+/// **Which algorithm to compare with is decided by the number of digits of the pasted value**, so
+/// the user is not made to choose. When several files are selected, the purpose becomes finding out
+/// "which file the value belongs to", so the name of the file that matched is returned.
 ///
-/// 読み取れない値を「不一致」と言わないのが要点——**貼り間違いと改ざんは区別できなければ
-/// ならない**。「不一致」は改ざんを疑わせる強い主張で、桁が足りない貼り付けに対して出すのは
-/// 誤情報になる。
+/// The point is not calling a value that cannot be read a "mismatch" — **a pasting mistake and
+/// tampering must be distinguishable**. A "mismatch" is a strong claim that makes one suspect
+/// tampering, and showing it for a paste with too few digits would be misinformation.
 ///
-/// 同じ理由で、**照合できなかった対象を「不一致」に数えない**（レビュー指摘 P2）。一覧には
-/// 読み取りに失敗した対象も意図的に残る（[`verify_rows`]）ので、「一致が 1 件も無い」は
-/// 「どれとも一致しない」を意味しない——未検証の側が実は一致していた可能性が残る。
-/// 未検証が混ざるときはそう言い、1 件も突き合わせられなかったなら照合が成立していないと言う。
+/// For the same reason, **a target that could not be checked is not counted as a "mismatch"**
+/// (review finding P2). The list intentionally keeps the targets that failed to be read too
+/// ([`verify_rows`]), so "there is not even 1 match" does not mean "it matches none" — it remains
+/// possible that the unverified side actually matched. When unverified ones are mixed in, it says
+/// so, and when not even 1 could be matched, it says the check was not established.
 pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
     if expected.trim().is_empty() {
         return String::new();
@@ -392,22 +419,25 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
     let Some(hex) = parse_expected_hash(expected) else {
         return crate::fl!("file-verify-verdict-unrecognized");
     };
-    // 桁数から決まるので、ここで `None` にはならない（`parse_expected_hash` の契約）。
+    // It is decided by the number of digits, so it never becomes `None` here (the contract of
+    // `parse_expected_hash`).
     let Some(algorithm) = HashAlgorithm::from_hex_len(hex.len()) else {
         return crate::fl!("file-verify-verdict-unrecognized");
     };
 
     let mut matched: Vec<&FileHashEntry> = Vec::new();
-    // 「そのアルゴリズムで突き合わせられなかった」対象の数。読み取り失敗のほか、
-    // 要求しなかったアルゴリズムの期待値を貼られた場合（`NotComputed`）もここへ入る。
+    // The number of targets that "could not be matched with that algorithm". Besides read
+    // failures, the case where an expected value for an algorithm that was not requested was
+    // pasted (`NotComputed`) also goes here.
     let mut unverified = 0usize;
     for entry in entries {
         match &entry.outcome {
             Ok(outcome) => match compare_expected(&hex, outcome) {
                 ExpectedComparison::Match(_) => matched.push(entry),
                 ExpectedComparison::Mismatch(_) => {}
-                // `Empty` / `Unrecognized` はここまで来た時点で起こらない（`hex` は既知桁数の
-                // 16 進）。起きたとしても「不一致」と断定はしない。
+                // `Empty` / `Unrecognized` cannot happen by the time we get here (`hex` is
+                // hexadecimal of a known number of digits). Even if it did, it is not asserted to
+                // be a "mismatch".
                 ExpectedComparison::NotComputed(_)
                 | ExpectedComparison::Empty
                 | ExpectedComparison::Unrecognized => unverified += 1,
@@ -417,11 +447,12 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
     }
 
     match matched.as_slice() {
-        // 1 件も突き合わせられていない＝照合が成立していない。「一致しません」とは言えない。
+        // Not even 1 could be matched, i.e. the check was not established. It cannot be said that
+        // "it does not match".
         [] if unverified == entries.len() => {
             crate::fl!("file-verify-verdict-unverifiable", count = unverified)
         }
-        // 突き合わせられた分とは一致しなかったが、未検証が残る。断定はしない。
+        // It did not match what could be matched, but unverified ones remain. It is not asserted.
         [] if unverified > 0 => crate::fl!(
             "file-verify-verdict-mismatch-partial",
             algorithm = algorithm.label(),
@@ -436,8 +467,9 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
             algorithm = algorithm.label(),
             name = only.target.name.clone()
         ),
-        // 同一内容のファイルを複数選ぶと起こりうる（重複ファイル検索 #879 の入口になる状況）。
-        // 先頭 1 件だけ挙げると「他は不一致」に見えるので件数で言う。
+        // It can happen when several files with identical contents are selected (a situation that
+        // becomes an entry point of the duplicate file search #879). Naming only the first one
+        // would look like "the others are a mismatch", so it is stated as a count.
         many => crate::fl!(
             "file-verify-verdict-match-multiple",
             algorithm = algorithm.label(),
@@ -446,11 +478,11 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
     }
 }
 
-/// 「すべてコピー」の内容。`<ファイル名>\t<アルゴリズム>\t<ハッシュ値>` を 1 行ずつ。
+/// The content of "Copy All". `<file name>\t<algorithm>\t<hash value>`, 1 line each.
 ///
-/// タブ区切りにするのは、表計算やテキストエディターへそのまま貼れるため。`sha256sum` 形式
-/// （`<hex>  <name>`）にはしない——3 アルゴリズムが混在するので、どの行がどの形式かを
-/// 受け手が判別できない。
+/// Tab separation is used so that it can be pasted as it is into a spreadsheet or a text editor.
+/// The `sha256sum` format (`<hex>  <name>`) is not used — the 3 algorithms are mixed, so the
+/// receiver could not tell which row is in which format.
 pub fn copy_all_text(entries: &[FileHashEntry]) -> String {
     verify_rows(entries)
         .iter()
@@ -461,9 +493,11 @@ pub fn copy_all_text(entries: &[FileHashEntry]) -> String {
 
 struct DialogState {
     entries: Vec<FileHashEntry>,
-    /// 一覧に流した行。コピー時に選択行から引くため保持する。
+    /// The rows fed to the list. Kept so that they can be looked up from the selected row when
+    /// copying.
     rows: Vec<[String; 3]>,
-    /// 署名検証を行う対象だったか（#1240）。サマリの文言にだけ効く。
+    /// Whether signature verification was performed for the targets (#1240). It only affects the
+    /// wording of the summary.
     signature_checked: bool,
     h_font: HFONT,
     dpi: u32,
@@ -480,9 +514,9 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // `LVS_SINGLESEL`: 「コピー」は 1 行分のハッシュを載せるので、選択は 1 行に絞る
-        // （複数選択できると、どれがコピーされるのか読み取れない）。まとめて欲しいときは
-        // 「すべてコピー」がある。
+        // `LVS_SINGLESEL`: "Copy" puts the hash of 1 row on the clipboard, so the selection is
+        // narrowed to 1 row (if several could be selected, it could not be read which one is
+        // copied). When everything is wanted, there is "Copy All".
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -543,8 +577,9 @@ impl DialogState {
             .id(ID_EXPECTED_LABEL)
             .build()?;
 
-        // `ES_AUTOHSCROLL`: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる
-        // （Win32 既定）。SHA-256 の 64 桁は欄の幅に収まらないので必須（#985）。
+        // `ES_AUTOHSCROLL`: without it a single-line EDIT discards key input at the right edge of
+        // the display width (the Win32 default). The 64 digits of SHA-256 do not fit in the width
+        // of the field, so it is required (#985).
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
@@ -580,7 +615,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く。
+            // From the 2nd button of the band on, they are put in the same group so that the arrow
+            // keys can move to the neighbor.
             if index == 0 {
                 builder.build()?
             } else {
@@ -635,19 +671,24 @@ impl DialogState {
                     );
                 }
             }
-            // 項目列と値の列を内容ちょうどへ詰め直す。**行を入れたあとでなければ効かない**
-            // （`LVSCW_AUTOSIZE` が見るのは現に入っているセルの中身）。桁数から幅を決め打つと、
-            // UI フォントと DPI 次第で SHA-256 の 64 桁が省略記号で切れる（150% の実機で実際に
-            // 切れた）。値が切れるとこの画面の用途が成立しない。項目列も同じで、`SHA-256` に
-            // 合わせた幅には「デジタル署名」が入らなかった（#1240 の実機で省略記号になった）。
+            // Re-pack the Item and Value columns to exactly their content. **It has no effect
+            // unless it runs after the rows are inserted** (`LVSCW_AUTOSIZE` looks at the
+            // contents of the cells that are actually in). If the width were fixed from the number
+            // of digits, the 64 digits of SHA-256 would be cut off with an ellipsis depending on
+            // the UI font and the DPI (it really was cut off on a 150% real machine). A cut-off
+            // value makes this screen pointless. The Item column is the same: the width fitted to
+            // `SHA-256` did not hold "Digital signature" (it turned into an ellipsis on a real
+            // machine in #1240).
             //
-            // **詰め直しただけでは足りない。** UI フォントは比例フォントなので 16 進 64 桁でも
-            // 行ごとに実幅が違い、ダークテーマではスクロールバーの分だけ描画域も狭くなる——
-            // 実機で 1 行だけ末尾が省略記号になった。余白を足して吸収する。
+            // **Re-packing alone is not enough.** The UI font is proportional, so the real width
+            // differs per row even for 64 hexadecimal digits, and in the dark theme the drawing
+            // area is also narrower by the scroll bar — the tail of only 1 row turned into an
+            // ellipsis on a real machine. Slack is added to absorb that.
             //
-            // はみ出した分は**ファイル名の列から取る**。3 列の合計が描画域を超えると横スクロール
-            // バーが出るが、それを避けるために値の列を削るのは本末転倒——省略記号を許して
-            // よいのは名前の側だけ（何のファイルかは並びからも辿れる）。
+            // The overflow is **taken from the File name column**. When the total of the 3 columns
+            // exceeds the drawing area a horizontal scroll bar appears, but cutting down the Value
+            // column to avoid it would be putting the cart before the horse — an ellipsis is
+            // allowed only on the name side (what file it is can also be traced from the order).
             if !self.rows.is_empty() {
                 let fit_column = |index: usize, slack: i32| -> isize {
                     SendMessageW(
@@ -677,8 +718,8 @@ impl DialogState {
                     let total = s(COL_WIDTHS[0], self.dpi) as isize + item_w + hash_w;
                     let overflow = total - available;
                     if overflow > 0 {
-                        // まず名前の列から取る。下限を切ると名前が 1 文字も読めなくなるので、
-                        // そこで止める。
+                        // Take from the name column first. Going below the lower limit would make
+                        // not even 1 character of the name readable, so stop there.
                         let name_w = s(COL_WIDTHS[0], self.dpi) as isize;
                         let shrunk =
                             (name_w - overflow).max(s(NAME_COLUMN_MIN_W, self.dpi) as isize);
@@ -688,10 +729,12 @@ impl DialogState {
                             Some(WPARAM(0)),
                             Some(LPARAM(shrunk)),
                         );
-                        // 名前の列が下限に達してもまだはみ出すなら、項目列に足した余白を返す。
-                        // 余白は「行ごとの実幅の差で末尾が切れないための保険」であって、
-                        // **横スクロールバーを出してまで守るものではない**（返しても内容
-                        // ちょうどの幅は残るので、項目名そのものは切れない）。
+                        // If it still overflows after the name column reaches the lower limit, give
+                        // back the slack added to the Item column. The slack is "insurance so that
+                        // the tail is not cut off by the difference in real width between rows",
+                        // and is **not something to protect at the cost of showing a horizontal
+                        // scroll bar** (even when given back, the exact content width remains, so
+                        // the item name itself is not cut off).
                         let remaining = overflow - (name_w - shrunk);
                         if remaining > 0 {
                             let give_back = remaining.min(s(ITEM_COLUMN_SLACK, self.dpi) as isize);
@@ -705,8 +748,8 @@ impl DialogState {
                     }
                 }
             }
-            // 先頭行を選んでおく。「コピー」は選択行を載せるので、選択が無い状態で押せると
-            // 何も起きないボタンになる。
+            // Select the first row beforehand. "Copy" puts the selected row on the clipboard, so if
+            // it could be pressed with no selection it would be a button that does nothing.
             if !self.rows.is_empty() {
                 let state = LVITEMW {
                     mask: LVIF_STATE,
@@ -724,7 +767,7 @@ impl DialogState {
         }
     }
 
-    /// 選択行のハッシュ値（3 列目）。選択が無ければ `None`。
+    /// The hash value of the selected row (the 3rd column). `None` if nothing is selected.
     fn selected_hash(&self, window: HWND) -> Option<String> {
         let lv = unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }.ok()?;
         let index = unsafe {
@@ -765,25 +808,26 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, code: u32) -> LRESULT {
         match ctrl_id {
-            // 入力のたびに照合し直す。EDIT は同じ id で `EN_SETFOCUS` 等も送ってくるので
-            // `EN_CHANGE` に絞る。
+            // Check again on every input. The EDIT also sends `EN_SETFOCUS` and others with the
+            // same id, so this is narrowed to `EN_CHANGE`.
             ID_EXPECTED_EDIT => {
                 if code == EN_CHANGE {
                     self.refresh_verdict(window);
                 }
             }
-            // クリップボードは他プロセスに握られていると開けない。モーダル中は toast を
-            // 出せないので、せめて握り潰さずログへ残す（無反応の原因を後から追える）。
+            // The clipboard cannot be opened while another process holds it. A toast cannot be
+            // shown during a modal, so at least leave it in the log instead of swallowing it (the
+            // cause of the lack of response can be traced later).
             ID_COPY => {
                 if let Some(hash) = self.selected_hash(window)
                     && !set_clipboard_text(window, &hash)
                 {
-                    log::warn!("ハッシュ値をクリップボードへコピーできませんでした");
+                    log::warn!("Could not copy the hash value to the clipboard");
                 }
             }
             ID_COPY_ALL => {
                 if !set_clipboard_text(window, &copy_all_text(&self.entries)) {
-                    log::warn!("計算結果をクリップボードへコピーできませんでした");
+                    log::warn!("Could not copy the computed results to the clipboard");
                 }
             }
             id::ID_CANCEL => DialogHelper::restore_parent_and_close(window),
@@ -806,7 +850,7 @@ impl FileVerifyDialog {
         Self { parent }
     }
 
-    /// 計算済みの結果を表示する。閉じるだけなので戻り値は持たない。
+    /// Shows the computed results. It only closes, so it has no return value.
     pub fn show(
         &self,
         entries: Vec<FileHashEntry>,
@@ -882,7 +926,8 @@ mod tests {
         }
     }
 
-    /// ハッシュは計算済みで、署名の判定だけを差し替えたエントリ。
+    /// An entry whose hashes are already computed and in which only the signature verdict is
+    /// swapped.
     fn signed(name: &str, trust: SignatureTrust) -> FileHashEntry {
         signed_with(name, trust, Vec::new(), None)
     }
@@ -913,29 +958,30 @@ mod tests {
             .to_string()
     }
 
-    /// 1 ファイルにつき要求したアルゴリズムの数だけ行が出て、**どの行にもファイル名が入る**。
-    /// 行を単独で読んだときに何のファイルか分かる必要がある（支援技術・1 行コピー）。
+    /// Each file produces as many rows as the number of requested algorithms, and **every row
+    /// carries the file name**. It must be clear what file a row is when it is read on its own
+    /// (assistive technology, single-row copy).
     #[test]
     fn rows_repeat_the_file_name_on_every_algorithm_row() {
         let entries = vec![hashed("a.bin", b"abc"), hashed("b.bin", b"xyz")];
         let rows = verify_rows(&entries);
 
-        assert_eq!(rows.len(), 6, "2 ファイル × 3 アルゴリズム");
+        assert_eq!(rows.len(), 6, "2 files × 3 algorithms");
         assert!(
             rows.iter().all(|r| !r[0].is_empty()),
-            "ファイル名が空の行があってはならない: {rows:?}"
+            "no row may have an empty file name: {rows:?}"
         );
         assert_eq!(
             rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
             vec!["a.bin", "a.bin", "a.bin", "b.bin", "b.bin", "b.bin"]
         );
-        // 表示順は `HashAlgorithm::ALL` の宣言順（SHA-256 が先頭）。
+        // The display order is the declaration order of `HashAlgorithm::ALL` (SHA-256 first).
         assert_eq!(rows[0][1], "SHA-256");
         assert_eq!(rows[0][2], sha256_of(&entries[0]));
     }
 
-    /// 読めなかったファイルも一覧に残る。**落とすと「選んだのに出てこない」だけになり、
-    /// 失敗が伝わらない。**
+    /// A file that could not be read also stays in the list. **If dropped, only "I chose it but it
+    /// does not appear" remains, and the failure is not conveyed.**
     #[test]
     fn unreadable_files_stay_in_the_list_with_the_reason() {
         crate::tests::i18n::init_i18n();
@@ -945,16 +991,17 @@ mod tests {
         ];
         let rows = verify_rows(&entries);
 
-        assert_eq!(rows.len(), 4, "成功 3 行 + 失敗 1 行");
+        assert_eq!(rows.len(), 4, "3 success rows + 1 failure row");
         let failed_row = rows.last().unwrap();
         assert_eq!(failed_row[0], "locked.bin");
         assert!(
             failed_row[2].contains("アクセスが拒否されました"),
-            "理由が読めない: {failed_row:?}"
+            "the reason cannot be read: {failed_row:?}"
         );
     }
 
-    /// 一致したファイル名を返す。複数ファイルから「どれがその値か」を突き止める用途。
+    /// Returns the name of the file that matched. The purpose is finding out "which one is that
+    /// value" from several files.
     #[test]
     fn verdict_names_the_file_that_matches() {
         crate::tests::i18n::init_i18n();
@@ -964,16 +1011,17 @@ mod tests {
         let verdict = verdict_text(&expected, &entries);
         assert!(
             verdict.contains("b.bin"),
-            "一致したファイル名を出すべき: {verdict}"
+            "the name of the file that matched should be shown: {verdict}"
         );
         assert!(
             !verdict.contains("a.bin"),
-            "一致していないファイルを挙げてはならない: {verdict}"
+            "a file that did not match must not be named: {verdict}"
         );
-        assert!(verdict.contains("SHA-256"), "実際: {verdict}");
+        assert!(verdict.contains("SHA-256"), "actual: {verdict}");
     }
 
-    /// 大文字で貼られても、ファイル名付きの `sha256sum` 形式でも一致と判定する。
+    /// It is judged a match even when pasted in upper case, or in the `sha256sum` format with a
+    /// file name.
     #[test]
     fn verdict_accepts_published_formats() {
         crate::tests::i18n::init_i18n();
@@ -989,13 +1037,14 @@ mod tests {
             assert_eq!(
                 verdict_text(&input, &entries),
                 matched,
-                "入力: {input:?} は素の 16 進と同じ判定になるべき"
+                "input: {input:?} should be judged the same as plain hexadecimal"
             );
         }
     }
 
-    /// **読み取れない値を「不一致」と言わない。** 「不一致」は改ざんを疑わせる強い主張で、
-    /// 桁が足りない貼り付けに対して出すのは誤情報。
+    /// **A value that cannot be read is not called a "mismatch".** A "mismatch" is a strong claim
+    /// that makes one suspect tampering, and showing it for a paste with too few digits is
+    /// misinformation.
     #[test]
     fn unparsable_input_is_not_reported_as_mismatch() {
         crate::tests::i18n::init_i18n();
@@ -1006,12 +1055,12 @@ mod tests {
         let mismatch = verdict_text(&"0".repeat(64), &entries);
         assert_ne!(
             unrecognized, mismatch,
-            "桁不足と不一致は別の文言でなければならない"
+            "too few digits and a mismatch must have different wording"
         );
         assert_eq!(unrecognized, crate::fl!("file-verify-verdict-unrecognized"));
     }
 
-    /// 未入力では何も言わない（開いた直後に「不一致」と出さない）。
+    /// Nothing is said when nothing is entered (a "mismatch" is not shown right after opening).
     #[test]
     fn empty_expected_shows_no_verdict() {
         crate::tests::i18n::init_i18n();
@@ -1020,8 +1069,8 @@ mod tests {
         assert_eq!(verdict_text("   \r\n", &entries), "");
     }
 
-    /// 同じ内容のファイルを複数選んでいるときは件数で言う（先頭 1 件だけ挙げると
-    /// 「他は不一致」に見える）。
+    /// When several files with the same contents are selected, it is stated as a count (naming
+    /// only the first one would look like "the others are a mismatch").
     #[test]
     fn verdict_reports_count_when_several_files_match() {
         crate::tests::i18n::init_i18n();
@@ -1037,8 +1086,9 @@ mod tests {
         );
     }
 
-    /// 読めなかったファイルは照合の一致側に数えない（`Err` を素通ししていないこと）。
-    /// ただし**「不一致」とも言わない**——下の 3 本がその区別を押さえる。
+    /// A file that could not be read is not counted on the matching side of the check (`Err` must
+    /// not pass straight through). But it is **not called a "mismatch" either** — the 3 tests below
+    /// pin that distinction.
     #[test]
     fn failed_entries_never_count_as_a_match() {
         crate::tests::i18n::init_i18n();
@@ -1051,14 +1101,16 @@ mod tests {
                 algorithm = "SHA-256",
                 name = "locked.bin"
             ),
-            "読めなかった対象を一致にしてはならない"
+            "a target that could not be read must not be made a match"
         );
     }
 
-    /// **未検証の対象がある状態で「一致しません」と断定しない**（レビュー指摘 P2）。
+    /// **While there are unverified targets, "Does not match the … of any selected file" is not
+    /// asserted** (review finding P2).
     ///
-    /// A は計算できて不一致・B は読み取り失敗、というとき、期待値が実際には B と一致する
-    /// 可能性が残る。断定は改ざんを疑わせる誤情報になる。
+    /// When A could be computed and is a mismatch and B failed to be read, it remains possible that
+    /// the expected value actually matches B. Asserting it would be misinformation that makes one
+    /// suspect tampering.
     #[test]
     fn mismatch_is_not_asserted_while_some_targets_are_unverified() {
         crate::tests::i18n::init_i18n();
@@ -1066,13 +1118,14 @@ mod tests {
             hashed("a.bin", b"abc"),
             failed("locked.bin", "アクセスが拒否されました"),
         ];
-        // どちらとも一致しない値。a.bin は計算できて不一致、locked.bin は未検証。
+        // A value that matches neither. a.bin could be computed and is a mismatch, locked.bin is
+        // unverified.
         let verdict = verdict_text(&"0".repeat(64), &entries);
 
         assert_ne!(
             verdict,
             crate::fl!("file-verify-verdict-mismatch", algorithm = "SHA-256"),
-            "未検証が残るのに「どのファイルとも一致しません」と断定してはならない"
+            "a mismatch must not be asserted while unverified targets remain"
         );
         assert_eq!(
             verdict,
@@ -1084,7 +1137,7 @@ mod tests {
         );
     }
 
-    /// 1 件も突き合わせられなかったときは、照合そのものが成立していないと言う。
+    /// When not even 1 could be matched, it says the check itself was not established.
     #[test]
     fn all_unreadable_reports_that_nothing_could_be_verified() {
         crate::tests::i18n::init_i18n();
@@ -1098,8 +1151,8 @@ mod tests {
         );
     }
 
-    /// 全件を突き合わせられていれば従来どおり「一致しません」と断定してよい
-    /// （過剰な曖昧化の回帰止め）。
+    /// If every target could be matched, "Does not match the … of any selected file" may be
+    /// asserted as before (a regression stop against excessive vagueness).
     #[test]
     fn mismatch_is_asserted_when_every_target_was_verified() {
         crate::tests::i18n::init_i18n();
@@ -1110,7 +1163,8 @@ mod tests {
         );
     }
 
-    /// 未検証が混ざっていても、一致が見つかったなら断定してよい（一致は結論的）。
+    /// Even with unverified targets mixed in, a match that was found may be asserted (a match is
+    /// conclusive).
     #[test]
     fn a_match_is_reported_even_when_other_targets_are_unverified() {
         crate::tests::i18n::init_i18n();
@@ -1127,18 +1181,18 @@ mod tests {
         );
     }
 
-    /// サマリは成功件数を数え、失敗があるときだけ件数を添える。
+    /// The summary counts the successes, and appends a count only when there are failures.
     #[test]
     fn summary_mentions_failures_only_when_there_are_any() {
         crate::tests::i18n::init_i18n();
         let ok_only = summary_text(&[hashed("a.bin", b"abc")], true);
         let with_failure = summary_text(&[hashed("a.bin", b"abc"), failed("b.bin", "boom")], true);
 
-        assert!(with_failure.starts_with(&ok_only), "実際: {with_failure}");
+        assert!(with_failure.starts_with(&ok_only), "actual: {with_failure}");
         assert!(with_failure.len() > ok_only.len());
     }
 
-    /// 「すべてコピー」は一覧と同じ行を、タブ区切りで出す。
+    /// "Copy All" outputs the same rows as the list, tab-separated.
     #[test]
     fn copy_all_matches_the_visible_rows() {
         crate::tests::i18n::init_i18n();
@@ -1153,8 +1207,8 @@ mod tests {
         );
     }
 
-    /// 計算していないアルゴリズムの期待値は一致にも不一致にもしない
-    /// （`compare_expected` の `NotComputed` が `Match` に化けていないこと）。
+    /// An expected value for an algorithm that was not computed is made neither a match nor a
+    /// mismatch (`NotComputed` of `compare_expected` must not turn into `Match`).
     #[test]
     fn expected_for_uncomputed_algorithm_is_not_a_match() {
         crate::tests::i18n::init_i18n();
@@ -1165,9 +1219,10 @@ mod tests {
             outcome: Ok(outcome),
             signature: None,
         }];
-        // MD5 の桁数（32）で貼る。SHA-256 しか計算していないので突き合わせようがない。
-        // **「一致しません」とは言わない**——比べていないものを不一致と断定するのは誤情報
-        // （読み取り失敗と同じ扱い。レビュー指摘 P2）。
+        // Paste with the number of digits of MD5 (32). Only SHA-256 was computed, so there is
+        // nothing to match against. **It does not say "Does not match the … of any selected
+        // file"** — asserting a mismatch for something that was not compared is misinformation
+        // (treated the same as a read failure; review finding P2).
         let verdict = verdict_text(&"a".repeat(32), &entries);
         assert_ne!(
             verdict,
@@ -1179,8 +1234,8 @@ mod tests {
         );
     }
 
-    /// 使っていない型の取り込み漏れを防ぐための最小確認（`HashOutput` / `HashOutcome` が
-    /// 行組み立ての前提どおりの形であること）。
+    /// A minimal check to prevent missed imports of types that are otherwise unused (that
+    /// `HashOutput` / `HashOutcome` have the shape the row assembly assumes).
     #[test]
     fn outcome_shape_matches_row_building() {
         let outcome = HashOutcome {
@@ -1201,12 +1256,13 @@ mod tests {
         assert_eq!(rows[0][1], "MD5");
     }
 
-    // --- デジタル署名（#1240）---
+    // --- Digital signature (#1240) ---
 
-    /// 署名の行はハッシュ行の**後ろ**に付き、どの行にもファイル名が入る。
+    /// The signature rows come **after** the hash rows, and every row carries the file name.
     ///
-    /// 順序は「先頭行が既定で選択され『コピー』の対象になる」ことに効く——署名を先頭に
-    /// 置くと、この画面の主用途である「ハッシュ値を 1 つコピーする」が崩れる。
+    /// The order matters because "the first row is selected by default and becomes the target of
+    /// 'Copy'" — putting the signature first would break the main use of this screen, "copy one
+    /// hash value".
     #[test]
     fn signature_rows_follow_the_hash_rows() {
         crate::tests::i18n::init_i18n();
@@ -1234,12 +1290,16 @@ mod tests {
         );
         assert!(rows.iter().all(|r| r[0] == "setup.exe"));
         assert_eq!(rows[3][2], crate::fl!("file-verify-signature-trusted"));
-        assert_eq!(rows[4][2], "Contoso Ltd.", "署名者はチェーンの先頭");
+        assert_eq!(
+            rows[4][2], "Contoso Ltd.",
+            "the signer is the head of the chain"
+        );
         assert_eq!(rows[6][2], "Contoso Root");
     }
 
-    /// **証明書チェーンは 1 行 1 証明書。** 連結すると値の列がハッシュ 64 桁より広がり、
-    /// #643 が苦労した「64 桁を切らずに収める」列幅を壊す。
+    /// **The certificate chain is 1 certificate per row.** Concatenating would make the Value
+    /// column wider than the 64 hash digits, and break the column width that #643 struggled with,
+    /// "fit the 64 digits without cutting them off".
     #[test]
     fn each_certificate_gets_its_own_row() {
         crate::tests::i18n::init_i18n();
@@ -1257,32 +1317,33 @@ mod tests {
         assert_eq!(values, vec!["Contoso Ltd.", "Contoso CA"]);
     }
 
-    /// 署名を持ちようがない形式は署名の行を出さない。
+    /// A format that cannot carry a signature shows no signature rows.
     #[test]
     fn a_format_that_cannot_be_signed_shows_no_signature_rows() {
         crate::tests::i18n::init_i18n();
         let entries = vec![signed("photo.jpg", SignatureTrust::NotApplicable)];
-        assert_eq!(verify_rows(&entries).len(), 3, "ハッシュ 3 行だけ");
+        assert_eq!(verify_rows(&entries).len(), 3, "only the 3 hash rows");
     }
 
-    /// **「署名されていません」は署名され得る形式にだけ出す。** データファイルにまで出すと、
-    /// 実行形式が未署名だという本当に見るべき事実がその中に埋もれる。
+    /// **"Not signed" is shown only for formats that can be signed.** Showing it even for data
+    /// files would bury the fact that really deserves attention, that an executable is unsigned.
     #[test]
     fn unsigned_is_reported_only_for_formats_that_are_normally_signed() {
         crate::tests::i18n::init_i18n();
         let exe = vec![signed("setup.exe", SignatureTrust::NoSignature)];
         let data = vec![signed("notes.txt", SignatureTrust::NoSignature)];
 
-        assert_eq!(verify_rows(&exe).len(), 4, "実行形式は未署名を出す");
+        assert_eq!(verify_rows(&exe).len(), 4, "an executable shows unsigned");
         assert_eq!(
             verify_rows(&exe)[3][2],
             crate::fl!("file-verify-signature-none")
         );
-        assert_eq!(verify_rows(&data).len(), 3, "データファイルには出さない");
+        assert_eq!(verify_rows(&data).len(), 3, "not shown for a data file");
     }
 
-    /// **署名が付いていれば拡張子に関係なく出す。** 拡張子の表が制御するのは「無いことを
-    /// 言うかどうか」だけで、検出そのものを左右してはならない。
+    /// **If a signature is attached, it is shown regardless of the extension.** What the table of
+    /// extensions controls is only "whether to say that there is none", and it must not influence
+    /// the detection itself.
     #[test]
     fn a_real_signature_is_shown_whatever_the_extension_is() {
         crate::tests::i18n::init_i18n();
@@ -1297,9 +1358,10 @@ mod tests {
         assert_eq!(rows[3][2], crate::fl!("file-verify-signature-bad-digest"));
     }
 
-    /// **カタログ署名であることを伏せない。** カタログの署名はファイルに付いて回らないので、
-    /// 別のマシンへコピーした同じファイルは「署名されていません」になる——配布物の検証という
-    /// 用途では埋め込み署名と同じには扱えない。
+    /// **The fact that it is a catalog signature is not hidden.** A catalog signature does not
+    /// travel with the file, so the same file copied to another machine becomes "Not signed" — for
+    /// the purpose of verifying a distributed product it cannot be treated the same as an embedded
+    /// signature.
     #[test]
     fn a_catalog_signature_is_labelled_as_such() {
         crate::tests::i18n::init_i18n();
@@ -1330,12 +1392,13 @@ mod tests {
             ]
         );
         assert_eq!(rows[4][2], crate::fl!("file-verify-signature-catalog"));
-        // 埋め込み署名のときは種類の行を出さない（既定の姿を余計な行で埋めない）。
+        // For an embedded signature the Signature type row is not shown (the default appearance is
+        // not filled with an extra row).
         assert_eq!(verify_rows(&[embedded]).len(), 5);
     }
 
-    /// 未検証（`None`）は署名の行を出さない。**「署名されていません」とは別物**で、
-    /// 混同すると見ていないものを「無い」と断定することになる。
+    /// Unchecked (`None`) shows no signature rows. It is **a different thing from "Not signed"**,
+    /// and confusing them would assert "there is none" for something that was not looked at.
     #[test]
     fn an_unchecked_signature_produces_no_rows() {
         crate::tests::i18n::init_i18n();
@@ -1343,7 +1406,8 @@ mod tests {
         assert_eq!(verify_rows(&entries).len(), 3);
     }
 
-    /// 検証できなかったことも伏せない（理由を値の欄に出す）。
+    /// The fact that verification could not be done is not hidden either (the reason is shown in
+    /// the value field).
     #[test]
     fn a_verification_error_is_shown_with_its_reason() {
         crate::tests::i18n::init_i18n();
@@ -1356,7 +1420,8 @@ mod tests {
         assert!(rows[3][2].contains("ハンドルが無効です"), "{:?}", rows[3]);
     }
 
-    /// 判定ごとに違う文言になる（「失効している」と「失効か分からない」が同じ文になっていない）。
+    /// Each verdict has its own wording ("revoked" and "cannot tell whether revoked" must not be
+    /// the same sentence).
     #[test]
     fn every_verdict_has_its_own_wording() {
         crate::tests::i18n::init_i18n();
@@ -1379,18 +1444,24 @@ mod tests {
         let count = texts.len();
         texts.sort();
         texts.dedup();
-        assert_eq!(texts.len(), count, "判定ごとに別の文言であるべき");
+        assert_eq!(
+            texts.len(),
+            count,
+            "each verdict should have its own wording"
+        );
     }
 
-    /// 判定できなかったときは HRESULT を添える（潰すと理由を追えない）。
+    /// When no judgment could be made, the HRESULT is attached (if collapsed, the reason cannot be
+    /// traced).
     #[test]
     fn an_unknown_verdict_carries_the_status_code() {
         crate::tests::i18n::init_i18n();
         let text = trust_text(SignatureTrust::Other(0x8007_0005_u32 as i32));
-        assert!(text.contains("0x80070005"), "実際: {text}");
+        assert!(text.contains("0x80070005"), "actual: {text}");
     }
 
-    /// サマリの内訳は**一覧に出る行と同じ基準**で数える（食い違うとどちらが正か決められない）。
+    /// The breakdown of the summary is counted by **the same criterion as the rows shown in the
+    /// list** (if they disagreed, it could not be decided which is correct).
     #[test]
     fn the_summary_counts_match_what_the_list_shows() {
         crate::tests::i18n::init_i18n();
@@ -1398,9 +1469,10 @@ mod tests {
             signed("a.exe", SignatureTrust::Trusted),
             signed("b.exe", SignatureTrust::Revoked),
             signed("c.exe", SignatureTrust::NoSignature),
-            // 拡張子が対象外なので未署名には数えない（行も出ない）。
+            // The extension is out of scope, so it is not counted as unsigned (no row appears
+            // either).
             signed("d.txt", SignatureTrust::NoSignature),
-            // 署名を持てない形式は数えない。
+            // A format that cannot carry a signature is not counted.
             signed("e.jpg", SignatureTrust::NotApplicable),
         ];
         assert_eq!(
@@ -1412,8 +1484,8 @@ mod tests {
             }
         );
 
-        // 要約には 3 つの内訳がすべて出る（`fl!` はメッセージ id にリテラルしか取れないので
-        // 1 つずつ書く）。
+        // All 3 parts of the breakdown appear in the summary (`fl!` only accepts a literal as the
+        // message id, so they are written out one by one).
         let summary = summary_text(&entries, true);
         for fragment in [
             crate::fl!("file-verify-summary-signature-trusted", count = 1),
@@ -1422,12 +1494,13 @@ mod tests {
         ] {
             assert!(
                 summary.contains(fragment.trim()),
-                "{fragment} が要約に無い: {summary}"
+                "{fragment} is not in the summary: {summary}"
             );
         }
     }
 
-    /// 判定が付かなかったものも「要確認」に数える（黙って「有効」側へ寄せない）。
+    /// Those for which no judgment could be made are also counted as "needs review" (they are not
+    /// silently moved to the "valid" side).
     #[test]
     fn undecidable_verdicts_count_as_needing_review() {
         crate::tests::i18n::init_i18n();
@@ -1445,8 +1518,8 @@ mod tests {
         );
     }
 
-    /// **署名を検証していないことは明示する。** 何も書かないと、署名の行が無いことが
-    /// 「署名が無い」と読まれる。
+    /// **The fact that signatures were not verified is stated explicitly.** If nothing were
+    /// written, the absence of signature rows would be read as "there is no signature".
     #[test]
     fn the_summary_says_when_signatures_were_not_checked() {
         crate::tests::i18n::init_i18n();
@@ -1456,13 +1529,13 @@ mod tests {
 
         assert!(
             skipped.contains(crate::fl!("file-verify-summary-signature-skipped").trim()),
-            "実際: {skipped}"
+            "actual: {skipped}"
         );
         assert_ne!(skipped, checked);
     }
 
-    /// 署名を持ちようがないファイルばかりなら、要約に署名の話は出さない
-    /// （「署名 0 個」と書いても伝わる情報が無い）。
+    /// If every file is one that cannot carry a signature, the summary says nothing about
+    /// signatures (writing "0 signatures" would convey no information).
     #[test]
     fn the_summary_stays_quiet_when_nothing_could_be_signed() {
         crate::tests::i18n::init_i18n();
@@ -1473,7 +1546,8 @@ mod tests {
         );
     }
 
-    /// 「すべてコピー」には署名の行も入る（一覧と同じ内容がクリップボードへ行く）。
+    /// "Copy All" also includes the signature rows (the same content as the list goes to the
+    /// clipboard).
     #[test]
     fn copy_all_includes_the_signature_rows() {
         crate::tests::i18n::init_i18n();
@@ -1493,7 +1567,7 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.contains(&crate::fl!("file-verify-item-signer"))),
-            "実際: {lines:?}"
+            "actual: {lines:?}"
         );
     }
 }

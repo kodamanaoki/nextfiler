@@ -1,15 +1,21 @@
-//! テキストの文字コード・改行コード一括変換（#1369）のダイアログ。
+//! The dialog for the batch conversion of the character encoding and line endings of text
+//! (#1369).
 //!
-//! `AnalyzeTextJob` が判定し終えた結果を一覧に出し、変換元の手直し（選択行に対して）・変換先・
-//! 改行・`.bak` を残すかを尋ねる。読み書きはここでは行わない（判定も変換もジョブが裏で行う）。
+//! It lists the results that `AnalyzeTextJob` has finished detecting, and asks for the correction
+//! of the source (for the selected rows), the target, the line endings, and whether to keep a
+//! `.bak`. Reading and writing are not done here (both the detection and the conversion are done
+//! by the job in the background).
 //!
-//! 「状態」列は**見込み**で、確定は変換ジョブが元のバイト列から改めて決める
-//! （`plan_conversion`）。手で変換元を指定した行の BOM と改行は、先頭の [`SAMPLE_BYTES`] だけから
-//! 推すため外れうる——なのでその行の見込みは常に「変換」とし、変換元のある行は「変更なし」の
-//! 見込みでもジョブへ渡して、本当に変更なしかはジョブに決めさせる。
+//! The "Status" column is a **forecast**, and the final decision is made again by the conversion
+//! job from the original bytes (`plan_conversion`). The BOM and the line endings of a row whose
+//! source was specified by hand are inferred only from the head [`SAMPLE_BYTES`], so they can be
+//! wrong — therefore the forecast of such a row is always "Convert", and a row that has a source is
+//! handed to the job even when the forecast is "Unchanged", leaving it to the job to decide
+//! whether it is really unchanged.
 //!
-//! 選んだ設定は保存せず、毎回既定（UTF-8・改行は変更しない・`.bak` を残す）から始まる——
-//! チェックサムの作成（#1391）と同じ判断で、対象ごとに変換先を選び直す操作だから。
+//! The chosen settings are not saved, and every time it starts from the defaults (UTF-8, line
+//! endings kept as is, `.bak` kept) — the same decision as the creation of a checksum file (#1391),
+//! because it is an operation where the target is chosen again for each set of files.
 //!
 //! [`SAMPLE_BYTES`]: crate::application::text_convert::SAMPLE_BYTES
 
@@ -45,34 +51,36 @@ use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// 一覧の 1 行（判定済みの 1 ファイル）。
+/// One row of the list (1 file that has been detected).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextConvertRow {
     pub name: String,
     pub detection: Detection,
-    /// 先頭の生バイト列（「冒頭」列と、手で選んだ変換元での見込みに使う）。
+    /// The raw bytes at the head (used for the "Beginning" column and for the forecast with a
+    /// source chosen by hand).
     pub sample: Vec<u8>,
-    /// 読めなかった行の理由（解決済みの文言）。
+    /// The reason for a row that could not be read (already resolved wording).
     pub unreadable_reason: Option<String>,
 }
 
-/// ダイアログへ渡す判定結果。
+/// The detection results handed to the dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextConvertRequest {
     pub rows: Vec<TextConvertRow>,
 }
 
-/// OK で確定した設定。
+/// The settings confirmed with OK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextConvertChoice {
-    /// 変換へ渡す行（`rows` の添字）と、その行を読む文字コード。対象外の行は含まない。
+    /// The rows handed to the conversion (indexes into `rows`) and the character encoding each is
+    /// read with. Rows that are out of scope are not included.
     pub sources: Vec<(usize, TextEncoding)>,
     pub target: TargetEncoding,
     pub eol: EolTarget,
     pub keep_backup: bool,
 }
 
-/// 行の見込み。
+/// The forecast of a row.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RowStatus {
     Convert,
@@ -80,10 +88,11 @@ pub enum RowStatus {
     Excluded(Exclusion),
 }
 
-/// 行を読む文字コード。`override_` は利用者が選び直した変換元。
+/// The character encoding a row is read with. `override_` is the source the user chose again.
 ///
-/// 中身を読めていない行（バイナリ・上限超え・読めない）は手で指定しても対象に戻さない——
-/// バイナリを「テキストとして読め」と言われて書き換えると壊す。判定不能だけは指定で戻せる。
+/// A row whose contents could not be read (binary, over the limit, unreadable) is not brought back
+/// into scope even if specified by hand — rewriting a binary because it was told "read it as text"
+/// would break it. Only an undetectable one can be brought back by specifying.
 pub fn row_source(row: &TextConvertRow, override_: Option<TextEncoding>) -> Option<TextEncoding> {
     match row.detection.exclusion {
         Some(Exclusion::Binary | Exclusion::TooLarge | Exclusion::Unreadable) => None,
@@ -91,9 +100,10 @@ pub fn row_source(row: &TextConvertRow, override_: Option<TextEncoding>) -> Opti
     }
 }
 
-/// 変換元 `source` で読んだときの「BOM があるか」と改行コード。
+/// Whether there is a BOM, and the line ending, when read with the source `source`.
 ///
-/// 判定どおりならファイル全体から測った判定結果を、手で選び直したなら先頭の生バイト列から推す。
+/// If it is as detected, the detection result measured from the whole file is used; if chosen again
+/// by hand, it is inferred from the raw bytes at the head.
 fn row_shape(row: &TextConvertRow, source: TextEncoding) -> (bool, LineEnding) {
     if row.detection.encoding == Some(source) {
         return (row.detection.bom, row.detection.line_ending);
@@ -110,7 +120,7 @@ fn row_shape(row: &TextConvertRow, source: TextEncoding) -> (bool, LineEnding) {
     )
 }
 
-/// 行の見込み（状態列）。
+/// The forecast of a row (the Status column).
 pub fn row_status(
     row: &TextConvertRow,
     override_: Option<TextEncoding>,
@@ -120,9 +130,11 @@ pub fn row_status(
     let Some(source) = row_source(row, override_) else {
         return RowStatus::Excluded(row.detection.exclusion.unwrap_or(Exclusion::Undetectable));
     };
-    // 判定と違う変換元を手で選んだ行は、BOM と改行を先頭の生バイト列からしか推せない。
-    // 先頭だけ見て「変更なし」と見込むと、後ろに違う改行があっても OK を押せなくなる
-    // （その行しか無いとき）ので、見込みは「変換」に倒し、本当に変更なしかはジョブが決める。
+    // For a row whose source was chosen by hand to differ from the detection, the BOM and the line
+    // endings can only be inferred from the raw bytes at the head. Forecasting "Unchanged" from
+    // the head alone would make it impossible to press OK even when different line endings follow
+    // later (when that is the only row), so the forecast falls to "Convert" and the job decides
+    // whether it is really unchanged.
     if row.detection.encoding != Some(source) {
         return RowStatus::Convert;
     }
@@ -134,7 +146,8 @@ pub fn row_status(
     }
 }
 
-/// 確定値を組む。変換の見込みが 1 行も無ければ `None`（OK を押させない）。
+/// Builds the confirmed value. `None` if there is not a single row forecast to be converted (so OK
+/// cannot be pressed).
 pub fn build_choice(
     rows: &[TextConvertRow],
     overrides: &[Option<TextEncoding>],
@@ -161,7 +174,7 @@ pub fn build_choice(
     })
 }
 
-/// 見込みの件数（変換・変更なし・対象外）。
+/// The counts of the forecast (Convert, Unchanged, Skipped).
 pub fn status_counts(
     rows: &[TextConvertRow],
     overrides: &[Option<TextEncoding>],
@@ -221,7 +234,7 @@ fn status_text(row: &TextConvertRow, status: RowStatus) -> String {
     }
 }
 
-/// 変換元コンボの並び。先頭（添字 0）は「判定どおり」。
+/// The order of the source combo box. The first (index 0) is "As detected".
 fn source_candidates() -> &'static [TextEncoding] {
     TextEncoding::MENU_CANDIDATES
 }
@@ -236,18 +249,18 @@ const ID_EOL_COMBO: i32 = 107;
 const ID_KEEP_BACKUP: i32 = 108;
 const ID_SUMMARY: i32 = 109;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 const BST_CHECKED: usize = 1;
 
-// 列（[`fill_list`](DialogState::fill_list) の並び）。
+// The columns (the order of [`fill_list`](DialogState::fill_list)).
 const COL_NAME: i32 = 0;
 const COL_ENCODING: i32 = 1;
 const COL_EOL: i32 = 2;
 const COL_SAMPLE: i32 = 3;
 const COL_STATUS: i32 = 4;
 
-// レイアウト（96 DPI 基準）。
+// Layout (relative to 96 DPI).
 const DIALOG_WIDTH: i32 = 760;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
@@ -255,7 +268,8 @@ const ROW_H: i32 = 22;
 const COMBO_DROPPED_H: i32 = 300;
 const LIST_Y: i32 = 12;
 const LIST_H: i32 = 240;
-/// ファイル列以外の列幅（文字コード・改行・冒頭・状態）。ファイル列は残り。
+/// The widths of the columns other than the File column (Encoding, Line endings, Beginning,
+/// Status). The File column gets the rest.
 const FIXED_COLUMN_WIDTHS: [i32; 4] = [130, 64, 220, 170];
 const LABEL_W: i32 = 150;
 const SOURCE_Y: i32 = LIST_Y + LIST_H + 12;
@@ -303,17 +317,17 @@ fn add_string(combo: HWND, text: &str) {
     }
 }
 
-/// コンボの選択位置。未選択は `None`。
+/// The selected position of a combo box. `None` if nothing is selected.
 fn combo_index(window: HWND, ctrl_id: i32) -> Option<usize> {
     let combo = control(window, ctrl_id)?;
     let index = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
     usize::try_from(index).ok()
 }
 
-/// コンボの選択を置く。`None` は未選択（空欄）。
+/// Sets the selection of a combo box. `None` means nothing selected (blank).
 fn set_combo_index(window: HWND, ctrl_id: i32, index: Option<usize>) {
     if let Some(combo) = control(window, ctrl_id) {
-        let value = index.unwrap_or(usize::MAX); // usize::MAX = (WPARAM)-1 で未選択
+        let value = index.unwrap_or(usize::MAX); // usize::MAX = (WPARAM)-1 means nothing selected
         unsafe {
             let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(value)), None);
         }
@@ -328,7 +342,7 @@ fn is_checked(window: HWND, ctrl_id: i32) -> bool {
 
 struct DialogState {
     rows: Vec<TextConvertRow>,
-    /// 行ごとに利用者が選び直した変換元（`None` は判定どおり）。
+    /// The source the user chose again for each row (`None` means as detected).
     overrides: Vec<Option<TextEncoding>>,
     result: Option<TextConvertChoice>,
     h_font: HFONT,
@@ -374,7 +388,8 @@ impl DialogState {
                     (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
                 )),
             );
-            // ファイル列は残り幅。縦スクロールバーが出ても横スクロールにならないよう、その幅を引く。
+            // The File column gets the remaining width. Subtract the width of the vertical scroll
+            // bar so that a horizontal scroll does not appear even when it shows.
             let scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
             let fixed: i32 = FIXED_COLUMN_WIDTHS.iter().map(|w| s(*w, dpi)).sum();
             let name_w = s(CONTENT_W, dpi) - fixed - scrollbar - s(4, dpi);
@@ -591,7 +606,8 @@ impl DialogState {
         self.refresh_rows(window, 0..self.rows.len());
     }
 
-    /// 指定した行の、変換元・変換先・改行で変わる列を書き直す。
+    /// Rewrites, for the given rows, the columns that change with the source, the target and the
+    /// line endings.
     fn refresh_rows(&self, window: HWND, indices: impl IntoIterator<Item = usize>) {
         let Some(lv) = control(window, ID_LISTVIEW) else {
             return;
@@ -617,7 +633,7 @@ impl DialogState {
         }
     }
 
-    /// 要約と OK の有効・無効を今の設定に合わせる。
+    /// Matches the summary and the enabled/disabled state of OK to the current settings.
     fn refresh_summary(&self, window: HWND) {
         let (convert, unchanged, excluded) = status_counts(
             &self.rows,
@@ -635,7 +651,8 @@ impl DialogState {
                 excluded = excluded
             ),
         );
-        // 変換の見込みが無いのに押せる OK は、押しても何も起きないボタンになる。
+        // An OK that can be pressed with no row forecast to be converted becomes a button that does
+        // nothing when pressed.
         set_enabled(window, ID_OK, convert > 0);
     }
 
@@ -663,8 +680,9 @@ impl DialogState {
         out
     }
 
-    /// 選択に合わせて変換元コンボを置く。選んだ行の指定が揃っていればそれ、揃わなければ空欄。
-    /// 手で直せる行（中身を読めた行）が選ばれていなければ淡色にする。
+    /// Sets the source combo box to match the selection. If the specifications of the selected rows
+    /// agree, that one; otherwise blank. If no row that can be corrected by hand (a row whose
+    /// contents could be read) is selected, it is dimmed.
     fn sync_source_combo(&self, window: HWND) {
         let selected = Self::selected_indices(window);
         let editable = selected.iter().any(|&i| {
@@ -690,7 +708,7 @@ impl DialogState {
         set_combo_index(window, ID_SOURCE_COMBO, index);
     }
 
-    /// 変換元コンボで選んだ値を選択行へ当てる。
+    /// Applies the value chosen in the source combo box to the selected rows.
     fn apply_source(&mut self, window: HWND) {
         let Some(index) = combo_index(window, ID_SOURCE_COMBO) else {
             return;
@@ -765,7 +783,8 @@ impl DialogHandler for DialogState {
         _wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        // ListView の選択変更は WM_COMMAND に来ない（`duplicate_dialog` と同じ）。
+        // A selection change of the ListView does not arrive as WM_COMMAND (the same as
+        // `duplicate_dialog`).
         if message == WM_NOTIFY {
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize && header.code == LVN_ITEMCHANGED {
@@ -789,7 +808,8 @@ impl TextConvertDialog {
         Self { parent }
     }
 
-    /// 判定結果を見せて変換の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Shows the detection results and asks for the conversion settings. `None` means abort
+    /// (cancel or close).
     pub fn show(&self, request: &TextConvertRequest, h_font: HFONT) -> Option<TextConvertChoice> {
         let dpi = unsafe {
             let d = GetDpiForWindow(self.parent);
@@ -891,7 +911,7 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 手で指定した変換元でバイナリを対象に戻す。
+    /// Fails when: a binary is brought back into scope by a source specified by hand.
     #[test]
     fn override_cannot_revive_binary_but_revives_undetectable() {
         let binary = row(&[b'a', 0, b'b']);
@@ -907,8 +927,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 手で選んだ変換元の行を先頭の生バイト列だけで「変更なし」と見込み、その行しか
-    /// 無いときに OK を押せなくする（先頭 4KiB の後ろに違う改行があっても変換できない）。
+    /// Fails when: a row whose source was chosen by hand is forecast as "Unchanged" from the raw
+    /// bytes at the head alone, and OK cannot be pressed when that is the only row (it cannot be
+    /// converted even if different line endings follow after the first 4KiB).
     #[test]
     fn overridden_row_is_always_expected_to_convert() {
         let undetectable = row(&[b'a', 0xFD, b'\n']);
@@ -939,7 +960,7 @@ mod tests {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(b"a\r\n");
         let r = row(&bytes);
-        // 判定どおり（UTF-8 BOM・CRLF）なら UTF-8 (BOM) へは変更なし。
+        // If it is as detected (UTF-8 BOM, CRLF), converting to UTF-8 (BOM) is unchanged.
         assert_eq!(
             row_status(&r, None, TargetEncoding::Utf8Bom, EolTarget::Keep),
             RowStatus::Unchanged
@@ -970,7 +991,7 @@ mod tests {
                 keep_backup: true,
             })
         );
-        // 変換の見込みが無ければ確定しない。
+        // Without a row forecast to be converted, it does not confirm.
         let only_utf8 = vec![row("utf8".as_bytes())];
         assert_eq!(
             build_choice(
