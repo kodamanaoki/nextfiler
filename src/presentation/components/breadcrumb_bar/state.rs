@@ -5,77 +5,85 @@ use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-/// クリック位置が帯のどこに当たったか。
+/// Where in the bar a click landed.
 ///
-/// シェブロンと真の空白を区別する。両者を混ぜると、シェブロン上のクリックが空白扱いになり
-/// 編集モードへ入ってしまう（編集の入口は「空白部クリック」、シェブロンはフライアウト）。
+/// Distinguishes a chevron from true blank space. If the two were mixed, a click on a chevron
+/// would be treated as blank and enter edit mode (the entry to editing is "a click on blank
+/// space", while a chevron opens a flyout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HitZone {
-    /// セグメントのラベル/バックプレート上。値は `segments` の絶対インデックス。
+    /// On a segment's label / backplate. The value is the absolute index into `segments`.
     Segment(usize),
-    /// セグメント直後のシェブロン上。値は**そのシェブロンが子を出すセグメント**の絶対
-    /// インデックス（#825）。末尾セグメントのシェブロンはカレント配下の子を出す。
+    /// On the chevron right after a segment. The value is the absolute index of **the segment
+    /// whose children that chevron lists** (#825). The chevron of the last segment lists the
+    /// children under the current location.
     Chevron(usize),
-    /// 幅不足で省略した祖先を示す「…」の上（#825）。省略された祖先へ直接移動できる。
+    /// On the "…" that stands for ancestors omitted for lack of width (#825). The omitted
+    /// ancestors can be navigated to directly.
     Overflow,
-    /// どのセグメントにもシェブロンにも当たらない空白。
+    /// Blank space that hits neither a segment nor a chevron.
     Blank,
 }
 
-/// 画面に置かれたセグメント 1 つ分の矩形。
+/// The rectangles of one segment placed on screen.
 ///
-/// 幅が足りないときは先頭側のセグメントが省略されるため、`segments` と 1:1 では
-/// **ない**。どのセグメントを指すかは [`SegmentLayout::index`] が持つ。
+/// When the width is short, segments on the leading side are omitted, so this is **not** 1:1 with
+/// `segments`. [`SegmentLayout::index`] holds which segment it points at.
 pub(crate) struct SegmentLayout {
-    /// [`BreadcrumbState::segments`] における絶対インデックス。
+    /// The absolute index in [`BreadcrumbState::segments`].
     pub index: usize,
-    /// クリック判定と hover バックプレートの矩形。
+    /// The rectangle of the click test and of the hover backplate.
     pub segment_rect: RECT,
-    /// ラベル描画矩形（左右パディングを除いた内側）。
+    /// The label drawing rectangle (the inside, without the left and right padding).
     pub text_rect: RECT,
-    /// 直後のシェブロン矩形。**末尾セグメントにも置く**（カレント配下の子を出す, #825）。
-    /// 帯の右端で幅が残らず潰れた場合だけ `None`（描画もヒットテストもしない）。
+    /// The chevron rectangle right after it. **Also placed for the last segment** (it lists the
+    /// children under the current location, #825). `None` only when no width is left at the right
+    /// edge of the bar and it collapsed (neither drawn nor hit-tested).
     pub chevron_rect: Option<RECT>,
 }
 
 pub(crate) struct BreadcrumbState {
-    /// 最上位の祖先が先頭・カレントが末尾。
+    /// The topmost ancestor comes first and the current location last.
     pub segments: Vec<BreadcrumbSegment>,
     pub layouts: Vec<SegmentLayout>,
-    /// 幅不足で先頭側を省略したときの「…」の矩形。省略していなければ `None`。
-    /// クリックで省略された祖先のフライアウトを出す（#825）。
+    /// The rectangle of the "…" when leading segments were omitted for lack of width. `None` when
+    /// nothing was omitted. Clicking it shows the flyout of the omitted ancestors (#825).
     pub overflow_rect: Option<RECT>,
-    /// hover 中の位置（バックプレートを描く対象）と、そこへ出入りするフェード（#682）。
-    /// 空白上では `None`。
+    /// The hovered position (the target the backplate is drawn for) and the fade in and out of it
+    /// (#682). `None` over blank space.
     pub hover: WindowHoverFade<HitZone>,
-    /// 帯全体への hover（#2609）。入力欄の島の面を変えるフェード。位置に依らず、カーソルが
-    /// 帯の上にあるあいだ `Some(())`。セグメントの [`Self::hover`] とはタイマーを分ける。
+    /// Hover over the whole bar (#2609). A fade that changes the surface of the input field's
+    /// island. Regardless of position, `Some(())` while the cursor is over the bar. Its timer is
+    /// separate from that of the segments' [`Self::hover`].
     pub field_hover: WindowHoverFade<()>,
-    /// 子一覧の取得を待っているシェブロン（#825）。値はセグメントの絶対インデックス。
-    /// 押下状態のまま描いて「読み込み中」を示す（UI スレッドは止めない）。
+    /// The chevron waiting for its list of children to be fetched (#825). The value is the
+    /// segment's absolute index. It is drawn in the pressed state to show "Loading" (the UI thread
+    /// is not blocked).
     pub pending_chevron: Option<usize>,
-    /// 押下が始まった位置。`None` はボタンが押されていない状態で、
-    /// `Some(HitZone::Blank)`（空白で押した）とは区別する。
+    /// The position where a press began. `None` means no button is pressed, which is distinct from
+    /// `Some(HitZone::Blank)` (pressed on blank space).
     pub pressed: Option<HitZone>,
-    /// 右ボタンの押下が始まった位置（#1714）。左の [`Self::pressed`] とは**別に持つ**。
-    /// 1 つに混ぜると、左で押して右で離した（またはその逆）ときに押下と離上のゾーンが
-    /// 一致してしまい、押していないボタンの動作が走る。
+    /// The position where a right-button press began (#1714). It is held **separately** from the
+    /// left [`Self::pressed`]. If the two were merged, pressing with the left and releasing with
+    /// the right (or the reverse) would make the press and release zones match, and the action of
+    /// a button that was not pressed would run.
     pub right_pressed: Option<HitZone>,
     pub font: HFONT,
     pub dpi: u32,
     pub colors: BreadcrumbColors,
     pub tracking_mouse: bool,
-    /// 直近のクライアント幅。レイアウト計算に使う。
+    /// The most recent client width. Used by the layout computation.
     pub client_width: i32,
-    /// 直近のレイアウト計算で使った帯の高さ（#2609）。セグメントの矩形は島の枠の内側へ縦に
-    /// 縮めてあるため、クリック判定の縦はこちら（帯全体）で見る。
+    /// The bar height used by the most recent layout computation (#2609). The segment rectangles
+    /// are shrunk vertically to sit inside the island's frame, so the vertical extent of the click
+    /// test uses this (the whole bar).
     pub client_height: i32,
-    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき背景を塗らずグラスを残し、
-    /// テキストをアルファ付き（`DrawThemeTextEx`）で描く。false（非対応 OS）では従来どおり
-    /// 不透明背景＋通常テキスト。
+    /// Whether Mica is extended into the header band (#822). When true, the background is not
+    /// painted so the glass shows through, and the text is drawn with alpha (`DrawThemeTextEx`).
+    /// When false (an unsupported OS), it is an opaque background plus ordinary text as before.
     pub mica_active: bool,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
-    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    /// The state when a WinEvent was last sent to assistive technology (#1222).
+    /// Only [`accessible::notify_changes`](super::accessible::notify_changes) reads and writes it.
     pub last_a11y: BarSignature,
 }
 

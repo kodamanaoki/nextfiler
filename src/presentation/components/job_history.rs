@@ -1,32 +1,36 @@
-//! 完了ジョブのセッション内履歴（#2020）。
+//! The in-session history of completed jobs (#2020).
 //!
-//! 進捗ダイアログは完了とともに閉じ、`JobManager` の registry も通知の**前**にエントリを
-//! 削除する（#450。実行中追跡専用で終了状態は保持しない設計）ため、完了したジョブの結果を
-//! 後から見返す手段が無かった。ここは通知履歴（`notification_history`）と同じ形の、UI 側
-//! （[`UIState`](crate::presentation::windows::window_state::state::UIState)）が持つ別のリング
-//! バッファで、完了通知の合流点（`FileOperationController::handle_file_op_complete`）が
-//! 1 件ずつ積む。
+//! The progress dialog closes on completion, and the `JobManager` registry also removes the entry
+//! **before** the notification (#450; the design is that it tracks only running jobs and keeps
+//! no finished state), so there was no way to look back at the result of a completed job. This
+//! is a separate ring buffer, in the same shape as the notification history
+//! (`notification_history`), owned by the UI side
+//! ([`UIState`](crate::presentation::windows::window_state::state::UIState)), and the merge
+//! point of completion notifications (`FileOperationController::handle_file_op_complete`) stacks
+//! entries into it one at a time.
 //!
-//! # registry へ完了状態を戻さない
+//! # The registry does not get the finished state back
 //!
-//! `JobManager` / `job_manager.rs` は触らない。#450 が registry を実行中専用に保った意図
-//! （完了通知を観測した時点で `job_status` が確実に `None` を返す）を壊さないため、履歴は
-//! 完全に UI 側の記録として持つ。
+//! `JobManager` / `job_manager.rs` are not touched. To avoid breaking the intent with which #450
+//! kept the registry for running jobs only (at the moment a completion notification is observed,
+//! `job_status` reliably returns `None`), the history is held entirely as a record on the UI
+//! side.
 //!
-//! # 器はジョブ一覧の下段
+//! # The container is the lower part of the job list
 //!
-//! 見せる口は [`job_list_dialog`](crate::presentation::dialogs::job_list_dialog) の
-//! 「完了」の区画で、行は 400ms のタイマーで実行中・待機中の行と一緒に組み直される。ここは
-//! [`JobHistory`] とその行組み立て（[`history_rows`]）・詳細文の組み立て
-//! （[`detail_text`]）までを純粋な部分として押さえる（`transfer_report_controller` /
-//! `job_list` と同じ形）。
+//! The place that shows it is the "Completed jobs" section of
+//! [`job_list_dialog`](crate::presentation::dialogs::job_list_dialog), and its rows are rebuilt
+//! by the 400ms timer together with the rows of running and waiting jobs. This module holds only
+//! the pure parts: [`JobHistory`], its row building ([`history_rows`]) and the building of the
+//! detail text ([`detail_text`]) (the same shape as `transfer_report_controller` / `job_list`).
 //!
-//! # 通知履歴（#1411）との関係
+//! # Relation to the notification history (#1411)
 //!
-//! 失敗したジョブは通知履歴にも載りうる（トーストへ流れる深刻度のとき）が、**両方に載せた
-//! まま**にする。あちらは「消えたトーストの控え」で `JobId` も対象も持たず、こちらは
-//! 「何を対象にした操作がどう終わったか」の記録で、成功と中止も載る。目的が違うので
-//! 片方へ寄せない。
+//! A failed job may also get into the notification history (when its severity flows to a toast),
+//! but **it stays in both**. The latter is "a note of the toasts that went away" and has neither
+//! a `JobId` nor a target; the former is the record of "how an operation on what ended", and
+//! also holds successes and cancellations. The purposes differ, so neither is folded into the
+//! other.
 
 use std::collections::VecDeque;
 
@@ -37,53 +41,58 @@ use crate::domain::error::AppError;
 use crate::domain::suspicious_name::display_safe;
 use crate::presentation::windows::window_state::transfer_report_controller::ReportRow;
 
-/// 保持する完了ジョブの上限件数。
+/// The maximum number of completed jobs kept.
 ///
-/// 通知履歴（50 件）の倍にしてある。新規フォルダー作成・単体リネームのような小さな操作も
-/// 1 件ずつ履歴に載るため、通知よりも積み方が速い。
+/// Twice the notification history (50). Small operations such as creating a new folder or a
+/// single rename also get into the history one entry each, so it fills faster than notifications.
 pub const JOB_HISTORY_CAPACITY: usize = 100;
 
-/// 一覧に出す時刻の書式。通知履歴と同じ——セッションは日をまたぎうるので秒まで出す。
+/// The format of the time shown in the list. Same as the notification history — a session can
+/// span days, so it goes down to the seconds.
 const TIME_FORMAT: &str = "%Y/%m/%d %H:%M:%S";
 
-/// 詳細に並べる「運ばれなかった項目」の上限。これを超えた分は個別に並べず、件数だけ添える。
+/// The cap on the "items not carried" listed in the details. Beyond it, items are not listed
+/// individually; only the count is appended.
 pub const MAX_DETAIL_ITEMS: usize = 200;
 
-/// 完了したジョブの結末。
+/// The outcome of a completed job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobOutcome {
-    /// 成功し、報告することも無かった。
+    /// It succeeded, and there was nothing to report either.
     Succeeded,
-    /// 成功はしたが、運ばれなかった項目がある（転送の部分成功）。
+    /// It succeeded, but some items were not carried (a partial success of a transfer).
     Incomplete,
-    /// 失敗して終わった。
+    /// It ended in failure.
     Failed,
-    /// 利用者または方針により中止された。
+    /// It was canceled by the user or by policy.
     Cancelled,
 }
 
-/// 完了ジョブ 1 件。
+/// One completed job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletedJob {
-    /// 中止の宛先だった `JobId`。もう中止できないが、同一性の識別子として持つ。
+    /// The `JobId` that was the target of cancellation. It can no longer be canceled, but it is
+    /// kept as an identity.
     pub id: JobId,
-    /// 種別（「コピー」など）。**記録時のロケールで凍る**——通知履歴と同じ扱い。
+    /// The kind (such as "Copy"). **Frozen in the locale at the time of recording** — handled
+    /// the same as the notification history.
     pub operation: String,
-    /// 対象の要約。持たない操作では空。
+    /// A summary of the target. Empty for an operation that has none.
     pub target: String,
     pub outcome: JobOutcome,
-    /// エラー本文＋運ばれなかった項目の一覧。無ければ空。
+    /// The error text plus the list of items not carried. Empty if there is none.
     pub detail: String,
-    /// 完了時刻。
+    /// The completion time.
     pub at: DateTime<Local>,
 }
 
-/// 直近 [`JOB_HISTORY_CAPACITY`] 件の完了ジョブを保持するリングバッファ。
+/// A ring buffer that keeps the latest [`JOB_HISTORY_CAPACITY`] completed jobs.
 ///
-/// 永続化はしない（セッション内のみ）。
+/// Not persisted (within the session only).
 #[derive(Default)]
 pub struct JobHistory {
-    /// 古い順。上限を超えたら先頭（最古）から落とす。
+    /// Oldest first. When the capacity is exceeded, entries are dropped from the front (the
+    /// oldest).
     entries: VecDeque<CompletedJob>,
 }
 
@@ -92,17 +101,18 @@ impl JobHistory {
         Self::default()
     }
 
-    /// 完了したジョブを記録する。
+    /// Records a completed job.
     pub fn push(&mut self, record: CompletedJob) {
-        // 上限に達していたら最古から落とす。`while` なのは上限を下げる改修が入っても
-        // 溢れたぶんを 1 回で吐けるようにするため（`notification_history` と同じ理由）。
+        // When the capacity is reached, drop from the oldest. It is a `while` so that even if a
+        // change lowers the capacity, the overflow is drained in one go (the same reason as
+        // `notification_history`).
         while self.entries.len() >= JOB_HISTORY_CAPACITY {
             self.entries.pop_front();
         }
         self.entries.push_back(record);
     }
 
-    /// 新しい順に走査する（一覧の並び順）。
+    /// Iterates newest first (the order of the list).
     pub fn newest_first(&self) -> impl DoubleEndedIterator<Item = &CompletedJob> {
         self.entries.iter().rev()
     }
@@ -116,8 +126,9 @@ impl JobHistory {
     }
 }
 
-/// 結末の表示名。i18n の解決は呼び出し側で済ませてここへ渡す
-/// （`transfer_report_controller::ReportLabels` / `notification_history::KindLabels` と同じ形）。
+/// The display names of the outcomes. The caller resolves the i18n and passes the result here
+/// (the same shape as `transfer_report_controller::ReportLabels` /
+/// `notification_history::KindLabels`).
 pub struct OutcomeLabels<'a> {
     pub succeeded: &'a str,
     pub incomplete: &'a str,
@@ -126,7 +137,7 @@ pub struct OutcomeLabels<'a> {
 }
 
 impl OutcomeLabels<'_> {
-    /// 結末に対応する表示名。
+    /// The display name for an outcome.
     pub fn of(&self, outcome: JobOutcome) -> &str {
         match outcome {
             JobOutcome::Succeeded => self.succeeded,
@@ -137,10 +148,10 @@ impl OutcomeLabels<'_> {
     }
 }
 
-/// 一覧の 1 行。
+/// One row of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletedRow {
-    /// 詳細を開く・元の識別に使う宛先。
+    /// The target used to open the details and to identify the original.
     pub id: JobId,
     pub operation: String,
     pub target: String,
@@ -149,10 +160,11 @@ pub struct CompletedRow {
     pub detail: String,
 }
 
-/// 一覧の行を**新しい順**に組む。
+/// Builds the rows of the list **newest first**.
 ///
-/// Win32 のコントロールを作らずに並びと書式を単体テストで押さえられるよう、ダイアログ本体
-/// から切り離した純粋関数にしてある（`notification_history::history_rows` と同じ形）。
+/// It is a pure function separated from the dialog body so that the order and the format can be
+/// pinned in unit tests without creating Win32 controls (the same shape as
+/// `notification_history::history_rows`).
 pub fn history_rows(history: &JobHistory, labels: &OutcomeLabels<'_>) -> Vec<CompletedRow> {
     history
         .newest_first()
@@ -167,16 +179,16 @@ pub fn history_rows(history: &JobHistory, labels: &OutcomeLabels<'_>) -> Vec<Com
         .collect()
 }
 
-/// ジョブの結果と報告の有無から結末を導く。
+/// Derives the outcome from the job's result and whether there is a report.
 ///
-/// - `Ok` かつ報告なし → [`JobOutcome::Succeeded`]
-/// - `Ok` かつ報告あり（運ばれなかった項目がある） → [`JobOutcome::Incomplete`]
+/// - `Ok` with no report → [`JobOutcome::Succeeded`]
+/// - `Ok` with a report (there are items not carried) → [`JobOutcome::Incomplete`]
 /// - `Err(AppError::OperationCancelled)` → [`JobOutcome::Cancelled`]
-/// - それ以外の `Err` → [`JobOutcome::Failed`]
+/// - any other `Err` → [`JobOutcome::Failed`]
 ///
-/// 引数が `Result<(), &AppError>` なのは、呼び出し側が**ジョブの結果とは別の失敗**
-/// （`APPLY_VIEW_PROPS` の保存失敗）を差し替えて渡せるようにするため。`AppError` は
-/// `Clone` でない（`Io` を含む）ので所有値では組めない。
+/// The argument is `Result<(), &AppError>` so that the caller can substitute a **failure other
+/// than the job's result** (the save failure of `APPLY_VIEW_PROPS`) and pass it in. `AppError` is
+/// not `Clone` (it contains `Io`), so it cannot be built from an owned value.
 pub fn outcome_of(result: Result<(), &AppError>, has_report: bool) -> JobOutcome {
     match result {
         Ok(()) if has_report => JobOutcome::Incomplete,
@@ -186,27 +198,31 @@ pub fn outcome_of(result: Result<(), &AppError>, has_report: bool) -> JobOutcome
     }
 }
 
-/// 詳細本文を組む純関数。
+/// A pure function that builds the body of the details.
 ///
-/// - `error` があれば 1 行目に本文をそのまま置く。
-/// - `items` があれば（`error` があれば間に空行を挟んで）`heading` の行を置き、続けて
-///   1 項目 1 行 `"{name}: {reason}"` を並べる。`detail`（[`ReportRow::detail`]）が非空なら
-///   `" ({detail})"` を行末に足す。**出所（[`ReportRow::location`]）が非空なら名前の直後に
-///   `" [{location}]"` を挟む**——同名の葉が複数並びうるので、名前だけではどれのことか
-///   決まらない（転送レポートダイアログが「出所」の列を持つのと同じ理由。ここは一覧を閉じた
-///   後に見返す場所なので、落とすとその区別が二度と付かない）。フラット id 系の FS では
-///   `location` が空（`location_of` の規約）なので、そのときは名前だけになる。
-/// - `items` が [`MAX_DETAIL_ITEMS`] を超える場合、超えた分は個別に並べず、最後に
-///   `more_label(残り件数)` を 1 行足す。
-/// - 行区切りは `"\r\n"`（Win32 の EDIT コントロールへそのまま流すため）。
-/// - `error` も `items` も無ければ空文字。
-/// - **名前と出所は [`display_safe`] を通す**（#1987）。`UnfinishedItem::name` はクラウド由来を
-///   含む未加工の表示名で、`U+202E` などの双方向制御文字を含みうる。そのまま EDIT へ流すと
-///   `photo<U+202E>gnp.exe` が拡張子と後続の理由まで逆順に見え、**エラーを確かめる画面で
-///   項目を偽装できる**。理由と詳細は自前の文言なので通さない。
+/// - If there is an `error`, its text is placed as is on the first line.
+/// - If there are `items`, the `heading` line is placed (with a blank line in between if there is
+///   an `error`), followed by one line per item, `"{name}: {reason}"`. If `detail`
+///   ([`ReportRow::detail`]) is non-empty, `" ({detail})"` is appended to the end of the line.
+///   **If the source ([`ReportRow::location`]) is non-empty, `" [{location}]"` is inserted right
+///   after the name** — several leaves with the same name can line up, so the name alone does
+///   not say which one is meant (the same reason the transfer report dialog has a "Location"
+///   column; this is a place to look back at after the list is closed, so if it were dropped
+///   the distinction could never be made again). On file systems with flat IDs `location` is
+///   empty (the convention of `location_of`), so only the name appears then.
+/// - If `items` exceeds [`MAX_DETAIL_ITEMS`], the excess is not listed individually, and one
+///   line, `more_label(remaining count)`, is added at the end.
+/// - The line separator is `"\r\n"` (to feed it as is to a Win32 EDIT control).
+/// - If there is neither `error` nor `items`, the result is an empty string.
+/// - **Names and sources are passed through [`display_safe`]** (#1987). `UnfinishedItem::name`
+///   is a raw display name, including ones from the cloud, and may contain bidirectional control
+///   characters such as `U+202E`. Fed to the EDIT as is, `photo<U+202E>gnp.exe` makes even the
+///   extension and the following reason look reversed, and **an item can be forged on the screen
+///   meant for checking errors**. The reason and the detail are our own text, so they are not
+///   passed through.
 ///
-/// **i18n はこの関数の中で `fl!` を引かない**（呼び出し側が解決済みの文字列・閉包で渡す。
-/// `report_rows` / `job_rows` と同じ理由。#1663）。
+/// **`fl!` is not looked up inside this function** (the caller passes resolved strings or
+/// closures; the same reason as `report_rows` / `job_rows`; #1663).
 pub fn detail_text(
     error: Option<&str>,
     items: &[ReportRow],
@@ -250,12 +266,13 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// テスト用の固定時刻。`Local::now()` を使うと書式の検査が実行時刻に依存する。
+    /// A fixed time for tests. With `Local::now()` the format check would depend on the time of
+    /// the run.
     fn at(second: u32) -> DateTime<Local> {
         Local
             .with_ymd_and_hms(2026, 9, 12, 10, 30, second)
             .single()
-            .expect("固定の日時がローカル時間で一意に決まらない")
+            .expect("the fixed date and time are not unique in local time")
     }
 
     fn labels() -> OutcomeLabels<'static> {
@@ -278,7 +295,7 @@ mod tests {
         }
     }
 
-    /// 上限までは 1 件も落とさない。
+    /// Nothing is dropped up to the capacity.
     #[test]
     fn it_keeps_every_entry_up_to_the_capacity() {
         let mut history = JobHistory::new();
@@ -287,11 +304,11 @@ mod tests {
         }
         assert_eq!(history.len(), JOB_HISTORY_CAPACITY);
         let rows = history_rows(&history, &labels());
-        // 最古（"0"）がまだ居る＝上限ちょうどでは落とさない。
+        // The oldest ("0") is still there = nothing is dropped at exactly the capacity.
         assert_eq!(rows.last().map(|r| r.operation.as_str()), Some("0"));
     }
 
-    /// 上限を超えたら**最古から**落ちる。件数は増えない。
+    /// Once the capacity is exceeded, entries drop **from the oldest**. The count does not grow.
     #[test]
     fn it_drops_the_oldest_entry_once_the_capacity_is_exceeded() {
         let mut history = JobHistory::new();
@@ -305,15 +322,15 @@ mod tests {
             .collect();
         assert!(
             !operations.contains(&"0".to_string()),
-            "最古の 1 件が落ちていない: {operations:?}"
+            "the oldest entry was not dropped: {operations:?}"
         );
         assert!(
             operations.contains(&JOB_HISTORY_CAPACITY.to_string()),
-            "最新の 1 件が入っていない: {operations:?}"
+            "the newest entry is missing: {operations:?}"
         );
     }
 
-    /// 一覧は新しい順。
+    /// The list is newest first.
     #[test]
     fn rows_are_listed_newest_first() {
         let mut history = JobHistory::new();
@@ -326,7 +343,7 @@ mod tests {
         assert_eq!(operations, vec!["3 番目", "2 番目", "1 番目"]);
     }
 
-    /// 結果と報告の有無から 4 通りの結末が導ける。
+    /// Four outcomes can be derived from the result and the presence of a report.
     #[test]
     fn outcome_is_derived_from_the_result_and_the_report() {
         assert_eq!(outcome_of(Ok(()), false), JobOutcome::Succeeded);
@@ -357,7 +374,8 @@ mod tests {
         }
     }
 
-    /// エラー本文が 1 行目、続けて見出しと項目行。`detail` が非空の項目だけ `(...)` を足す。
+    /// The error text is the first line, followed by the heading and the item lines. Only an item
+    /// whose `detail` is non-empty gets `(...)` appended.
     #[test]
     fn detail_text_keeps_the_error_body_and_lists_the_unfinished_items() {
         let items = vec![
@@ -379,13 +397,14 @@ mod tests {
         assert_eq!(lines.len(), 5);
     }
 
-    /// **同名の葉は出所で見分けられること。**
+    /// **Leaves with the same name can be told apart by their source.**
     ///
-    /// `D:\A\report.txt` と `D:\B\report.txt` が両方失敗したとき、名前だけを並べると
-    /// `report.txt: 失敗` が 2 行並ぶだけで、どちらがどのフォルダーの項目か分からない。
-    /// 転送レポートダイアログは「出所」の列で区別できるが、あちらはモーダルで閉じたら消える
-    /// ——見返す場所であるここで落とすと、その区別は二度と付かない。出所が空（フラット id
-    /// 系）の項目は名前だけになる。
+    /// When both `D:\A\report.txt` and `D:\B\report.txt` fail, listing only the names gives two
+    /// lines of `report.txt: 失敗` (`report.txt: Failed`), and it cannot be told which item is
+    /// in which folder. The transfer report dialog can tell them apart with its "Location"
+    /// column, but that one is modal and disappears when closed — if it were dropped here, the
+    /// place to look back at, the distinction could never be made again. An item whose source is
+    /// empty (flat IDs) gets only the name.
     #[test]
     fn detail_text_tells_same_named_items_apart_by_their_location() {
         let items = vec![
@@ -400,33 +419,38 @@ mod tests {
         assert_eq!(lines[3], "report.txt: スキップ");
     }
 
-    /// **名前と出所の双方向制御文字は開いて出す。**
+    /// **Bidirectional control characters in names and sources are neutralized when shown.**
     ///
-    /// `photo<U+202E>gnp.exe` をそのまま EDIT へ流すと、後続の理由まで逆順に見えて
-    /// 「exe を png に見せる」偽装が、エラーを確かめる画面で成立する（#1987 と同じ型）。
-    /// `display_safe` は制御文字を可視の置き換えにするので、出力に `U+202E` が残らず、
-    /// 元の名前の綴りは残ることを見る。
+    /// Fed as is to the EDIT, `photo<U+202E>gnp.exe` makes even the following reason look
+    /// reversed, so the forgery of "making an exe look like a png" works on the screen meant for
+    /// checking errors (the same type as #1987). `display_safe` replaces the control character
+    /// with a visible one, so this checks that no `U+202E` remains in the output while the
+    /// spelling of the original name does.
     #[test]
     fn detail_text_neutralises_bidi_controls_in_names_and_locations() {
         let items = vec![row_at("D:\\in\u{202E}box", "photo\u{202E}gnp.exe", "失敗")];
         let text = detail_text(None, &items, "見出し", &|n| format!("ほか {n} 件"));
         assert!(
             !text.contains('\u{202E}'),
-            "双方向制御文字がそのまま残っている: {text:?}"
+            "the bidirectional control character remains as is: {text:?}"
         );
         assert!(
             text.contains("photo") && text.contains("gnp.exe"),
-            "名前の綴りが失われた: {text:?}"
+            "the spelling of the name was lost: {text:?}"
         );
-        assert!(text.contains("box"), "出所の綴りが失われた: {text:?}");
+        assert!(
+            text.contains("box"),
+            "the spelling of the source was lost: {text:?}"
+        );
         let expected_name = display_safe("photo\u{202E}gnp.exe");
         assert!(
             text.contains(expected_name.as_ref()),
-            "名前が display_safe の形になっていない: {text:?}"
+            "the name is not in the display_safe form: {text:?}"
         );
     }
 
-    /// 項目数が上限を超えたら、超えた分は並べず件数だけの行にする。
+    /// When the item count exceeds the cap, the excess is not listed and becomes a line with only
+    /// the count.
     #[test]
     fn detail_text_caps_the_item_list() {
         let items: Vec<ReportRow> = (0..201)
@@ -434,18 +458,18 @@ mod tests {
             .collect();
         let text = detail_text(None, &items, "見出し", &|n| format!("ほか {n} 件"));
         let lines: Vec<&str> = text.split("\r\n").collect();
-        // 見出し 1 行 + 200 項目 + 残り件数 1 行
+        // 1 heading line + 200 items + 1 line for the remaining count
         assert_eq!(lines.len(), 1 + MAX_DETAIL_ITEMS + 1);
         assert_eq!(lines.last(), Some(&"ほか 1 件"));
     }
 
-    /// エラーも項目も無ければ空文字。
+    /// With neither an error nor items, the result is an empty string.
     #[test]
     fn detail_text_is_empty_when_there_is_nothing_to_say() {
         assert_eq!(detail_text(None, &[], "見出し", &|n| format!("{n}")), "");
     }
 
-    /// 結末は 4 つとも別々のラベルへ写る。
+    /// All four outcomes map to separate labels.
     #[test]
     fn every_outcome_maps_to_its_own_label() {
         let labels = labels();
@@ -461,7 +485,7 @@ mod tests {
         assert_eq!(mapped, vec!["成功", "一部未完了", "失敗", "中止"]);
     }
 
-    /// 時刻は秒まで出す。
+    /// The time goes down to the seconds.
     #[test]
     fn the_time_column_carries_seconds() {
         let mut history = JobHistory::new();

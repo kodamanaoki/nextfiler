@@ -1,15 +1,21 @@
-//! 設定ダイアログ「カスタマイズ › コマンドバー」（#2605）の編集モデル。Win32 に触れない。
+//! The editing model of the settings dialog's "Customize › Command bar" (#2605). It does not
+//! touch Win32.
 //!
-//! 帯の並び（`primary`）と「…」の並び（`overflow`）を、境界を挟んだ 1 本の並びとして編集する。
-//! 境界をまたぐ移動（帯の末尾で「下へ」→「…」の先頭）もここで扱う。
+//! Edits the bar's order (`primary`) and the "…" order (`overflow`) as a single order with a
+//! boundary in between. A move across the boundary (the end of the bar "down" → the start of the
+//! "…") is handled here too.
 //!
-//! 読み込みは本番と同じ [`resolve_layout`] を通す（不明名・配線されていないコマンド・重複の扱いを
-//! 帯と食い違わせない）。ユーザー定義コマンドの名指し帯 id は実効表の構築順で決まり、ダイアログの
-//! 中では引けないので、この中だけの仮の slot を振ってエイリアスへ戻す。
+//! Loading goes through the same [`resolve_layout`] as production (so the handling of unknown
+//! names, unwired commands and duplicates does not diverge from the bar). The named-command band
+//! id of a user-defined command is decided by the construction order of the effective table and
+//! cannot be looked up inside the dialog, so a provisional slot that is valid only in here is
+//! assigned and then mapped back to the alias.
 //!
-//! 書き戻し（[`CommandBarDraft::to_config`]）は**変更があったときだけ**呼ばれる前提で、正規の名前
-//! （コマンド名・エイリアス・`"separator"`）で両方の列を書く。既定と同じ並びならセクションごと
-//! 消す（`None`）。手書きの不明名は変更した時点で残らない——キーバインドの編集と同じ扱い。
+//! The write-back ([`CommandBarDraft::to_config`]) is assumed to be called **only when there was a
+//! change**, and writes both lists with canonical names (command name, alias, `"separator"`). If
+//! the order is the same as the default, the whole section is removed (`None`). A hand-written
+//! unknown name does not survive once a change is made — the same treatment as editing key
+//! bindings.
 
 use crate::domain::config::{AppConfig, CommandBarConfig};
 use crate::presentation::command_registry::{self, Category, normalize_word, user_entries};
@@ -19,19 +25,19 @@ use crate::presentation::keyboard::binding::command_for_name;
 
 use super::{CommandBarEntry, CommandBarLayout, SEPARATOR_TOKEN, default_layout, resolve_layout};
 
-/// 並びの 1 要素。
+/// One element of the order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftItem {
-    /// 内蔵コマンド（`IDM_*`）。
+    /// A built-in command (`IDM_*`).
     Builtin(usize),
-    /// ユーザー定義コマンド（設定に書かれたままのエイリアス）。
+    /// A user-defined command (the alias as written in the settings).
     User(String),
-    /// 区切り線。
+    /// A separator.
     Separator,
 }
 
 impl DraftItem {
-    /// `[command_bar]` へ書く名前。
+    /// The name written to `[command_bar]`.
     pub fn config_name(&self) -> String {
         match self {
             Self::Builtin(id) => command_registry::by_id(*id)
@@ -42,7 +48,8 @@ impl DraftItem {
         }
     }
 
-    /// 一覧に出す表示名。区切り線は空（呼び出し側が罫線の表記を当てる）。
+    /// The display name shown in the list. Empty for a separator (the caller applies the notation
+    /// for a rule).
     pub fn label(&self) -> String {
         match self {
             Self::Builtin(id) => super::label(*id),
@@ -51,9 +58,9 @@ impl DraftItem {
         }
     }
 
-    /// 帯で描くのと同じグリフ。区切り線は `None`。ユーザー定義コマンドの名指し帯 id は
-    /// ダイアログの中では引けないので、[`glyph_for`](super::glyph_for) が名指し帯へ当てる
-    /// ターミナルを直接返す。
+    /// The same glyph as the bar draws. `None` for a separator. The named-command band id of a
+    /// user-defined command cannot be looked up inside the dialog, so it directly returns the
+    /// terminal that [`glyph_for`](super::glyph_for) assigns to the named-command band.
     pub fn glyph(&self) -> Option<u16> {
         match self {
             Self::Builtin(id) => Some(super::glyph_for(*id)),
@@ -63,16 +70,16 @@ impl DraftItem {
     }
 }
 
-/// 並びのどちらの列か。
+/// Which list of the order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
-    /// 帯へ直接置く並び。
+    /// The order placed directly on the bar.
     Primary,
-    /// 「…」へ収める並び。
+    /// The order tucked into the "…".
     Overflow,
 }
 
-/// 一覧の 1 行（帯の並び → 境界 → 「…」の並び）。
+/// One row of the list (the bar's order → the boundary → the "…" order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Item {
@@ -80,29 +87,32 @@ pub enum Row {
         index: usize,
         item: DraftItem,
     },
-    /// 帯と「…」の境界。選べるが、移動・削除の対象にはならない。
+    /// The boundary between the bar and the "…". It can be selected, but is not a target of move
+    /// or delete.
     Boundary,
 }
 
-/// 追加の候補 1 件。
+/// One candidate for adding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub item: DraftItem,
     pub label: String,
 }
 
-/// コマンドバー構成の編集中の状態。
+/// The state while editing the command bar configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandBarDraft {
     primary: Vec<DraftItem>,
     overflow: Vec<DraftItem>,
-    /// 開いた時点の並び。無変更の判定に使う。
+    /// The order at the time it was opened. Used to judge "unchanged".
     initial: (Vec<DraftItem>, Vec<DraftItem>),
-    /// 候補に出すユーザー定義コマンドのエイリアス（設定の登録順）。
+    /// The aliases of user-defined commands to show as candidates (in the order registered in the
+    /// settings).
     user_aliases: Vec<String>,
 }
 
-/// 実効構成（id の並び）を編集用の並びへ戻す。`aliases` は仮 slot の割当表。
+/// Turns the effective configuration (a sequence of ids) back into an order for editing.
+/// `aliases` is the assignment table of provisional slots.
 fn items_of(entries: &[CommandBarEntry], aliases: &[String]) -> Vec<DraftItem> {
     entries
         .iter()
@@ -121,13 +131,13 @@ fn default_items() -> (Vec<DraftItem>, Vec<DraftItem>) {
     (items_of(&primary, &[]), items_of(&overflow, &[]))
 }
 
-/// `items[index]` が [`normalized`] で残るか（同じ規則を 1 要素について問う）。
+/// Whether `items[index]` survives [`normalized`] (asks the same rule about a single element).
 fn survives(items: &[DraftItem], index: usize) -> bool {
     if items[index] != DraftItem::Separator {
         return true;
     }
-    // 前にコマンドがあり（連続の 2 本目以降や先頭でない）、後ろにもコマンドがある（末尾でない）
-    // 区切り線だけが残る。連続のうち残るのは最初の 1 本。
+    // Only a separator that has a command before it (not the 2nd or later of a run, nor at the
+    // start) and also a command after it (not at the end) survives. Of a run, the first one stays.
     let previous_is_command = index > 0 && items[index - 1] != DraftItem::Separator;
     let has_command_after = items[index + 1..]
         .iter()
@@ -135,7 +145,8 @@ fn survives(items: &[DraftItem], index: usize) -> bool {
     previous_is_command && has_command_after
 }
 
-/// 区切り線の連続を 1 つにし、先頭・末尾を除く（読み込み側 `normalize_separators` と同じ規則）。
+/// Merges runs of separators into one and removes those at the start and end (the same rule as the
+/// loading side's `normalize_separators`).
 fn normalized(items: &[DraftItem]) -> Vec<DraftItem> {
     let mut out: Vec<DraftItem> = Vec::with_capacity(items.len());
     for item in items {
@@ -152,7 +163,7 @@ fn normalized(items: &[DraftItem]) -> Vec<DraftItem> {
 }
 
 impl CommandBarDraft {
-    /// 設定の `[command_bar]` から作る。
+    /// Builds it from the settings' `[command_bar]`.
     pub fn from_config(config: &AppConfig) -> Self {
         let mut aliases: Vec<String> = Vec::new();
         let layout = resolve_layout(config.command_bar.as_ref(), |name| {
@@ -207,7 +218,7 @@ impl CommandBarDraft {
         }
     }
 
-    /// 一覧の行（帯の並び → 境界 → 「…」の並び）。
+    /// The rows of the list (the bar's order → the boundary → the "…" order).
     pub fn rows(&self) -> Vec<Row> {
         let item_rows = |column: Column, items: &[DraftItem]| {
             items
@@ -230,12 +241,13 @@ impl CommandBarDraft {
         self.primary.contains(item) || self.overflow.contains(item)
     }
 
-    /// 追加できるコマンド。`WM_COMMAND` に配線された内蔵コマンド（カテゴリ順・宣言順）と、
-    /// エイリアスを持つユーザー定義コマンド。配置済みのものは出さない（同じコマンドを 2 度
-    /// 置けば読み込みで後のほうが捨てられるだけなので、最初から選ばせない）。
+    /// The commands that can be added. Built-in commands wired to `WM_COMMAND` (in category order,
+    /// then declaration order) and user-defined commands that have an alias. Ones already placed
+    /// are not shown (placing the same command twice would only get the later one dropped on
+    /// loading, so it is not offered in the first place).
     ///
-    /// `filter` は大小を無視した部分一致で、表示名とコマンド名（`-` / `_` を無視）のどちらかに
-    /// 当たれば残す。
+    /// `filter` is a case-insensitive partial match, and an entry is kept if it matches either the
+    /// display name or the command name (ignoring `-` / `_`).
     pub fn candidates(&self, filter: &str) -> Vec<Candidate> {
         let needle = filter.trim().to_lowercase();
         let word = normalize_word(filter.trim());
@@ -261,8 +273,9 @@ impl CommandBarDraft {
             .collect()
     }
 
-    /// コマンドを `column` の `at`（挿入位置。`None` なら末尾）へ足す。配置済みなら何もしない。
-    /// 足した位置を返す。区切り線は [`insert_separator`](Self::insert_separator) で足す。
+    /// Adds a command to `column` at `at` (the insertion position; the end if `None`). Does nothing
+    /// if it is already placed. Returns the position where it was added. A separator is added with
+    /// [`insert_separator`](Self::insert_separator).
     pub fn add(&mut self, column: Column, at: Option<usize>, item: DraftItem) -> Option<usize> {
         if item == DraftItem::Separator || self.is_placed(&item) {
             return None;
@@ -273,11 +286,12 @@ impl CommandBarDraft {
         Some(at)
     }
 
-    /// `column` の `at`（挿入位置）へ区切り線を足せるか。
+    /// Whether a separator can be added to `column` at `at` (the insertion position).
     ///
-    /// 並びは常に区切り線を整えた形（連続なし・先頭末尾なし）で持つ。整えると消える位置——列の
-    /// 先頭・末尾・既存の区切り線の隣——には足させない。足せてしまうと、プレビューには出るのに
-    /// 帯には出ず、しかも並びが変わった扱いで `[command_bar]` を書き直す。
+    /// The order is always held with its separators tidied (no runs, none at the start or end).
+    /// Positions that would vanish on tidying — the start or end of a list, or next to an existing
+    /// separator — are not allowed. If it could be added, it would show in the preview but not on
+    /// the bar, and would still count as an order change and rewrite `[command_bar]`.
     pub fn can_insert_separator(&self, column: Column, at: usize) -> bool {
         let list = self.column(column);
         at > 0
@@ -286,7 +300,8 @@ impl CommandBarDraft {
             && list[at] != DraftItem::Separator
     }
 
-    /// 区切り線を `column` の `at`（挿入位置）へ足す。足せない位置なら何もしない。
+    /// Adds a separator to `column` at `at` (the insertion position). Does nothing at a position
+    /// where it cannot be added.
     pub fn insert_separator(&mut self, column: Column, at: usize) -> Option<usize> {
         if !self.can_insert_separator(column, at) {
             return None;
@@ -303,23 +318,27 @@ impl CommandBarDraft {
         self.normalize();
     }
 
-    /// 区切り線を整える（削除・移動で区切り線が隣り合ったり端に出たりしたとき）。
+    /// Tidies the separators (when a delete or move left separators adjacent or at an end).
     fn normalize(&mut self) {
         self.primary = normalized(&self.primary);
         self.overflow = normalized(&self.overflow);
     }
 
-    /// 移動の後始末: 区切り線を整え、移した要素が整えた後に居る位置を返す。
+    /// Cleanup after a move: tidies the separators and returns the position where the moved
+    /// element sits after tidying.
     ///
-    /// 整えると移した要素より前の区切り線が消えうるので、整える前の位置をそのまま返すと別の
-    /// 行を指す（`[copy, separator, move]` で copy を下へ → `[copy, move]` なのに 1 番目＝move を
-    /// 選び、続く操作が別のコマンドに効く）。移した要素自身が消えた（端へ出た区切り線）ときは、
-    /// その場所に詰めて来た行（無ければ列の末尾）を返す。
+    /// Tidying can remove a separator before the moved element, so returning the position from
+    /// before tidying would point at a different row (moving copy down in `[copy, separator,
+    /// move]` → `[copy, move]`, yet the 1st = move would be selected, and the following operation
+    /// would act on a different command). When the moved element itself vanished (a separator that
+    /// ended up at an end), it returns the row that closed up into that place (or the end of the
+    /// list if there is none).
     fn settle(&mut self, (column, index): (Column, usize)) -> (Column, usize) {
         let before = self.column(column).clone();
         self.normalize();
         let after = self.column(column);
-        // 整える前の index までに残った要素の数が、整えた後の位置。消えた要素は数えない。
+        // The number of elements that remain up to the pre-tidying index is the position after
+        // tidying. Vanished elements are not counted.
         let kept_before = before[..index]
             .iter()
             .enumerate()
@@ -328,7 +347,7 @@ impl CommandBarDraft {
         (column, kept_before.min(after.len().saturating_sub(1)))
     }
 
-    /// 1 つ上へ。「…」の先頭は帯の末尾へ移る。移った先を返す。
+    /// Up by one. The start of the "…" moves to the end of the bar. Returns where it moved to.
     pub fn move_up(&mut self, column: Column, index: usize) -> Option<(Column, usize)> {
         if index >= self.column(column).len() {
             return None;
@@ -347,7 +366,7 @@ impl CommandBarDraft {
         }
     }
 
-    /// 1 つ下へ。帯の末尾は「…」の先頭へ移る。移った先を返す。
+    /// Down by one. The end of the bar moves to the start of the "…". Returns where it moved to.
     pub fn move_down(&mut self, column: Column, index: usize) -> Option<(Column, usize)> {
         let len = self.column(column).len();
         if index >= len {
@@ -367,19 +386,21 @@ impl CommandBarDraft {
         }
     }
 
-    /// 既定の並びへ戻す。
+    /// Resets to the default order.
     pub fn reset_to_default(&mut self) {
         (self.primary, self.overflow) = default_items();
     }
 
-    /// 開いた時点から並びが変わったか。比べるのは区切り線を整えた形どうし（読み込みは
-    /// `resolve_layout` が整えた後なので、initial は既に整った形）。
+    /// Whether the order changed since it was opened. What is compared is the forms with the
+    /// separators tidied (loading happens after `resolve_layout` has tidied, so `initial` is
+    /// already in tidied form).
     pub fn is_dirty(&self) -> bool {
         (normalized(&self.primary), normalized(&self.overflow))
             != (self.initial.0.clone(), self.initial.1.clone())
     }
 
-    /// 書き戻す `[command_bar]`。区切り線を整えたうえで既定と同じなら `None`（セクションを消す）。
+    /// The `[command_bar]` to write back. `None` (remove the section) if it is the same as the
+    /// default once the separators are tidied.
     pub fn to_config(&self) -> Option<CommandBarConfig> {
         let primary = normalized(&self.primary);
         let overflow = normalized(&self.overflow);
@@ -424,14 +445,15 @@ mod tests {
         }
     }
 
-    /// 書いた config を本番と同じ解決（`resolve_layout`）に通して draft へ戻す。
+    /// Passes the written config through the same resolution as production (`resolve_layout`) and
+    /// turns it back into a draft.
     fn reload(draft: &CommandBarDraft, base: &AppConfig) -> CommandBarDraft {
         let mut config = base.clone();
         config.command_bar = draft.to_config();
         CommandBarDraft::from_config(&config)
     }
 
-    /// 設定が無ければ既定の並びで、開いただけでは変更ありにならない。
+    /// With no settings it is the default order, and merely opening does not count as a change.
     #[test]
     fn from_default_config_is_the_default_layout_and_clean() {
         let draft = CommandBarDraft::from_config(&AppConfig::default());
@@ -442,7 +464,8 @@ mod tests {
         assert!(draft.primary().contains(&DraftItem::Separator));
     }
 
-    /// 不明名を含む手書きの設定も、何もしなければ変更なしと判定される（OK で書き戻さない）。
+    /// Even a hand-written setting containing an unknown name is judged unchanged if nothing is
+    /// done (OK does not write it back).
     #[test]
     fn unchanged_draft_does_not_touch_config() {
         let config = config_with(Some(&["copy", "no-such", "wm"]), Some(&[]));
@@ -454,7 +477,7 @@ mod tests {
         assert!(!draft.is_dirty());
     }
 
-    /// 既定へ戻すと `None`（セクションを消す）を書く。
+    /// Resetting to the default writes `None` (removes the section).
     #[test]
     fn reset_to_default_writes_none() {
         let mut draft = CommandBarDraft::from_config(&config_with(Some(&["copy"]), None));
@@ -464,7 +487,8 @@ mod tests {
         assert_eq!(draft.to_config(), None);
     }
 
-    /// 書いた設定を読み直すと同じ並び（区切り線を整えた後）に戻る。正規名で書かれる。
+    /// Re-reading the written settings returns the same order (after tidying the separators). It
+    /// is written with canonical names.
     #[test]
     fn written_config_resolves_back_to_the_draft() {
         let base = config_with(None, None);
@@ -473,7 +497,7 @@ mod tests {
         assert_eq!(draft.insert_separator(Column::Overflow, 1), Some(1));
         draft.move_down(Column::Primary, 0);
 
-        let written = draft.to_config().expect("既定と違う");
+        let written = draft.to_config().expect("differs from the default");
         assert!(
             written
                 .primary
@@ -493,76 +517,87 @@ mod tests {
         assert_eq!(again.overflow(), normalized(draft.overflow()).as_slice());
     }
 
-    /// 区切り線は整えると消える位置（列の端・区切り線の隣）へは足せず、削除や移動で端や隣どうしに
-    /// 出た区切り線はその場で整える。整えた結果が開いた時点と同じなら変更なし。
+    /// A separator cannot be added at a position that vanishes on tidying (the ends of a list, next
+    /// to a separator), and separators that ended up at an end or adjacent to each other through a
+    /// delete or move are tidied on the spot. If the tidied result is the same as when it was
+    /// opened, there is no change.
     #[test]
     fn separators_only_go_where_they_survive() {
         let config = config_with(Some(&["copy", "move"]), Some(&[]));
         let mut draft = CommandBarDraft::from_config(&config);
-        assert_eq!(draft.insert_separator(Column::Primary, 0), None, "先頭");
-        assert_eq!(draft.insert_separator(Column::Primary, 2), None, "末尾");
-        assert_eq!(draft.insert_separator(Column::Overflow, 0), None, "空の列");
+        assert_eq!(draft.insert_separator(Column::Primary, 0), None, "start");
+        assert_eq!(draft.insert_separator(Column::Primary, 2), None, "end");
+        assert_eq!(
+            draft.insert_separator(Column::Overflow, 0),
+            None,
+            "empty list"
+        );
         assert_eq!(draft.insert_separator(Column::Primary, 1), Some(1));
         assert_eq!(
             draft.insert_separator(Column::Primary, 1),
             None,
-            "区切り線の前"
+            "before a separator"
         );
         assert_eq!(
             draft.insert_separator(Column::Primary, 2),
             None,
-            "区切り線の後"
+            "after a separator"
         );
         assert_eq!(
             draft.to_config().unwrap().primary.unwrap(),
             vec!["copy".to_string(), SEPARATOR_TOKEN.into(), "move".into()]
         );
 
-        // 足した区切り線を消せば開いた時点と同じ（変更なし）。
+        // Removing the separator that was added returns to the state at open time (no change).
         draft.remove(Column::Primary, 1);
         assert!(!draft.is_dirty());
 
-        // 区切り線の後ろのコマンドを消すと、末尾に残る区切り線も一緒に消える。
+        // Removing the command after a separator also removes the separator left at the end.
         draft.insert_separator(Column::Primary, 1);
         draft.remove(Column::Primary, 2);
         assert_eq!(draft.primary(), &[builtin("copy")]);
 
-        // 区切り線を先頭へ動かすと消える。
+        // Moving a separator to the start makes it vanish.
         draft.add(Column::Primary, None, builtin("move"));
         draft.insert_separator(Column::Primary, 1);
         draft.move_up(Column::Primary, 1);
         assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
     }
 
-    /// 移動で区切り線が消えても、返す位置は移したコマンド自身を指す（PR#2817 の P2）。
+    /// Even if a move makes a separator vanish, the returned position points at the moved command
+    /// itself (the P2 of PR#2817).
     #[test]
     fn move_returns_where_the_moved_command_lands_after_normalizing() {
         let config = config_with(Some(&["copy", "separator", "move"]), Some(&["delete"]));
         let mut draft = CommandBarDraft::from_config(&config);
-        // 下へ: [separator, copy, move] → 先頭の区切り線が消えて [copy, move]。copy は 0 番目。
+        // Down: [separator, copy, move] → the leading separator vanishes giving [copy, move]. copy
+        // is at 0.
         let to = draft.move_down(Column::Primary, 0).unwrap();
         assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
         assert_eq!(to, (Column::Primary, 0));
 
-        // 上へ: [copy, separator, move] で move を上へ → [copy, move, separator] → [copy, move]。
+        // Up: moving move up in [copy, separator, move] → [copy, move, separator] → [copy, move].
         let mut draft = CommandBarDraft::from_config(&config);
         let to = draft.move_up(Column::Primary, 2).unwrap();
         assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
         assert_eq!(to, (Column::Primary, 1));
 
-        // 区切り線そのものを先頭へ動かして消えたときは、そこへ詰めて来た行を指す。
+        // When the separator itself is moved to the start and vanishes, it points at the row that
+        // closed up into that place.
         let mut draft = CommandBarDraft::from_config(&config);
         let to = draft.move_up(Column::Primary, 1).unwrap();
         assert_eq!(draft.primary(), &[builtin("copy"), builtin("move")]);
         assert_eq!(to, (Column::Primary, 0));
 
-        // 境界をまたいで帯の末尾へ上げたとき、帯の区切り線の扱いに関わらず移した要素を指す。
+        // When lifted across the boundary to the end of the bar, it points at the moved element
+        // regardless of how the bar's separators are handled.
         let mut draft = CommandBarDraft::from_config(&config);
         let to = draft.move_up(Column::Overflow, 0).unwrap();
         assert_eq!(draft.primary().get(to.1), Some(&builtin("delete")));
     }
 
-    /// 境界をまたぐ移動: 帯の末尾の「下へ」は「…」の先頭へ、「…」の先頭の「上へ」は帯の末尾へ。
+    /// Moves across the boundary: "down" at the end of the bar goes to the start of the "…", and
+    /// "up" at the start of the "…" goes to the end of the bar.
     #[test]
     fn move_crosses_the_boundary_both_ways() {
         let mut draft =
@@ -584,12 +619,12 @@ mod tests {
         assert_eq!(
             draft.move_up(Column::Primary, 0),
             None,
-            "帯の先頭は動かない"
+            "the start of the bar does not move"
         );
         assert_eq!(
             draft.move_down(Column::Overflow, 0),
             None,
-            "「…」の末尾は動かない"
+            "the end of the \"…\" does not move"
         );
         assert_eq!(
             draft.move_up(Column::Primary, 1),
@@ -598,14 +633,14 @@ mod tests {
         assert_eq!(draft.primary(), &[builtin("move"), builtin("copy")]);
     }
 
-    /// 配置済みのコマンドと `WM_COMMAND` に配線されていないコマンドは候補に出ない。
+    /// Commands already placed and commands not wired to `WM_COMMAND` do not appear as candidates.
     #[test]
     fn candidates_exclude_placed_and_unwired_commands() {
         crate::tests::i18n::init_i18n();
         let draft = CommandBarDraft::from_config(&AppConfig::default());
         let candidates = draft.candidates("");
         for c in &candidates {
-            assert!(!draft.is_placed(&c.item), "{c:?} は配置済み");
+            assert!(!draft.is_placed(&c.item), "{c:?} is already placed");
             if let DraftItem::Builtin(id) = c.item {
                 assert!(command_registry::by_id(id).unwrap().in_palette, "{c:?}");
             }
@@ -629,11 +664,11 @@ mod tests {
         assert_eq!(
             draft.add(Column::Overflow, None, first),
             None,
-            "2 度は置けない"
+            "cannot be placed twice"
         );
     }
 
-    /// 絞り込みは表示名にもコマンド名（区切りを無視）にも当たる。
+    /// The filter matches both the display name and the command name (ignoring separators).
     #[test]
     fn candidates_filter_by_display_and_command_name() {
         crate::tests::i18n::init_i18n();
@@ -650,7 +685,7 @@ mod tests {
         assert!(draft.candidates("zzz-no-such-command").is_empty());
     }
 
-    /// エイリアスを持つユーザー定義コマンドは候補に出る。
+    /// A user-defined command that has an alias appears as a candidate.
     #[test]
     fn user_alias_commands_are_candidates() {
         crate::tests::i18n::init_i18n();
@@ -660,7 +695,7 @@ mod tests {
         assert_eq!(user.glyph(), Some(glyph::TERMINAL));
     }
 
-    /// 行は帯の並び → 境界 → 「…」の並びで、境界はちょうど 1 つ。
+    /// The rows are the bar's order → the boundary → the "…" order, with exactly one boundary.
     #[test]
     fn rows_put_the_boundary_between_the_columns() {
         let draft = CommandBarDraft::from_config(&config_with(Some(&["copy"]), Some(&["delete"])));

@@ -1,24 +1,26 @@
-//! 自前ポップアップメニューの描画（#853）。
+//! Drawing of the custom popup menu (#853).
 //!
-//! 1 枚の `WM_PAINT` で、地 → 選択バックプレート → アイコン → 文言 → 区切り線 → スクロール矢印
-//! の順に [`GlassBuffer`] へ描いて転送する。
+//! In one `WM_PAINT`, it draws into a [`GlassBuffer`] in the order background → selection
+//! backplate → icon → text → separator → scroll arrows, and transfers it.
 //!
-//! # アルファの扱い
+//! # Handling of alpha
 //!
-//! Acrylic（[`window::apply_acrylic`](super::window)）が効いているときはクライアント全面が
-//! 延長フレームで、**アルファ 0 の箇所に素材が透ける**。
+//! While Acrylic ([`window::apply_acrylic`](super::window)) is in effect, the whole client area is
+//! the extended frame, and **the material shows through wherever the alpha is 0**.
 //!
-//! ここで欲しいアルファは**塗りが書く値と一致しない**ので、塗ったあとに
-//! [`GlassBuffer::set_alpha_round_rect`] で狙った値を置く（色は前乗算しておく）。GDI の
-//! `FillRect` はアルファを書かず、GDI+ の塗りは 255（不透明）で書くが、地に要るのは素材を
-//! 透かすティントの不透明度（`TINT_ALPHA`）であり、外周 1px の枠・選択バックプレート・
-//! スクロール矢印の帯に要るのは 255 だからである。文言とアイコンだけは
-//! `DrawThemeTextEx(DTT_COMPOSITED)`（[`TextTheme`]）がアルファ込みで描くので触らない。
+//! The alpha wanted here **does not match the value the fill writes**, so after painting, the
+//! intended value is placed with [`GlassBuffer::set_alpha_round_rect`] (the color is
+//! premultiplied beforehand). GDI `FillRect` does not write alpha and a GDI+ fill writes 255
+//! (opaque), but what the background needs is the opacity of the tint that lets the material show
+//! through (`TINT_ALPHA`), whereas the 1px outer border, the selection backplate and the band of
+//! the scroll arrows need 255. Only the text and icons are left alone, because
+//! `DrawThemeTextEx(DTT_COMPOSITED)` ([`TextTheme`]) draws them with alpha included.
 //!
-//! Acrylic が効いていないとき（非対応 OS・ハイコントラスト・属性が拒否された環境）は
-//! 地を不透明で塗る。DWM はアルファを見ないが、`DTT_COMPOSITED` は**前乗算済みの面**を前提に
-//! 混ぜるので、テキストを描く前に地のアルファを 255 にしておく必要がある（ここを飛ばすと
-//! アンチエイリアスの縁が黒ずむ）。
+//! When Acrylic is not in effect (an unsupported OS, high contrast, an environment where the
+//! attribute was rejected), the background is painted opaque. The DWM does not look at alpha, but
+//! `DTT_COMPOSITED` blends on the premise of a **premultiplied surface**, so the alpha of the
+//! background must be set to 255 before the text is drawn (if this is skipped, the edges of the
+//! anti-aliasing turn dark).
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -33,11 +35,11 @@ use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::glass_buffer::{GlassBuffer, TextTheme};
 use crate::presentation::glyph_icon;
 
-/// `WM_PAINT` の本体。
+/// The body of `WM_PAINT`.
 ///
 /// # Safety
 ///
-/// ポップアップの WndProc から `WM_PAINT` に対して呼ぶこと。
+/// Call it from the WndProc of the popup in response to `WM_PAINT`.
 pub(crate) unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -51,7 +53,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     }
 }
 
-/// `client` 全面を描く。
+/// Draws the whole of `client`.
 unsafe fn draw(target: HDC, state: &PopupWindowState, client: RECT) {
     let width = client.right - client.left;
     let height = client.bottom - client.top;
@@ -70,7 +72,7 @@ unsafe fn draw(target: HDC, state: &PopupWindowState, client: RECT) {
     }
 }
 
-/// 地と外周の枠。
+/// The background and the outer border.
 unsafe fn draw_background(
     buffer: &GlassBuffer,
     hdc: HDC,
@@ -82,25 +84,32 @@ unsafe fn draw_background(
     let canvas = AaCanvas::new(hdc);
     unsafe {
         if state.acrylic {
-            // 地の色を**素材の上へ薄く重ねる**（真っさらに透かさない）。
+            // **Lay the background color thinly over the material** (do not let it show through
+            // completely).
             //
-            // DWM の Acrylic が返す面は `solid_background_base` から大きく離れる（実測: ダークで
-            // `#545454`、トークンの地は `#202020` 台）。そこへ地の色から導いた配色を載せると
-            // 破綻し、とくに hover バックプレートが**周囲より暗く**なって Fluent と逆になる。
-            // ここで地の色をほぼ不透明に重ねると、面はトークンの地の近くへ戻り、素材の揺らぎだけが
-            // 残る（それが Acrylic の見え方）。
-            // 前乗算済みの面にするので、色をあらかじめ不透明度ぶん暗くしてから塗る。
+            // The surface that the DWM's Acrylic returns is far from `solid_background_base`
+            // (measured: `#545454` in dark, while the token background is in the `#202020`
+            // range). If a palette derived from the background color is placed on it, it breaks
+            // down, and in particular the hover backplate becomes **darker than its
+            // surroundings**, the opposite of Fluent. If the background color is laid over it
+            // almost opaque here, the surface returns close to the token background and only the
+            // fluctuation of the material remains (which is how Acrylic looks).
+            // Since the surface is premultiplied, the color is darkened beforehand by the opacity
+            // and then painted.
             let tinted = premultiply(colors.background, TINT_ALPHA);
             match &canvas {
                 Some(c) => {
                     c.fill_round_rect(client, corner, tinted);
                     c.frame_round_rect(client, corner, colors.border, 1.0);
                 }
-                // GDI+ が使えない環境では角丸をあきらめて素の矩形で塗る。ここを塗らずに
-                // アルファだけ立てると、地が黒（DIB の初期値）のまま素材へ重なって真っ暗になる。
+                // In an environment where GDI+ is unavailable, give up the rounded corners and
+                // paint a plain rectangle. If only the alpha were set without painting here, the
+                // background would stay black (the initial value of the DIB), overlap the material
+                // and turn pitch dark.
                 None => fill_solid(hdc, client, tinted),
             }
-            // 外周 1px の輪だけ不透明にし、内側は地のティントの不透明度にする。
+            // Make only the 1px outer ring opaque, and give the inside the opacity of the
+            // background tint.
             buffer.set_alpha_round_rect(client, corner, 0xFF);
             buffer.set_alpha_round_rect(inset(client, 1), (corner - 1).max(0), TINT_ALPHA);
         } else {
@@ -109,16 +118,18 @@ unsafe fn draw_background(
                     c.fill_round_rect(client, corner, colors.background);
                     c.frame_round_rect(client, corner, colors.border, 1.0);
                 }
-                // GDI+ が使えない環境では角丸をあきらめて素の矩形で塗る。
+                // In an environment where GDI+ is unavailable, give up the rounded corners and
+                // paint a plain rectangle.
                 None => fill_solid(hdc, client, colors.background),
             }
-            // 前乗算済みの不透明面にしてからテキストを載せる（モジュールコメント参照）。
+            // Make it a premultiplied opaque surface before placing the text (see the module
+            // comment).
             buffer.set_alpha_round_rect(client, corner, 0xFF);
         }
     }
 }
 
-/// 項目の帯。スクロールするときは矢印に挟まれた範囲へクリップする。
+/// The band of items. When scrolling, it is clipped to the range between the arrows.
 unsafe fn draw_items(buffer: &GlassBuffer, hdc: HDC, state: &PopupWindowState, client: RECT) {
     let m = state.metrics;
     let l = &state.layout;
@@ -128,7 +139,7 @@ unsafe fn draw_items(buffer: &GlassBuffer, hdc: HDC, state: &PopupWindowState, c
     let selected = state.selected.get();
 
     unsafe {
-        // AaCanvas はクリップを生成時点で取り込むため、クリップを立ててから作る。
+        // AaCanvas takes in the clip at creation time, so set the clip first and then create it.
         let _ = IntersectClipRect(
             hdc,
             client.left,
@@ -144,7 +155,7 @@ unsafe fn draw_items(buffer: &GlassBuffer, hdc: HDC, state: &PopupWindowState, c
             let top = viewport_top - scroll + l.tops[index];
             let bottom = top + l.heights[index];
             if bottom <= viewport_top || top >= viewport_bottom {
-                continue; // 帯の外
+                continue; // outside the band
             }
             let rect = RECT {
                 left: client.left + m.pad_x,
@@ -163,7 +174,7 @@ unsafe fn draw_items(buffer: &GlassBuffer, hdc: HDC, state: &PopupWindowState, c
                     None => fill_solid(hdc, rect, state.colors.hover_fill),
                 }
                 if state.acrylic {
-                    // 選択バックプレートは素材の上の不透明な島にする。
+                    // Make the selection backplate an opaque island on top of the material.
                     buffer.set_alpha_round_rect(rect, m.item_radius, 0xFF);
                 }
             }
@@ -173,12 +184,12 @@ unsafe fn draw_items(buffer: &GlassBuffer, hdc: HDC, state: &PopupWindowState, c
         SelectObject(hdc, old_font);
         drop(theme);
         drop(canvas);
-        // クリップを外す（このあとスクロール矢印を帯の外へ描く）。
+        // Remove the clip (the scroll arrows are drawn outside the band afterwards).
         let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(hdc, None);
     }
 }
 
-/// アイコン・文言・サブメニュー矢印。
+/// The icon, the text and the submenu arrow.
 unsafe fn draw_item_content(
     hdc: HDC,
     theme: &TextTheme,
@@ -191,8 +202,8 @@ unsafe fn draw_item_content(
     let color = state.colors.foreground(item.enabled, selected);
 
     unsafe {
-        // アイコン列。チェック済みならグリフより優先してチェックマークを置く
-        //（標準メニューの `MF_CHECKED` と同じ位置・同じ意味）。
+        // The icon column. If checked, a check mark is placed in preference to the glyph (the same
+        // position and meaning as `MF_CHECKED` of the standard menu).
         let icon = if item.checked {
             Some(glyph_icon::glyph::CHECK)
         } else {
@@ -208,7 +219,7 @@ unsafe fn draw_item_content(
             draw_glyph(hdc, theme, code, m.icon_size, box_rect, color);
         }
 
-        // 文言。
+        // The text.
         let arrow = if item.has_submenu { m.submenu_arrow } else { 0 };
         let text_rect = RECT {
             left: rect.left + m.text_left,
@@ -217,7 +228,8 @@ unsafe fn draw_item_content(
             bottom: rect.bottom,
         };
         let old = SelectObject(hdc, state.font.into());
-        // ショートカット表記（`\t` 以降）は右端へ揃え、文言はその手前で省略する（#2372）。
+        // The shortcut notation (from `\t` on) is aligned to the right edge, and the text is
+        // truncated before it (#2372).
         let (name, keys) = super::layout::split_shortcut(&item.label);
         let mut name_rect = text_rect;
         if let Some(keys) = keys {
@@ -240,7 +252,7 @@ unsafe fn draw_item_content(
         );
         SelectObject(hdc, old);
 
-        // サブメニュー矢印。
+        // The submenu arrow.
         if item.has_submenu {
             let box_rect = RECT {
                 left: rect.right - m.text_right_pad - m.submenu_arrow,
@@ -260,7 +272,8 @@ unsafe fn draw_item_content(
     }
 }
 
-/// 区切り線。左右はアイコン列を含めた全幅から少しだけ内側へ寄せる。
+/// The separator line. The left and right ends are pulled slightly inward from the full width
+/// that includes the icon column.
 unsafe fn draw_separator(hdc: HDC, state: &PopupWindowState, rect: RECT) {
     let y = (rect.top + rect.bottom) / 2;
     let thickness = (state.dpi as i32 / 96).max(1);
@@ -273,7 +286,8 @@ unsafe fn draw_separator(hdc: HDC, state: &PopupWindowState, rect: RECT) {
     unsafe { fill_solid(hdc, line, state.colors.separator) }
 }
 
-/// スクロールが要るときに上下へ出す矢印帯。端に達している側は淡色で「これ以上動かない」を示す。
+/// The arrow bands shown at the top and bottom when scrolling is needed. The side that has
+/// reached its end is dimmed to show "it cannot move any further".
 unsafe fn draw_scroll_arrows(
     buffer: &GlassBuffer,
     hdc: HDC,
@@ -316,8 +330,9 @@ unsafe fn draw_scroll_arrows(
         };
         unsafe {
             if state.acrylic {
-                // 矢印の帯は素材の上に載る島。ここを透過のままにすると、下の項目が
-                // 透けて矢印と重なって見える。
+                // The arrow band is an island that sits on top of the material. If it were left
+                // transparent, the items below would show through and look overlapped with the
+                // arrow.
                 buffer.set_alpha_round_rect(rect, 0, 0xFF);
                 if let Some(c) = AaCanvas::new(hdc) {
                     c.fill_round_rect(rect, 0, state.colors.background);
@@ -329,7 +344,7 @@ unsafe fn draw_scroll_arrows(
     }
 }
 
-/// `code` のグリフを `rect` の中央へ `color` で描く。
+/// Draws the glyph of `code` in `color` at the center of `rect`.
 unsafe fn draw_glyph(
     hdc: HDC,
     theme: &TextTheme,
@@ -338,8 +353,9 @@ unsafe fn draw_glyph(
     rect: RECT,
     color: COLORREF,
 ) {
-    // 独自アイコン（#2607）はフォントに無いので、アイコンとして焼いて置く（`DrawTextW` では
-    // 空白になる）。`HICON` はアルファを持つので Acrylic の上でもそのまま載る（コマンドバーと同じ）。
+    // A custom icon (#2607) is not in the font, so it is baked as an icon and placed (it would be
+    // blank with `DrawTextW`). An `HICON` has alpha, so it sits on Acrylic as it is (the same as
+    // the command bar).
     if glyph_icon::is_custom(code) {
         if let Some(icon) = glyph_icon::render_hicon(code, size_px, color) {
             let x = rect.left + (rect.right - rect.left - size_px) / 2;
@@ -351,7 +367,7 @@ unsafe fn draw_glyph(
         }
         return;
     }
-    // アイコンフォントは推奨サイズ（16/20/24/32）でしか鮮明に出ない。
+    // The icon font renders crisply only at the recommended sizes (16/20/24/32).
     let font = glyph_icon::icon_font(glyph_icon::round_size(size_px));
     let text = String::from_utf16_lossy(&[code]);
     unsafe {
@@ -367,16 +383,18 @@ unsafe fn draw_glyph(
     }
 }
 
-/// Acrylic の上へ重ねる地の不透明度（85%）。
+/// The opacity (85%) of the background laid over Acrylic.
 ///
-/// 高いほどトークンの地に近づき、低いほど素材が強く出る。85% で「配色は破綻しないが、
-/// 背後の明暗はうっすら透ける」という Windows 11 のメニューに近い見え方になる。
+/// The higher it is, the closer to the token background; the lower, the stronger the material
+/// shows. At 85% it looks close to a Windows 11 menu: "the palette does not break down, but the
+/// brightness behind it shows through faintly".
 const TINT_ALPHA: u8 = 0xD9;
 
-/// `color` を不透明度 `alpha` で**前乗算**した色。
+/// The color `color` **premultiplied** by the opacity `alpha`.
 ///
-/// 延長フレーム上の 32bpp DIB は前乗算アルファで合成されるので、半透明に見せたい塗りは
-/// 先に色のほうを暗くしておく必要がある（アルファだけ下げると色が明るいまま残って濁る）。
+/// A 32bpp DIB on the extended frame is composited with premultiplied alpha, so a fill that should
+/// look translucent must have its color darkened first (if only the alpha is lowered, the color
+/// stays bright and looks muddy).
 fn premultiply(color: COLORREF, alpha: u8) -> COLORREF {
     let scale = |shift: u32| {
         let channel = (color.0 >> shift) & 0xFF;
@@ -385,7 +403,7 @@ fn premultiply(color: COLORREF, alpha: u8) -> COLORREF {
     COLORREF(scale(0) | scale(8) | scale(16))
 }
 
-/// `rect` を全辺 `amount` だけ内側へ寄せる。
+/// Pulls every side of `rect` inward by `amount`.
 fn inset(rect: RECT, amount: i32) -> RECT {
     RECT {
         left: rect.left + amount,
@@ -395,7 +413,7 @@ fn inset(rect: RECT, amount: i32) -> RECT {
     }
 }
 
-/// GDI の単色塗り（GDI+ が使えないときと、細い線のフォールバック）。
+/// A GDI solid fill (the fallback for when GDI+ is unavailable, and for thin lines).
 unsafe fn fill_solid(hdc: HDC, rect: RECT, color: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(color);
@@ -412,10 +430,10 @@ mod tests {
         DeleteDC, HGDIOBJ,
     };
 
-    /// 独自アイコン（#2607）の名札を渡すと、アイコン列に絵が載ること。
+    /// Passing the identifier of a custom icon (#2607) puts a picture in the icon column.
     ///
-    /// フォントで描く経路へ流すと、名札のコードポイントはフォントに無いので空白になる
-    /// （メニューにアイコンが黙って出なくなる）。
+    /// If it were sent down the route that draws with the font, the code point of the identifier is
+    /// not in the font, so it would be blank (the icon would silently stop appearing in the menu).
     #[test]
     fn draw_glyph_paints_custom_icon() {
         const SIZE: i32 = 32;
@@ -458,7 +476,10 @@ mod tests {
             SelectObject(dc, old);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(dc);
-            assert!(painted > 0, "独自アイコンがアイコン列に描かれていない");
+            assert!(
+                painted > 0,
+                "the custom icon was not drawn in the icon column"
+            );
         }
     }
 }

@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYDRAG, SetTimer,
 };
 
-/// WM_MOUSEMOVE ハンドラー。ホバー状態を更新し、必要に応じて再描画する。
+/// WM_MOUSEMOVE handler. Updates the hover state and redraws as needed.
 pub(crate) unsafe fn handle_mouse_move(
     state: &mut TabState,
     window: HWND,
@@ -25,26 +25,29 @@ pub(crate) unsafe fn handle_mouse_move(
     unsafe {
         let pt = lparam_to_point(lparam);
 
-        // ドラッグ並べ替え（#901）が進行中／始まるなら、ホバーは更新せずそちらを進める。
+        // If a drag reorder (#901) is in progress or about to start, advance that without
+        // updating the hover.
         if update_drag(state, window, pt, wparam) {
             return LRESULT(0);
         }
 
-        // 帯の付属物（+ ボタン #679・横スクロールのシェブロン #1257）が先。タブの当たり判定は
-        // これらを避ける（[`tab_at`]）ので、ここも同じ順序で見る。
+        // The tab bar's attachments (the + button #679 and the horizontal-scroll chevrons #1257)
+        // come first. The tab hit test avoids them ([`tab_at`]), so look in the same order here.
         let on_new_tab = hits_new_tab_button(state, pt);
-        // 端に着いたシェブロンは押しても動かないので、光らせもしない。
+        // A chevron that reached an end does not move when pressed, so do not light it up either.
         let on_scroll = hits_scroll_button(state, pt)
             .filter(|&dir| scroll::can_scroll(&state.geometry, state.scroll_x, dir));
 
-        // ホバー中タブを特定
+        // Identify the hovered tab
         let new_tab = tab_at(state, pt);
 
-        // ×ボタン上にカーソルがあるか確認（ロック中のタブには × が無いので出さない、#1395）。
+        // Check whether the cursor is over the × button (a locked tab has no ×, so it is not
+        // shown, #1395).
         let new_close = new_tab.filter(|&i| hits_close_button(state, i, pt));
 
-        // 付属物 → タブ本体の優先順で 1 つに畳む（3 者は幾何的に排他だが、順序を明示して
-        // おけば当たり判定が将来重なっても 2 か所が同時に光ることはない）。
+        // Merge into one in the priority order attachments → tab body (the three are
+        // geometrically exclusive, but if the order is explicit, then even if the hit areas
+        // overlap in the future two places will never light up at the same time).
         let target = if on_new_tab {
             Some(TabHoverTarget::NewTab)
         } else if let Some(dir) = on_scroll {
@@ -52,12 +55,12 @@ pub(crate) unsafe fn handle_mouse_move(
         } else {
             new_tab.map(TabHoverTarget::Tab)
         };
-        // フェード（#682）が再描画とタイマーまで面倒を見る。
+        // The fade (#682) takes care of the redraw and the timer too.
         let hc = state.colors.high_contrast;
         state.hover.set_target(window, target, hc);
         state.close_hover.set_target(window, new_close, hc);
 
-        // WM_MOUSELEAVE を受け取るためにトラッキング登録
+        // Register tracking in order to receive WM_MOUSELEAVE
         if !state.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -73,17 +76,18 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
-/// ドラッグ並べ替え（#901）をマウス移動に追随させる。処理したら `true`。
+/// Makes the drag reorder (#901) follow mouse movement. Returns `true` if it handled it.
 ///
-/// 開始条件は「タブ上で左ボタンを押したまま、`SM_CXDRAG`/`SM_CYDRAG` を超えて動いた」こと。
-/// `DragDetect` は使わない — あれは内部で独自のメッセージループを回すため、このバーが持つ
-/// マウスキャプチャと描画の流れに割り込んでしまう。
+/// The start condition is that "with the left button held down on a tab, it moved beyond
+/// `SM_CXDRAG`/`SM_CYDRAG`". `DragDetect` is not used — it runs its own message loop internally,
+/// which would interrupt the mouse capture and the drawing flow this bar has.
 fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) -> bool {
     let Some(pressed) = state.pressed_tab_index else {
         return false;
     };
-    // ボタンが離れているのに移動が来た ＝ ドロップの通知を取りこぼしている。掴んだ状態を
-    // 持ち越すと、浮いたままのタブが残り、次の押下でそこから続きを掴んだように見える。
+    // A move arrived although the button is up = the drop notification was missed. If the grabbed
+    // state were carried over, a tab left floating would remain, and on the next press it would
+    // look as if the grab continued from there.
     if wparam.0 as u32 & MK_LBUTTON.0 == 0 {
         abandon_cross_drag(state);
         if state.drag.take().is_some() {
@@ -111,8 +115,9 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
             }
             state.drag = Some(TabDrag {
                 index: pressed,
-                // 開始点も移動量もタブ列座標で持つ（#1257）。差分に送り量が乗るので、
-                // 端で帯が動いても掴んだタブはポインタの下に留まる。
+                // Hold both the start point and the movement in tab strip coordinates (#1257). The
+                // scroll offset rides on the difference, so even when the tab bar scrolls at the
+                // edge the grabbed tab stays under the pointer.
                 origin_x: origin.x + state.scroll_x,
                 dx: pt.x - origin.x,
                 pointer_x: pt.x,
@@ -121,11 +126,13 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
             });
         }
     }
-    // 反対ペインの帯の上に居るか（#1417）。居る間は端送りを止める（下の同期が見る）。
+    // Whether the pointer is over the opposite pane's tab bar (#1417). While it is, edge scrolling
+    // stops (the sync below looks at this).
     track_cross_drag(state, window, pt);
-    // 一覧の右端（2 ペイン化の落とし先、#1497）の上に居るか。帯の上なら問わない。
+    // Whether it is over the right edge of the list (the drop target for splitting into 2 panes,
+    // #1497). Not asked when it is over a tab bar.
     track_split_drag(state, window, pt);
-    // 窓の外まで運んでいる間は帯を送り続ける（#1257）。
+    // While carried past the viewport, keep scrolling the tab bar (#1257).
     sync_drag_scroll_timer(state, window);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
@@ -133,13 +140,14 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
     true
 }
 
-/// ドラッグ中の端送り（#1257）のタイマーを、いまの状況へ合わせる。
+/// Matches the timer for edge scrolling during a drag (#1257) to the current situation.
 ///
-/// **ドラッグの状態やポインタ位置が変わる経路すべてで呼ぶ。** 張りっぱなしにすると、掴んでいない
-/// のに帯が動き続ける。
+/// **Call this on every path where the drag state or the pointer position changes.** If left
+/// armed, the tab bar keeps moving although nothing is grabbed.
 pub(crate) fn sync_drag_scroll_timer(state: &mut TabState, window: HWND) {
-    // 反対ペインの帯・一覧の右端の上に居る間（#1417 / #1497）は送らない——そこは「もっと先へ
-    // 落としたい」ではなく帯の外へ運び出している最中で、送ると自分の帯が勝手に流れ続ける。
+    // Do not scroll while over the opposite pane's tab bar or the right edge of the list
+    // (#1417 / #1497) — there the tab is being carried out of the tab bar rather than "wanting to
+    // drop it further on", and scrolling would make its own tab bar flow on by itself.
     let want = state.drag.as_ref().is_some_and(|d| {
         !d.is_carried_out()
             && scroll::drag_scroll_dir(&state.geometry, d.pointer_x)
@@ -148,7 +156,7 @@ pub(crate) fn sync_drag_scroll_timer(state: &mut TabState, window: HWND) {
     if want == state.drag_scroll_timer {
         return;
     }
-    // HWND を持たないダミー（単体テスト）は状態だけ持ち、OS のタイマーには触らない。
+    // A dummy without an HWND (unit tests) holds only the state and does not touch the OS timer.
     if !window.0.is_null() {
         unsafe {
             if want {
@@ -166,10 +174,10 @@ pub(crate) fn sync_drag_scroll_timer(state: &mut TabState, window: HWND) {
     state.drag_scroll_timer = want;
 }
 
-/// 端送りの 1 コマ（#1257）。`WM_TIMER` から呼ぶ。
+/// One frame of edge scrolling (#1257). Called from `WM_TIMER`.
 ///
-/// 送ったぶんは掴んだタブの移動量へも効かせ直す — 配置が左へずれるので、差分を据え置くと
-/// 掴んだタブだけが帯と一緒に流れていく。
+/// The scrolled amount is applied again to the grabbed tab's movement — the layout shifts left, so
+/// if the difference were left as is, only the grabbed tab would flow along with the tab bar.
 pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
     let Some(dir) = state
         .drag
@@ -188,7 +196,8 @@ pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
         drag.dx = drag.pointer_x + state.scroll_x - drag.origin_x;
     }
     if !moved {
-        // 端に着いた ＝ これ以上送れない。タイマーは畳む（次に反対へ運べば張り直る）。
+        // Reached an end = cannot scroll any further. Dismiss the timer (it is re-armed when the
+        // tab is next carried the other way).
         sync_drag_scroll_timer(state, window);
         return;
     }
@@ -198,34 +207,38 @@ pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
 }
 
 // ============================================================
-// ファイルドラッグ中のタブ自動切替（#1498）
+// Automatic tab switching during a file drag (#1498)
 // ============================================================
 
-/// `pt` に滞留したときに切り替える先のタブ。切り替えるものが無ければ `None`。
+/// The tab to switch to when the pointer dwells at `pt`. `None` if there is nothing to switch to.
 ///
-/// 当たり判定は帯の唯一の入口 [`tab_at`]（8.0）なので、+ ボタン・シェブロンの上と窓の外では
-/// 切り替わりません。**選択中のタブも対象外**——見えている場所が変わらない切替に意味が無い
-/// のに加えて、これが「1 度切り替えたらそこでは二度と発火しない」歯止めそのものになる
-/// （切り替えるとそのタブが選択中になるため）。
+/// The hit test goes through the tab bar's only entry point, [`tab_at`] (8.0), so it does not
+/// switch over the + button or the chevrons, or outside the viewport. **The selected tab is also
+/// excluded** — besides a switch that does not change what is visible being meaningless, this is
+/// itself the brake that "once switched it never fires again there" (because switching makes that
+/// tab the selected one).
 pub(crate) fn hover_switch_target(state: &TabState, pt: POINT) -> Option<usize> {
     let index = tab_at(state, pt)?;
     (state.selected_index != Some(index)).then_some(index)
 }
 
-/// ファイルドラッグが帯の上を通過中（`NFTB_DRAG_OVER`）。滞留先を追い、変わったときだけ
-/// 自動切替タイマーを張り直す（同じタブに留まっている間は数え直させない）。
+/// A file drag is passing over the tab bar (`NFTB_DRAG_OVER`). Follows the dwelling target and
+/// re-arms the auto-switch timer only when it changes (the count is not restarted while the
+/// pointer stays on the same tab).
 ///
-/// 戻り値は **`pt` の下のタブ**（#1730 の直接ドロップの宛先）。自動切替の対象
-/// （[`hover_switch_target`]）とは別物で、こちらは**選択中のタブも返す**——見えている場所へ
-/// 落とすのは意味のある操作なので、可否は宛先の門番（`evaluate_drop` の `Redundant` 判定）に
-/// 決めさせる。当たり判定は帯の唯一の入口 [`tab_at`] のままなので、+ ボタン・シェブロンの上と
-/// 窓の外はどちらの用途でも「タブではない」。
+/// The return value is **the tab under `pt`** (the destination of the direct drop of #1730). It is
+/// distinct from the auto-switch target ([`hover_switch_target`]); this one **also returns the
+/// selected tab** — dropping onto what is visible is a meaningful operation, so whether it is
+/// allowed is left to the destination's gatekeeper (the `Redundant` judgment of `evaluate_drop`).
+/// The hit test remains the tab bar's only entry point, [`tab_at`], so over the + button or the
+/// chevrons, and outside the viewport, is "not a tab" for both uses.
 pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) -> Option<usize> {
-    // 滞留中の合図として hover を出す。OLE ドラッグ中はこのバーへ `WM_MOUSEMOVE` が届かない
-    // ので、ここで動かさないと 700ms のあいだ何の反応も無い帯を見せることになる。
+    // Show the hover as a signal of dwelling. During an OLE drag `WM_MOUSEMOVE` does not reach
+    // this bar, so without moving it here the tab bar would show no reaction at all for 700ms.
     sync_drag_hover_highlight(state, window, pt);
 
-    // 発火時に引き直すため、滞留している点そのものを覚えておく（配置が動きうるため）。
+    // Remember the dwelling point itself so it can be looked up again at firing time (because the
+    // layout can move).
     state.drag_hover_pt = pt;
     let target = hover_switch_target(state, pt);
     if rearms_switch_timer(state.drag_hover_tab, target) {
@@ -235,30 +248,32 @@ pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) -> Opt
     tab_at(state, pt)
 }
 
-/// 滞留位置の強調（hover）を `pt` へ合わせる（#1498）。
+/// Matches the highlight (hover) of the dwelling position to `pt` (#1498).
 ///
-/// 切替対象（[`hover_switch_target`]）ではなく [`tab_at`] で決める——hover は「いまどのタブを
-/// 指しているか」の表示なので、そのタブが選択中でも強調は出す（マウスの hover と同じ）。
+/// It is decided by [`tab_at`], not by the switch target ([`hover_switch_target`]) — hover shows
+/// "which tab is being pointed at right now", so the highlight is shown even if that tab is the
+/// selected one (the same as mouse hover).
 fn sync_drag_hover_highlight(state: &mut TabState, window: HWND, pt: POINT) {
     let hc = state.colors.high_contrast;
     let hovered = tab_at(state, pt).map(TabHoverTarget::Tab);
     state.hover.set_target(window, hovered, hc);
 }
 
-/// 滞留先が変わったか ＝ 自動切替タイマーを張り直すか（#1498）。
+/// Whether the dwelling target changed = whether to re-arm the auto-switch timer (#1498).
 ///
-/// **同じタブに留まっている間は張り直さない。** `SetTimer` は同じ ID なら数え直しになるので、
-/// `DragOver` のたびに張り直すと**ポインタが 1px でも震えている限り永久に発火しない**
-/// （OLE は移動のたびに `DragOver` を呼ぶ）。
+/// **Do not re-arm while it stays on the same tab.** `SetTimer` with the same ID restarts the
+/// count, so re-arming on every `DragOver` would **never fire as long as the pointer jitters even
+/// by 1px** (OLE calls `DragOver` on every move).
 fn rearms_switch_timer(current: Option<usize>, target: Option<usize>) -> bool {
     current != target
 }
 
-/// 滞留先（#1498）を捨ててタイマーを畳む。**タブの増減・並べ替えの前後で呼ぶ**
-/// （[`forget_press`](super::TabControl::forget_press) 経由）。
+/// Discards the dwelling target (#1498) and dismisses the timer. **Call this before and after tabs
+/// are added, removed or reordered** (via [`forget_press`](super::TabControl::forget_press)).
 ///
-/// [`TabState::drag_hover_tab`] は表示順の index なので、並びが変わったまま 700ms が経つと
-/// **別のタブへ切り替わる**。hover は [`move_tab`] 側が `clear` で畳むのでここでは触らない。
+/// [`TabState::drag_hover_tab`] is an index in display order, so if 700ms passes with the order
+/// changed it would **switch to a different tab**. The hover is cleared on the [`move_tab`] side
+/// with `clear`, so it is not touched here.
 ///
 /// [`move_tab`]: crate::presentation::components::specs::TabControlOperation::move_tab
 pub(crate) fn forget_drag_hover(state: &mut TabState, window: HWND) {
@@ -266,23 +281,23 @@ pub(crate) fn forget_drag_hover(state: &mut TabState, window: HWND) {
     arm_drag_switch_timer(state, window);
 }
 
-/// ファイルドラッグが帯から外れた / 終わった（`NFTB_DRAG_LEAVE`）。
+/// The file drag left the tab bar / ended (`NFTB_DRAG_LEAVE`).
 ///
-/// hover をここで消すのは、OLE ドラッグ中は `WM_MOUSELEAVE` も届かないため
-/// （[`handle_mouse_leave`] は通らない）。
+/// The hover is cleared here because during an OLE drag `WM_MOUSELEAVE` does not arrive either
+/// ([`handle_mouse_leave`] is not passed through).
 pub(crate) fn on_drag_leave(state: &mut TabState, window: HWND) {
     let hc = state.colors.high_contrast;
     state.hover.set_target(window, None, hc);
     forget_drag_hover(state, window);
 }
 
-/// 自動切替タイマー（#1498）を [`TabState::drag_hover_tab`] へ合わせる。
+/// Matches the auto-switch timer (#1498) to [`TabState::drag_hover_tab`].
 ///
-/// 滞留先が**変わったとき**と発火後にだけ呼ぶ。`SetTimer` は同じ ID なら張り直し＝数え直しに
-/// なるので、滞留中に呼ぶといつまでも発火しない。
+/// Call it only **when the dwelling target changes** and after firing. `SetTimer` with the same ID
+/// re-arms = restarts the count, so calling it during dwelling would never fire.
 fn arm_drag_switch_timer(state: &mut TabState, window: HWND) {
     let want = state.drag_hover_tab.is_some();
-    // HWND を持たないダミー（単体テスト）は状態だけ持ち、OS のタイマーには触らない。
+    // A dummy without an HWND (unit tests) holds only the state and does not touch the OS timer.
     if !window.0.is_null() {
         unsafe {
             if want {
@@ -300,33 +315,39 @@ fn arm_drag_switch_timer(state: &mut TabState, window: HWND) {
     state.drag_switch_timer = want;
 }
 
-/// 自動切替タイマーの発火（#1498）。親へ送るべき通知を返す。
+/// Firing of the auto-switch timer (#1498). Returns the notification to send to the parent.
 ///
-/// **`SetTimer` は周期的**なので、滞留先を取り出したら必ずタイマーを畳む（1 回きり）。
-/// [`select_tab`] と同じく送出とは分けてある——親はこの通知の中でこのバーの選択を書き換える。
+/// **`SetTimer` is periodic**, so once the dwelling target is taken out, always dismiss the timer
+/// (one shot). As with [`select_tab`], it is kept separate from sending — the parent rewrites this
+/// bar's selection inside this notification.
 ///
-/// **張ってから配置が動いていないかを、滞留していた点で引き直して確かめる**（一覧のスプリング
-/// [`on_spring_tick`] が「対象がまだフォルダー行か」を確かめてから遷移するのと同じ）。
-/// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
-/// [`forget_press`](super::TabControl::forget_press) を通らず、ポインタが静止していれば次の
-/// `DragOver` も来ない。index だけを信じると**カーソルの下に無いタブ**へ切り替わる。
+/// **Whether the layout has moved since arming is checked by looking up the dwelling point
+/// again** (the same as the list's spring [`on_spring_tick`] checking "is the target still a
+/// folder row" before navigating). Caption updates (`set_item_text`), resizes and DPI changes do
+/// not add or remove tabs, so they do not pass through
+/// [`forget_press`](super::TabControl::forget_press), and with the pointer still the next
+/// `DragOver` does not come either. Trusting only the index would switch to **a tab that is not
+/// under the cursor**.
 ///
-/// 別のタブへずれていたら、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
-/// ここで発火させないだけにすると、ポインタを動かすまで二度と切り替わらない。
+/// If it has shifted to another tab, the count restarts as dwelling at that point (waiting 700ms
+/// at the new position switches). If we merely did not fire here, it would never switch again
+/// until the pointer moved.
 ///
 /// [`on_spring_tick`]: crate::presentation::itemviews::item_list_view
 pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Option<AppMessage> {
     let pending = state.drag_hover_tab.take();
     arm_drag_switch_timer(state, window);
-    // 何も滞留していないのに発火した（＝取りこぼしたタイマー）なら、ここで畳んで終わり。
-    // 滞留を作り直すと、離脱（`NFTB_DRAG_LEAVE`）で消したはずの切替が生き返る。
+    // If it fired although nothing was dwelling (= a missed timer), just dismiss here and finish.
+    // Recreating the dwelling would revive the switch that `NFTB_DRAG_LEAVE` was supposed to have
+    // erased.
     let tab_index = pending?;
 
     let current = hover_switch_target(state, state.drag_hover_pt);
     if current != Some(tab_index) {
-        // 強調も引き直した点へ合わせる。**この分岐へ来る前提はポインタの静止**なので、
-        // 次の `DragOver` が来て自己修復することを当てにできない（放っておくと、ずれる前の
-        // タブを光らせたまま別のタブへの切替を数えることになる）。
+        // Match the highlight to the re-looked-up point as well. **The premise for reaching this
+        // branch is a still pointer**, so we cannot count on the next `DragOver` arriving and
+        // self-correcting (left alone, the switch to another tab would be counted while the
+        // pre-shift tab stays lit).
         sync_drag_hover_highlight(state, window, state.drag_hover_pt);
         state.drag_hover_tab = current;
         arm_drag_switch_timer(state, window);
@@ -338,17 +359,20 @@ pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Op
     })
 }
 
-/// この帯が属するペインの index。帯はコントロール ID でしか自分の側を知らない。
+/// The index of the pane this tab bar belongs to. A tab bar knows its own side only by its control
+/// ID.
 pub(crate) fn pane_index_of(bar: HWND) -> usize {
     let ctrl_id = unsafe { GetWindowLongPtrW(bar, GWLP_ID) } as i32;
     ctrl_id_to_pane_idx(ctrl_id)
 }
 
-/// `pt` の下にあるタブ。**タブの矩形からポインタを引くのはこの 1 か所だけ。**
+/// The tab under `pt`. **This is the only place that looks up the pointer from the tab
+/// rectangles.**
 ///
-/// 帯の付属物（+ ボタン #679・シェブロン #1257）の上と、窓の外は「タブではない」。窓の外を
-/// 弾かないと、横スクロールで切れているタブが付属物の隙間から掴めてしまう — 見えていない
-/// タブが閉じたり選ばれたりする。
+/// Over the tab bar's attachments (the + button #679, the chevrons #1257), and outside the
+/// viewport, is "not a tab". Unless the outside of the viewport is rejected, a tab cut off by
+/// horizontal scrolling could be grabbed through a gap in the attachments — an invisible tab would
+/// be closed or selected.
 pub(crate) fn tab_at(state: &TabState, pt: POINT) -> Option<usize> {
     if hits_new_tab_button(state, pt) || hits_scroll_button(state, pt).is_some() {
         return None;
@@ -362,7 +386,7 @@ pub(crate) fn tab_at(state: &TabState, pt: POINT) -> Option<usize> {
         .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
 }
 
-/// `pt` が新規タブ(+)ボタン（#679）の上か。
+/// Whether `pt` is over the new-tab (+) button (#679).
 pub(crate) fn hits_new_tab_button(state: &TabState, pt: POINT) -> bool {
     let rect = new_tab_button::rect_for(
         &state.layouts,
@@ -373,10 +397,10 @@ pub(crate) fn hits_new_tab_button(state: &TabState, pt: POINT) -> bool {
     unsafe { PtInRect(&rect, pt).as_bool() }
 }
 
-/// `pt` が横スクロールのシェブロン（#1257）の上なら、その向き。
+/// If `pt` is over a horizontal-scroll chevron (#1257), its direction.
 ///
-/// 端に着いて押しても動かないシェブロンも `Some` を返す。「タブではない」ことは可否と無関係で、
-/// ここで `None` にすると下のタブを掴んでしまう。
+/// A chevron that reached an end and does not move when pressed also returns `Some`. "Not a tab"
+/// has nothing to do with availability, and returning `None` here would grab the tab underneath.
 pub(crate) fn hits_scroll_button(state: &TabState, pt: POINT) -> Option<ScrollDir> {
     if !state.geometry.overflow {
         return None;
@@ -389,11 +413,12 @@ pub(crate) fn hits_scroll_button(state: &TabState, pt: POINT) -> Option<ScrollDi
         })
 }
 
-/// `pt` が `index` のタブの × ボタンの上か（#1395）。
+/// Whether `pt` is over the × button of the tab at `index` (#1395).
 ///
-/// **ロック中のタブは常に `false`。** × を出していない（[`draw_tab`](super::renderer::draw_tab)）
-/// ので、矩形だけ見ると素通りしてしまう——hover のホバー判定（[`handle_mouse_move`]）と
-/// 実際のクローズ判定（[`handle_lbutton_up`]）の両方がここを通るので、判定を 1 か所に閉じる。
+/// **A locked tab is always `false`.** The × is not shown
+/// ([`draw_tab`](super::renderer::draw_tab)), so looking only at the rectangle would let it slip
+/// through — both the hover test ([`handle_mouse_move`]) and the actual close test
+/// ([`handle_lbutton_up`]) pass through here, so the judgment is confined to one place.
 pub(crate) fn hits_close_button(state: &TabState, index: usize, pt: POINT) -> bool {
     if state.items.get(index).is_some_and(|item| item.locked) {
         return false;
@@ -404,31 +429,37 @@ pub(crate) fn hits_close_button(state: &TabState, index: usize, pt: POINT) -> bo
     unsafe { PtInRect(&layout.close_btn_rect, pt).as_bool() }
 }
 
-/// 押下点からの移動がドラッグ開始と見なせるか。
+/// Whether the movement from the press point counts as the start of a drag.
 fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
     let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     (pt.x - origin.x).abs() > cx || (pt.y - origin.y).abs() > cy
 }
 
-/// WM_CAPTURECHANGED ハンドラー。キャプチャを奪われたら**押下ごと**中止する（#901）。順序は変えない。
+/// WM_CAPTURECHANGED handler. When the capture is taken away, cancel **the whole press** (#901).
+/// The order is not changed.
 ///
-/// ドラッグだけ捨てて押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
-/// 残った開始点から [`update_drag`] がドラッグを再開できるし、そのまま `WM_LBUTTONUP` が
-/// 届けば通常のクリック経路に入り、中止したはずのタブを選択／クローズしてしまう。
+/// Discarding only the drag and leaving the press is not a cancellation: if the taker releases and
+/// the pointer comes back, [`update_drag`] can resume the drag from the remaining start point, and
+/// if a `WM_LBUTTONUP` arrives as is it enters the normal click path and selects/closes the tab
+/// that was supposed to have been canceled.
 ///
-/// 自分から解放したときもこのハンドラーは同期で呼ばれるが、[`handle_lbutton_up`] が
-/// `ReleaseCapture` の**前に**必要な値をすべて回収するので、そのときここは素通りになる。
+/// This handler is called synchronously when we release it ourselves too, but
+/// [`handle_lbutton_up`] collects all the needed values **before** `ReleaseCapture`, so in that
+/// case this passes through.
 pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRESULT {
-    // 反対ペインへ運んでいる途中なら相手の目印も畳ませる（#1417）。
+    // If a tab is being carried to the opposite pane, make the other side dismiss its marker too
+    // (#1417).
     abandon_cross_drag(state);
     let had_drag = state.drag.take().is_some();
     state.pressed_tab_index = None;
     state.press_origin = None;
-    // + ボタン（#679）の押下も同じ理由で畳む。残すと、奪われた後に届いた `WM_LBUTTONUP` で
-    // 中止したはずの新規タブが開いてしまう。シェブロン（#1257）も同じ。
+    // The press of the + button (#679) is dismissed for the same reason. If left, a
+    // `WM_LBUTTONUP` arriving after the capture is taken would open the new tab that was supposed
+    // to have been canceled. The same for the chevrons (#1257).
     state.pressed_new_tab = false;
     state.pressed_scroll = None;
-    // 掴んだ状態を捨てたので端送りも止める（残すと帯だけが動き続ける）。
+    // The grabbed state was discarded, so stop edge scrolling too (if left, only the tab bar would
+    // keep moving).
     sync_drag_scroll_timer(state, window);
     if had_drag {
         unsafe {
@@ -438,7 +469,7 @@ pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRES
     LRESULT(0)
 }
 
-/// WM_MOUSELEAVE ハンドラー。ホバー状態をクリアして再描画する。
+/// WM_MOUSELEAVE handler. Clears the hover state and redraws.
 pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
     let hc = state.colors.high_contrast;
     state.hover.set_target(window, None, hc);
@@ -447,17 +478,17 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> L
     LRESULT(0)
 }
 
-/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+/// Frame stepping (`WM_TIMER`) of the hover fade (#682).
 pub(crate) fn on_hover_fade_tick(state: &mut TabState, window: HWND) {
     state.hover.tick(window);
 }
 
-/// × ボタンの hover フェード（#682）のコマ送り（`WM_TIMER`）。
+/// Frame stepping (`WM_TIMER`) of the × button's hover fade (#682).
 pub(crate) fn on_close_fade_tick(state: &mut TabState, window: HWND) {
     state.close_hover.tick(window);
 }
 
-/// WM_LBUTTONDOWN ハンドラー。押下タブを記録してマウスキャプチャを取得する。
+/// WM_LBUTTONDOWN handler. Records the pressed tab and takes the mouse capture.
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut TabState,
     window: HWND,
@@ -465,42 +496,44 @@ pub(crate) unsafe fn handle_lbutton_down(
 ) -> LRESULT {
     unsafe {
         let pt = lparam_to_point(lparam);
-        // キャプチャ取得を先に済ませる。奪い返しは WM_CAPTURECHANGED を同期で呼ぶことがあり、
-        // そのハンドラーは押下ごと中止するので、あとに置くと今の押下を自分で消してしまう（#901）。
+        // Take the capture first. Taking it back can call WM_CAPTURECHANGED synchronously, and that
+        // handler cancels the whole press, so placing it later would erase the current press
+        // ourselves (#901).
         SetCapture(window);
-        // 帯の付属物（+ #679 / シェブロン #1257）の押下ではタブを掴まない（ドラッグ並べ替えの
-        // 開始点にしない）。判定の順序は [`tab_at`] と揃える。
+        // Pressing the tab bar's attachments (+ #679 / chevrons #1257) does not grab a tab (it is
+        // not made the start point of a drag reorder). The order of the tests matches [`tab_at`].
         state.pressed_new_tab = hits_new_tab_button(state, pt);
         state.pressed_scroll = hits_scroll_button(state, pt);
         state.pressed_tab_index = tab_at(state, pt);
-        // ドラッグ開始のしきい値はこの点からの距離で測る（#901）。
+        // The drag-start threshold is measured as the distance from this point (#901).
         state.press_origin = state.pressed_tab_index.map(|_| pt);
         state.drag = None;
         LRESULT(0)
     }
 }
 
-/// WM_LBUTTONUP ハンドラー。タブ選択または閉じる操作を確定する。
+/// WM_LBUTTONUP handler. Commits the tab selection or close operation.
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut TabState,
     window: HWND,
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        // 押下・ドラッグの状態は `ReleaseCapture` より**先に**回収する。解放は
-        // WM_CAPTURECHANGED を同期で呼び、そのハンドラーは（奪われた場合と区別が付かないので）
-        // 押下ごと中止として捨てるため（#901）。
+        // Collect the press and drag state **before** `ReleaseCapture`. The release calls
+        // WM_CAPTURECHANGED synchronously, and that handler (which cannot tell it from a capture
+        // taken away) discards the whole press as a cancellation (#901).
         let dragged = state.drag.take();
         let pressed = state.pressed_tab_index.take();
         let pressed_new_tab = std::mem::take(&mut state.pressed_new_tab);
         let pressed_scroll = state.pressed_scroll.take();
         state.press_origin = None;
-        // 掴んだ状態を回収したので端送りも畳む（#1257）。
+        // The grabbed state was collected, so dismiss edge scrolling too (#1257).
         sync_drag_scroll_timer(state, window);
         let _ = ReleaseCapture();
         let pt = lparam_to_point(lparam);
 
-        // 横スクロールのシェブロン（#1257）。+ と同じく、押したボタンの上で離したときだけ効かせる。
+        // The horizontal-scroll chevrons (#1257). As with the +, it takes effect only when released
+        // over the button that was pressed.
         if let Some(dir) = pressed_scroll {
             if hits_scroll_button(state, pt) == Some(dir) {
                 let delta = scroll::step_delta(&state.layouts, &state.geometry, dir);
@@ -512,7 +545,8 @@ pub(crate) unsafe fn handle_lbutton_up(
             return LRESULT(0);
         }
 
-        // 新規タブ(+)ボタン（#679）。押したボタンの上で離したときだけ発火させる。
+        // The new-tab (+) button (#679). It fires only when released over the button that was
+        // pressed.
         if pressed_new_tab {
             if hits_new_tab_button(state, pt) {
                 let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
@@ -527,22 +561,25 @@ pub(crate) unsafe fn handle_lbutton_up(
         }
 
         if let Some(drag) = dragged {
-            // 反対ペインの帯の上で離したらペイン間移動／複製（#1417）。落とし先は離した点で
-            // 引き直す——最後の `WM_MOUSEMOVE` から動いていることがある。
+            // Released over the opposite pane's tab bar: a move/duplicate across panes (#1417). The
+            // drop target is looked up again at the release point — it may have moved since the
+            // last `WM_MOUSEMOVE`.
             if let Some(message) = finish_cross_drag(window, &drag, pt) {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
                 send_to_parent(window, message);
                 return LRESULT(0);
             }
-            // 一覧の右端で離したら 2 ペイン化（#1497）。並べ替えより先に見る——帯の外で
-            // 離した点は並べ替えでは端のスロットへ丸められてしまう。
+            // Released at the right edge of the list: split into 2 panes (#1497). Check it before
+            // the reorder — a point released outside the tab bar would be clamped to an end slot
+            // by the reorder.
             if let Some(message) = finish_split_drag(window, &drag, pt) {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
                 send_to_parent(window, message);
                 return LRESULT(0);
             }
             if let Some(message) = finish_drag(state, window, drag) {
-                // 借用を手放してから送る（親はこの通知の中でこのバーの並びを書き換える）。
+                // Release the borrow before sending (the parent rewrites this bar's order inside
+                // this notification).
                 send_to_parent(window, message);
             }
             return LRESULT(0);
@@ -554,7 +591,7 @@ pub(crate) unsafe fn handle_lbutton_up(
             && pressed == released
         {
             if hits_close_button(state, pressed, pt) {
-                // ×ボタンクリック → 親に閉じるメッセージを送信
+                // × button click → send a close message to the parent
                 if let Ok(parent) = GetParent(window) {
                     let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
                     let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
@@ -567,7 +604,7 @@ pub(crate) unsafe fn handle_lbutton_up(
                     );
                 }
             } else {
-                // タブ選択
+                // Tab selection
                 let message = select_tab(state, window, pressed);
                 send_to_parent(window, message);
             }
@@ -576,11 +613,13 @@ pub(crate) unsafe fn handle_lbutton_up(
     }
 }
 
-/// 反対ペインの帯の上で離したなら、親へ送るペイン間移動／複製の通知を返す（#1417）。
+/// If released over the opposite pane's tab bar, returns the cross-pane move/duplicate
+/// notification to send to the parent (#1417).
 ///
-/// 目印は**ここで必ず畳ませる**（運んでいた相手と、離した点で引き直した相手の両方）。
-/// 引き直しの問い合わせ自体が相手に目印を立てるので、通知の前に倒しておかないと
-/// タブが増えた帯に縦線が残る。
+/// The marker is **always dismissed here** (both the counterpart that was being carried over and
+/// the one looked up again at the release point). The re-lookup query itself sets a marker on the
+/// counterpart, so unless it is cleared before the notification, a vertical line remains on the
+/// tab bar that gained a tab.
 fn finish_cross_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessage> {
     if window.0.is_null() {
         return None;
@@ -606,11 +645,13 @@ fn finish_cross_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessa
     })
 }
 
-/// 一覧の右端で離したなら、親へ送る 2 ペイン化の通知を返す（#1497）。
+/// If released at the right edge of the list, returns the notification to split into 2 panes to
+/// send to the parent (#1497).
 ///
-/// 落とし先は**離した点で親に問い直す**（最後の `WM_MOUSEMOVE` から動いていることがある）。
-/// 問い合わせは目印を出し直すので、答えを得たら必ず消す。親は受け取った通知でもう一度
-/// 判定するので、ここの答えは「並べ替えとどちらへ流すか」を決めるだけ。
+/// The drop target is **asked of the parent again at the release point** (it may have moved since
+/// the last `WM_MOUSEMOVE`). The query shows the marker again, so always erase it once the answer
+/// is obtained. The parent judges again with the notification it receives, so the answer here only
+/// decides "which way to route it, versus a reorder".
 fn finish_split_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessage> {
     if window.0.is_null() || drag.cross.is_some() {
         crate::presentation::components::split_drop_overlay::hide();
@@ -626,11 +667,13 @@ fn finish_split_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessa
     })
 }
 
-/// ドラッグ中のポインタが一覧の右端（2 ペイン化の落とし先、#1497）の上にあるかを親に問い、
-/// [`TabDrag::split`] に控える。目印の出し入れは親が問い合わせの中で行う。
+/// Asks the parent whether the pointer during a drag is over the right edge of the list (the drop
+/// target for splitting into 2 panes, #1497), and notes it in [`TabDrag::split`]. The parent
+/// shows and erases the marker inside the query.
 ///
-/// 反対ペインの帯の上（#1417）に居る間は問わない（そちらが落とし先）——その場合、前に
-/// 出ていた目印は消す。HWND を持たないダミー（単体テスト）では何もしない。
+/// Not asked while over the opposite pane's tab bar (#1417) (that is the drop target) — in that
+/// case the marker that was shown before is erased. Does nothing for a dummy without an HWND (unit
+/// tests).
 fn track_split_drag(state: &mut TabState, window: HWND, pt: POINT) {
     if window.0.is_null() {
         return;
@@ -647,8 +690,8 @@ fn track_split_drag(state: &mut TabState, window: HWND, pt: POINT) {
     drag.split = query_split(window, to_screen(window, pt));
 }
 
-/// 親に、スクリーン座標 `screen_pt` が 2 ペイン化の落とし先かを尋ねる（#1497）。
-/// 副作用として親は目印を出す／消す。
+/// Asks the parent whether the screen coordinates `screen_pt` are the drop target for splitting
+/// into 2 panes (#1497). As a side effect the parent shows/erases the marker.
 fn query_split(window: HWND, screen_pt: POINT) -> bool {
     let Ok(parent) = (unsafe { GetParent(window) }) else {
         return false;
@@ -664,10 +707,11 @@ fn to_screen(window: HWND, pt: POINT) -> POINT {
     screen_pt
 }
 
-/// ドラッグ中のポインタが反対ペインの帯の上にあるかを追い、相手へ目印を出させる（#1417）。
+/// Tracks whether the pointer during a drag is over the opposite pane's tab bar, and makes the
+/// other side show a marker (#1417).
 ///
-/// 帯が変わった・外れたときは、前の相手へ `NFTB_TAB_DRAG_LEAVE` を送る。HWND を持たない
-/// ダミー（単体テスト）では何もしない。
+/// When the tab bar changes or the pointer leaves, `NFTB_TAB_DRAG_LEAVE` is sent to the previous
+/// counterpart. Does nothing for a dummy without an HWND (unit tests).
 fn track_cross_drag(state: &mut TabState, window: HWND, pt: POINT) {
     if window.0.is_null() {
         return;
@@ -690,15 +734,17 @@ fn track_cross_drag(state: &mut TabState, window: HWND, pt: POINT) {
     drag.cross = next;
 }
 
-/// 反対ペインへ運んでいる途中のドラッグをやめる（#1417）。相手の目印を畳ませ、
-/// [`TabDrag::cross`] を倒す。ドラッグそのものは呼び出し側が捨てる。
+/// Abandons a drag that is being carried to the opposite pane (#1417). Makes the other side
+/// dismiss its marker and clears [`TabDrag::cross`]. The drag itself is discarded by the caller.
 ///
-/// **ドラッグが終わる全経路（離した・キャプチャを奪われた・ボタンが離れていた・
-/// タブの増減）から呼ぶ。** 1 つでも漏れると、相手の帯に挿入位置の縦線が居座る。
+/// **Call this from every path where the drag ends (released, capture taken away, button was
+/// already up, tabs added or removed).** If even one is missed, the vertical insertion line stays
+/// on the other tab bar.
 ///
-/// 一覧の右端の目印（#1497）もここで消す。**親へは送らない**——この関数は親が
-/// `&mut WindowState` を借りている最中（`TabControl::forget_press`）にも呼ばれるので、
-/// 目印は `WindowState` を見ない [`split_drop_overlay::hide`] で直接消す。
+/// The marker at the right edge of the list (#1497) is erased here too. **It is not sent to the
+/// parent** — this function is also called while the parent has `&mut WindowState` borrowed
+/// (`TabControl::forget_press`), so the marker is erased directly with
+/// [`split_drop_overlay::hide`], which does not look at `WindowState`.
 ///
 /// [`split_drop_overlay::hide`]: crate::presentation::components::split_drop_overlay::hide
 pub(crate) fn abandon_cross_drag(state: &mut TabState) {
@@ -712,12 +758,14 @@ pub(crate) fn abandon_cross_drag(state: &mut TabState) {
     }
 }
 
-/// 反対ペインから掴まれたタブが `pt`（この帯のクライアント座標）の上にあるときの落とし先
-/// （#1417）。+ ボタンの上なら複製、それ以外の帯の上なら移動先のスロット。
+/// The drop target when a tab grabbed from the opposite pane is over `pt` (client coordinates of
+/// this tab bar) (#1417). Over the + button it is a duplicate; elsewhere on the tab bar it is the
+/// destination slot of a move.
 ///
-/// **シェブロン（横スクロールの左右ボタン、#1257）の上は `None`。** シェブロンはタブが
-/// 収まらない帯の `viewport_left..viewport_right` の外に立つので、ここで弾かないと
-/// 見えていないタブの手前・奥へ挿す位置が計算されてしまう。
+/// **Over a chevron (the left/right buttons of horizontal scrolling, #1257) it is `None`.** The
+/// chevrons stand outside `viewport_left..viewport_right` of a tab bar where the tabs do not fit,
+/// so unless they are rejected here, an insertion position in front of or behind an invisible tab
+/// would be computed.
 pub(crate) fn cross_drop_target(state: &TabState, pt: POINT) -> Option<TabDropTarget> {
     if pt.x < 0 || pt.x >= state.client_width {
         return None;
@@ -734,7 +782,8 @@ pub(crate) fn cross_drop_target(state: &TabState, pt: POINT) -> Option<TabDropTa
     )))
 }
 
-/// `NFTB_TAB_DRAG_OVER`（#1417）。落とし先を求め、変わったときだけ目印を描き直す。
+/// `NFTB_TAB_DRAG_OVER` (#1417). Finds the drop target and redraws the marker only when it
+/// changes.
 pub(crate) fn on_cross_drag_over(
     state: &mut TabState,
     window: HWND,
@@ -745,7 +794,7 @@ pub(crate) fn on_cross_drag_over(
     target
 }
 
-/// `NFTB_TAB_DRAG_LEAVE`（#1417）。目印を畳む。
+/// `NFTB_TAB_DRAG_LEAVE` (#1417). Dismisses the marker.
 pub(crate) fn on_cross_drag_leave(state: &mut TabState, window: HWND) {
     set_cross_drop_hint(state, window, None);
 }
@@ -762,17 +811,20 @@ fn set_cross_drop_hint(state: &mut TabState, window: HWND, hint: Option<TabDropT
     }
 }
 
-/// ドラッグ並べ替えを確定し、親へ送るべき通知を返す。位置が変わらなければ `None`。
+/// Commits the drag reorder and returns the notification to send to the parent. `None` if the
+/// position does not change.
 ///
-/// バーは並べ替えを**自分では行わず**、落とし先だけを親へ渡す。順序の実体は
-/// [`Pane::tabs`](crate::presentation::components::pane::Pane::tabs) 側にあり、親がモデルと
-/// このバーの両方を [`move_tab`](crate::presentation::components::specs::TabControlOperation::move_tab)
-/// で一度に入れ替える。ここで items を触ると同じ入替が二重に掛かる（選択と違って冪等でない）。
+/// The bar **does not perform the reorder itself**; it only hands the drop target to the parent.
+/// The real order lives on the [`Pane::tabs`](crate::presentation::components::pane::Pane::tabs)
+/// side, and the parent swaps both the model and this bar at once with
+/// [`move_tab`](crate::presentation::components::specs::TabControlOperation::move_tab). Touching
+/// items here would apply the same swap twice (unlike selection, it is not idempotent).
 ///
-/// [`select_tab`] と同じく送出とは分けてある — 親はこの通知の中でこのバーを読み書きするため。
+/// As with [`select_tab`], it is kept separate from sending — the parent reads and writes this bar
+/// inside this notification.
 fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppMessage> {
     let target = drag::drop_index(&state.layouts, drag.index, drag.dx, &state.geometry);
-    // ドロップ先に関わらず、掴んだタブの平行移動は消す。
+    // Regardless of the drop target, erase the translation of the grabbed tab.
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
     }
@@ -788,11 +840,12 @@ fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppM
     })
 }
 
-/// WM_MBUTTONUP ハンドラー。中ボタンでタブを閉じる。
-/// 中クリックで閉じる対象のタブ。閉じるものが無ければ `None`。
+/// WM_MBUTTONUP handler. Closes a tab with the middle button.
+/// The tab to close on a middle click. `None` if there is nothing to close.
 ///
-/// 判定は押下・ホバーと同じ [`tab_at`]。帯の付属物の上や窓の外で**見えていないタブ**を
-/// 閉じてしまわないための共通の関門で、中クリックは取り返しが付かないぶん効き目が大きい。
+/// The judgment is the same [`tab_at`] as for press and hover. It is the common gate that keeps an
+/// **invisible tab** from being closed over the tab bar's attachments or outside the viewport, and
+/// since a middle click cannot be taken back, it matters all the more.
 pub(crate) fn close_target(state: &TabState, pt: POINT) -> Option<usize> {
     tab_at(state, pt)
 }
@@ -818,14 +871,15 @@ pub(crate) unsafe fn handle_mbutton_up(state: &TabState, window: HWND, lparam: L
     }
 }
 
-/// `index` のタブを選び、親へ送るべき通知を返す。
+/// Selects the tab at `index` and returns the notification to send to the parent.
 ///
-/// **送出（[`send_to_parent`]）と分けている**のは、通知が親へ同期送信され、親はその中で
-/// このバーを読み返す（タブ内容の差し替え）ため。状態の借用を落としてから送れるようにしてある。
-/// 支援技術からの切り替え（[`accessible`](super::accessible)）はこの分割を使う。
+/// It is **kept separate from sending ([`send_to_parent`])** because the notification is sent to
+/// the parent synchronously and the parent reads this bar back inside it (swapping the tab
+/// contents). This lets the state borrow be released before sending. Switching from assistive
+/// technology ([`accessible`](super::accessible)) uses this split.
 pub(crate) fn select_tab(state: &mut TabState, window: HWND, index: usize) -> AppMessage {
     state.selected_index = Some(index);
-    // 端で切れているタブを選んだら、まるごと見えるところまで送る（#1257）。
+    // If a tab cut off at an edge is selected, scroll until it is fully visible (#1257).
     scroll::set_scroll(
         state,
         state.scroll_x + scroll::into_view_delta(&state.layouts, &state.geometry, index),
@@ -840,12 +894,12 @@ pub(crate) fn select_tab(state: &mut TabState, window: HWND, index: usize) -> Ap
     }
 }
 
-/// WM_MOUSEWHEEL ハンドラー。帯を横へ送る（#1257）。
+/// WM_MOUSEWHEEL handler. Scrolls the tab bar sideways (#1257).
 ///
-/// ホイールはフォーカスを持つ窓へ届くが、このバーはフォーカスを取らない。カーソルの下が
-/// タブバーのときだけ宛先を振り替えているのはメッセージループ側
-/// （[`retarget_wheel`](super::retarget_wheel)）で、ここへ来た時点で「バーの上で回した」ことは
-/// 確定している。
+/// The wheel goes to the window that has focus, but this bar does not take focus. Redirecting the
+/// destination only when the cursor is over the tab bar is done on the message loop side
+/// ([`retarget_wheel`](super::retarget_wheel)), so by the time we get here it is settled that "the
+/// wheel was turned over the bar".
 pub(crate) unsafe fn handle_mouse_wheel(
     state: &mut TabState,
     window: HWND,
@@ -862,7 +916,7 @@ pub(crate) unsafe fn handle_mouse_wheel(
     LRESULT(0)
 }
 
-/// 親へ通知を送る。親が居なければ何もしない。
+/// Sends a notification to the parent. Does nothing if there is no parent.
 pub(crate) fn send_to_parent(window: HWND, message: AppMessage) {
     if let Ok(parent) = unsafe { GetParent(window) } {
         send_app_message(parent, message);
@@ -890,10 +944,11 @@ mod tests {
     use crate::presentation::components::tab_control::state::TabLayout;
     use windows::Win32::Foundation::RECT;
 
-    /// 幅 100 のタブ 3 枚を [0,300) に並べ、帯の幅は 400 の状態。
+    /// A state with 3 tabs of width 100 laid out over [0,300) and a tab bar width of 400.
     ///
-    /// 帯を広く取るのは + ボタン（#679）がタブ列と重ならないようにするため——狭いと
-    /// 右端へクランプされた + が末尾タブに被り、当たり判定の意図が読めないテストになる。
+    /// The tab bar is made wide so that the + button (#679) does not overlap the tab strip — if
+    /// narrow, the + clamped to the right end would cover the last tab, and the test's hit-test
+    /// intent would be unreadable.
     fn strip_of_three(selected: usize) -> TabState {
         let layouts = (0..3)
             .map(|i| {
@@ -938,28 +993,29 @@ mod tests {
         POINT { x, y: 16 }
     }
 
-    /// ロック中のタブ（#1395）の × 矩形は当たらない。× を出していない
-    /// （[`draw_tab`](super::renderer::draw_tab)）ので、素の矩形判定のままだと見えていない
-    /// × を押した扱いになる。
+    /// The × rectangle of a locked tab (#1395) is not hit. The × is not shown
+    /// ([`draw_tab`](super::renderer::draw_tab)), so with a plain rectangle test an invisible ×
+    /// would count as pressed.
     #[test]
     fn locked_tab_close_button_not_hit() {
         let mut state = strip_of_three(0);
-        // タブ 1（[100,200)）をロック中にする。
+        // Lock tab 1 ([100,200)).
         state.items[1].locked = true;
 
         let close_rect_center = pt(150);
         assert!(
             !hits_close_button(&state, 1, close_rect_center),
-            "ロック中のタブでは × に当たらない"
+            "the × of a locked tab is not hit"
         );
         assert!(
             hits_close_button(&state, 0, pt(50)),
-            "対照: ロックされていないタブの × には当たる"
+            "control: the × of an unlocked tab is hit"
         );
     }
 
-    /// 別のタブの上でだけ切り替わる。**選択中のタブは対象外**——切り替える先が無いのに加えて、
-    /// これが「1 度切り替えたらそこでは二度と発火しない」歯止めそのものになる（#1498）。
+    /// It switches only over another tab. **The selected tab is excluded** — besides having
+    /// nothing to switch to, this is itself the brake that "once switched it never fires again
+    /// there" (#1498).
     #[test]
     fn hover_switch_targets_another_tab_but_not_the_selected_one() {
         let state = strip_of_three(0);
@@ -968,16 +1024,17 @@ mod tests {
         assert_eq!(
             hover_switch_target(&state, pt(50)),
             None,
-            "選択中のタブでは切り替えない"
+            "does not switch on the selected tab"
         );
     }
 
-    /// 判定は帯の唯一の当たり判定 [`tab_at`]（8.0）を通る。+ ボタンの上・タブ列より右の余白では
-    /// 切り替わらない。ここを自前のヒットテストにすると、入口の数だけ取りこぼしが再発する。
+    /// The judgment goes through the tab bar's only hit test, [`tab_at`] (8.0). It does not switch
+    /// over the + button or in the margin to the right of the tab strip. Giving this its own hit
+    /// test would let misses recur once per entry point.
     #[test]
     fn hover_switch_ignores_the_bar_furniture_and_the_empty_space() {
         let state = strip_of_three(0);
-        // + ボタンは末尾タブの右（[300+gap, …]）。その中心はタブではない。
+        // The + button is to the right of the last tab ([300+gap, …]). Its center is not a tab.
         let button = new_tab_button::rect_for(
             &state.layouts,
             &state.geometry,
@@ -988,50 +1045,61 @@ mod tests {
         assert_eq!(
             hover_switch_target(&state, pt(center)),
             None,
-            "+ ボタンの上"
+            "over the + button"
         );
-        assert_eq!(hover_switch_target(&state, pt(390)), None, "タブが無い余白");
+        assert_eq!(
+            hover_switch_target(&state, pt(390)),
+            None,
+            "margin with no tab"
+        );
     }
 
-    /// 横スクロールで窓の外へ出たタブは「タブではない」（#1257 の規則をそのまま引く）。
-    /// 見えていないタブへドラッグだけで切り替わってしまわないための関門。
+    /// A tab that went outside the viewport by horizontal scrolling is "not a tab" (the rule of
+    /// #1257 is carried over as is). A gate so that a drag alone cannot switch to an invisible tab.
     #[test]
     fn hover_switch_does_not_reach_a_tab_outside_the_viewport() {
         let mut state = strip_of_three(2);
-        // 窓を [120,400) に狭め、先頭タブ [0,100) を窓の外（左シェブロンの裏）に置く。
+        // Narrow the viewport to [120,400) and put the first tab [0,100) outside the viewport
+        // (behind the left chevron).
         state.geometry = super::super::scroll::StripGeometry {
             viewport_left: 120,
             viewport_right: 400,
             overflow: true,
             max_scroll: 200,
         };
-        assert_eq!(hover_switch_target(&state, pt(50)), None, "窓の外のタブ");
+        assert_eq!(
+            hover_switch_target(&state, pt(50)),
+            None,
+            "tab outside the viewport"
+        );
         assert_eq!(
             hover_switch_target(&state, pt(150)),
             Some(1),
-            "窓の中のタブ"
+            "tab inside the viewport"
         );
     }
 
-    /// 滞留先が変わったときだけタイマーを張り直す（#1498）。
+    /// Re-arm the timer only when the dwelling target changes (#1498).
     ///
-    /// 同じタブに留まっている間に張り直すと `SetTimer` が数え直しになり、ポインタが震えている
-    /// 限り**永久に発火しない**。逆に、変わったのに張り直さないと前のタブの尺で切り替わる。
+    /// Re-arming while staying on the same tab makes `SetTimer` restart the count, and as long as
+    /// the pointer jitters it **never fires**. Conversely, if it changed but is not re-armed, the
+    /// switch happens on the previous tab's clock.
     #[test]
     fn the_switch_timer_is_rearmed_only_when_the_hovered_tab_changes() {
         let cases: &[(Option<usize>, Option<usize>, bool, &str)] = &[
-            (None, Some(1), true, "帯へ入った"),
-            (Some(1), Some(1), false, "同じタブに留まっている"),
-            (Some(1), Some(2), true, "隣のタブへ移った"),
-            (Some(1), None, true, "タブの外（+ ボタン・余白）へ出た"),
-            (None, None, false, "タブの外に留まっている"),
+            (None, Some(1), true, "entered the tab bar"),
+            (Some(1), Some(1), false, "stays on the same tab"),
+            (Some(1), Some(2), true, "moved to the next tab"),
+            (Some(1), None, true, "left the tabs (+ button / margin)"),
+            (None, None, false, "stays outside the tabs"),
         ];
         for (current, target, expected, why) in cases {
             assert_eq!(rearms_switch_timer(*current, *target), *expected, "{why}");
         }
     }
 
-    /// `NFTB_DRAG_OVER` の追随。ダミー HWND なので OS のタイマーには触らず、状態だけが動く。
+    /// Following of `NFTB_DRAG_OVER`. It is a dummy HWND, so the OS timer is not touched and only
+    /// the state moves.
     #[test]
     fn dragging_across_the_strip_follows_the_hovered_tab() {
         let mut state = strip_of_three(0);
@@ -1039,26 +1107,32 @@ mod tests {
 
         on_drag_over(&mut state, window, pt(150));
         assert_eq!(state.drag_hover_tab, Some(1));
-        assert!(state.drag_switch_timer, "滞留を数え始める");
+        assert!(state.drag_switch_timer, "starts counting the dwell");
 
         on_drag_over(&mut state, window, pt(160));
-        assert_eq!(state.drag_hover_tab, Some(1), "同じタブの中の移動");
+        assert_eq!(
+            state.drag_hover_tab,
+            Some(1),
+            "movement within the same tab"
+        );
         assert!(state.drag_switch_timer);
 
         on_drag_over(&mut state, window, pt(250));
-        assert_eq!(state.drag_hover_tab, Some(2), "隣のタブへ移った");
+        assert_eq!(state.drag_hover_tab, Some(2), "moved to the next tab");
 
         on_drag_over(&mut state, window, pt(50));
-        assert_eq!(state.drag_hover_tab, None, "選択中のタブの上では止める");
-        assert!(!state.drag_switch_timer, "数えるのをやめる");
+        assert_eq!(state.drag_hover_tab, None, "stops over the selected tab");
+        assert!(!state.drag_switch_timer, "stops counting");
     }
 
-    /// `NFTB_DRAG_OVER` が返す「直接ドロップの宛先」（#1730）は、自動切替の対象とは別物。
+    /// The "destination of the direct drop" (#1730) that `NFTB_DRAG_OVER` returns is distinct from
+    /// the auto-switch target.
     ///
-    /// **選択中のタブも返す**——見えている場所へ落とすのは意味のある操作で、無意味なら宛先の
-    /// 門番（`evaluate_drop` の `Redundant`）が禁止カーソルを出す。ここで落とすと、いま見えて
-    /// いるフォルダーへだけドロップできないという歯抜けになる。当たり判定そのものは `tab_at`
-    /// と同じなので、+ ボタン・余白・窓の外は「タブではない」ままになる。
+    /// **It also returns the selected tab** — dropping onto what is visible is a meaningful
+    /// operation, and if it is meaningless the destination's gatekeeper (`Redundant` of
+    /// `evaluate_drop`) shows the prohibition cursor. Rejecting it here would leave a gap where
+    /// only the currently visible folder cannot be dropped onto. The hit test itself is the same as
+    /// `tab_at`, so the + button, the margin and outside the viewport remain "not a tab".
     #[test]
     fn dragging_across_the_strip_reports_the_tab_under_the_pointer() {
         let mut state = strip_of_three(0);
@@ -1068,21 +1142,22 @@ mod tests {
         assert_eq!(
             on_drag_over(&mut state, window, pt(50)),
             Some(0),
-            "選択中のタブも宛先になる（自動切替の対象ではないだけ）"
+            "the selected tab is also a destination (it is just not an auto-switch target)"
         );
         assert_eq!(
             state.drag_hover_tab, None,
-            "自動切替は従来どおり選択中のタブでは数えない"
+            "auto-switch still does not count on the selected tab, as before"
         );
         assert_eq!(
             on_drag_over(&mut state, window, pt(390)),
             None,
-            "タブが無い余白は宛先にならない"
+            "a margin with no tab is not a destination"
         );
     }
 
-    /// 帯から外れた／ドロップした（`NFTB_DRAG_LEAVE`）ら滞留を畳む。OLE ドラッグ中は
-    /// `WM_MOUSELEAVE` が届かないので、ここで畳まないとタイマーも hover も残る。
+    /// When the pointer leaves the tab bar / drops (`NFTB_DRAG_LEAVE`), the dwell is dismissed.
+    /// During an OLE drag `WM_MOUSELEAVE` does not arrive, so unless it is dismissed here the timer
+    /// and the hover both remain.
     #[test]
     fn leaving_the_bar_stops_the_switch_timer() {
         let mut state = strip_of_three(0);
@@ -1096,8 +1171,9 @@ mod tests {
         assert!(!state.drag_switch_timer);
     }
 
-    /// 発火は 1 回きり。`SetTimer` は周期的なので、滞留先を取り出したらタイマーを畳む——
-    /// 畳まないと滞留し続けている間 700ms ごとにタブが切り替わり続ける。
+    /// Firing is one shot. `SetTimer` is periodic, so once the dwelling target is taken out, the
+    /// timer is dismissed — otherwise the tab would keep switching every 700ms while the dwell
+    /// continues.
     #[test]
     fn firing_the_switch_consumes_the_hovered_tab() {
         let mut state = strip_of_three(0);
@@ -1110,33 +1186,35 @@ mod tests {
                 message,
                 Some(AppMessage::TabDragHoverSwitch { tab_index: 1, .. })
             ),
-            "滞留していたタブへの切替を親へ渡す"
+            "hands the parent the switch to the tab that was dwelt on"
         );
         assert_eq!(state.drag_hover_tab, None);
         assert!(!state.drag_switch_timer);
 
         assert!(
             take_drag_switch_message(&mut state, window).is_none(),
-            "取り出したあとの発火では何も送らない"
+            "firing after it was taken out sends nothing"
         );
     }
 
-    /// タイマーを張ってから**配置が動いた**ら、その index では発火しない（レビュー P2）。
+    /// If **the layout moved** after arming the timer, it does not fire for that index (review P2).
     ///
-    /// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
-    /// `forget_press` を通らず、ポインタが静止していれば次の `DragOver` も来ない。index だけを
-    /// 信じると**カーソルの下に無いタブ**へ切り替わる。滞留していた点を引き直して確かめ、
-    /// ずれていたらその点の滞留として数え直す。
+    /// Caption updates (`set_item_text`), resizes and DPI changes do not add or remove tabs, so
+    /// they do not pass through `forget_press`, and with the pointer still the next `DragOver`
+    /// does not come either. Trusting only the index would switch to **a tab that is not under the
+    /// cursor**. It looks up the point that was dwelt on again to check, and if it has shifted, the
+    /// count restarts as dwelling at that point.
     #[test]
     fn a_layout_shift_under_a_still_pointer_does_not_switch_to_the_old_index() {
         let mut state = strip_of_three(0);
         let window = HWND(std::ptr::null_mut());
 
-        // x=150 はタブ 1 の上。ここで滞留を始める。
+        // x=150 is over tab 1. Start dwelling here.
         on_drag_over(&mut state, window, pt(150));
         assert_eq!(state.drag_hover_tab, Some(1));
 
-        // 先頭タブのキャプションが伸びて配置が右へ 100 ずれた ＝ x=150 の下はタブ 0 になる。
+        // The first tab's caption grew and the layout shifted 100 to the right = under x=150 is
+        // now tab 0.
         for layout in &mut state.layouts[1..] {
             layout.tab_rect.left += 100;
             layout.tab_rect.right += 100;
@@ -1145,14 +1223,15 @@ mod tests {
 
         assert!(
             take_drag_switch_message(&mut state, window).is_none(),
-            "ずれた先（選択中のタブ 0）へは切り替えない"
+            "does not switch to where it shifted (the selected tab 0)"
         );
         assert_eq!(
             state.drag_hover_tab, None,
-            "その点はもう切替対象ではないので数え直しも起きない"
+            "that point is no longer a switch target, so no recount happens either"
         );
 
-        // 別のタブへずれた場合は、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
+        // If it shifted to another tab, the count restarts as dwelling at that point (waiting 700ms
+        // at the new position switches).
         let mut state = strip_of_three(0);
         on_drag_over(&mut state, window, pt(150));
         for layout in &mut state.layouts {
@@ -1161,39 +1240,40 @@ mod tests {
         }
         assert!(
             take_drag_switch_message(&mut state, window).is_none(),
-            "古い index では発火しない"
+            "does not fire for the old index"
         );
         assert_eq!(
             state.drag_hover_tab,
             Some(2),
-            "いまその点にあるタブの滞留として数え直す"
+            "recounts as dwelling on the tab now at that point"
         );
         assert!(state.drag_switch_timer);
     }
 
-    /// 配置がずれたら**強調も引き直す**（レビュー P3）。
+    /// When the layout shifts, **the highlight is looked up again too** (review P3).
     ///
-    /// この分岐へ来る前提はポインタの静止なので、次の `NFTB_DRAG_OVER` による自己修復を
-    /// 当てにできない。放っておくと、ずれる前のタブを光らせたまま別のタブへの切替を数える。
+    /// The premise for reaching this branch is a still pointer, so we cannot count on the next
+    /// `NFTB_DRAG_OVER` self-correcting. Left alone, the switch to another tab would be counted
+    /// while the pre-shift tab stays lit.
     #[test]
     fn a_layout_shift_moves_the_highlight_with_the_dwell() {
         let window = HWND(std::ptr::null_mut());
-        // (配置のずらし幅, 期待する強調, なぜ)
+        // (layout shift width, expected highlight, why)
         let cases: &[(i32, Option<TabHoverTarget>, &str)] = &[
             (
                 -100,
                 Some(TabHoverTarget::Tab(2)),
-                "隣のタブへずれた（切替を数え直す先と一致させる）",
+                "shifted to the next tab (matches where the switch is recounted)",
             ),
             (
                 100,
                 Some(TabHoverTarget::Tab(0)),
-                "選択中タブへずれた（切替対象ではないが、指しているタブは光らせる）",
+                "shifted to the selected tab (not a switch target, but the pointed tab lights up)",
             ),
             (
                 -10_000,
                 None,
-                "タブ列ごと窓の外へ出た（指しているタブが無い）",
+                "the whole tab strip went outside the viewport (no tab is pointed at)",
             ),
         ];
         for (dx, expected, why) in cases {

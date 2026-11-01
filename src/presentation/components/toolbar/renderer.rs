@@ -1,9 +1,10 @@
-//! コマンドバー（#677）の描画。
+//! Drawing of the command bar (#677).
 //!
-//! WinUI の `AppBarButton` に倣い、通常時はボタンの枠も塗りも描かず帯と一体にする。
-//! hover / pressed のときだけ角丸バックプレートを敷き、その上へグリフを載せる。
-//! 角丸は #675 で導入した [`AaCanvas`] のアンチエイリアス描画を使う（GDI の `RoundRect` は
-//! 角が階段状に濁る）。GDI+ が使えない場合は角丸なしの矩形へフォールバックする。
+//! Following WinUI's `AppBarButton`, a button draws neither a frame nor a fill in the normal
+//! state and blends into the bar. Only on hover / pressed is a rounded backplate laid down, with
+//! the glyph placed on top. The rounded corners use the anti-aliased drawing of [`AaCanvas`]
+//! introduced in #675 (GDI's `RoundRect` leaves the corners stair-stepped and muddy). When GDI+
+//! is unavailable it falls back to a rectangle without rounded corners.
 
 use super::state::{ButtonItem, ButtonLayout, CommandBarState};
 use crate::presentation::constants::layout::COMMAND_BAR_CORNER_RADIUS;
@@ -18,11 +19,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
-/// WM_PAINT ハンドラー。ダブルバッファリングでバー全体を描画する。
+/// The WM_PAINT handler. Draws the whole bar with double buffering.
 ///
-/// Mica 帯（#822）が有効なときは 32bpp DIB（[`GlassBuffer`]）へ描き、背景を塗らずに
-/// Mica を透かす。アイコン（`DrawIconEx`）と角丸バックプレート（GDI+）はアルファを持つため
-/// グラス上でもそのまま載る。無効なときは従来どおり DDB＋不透明背景へフォールバックする。
+/// When the Mica band (#822) is enabled it draws into a 32bpp DIB ([`GlassBuffer`]) and lets
+/// Mica show through without painting the background. The icons (`DrawIconEx`) and the rounded
+/// backplates (GDI+) carry alpha, so they sit on the glass as they are. When disabled it falls
+/// back to a DDB plus an opaque background as before.
 pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
     unsafe {
         let mut client_rect = RECT::default();
@@ -33,8 +35,8 @@ pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
 
-        // Mica 有効時は 32bpp DIB へ描いて Mica を透かす。DIB 生成に失敗、または非 Mica の
-        // ときは下の従来 DDB 描画へフォールバックする。
+        // When Mica is enabled, draw into a 32bpp DIB to let Mica show through. If creating the DIB
+        // fails, or when not on Mica, fall back to the conventional DDB drawing below.
         if state.mica_active
             && let Some(buf) = GlassBuffer::begin(hdc, width, height)
         {
@@ -57,22 +59,23 @@ pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
     }
 }
 
-/// バッファ DC（`hdc`）へバーの中身を描く。`glass` のときは背景を塗らず（Mica を残す）、
-/// 区切り線もアルファ付き（GDI+）で描く。
+/// Draws the contents of the bar into the buffer DC (`hdc`). When `glass`, the background is not
+/// painted (Mica is left in place) and the separators are drawn with alpha (GDI+) too.
 unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &CommandBarState, glass: bool) {
     unsafe {
         if !glass {
-            // 帯の地。親の WM_PAINT と同色のため、境目が見えないまま溶け込む。
+            // The bar's background. It has the same color as the parent's WM_PAINT, so it blends
+            // in with no visible seam.
             let bg_brush = CreateSolidBrush(state.colors.bar_bg);
             let _ = FillRect(hdc, client_rect, bg_brush);
             let _ = DeleteObject(bg_brush.into());
         }
 
-        // AaCanvas は WM_PAINT につき 1 枚（行ごとに作ると生成コストが乗る）。
+        // One AaCanvas per WM_PAINT (creating one per row would add creation cost).
         let canvas = AaCanvas::new(hdc);
 
         for &sep in &state.separators {
-            // グラス上ではアルファを持つ GDI+ で描く（GDI の FillRect はアルファ 0 で消える）。
+            // On glass, draw with GDI+, which has alpha (GDI's FillRect disappears at alpha 0).
             match canvas.as_ref() {
                 Some(c) if glass => c.fill_round_rect(sep, 0, state.colors.separator),
                 _ => {
@@ -101,9 +104,10 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &CommandBarState, glas
     }
 }
 
-/// ボタン 1 個を描く。
+/// Draws one button.
 ///
-/// 無効なボタンは hover / pressed のバックプレートを敷かない（触れないことを見た目で示す）。
+/// A disabled button gets no hover / pressed backplate (showing by its look that it cannot be
+/// touched).
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_button(
     hdc: HDC,
@@ -117,9 +121,10 @@ unsafe fn draw_button(
     dpi: u32,
 ) {
     unsafe {
-        // ハイコントラストでは角丸を落とし、hover / pressed を塗りではなく 1px 枠で示す（#905）。
-        // アイコンは `apply_theme` の時点で色を焼き込んだ `HICON` なので、面を
-        // `COLOR_HIGHLIGHT` で塗ると前景だけ取り残されてコントラストが崩れる。
+        // In high contrast, drop the rounded corners and show hover / pressed with a 1px frame
+        // rather than a fill (#905). The icon is an `HICON` whose color was baked in at the time of
+        // `apply_theme`, so painting the surface with `COLOR_HIGHLIGHT` would leave only the
+        // foreground behind and break the contrast.
         let radius = if colors.high_contrast {
             0
         } else {
@@ -128,13 +133,13 @@ unsafe fn draw_button(
 
         if button.enabled {
             if colors.high_contrast {
-                // HC は塗りでなく 1px 枠。フェードしない（#682 は面の濃さでしか表せない）ので
-                // hover の有無だけを見る。
+                // HC uses a 1px frame, not a fill. It does not fade (#682 can only be expressed by
+                // the density of a surface), so only whether there is hover is looked at.
                 if is_pressed || hover_alpha > 0.0 {
                     frame_backplate(hdc, canvas, layout.rect, radius, colors.hover_stroke);
                 }
             } else if is_pressed {
-                // 押下は手応えなので待たせない（フェードするのは hover だけ）。
+                // A press is tactile feedback, so it is not made to wait (only hover fades).
                 fill_backplate(hdc, canvas, layout.rect, radius, colors.button_pressed_bg);
             } else {
                 fade_backplate(
@@ -149,8 +154,8 @@ unsafe fn draw_button(
             }
         }
 
-        // キーボードフォーカスの枠は、hover/pressed の有無や有効・無効に関わらず描く
-        // （フォーカスがどこにあるか分からなくなるのを防ぐ）。
+        // The keyboard focus frame is drawn regardless of hover/pressed and of enabled / disabled
+        // (to prevent losing track of where the focus is).
         if is_focused {
             frame_backplate(hdc, canvas, layout.rect, radius, colors.focus_stroke);
         }
@@ -178,7 +183,7 @@ unsafe fn draw_button(
     }
 }
 
-/// 角丸の塗り。GDI+ が使えないときは角丸なしの矩形で代替する。
+/// A rounded fill. When GDI+ is unavailable, a rectangle without rounded corners substitutes.
 unsafe fn fill_backplate(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -196,12 +201,14 @@ unsafe fn fill_backplate(
     }
 }
 
-/// hover のバックプレートを濃さ `alpha`（0..=1）で敷く（#682）。
+/// Lays down the hover backplate at density `alpha` (0..=1) (#682).
 ///
-/// Mica 帯（#822）では地を塗らずグラスを透かすので、補間の始点になる「地の色」が存在しない。
-/// GDI+ が使えるならアルファ付きで**重ねる**ことでどちらの経路も同じ 1 本で扱える。
-/// GDI+ が無いときだけ `ground`（帯の地）との補間へ落とす — このフォールバックは `alpha == 1`
-/// で従来の不透明塗りに一致するので、グラス上でも hover 自体が消えることはない。
+/// On the Mica band (#822) the background is not painted and the glass shows through, so there is
+/// no "background color" to serve as the start of the interpolation. If GDI+ is available,
+/// **overlaying** with alpha lets both routes be handled by the same single path. Only when GDI+
+/// is absent does it fall to interpolating with `ground` (the bar's background) — this fallback
+/// matches the conventional opaque fill at `alpha == 1`, so the hover itself never disappears
+/// even on glass.
 unsafe fn fade_backplate(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -226,10 +233,11 @@ unsafe fn fade_backplate(
     }
 }
 
-/// 角丸の 1px 枠。GDI+ が使えないときは直角の `FrameRect` へフォールバックする。
+/// A rounded 1px frame. When GDI+ is unavailable, it falls back to a square-cornered `FrameRect`.
 ///
-/// ハイコントラスト（#905）では hover / pressed の表現そのものがこの枠なので、GDI+ 不在でも
-/// 描かないわけにいかない（塗りと違って「無くても分かる」装飾ではない）。
+/// In high contrast (#905) this frame is the very expression of hover / pressed, so it cannot be
+/// left undrawn even without GDI+ (unlike a fill, it is not a decoration that "is understood
+/// even when absent").
 unsafe fn frame_backplate(
     hdc: HDC,
     canvas: Option<&AaCanvas>,

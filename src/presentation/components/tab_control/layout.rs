@@ -1,14 +1,16 @@
-//! タブ配置の計算（幅圧縮は #1255、横スクロールは #1257）。
+//! Computation of the tab layout (width compression is #1255, horizontal scrolling is #1257).
 //!
-//! `TabControl` のメソッドではなく自由関数として置く。`wnd_proc` が `GWLP_USERDATA` から
-//! 引けるのは [`TabState`] だけで、帯の幅が変わる `WM_SIZE` からも配置を作り直す必要が
-//! あるため（幅は圧縮量に効く）。
+//! These are free functions rather than methods of `TabControl`. All that `wnd_proc` can fetch
+//! from `GWLP_USERDATA` is the [`TabState`], and the layout also has to be rebuilt from `WM_SIZE`,
+//! where the tab bar width changes (the width affects the amount of compression).
 //!
-//! 幅の決め方（[`shrink_cap`] / [`place`]）は Win32 に触れない純関数に分けてある。
+//! How widths are decided ([`shrink_cap`] / [`place`]) is split out into pure functions that do not
+//! touch Win32.
 //!
-//! 横スクロールの送り量（[`scroll_x`](TabState::scroll_x)）は [`place`] の原点へ織り込むので、
-//! **[`layouts`](TabState::layouts) は常にクライアント座標**になる。矩形を読む側（ヒットテスト・
-//! ドラッグ・支援技術・+ ボタン）が送り量を意識しないで済むのはこのため（[`scroll`] 参照）。
+//! The horizontal scroll offset ([`scroll_x`](TabState::scroll_x)) is incorporated into the origin
+//! of [`place`], so **[`layouts`](TabState::layouts) is always in client coordinates**. This is why
+//! whoever reads the rectangles (hit testing, dragging, assistive technology, the + button) does
+//! not have to be aware of the scroll offset (see [`scroll`]).
 
 use super::state::{TabLayout, TabState};
 use super::{new_tab_button, scroll};
@@ -19,15 +21,16 @@ use crate::presentation::constants::layout::{
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HFONT, ReleaseDC, SelectObject};
 
-/// 96dpi 基準の論理ピクセルを実ピクセルへ。タブバー全体でこの 1 本を使う。
+/// Converts logical pixels at 96dpi to real pixels. The whole tab bar uses this one function.
 pub(crate) fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
 }
 
-/// キャプション以外がタブ 1 枚で占める幅（左右の余白・アイコン・×とその間隔）。
+/// Width one tab occupies apart from the caption (left and right padding, icon, the × and its
+/// gap).
 ///
-/// [`TAB_MIN_WIDTH`] はこれを上回っている必要がある。下回ると圧縮したタブで
-/// テキスト矩形が反転し、アイコンと×も重なる。
+/// [`TAB_MIN_WIDTH`] must exceed this. If it is below, the text rectangle of a compressed tab
+/// inverts, and the icon and the × overlap as well.
 fn chrome_width(dpi: u32) -> i32 {
     scale(TAB_LEFT_PADDING, dpi)
         + scale(TAB_ICON_SIZE, dpi)
@@ -37,12 +40,14 @@ fn chrome_width(dpi: u32) -> i32 {
         + scale(TAB_RIGHT_PADDING, dpi)
 }
 
-/// 全タブの矩形を作り直す。**枚数・キャプション・DPI・帯の幅が変わったら必ず呼ぶ。**
+/// Rebuilds the rectangles of all tabs. **Always call this when the tab count, a caption, the DPI
+/// or the tab bar width changes.**
 ///
-/// 送り量（#1257）は上限へ丸め直すだけで、選択タブを追いかけはしない。ここで追いかけると、
-/// 背景の列挙がキャプションを書き換えるたびに手動でスクロールした位置が巻き戻る。追随は
-/// 選択が変わる経路（`set_current_sel` / `select_tab`）が
-/// [`scroll_into_view`](super::TabControl::scroll_into_view) で行う。
+/// The scroll offset (#1257) is only re-clamped to its upper limit; it does not follow the
+/// selected tab. If it followed here, the manually scrolled position would be rolled back every
+/// time a background listing rewrites a caption. Following is done by the paths where the
+/// selection changes (`set_current_sel` / `select_tab`) through
+/// [`scroll_into_view`](super::TabControl::scroll_into_view).
 pub(crate) fn recompute(state: &mut TabState, hwnd: HWND) {
     let (dpi, font) = (state.dpi, state.font);
     let min_w = scale(TAB_MIN_WIDTH, dpi);
@@ -54,14 +59,16 @@ pub(crate) fn recompute(state: &mut TabState, hwnd: HWND) {
         .map(|item| (chrome + measure_text_width(hwnd, font, dpi, &item.caption)).max(min_w))
         .collect();
 
-    // タブに使えるのは、+ ボタン（#679）の場所を除いた残り。ここへ収めておけば
-    // ボタンの右端クランプは発生せず、末尾タブへ重ならない。
+    // What the tabs can use is what remains after excluding the place of the + button (#679). If
+    // they fit in here, the right-end clamp of the button does not occur and it does not overlap
+    // the last tab.
     let available = (state.client_width - new_tab_button::reserved_width(dpi)).max(0);
     let cap = shrink_cap(&natural, available, min_w);
     let strip_width = capped_total(&natural, cap).min(i32::MAX as i64) as i32;
 
-    // 最小幅まで詰めても収まらない ＝ 横スクロール（#1257）へ切り替える。シェブロン 2 つの
-    // ぶんだけ窓が狭まるが、`cap` はここでも下限に張り付いたままなので測り直しは要らない。
+    // Not fitting even when squeezed to the minimum width = switch to horizontal scrolling
+    // (#1257). The window narrows by the two chevrons, but `cap` stays pinned at its lower limit
+    // here too, so no re-measuring is needed.
     state.geometry = if strip_width > available {
         let (viewport_left, viewport_right) = scroll::viewport(state.client_width, dpi);
         scroll::StripGeometry {
@@ -78,7 +85,8 @@ pub(crate) fn recompute(state: &mut TabState, hwnd: HWND) {
             max_scroll: 0,
         }
     };
-    // 枚数が減った・帯が広がったぶんは送り量から落とす（溢れが解消したら 0 に戻る）。
+    // Drop from the scroll offset what a smaller tab count or a wider tab bar no longer needs (it
+    // returns to 0 once the overflow is resolved).
     state.scroll_x = state.scroll_x.clamp(0, state.geometry.max_scroll);
     state.layouts = place(
         &natural,
@@ -88,24 +96,27 @@ pub(crate) fn recompute(state: &mut TabState, hwnd: HWND) {
     );
 }
 
-/// 自然幅の列 `natural` を `available` に収めるためのタブ幅の上限（#1255）。
+/// The upper limit of the tab width needed to fit the sequence of natural widths `natural` into
+/// `available` (#1255).
 ///
-/// `Σ min(natural_i, cap) <= available` を満たす最大の `cap` を返す。**短いタブは自然幅の
-/// まま、長いタブだけが `cap` まで詰まる**。一律の比例縮小にすると、収まっている短いタブまで
-/// 無駄に縮んでキャプションが消える。
+/// Returns the largest `cap` that satisfies `Σ min(natural_i, cap) <= available`. **Short tabs
+/// keep their natural width; only long tabs are squeezed down to `cap`**. With a uniform
+/// proportional shrink, even short tabs that already fit would shrink needlessly and their
+/// captions would vanish.
 ///
-/// 下限は `min_w`（それ以上詰めるとアイコンと×が潰れる）。全部を `min_w` にしても収まらない
-/// 枚数では `min_w` を返し、タブ列は窓を超える — そこから先へは横スクロール（#1257）で届く。
+/// The lower limit is `min_w` (squeezing further would crush the icon and the ×). For a tab count
+/// that does not fit even with everything at `min_w`, it returns `min_w` and the tab strip exceeds
+/// the window — what lies beyond is reached by horizontal scrolling (#1257).
 fn shrink_cap(natural: &[i32], available: i32, min_w: i32) -> i32 {
     let widest = natural.iter().copied().max().unwrap_or(min_w);
     if capped_total(natural, widest) <= available as i64 {
-        return widest; // 圧縮不要
+        return widest; // no compression needed
     }
-    // `capped_total` は `cap` について単調非減少なので二分探索できる。`min_w` は収まらなくても
-    // 下限として必ず採る（`lo` は常に答えの候補）。
+    // `capped_total` is monotonically non-decreasing in `cap`, so binary search works. `min_w` is
+    // always taken as the lower limit even if it does not fit (`lo` is always a candidate answer).
     let (mut lo, mut hi) = (min_w, widest);
     while lo < hi {
-        // 上側へ丸める（`lo` を答えの候補に保つため、`mid` は必ず `lo` より大きくする）。
+        // Round up (to keep `lo` a candidate answer, `mid` must always be greater than `lo`).
         let mid = lo + (hi - lo + 1) / 2;
         if capped_total(natural, mid) <= available as i64 {
             lo = mid;
@@ -116,19 +127,20 @@ fn shrink_cap(natural: &[i32], available: i32, min_w: i32) -> i32 {
     lo
 }
 
-/// タブ幅を `cap` で頭打ちにしたときのタブ列の総幅。
+/// Total width of the tab strip when the tab width is capped at `cap`.
 fn capped_total(natural: &[i32], cap: i32) -> i64 {
     natural.iter().map(|&w| w.min(cap) as i64).sum()
 }
 
-/// 幅の決まったタブを `origin_x` から左詰めで並べ、各部の矩形を作る。
+/// Lines up the tabs with decided widths from `origin_x`, left-aligned, and builds the rectangle
+/// of each part.
 ///
 /// ```text
 /// [left_pad][icon(16px)][icon_gap][  text  ][close_gap][×(16px)][right_pad]
 /// ```
 ///
-/// `origin_x` は「窓の左端 − 送り量」（#1257）。ここで一度だけ効かせることで、以降どの経路も
-/// 素のクライアント座標として矩形を扱える。
+/// `origin_x` is "left edge of the window − scroll offset" (#1257). By applying it just once here,
+/// every later path can treat the rectangles as plain client coordinates.
 fn place(natural: &[i32], cap: i32, dpi: u32, origin_x: i32) -> Vec<TabLayout> {
     let tab_h = scale(TAB_CONTROL_HEIGHT, dpi);
     let left_pad = scale(TAB_LEFT_PADDING, dpi);
@@ -150,7 +162,7 @@ fn place(natural: &[i32], cap: i32, dpi: u32, origin_x: i32) -> Vec<TabLayout> {
             bottom: tab_h,
         };
 
-        // アイコン矩形（縦中央揃え）
+        // Icon rectangle (vertically centered)
         let icon_top = (tab_h - icon_size) / 2;
         let icon_rect = RECT {
             left: tab_rect.left + left_pad,
@@ -159,7 +171,7 @@ fn place(natural: &[i32], cap: i32, dpi: u32, origin_x: i32) -> Vec<TabLayout> {
             bottom: icon_top + icon_size,
         };
 
-        // ×ボタン矩形（縦中央揃え）
+        // × button rectangle (vertically centered)
         let btn_top = (tab_h - close_size) / 2;
         let close_btn_rect = RECT {
             left: tab_rect.right - right_pad - close_size,
@@ -168,8 +180,9 @@ fn place(natural: &[i32], cap: i32, dpi: u32, origin_x: i32) -> Vec<TabLayout> {
             bottom: btn_top + close_size,
         };
 
-        // テキスト矩形（アイコン右端 + icon_gap 〜 ×ボタン左端 - close_gap）。
-        // 圧縮しても潰れないのは `TAB_MIN_WIDTH` が `chrome_width` を上回っているため。
+        // Text rectangle (right edge of the icon + icon_gap to left edge of the × button -
+        // close_gap). It does not collapse under compression because `TAB_MIN_WIDTH` exceeds
+        // `chrome_width`.
         let text_rect = RECT {
             left: icon_rect.right + icon_gap,
             top: 0,
@@ -188,8 +201,9 @@ fn place(natural: &[i32], cap: i32, dpi: u32, origin_x: i32) -> Vec<TabLayout> {
     layouts
 }
 
-/// キャプション文字列のピクセル幅を計測する。
-/// フォントが未設定の場合は文字数 × 8px (96dpi 基準) を DPI スケールした近似値を返す。
+/// Measures the pixel width of the caption string.
+/// When no font is set, returns an approximation: the character count × 8px (at 96dpi), scaled
+/// by DPI.
 fn measure_text_width(hwnd: HWND, font: HFONT, dpi: u32, text: &str) -> i32 {
     let fallback = scale(text.chars().count() as i32 * 8, dpi);
     if font.is_invalid() || text.is_empty() {
@@ -214,7 +228,7 @@ fn measure_text_width(hwnd: HWND, font: HFONT, dpi: u32, text: &str) -> i32 {
 mod tests {
     use super::*;
 
-    /// 帯に余裕があれば誰も縮まない。
+    /// If the tab bar has room, no tab shrinks.
     #[test]
     fn tabs_keep_their_natural_width_when_the_bar_has_room() {
         let natural = [100, 200, 60];
@@ -223,7 +237,7 @@ mod tests {
         assert_eq!(widths, natural);
     }
 
-    /// 溢れたら帯に収まるところまで詰める。
+    /// On overflow, squeeze until it fits in the tab bar.
     #[test]
     fn tabs_shrink_until_the_strip_fits() {
         let natural = [200, 200, 200];
@@ -233,11 +247,12 @@ mod tests {
         assert_eq!(capped_total(&natural, cap), available as i64);
     }
 
-    /// 詰まるのは上限を超えたタブだけ。収まっている短いタブは自然幅のまま
-    /// （一律の比例縮小だと短いタブのキャプションまで消える）。
+    /// Only tabs above the limit get squeezed. Short tabs that already fit keep their natural width
+    /// (with a uniform proportional shrink, even the captions of short tabs would vanish).
     #[test]
     fn only_the_wide_tabs_give_up_width() {
-        // 短い 70 が 2 枚と、広い 300 が 2 枚。available=540 → 70*2 + cap*2 = 540 → cap=200。
+        // Two short ones at 70 and two wide ones at 300. available=540 → 70*2 + cap*2 = 540 →
+        // cap=200.
         let natural = [70, 300, 70, 300];
         let cap = shrink_cap(&natural, 540, 60);
         assert_eq!(cap, 200);
@@ -247,7 +262,7 @@ mod tests {
         );
     }
 
-    /// 上限は「収まる最大」。1px 広げると溢れる境界で止まる。
+    /// The cap is "the largest that fits". It stops at the boundary where 1px more would overflow.
     #[test]
     fn the_cap_is_the_widest_one_that_still_fits() {
         let natural = [200, 200, 200];
@@ -255,17 +270,18 @@ mod tests {
             let cap = shrink_cap(&natural, available, 60);
             assert!(
                 capped_total(&natural, cap) <= available as i64,
-                "available={available} で溢れた"
+                "overflowed at available={available}"
             );
             assert!(
                 capped_total(&natural, cap + 1) > available as i64,
-                "available={available} でまだ広げられる"
+                "can still be widened at available={available}"
             );
         }
     }
 
-    /// 最小幅より下へは詰めない（アイコンと×が潰れる）。収まらない枚数ではタブ列が窓を
-    /// 超えたままになり、その先へは横スクロール（#1257）で届く。
+    /// Never squeezed below the minimum width (the icon and the × would be crushed). For a tab
+    /// count that does not fit, the tab strip stays beyond the window, and what lies beyond is
+    /// reached by horizontal scrolling (#1257).
     #[test]
     fn the_cap_never_goes_below_the_minimum_width() {
         let natural = [100; 10];
@@ -275,13 +291,15 @@ mod tests {
         assert_eq!(
             layouts.last().unwrap().tab_rect.right,
             600,
-            "窓を超えたまま"
+            "stays beyond the window"
         );
     }
 
-    /// 送り量は原点へ織り込まれ、タブの各部が揃って動く（#1257）。
+    /// The scroll offset is incorporated into the origin, and every part of a tab moves together
+    /// (#1257).
     ///
-    /// ここで一度だけ効かせるので、矩形を読む側は素のクライアント座標として扱える。
+    /// It is applied just once here, so whoever reads the rectangles can treat them as plain
+    /// client coordinates.
     #[test]
     fn the_scroll_offset_is_baked_into_every_rect() {
         let natural = [100, 100, 100];
@@ -294,15 +312,16 @@ mod tests {
             assert_eq!(s.icon_rect.left, b.icon_rect.left - 150);
             assert_eq!(s.text_rect.right, b.text_rect.right - 150);
             assert_eq!(s.close_btn_rect.left, b.close_btn_rect.left - 150);
-            // 縦は動かさない。
+            // The vertical direction does not move.
             assert_eq!(s.tab_rect.top, b.tab_rect.top);
             assert_eq!(s.icon_rect.bottom, b.icon_rect.bottom);
         }
-        // 先頭タブは窓の左外へ出る（＝ 送った先が見える）。
+        // The first tab goes out to the left of the window (i.e. what was scrolled to is visible).
         assert!(scrolled[0].tab_rect.right < 0);
     }
 
-    /// 帯の幅が 0（初回 `WM_SIZE` の前）でも最小幅で並ぶ。
+    /// Even with a tab bar width of 0 (before the first `WM_SIZE`), tabs line up at the minimum
+    /// width.
     #[test]
     fn a_zero_width_bar_still_lays_tabs_out_at_the_minimum() {
         let natural = [100, 100];
@@ -310,14 +329,14 @@ mod tests {
         assert_eq!(widths_of(&place(&natural, 60, 96, 0)), vec![60, 60]);
     }
 
-    /// タブが 1 枚も無いときは何も並べない（`max()` が `None` になる経路）。
+    /// With no tabs at all, nothing is laid out (the path where `max()` is `None`).
     #[test]
     fn an_empty_strip_is_laid_out_without_panicking() {
         assert_eq!(shrink_cap(&[], 0, 60), 60);
         assert!(place(&[], 60, 96, 0).is_empty());
     }
 
-    /// 圧縮後もタブは隙間なく左詰めで並ぶ。
+    /// Even after compression the tabs line up left-aligned with no gaps.
     #[test]
     fn shrunken_tabs_stay_adjacent() {
         let natural = [200, 300, 90];
@@ -328,10 +347,11 @@ mod tests {
         }
     }
 
-    /// 最小幅まで詰めてもアイコン・×・テキストが潰れない（受け入れ条件, #1255）。
+    /// Even squeezed to the minimum width, the icon, the × and the text do not collapse
+    /// (acceptance condition, #1255).
     ///
-    /// `TAB_MIN_WIDTH` が `chrome_width` を上回っていることの検証でもある。DPI ごとに
-    /// 端数の落ち方が違うため、実際に使う倍率で確かめる。
+    /// It also verifies that `TAB_MIN_WIDTH` exceeds `chrome_width`. The rounding of fractions
+    /// differs per DPI, so check with the scales actually used.
     #[test]
     fn the_minimum_width_keeps_room_for_the_icon_and_the_close_button() {
         for dpi in [96, 120, 144, 168, 192, 240, 288] {
@@ -340,25 +360,26 @@ mod tests {
             assert_eq!(
                 l.icon_rect.right - l.icon_rect.left,
                 scale(TAB_ICON_SIZE, dpi),
-                "dpi={dpi}: アイコンが痩せた"
+                "dpi={dpi}: the icon got thinner"
             );
             assert_eq!(
                 l.close_btn_rect.right - l.close_btn_rect.left,
                 scale(TAB_CLOSE_BUTTON_SIZE, dpi),
-                "dpi={dpi}: ×が痩せた"
+                "dpi={dpi}: the × got thinner"
             );
             assert!(
                 l.text_rect.left < l.text_rect.right,
-                "dpi={dpi}: テキスト矩形が反転した"
+                "dpi={dpi}: the text rectangle inverted"
             );
             assert!(
                 l.icon_rect.right <= l.text_rect.left && l.text_rect.right <= l.close_btn_rect.left,
-                "dpi={dpi}: アイコン・テキスト・×が重なった"
+                "dpi={dpi}: the icon, text and × overlapped"
             );
         }
     }
 
-    /// 圧縮が効いていれば + ボタン（#679）は末尾タブの直後に出る ＝ 右端クランプは起きない。
+    /// If compression has taken effect, the + button (#679) appears right after the last tab = the
+    /// right-end clamp does not occur.
     #[test]
     fn a_shrunken_strip_leaves_room_for_the_new_tab_button() {
         let client_width = 400;
@@ -373,13 +394,17 @@ mod tests {
         );
 
         let tabs_right = layouts.last().unwrap().tab_rect.right;
-        assert!(tabs_right <= available, "タブ列が使える幅を超えた");
+        assert!(
+            tabs_right <= available,
+            "the tab strip exceeded the usable width"
+        );
         let plus = new_tab_button::button_rect(tabs_right, client_width, dpi);
-        assert!(plus.left >= tabs_right, "+ が末尾タブへ重なった");
-        assert!(plus.right <= client_width, "+ が帯の外へ出た");
+        assert!(plus.left >= tabs_right, "the + overlapped the last tab");
+        assert!(plus.right <= client_width, "the + went outside the tab bar");
     }
 
-    /// 幅の決め方は DPI に相似（同じ倍率の入力なら出力も同じ倍率）。
+    /// How widths are decided is similar under DPI (input at the same scale gives output at the
+    /// same scale).
     #[test]
     fn the_layout_scales_with_dpi() {
         let base = place(&[100, 300], shrink_cap(&[100, 300], 320, 60), 96, 0);

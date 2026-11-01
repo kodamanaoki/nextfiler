@@ -1,9 +1,11 @@
-//! DriveBar（#832）のウィンドウ状態。
+//! The window state of the DriveBar (#832).
 //!
-//! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
-//! メソッドはすべて `&self` のため、ウィンドウプロシージャと共有する可変状態は `Cell` /
-//! `RefCell` の内部可変で持つ。単一の UI スレッド上でのみ触り、描画（`WM_PAINT`）と
-//! 状態更新（`add_drive` 等）が入れ子にならないため借用が競合することはない。
+//! All methods of the trait
+//! [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) take
+//! `&self`, so the mutable state shared with the window procedure is held through the interior
+//! mutability of `Cell` / `RefCell`. It is touched only on the single UI thread, and drawing
+//! (`WM_PAINT`) and state updates (`add_drive` etc.) are never nested, so borrows never
+//! conflict.
 
 use super::capacity::{CapacityCache, new_cache};
 use crate::presentation::accessibility::bar::BarSignature;
@@ -15,46 +17,52 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-/// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
+/// The mutable state the window procedure touches via `GWLP_USERDATA`.
 pub(crate) struct DriveBarState {
-    /// 表示するドライブ文字列。`add_drive` / `clear_drives` で更新する。値は供給元
-    /// `FileSystem::list_drives()` の返り値そのままで、ローカルでは **`"C:\"` 形式**
-    /// （末尾区切り付き）。照合時はこの末尾区切りを落として比較する（#972）。
+    /// The drive strings to display. Updated by `add_drive` / `clear_drives`. The values are the
+    /// return value of the source `FileSystem::list_drives()` as is, and locally they are in the
+    /// **`"C:\"` form** (with a trailing separator). When matching, this trailing separator is
+    /// dropped before comparing (#972).
     pub(crate) drives: RefCell<Vec<String>>,
-    /// 選択中のインデックス。`set_cur_sel` / `select_drive_from_path` で更新する。
-    /// これらは表示同期のみで、親へ `CBN_SELCHANGE` を送らない（`CB_SETCURSEL` と同じ意味論）。
+    /// The selected index. Updated by `set_cur_sel` / `select_drive_from_path`.
+    /// These only synchronize the display and do not send `CBN_SELCHANGE` to the parent (the same
+    /// semantics as `CB_SETCURSEL`).
     pub(crate) selected: Cell<Option<usize>>,
-    /// フィールドの hover と、そこへ出入りするフェード（#682）。
+    /// The hover of the field and the fade in and out of it (#682).
     ///
-    /// この島の hover 対象は 1 つだけなのでキーは `()`。読み書きは
-    /// [`set_hover`](Self::set_hover) / [`hover_alpha`](Self::hover_alpha) を通す
-    /// （`Cell` は中身を取り出して書き戻す必要があり、素で触ると更新を落としやすい）。
+    /// This island has only one hover target, so the key is `()`. Reads and writes go through
+    /// [`set_hover`](Self::set_hover) / [`hover_alpha`](Self::hover_alpha) (a `Cell` requires
+    /// taking the content out and writing it back, so touching it raw easily drops an update).
     pub(crate) hover: Cell<WindowHoverFade<()>>,
-    /// キーボードフォーカス中か。
+    /// Whether it has keyboard focus.
     pub(crate) focused: Cell<bool>,
-    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    /// Whether `TrackMouseEvent(TME_LEAVE)` is already subscribed. Cleared on receiving
+    /// `WM_MOUSELEAVE`.
     pub(crate) tracking_mouse: Cell<bool>,
-    /// 現在の配色。テーマ切替で `Toolbar` から差し替わる。
+    /// The current colors. Swapped in from `Toolbar` on a theme switch.
     pub(crate) colors: Cell<DriveBarColors>,
-    /// ドロップダウンを自前ポップアップ（#853）で描くためのテーマ。テーマ適用前
-    /// （`apply_theme` を一度も通っていない起動直後）は `None` で、そのときだけ標準メニューで出る。
+    /// The theme for drawing the dropdown with the self-drawn popup (#853). Before the theme is
+    /// applied (right after startup, when `apply_theme` has never been passed), it is `None`, and
+    /// only then is the standard menu shown.
     pub(crate) menu_style: Cell<Option<MenuPopupStyle>>,
     pub(crate) dpi: Cell<u32>,
-    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき島の外周を塗らずグラスを残し、
-    /// 島とテキストをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
+    /// Whether Mica has been extended into the header band (#822). When true, the outer edge of
+    /// the island is not painted and the glass is left, and the island and text are drawn with
+    /// alpha. When false (an unsupported OS), it is opaque as before.
     pub(crate) mica_active: Cell<bool>,
-    /// ドライブ名の描画フォント（本文 UI フォント）。
+    /// The font for drawing drive names (the body UI font).
     pub(crate) font: Cell<HFONT>,
-    /// 島に紐づく空き容量ツールチップ（#881）。ツールは 1 個（島のクライアント矩形）。
-    /// 生成失敗時は `None` で、そのとき容量ツールチップだけが出なくなる。
-    /// 文字列の更新（`&mut Tooltip` が要る）を `&self` のトレイトメソッド・`wnd_proc` から
-    /// 行うため `RefCell` に置く。
+    /// The free-space tooltip tied to the island (#881). There is one tool (the island's client
+    /// rectangle). `None` if creation failed, in which case only the capacity tooltip no longer
+    /// appears. It is held in a `RefCell` because updating the string (which needs
+    /// `&mut Tooltip`) is done from the `&self` trait methods and `wnd_proc`.
     pub(crate) tooltip: RefCell<Option<Tooltip>>,
-    /// ドライブごとの空き容量キャッシュ（#881）。背景スレッドが書き、UI スレッドが読む。
-    /// 遅いドライブの問い合わせで UI を塞がないための土台（`capacity` モジュール参照）。
+    /// The per-drive free-space cache (#881). A background thread writes it and the UI thread
+    /// reads it. The foundation that keeps the UI from being blocked by queries to slow drives
+    /// (see the `capacity` module).
     pub(crate) capacities: CapacityCache,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
-    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    /// The state when a WinEvent was last sent to assistive technology (#1222).
+    /// Only [`accessible::notify_changes`](super::accessible::notify_changes) reads and writes it.
     pub(crate) last_a11y: Cell<BarSignature>,
 }
 
@@ -77,14 +85,14 @@ impl DriveBarState {
         }
     }
 
-    /// 選択中のドライブ文字列。未選択なら `None`。
+    /// The selected drive string. `None` if nothing is selected.
     pub(crate) fn selected_drive(&self) -> Option<String> {
         let idx = self.selected.get()?;
         self.drives.borrow().get(idx).cloned()
     }
 
-    /// hover を切り替える（#682）。状態が変わったら `true`。再描画とコマ送りタイマーは
-    /// [`WindowHoverFade`] が面倒を見る。
+    /// Switches the hover (#682). Returns `true` if the state changed. Redrawing and the
+    /// frame-by-frame advance timer are taken care of by [`WindowHoverFade`].
     pub(crate) fn set_hover(&self, window: HWND, hovered: bool) -> bool {
         let mut fade = self.hover.get();
         let changed = fade.set_target(
@@ -96,19 +104,19 @@ impl DriveBarState {
         changed
     }
 
-    /// フェードを 1 コマ進める（#682）。
+    /// Advances the fade by one frame (#682).
     pub(crate) fn tick_hover(&self, window: HWND) {
         let mut fade = self.hover.get();
         fade.tick(window);
         self.hover.set(fade);
     }
 
-    /// 現在の hover の濃さ（0..=1, #682）。
+    /// The current hover intensity (0..=1, #682).
     pub(crate) fn hover_alpha(&self) -> f32 {
         self.hover.get().alpha(())
     }
 
-    /// フェードのタイマーを落とす（`Drop`, #682）。
+    /// Kills the fade timer (`Drop`, #682).
     pub(crate) fn stop_hover(&self, window: HWND) {
         let mut fade = self.hover.get();
         fade.stop(window);

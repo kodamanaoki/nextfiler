@@ -1,8 +1,9 @@
-//! 自前ポップアップメニューのウィンドウ（#853）。
+//! The window of the custom popup menu (#853).
 //!
-//! クラス登録・生成/破棄・`WM_PAINT` / `WM_GETOBJECT` の受け口だけを持つ。
-//! **マウスとキーボードはここへは来ない**——[`session`](super::session) がモーダルループの中で
-//! 直接処理する（標準メニューと同じく、フォーカスを奪わずに操作を受けるため）。
+//! It has only class registration, creation/destruction and the receivers for `WM_PAINT` /
+//! `WM_GETOBJECT`. **The mouse and keyboard do not come here** — [`session`](super::session)
+//! handles them directly inside the modal loop (to receive input without taking the focus, the
+//! same as the standard menu).
 
 use std::cell::Cell;
 use std::sync::Once;
@@ -24,77 +25,87 @@ use super::layout::{self, ItemMetrics, Metrics, PopupLayout};
 use super::{MenuColors, MenuPopupStyle};
 use crate::presentation::accessibility::bar::{self, BarSignature};
 
-/// ウィンドウクラス名。支援技術の生存確認（`bar::is_class`）でも使う。
+/// The window class name. It is also used for the liveness check of assistive technology
+/// (`bar::is_class`).
 pub(crate) const CLASS_NAME: PCWSTR = w!("NextFilerPopupMenu");
 
-/// 支援技術の既定アクション（[`accessible`](super::accessible)）から
-/// [`session`](super::session) のモーダルループへ実行を頼む私用メッセージ。
+/// A private message with which the default action of assistive technology
+/// ([`accessible`](super::accessible)) asks the modal loop of [`session`](super::session) to
+/// execute an item.
 ///
-/// `wParam` が表示順インデックス、宛先 HWND がその項目を持つポップアップ。ループ側は
-/// **宛先がこのメニューの階層のどれかであること**も併せて確かめる（メッセージ番号だけで
-/// 判定すると、他所から同じ番号が飛んできたときに誤作動する）。
+/// `wParam` is the display-order index, and the destination HWND is the popup that holds the
+/// item. The loop side also verifies that **the destination is one of the levels of this menu**
+/// (judging by the message number alone would misbehave when the same number arrives from
+/// elsewhere).
 pub(crate) const WM_POPUP_INVOKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x0853;
 
-/// 遅延サブメニュー（#1359）の中身が揃ったことを、供給側
-/// （[`LazySubmenuSource`](super::LazySubmenuSource)）からモーダルループへ知らせる私用メッセージ。
+/// A private message with which the supplier ([`LazySubmenuSource`](super::LazySubmenuSource))
+/// tells the modal loop that the content of a lazy submenu (#1359) is ready.
 ///
-/// `wParam` が供給側の `key`、宛先はルートのポップアップ（[`LazySubmenuSource::request`] に
-/// 渡した `notify`）。ループ側は宛先がルートであることも確かめる。
+/// `wParam` is the `key` of the supplier, and the destination is the root popup (the `notify`
+/// passed to [`LazySubmenuSource::request`]). The loop side also verifies that the destination is
+/// the root.
 ///
 /// [`LazySubmenuSource::request`]: super::LazySubmenuSource::request
 pub const WM_POPUP_LAZY_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x0854;
 
 static CLASS_ONCE: Once = Once::new();
 
-/// 描画に要る 1 項目ぶんの情報。モデル（[`PopupItem`](super::PopupItem)）から写して持つ。
+/// The information of one item needed for drawing. It is copied and held from the model
+/// ([`PopupItem`](super::PopupItem)).
 ///
-/// モデルを借りずに複製するのは、ウィンドウの寿命がモデルの借用より長くなり得るため
-/// （`WM_PAINT` は破棄までいつでも来る）。項目は多くて数十個なので複製で足りる。
+/// The model is duplicated rather than borrowed because the lifetime of the window can be longer
+/// than the borrow of the model (`WM_PAINT` can arrive at any time until destruction). There are
+/// at most a few dozen items, so duplication suffices.
 pub(crate) struct RenderItem {
-    /// 表示文言。
+    /// The display text.
     pub label: String,
-    /// アイコン列のグリフ。
+    /// The glyph of the icon column.
     pub glyph: Option<u16>,
-    /// 有効か。
+    /// Whether it is enabled.
     pub enabled: bool,
-    /// チェック済みか。
+    /// Whether it is checked.
     pub checked: bool,
-    /// 区切り線か。
+    /// Whether this is a separator line.
     pub separator: bool,
-    /// サブメニューを持つか（右端の矢印を描くか）。
+    /// Whether it has a submenu (whether to draw the arrow at the right edge).
     pub has_submenu: bool,
 }
 
 impl RenderItem {
-    /// 選択できる項目か。
+    /// Whether this is a selectable item.
     pub fn selectable(&self) -> bool {
         !self.separator && self.enabled
     }
 }
 
-/// ポップアップ 1 枚が `GWLP_USERDATA` に持つ状態。
+/// The state that one popup holds in `GWLP_USERDATA`.
 pub(crate) struct PopupWindowState {
-    /// 表示順の項目。
+    /// The items in display order.
     pub items: Vec<RenderItem>,
-    /// 計算済みレイアウト。
+    /// The computed layout.
     pub layout: PopupLayout,
-    /// 寸法トークン。
+    /// The dimension tokens.
     pub metrics: Metrics,
-    /// 配色。
+    /// The colors.
     pub colors: MenuColors,
-    /// 描画 DPI。
+    /// The drawing DPI.
     pub dpi: u32,
-    /// 現在の選択項目（マウスホバー・キーボードとも同じ 1 本で表す）。
+    /// The currently selected item (mouse hover and keyboard are expressed with this same single
+    /// value).
     pub selected: Cell<Option<usize>>,
-    /// 現在のスクロール量（0..=`layout.max_scroll`）。
+    /// The current scroll offset (0..=`layout.max_scroll`).
     pub scroll: Cell<i32>,
-    /// Acrylic（`DWMSBT_TRANSIENTWINDOW`）が効いているか。偽なら地を不透明で塗る。
+    /// Whether Acrylic (`DWMSBT_TRANSIENTWINDOW`) is in effect. If false, the background is
+    /// painted opaque.
     pub acrylic: bool,
-    /// DWM の角丸が効いているか。偽（Windows 10 / ハイコントラスト）なら直角で描く。
+    /// Whether the DWM rounded corners are in effect. If false (Windows 10 / high contrast), it is
+    /// drawn with square corners.
     pub rounded: bool,
-    /// 本文フォント。この状態が所有・破棄する。
+    /// The body font. This state owns and destroys it.
     pub font: HFONT,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222 と同じ規約）。
+    /// The state when a WinEvent was last sent to assistive technology (the same convention as
+    /// #1222).
     pub last_a11y: Cell<BarSignature>,
 }
 
@@ -106,11 +117,12 @@ impl Drop for PopupWindowState {
     }
 }
 
-/// 生きているポップアップの状態。クラスが違う（＝別ウィンドウへ再利用された HWND）なら `None`。
+/// The state of a live popup. `None` if the class differs (i.e. an HWND reused for another
+/// window).
 ///
 /// # Safety
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// Use it only in a short scope, on the premise of a single UI thread and no re-entrance.
 pub(crate) unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a PopupWindowState> {
     if !bar::is_class(hwnd, CLASS_NAME) {
         return None;
@@ -118,11 +130,11 @@ pub(crate) unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a PopupWindowState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupWindowState).as_ref() }
 }
 
-/// 項目のテキスト幅を実測して [`ItemMetrics`] を組み立てる。
+/// Measures the text width of the items and builds [`ItemMetrics`].
 ///
 /// # Safety
 ///
-/// `font` は有効なフォントであること。
+/// `font` must be a valid font.
 unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
     unsafe {
         let hdc = GetDC(None);
@@ -132,7 +144,8 @@ unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
             .map(|item| {
                 let (mut width, mut shortcut_width) = (0, 0);
                 if !item.separator && !item.label.is_empty() {
-                    // 文言とショートカット表記は別々に描くので別々に測る（#2372）。
+                    // The text and the shortcut notation are drawn separately, so they are measured
+                    // separately (#2372).
                     let (name, keys) = layout::split_shortcut(&item.label);
                     width = text_width(hdc, name);
                     shortcut_width = keys.map_or(0, |k| text_width(hdc, k));
@@ -151,12 +164,12 @@ unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
     }
 }
 
-/// `text` を描いたときの幅（device px）。描画と同じフラグで測る
-/// （[`LABEL_TEXT_FLAGS`](super::LABEL_TEXT_FLAGS)）。
+/// The width (device px) when `text` is drawn. It is measured with the same flags as drawing
+/// ([`LABEL_TEXT_FLAGS`](super::LABEL_TEXT_FLAGS)).
 ///
 /// # Safety
 ///
-/// `hdc` は描画に使うフォントを選択済みであること。
+/// `hdc` must already have the font used for drawing selected.
 pub(crate) unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
@@ -173,13 +186,15 @@ pub(crate) unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
     rc.right - rc.left
 }
 
-/// ポップアップを（非表示のまま）作る。戻り値は HWND と、決まったウィンドウの幅・高さ。
+/// Creates a popup (left hidden). The return value is the HWND and the decided width and height
+/// of the window.
 ///
-/// 位置は呼び出し側が [`show_at`] で与える（配置は作業領域と親の位置に依るため）。
+/// The caller gives the position with [`show_at`] (placement depends on the work area and the
+/// position of the parent).
 ///
 /// # Safety
 ///
-/// UI スレッドから、有効な `owner` を渡して呼ぶこと。
+/// Call it from the UI thread with a valid `owner`.
 pub(crate) unsafe fn create(
     owner: HWND,
     items: Vec<RenderItem>,
@@ -194,13 +209,15 @@ pub(crate) unsafe fn create(
     let (width, height) = (popup_layout.width, popup_layout.height);
 
     ensure_class_registered();
-    // ウィンドウタイトルはそのまま支援技術のコンテナ名になる（`bar` の `get_accName` が
-    // `WM_GETTEXT` を引く）。見た目には出ない（枠の無いポップアップなので）。
+    // The window title becomes the container name for assistive technology as it is (`get_accName`
+    // of `bar` queries `WM_GETTEXT`). It does not appear visually (it is a popup without a
+    // frame).
     let title = windows::core::HSTRING::from(crate::fl!("acc-name-menu"));
     let created = unsafe {
         CreateWindowExW(
-            // フォーカスを奪わない（`WS_EX_NOACTIVATE`）。標準メニューと同じく、開いている間も
-            // キーボードフォーカスは呼び出し元に残したままモーダルループで入力を横取りする。
+            // Does not take the focus (`WS_EX_NOACTIVATE`). As with the standard menu, even while
+            // open the keyboard focus stays with the caller, and the modal loop intercepts the
+            // input.
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             CLASS_NAME,
             PCWSTR(title.as_ptr()),
@@ -215,8 +232,9 @@ pub(crate) unsafe fn create(
             None,
         )
     };
-    // フォントの所有権が [`PopupWindowState`] へ渡るのはこの下。ここで諦めるなら自分で解放する
-    // （呼び出し側は標準メニューへフォールバックするので、この経路は毎回のメニュー表示で通り得る）。
+    // The ownership of the font passes to [`PopupWindowState`] below this point. If we give up
+    // here, we release it ourselves (the caller falls back to the standard menu, so this route can
+    // be taken on every menu display).
     let Ok(hwnd) = created else {
         unsafe {
             let _ = DeleteObject(font.into());
@@ -224,12 +242,14 @@ pub(crate) unsafe fn create(
         return None;
     };
 
-    // ハイコントラストでは角丸も Acrylic も張らない（#905 の規約。面の濃淡と半透明は
-    // 「見える／見えない」の 2 値で組まれた配色を壊す）。
+    // In high contrast, neither rounded corners nor Acrylic are applied (the convention of #905;
+    // shading of surfaces and translucency break a palette built from the two values "visible /
+    // invisible").
     //
-    // Acrylic のハイコントラスト判定は `style.backdrop`（`Theme::backdrop_requested`）が
-    // 手動設定（#1421）ごと畳んで持っている。ここで `colors.high_contrast` と二重に見ると、
-    // 片方だけ直したときに条件が割れる。
+    // The high contrast decision for Acrylic is held by `style.backdrop`
+    // (`Theme::backdrop_requested`), folded together with the manual setting (#1421). If it were
+    // also checked here with `colors.high_contrast`, the condition would split when only one of
+    // them is fixed.
     let rounded = !colors.high_contrast && apply_round_corners(hwnd);
     apply_dark_mode(hwnd, style.dark);
     let acrylic = style.backdrop && apply_acrylic(hwnd);
@@ -253,11 +273,11 @@ pub(crate) unsafe fn create(
     Some((hwnd, width, height))
 }
 
-/// ポップアップを `(x, y)`（スクリーン座標）へ置いて表示する。フォーカスは移さない。
+/// Places the popup at `(x, y)` (screen coordinates) and shows it. The focus is not moved.
 ///
 /// # Safety
 ///
-/// [`create`] が返した有効な HWND を渡すこと。
+/// Pass a valid HWND returned by [`create`].
 pub(crate) unsafe fn show_at(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
     unsafe {
         let _ = SetWindowPos(
@@ -272,11 +292,11 @@ pub(crate) unsafe fn show_at(hwnd: HWND, x: i32, y: i32, width: i32, height: i32
     }
 }
 
-/// ポップアップを閉じる。状態は `WM_DESTROY` で解放される。
+/// Closes the popup. The state is released at `WM_DESTROY`.
 ///
 /// # Safety
 ///
-/// [`create`] が返した HWND を渡すこと。
+/// Pass an HWND returned by [`create`].
 pub(crate) unsafe fn destroy(hwnd: HWND) {
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
@@ -285,11 +305,11 @@ pub(crate) unsafe fn destroy(hwnd: HWND) {
     }
 }
 
-/// 再描画を要求する（選択・スクロールが変わったとき）。
+/// Requests a redraw (when the selection or scroll changes).
 ///
 /// # Safety
 ///
-/// 有効な HWND を渡すこと。
+/// Pass a valid HWND.
 pub(crate) unsafe fn refresh(hwnd: HWND) {
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -297,11 +317,12 @@ pub(crate) unsafe fn refresh(hwnd: HWND) {
     }
 }
 
-/// Windows 11 の角丸（8px = `DWMWCP_ROUND`）を要求する。
+/// Requests the Windows 11 rounded corners (8px = `DWMWCP_ROUND`).
 ///
-/// Issue #853 の本文は `DWMWCP_ROUNDSMALL` を挙げているが、そちらは 4px でコンテキストメニューの
-/// 実測（8px）と合わない。受け入れ条件の「角丸 8px」を採って `DWMWCP_ROUND` にしている。
-/// Windows 10 以前は属性が未知で失敗するだけ（直角のまま＝当時の標準メニューと同じ姿）。
+/// The body of Issue #853 names `DWMWCP_ROUNDSMALL`, but that one is 4px and does not match the
+/// measurement of the context menu (8px). We took the acceptance criterion "rounded corners 8px"
+/// and used `DWMWCP_ROUND`. On Windows 10 and earlier the attribute is unknown and simply fails
+/// (the corners stay square = the same look as the standard menu of that time).
 fn apply_round_corners(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -318,16 +339,17 @@ fn apply_round_corners(hwnd: HWND) -> bool {
     .is_ok()
 }
 
-/// このウィンドウの DWM 明暗を実効テーマへ揃える。
+/// Aligns the DWM light/dark of this window with the effective theme.
 ///
-/// **Acrylic の見た目はこれで決まる。** `DWMSBT_TRANSIENTWINDOW` の素材を DWM が明暗どちらで
-/// 描くかは `DWMWA_USE_IMMERSIVE_DARK_MODE` を見ており、アプリ側のカラートークンとは無関係。
-/// 立てないとダークテーマでも素材はライトのまま出るため、`text_primary`（白）の文言が
-/// 明るい地に載ってほとんど読めなくなる（実機で確認: 地 `#D3D3D3` に白文字）。
-/// **Acrylic を張る前に呼ぶこと。**
+/// **The look of Acrylic is decided by this.** Whether the DWM draws the material of
+/// `DWMSBT_TRANSIENTWINDOW` light or dark depends on `DWMWA_USE_IMMERSIVE_DARK_MODE` and has
+/// nothing to do with the app's color tokens. Without setting it, the material stays light even
+/// under the dark theme, so text in `text_primary` (white) sits on a bright background and
+/// becomes almost unreadable (confirmed on a real machine: white text on a `#D3D3D3`
+/// background). **Call it before applying Acrylic.**
 fn apply_dark_mode(hwnd: HWND, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    // 属性は BOOL（4 バイト）。0/1 を i32 で渡す。
+    // The attribute is a BOOL (4 bytes). Pass 0/1 as an i32.
     let value: i32 = i32::from(dark);
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -339,11 +361,12 @@ fn apply_dark_mode(hwnd: HWND, dark: bool) {
     }
 }
 
-/// Acrylic（`DWMSBT_TRANSIENTWINDOW`）を要求する。
+/// Requests Acrylic (`DWMSBT_TRANSIENTWINDOW`).
 ///
-/// 一時サーフェス専用の背景素材で、ポップアップはこれが公式の指定。属性を立てるだけでは
-/// 素材の出る場所（非クライアント領域）が無いので、**クライアント全面へフレームを延長**して
-/// 初めて効く。どちらかが失敗したら不透明で描く側へ落とす。
+/// A backdrop material dedicated to transient surfaces; it is the official specification for
+/// popups. Setting the attribute alone leaves no place for the material to appear (the
+/// non-client area), so it takes effect only when **the frame is extended over the whole client
+/// area**. If either fails, it falls to the side that draws opaque.
 fn apply_acrylic(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{
         DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
@@ -363,7 +386,8 @@ fn apply_acrylic(hwnd: HWND) -> bool {
         {
             return false;
         }
-        // -1 は「シート オブ グラス」＝クライアント全面を延長フレームにする指定。
+        // -1 is "sheet of glass" = the specification that makes the whole client area the extended
+        // frame.
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -378,21 +402,24 @@ fn ensure_class_registered() {
     CLASS_ONCE.call_once(|| unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
-            // 影と背景退避は標準メニューと同じ（開閉のたびに背後を描き直させない）。
+            // The shadow and the background save are the same as the standard menu (the background
+            // is not made to be redrawn on every open/close).
             style: CS_DROPSHADOW | CS_SAVEBITS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
-            // クラスカーソル（#1741）。`hCursor` が NULL の窓は「カーソルは直前の形のまま」を
-            // 宣言しているのと同じで、`DefWindowProc` は `WM_SETCURSOR` で何も設定しない。
+            // The class cursor (#1741). A window whose `hCursor` is NULL declares "the cursor
+            // stays in its previous shape", and `DefWindowProc` sets nothing at `WM_SETCURSOR`.
             //
-            // **ただしこれ自体は #1741 の症状を直さない。** マウスはこの窓へ `SetCapture` される
-            // ので `WM_SETCURSOR` はそもそも来ず（実測: これだけ入れた対照では、実カーソルを
-            // メニューの上へ運んでも列幅変更カーソルのまま）、`DefWindowProc` がここを引く機会が
-            // 無い。直しているのは `menu_builder::show_popup` が開く直前に呼ぶ `SetCursor` の
-            // ほうで、縛っているのも `tests/popup_state_borrow_test.rs` のそちら側。
-            // それでも NULL のままにはしない——捕捉が外れた状態でこの窓が `WM_SETCURSOR` を
-            // 受けたときに戻す先が無くなる。
+            // **But this by itself does not fix the symptom of #1741.** The mouse is
+            // `SetCapture`d to this window, so `WM_SETCURSOR` does not come in the first place
+            // (measured: in the control with only this added, the cursor stayed the
+            // column-resize cursor even when the real cursor was moved over the menu), and
+            // `DefWindowProc` has no chance to consult it. What fixes it is the `SetCursor` that
+            // `menu_builder::show_popup` calls right before opening, and what pins it is also
+            // that side of `tests/popup_state_borrow_test.rs`.
+            // Even so, it is not left NULL — when this window receives `WM_SETCURSOR` with the
+            // capture released, there would be nothing to fall back to.
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -408,7 +435,8 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     unsafe {
         match message {
-            // 地は `WM_PAINT` が 1 枚のバッファで塗り切る。ここで消すとちらつく。
+            // `WM_PAINT` paints the background completely in one buffer. Erasing it here would
+            // flicker.
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 super::render::paint(hwnd);
@@ -434,25 +462,27 @@ mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
 
-    /// クラスカーソルが矢印であること（#1741）。
+    /// The class cursor is an arrow (#1741).
     ///
-    /// `hCursor` が NULL の窓は「カーソルは直前の形のまま」を宣言しているのと同じ
-    /// （`DefWindowProc` は `WM_SETCURSOR` で何も設定しない）。**#1741 の症状を直しているのは
-    /// これではなく `menu_builder::show_popup` の `SetCursor`**（捕捉中は `WM_SETCURSOR` が来ない
-    /// ので、ここは引かれない）で、そちらは `tests/popup_state_borrow_test.rs` が縛る。この検査は
-    /// 宣言が消えていないことだけを見る。窓を作らずクラスの登録内容を直接読むので、テーマも
-    /// オーナー窓も要らない。
+    /// A window whose `hCursor` is NULL declares "the cursor stays in its previous shape"
+    /// (`DefWindowProc` sets nothing at `WM_SETCURSOR`). **What fixes the symptom of #1741 is not
+    /// this but the `SetCursor` in `menu_builder::show_popup`** (`WM_SETCURSOR` does not come
+    /// during capture, so this is not consulted), and that side is pinned by
+    /// `tests/popup_state_borrow_test.rs`. This check only looks at whether the declaration has
+    /// not disappeared. It reads the registered content of the class directly without creating a
+    /// window, so neither a theme nor an owner window is needed.
     #[test]
     fn popup_class_has_the_arrow_cursor() {
         ensure_class_registered();
         let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
         let mut wc = WNDCLASSW::default();
         unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
-            .expect("ポップアップのクラスが登録されている");
+            .expect("the popup class is registered");
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("IDC_ARROW");
         assert_eq!(
             wc.hCursor, arrow,
-            "クラスカーソルが矢印でないと、開く直前のカーソル形が表示中ずっと残る"
+            "unless the class cursor is an arrow, the cursor shape from just before opening stays \
+             for as long as the popup is shown"
         );
     }
 }

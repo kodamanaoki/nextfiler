@@ -1,9 +1,11 @@
-//! 詳細タブ（#1507）：サイドペイン上端のタブ帯と、詳細（メタデータ）の描画。
+//! The Details tab (#1507): the tab bar at the top edge of the side pane, and the drawing of the
+//! details (metadata).
 //!
-//! 新しい窓は持たない。プレビューホストの表示モードとして、同じ窓の上端に［詳細｜プレビュー］の
-//! タブ帯を描き、`Details` の間だけ内容領域へ [`InfoView`] を描く。タブ帯の矩形計算は
-//! 描画と当たり判定で**同じ純関数**（[`tab_rects`]）を引く——別々に計算すると、見えている
-//! タブと反応するタブがずれる。
+//! It owns no new window. As a display mode of the preview host, it draws a [Details | Preview] tab
+//! bar at the top edge of the same window, and draws the [`InfoView`] into the content area only
+//! while `Details` is shown. The rectangle computation of the tab bar goes through the **same pure
+//! function** ([`tab_rects`]) for drawing and hit testing — computing them separately would make
+//! the visible tab and the responding tab drift apart.
 
 use super::{HostState, PaintCtx, details_end_y, draw_details, line_height, padding};
 use crate::domain::config::SidePaneTab;
@@ -14,75 +16,80 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
-/// 詳細タブに描く内容。i18n 済みの文字列だけを持ち、ホストは受け取ったまま描く
-/// （コンポーネントを i18n 非依存に保つ）。
+/// What is drawn on the Details tab. It holds only strings that are already localized, and the
+/// host draws them as received (this keeps the component independent of i18n).
 ///
-/// 行の追加（タグ等）で拡張しやすいよう、見出しと（ラベル, 値）の並びだけの素な形にしてある。
+/// To make it easy to extend with more rows (tags and the like), it is kept as a plain form of
+/// just a heading and a sequence of (label, value).
 #[derive(Clone, Debug)]
 pub struct InfoView {
-    /// 見出し（名前・件数など）。1 行・末尾省略で描く。
+    /// The heading (a name, a count, and so on). Drawn on one line with end ellipsis.
     pub title: String,
-    /// 情報行（ラベル, 値）の並び。
+    /// The sequence of info rows (label, value).
     pub rows: Vec<(String, String)>,
-    /// 行の下に描くタグのセクション（#1507）。`None` はセクションごと出さない
-    /// （タグ機能が使えない・対象が無い）。
+    /// The tag section drawn below the rows (#1507). `None` omits the whole section (the tag
+    /// feature is unavailable, or there is no target).
     pub tags: Option<InfoTagSection>,
 }
 
-/// 詳細タブのタグのセクション。文言は i18n 済みで受け取り、ホストは i18n に依存しない。
+/// The tag section of the Details tab. The wording is received already localized, and the host does
+/// not depend on i18n.
 #[derive(Clone, Debug)]
 pub struct InfoTagSection {
-    /// 見出し（「タグ」）。
+    /// The heading ("Tags").
     pub heading: String,
-    /// タグが 1 つも無いときに淡色で添える文言（「タグなし」）。
+    /// The wording added in a dimmed color when there is not a single tag ("No tags").
     pub none_label: String,
-    /// 末尾の追加チップの表示（「＋」）。
+    /// The display of the trailing add chip ("+").
     pub add_label: String,
-    /// 並べるタグ。
+    /// The tags to line up.
     pub tags: Vec<InfoTag>,
 }
 
-/// タグチップ 1 件。
+/// One tag chip.
 #[derive(Clone, Debug)]
 pub struct InfoTag {
-    /// タグ ID（クリックで開く／外すときにメイン窓へ渡す）。
+    /// The tag ID (handed to the main window when clicked to open / remove).
     pub id: String,
     pub name: String,
-    /// 色の丸。`None`（ハイコントラスト・設定で色が無効）なら丸を描かない。
+    /// The color dot. If `None` (high contrast, or colors disabled in the settings) the dot is not
+    /// drawn.
     pub color: Option<COLORREF>,
-    /// 「×」（外す）を出すか。押せば見た目が変わるときだけ（ルール由来のみのタグは出さない）。
+    /// Whether to show the "×" (remove). Only when pressing it would change what is displayed (a
+    /// tag that comes only from a rule does not show it).
     pub removable: bool,
 }
 
-/// チップの当たり先。`usize` は [`InfoTagSection::tags`] の添字。
+/// What a chip hits. The `usize` is an index into [`InfoTagSection::tags`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChipKind {
-    /// チップの本体（タグへ移動する）。
+    /// The body of the chip (moves to the tag).
     Open(usize),
-    /// チップ右端の「×」（外す）。
+    /// The "×" at the right end of the chip (remove).
     Remove(usize),
-    /// 末尾の「＋」（付与のポップアップ）。
+    /// The trailing "+" (the assignment popup).
     Add,
 }
 
-/// 描画矩形と当たり先の組。描画と当たり判定は同じ [`tag_chip_layout`] の結果を引く。
+/// A pair of a drawing rectangle and what it hits. Drawing and hit testing go through the result of
+/// the same [`tag_chip_layout`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChipRect {
     pub kind: ChipKind,
     pub rect: RECT,
 }
 
-/// チップ配置の寸法（DPI 換算済み）。
+/// The dimensions of the chip placement (already converted for DPI).
 struct ChipMetrics {
-    /// チップの高さ。
+    /// The height of a chip.
     height: i32,
-    /// チップ内の余白（左右）。
+    /// The padding inside a chip (left and right).
     pad: i32,
-    /// 丸と名前の間・チップ同士の隙間。
+    /// The gap between the dot and the name, and between chips.
     gap: i32,
-    /// 色の丸の直径。
+    /// The diameter of the color dot.
     dot: i32,
-    /// 「×」の幅。
+    /// The width of the "×".
     remove_w: i32,
 }
 
@@ -97,15 +104,17 @@ fn chip_metrics(dpi: u32) -> ChipMetrics {
     }
 }
 
-/// タグのチップを並べる（描画と当たり判定の共通の源）。
+/// Lines up the tag chips (the common source for drawing and hit testing).
 ///
-/// - `area`: 詳細の描画領域。`top`: 最初の行の上端。`lead_w`: 先頭に残す幅（タグが無いときの
-///   「タグなし」の文言。0 なら残さない）。
-/// - `chips`: タグごとの（名前の描画幅, 「×」を出すか）。`add_text_w`: 「＋」の文字の幅。
-/// - 幅が足りなければ折り返す。**領域の下端に収まらない行は返さない**（描かない・当たらない。
-///   スクロールはしない）。**「＋」は必ず残す**——収まらなかったら、最後に収まった行の末尾に置く
-///   （入らなければその行の最後のチップを落として置く）。タグを付けられなくなるのを防ぐ。
-///   領域に 1 行ぶんも無いときだけ何も返さない。
+/// - `area`: the drawing area of the details. `top`: the top edge of the first row. `lead_w`: the
+///   width to leave at the start (the "No tags" wording when there is no tag. Leave nothing if 0).
+/// - `chips`: per tag, (the drawn width of the name, whether to show the "×"). `add_text_w`: the
+///   width of the "+" text.
+/// - It wraps when the width is insufficient. **Rows that do not fit at the bottom edge of the
+///   area are not returned** (not drawn, not hit; there is no scrolling). **The "+" is always
+///   kept** — if it did not fit, it is placed at the end of the last row that fit (if it does not
+///   fit there, the last chip of that row is dropped to make room). This prevents tags from
+///   becoming impossible to add. Nothing is returned only when the area has not even one row.
 pub(super) fn tag_chip_layout(
     area: &RECT,
     dpi: u32,
@@ -179,8 +188,9 @@ pub(super) fn tag_chip_layout(
         at_row_start = false;
     }
     if !out.iter().any(|c| c.kind == ChipKind::Add) {
-        // 下端で打ち切った: 最後に収まったチップの右に「＋」を置く。入らなければそのチップを
-        // 落としていく（先頭まで落としても行頭には必ず置ける）。
+        // Cut off at the bottom edge: place the "+" to the right of the last chip that fit. If it
+        // does not fit, keep dropping chips (even after dropping down to the first one, it can
+        // always be placed at the start of a row).
         let (mut ax, mut ay) = out
             .last()
             .map_or((first_x, top), |c| (c.rect.right + m.gap, c.rect.top));
@@ -208,7 +218,7 @@ pub(super) fn tag_chip_layout(
     out
 }
 
-/// `(x, y)` が当たるチップ。隙間・領域外は `None`。
+/// The chip that `(x, y)` hits. `None` for a gap or outside the area.
 pub(super) fn chip_at(layout: &[ChipRect], x: i32, y: i32) -> Option<ChipRect> {
     layout
         .iter()
@@ -216,9 +226,10 @@ pub(super) fn chip_at(layout: &[ChipRect], x: i32, y: i32) -> Option<ChipRect> {
         .copied()
 }
 
-/// キーボードで選べるチップ（#2611）。配置のうち `Open` と `Add` だけを並び順で残す——
-/// 「×」は本体と同じチップの右半分なので別の停止点にしない（`Delete` で外す）。
-/// 収まらず配置から落ちたチップは、マウスと同じくキーでも選べない。
+/// The chips that can be selected with the keyboard (#2611). Of the placement, only `Open` and
+/// `Add` are kept, in order — the "×" is the right half of the same chip as the body, so it is not
+/// made a separate stop (it is removed with `Delete`). A chip that did not fit and dropped out of
+/// the placement cannot be selected by key either, just as with the mouse.
 pub(super) fn chip_stops(layout: &[ChipRect]) -> Vec<ChipRect> {
     layout
         .iter()
@@ -227,22 +238,24 @@ pub(super) fn chip_stops(layout: &[ChipRect]) -> Vec<ChipRect> {
         .collect()
 }
 
-/// チップの選択を 1 歩動かす操作（#2611）。`NFPV_CHIP_STEP` の `wparam` に載せる。
+/// An operation that moves the chip selection one step (#2611). Carried in the `wparam` of
+/// `NFPV_CHIP_STEP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipStep {
-    /// 1 つ前へ（`←`）。
+    /// To the previous one (`←`).
     Prev,
-    /// 1 つ次へ（`→`）。
+    /// To the next one (`→`).
     Next,
-    /// 先頭へ（`Home`）。
+    /// To the first (`Home`).
     First,
-    /// 末尾（「＋」）へ（`End`）。
+    /// To the end, the "+" (`End`).
     Last,
 }
 
 impl ChipStep {
-    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
-    /// 意味が変わる**ので、足すときは末尾へ足す（`ImageOp` と同じ流儀）。
+    /// The order in which values are put into `wparam` (paired with [`Self::from_wparam`]).
+    /// **Reordering changes the meaning of the private message**, so add new entries at the end
+    /// (the same practice as `ImageOp`).
     const ALL: [ChipStep; 4] = [
         ChipStep::Prev,
         ChipStep::Next,
@@ -250,19 +263,21 @@ impl ChipStep {
         ChipStep::Last,
     ];
 
-    /// 私有メッセージの `wparam` へ載せる値。
+    /// The value put into the `wparam` of the private message.
     pub fn to_wparam(self) -> usize {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
-    /// `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    /// Restores it from `wparam`. `None` when out of range (nothing is done for an unknown
+    /// value).
     pub fn from_wparam(wparam: usize) -> Option<Self> {
         Self::ALL.get(wparam).copied()
     }
 }
 
-/// 選択中のチップ `cur`（`len` 個の停止点のうち）を `step` だけ動かした先。**端で止まる**
-/// （折り返さない）。`len == 0` なら 0。`cur` が範囲外でも先に範囲内へ丸める。
+/// Where the selected chip `cur` (among `len` stops) ends up after moving by `step`. **It stops at
+/// the ends** (no wrapping). 0 if `len == 0`. Even if `cur` is out of range, it is first clamped
+/// into range.
 pub(super) fn step_chip_focus(cur: usize, len: usize, step: ChipStep) -> usize {
     let Some(last) = len.checked_sub(1) else {
         return 0;
@@ -276,7 +291,8 @@ pub(super) fn step_chip_focus(cur: usize, len: usize, step: ChipStep) -> usize {
     }
 }
 
-/// 詳細の描画領域（本体の内側）。描画と当たり判定が同じ矩形を引く。
+/// The drawing area of the details (inside the body). Drawing and hit testing use the same
+/// rectangle.
 fn info_area(client: &RECT, state: &HostState) -> RECT {
     let body = body_client(client, state.dpi);
     let pad = padding(state.dpi);
@@ -289,14 +305,16 @@ fn info_area(client: &RECT, state: &HostState) -> RECT {
     }
 }
 
-/// タグのセクションの配置。見出しの上端・「タグなし」の文言の矩形・チップ。
+/// The placement of the tag section: the top edge of the heading, the rectangle of the "No tags"
+/// wording, and the chips.
 struct TagSectionLayout {
     heading_top: i32,
     none_rect: Option<RECT>,
     chips: Vec<ChipRect>,
 }
 
-/// セクションの配置を求める。`hdc` には描画に使うフォントを選択済みであること。
+/// Computes the placement of the section. The font used for drawing must already be selected into
+/// `hdc`.
 unsafe fn tag_section_layout(
     hdc: HDC,
     area: &RECT,
@@ -308,7 +326,8 @@ unsafe fn tag_section_layout(
     let rows_end = details_end_y(area, state.dpi, info.rows.len());
     let heading_top = rows_end + lh / 2;
     let top = heading_top + lh;
-    // SAFETY: 呼び出し側が有効な DC・選択済みフォントを渡す（この関数の契約）。
+    // SAFETY: the caller passes a valid DC with the font already selected (the contract of this
+    // function).
     let measure = |text: &str| unsafe { crate::presentation::text_draw::measure_width(hdc, text) };
     let lead_w = if section.tags.is_empty() {
         measure(&section.none_label)
@@ -341,10 +360,12 @@ unsafe fn tag_section_layout(
     }
 }
 
-/// 詳細タブのタグのチップの配置（詳細タブでタグのセクションがあるときだけ `Some`）。
+/// The placement of the tag chips on the Details tab (`Some` only when the Details tab has a tag
+/// section).
 ///
-/// 描画と同じ [`tag_section_layout`] を引く。測るのに DC が要るので `hwnd` から一時的に取る。
-/// 当たり判定（[`chip_at`]）とキーボード操作（[`chip_stops`]）の共通の源。
+/// It goes through the same [`tag_section_layout`] as drawing. Measuring needs a DC, so one is
+/// obtained temporarily from `hwnd`. The common source for hit testing ([`chip_at`]) and keyboard
+/// operation ([`chip_stops`]).
 pub(super) unsafe fn chip_layout(
     hwnd: HWND,
     client: &RECT,
@@ -370,24 +391,26 @@ pub(super) unsafe fn chip_layout(
     }
 }
 
-/// タブ帯の高さ（上下パディング＋1 行）。
+/// The height of the tab bar (top and bottom padding + 1 line).
 pub(super) fn tab_strip_height(dpi: u32) -> i32 {
     line_height(dpi) + padding(dpi)
 }
 
-/// 選択中タブの下線の太さ（物理 px）。DPI で太らせるが、100% でも 2px 以上にして見落とさない。
+/// The thickness of the underline of the selected tab (physical px). It thickens with DPI, but is
+/// at least 2px even at 100% so that it is not overlooked.
 pub(super) fn underline_thickness(dpi: u32) -> i32 {
     (2 * dpi as i32 / 96).max(2)
 }
 
-/// クライアント矩形からタブ帯を除いた本体。内容・詳細ストリップ・検索バー・本文の EDIT・
-/// ハンドラーの holder は全部この矩形の中に割り付ける。矩形が低すぎるときも反転させない。
+/// The body: the client rectangle minus the tab bar. The content, the details strip, the find
+/// bar, the body EDIT and the handler's holder are all laid out inside this rectangle. It is not
+/// inverted even when the rectangle is too short.
 pub(super) fn body_client(client: &RECT, dpi: u32) -> RECT {
     let top = (client.top + tab_strip_height(dpi)).min(client.bottom.max(client.top));
     RECT { top, ..*client }
 }
 
-/// タブ帯の矩形（左端の区切り線 1px の内側）。
+/// The rectangle of the tab bar (inside the 1px separator line at the left edge).
 pub(super) fn tab_strip_rect(client: &RECT, dpi: u32) -> RECT {
     RECT {
         left: client.left + 1,
@@ -397,13 +420,13 @@ pub(super) fn tab_strip_rect(client: &RECT, dpi: u32) -> RECT {
     }
 }
 
-/// クライアント座標の `y` がタブ帯の高さ範囲に入っているか。
+/// Whether `y` in client coordinates falls within the height range of the tab bar.
 pub(super) fn in_tab_strip(client: &RECT, dpi: u32, y: i32) -> bool {
     y >= client.top && y < tab_strip_rect(client, dpi).bottom
 }
 
-/// 2 つのタブの矩形（左から［詳細］［プレビュー］）。帯の幅を半分ずつに割る。
-/// 描画と当たり判定の共通の源。
+/// The rectangles of the two tabs ([Details] and [Preview] from the left). The width of the bar is
+/// split into halves. The common source for drawing and hit testing.
 pub(super) fn tab_rects(client: &RECT, dpi: u32) -> [(SidePaneTab, RECT); 2] {
     let strip = tab_strip_rect(client, dpi);
     let mid = strip.left + (strip.right - strip.left).max(0) / 2;
@@ -419,7 +442,8 @@ pub(super) fn tab_rects(client: &RECT, dpi: u32) -> [(SidePaneTab, RECT); 2] {
     ]
 }
 
-/// クライアント座標 `(x, y)` が当たるタブ。帯の外・左端の区切り線は `None`。
+/// The tab that the client coordinates `(x, y)` hit. `None` outside the bar or on the separator
+/// line at the left edge.
 pub(super) fn tab_at(client: &RECT, dpi: u32, x: i32, y: i32) -> Option<SidePaneTab> {
     tab_rects(client, dpi)
         .into_iter()
@@ -427,13 +451,14 @@ pub(super) fn tab_at(client: &RECT, dpi: u32, x: i32, y: i32) -> Option<SidePane
         .map(|(tab, _)| tab)
 }
 
-/// タブ帯を描く。選択中は**太字＋下線**で示し、色（文字色の濃淡）だけに頼らない——
-/// ハイコントラストでは淡色と通常色の差が潰れても形で区別できる（#905）。
+/// Draws the tab bar. The selected tab is shown with **bold + underline** and does not rely only on
+/// color (the shade of the text color) — even where high contrast collapses the difference between
+/// the dimmed and the normal color, the shape still tells them apart (#905).
 pub(super) unsafe fn draw_tab_strip(hdc: HDC, client: &RECT, state: &HostState) {
     unsafe {
         let strip = tab_strip_rect(client, state.dpi);
         let line = CreateSolidBrush(state.colors.border);
-        // 帯の下端の区切り線（全幅 1px）。
+        // The separator line at the bottom edge of the bar (full width, 1px).
         let sep = RECT {
             top: (strip.bottom - 1).max(strip.top),
             ..strip
@@ -489,9 +514,11 @@ pub(super) unsafe fn draw_tab_strip(hdc: HDC, client: &RECT, state: &HostState) 
     }
 }
 
-/// 詳細タブの本体（見出し＋ラベル/値の二列＋タグのセクション）を描く。内容（画像・本文）は描かない。
+/// Draws the body of the Details tab (the heading + the two columns of label / value + the tag
+/// section). The content (image, text) is not drawn.
 ///
-/// `focused`: ホスト自身にフォーカスがあるか。真のとき、キーで選んでいるチップに太い枠を描く（#2611）。
+/// `focused`: whether the host itself has focus. When true, a thick frame is drawn on the chip
+/// selected by key (#2611).
 pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focused: bool) {
     let Some(info) = state.info.as_ref() else {
         return;
@@ -520,11 +547,13 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focus
     }
 }
 
-/// タグのセクション（見出し・チップ）を描く。配置は [`tag_section_layout`]（当たり判定と共通）。
+/// Draws the tag section (the heading and the chips). The placement is [`tag_section_layout`]
+/// (shared with hit testing).
 ///
-/// `focused` が真なら、キーで選んでいるチップ（[`chip_stops`] の `chip_focus` 番目）の外周を
-/// `colors.text` の 2px で囲む。通常の枠は 1px の `colors.border` なので、色の差が潰れる
-/// ハイコントラストでも太さで区別できる。
+/// If `focused` is true, the outer edge of the chip selected by key (the `chip_focus`-th of
+/// [`chip_stops`]) is surrounded with 2px of `colors.text`. The normal frame is 1px of
+/// `colors.border`, so even in high contrast where the color difference collapses, the thickness
+/// tells them apart.
 unsafe fn draw_tag_section(
     hdc: HDC,
     area: &RECT,
@@ -567,7 +596,7 @@ unsafe fn draw_tag_section(
             text_at(&section.none_label, &rc, colors.muted, left_align);
         }
         let border = CreateSolidBrush(colors.border);
-        // `t` px の枠（上下左右の 4 辺、`rc` の内側へ）。
+        // A frame of `t` px (the 4 sides, top / bottom / left / right, toward the inside of `rc`).
         let frame_with = |rc: &RECT, brush: HBRUSH, t: i32| {
             for edge in [
                 RECT {
@@ -591,7 +620,8 @@ unsafe fn draw_tag_section(
             }
         };
         let frame = |rc: &RECT| frame_with(rc, border, 1);
-        // 枠は「×」を含むチップ全体を囲む（本体の右隣に「×」が続く）。
+        // The frame surrounds the whole chip including the "×" (the "×" follows right next to the
+        // body).
         let whole = |chip: &ChipRect| match chip.kind {
             ChipKind::Open(i) if section.tags[i].removable => RECT {
                 right: chip.rect.right + m.remove_w,
@@ -678,13 +708,14 @@ mod tests {
             (SidePaneTab::Details, SidePaneTab::Preview)
         );
         assert_eq!(a.left, strip.left);
-        assert_eq!(a.right, b.left, "タブの間に隙間も重なりも無い");
+        assert_eq!(a.right, b.left, "no gap and no overlap between the tabs");
         assert_eq!(b.right, strip.right);
         assert_eq!((a.top, a.bottom), (strip.top, strip.bottom));
     }
 
-    /// 描画に使う矩形の内側のどの点を押しても、その矩形のタブに当たる（描画と当たり判定が
-    /// 同じ源から導かれていること）。矩形の外・帯の下は何にも当たらない。
+    /// Pressing any point inside a rectangle used for drawing hits the tab of that rectangle (the
+    /// drawing and the hit testing are derived from the same source). Outside the rectangles and
+    /// below the bar hit nothing.
     #[test]
     fn a_click_hits_the_tab_that_is_drawn_under_it() {
         for dpi in [96, 144, 192] {
@@ -699,9 +730,17 @@ mod tests {
                 }
             }
             let strip = tab_strip_rect(&c, dpi);
-            assert_eq!(tab_at(&c, dpi, 100, strip.bottom), None, "帯の直下は本体");
-            assert_eq!(tab_at(&c, dpi, 0, 1), None, "左端の区切り線");
-            assert_eq!(tab_at(&c, dpi, c.right, 1), None, "右の外");
+            assert_eq!(
+                tab_at(&c, dpi, 100, strip.bottom),
+                None,
+                "just below the bar is the body"
+            );
+            assert_eq!(
+                tab_at(&c, dpi, 0, 1),
+                None,
+                "the separator line at the left edge"
+            );
+            assert_eq!(tab_at(&c, dpi, c.right, 1), None, "outside on the right");
         }
     }
 
@@ -730,13 +769,15 @@ mod tests {
         ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
     }
 
-    /// 描画に使う矩形の中心と四隅は対応する種別に当たり、チップ間の隙間・領域外は何にも当たらない。
-    /// 狭い領域で 2 行目へ折り返すケースを含む（96 / 144 DPI）。
+    /// The center and the four corners of a rectangle used for drawing hit the corresponding kind,
+    /// and gaps between chips and outside the area hit nothing. It includes the case of wrapping to
+    /// a 2nd row in a narrow area (96 / 144 DPI).
     #[test]
     fn chip_hit_test() {
         for dpi in [96u32, 144] {
             let a = area(200 * dpi as i32 / 96, 400);
-            // 名前幅 60・×あり / 名前幅 60・×なし / 名前幅 60・×あり（ここで 2 行目へ）。
+            // Name width 60 with × / name width 60 without × / name width 60 with × (wraps to the
+            // 2nd row here).
             let chips = [(60, true), (60, false), (60, true)];
             let layout = tag_chip_layout(&a, dpi, a.top, 0, &chips, 10);
             let kinds: Vec<ChipKind> = layout.iter().map(|c| c.kind).collect();
@@ -755,7 +796,7 @@ mod tests {
             let top_row = layout[0].rect.top;
             assert!(
                 layout.iter().any(|c| c.rect.top > top_row),
-                "dpi={dpi}: 狭い領域では折り返して 2 行目ができること"
+                "dpi={dpi}: a narrow area must wrap and make a 2nd row"
             );
             for c in &layout {
                 let r = c.rect;
@@ -773,18 +814,21 @@ mod tests {
                         c.kind
                     );
                 }
-                assert!(r.left >= a.left && r.right <= a.right, "領域の幅に収まる");
+                assert!(
+                    r.left >= a.left && r.right <= a.right,
+                    "fits in the width of the area"
+                );
             }
-            // 同じ行で隣り合うチップの間の隙間。
-            let first = layout[1].rect; // 0 番の ×
-            let next = layout[2].rect; // 1 番の本体
-            assert!(next.left > first.right, "チップ間に隙間がある");
+            // The gap between chips next to each other on the same row.
+            let first = layout[1].rect; // the × of #0
+            let next = layout[2].rect; // the body of #1
+            assert!(next.left > first.right, "there is a gap between chips");
             assert_eq!(
                 chip_at(&layout, first.right, center(&first).1).map(|h| h.kind),
                 None,
-                "dpi={dpi}: 隙間は何にも当たらない"
+                "dpi={dpi}: a gap hits nothing"
             );
-            // 領域外（左・上・下・右）。
+            // Outside the area (left, top, bottom, right).
             let (cx, cy) = center(&layout[0].rect);
             assert!(chip_at(&layout, a.left - 1, cy).is_none());
             assert!(chip_at(&layout, cx, layout[0].rect.top - 1).is_none());
@@ -793,9 +837,11 @@ mod tests {
         }
     }
 
-    /// 領域の下端に収まらない行は返さないが、「＋」は必ず残る（最後に収まった行の末尾へ。入らなければ
-    /// その行の最後のチップを落として置く）。タグが無いときは先頭に「タグなし」の幅を残して
-    /// 「＋」だけが並ぶ。領域が 1 行ぶんも無いときだけ何も返さない。
+    /// Rows that do not fit at the bottom edge of the area are not returned, but the "+" always
+    /// remains (at the end of the last row that fit; if it does not fit there, the last chip of
+    /// that row is dropped to make room). When there are no tags, the width of "No tags" is left at
+    /// the start and only the "+" follows. Nothing is returned only when the area has not even one
+    /// row.
     #[test]
     fn chips_below_the_area_are_dropped_and_the_empty_case_keeps_the_lead() {
         let a = area(200, 24);
@@ -803,30 +849,30 @@ mod tests {
         let layout = tag_chip_layout(&a, 96, a.top, 0, &chips, 10);
         assert!(
             layout.iter().all(|c| c.rect.bottom <= a.bottom),
-            "下端を超える行は返さない"
+            "rows beyond the bottom edge are not returned"
         );
         assert_eq!(
             layout.last().map(|c| c.kind),
             Some(ChipKind::Add),
-            "収まらなくても「＋」は残る"
+            "the + remains even if it does not fit"
         );
         assert_eq!(layout.iter().filter(|c| c.kind == ChipKind::Add).count(), 1);
         let m = chip_metrics(96);
         let add = layout.last().expect("add");
         assert!(
             add.rect.right <= a.right,
-            "「＋」は領域の右端に収まる（最後のチップを落として置く）"
+            "the + fits in the right edge of the area (the last chip is dropped to place it)"
         );
         assert!(
             layout
                 .iter()
                 .filter(|c| c.kind != ChipKind::Add)
                 .all(|c| c.rect.right <= add.rect.left || c.rect.top != add.rect.top),
-            "同じ行のチップと重ならない"
+            "does not overlap chips on the same row"
         );
         assert_eq!(add.rect.bottom - add.rect.top, m.height);
 
-        // 1 行ぶんも無い領域では何も返さない。
+        // Nothing is returned for an area without even one row.
         let tiny = area(200, 1);
         assert!(tag_chip_layout(&tiny, 96, tiny.top, 0, &chips, 10).is_empty());
 
@@ -834,18 +880,22 @@ mod tests {
         let layout = tag_chip_layout(&a, 96, a.top, 50, &[], 10);
         assert_eq!(layout.len(), 1);
         assert_eq!(layout[0].kind, ChipKind::Add);
-        assert!(layout[0].rect.left >= a.left + 50, "文言の右に置く");
+        assert!(
+            layout[0].rect.left >= a.left + 50,
+            "placed to the right of the wording"
+        );
     }
 
-    /// 「×」の半分は停止点に混ざらず、「＋」は常に末尾に残る。混ざると `←` `→` が同じチップの
-    /// 本体と「×」を別々に止まり、「×」の上で `Enter` が効かなくなる。
+    /// The "×" half does not mix into the stops, and the "+" always remains at the end. If it did
+    /// mix in, `←` `→` would stop separately on the body and the "×" of the same chip, and `Enter`
+    /// would stop working on the "×".
     #[test]
     fn chip_stops_skip_remove_halves_and_keep_add_last() {
         let a = area(400, 400);
         let layout = tag_chip_layout(&a, 96, a.top, 0, &[(60, true), (60, false), (60, true)], 10);
         assert!(
             layout.iter().any(|c| matches!(c.kind, ChipKind::Remove(_))),
-            "前提: 配置には × がある"
+            "precondition: the placement has a ×"
         );
         let kinds: Vec<ChipKind> = chip_stops(&layout).iter().map(|c| c.kind).collect();
         assert_eq!(
@@ -857,7 +907,7 @@ mod tests {
                 ChipKind::Add
             ]
         );
-        // タグが無くても「＋」だけは選べる。
+        // Even with no tags, the "+" alone can be selected.
         let empty = tag_chip_layout(&a, 96, a.top, 50, &[], 10);
         assert_eq!(
             chip_stops(&empty)
@@ -868,20 +918,29 @@ mod tests {
         );
     }
 
-    /// 端で折り返さない・範囲外を返さない・空では 0。`wparam` の往復も確かめる。
+    /// It does not wrap at the ends, does not return out of range, and is 0 when empty. It also
+    /// checks the `wparam` round trip.
     #[test]
     fn step_chip_focus_stops_at_both_ends() {
         use ChipStep::{First, Last, Next, Prev};
-        assert_eq!(step_chip_focus(0, 3, Prev), 0, "先頭の前は先頭");
-        assert_eq!(step_chip_focus(2, 3, Next), 2, "末尾の次は末尾");
+        assert_eq!(
+            step_chip_focus(0, 3, Prev),
+            0,
+            "before the first is the first"
+        );
+        assert_eq!(step_chip_focus(2, 3, Next), 2, "after the last is the last");
         assert_eq!(step_chip_focus(1, 3, Prev), 0);
         assert_eq!(step_chip_focus(1, 3, Next), 2);
         assert_eq!(step_chip_focus(2, 3, First), 0);
         assert_eq!(step_chip_focus(0, 3, Last), 2);
-        assert_eq!(step_chip_focus(9, 3, Prev), 1, "範囲外は丸めてから動かす");
+        assert_eq!(
+            step_chip_focus(9, 3, Prev),
+            1,
+            "out of range is clamped before moving"
+        );
         assert_eq!(step_chip_focus(9, 3, Next), 2);
         for step in [Prev, Next, First, Last] {
-            assert_eq!(step_chip_focus(5, 0, step), 0, "空なら 0: {step:?}");
+            assert_eq!(step_chip_focus(5, 0, step), 0, "0 when empty: {step:?}");
             assert_eq!(ChipStep::from_wparam(step.to_wparam()), Some(step));
         }
         assert_eq!(ChipStep::from_wparam(ChipStep::ALL.len()), None);
@@ -898,8 +957,9 @@ mod tests {
             dark: false,
         };
 
-    /// 詳細タブでタグ（1 件目は「×」付き、2 件目は無し）と「＋」を出したホストと、その親窓。
-    /// パレットは OS のハイコントラストを拾わないよう直接与える。
+    /// A host that shows tags (the 1st with a "×", the 2nd without) and a "+" on the Details tab,
+    /// and its parent window. The palette is given directly so that it does not pick up the OS's
+    /// high contrast.
     fn details_host_with_two_tags() -> (
         HWND,
         crate::presentation::components::preview_host::PreviewHost,
@@ -924,10 +984,10 @@ mod tests {
                 None,
             )
         }
-        .expect("message-only な親ウィンドウ");
+        .expect("message-only parent window");
         let mut host =
             crate::presentation::components::preview_host::PreviewHost::create(parent, TEST_COLORS)
-                .expect("プレビューホスト");
+                .expect("preview host");
         let tag = |id: &str, name: &str, removable: bool| InfoTag {
             id: id.into(),
             name: name.into(),
@@ -948,17 +1008,18 @@ mod tests {
         (parent, host)
     }
 
-    /// 選択中の停止点の解決。「×」の矩形は removable なタグの `Open(i)` のときだけ付く。
+    /// Resolving the selected stop. The "×" rectangle is attached only for the `Open(i)` of a
+    /// removable tag.
     #[test]
     fn selected_chip_resolves_the_remove_half_only_for_removable_tags() {
         use crate::presentation::components::preview_host::{chip_key_state, selected_chip};
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let (parent, mut host) = details_host_with_two_tags();
         let hwnd = host.hwnd;
-        // クライアント矩形から配置を測るので、実寸を与える。
+        // The placement is measured from the client rectangle, so give it a real size.
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MoveWindow(hwnd, 0, 0, 300, 600, false)
-                .expect("サイズ変更");
+                .expect("resize");
         }
         let state = unsafe { &mut *host.state };
         for (focus, kind, remove, keys) in [
@@ -972,7 +1033,7 @@ mod tests {
             (2, ChipKind::Add, None, (true, false)),
         ] {
             state.chip_focus = focus;
-            let (stop, rm) = unsafe { selected_chip(hwnd, state) }.expect("停止点");
+            let (stop, rm) = unsafe { selected_chip(hwnd, state) }.expect("stop");
             assert_eq!(stop.kind, kind, "focus={focus}");
             assert_eq!(rm.map(|r| r.kind), remove, "focus={focus}");
             assert_eq!(
@@ -988,8 +1049,9 @@ mod tests {
         let _ = unsafe { DestroyWindow(parent) };
     }
 
-    /// フォーカス枠の画素。フォーカスあり: 選択チップの外周 2px が `text` 色で、**他のチップには
-    /// 描かない**。なし: 外周 1px が `border` 色で、2px 目は `text` 色でない（太さで区別できる）。
+    /// The pixels of the focus frame. With focus: the outer 2px of the selected chip is the `text`
+    /// color, and it is **not drawn on other chips**. Without: the outer 1px is the `border` color
+    /// and the 2nd px is not the `text` color (the thickness tells them apart).
     #[test]
     fn the_selected_chip_gets_a_two_pixel_text_colored_ring_only_while_focused() {
         use windows::Win32::Graphics::Gdi::{
@@ -1001,14 +1063,15 @@ mod tests {
         let (parent, host) = details_host_with_two_tags();
         let client = client(300, 600);
         let state = unsafe { &mut *host.state };
-        let layout = unsafe { chip_layout(host.hwnd, &client, state) }.expect("チップの配置");
+        let layout = unsafe { chip_layout(host.hwnd, &client, state) }.expect("chip placement");
         let stops = chip_stops(&layout);
         assert_eq!(
             stops.iter().map(|c| c.kind).collect::<Vec<_>>(),
             [ChipKind::Open(0), ChipKind::Open(1), ChipKind::Add]
         );
 
-        // 各停止点の（左辺 1px 目・2px 目、上辺 1px 目・2px 目）。
+        // For each stop: (the 1st px and 2nd px of the left edge, the 1st px and 2nd px of the top
+        // edge).
         let mut pixels = |focus: usize, focused: bool| -> Vec<[COLORREF; 4]> {
             state.chip_focus = focus;
             unsafe {
@@ -1045,24 +1108,24 @@ mod tests {
                 if i == focus {
                     assert_eq!(
                         *px, [colors.text; 4],
-                        "focus={focus}: 選択チップは外周 2px が text 色"
+                        "focus={focus}: the outer 2px of the selected chip is the text color"
                     );
                 } else {
                     assert_eq!(
                         px[0], colors.border,
-                        "focus={focus}: チップ {i} の左辺 1px 目"
+                        "focus={focus}: 1st px of the left edge of chip {i}"
                     );
                     assert_eq!(
                         px[2], colors.border,
-                        "focus={focus}: チップ {i} の上辺 1px 目"
+                        "focus={focus}: 1st px of the top edge of chip {i}"
                     );
                     assert_ne!(
                         px[1], colors.text,
-                        "focus={focus}: チップ {i} の左辺 2px 目"
+                        "focus={focus}: 2nd px of the left edge of chip {i}"
                     );
                     assert_ne!(
                         px[3], colors.text,
-                        "focus={focus}: チップ {i} の上辺 2px 目"
+                        "focus={focus}: 2nd px of the top edge of chip {i}"
                     );
                 }
             }
@@ -1070,19 +1133,19 @@ mod tests {
         for (i, px) in pixels(1, false).iter().enumerate() {
             assert_eq!(
                 px[0], colors.border,
-                "フォーカスなし: チップ {i} の左辺 1px 目"
+                "no focus: 1st px of the left edge of chip {i}"
             );
             assert_eq!(
                 px[2], colors.border,
-                "フォーカスなし: チップ {i} の上辺 1px 目"
+                "no focus: 1st px of the top edge of chip {i}"
             );
             assert_ne!(
                 px[1], colors.text,
-                "フォーカスなし: チップ {i} の左辺 2px 目"
+                "no focus: 2nd px of the left edge of chip {i}"
             );
             assert_ne!(
                 px[3], colors.text,
-                "フォーカスなし: チップ {i} の上辺 2px 目"
+                "no focus: 2nd px of the top edge of chip {i}"
             );
         }
         drop(host);

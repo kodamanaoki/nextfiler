@@ -1,21 +1,23 @@
-//! 永続操作ログ（#1449）の UI 側の純粋な部分。
+//! The pure, UI-side part of the persistent operation log (#1449).
 //!
-//! 完了ジョブのセッション内履歴（#2020、[`job_history`](super::job_history)）と同じ材料
-//! （[`CompletedJob`]）に、ジョブ自身が宣言した対象（[`OperationSubjects`]。完了通知が運ぶ）と
-//! 出どころ（通常 / 取り消し / やり直し）を足して 1 件を組む。記録点は
-//! `FileOperationController::handle_file_op_complete` の 1 か所で、そこが 1 か所であることは
-//! `tests/operation_log_record_point_test.rs` が縛る。
+//! One entry is built from the same material as the in-session history of completed jobs (#2020,
+//! [`job_history`](super::job_history)) ([`CompletedJob`]), plus the subjects the job itself
+//! declared ([`OperationSubjects`]; the completion notification carries them) and the origin
+//! (Normal / Undo / Redo). There is a single recording point,
+//! `FileOperationController::handle_file_op_complete`, and
+//! `tests/operation_log_record_point_test.rs` pins that it is a single one.
 //!
-//! # セッション内履歴との関係
+//! # Relation to the in-session history
 //!
-//! 両方に載せたままにする。あちらはジョブ一覧の下段で `JobId` と結び付いた「直近の結果」で、
-//! こちらは再起動をまたいで残る「何がどこへ行ったか」の記録。載る集合も違う——こちらは
-//! `log_subjects()` が `Some` のジョブ（実体を変えうるもの）だけで、ハッシュ計算や重複検索は
-//! 載せない。
+//! Jobs stay in both. The latter is the "latest result" tied to a `JobId` in the lower part of the
+//! job list; the former is the record of "what went where" that survives restarts. The sets that
+//! get in also differ — the former takes only the jobs whose `log_subjects()` is `Some` (those
+//! that can change real entities) and leaves out hash calculation and duplicate search.
 //!
-//! # 載らないもの
+//! # What does not get in
 //!
-//! `JobManager` を通らない操作（シェルの右クリックメニューの動詞、他アプリが行った操作）。
+//! Operations that do not go through `JobManager` (verbs of the shell's right-click menu,
+//! operations performed by other apps).
 
 use crate::application::operation_log::{
     LogOrigin, LogOutcome, OperationLogEntry, OperationSubjects,
@@ -23,10 +25,11 @@ use crate::application::operation_log::{
 use crate::presentation::components::job_history::{CompletedJob, JobOutcome};
 use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
 
-/// 完了したジョブの Undo 文脈から出どころを決める。
+/// Decides the origin from the Undo context of a completed job.
 ///
-/// **文脈を消費する前に読むこと**（`UndoController::handle_completion` が取り除く）。文脈が
-/// 無いジョブ（恒久削除・圧縮など、Undo の対象外）は通常の操作。
+/// **Read it before the context is consumed** (`UndoController::handle_completion` removes it).
+/// A job with no context (permanent deletion, compression, and so on — outside the scope of Undo)
+/// is a normal operation.
 pub fn origin_of(context: Option<&JobHistoryContext>) -> LogOrigin {
     match context {
         Some(JobHistoryContext::Undo(_)) => LogOrigin::Undo,
@@ -35,7 +38,7 @@ pub fn origin_of(context: Option<&JobHistoryContext>) -> LogOrigin {
     }
 }
 
-/// セッション内履歴の結末を、永続化する値へ写す。
+/// Maps the outcome of the in-session history to the value that is persisted.
 pub fn log_outcome(outcome: JobOutcome) -> LogOutcome {
     match outcome {
         JobOutcome::Succeeded => LogOutcome::Succeeded,
@@ -45,7 +48,7 @@ pub fn log_outcome(outcome: JobOutcome) -> LogOutcome {
     }
 }
 
-/// 記録 1 件を組む。時刻はセッション内履歴と同じ完了時刻を使う。
+/// Builds one record. The time is the same completion time as the in-session history.
 pub fn entry_from(
     record: &CompletedJob,
     origin: LogOrigin,
@@ -64,11 +67,13 @@ pub fn entry_from(
     }
 }
 
-/// 完了したジョブ 1 件を永続操作ログへ記録する（書き込みスレッドへ投函するだけ）。
+/// Records one completed job in the persistent operation log (it only posts to the writer
+/// thread).
 ///
-/// 記録点（`handle_file_op_complete`）から呼ぶ**唯一の口**で、書き込み口の
-/// `record_configured` を呼ぶのもここだけ（`tests/operation_log_record_point_test.rs`）。
-/// テストでは [`capture_records`] で書き込み口の代わりに積み、記録点が何を組んだかを見る。
+/// The **only entrance** called from the recording point (`handle_file_op_complete`), and the only
+/// place that calls the writer's `record_configured`
+/// (`tests/operation_log_record_point_test.rs`). Tests stack the entries with
+/// [`capture_records`] in place of the writer, to see what the recording point built.
 pub fn record_completed_job(entry: OperationLogEntry) {
     #[cfg(test)]
     if CAPTURED.with(|c| {
@@ -93,7 +98,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// テスト用: `f` の間に記録された分を、書き込み口へ流さずに集めて返す（このスレッドだけ）。
+/// For tests: collects what was recorded during `f` without sending it to the writer, and returns
+/// it (this thread only).
 #[cfg(test)]
 pub fn capture_records(f: impl FnOnce()) -> Vec<OperationLogEntry> {
     CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
@@ -101,8 +107,9 @@ pub fn capture_records(f: impl FnOnce()) -> Vec<OperationLogEntry> {
     CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
-/// 一覧・詳細・エクスポートに使う文言。i18n は呼び出し側が解決してここへ渡す
-/// （`job_history::OutcomeLabels` と同じ形。この関数群の中では `fl!` を引かない）。
+/// The text used by the list, the details and the export. The caller resolves the i18n and passes
+/// it here (the same shape as `job_history::OutcomeLabels`; `fl!` is not looked up inside this
+/// group of functions).
 pub struct LogLabels<'a> {
     pub forward: &'a str,
     pub undo: &'a str,
@@ -111,13 +118,14 @@ pub struct LogLabels<'a> {
     pub incomplete: &'a str,
     pub failed: &'a str,
     pub cancelled: &'a str,
-    /// 対象の要約が無い操作で、先頭の項目名に「ほか N 件」を添える（`(先頭, N)`）。
+    /// For an operation without a summary of its target, appends "and N more" to the first item
+    /// name (`(first, N)`).
     pub target_many: &'a dyn Fn(&str, usize) -> String,
-    /// 詳細の「宛先: …」の行。
+    /// The "Destination: …" line of the details.
     pub destination: &'a dyn Fn(&str) -> String,
-    /// 詳細の「対象（N 件）:」の見出し。
+    /// The "Items (N):" heading of the details.
     pub items_heading: &'a dyn Fn(usize) -> String,
-    /// 上限で記録しなかった項目の件数の行。
+    /// The line with the number of items not recorded because of the cap.
     pub truncated: &'a dyn Fn(usize) -> String,
 }
 
@@ -140,7 +148,7 @@ impl LogLabels<'_> {
     }
 }
 
-/// 一覧の 1 行（詳細とエクスポートの本文も持つ）。
+/// One row of the list (it also holds the body of the details and of the export).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogRow {
     pub time: String,
@@ -148,20 +156,23 @@ pub struct LogRow {
     pub origin: String,
     pub outcome: String,
     pub target: String,
-    /// 詳細の EDIT へ流す本文（CRLF 区切り）。
+    /// The body fed to the EDIT of the details (CRLF-separated).
     pub detail: String,
-    /// 検索に当てる全文を小文字にしたもの。打鍵のたびに全行を組み直さないよう、行を組むときに
-    /// 1 回だけ作る（保持件数は最大 100000 件、1 件の詳細は最大 1000 パス）。
+    /// The full text matched by the search, lowercased. It is built only once, when the row is
+    /// built, so that not every row is rebuilt on every keystroke (up to 100000 entries are kept,
+    /// and one entry's details hold up to 1000 paths).
     search_text: String,
 }
 
-/// 一覧に出す時刻の書式。セッション内履歴・通知履歴と同じく秒まで。
+/// The format of the time shown in the list. Down to the seconds, like the in-session history
+/// and the notification history.
 const TIME_FORMAT: &str = "%Y/%m/%d %H:%M:%S";
 
-/// 記録（古い順）から、**新しい順**に最大 `max` 件の行を組む。
+/// Builds up to `max` rows, **newest first**, from the records (oldest first).
 ///
-/// 書き込みスレッドは上限を少し超えてから書き直す（毎回の書き直しを避けるため）ので、ファイル
-/// には上限より多く残っていることがある。見せるのは設定どおりの件数に揃える。
+/// The writer thread rewrites the file only after the cap is exceeded a little (to avoid
+/// rewriting every time), so the file may hold more than the cap. What is shown is trimmed to
+/// the count in the settings.
 pub fn newest_rows(
     entries: &[OperationLogEntry],
     max: usize,
@@ -182,8 +193,9 @@ fn row_of(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> LogRow {
         .at_local()
         .map(|at| at.format(TIME_FORMAT).to_string())
         .unwrap_or_else(|| entry.at.clone());
-    // 要約はラベルが `display_safe` を通して組んだもの。無い操作（削除・属性変更など）は
-    // 先頭の項目名から組む——名前は未加工なのでここで通す（#1987）。
+    // The summary is what the label built through `display_safe`. For an operation without one
+    // (deletion, attribute change, and so on) it is built from the first item name — the name is
+    // raw, so it is passed through here (#1987).
     let target = if !entry.target.is_empty() {
         entry.target.clone()
     } else {
@@ -217,11 +229,13 @@ fn row_of(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> LogRow {
     row
 }
 
-/// 詳細の本文。宛先、対象のフルパス（改名は `前 → 後`）、記録しなかった件数、エラー本文の順。
+/// The body of the details. In order: the destination, the full paths of the targets (a rename is
+/// `before → after`), the number of items not recorded, and the error text.
 ///
-/// **パスは [`display_safe`](crate::domain::suspicious_name::display_safe) を通す**（#1987）。
-/// 名前やパスに `U+202E` が残ると、EDIT の中で後続の行まで逆順に見え、「消えたファイルの
-/// 行方」を確かめる画面で行き先を偽装できる。
+/// **Paths are passed through [`display_safe`](crate::domain::suspicious_name::display_safe)**
+/// (#1987). If `U+202E` remains in a name or path, the following lines also look reversed inside
+/// the EDIT, and the destination can be forged on the screen meant for checking "where the
+/// vanished file went".
 fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
     use crate::domain::suspicious_name::display_safe;
 
@@ -248,24 +262,27 @@ fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        // エラー本文には運ばれなかった項目の名前が入る（セッション内履歴の `detail_text` が
-        // 組んだもの）。名前と同じく双方向制御文字を開く——記録は再起動をまたいで読まれるので、
-        // 記録した版がどう組んだかに頼らない。
+        // The error text contains the names of the items that were not carried (built by the
+        // in-session history's `detail_text`). Neutralize bidirectional control characters just
+        // as for names — records are read across restarts, so do not rely on how the version
+        // that wrote them built the text.
         lines.push(display_safe(&entry.detail).into_owned());
     }
     lines.join("\r\n")
 }
 
-/// 検索語に当たる行か。空白で区切った語を**すべて**含む行（AND）で、大文字小文字を区別しない。
-/// 当てるのは一覧に見えている列と詳細の全文（フルパス・宛先・エラー本文）——「消えたファイル」
-/// を名前やフォルダーで引けることが目的なので、一覧の要約だけを見ては足りない。
+/// Whether a row matches the search words. A row that contains **all** of the whitespace-separated
+/// words (AND), ignoring case. What is matched is the columns visible in the list and the full
+/// text of the details (full paths, destination, error text) — the aim is to look up a "vanished
+/// file" by its name or folder, so looking only at the summary in the list is not enough.
 pub fn matches(row: &LogRow, query: &str) -> bool {
     query
         .split_whitespace()
         .all(|word| row.search_text.contains(&word.to_lowercase()))
 }
 
-/// 検索語に当たる行の添字（並びは保つ）。空の検索語は全件。
+/// The indices of the rows that match the search words (the order is kept). An empty query
+/// matches everything.
 pub fn filter_indices(rows: &[LogRow], query: &str) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -274,9 +291,10 @@ pub fn filter_indices(rows: &[LogRow], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// エクスポートの本文。1 件をタブ区切りの見出し行（時刻・種別・経緯・結果・対象）と、
-/// 詳細を 1 段字下げした行で書き、件の間を空行で区切る。行区切りは CRLF（メモ帳でそのまま
-/// 読めるように）。詳細は [`detail_text`] で `display_safe` を通した後のもの。
+/// The body of the export. One entry is written as a tab-separated heading line (time,
+/// operation, origin, result, target) followed by the details indented one level, and entries
+/// are separated by a blank line. Line breaks are CRLF (so that Notepad reads it as is). The
+/// details are what [`detail_text`] produced after `display_safe`.
 pub fn export_text(rows: &[&LogRow]) -> String {
     let mut out = String::new();
     for (index, row) in rows.iter().enumerate() {
@@ -321,17 +339,17 @@ mod tests {
             at: Local
                 .with_ymd_and_hms(2026, 10, 18, 9, 5, 3)
                 .single()
-                .expect("固定の日時がローカル時間で一意に決まらない"),
+                .expect("the fixed date and time are not unique in local time"),
         }
     }
 
-    /// 文脈の無いジョブ（恒久削除など）と前向きの文脈は「通常」。
+    /// A job with no context (permanent deletion, etc.) and a forward context are "Normal".
     #[test]
     fn jobs_without_an_undo_context_are_forward() {
         assert_eq!(origin_of(None), LogOrigin::Forward);
     }
 
-    /// 取り消し・やり直しの文脈はそれぞれの出どころになり、前向きの文脈は「通常」。
+    /// Undo and Redo contexts each name their own origin, and a forward context is "Normal".
     #[test]
     fn undo_and_redo_contexts_name_their_origin() {
         use crate::presentation::windows::window_state::undo_controller::{
@@ -354,7 +372,7 @@ mod tests {
         );
     }
 
-    /// 1 件には対象・宛先・結末・時刻がすべて載る。
+    /// One entry carries the targets, the destination, the outcome and the time, all of them.
     #[test]
     fn entry_carries_the_subjects_and_the_record() {
         let subjects = OperationSubjects::new(
@@ -374,14 +392,14 @@ mod tests {
         assert_eq!(entry.total, 2);
         assert_eq!(entry.destination.as_deref(), Some("D:\\dst"));
         assert_eq!(entry.detail, "理由");
-        let at = entry.at_local().expect("RFC 3339 として読み戻せない");
+        let at = entry.at_local().expect("cannot be read back as RFC 3339");
         assert_eq!(
             at.format("%Y/%m/%d %H:%M:%S").to_string(),
             "2026/10/18 09:05:03"
         );
     }
 
-    /// 結末は 4 つとも別々の値へ写る。
+    /// All four outcomes map to separate values.
     #[test]
     fn every_outcome_maps_to_its_own_log_value() {
         let mapped: Vec<LogOutcome> = [
@@ -437,7 +455,7 @@ mod tests {
         }
     }
 
-    /// 新しい順に並び、上限を超えた古い分は出さない。
+    /// Rows are newest first, and older ones beyond the cap are not shown.
     #[test]
     fn rows_are_newest_first_and_capped() {
         let entries = vec![
@@ -451,7 +469,8 @@ mod tests {
         assert_eq!(rows[0].time, "2026/10/18 09:00:03");
     }
 
-    /// 要約の無い操作（削除など）は先頭の項目名と残りの件数で対象を出す。
+    /// An operation without a summary (deletion, etc.) shows its target as the first item name
+    /// and the number of the rest.
     #[test]
     fn target_falls_back_to_the_first_item() {
         let one = entry("x", "削除", &[("a.txt", "C:\\w\\a.txt")]);
@@ -463,11 +482,12 @@ mod tests {
         let rows = newest_rows(&[one, many], 10, &labels());
         assert_eq!(rows[0].target, "a.txt ほか 1 件");
         assert_eq!(rows[1].target, "a.txt");
-        // 読めない時刻はそのまま出す（行を落とさない）。
+        // A time that cannot be read is shown as is (the row is not dropped).
         assert_eq!(rows[0].time, "x");
     }
 
-    /// 詳細は宛先・フルパス（改名は前 → 後）・記録しなかった件数・エラー本文を持つ。
+    /// The details hold the destination, the full paths (a rename is before → after), the number
+    /// of items not recorded, and the error text.
     #[test]
     fn detail_lists_full_paths_and_what_was_left_out() {
         let mut e = entry("x", "改名", &[]);
@@ -494,7 +514,8 @@ mod tests {
         );
     }
 
-    /// パスと名前の双方向制御文字は開いて出す（行き先の偽装を防ぐ。#1987）。
+    /// Bidirectional control characters in paths and names are neutralized when shown (this
+    /// prevents forging the destination; #1987).
     #[test]
     fn detail_and_target_neutralise_bidi_controls() {
         let e = entry(
@@ -510,12 +531,13 @@ mod tests {
         assert!(!row.target.contains('\u{202E}'), "{:?}", row.target);
         assert!(
             row.detail.contains("gnp.exe"),
-            "綴りが失われた: {:?}",
+            "the spelling was lost: {:?}",
             row.detail
         );
     }
 
-    /// 検索は詳細のフルパスにも当たり、大文字小文字を区別せず、空白区切りは AND。
+    /// The search also matches the full paths of the details, ignores case, and treats
+    /// whitespace-separated words as AND.
     #[test]
     fn search_matches_paths_case_insensitively_with_and_semantics() {
         let entries = vec![
@@ -532,10 +554,11 @@ mod tests {
         assert_eq!(hit("c:\\work"), vec!["削除"]);
         assert_eq!(hit("report 削除"), vec!["削除"]);
         assert!(hit("report コピー").is_empty());
-        assert_eq!(hit("  ").len(), 2, "空の検索語は全件");
+        assert_eq!(hit("  ").len(), 2, "an empty query matches all rows");
     }
 
-    /// エクスポートは件ごとにタブ区切りの見出しと字下げした詳細、件の間に空行、CRLF。
+    /// The export has, per entry, a tab-separated heading and the indented details, a blank line
+    /// between entries, and CRLF.
     #[test]
     fn export_writes_one_block_per_row() {
         let entries = vec![

@@ -1,4 +1,4 @@
-//! コマンドバー（#677）のウィンドウ状態。
+//! Window state of the command bar (#677).
 
 use super::commands::CommandContext;
 use crate::presentation::accessibility::bar::BarSignature;
@@ -7,77 +7,84 @@ use crate::presentation::theme::CommandBarColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-/// 帯に置かれる 1 個のボタンの実体。
+/// One button placed on the bar.
 pub(crate) struct ButtonItem {
-    /// `menu::IDM_*`。クリックで `WM_COMMAND(id)` として送る。
+    /// `menu::IDM_*`. Sent as `WM_COMMAND(id)` on click.
     pub(crate) id: usize,
-    /// 実行可能か。false ならグレーアウトし、クリックを無視する。
+    /// Whether it can run. When false the button is grayed out and clicks are ignored.
     pub(crate) enabled: bool,
-    /// 現在のテーマ色・DPI で描いたグリフ（有効時）。
+    /// The glyph drawn in the current theme color and DPI (when enabled).
     pub(crate) icon: Option<HICON>,
-    /// 同上（無効時）。有効・無効で色が違うため 2 枚持つ。
+    /// Same, for the disabled state. Two are kept because the color differs between enabled and
+    /// disabled.
     pub(crate) icon_disabled: Option<HICON>,
 }
 
-/// ボタン 1 個の配置。すべてバーのクライアント座標。
+/// The placement of one button. All in the bar's client coordinates.
 ///
-/// `RECT` が `Eq` を実装しないため `PartialEq` のみ導出する。
+/// Only `PartialEq` is derived, because `RECT` does not implement `Eq`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ButtonLayout {
-    /// バックプレートとヒットテストの矩形。
+    /// The rectangle of the backplate and of the hit test.
     pub(crate) rect: RECT,
-    /// グリフを描くキャンバス矩形（`rect` の中央）。
+    /// The canvas rectangle the glyph is drawn in (the center of `rect`).
     pub(crate) icon_rect: RECT,
 }
 
-/// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
+/// Mutable state the window procedure touches through `GWLP_USERDATA`.
 pub(crate) struct CommandBarState {
-    /// 主ボタン（実効構成 `CommandBarLayout::primary` のコマンドを同順に、#2604）。
+    /// The primary buttons (the commands of the effective configuration
+    /// `CommandBarLayout::primary`, in the same order, #2604).
     pub(crate) buttons: Vec<ButtonItem>,
-    /// `buttons` のうち、**直前に区切り線を入れる**位置（[`split_primary`](super::commands::split_primary)
-    /// が実効構成の区切り線から作る）。性質の違う群の境目を分ける（#1038）。
+    /// The positions in `buttons` that **get a separator right before them**
+    /// ([`split_primary`](super::commands::split_primary) builds them from the separators of the
+    /// effective configuration). They divide groups of different nature (#1038).
     pub(crate) group_breaks: Vec<usize>,
-    /// 「…」オーバーフローボタン。常に 1 個。載せるコマンドが無い構成（#2604）でだけ無効。
+    /// The "…" overflow button. Always exactly one. Disabled only in a configuration with no
+    /// command to put on it (#2604).
     pub(crate) overflow: ButtonItem,
-    /// 実際に帯へ並べた配置。先頭から `primary_shown` 個が `buttons` に対応し、その次
-    /// （＝末尾）が `overflow` の配置。幅が足りないときは `primary_shown < buttons.len()` になる。
+    /// The placements actually laid out on the bar. The first `primary_shown` correspond to
+    /// `buttons`, and the next one (i.e. the last) is the placement of `overflow`. When the width
+    /// is short, `primary_shown < buttons.len()`.
     pub(crate) layouts: Vec<ButtonLayout>,
-    /// `layouts` の先頭のうち、`buttons` へ対応づく個数。`overflow` の位置でもある。
+    /// How many leading entries of `layouts` correspond to `buttons`. It is also the position of
+    /// `overflow`.
     pub(crate) primary_shown: usize,
-    /// 区切り線。群の境目（`group_breaks`、#1038）と「主ボタン群と「…」の間」の 1 本を
-    /// 左から順に持つ。幅が足りず 1 個も
-    /// 並べられないときは空。
+    /// The separators. It holds, from the left, the group boundaries (`group_breaks`, #1038) and
+    /// the one "between the primary buttons and the '…'". Empty when the width is too short to
+    /// lay out even one button.
     pub(crate) separators: Vec<RECT>,
-    /// hover 中のボタン（`layouts` のインデックス）と、そこへ出入りするフェード（#682）。
+    /// The hovered button (an index into `layouts`) and the fade in and out of it (#682).
     pub(crate) hover: WindowHoverFade<usize>,
-    /// 押下中のボタン（`layouts` のインデックス）。
+    /// The pressed button (an index into `layouts`).
     pub(crate) pressed: Option<usize>,
-    /// キーボードフォーカス中のボタン（`layouts` のインデックス）。フォーカスが無いバーでは `None`。
+    /// The button with keyboard focus (an index into `layouts`). `None` on a bar without focus.
     pub(crate) focused: Option<usize>,
-    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    /// Whether `TrackMouseEvent(TME_LEAVE)` is subscribed. Released when `WM_MOUSELEAVE` arrives.
     pub(crate) tracking_mouse: bool,
-    /// 最後に反映したコマンド可否の文脈。同じなら再描画しない。
+    /// The command-availability context reflected last. Nothing is repainted when it is the same.
     pub(crate) context: CommandContext,
     pub(crate) colors: CommandBarColors,
     pub(crate) dpi: u32,
-    /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき帯背景を塗らずグラスを残し、
-    /// アイコン・バックプレートをアルファ付きで描く。false（非対応 OS）では従来どおり不透明。
+    /// Whether Mica is extended into the header band (#822). When true, the bar background is not
+    /// painted so the glass shows through, and the icons and backplates are drawn with alpha.
+    /// When false (an unsupported OS), it is opaque as before.
     pub(crate) mica_active: bool,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
-    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    /// The state when a WinEvent was last sent to assistive technology (#1222).
+    /// Only [`accessible::notify_changes`](super::accessible::notify_changes) reads and writes it.
     pub(crate) last_a11y: BarSignature,
 }
 
 impl CommandBarState {
-    /// `layouts` のうち「…」ボタンのインデックス。
+    /// The index of the "…" button within `layouts`.
     ///
-    /// **並べた個数**（`primary_shown`）であって `buttons.len()` ではない。幅が足りず主ボタンを
-    /// 落としたとき、両者はずれる。
+    /// It is the **number laid out** (`primary_shown`), not `buttons.len()`. The two differ when
+    /// the width is short and primary buttons were dropped.
     pub(crate) fn overflow_index(&self) -> usize {
         self.primary_shown
     }
 
-    /// `index` のボタン実体を返す。`overflow_index()` なら「…」。
+    /// Returns the button at `index`. For `overflow_index()` it is the "…".
     pub(crate) fn button_at(&self, index: usize) -> Option<&ButtonItem> {
         if index == self.overflow_index() {
             Some(&self.overflow)
@@ -86,17 +93,20 @@ impl CommandBarState {
         }
     }
 
-    /// 有効なボタンだけを対象にしたヒットテスト。無効ボタンは hover も押下もしない。
+    /// A hit test that targets enabled buttons only. A disabled button is neither hovered nor
+    /// pressed.
     pub(crate) fn enabled_at(&self, index: usize) -> bool {
         self.button_at(index).is_some_and(|b| b.enabled)
     }
 
-    /// 主ボタンを差し替え（#2604 の構成変更）、外した古いボタンを返す（アイコンの破棄は呼び出し側）。
+    /// Replaces the primary buttons (the configuration change of #2604) and returns the old buttons
+    /// that were removed (the caller destroys the icons).
     ///
-    /// 押下とフォーカスは**配置の添字**で持っているので、並びが変わると同じ添字が別のボタンを
-    /// 指す。押したままのボタンが別コマンドとして `WM_LBUTTONUP` で発火しないよう捨てる。
-    /// 配置（`layouts`）も古い並びのものなので空にし、次の `recompute_layout` まで何も当たらない
-    /// ようにする。hover はウィンドウのタイマーを握るので呼び出し側で止める。
+    /// Pressed and focus are held as **indices into the layout**, so when the order changes the
+    /// same index points at a different button. They are dropped so that a button held down does
+    /// not fire as a different command on `WM_LBUTTONUP`. The layouts (`layouts`) belong to the
+    /// old order too, so they are emptied and nothing is hit until the next `recompute_layout`.
+    /// Hover owns the window's timer, so the caller stops it.
     pub(crate) fn replace_buttons(
         &mut self,
         buttons: Vec<ButtonItem>,

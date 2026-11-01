@@ -218,3 +218,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 孤児 | orphan | `finish_action::Ledger` | A window destroyed while it was still processing; its remaining jobs can no longer be counted, so the finish action is withdrawn. |
 | 地色ベール | background-color veil | `inactive_dim_alpha` | The translucent layer that dims the inactive pane. |
 | 副キー | secondary key | | A later key of a multi-level sort, used when the earlier keys are equal. |
+| 島 | island | | An opaque surface laid on the Mica or Acrylic backdrop, such as the field of the breadcrumb and the address bar or a menu on its translucent backing (#2609). |
+| 隔離 | quarantine | `handler_session` | Refusing to run a preview handler (by CLSID) again while an earlier call of it has not come back, and showing the fallback instead. |
+| タブ列 | tab strip | | The row of tabs inside the tab bar, as opposed to the new-tab button and the chevron next to it. |
+| 端送り | edge scrolling | | Scrolling the tab bar while a drag is held near its edge (#1257). |
+| 滞留 | dwell | | A file drag staying over a tab; after a while it switches to that tab. |

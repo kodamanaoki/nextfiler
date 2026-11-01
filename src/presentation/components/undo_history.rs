@@ -1,60 +1,64 @@
-//! 取り消し履歴の一覧の行モデル（#1463）。
+//! The row model of the Undo history list (#1463).
 //!
-//! `UndoState::undo_stack`（古い順）を、一覧ダイアログが並べる行（新しい順）へ写す純粋関数。
-//! 文言はすべて呼び出し側が解決して渡す（[`UndoHistoryLabels`]）——`notification_history` /
-//! `job_history` と同じ形で、ここでは `fl!` を呼ばない。
+//! A pure function that maps `UndoState::undo_stack` (oldest first) to the rows the list dialog
+//! shows (newest first). Every piece of text is resolved by the caller and passed in
+//! ([`UndoHistoryLabels`]) — the same shape as `notification_history` / `job_history`; `fl!` is
+//! not called here.
 //!
-//! # 判定の置き場
+//! # Where the verdict lives
 //!
-//! 「単独で取り消せるか」の規則は `selective::undo_blockers` が持つ。ここはその結果を行の
-//! 添字へ写し替えるだけで、規則を二重に書かない。ダイアログが選択変更のたびに呼ぶ
-//! [`selection_verdict`] は、確定時の `plan_selective_undo` と同じ規則を**行の上で**判定する
-//! もの（表示用）。実際に取り消すかどうかは、確定時に id で履歴を引き直して `plan_selective_undo`
-//! が決める。
+//! The rule for "can it be undone on its own" belongs to `selective::undo_blockers`. This module
+//! only maps its result onto row indices and does not write the rule a second time.
+//! [`selection_verdict`], which the dialog calls on every selection change, judges **on the
+//! rows** by the same rule as `plan_selective_undo` at confirmation (for display). Whether
+//! anything is actually undone is decided by `plan_selective_undo`, which looks the history up
+//! again by id at confirmation.
 
 use crate::presentation::windows::window_state::undo_controller::selective::undo_blockers;
 use crate::presentation::windows::window_state::undo_controller::{HistoryEntry, OperationRecord};
 use std::path::Path;
 
-/// 一覧に出す時刻の書式（時刻のみ。履歴はセッション内なので日付は要らない）。
+/// The format of the time shown in the list (time only; the history lives within a session, so
+/// no date is needed).
 const TIME_FORMAT: &str = "%H:%M:%S";
 
-/// 解決済みの文言（呼び出し側が現在のロケールで引く）。
+/// Resolved text (the caller looks it up in the current locale).
 pub struct UndoHistoryLabels<'a> {
-    /// 操作種別（`file_op::*`）から操作名を引く。
+    /// Looks up the operation name from the operation type (`file_op::*`).
     pub operation: &'a dyn Fn(usize) -> String,
-    /// 「{first} ほか {count} 件」。`count` は総数。
+    /// "{first} (+{count} total)". `count` is the total.
     pub more: &'a dyn Fn(&str, usize) -> String,
 }
 
-/// 行の取り消せる状態。
+/// Whether a row can be undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStatus {
-    /// 単独で取り消せる。
+    /// It can be undone on its own.
     Ready,
-    /// 取り消せない記録。
+    /// A record that cannot be undone.
     NotReversible,
-    /// 可逆だが、より新しい操作が同じ項目を変えている。
+    /// Reversible, but a newer operation changes the same item.
     Blocked,
 }
 
-/// 一覧の 1 行。
+/// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoHistoryRow {
-    /// 履歴の段の同一性（確定時にこれで引き直す）。
+    /// The identity of the history entry (used to look it up again at confirmation).
     pub id: u64,
     pub time: String,
     pub operation: String,
     pub target: String,
     pub location: String,
     pub status: RowStatus,
-    /// 記録として取り消せるか（`is_undoable`）。
+    /// Whether the record can be undone (`is_undoable`).
     pub undoable: bool,
-    /// この行を単独で取り消すのに一緒に選ぶ必要がある行の添字（**返した行の添字**）。
+    /// The indices of the rows that must be selected together to undo this row on its own
+    /// (**indices of the returned rows**).
     pub blockers: Vec<usize>,
 }
 
-/// 名前の並びを 1 つの表示へ畳む。2 件以上は先頭名と総数。
+/// Merges a sequence of names into one display. Two or more become the first name and the total.
 fn names_text(names: Vec<String>, labels: &UndoHistoryLabels<'_>) -> String {
     match names.len() {
         0 => String::new(),
@@ -81,7 +85,8 @@ fn target_text(record: &OperationRecord, labels: &UndoHistoryLabels<'_>) -> Stri
             .collect(),
         OperationRecord::Create { name, .. } => vec![name.clone()],
         OperationRecord::Delete { names, .. } => names.clone(),
-        // 宛先の境界パスの末尾は ID になりうる（Google Drive / Box / MEGA）ので記録の名前から（#2789）。
+        // The tail of the destination's boundary path can be an ID (Google Drive / Box / MEGA),
+        // so take the name from the record (#2789).
         record @ (OperationRecord::Copy { .. } | OperationRecord::Move { .. }) => {
             record.transfer_dest_names().unwrap_or_default()
         }
@@ -131,11 +136,11 @@ fn location_text(record: &OperationRecord) -> String {
     }
 }
 
-/// 履歴（`stack` は古い順）を一覧の行へ写す。**新しい順**に返す。
+/// Maps the history (`stack` is oldest first) to list rows. Returns them **newest first**.
 pub fn history_rows(stack: &[HistoryEntry], labels: &UndoHistoryLabels<'_>) -> Vec<UndoHistoryRow> {
     let blockers = undo_blockers(stack);
     let last = stack.len().saturating_sub(1);
-    // stack の添字 i は、返す行では `last - i`。
+    // Index i of the stack is `last - i` among the returned rows.
     stack
         .iter()
         .enumerate()
@@ -168,34 +173,37 @@ pub fn history_rows(stack: &[HistoryEntry], labels: &UndoHistoryLabels<'_>) -> V
         .collect()
 }
 
-/// 選択に対する判定（ダイアログの要約行とボタンの有効状態に使う）。
+/// The verdict on a selection (used for the dialog's summary line and the enabled state of the
+/// buttons).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionVerdict {
     NoneSelected,
-    /// 取り消せる。`count` は選んだ行数。
+    /// It can be undone. `count` is the number of selected rows.
     Ready {
         count: usize,
     },
-    /// 取り消せない行を含む（`row` は rows の添字）。
+    /// The selection contains a row that cannot be undone (`row` is an index into rows).
     NotReversible {
         row: usize,
     },
-    /// 行 `row` を取り消すには、選ばれていない行 `by` も要る。
+    /// To undo row `row`, the unselected row `by` is needed as well.
     BlockedBy {
         row: usize,
         by: usize,
     },
-    /// 行 `row` は、それより新しい**取り消せない**行 `by` に塞がれている。`by` を選んでも
-    /// 解けないので、[`BlockedBy`](Self::BlockedBy) と分ける——同じ文言で「`by` も選んで
-    /// ください」と案内すると、言われたとおり選んだ利用者が今度は「取り消せません」に当たる。
+    /// Row `row` is blocked by a newer row `by` that **cannot be undone**. Selecting `by` does
+    /// not clear it, so this is kept apart from [`BlockedBy`](Self::BlockedBy) — if the same
+    /// text told the user to "select `by` too", the user who did as told would then run into
+    /// "cannot be undone".
     BlockedByIrreversible {
         row: usize,
         by: usize,
     },
 }
 
-/// 選択行（`rows` の添字）を判定する。`plan_selective_undo` と同じ規則——取り消せない行が
-/// あれば最初のものを、なければ**最も古い行**から見て選ばれていない阻害元を返す。
+/// Judges the selected rows (indices into `rows`). Same rule as `plan_selective_undo` — if there
+/// is a row that cannot be undone, it returns the first one; otherwise it returns the unselected
+/// blocker, looking from the **oldest row**.
 pub fn selection_verdict(rows: &[UndoHistoryRow], selected: &[usize]) -> SelectionVerdict {
     let mut selected: Vec<usize> = selected
         .iter()
@@ -208,10 +216,11 @@ pub fn selection_verdict(rows: &[UndoHistoryRow], selected: &[usize]) -> Selecti
     if let Some(&row) = selected.iter().find(|&&r| !rows[r].undoable) {
         return SelectionVerdict::NotReversible { row };
     }
-    // 行は新しい順なので、添字が大きいほど古い。
+    // Rows are newest first, so a larger index is older.
     let mut oldest_first = selected.clone();
     oldest_first.sort_unstable_by(|a, b| b.cmp(a));
-    // 取り消せない阻害元は選んでも解けないので、選ぶよう案内する前に見る。
+    // A blocker that cannot be undone is not cleared by selecting it, so check for it before
+    // telling the user to select anything.
     for &row in &oldest_first {
         if let Some(&by) = rows[row].blockers.iter().find(|&&b| !rows[b].undoable) {
             return SelectionVerdict::BlockedByIrreversible { row, by };
@@ -297,14 +306,14 @@ mod tests {
 
     #[test]
     fn history_rows_newest_first_with_time_and_status() {
-        // 古い順: 0 = a→b 改名、1 = Opaque、2 = 無関係な改名。
+        // Oldest first: 0 = rename a→b, 1 = Opaque, 2 = an unrelated rename.
         let stack = vec![
             entry(10, 5, rename(r"C:\w\a", r"C:\w\b")),
             entry(11, 6, OperationRecord::Opaque { op_type: 7 }),
             entry(12, 7, rename(r"C:\w\x", r"C:\w\y")),
         ];
         let rows = history_rows(&stack, &labels());
-        // 新しい順。
+        // Newest first.
         assert_eq!(
             rows.iter().map(|r| r.id).collect::<Vec<_>>(),
             vec![12, 11, 10]
@@ -314,13 +323,14 @@ mod tests {
         assert_eq!(rows[1].operation, "op7");
         assert_eq!(rows[1].target, "");
         assert_eq!(rows[1].location, "");
-        // 最新の改名: 自分より新しい段が無いので阻害元なし。
+        // The newest rename: no entry is newer than it, so there is no blocker.
         assert_eq!(rows[0].status, RowStatus::Ready);
         assert!(rows[0].blockers.is_empty());
-        // Opaque は取り消せない。
+        // Opaque cannot be undone.
         assert_eq!(rows[1].status, RowStatus::NotReversible);
         assert!(!rows[1].undoable);
-        // 最古の改名: Opaque（stack 1 → 行 1）と、Opaque でなくても重ならない stack 2 は含まない。
+        // The oldest rename: Opaque (stack 1 → row 1) is a blocker; stack 2, which does not
+        // overlap even though it is not Opaque, is not included.
         assert_eq!(rows[2].status, RowStatus::Blocked);
         assert_eq!(rows[2].blockers, vec![1]);
         assert_eq!(rows[2].location, r"C:\w");
@@ -363,10 +373,12 @@ mod tests {
         assert_eq!(rows[0].location, r"D:\dest");
     }
 
-    /// ID 型の宛先（Google Drive / Box / MEGA。境界パスの末尾が ID）へのコピー・移動の対象列は、
-    /// 記録した出所での名前（#2789）。
+    /// The target column of a copy or move to an ID-based destination (Google Drive / Box / MEGA;
+    /// the tail of the boundary path is an ID) is the name at the source that was recorded
+    /// (#2789).
     ///
-    /// 落ちる条件: 対象列を宛先パスの末尾から作る（`abc123` が出る）。
+    /// Fails when: the target column is built from the tail of the destination path (`abc123`
+    /// appears).
     #[test]
     fn target_text_of_a_transfer_into_an_id_based_cloud_uses_the_recorded_name() {
         let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -405,7 +417,7 @@ mod tests {
 
     #[test]
     fn selection_verdict_requires_blockers() {
-        // 古い順: 0 = a→b、1 = 無関係、2 = b の移動（0 を塞ぐ）、3 = Opaque。
+        // Oldest first: 0 = a→b, 1 = unrelated, 2 = a move of b (blocks 0), 3 = Opaque.
         let stack = vec![
             entry(1, 0, rename(r"C:\w\a", r"C:\w\b")),
             entry(2, 1, rename(r"C:\w\x", r"C:\w\y")),
@@ -413,7 +425,7 @@ mod tests {
             entry(4, 3, OperationRecord::Opaque { op_type: 0 }),
         ];
         let rows = history_rows(&stack, &labels());
-        // 行: 0 = Opaque、1 = 移動、2 = x→y、3 = a→b。
+        // Rows: 0 = Opaque, 1 = move, 2 = x→y, 3 = a→b.
         assert_eq!(
             selection_verdict(&rows, &[]),
             SelectionVerdict::NoneSelected
@@ -422,25 +434,27 @@ mod tests {
             selection_verdict(&rows, &[0]),
             SelectionVerdict::NotReversible { row: 0 }
         );
-        // 移動は Opaque（行 0）に塞がれる。Opaque は選んでも解けないので「選んで」とは言わない。
+        // The move is blocked by Opaque (row 0). Selecting Opaque does not clear it, so it does not
+        // say "select it".
         assert_eq!(
             selection_verdict(&rows, &[1]),
             SelectionVerdict::BlockedByIrreversible { row: 1, by: 0 }
         );
-        // a→b は移動（取り消せる）と Opaque の両方に塞がれる。取り消せない方を先に示す。
+        // a→b is blocked by both the move (which can be undone) and Opaque. The one that cannot be
+        // undone is shown first.
         assert_eq!(
             selection_verdict(&rows, &[3]),
             SelectionVerdict::BlockedByIrreversible { row: 3, by: 0 }
         );
-        // Opaque を選んでも取り消せない行が先に見つかる。
+        // Even with Opaque selected, the row that cannot be undone is found first.
         assert_eq!(
             selection_verdict(&rows, &[1, 0]),
             SelectionVerdict::NotReversible { row: 0 }
         );
 
-        // Opaque を除くと: a→b は移動を一緒に選ばないと取り消せない。
+        // Without Opaque: a→b cannot be undone unless the move is selected with it.
         let rows = history_rows(&stack[..3], &labels());
-        // 行: 0 = 移動、1 = x→y、2 = a→b。
+        // Rows: 0 = move, 1 = x→y, 2 = a→b.
         assert_eq!(
             selection_verdict(&rows, &[2]),
             SelectionVerdict::BlockedBy { row: 2, by: 0 }

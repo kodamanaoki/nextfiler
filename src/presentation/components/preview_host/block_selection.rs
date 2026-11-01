@@ -1,32 +1,37 @@
-//! プレビュー本文の矩形（ブロック）選択（#2003）。
+//! Rectangular (block) selection of the preview body (#2003).
 //!
-//! 本文は読み取り専用の EDIT 子ウィンドウ（[`super::text_body`]）に載っており、通常の選択は
-//! Win32 の実装にそのまま任せている（[`super::search`] のモジュール doc 参照）。矩形選択は
-//! EDIT が持たない機能なので、自前で「どの範囲を塗るか」「どの文字を反転描画するか」を算出
-//! しなければならない。
+//! The body sits in a read-only EDIT child window ([`super::text_body`]), and the normal selection
+//! is left as it is to the Win32 implementation (see the module doc of [`super::search`]). The
+//! rectangular selection is a feature the EDIT does not have, so we have to compute for ourselves
+//! "which range to paint" and "which characters to draw inverted".
 //!
-//! Win32（`GetTextExtentExPointW` や `EM_GETLINE`、`EM_GETRECT` など）に一切触れず、
-//! **「見た目の行 index と x ピクセルで表した矩形 → 行ごとの塗り範囲・桁範囲」の算出だけを
-//! ここへ閉じ込める**。矩形は EDIT の見た目の行（折り返し後の行）の index と、EDIT クライアント
-//! 座標の x ピクセルの組で持つ（[`BlockPoint`] / [`BlockSelection`]）。タブの展開やピクセル位置
-//! から桁への変換は描画のたびに必要になる細かい計算だが、Win32 の呼び出しと混ぜると検証できない
-//! ので、入力（文字幅・タブ幅・矩形の座標）を引数で受け取る純関数として書く。
+//! Without touching Win32 at all (`GetTextExtentExPointW`, `EM_GETLINE`, `EM_GETRECT` and so on),
+//! **only the computation of "a rectangle expressed in visual line indexes and x pixels → the fill
+//! range and the column range per line" is confined here**. The rectangle is held as a pair of the
+//! index of a visual line of the EDIT (a line after wrapping) and an x pixel in EDIT client
+//! coordinates ([`BlockPoint`] / [`BlockSelection`]). Tab expansion and the conversion from a pixel
+//! position to a column are fine-grained computations needed at every draw, but they cannot be
+//! verified when mixed with Win32 calls, so they are written as pure functions that receive their
+//! inputs (character widths, tab width, rectangle coordinates) as arguments.
 //!
-//! 描画側（M2）は行ごとに [`row_span`] を呼び、`fill` を塗って `cols` の範囲だけ反転色で
-//! 文字を描き直す。コピーは [`join_rows`] で各行の部分文字列を `\r\n` で連結する。
+//! The drawing side (M2) calls [`row_span`] per line, paints `fill`, and redraws the characters in
+//! the inverted color only within the range of `cols`. Copying joins the substrings of each line
+//! with `\r\n` using [`join_rows`].
 //!
-//! キーボードでの伸長（#2050、`Alt+Shift+矢印/Home/End`）は [`BlockStep`] で方向を表し、横方向の
-//! 1 歩ぶんの x は [`step_x`] が決める。縦方向（行 ±1）とスクロールの追随は Win32 の寸法が要る
-//! ので `text_body` 側にある。
+//! Extension from the keyboard (#2050, `Alt+Shift+Arrow/Home/End`) expresses the direction with
+//! [`BlockStep`], and the x for one horizontal step is decided by [`step_x`]. The vertical
+//! direction (line ±1) and following with scrolling need Win32 dimensions, so they are on the
+//! `text_body` side.
 
-/// 見た目の行 index と EDIT クライアント座標の x ピクセルで表した 1 点。
+/// One point expressed as a visual line index and an x pixel in EDIT client coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockPoint {
     pub line: i32,
     pub x: i32,
 }
 
-/// 矩形選択。anchor は Alt+クリックした点、active はドラッグ先。
+/// The rectangular selection. `anchor` is the point that was Alt+clicked, `active` is the drag
+/// destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSelection {
     pub anchor: BlockPoint,
@@ -34,7 +39,8 @@ pub struct BlockSelection {
 }
 
 impl BlockSelection {
-    /// `active` を `anchor` と同じ点にして始める（ドラッグ開始点のみの選択）。
+    /// Starts with `active` at the same point as `anchor` (a selection of only the drag start
+    /// point).
     pub fn new(anchor: BlockPoint) -> Self {
         Self {
             anchor,
@@ -42,12 +48,13 @@ impl BlockSelection {
         }
     }
 
-    /// ドラッグ先を更新する。
+    /// Updates the drag destination.
     pub fn extend_to(&mut self, active: BlockPoint) {
         self.active = active;
     }
 
-    /// 含まれる行（両端含む）。anchor/active の上下は問わない。
+    /// The lines included (both ends inclusive). Whether anchor / active is above or below does not
+    /// matter.
     pub fn rows(&self) -> (i32, i32) {
         (
             self.anchor.line.min(self.active.line),
@@ -55,7 +62,7 @@ impl BlockSelection {
         )
     }
 
-    /// x 範囲（半開区間 `[left, right)`）。
+    /// The x range (half-open interval `[left, right)`).
     pub fn x_range(&self) -> (i32, i32) {
         (
             self.anchor.x.min(self.active.x),
@@ -63,36 +70,39 @@ impl BlockSelection {
         )
     }
 
-    /// 幅 0 は「選択なし」。行数は問わない（1 行でも幅があれば選択）。
+    /// A width of 0 means "no selection". The number of lines does not matter (a selection if even
+    /// one line has width).
     pub fn is_empty(&self) -> bool {
         let (left, right) = self.x_range();
         left == right
     }
 }
 
-/// キーボードで矩形の対角（active）を動かす 1 歩（#2050）。`Alt+Shift+矢印/Home/End` に対応する。
+/// One step that moves the diagonal corner (active) of the rectangle from the keyboard (#2050).
+/// Corresponds to `Alt+Shift+Arrow/Home/End`.
 ///
-/// anchor は動かさない。矩形が無いときはキャレットを anchor にして始め、そこから 1 歩動かす
-/// （`text_body::step_block`）。
+/// The anchor does not move. When there is no rectangle, it starts with the caret as the anchor
+/// and moves one step from there (`text_body::step_block`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockStep {
-    /// 1 行上へ（x はそのまま）。
+    /// One line up (x unchanged).
     Up,
-    /// 1 行下へ（x はそのまま）。
+    /// One line down (x unchanged).
     Down,
-    /// 1 桁左へ（[`step_x`]）。
+    /// One column left ([`step_x`]).
     Left,
-    /// 1 桁右へ（[`step_x`]）。
+    /// One column right ([`step_x`]).
     Right,
-    /// 行頭へ（`Home`）。
+    /// To the start of the line (`Home`).
     LineStart,
-    /// active の行の行末へ（`End`）。
+    /// To the end of the active line (`End`).
     LineEnd,
 }
 
 impl BlockStep {
-    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
-    /// 意味が変わる**ので、足すときは末尾へ足す（`ImageOp` と同じ流儀）。
+    /// The order in which values are put into `wparam` (paired with [`Self::from_wparam`]).
+    /// **Reordering changes the meaning of the private message**, so add new entries at the end
+    /// (the same practice as `ImageOp`).
     const ALL: [BlockStep; 6] = [
         BlockStep::Up,
         BlockStep::Down,
@@ -102,28 +112,32 @@ impl BlockStep {
         BlockStep::LineEnd,
     ];
 
-    /// 私有メッセージの `wparam` へ載せる値。
+    /// The value put into the `wparam` of the private message.
     pub fn to_wparam(self) -> usize {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
-    /// `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    /// Restores it from `wparam`. `None` when out of range (nothing is done for an unknown
+    /// value).
     pub fn from_wparam(wparam: usize) -> Option<Self> {
         Self::ALL.get(wparam).copied()
     }
 }
 
-/// 横方向の 1 歩（`Left` / `Right` / `LineStart` / `LineEnd`）を x に掛けた結果。
+/// The result of applying a horizontal step (`Left` / `Right` / `LineStart` / `LineEnd`) to x.
 ///
-/// `boundaries` / `chars` は active の行のもの（[`char_boundaries`] の戻り値。長さ `chars.len() + 1`）。
-/// 行の中では**隣の選択できる境界**（サロゲート対の中間を飛ばす。[`column_at`] と同じ規則）へ動く。
-/// **行末より右では `ave_char_width` 刻み**で動く——矩形は行を跨いで同じ x を共有するので、
-/// active の行が短い（空行など）ときにそこで止まると、長い行を含む矩形を右へ伸ばせなくなる。
-/// 本文は等幅フォントなので、平均文字幅が「1 桁」に一致する。`Left` で行末より右から戻るときは
-/// 行末を飛び越えない（行末で 1 度止まってから境界を辿る）。
+/// `boundaries` / `chars` are those of the active line (the return value of [`char_boundaries`];
+/// length `chars.len() + 1`). Within the line it moves to **the adjacent selectable boundary**
+/// (skipping the middle of a surrogate pair; the same rule as [`column_at`]). **Right of the line
+/// end it moves in steps of `ave_char_width`** — the rectangle shares the same x across lines, so
+/// if it stopped there when the active line is short (an empty line and the like), a rectangle
+/// that includes a long line could not be extended to the right. The body uses a monospaced font,
+/// so the average character width matches "one column". When `Left` comes back from the right of
+/// the line end, it does not jump over the line end (it stops once at the line end and then
+/// follows the boundaries).
 ///
-/// `Up` / `Down` は x を変えない（そのまま返す）。行頭より左には行かない。右の上限（書式矩形の
-/// 右端）は呼び出し側がクランプする。
+/// `Up` / `Down` do not change x (it is returned as is). It never goes left of the line start. The
+/// right limit (the right edge of the formatting rectangle) is clamped by the caller.
 pub fn step_x(
     boundaries: &[i32],
     chars: &[u16],
@@ -132,9 +146,7 @@ pub fn step_x(
     ave_char_width: i32,
 ) -> i32 {
     let line_start = boundaries[0];
-    let line_end = *boundaries
-        .last()
-        .expect("boundaries は長さ >= 1 を前提とする");
+    let line_end = *boundaries.last().expect("boundaries must have length >= 1");
     match step {
         BlockStep::Up | BlockStep::Down => x,
         BlockStep::LineStart => line_start,
@@ -143,7 +155,7 @@ pub fn step_x(
             if x >= line_end {
                 return x + ave_char_width.max(1);
             }
-            // x より右で最初の選択できる境界。
+            // The first selectable boundary to the right of x.
             (0..boundaries.len())
                 .find(|&i| boundaries[i] > x && is_selectable_boundary(chars, i))
                 .map(|i| boundaries[i])
@@ -153,7 +165,7 @@ pub fn step_x(
             if x > line_end {
                 return (x - ave_char_width.max(1)).max(line_end);
             }
-            // x より左で最後の選択できる境界。
+            // The last selectable boundary to the left of x.
             (0..boundaries.len())
                 .rev()
                 .find(|&i| boundaries[i] < x && is_selectable_boundary(chars, i))
@@ -163,12 +175,12 @@ pub fn step_x(
     }
 }
 
-/// y ピクセルから見た目の行 index を求める。`fmt_top` は `EM_GETRECT` の top、
-/// `first_visible` は `EM_GETFIRSTVISIBLELINE`、`line_height` は `tmHeight`。
+/// Computes the visual line index from a y pixel. `fmt_top` is the top of `EM_GETRECT`,
+/// `first_visible` is `EM_GETFIRSTVISIBLELINE`, and `line_height` is `tmHeight`.
 ///
-/// 結果は `[0, line_count - 1]` へクランプする（`line_count == 0` なら 0）。y が `fmt_top` より
-/// 上でも負の行 index にはならない。`line_height <= 0` のときは `first_visible`（クランプ後）を
-/// そのまま返す。
+/// The result is clamped to `[0, line_count - 1]` (0 if `line_count == 0`). Even if y is above
+/// `fmt_top`, the line index does not become negative. When `line_height <= 0`, it returns
+/// `first_visible` (after clamping) as is.
 pub fn line_at(y: i32, fmt_top: i32, first_visible: i32, line_height: i32, line_count: i32) -> i32 {
     if line_count <= 0 {
         return 0;
@@ -176,19 +188,20 @@ pub fn line_at(y: i32, fmt_top: i32, first_visible: i32, line_height: i32, line_
     let line = if line_height <= 0 {
         first_visible
     } else {
-        // 床方向（負の側へ）の除算が要るので `div_euclid` を使う（`line_height > 0` の前提で
-        // これは床除算と一致する）。素の `/` はゼロ方向へ切り捨てるので、fmt_top より上の y で
-        // 行が 1 つ分ずれる。
+        // Division toward the floor (toward the negative side) is needed, so `div_euclid` is used
+        // (under the premise `line_height > 0` this matches floor division). A plain `/`
+        // truncates toward zero, so for a y above fmt_top the line would be off by one.
         let delta = y - fmt_top;
         first_visible + delta.div_euclid(line_height)
     };
     line.clamp(0, line_count - 1)
 }
 
-/// 現在の x から「次のタブ位置」へ飛んだ後の x を返す。
+/// Returns x after jumping from the current x to "the next tab stop".
 ///
-/// 次のタブ位置は「現在 x を超える最小の `tab_width` の倍数」（x がちょうど倍数上でも次の倍数へ
-/// 飛ぶ）。`tab_width <= 0` のときはタブを幅 0 として扱う（x はそのまま）。
+/// The next tab stop is "the smallest multiple of `tab_width` greater than the current x" (even if
+/// x is exactly on a multiple, it jumps to the next multiple). When `tab_width <= 0`, the tab is
+/// treated as width 0 (x unchanged).
 fn next_tab_stop(x: i32, tab_width: i32) -> i32 {
     if tab_width <= 0 {
         return x;
@@ -196,12 +209,14 @@ fn next_tab_stop(x: i32, tab_width: i32) -> i32 {
     (x.div_euclid(tab_width) + 1) * tab_width
 }
 
-/// 行の文字ごとの x 境界（累積幅）を求める。戻り値の長さは `chars.len() + 1`、`[0]` は 0。
+/// Computes the x boundary (cumulative width) of each character of a line. The length of the
+/// return value is `chars.len() + 1`, and `[0]` is 0.
 ///
-/// タブ（0x0009）は GDI の `GetTextExtentExPointW` が展開しないので、タブで区切った run ごとに
-/// `measure` を呼んで文字幅を測り、run の開始 x を足して並べる。タブ自身は [`next_tab_stop`] で
-/// 幅を決める。空の run（連続タブ・先頭タブ）では `measure` を呼ばない——run は非タブ文字が
-/// 1 文字以上続く区間としてだけ切り出すため。
+/// GDI's `GetTextExtentExPointW` does not expand tabs (0x0009), so `measure` is called per run
+/// separated by tabs to measure the character widths, and they are lined up with the run's start x
+/// added. The tab itself gets its width from [`next_tab_stop`]. `measure` is not called for an
+/// empty run (consecutive tabs, a leading tab) — because a run is cut out only as a stretch where
+/// one or more non-tab characters continue.
 pub fn char_boundaries(
     chars: &[u16],
     tab_width: i32,
@@ -228,16 +243,18 @@ pub fn char_boundaries(
         for w in measure(run) {
             boundaries.push(x + w);
         }
-        // run の末尾が新しい x（`measure` の戻り値は run 内の累積幅なので、run の最後の値が
-        // run 全体の幅そのもの）。
+        // The end of the run is the new x (the return value of `measure` is the cumulative width
+        // within the run, so the last value of the run is the width of the whole run itself).
         if let Some(&last) = boundaries.last() {
             x = last;
         }
     }
-    // **サロゲート対の中間の境界は、対の右端へ揃える。** GDI が対の 2 WORD へどう幅を配るか
-    // （上位に全幅・下位に 0 か、両方に同じ累積か）は保証が無く、そのままだと単調性が崩れ
-    // うる。中間の境界は [`column_at`] が候補から外すので値そのものは選ばれないが、
-    // `fill` の計算と `partition_point` の前提（単調非減少）のために揃えておく。
+    // **Align the boundary in the middle of a surrogate pair to the right end of the pair.** How
+    // GDI distributes the width over the 2 WORDs of the pair (the full width to the high and 0 to
+    // the low, or the same cumulative value to both) is not guaranteed, and left as is the
+    // monotonicity could break. The middle boundary is excluded from the candidates by
+    // [`column_at`], so its value itself is not chosen, but it is aligned for the sake of the
+    // `fill` computation and the premise of `partition_point` (monotonically non-decreasing).
     for i in 0..chars.len().saturating_sub(1) {
         if is_surrogate_pair_at(chars, i + 1) {
             boundaries[i + 1] = boundaries[i + 2];
@@ -246,7 +263,8 @@ pub fn char_boundaries(
     boundaries
 }
 
-/// `chars[i - 1]` と `chars[i]` がサロゲート対（上位・下位）か。境界 `i` はその対の中間。
+/// Whether `chars[i - 1]` and `chars[i]` are a surrogate pair (high, low). Boundary `i` is the
+/// middle of that pair.
 fn is_surrogate_pair_at(chars: &[u16], i: usize) -> bool {
     i >= 1
         && i < chars.len()
@@ -254,18 +272,21 @@ fn is_surrogate_pair_at(chars: &[u16], i: usize) -> bool {
         && (0xDC00..=0xDFFF).contains(&chars[i])
 }
 
-/// 境界 `i` が選択の候補になれるか——サロゲート対の中間でなければよい。
+/// Whether boundary `i` can be a selection candidate — it is fine as long as it is not the middle
+/// of a surrogate pair.
 ///
-/// 対の中間へ吸着させると、`block_text` が対の片方だけを切り出して U+FFFD になり、反転描画も
-/// 孤立サロゲートになる。候補は必ず Unicode スカラー値の境界に限る。
+/// If it snapped to the middle of a pair, `block_text` would cut out only one half of the pair and
+/// produce U+FFFD, and the inverted drawing would also become a lone surrogate. Candidates are
+/// limited to boundaries of Unicode scalar values.
 fn is_selectable_boundary(chars: &[u16], i: usize) -> bool {
     !is_surrogate_pair_at(chars, i)
 }
 
-/// `x` に最も近い境界の index（= 桁）。同距離なら小さい側。
+/// The index (= column) of the boundary nearest to `x`. The smaller side if equidistant.
 ///
-/// `boundaries` は単調非減少・長さ `chars.len() + 1` を前提とする。サロゲート対の中間
-/// （[`is_selectable_boundary`] が偽）は候補にしない——両隣の有効な境界のうち近い方を返す。
+/// `boundaries` is assumed to be monotonically non-decreasing with length `chars.len() + 1`. The
+/// middle of a surrogate pair ([`is_selectable_boundary`] is false) is not a candidate — the nearer
+/// of the valid boundaries on both sides is returned.
 pub fn column_at(boundaries: &[i32], chars: &[u16], x: i32) -> usize {
     if x <= boundaries[0] {
         return 0;
@@ -274,10 +295,11 @@ pub fn column_at(boundaries: &[i32], chars: &[u16], x: i32) -> usize {
     if x >= boundaries[last] {
         return last;
     }
-    // boundaries[idx] >= x となる最初の index（`boundaries[0] < x < boundaries[last]` は
-    // 上のガードで保証済みなので idx は必ず 1..=last の範囲に収まる）。
+    // The first index with boundaries[idx] >= x (`boundaries[0] < x < boundaries[last]` is
+    // guaranteed by the guards above, so idx always falls within 1..=last).
     let idx = boundaries.partition_point(|&b| b < x);
-    // 両隣から、選択できる境界まで外側へ歩く（0 と末尾は必ず選択できる）。
+    // From both neighbors, walk outward to a selectable boundary (0 and the end are always
+    // selectable).
     let mut left = idx - 1;
     while !is_selectable_boundary(chars, left) {
         left -= 1;
@@ -291,26 +313,27 @@ pub fn column_at(boundaries: &[i32], chars: &[u16], x: i32) -> usize {
     if dist_right < dist_left { right } else { left }
 }
 
-/// 1 行ぶんの矩形の切り出し結果。
+/// The result of cutting out the rectangle for one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowSpan {
-    /// 反転色で描き直す・コピーする桁範囲 `[a, b)`（`a <= b`）。
+    /// The column range `[a, b)` (`a <= b`) that is redrawn in the inverted color and copied.
     pub cols: (usize, usize),
-    /// 塗る x 範囲 `[left, right)`。
+    /// The x range `[left, right)` to paint.
     pub fill: (i32, i32),
 }
 
-/// 行の境界と矩形の x 範囲 `[x0, x1)` から、その行の切り出しを求める。
+/// Computes the cut-out of a line from the line's boundaries and the rectangle's x range
+/// `[x0, x1)`.
 ///
-/// 矩形が「穴なしの長方形」に見えること、文字のある所では塗りの縁がグリフ境界に揃うことを
-/// 守るため、行末より外側（空白）は x そのものを塗り、行末より内側はグリフ境界へ吸着させる。
+/// To keep the rectangle looking like "a rectangle without holes", and the edges of the paint
+/// aligned to glyph boundaries where there are characters, outside the line end (blank) the x
+/// itself is painted, and inside the line end it snaps to glyph boundaries.
 ///
-/// `x0`/`x1` の大小は問わない（呼び出し側が渡す順が逆でも `cols`/`fill` は入れ替わらない）。
+/// Whether `x0` or `x1` is larger does not matter (even if the caller passes them in reverse
+/// order, `cols`/`fill` are not swapped).
 pub fn row_span(boundaries: &[i32], chars: &[u16], x0: i32, x1: i32) -> RowSpan {
     let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-    let line_end = *boundaries
-        .last()
-        .expect("boundaries は長さ >= 1 を前提とする");
+    let line_end = *boundaries.last().expect("boundaries must have length >= 1");
 
     let col0 = column_at(boundaries, chars, x0);
     let col1 = column_at(boundaries, chars, x1);
@@ -318,8 +341,9 @@ pub fn row_span(boundaries: &[i32], chars: &[u16], x0: i32, x1: i32) -> RowSpan 
     let fill_left = if line_end <= x0 { x0 } else { boundaries[col0] };
     let mut fill_right = if line_end < x1 { x1 } else { boundaries[col1] };
     if fill_left > fill_right {
-        // 理論上は x0 <= x1 を整えた後は起きない（column_at/boundaries の単調性から）が、
-        // 契約どおり縮退させて安全側へ倒す。
+        // In theory this does not happen after x0 <= x1 has been arranged (from the monotonicity of
+        // column_at/boundaries), but as the contract says, degenerate it and fall to the safe
+        // side.
         fill_right = fill_left;
     }
 
@@ -329,10 +353,10 @@ pub fn row_span(boundaries: &[i32], chars: &[u16], x0: i32, x1: i32) -> RowSpan 
     }
 }
 
-/// 各行の切り出した UTF-16 列を `\r\n` で連結する。末尾に改行は付けない。
+/// Joins the UTF-16 sequences cut out of each line with `\r\n`. No line break is added at the end.
 ///
-/// `rows` が空なら空文字列。不正なサロゲートは U+FFFD へ置き換える
-/// （[`String::from_utf16_lossy`]）。
+/// An empty string if `rows` is empty. Invalid surrogates are replaced with U+FFFD
+/// ([`String::from_utf16_lossy`]).
 pub fn join_rows(rows: &[&[u16]]) -> String {
     let mut combined: Vec<u16> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -350,8 +374,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// `char_boundaries_expand_tabs_to_the_next_stop` 用の measure。各文字の幅は 8 固定で、
-    /// `run` 先頭からの累積幅（`GetTextExtentExPointW` の `lpnDx` と同じ意味）を返す。
+    /// The measure for `char_boundaries_expand_tabs_to_the_next_stop`. Each character's width is
+    /// fixed at 8, and it returns the cumulative width from the start of `run` (the same meaning as
+    /// `lpnDx` of `GetTextExtentExPointW`).
     fn width8(run: &[u16]) -> Vec<i32> {
         run.iter()
             .enumerate()
@@ -369,19 +394,25 @@ mod tests {
         let chars = utf16("ab");
         assert_eq!(column_at(&boundaries, &chars, 3), 0);
         assert_eq!(column_at(&boundaries, &chars, 5), 1);
-        assert_eq!(column_at(&boundaries, &chars, 4), 0, "同距離は小さい側");
+        assert_eq!(
+            column_at(&boundaries, &chars, 4),
+            0,
+            "equidistant takes the smaller side"
+        );
         assert_eq!(column_at(&boundaries, &chars, 100), 2);
         assert_eq!(column_at(&boundaries, &chars, -5), 0);
     }
 
-    /// **サロゲート対の中間は選ばない。** GDI が対の 2 WORD へどう幅を配っても（上位に全幅・
-    /// 下位に 0 でも、両方に同じ累積でも）、境界は対の右端へ揃い、吸着先は両隣の有効な境界になる。
-    /// 中間へ吸着すると `block_text` が対の片方だけを切り出して U+FFFD になる。
+    /// **The middle of a surrogate pair is never chosen.** However GDI distributes the width over
+    /// the 2 WORDs of the pair (the full width to the high and 0 to the low, or the same
+    /// cumulative value to both), the boundary is aligned to the right end of the pair, and the
+    /// snap target becomes a valid boundary on either side. If it snapped to the middle,
+    /// `block_text` would cut out only one half of the pair and produce U+FFFD.
     #[test]
     fn a_surrogate_pair_is_never_split() {
         let chars = utf16("a😀b"); // a, D83D, DE00, b
         assert_eq!(chars.len(), 4);
-        // 上位に全幅・下位に 0（累積は 8, 24, 24, 32）。
+        // The full width to the high and 0 to the low (cumulative 8, 24, 24, 32).
         let high_takes_all = |run: &[u16]| -> Vec<i32> {
             let mut acc = 0;
             run.iter()
@@ -397,7 +428,7 @@ mod tests {
                 })
                 .collect()
         };
-        // 上位に 0・下位に全幅（累積は 8, 8, 24, 32）。
+        // 0 to the high and the full width to the low (cumulative 8, 8, 24, 32).
         let low_takes_all = |run: &[u16]| -> Vec<i32> {
             let mut acc = 0;
             run.iter()
@@ -415,16 +446,24 @@ mod tests {
         };
         for measure in [high_takes_all, low_takes_all] {
             let boundaries = char_boundaries(&chars, 32, measure);
-            assert_eq!(boundaries, vec![0, 8, 24, 24, 32], "中間は対の右端へ揃う");
+            assert_eq!(
+                boundaries,
+                vec![0, 8, 24, 24, 32],
+                "the middle aligns to the right end of the pair"
+            );
             for x in 0..=40 {
                 let col = column_at(&boundaries, &chars, x);
-                assert_ne!(col, 2, "x={x} で対の中間（境界 2）へ吸着した");
+                assert_ne!(
+                    col, 2,
+                    "snapped to the middle of the pair (boundary 2) at x={x}"
+                );
             }
-            // 対の左寄り（x=12）は左端、右寄り（x=20）は右端へ。
+            // The left half of the pair (x=12) goes to the left end, the right half (x=20) to the
+            // right end.
             assert_eq!(column_at(&boundaries, &chars, 12), 1);
             assert_eq!(column_at(&boundaries, &chars, 20), 3);
             let span = row_span(&boundaries, &chars, 9, 23);
-            assert_eq!(span.cols, (1, 3), "絵文字はまるごと入る");
+            assert_eq!(span.cols, (1, 3), "the emoji is included whole");
             assert_eq!(
                 String::from_utf16_lossy(&chars[span.cols.0..span.cols.1]),
                 "😀"
@@ -440,8 +479,8 @@ mod tests {
         let chars = utf16("\t\ta");
         assert_eq!(char_boundaries(&chars, 32, width8), vec![0, 32, 64, 72]);
 
-        // "abcd" の末尾で x はちょうど 32（タブ幅の倍数上）なので、タブはそこから
-        // さらに次の倍数（64）へ飛ぶ。
+        // At the end of "abcd" x is exactly 32 (on a multiple of the tab width), so the tab jumps
+        // from there to the next multiple (64).
         let chars = utf16("abcd\te");
         assert_eq!(
             char_boundaries(&chars, 32, width8),
@@ -465,13 +504,14 @@ mod tests {
         assert_eq!(
             recorded.len(),
             2,
-            "measure は non-tab の run ごとに呼ばれる"
+            "measure is called per run of non-tab characters"
         );
         assert_eq!(recorded[0], utf16("ab"));
         assert_eq!(recorded[1], utf16("cd"));
         drop(recorded);
 
-        // "ab" -> [0,8,16]、タブで x=16 から次の倍数 32 へ、"cd" は 32 を足した境界になる。
+        // "ab" -> [0,8,16]; the tab goes from x=16 to the next multiple, 32; "cd" gets boundaries
+        // with 32 added.
         assert_eq!(boundaries, vec![0, 8, 16, 32, 40, 48]);
     }
 
@@ -506,12 +546,12 @@ mod tests {
                 let span = row_span(boundaries, &chars, a, b);
                 assert!(
                     span.fill.0 <= span.fill.1,
-                    "fill が反転: {boundaries:?} x0={a} x1={b} -> {:?}",
+                    "fill is inverted: {boundaries:?} x0={a} x1={b} -> {:?}",
                     span.fill
                 );
                 assert!(
                     span.cols.0 <= span.cols.1,
-                    "cols が反転: {boundaries:?} x0={a} x1={b} -> {:?}",
+                    "cols is inverted: {boundaries:?} x0={a} x1={b} -> {:?}",
                     span.cols
                 );
             }
@@ -542,7 +582,7 @@ mod tests {
         sel2.extend_to(BlockPoint { line: 2, x: 11 });
         assert!(!sel2.is_empty());
 
-        // rows()/x_range() は anchor/active を入れ替えても同じ。
+        // rows()/x_range() are the same even if anchor/active are swapped.
         let swapped = BlockSelection {
             anchor: sel2.active,
             active: sel2.anchor,
@@ -551,12 +591,14 @@ mod tests {
         assert_eq!(sel2.x_range(), swapped.x_range());
     }
 
-    /// **横の 1 歩は隣の Unicode スカラー値の境界へ動き、サロゲート対を割らない**（#2050）。
-    /// 対の中間（境界 2）で止まると、`block_text` が対の片方だけを切り出して U+FFFD になる。
+    /// **A horizontal step moves to the adjacent Unicode scalar value boundary and never splits a
+    /// surrogate pair** (#2050). If it stopped in the middle of the pair (boundary 2),
+    /// `block_text` would cut out only one half of the pair and produce U+FFFD.
     #[test]
     fn step_x_moves_one_scalar_boundary_and_never_splits_a_pair() {
         let chars = utf16("a😀b"); // a, D83D, DE00, b
-        // 上位に全幅・下位に 0（累積は 8, 24, 24, 32）→ 境界は [0, 8, 24, 24, 32]。
+        // The full width to the high and 0 to the low (cumulative 8, 24, 24, 32) → the boundaries
+        // are [0, 8, 24, 24, 32].
         let boundaries = char_boundaries(&chars, 32, |run: &[u16]| {
             let mut acc = 0;
             run.iter()
@@ -574,7 +616,7 @@ mod tests {
         });
         assert_eq!(boundaries, vec![0, 8, 24, 24, 32]);
 
-        // 右へ: 0 → 8 → 24（対をまるごと飛ぶ）→ 32。
+        // Right: 0 → 8 → 24 (skips the whole pair) → 32.
         let mut x = 0;
         let mut trail = Vec::new();
         for _ in 0..3 {
@@ -582,7 +624,7 @@ mod tests {
             trail.push(x);
         }
         assert_eq!(trail, vec![8, 24, 32]);
-        // 左へ: 32 → 24 → 8 → 0 → 0（行頭より左には行かない）。
+        // Left: 32 → 24 → 8 → 0 → 0 (it never goes left of the line start).
         let mut trail = Vec::new();
         for _ in 0..4 {
             x = step_x(&boundaries, &chars, x, BlockStep::Left, 8);
@@ -590,21 +632,24 @@ mod tests {
         }
         assert_eq!(trail, vec![24, 8, 0, 0]);
 
-        // 境界の途中（マウスで置いた x）からでも、隣の境界へ吸着する。
+        // Even from between boundaries (an x placed with the mouse), it snaps to the adjacent
+        // boundary.
         assert_eq!(step_x(&boundaries, &chars, 10, BlockStep::Right, 8), 24);
         assert_eq!(step_x(&boundaries, &chars, 10, BlockStep::Left, 8), 8);
 
-        // Home / End。
+        // Home / End.
         assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::LineStart, 8), 0);
         assert_eq!(step_x(&boundaries, &chars, 8, BlockStep::LineEnd, 8), 32);
-        // 上下は x を変えない。
+        // Up / Down do not change x.
         assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Up, 8), 24);
         assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Down, 8), 24);
     }
 
-    /// **行末より右では平均文字幅で 1 桁ずつ動く。** active の行が短くても矩形を右へ伸ばせる
-    /// ことが要点で、ここが行末で止まると空行を跨いだ矩形を広げられない。左へ戻るときは
-    /// 行末を飛び越えず、そこで一度止まる。
+    /// **Right of the line end it moves one column at a time by the average character width.** The
+    /// point is that the rectangle can be extended to the right even when the active line is
+    /// short; if it stopped at the line end here, a rectangle spanning an empty line could not be
+    /// widened. When coming back to the left it does not jump over the line end and stops there
+    /// once.
     #[test]
     fn step_x_beyond_the_line_end_advances_by_one_average_column() {
         let chars = utf16("ab");
@@ -613,22 +658,22 @@ mod tests {
 
         assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Right, 8), 24);
         assert_eq!(step_x(&boundaries, &chars, 24, BlockStep::Right, 8), 32);
-        // 空行でも同じ（境界は [0] だけ）。
+        // The same for an empty line (the boundaries are just [0]).
         let empty: Vec<u16> = Vec::new();
         assert_eq!(step_x(&[0], &empty, 0, BlockStep::Right, 8), 8);
         assert_eq!(step_x(&[0], &empty, 8, BlockStep::Right, 8), 16);
 
-        // 戻り: 30 → 22 → 16（行末で止まる）→ 8（境界を辿る）。
+        // Coming back: 30 → 22 → 16 (stops at the line end) → 8 (follows the boundaries).
         assert_eq!(step_x(&boundaries, &chars, 30, BlockStep::Left, 8), 22);
         assert_eq!(step_x(&boundaries, &chars, 22, BlockStep::Left, 8), 16);
         assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Left, 8), 8);
-        // 行末より右からの End は行末へ縮む。
+        // End from the right of the line end shrinks to the line end.
         assert_eq!(step_x(&boundaries, &chars, 40, BlockStep::LineEnd, 8), 16);
-        // 平均幅 0 は 1 に切り上げる（止まらない）。
+        // An average width of 0 is rounded up to 1 (it does not stall).
         assert_eq!(step_x(&boundaries, &chars, 16, BlockStep::Right, 0), 17);
     }
 
-    /// `wparam` の往復。並べ替えると私有メッセージの意味が変わる。
+    /// The `wparam` round trip. Reordering changes the meaning of the private message.
     #[test]
     fn block_step_round_trips_through_wparam() {
         for step in BlockStep::ALL {
@@ -638,7 +683,7 @@ mod tests {
         let values: Vec<usize> = BlockStep::ALL.iter().map(|s| s.to_wparam()).collect();
         let mut sorted = values.clone();
         sorted.dedup();
-        assert_eq!(values, sorted, "値が重複している");
+        assert_eq!(values, sorted, "values are duplicated");
     }
 
     #[test]
@@ -648,7 +693,7 @@ mod tests {
         assert_eq!(line_at(17, 0, 10, 18, 100), 10);
         assert_eq!(line_at(-40, 0, 10, 18, 100), 7, "max(0, 10 - 3) = 7");
         assert_eq!(line_at(10_000, 0, 10, 18, 100), 99);
-        assert_eq!(line_at(0, 0, 10, 18, 0), 0, "line_count == 0 は常に 0");
+        assert_eq!(line_at(0, 0, 10, 18, 0), 0, "line_count == 0 is always 0");
         assert_eq!(line_at(100, 0, 98, 18, 100), 99);
     }
 }

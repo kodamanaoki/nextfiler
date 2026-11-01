@@ -1,16 +1,18 @@
-//! コマンドバー（#677）。Windows 11 Explorer のコマンドバー相当。
+//! The command bar (#677). The equivalent of the Windows 11 Explorer command bar.
 //!
-//! 素の `BS_PUSHBUTTON` を並べる代わりに、帯そのものを 1 枚の自前描画ウィンドウにする。
-//! 通常時は背景と一体のフラットなアイコン、hover / pressed で角丸バックプレート、
-//! 実行不能なコマンドはグレーアウト、低頻度コマンドは「…」オーバーフローメニューへ。
+//! Instead of lining up plain `BS_PUSHBUTTON`s, the bar itself is made a single owner-drawn
+//! window. In the normal state, flat icons blended into the background; on hover / pressed, a
+//! rounded backplate; commands that cannot run are grayed out; low-frequency commands go to the
+//! "…" overflow menu.
 //!
-//! **子ウィンドウを持たない**のは見た目のためだけではない。ヘッダー帯へ Mica を広げる
-//! （#822）には、帯を覆う GDI の子コントロールが居ないことが前提になる。ドライブコンボ
-//! （`DriveBar`）だけは機能・位置を維持するため子のまま残している。
+//! **Having no child windows** is not only for looks. Extending Mica into the header band (#822)
+//! presupposes that no GDI child control covers the bar. Only the drive combo (`DriveBar`) is
+//! kept as a child, to preserve its function and position.
 //!
-//! コマンドの実体は [`menu`](crate::presentation::components::menu) の `IDM_*` で、クリックは
-//! `WM_COMMAND(IDM_*)` を親へ送るだけ。メニュー／コマンドパレット（#42）と同じ経路のため、
-//! コマンドバー専用のディスパッチも専用の ID 空間も持たない。
+//! The substance of a command is the [`menu`](crate::presentation::components::menu) `IDM_*`, and
+//! a click only sends `WM_COMMAND(IDM_*)` to the parent. It is the same route as the menu and the
+//! command palette (#42), so the command bar has neither a dispatch of its own nor an ID space of
+//! its own.
 
 use crate::presentation::components::drive_bar::DriveBar;
 use crate::presentation::components::specs::DriveBarOperation;
@@ -46,13 +48,14 @@ pub use commands::CommandContext;
 use commands::{CommandBarEntry, CommandBarLayout, OverflowItem};
 use state::{ButtonItem, ButtonLayout, CommandBarState};
 
-/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+/// The window class name. The single definition source for registration, creation and the class
+/// check of [`accessible`].
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerCommandBar");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。このバーが張る唯一のタイマー。
+/// The ID of the `SetTimer` that advances the hover fade (#682). The only timer this bar sets.
 const HOVER_FADE_TIMER_ID: usize = 1;
 
-/// バーのクライアント座標で、`rect` の中央に `size` 四方の矩形を作る。
+/// In the bar's client coordinates, makes a `size`-square rectangle at the center of `rect`.
 fn centered(rect: RECT, size: i32) -> RECT {
     let left = rect.left + (rect.right - rect.left - size) / 2;
     let top = rect.top + (rect.bottom - rect.top - size) / 2;
@@ -66,23 +69,28 @@ fn centered(rect: RECT, size: i32) -> RECT {
 
 pub struct Toolbar {
     handle: HWND,
-    /// メインウィンドウ。構成が変わったときにツールチップを作り直す（[`Self::set_layout`]）のに使う。
+    /// The main window. Used to recreate the tooltip when the configuration changes
+    /// ([`Self::set_layout`]).
     parent: HWND,
     state: Box<CommandBarState>,
-    /// 現在の実効構成（#2604）。主ボタンは `state.buttons` / `state.group_breaks` へ展開済みで、
-    /// 「…」の中身（`overflow`）はメニューを開くたびにここから組む。
+    /// The current effective configuration (#2604). The primary buttons have already been
+    /// expanded into `state.buttons` / `state.group_breaks`, and the contents of the "…"
+    /// (`overflow`) are built from here each time the menu is opened.
     layout: CommandBarLayout,
-    /// 最後に [`Self::resize`] で受け取った位置と大きさ。構成の差し替えで並べ直すのに使う。
+    /// The position and size last received by [`Self::resize`]. Used to lay out again when the
+    /// configuration is swapped.
     bounds: Option<(i32, i32, i32, i32)>,
     drive_bar: Option<DriveBar>,
     tooltip: Option<Tooltip>,
 }
 
-/// 実効構成の主ボタン列から、帯のボタン実体と区切り位置を作る。
+/// Builds the bar's buttons and separator positions from the primary button list of the effective
+/// configuration.
 ///
-/// 可否は `context` から引く。生成直後は既定の文脈（何も選んでいない）で、構成の差し替え
-/// （[`Toolbar::set_layout`]）では最後に受け取った文脈で決まる——差し替えた瞬間に全ボタンが
-/// 押せる／押せない状態へ化けないようにする。
+/// Availability is taken from `context`. Right after creation it is the default context (nothing
+/// selected), and on swapping the configuration ([`Toolbar::set_layout`]) it is decided by the
+/// context received last — so that at the moment of the swap every button does not flip into an
+/// enabled / disabled state.
 fn buttons_for(
     layout: &CommandBarLayout,
     context: &CommandContext,
@@ -100,9 +108,11 @@ fn buttons_for(
     (buttons, breaks)
 }
 
-/// 「…」を押せるか。載せるコマンドが 1 つも無い構成（`[command_bar] overflow = []`、#2604）では
-/// 押しても空のメニューが即座に閉じるだけなので、無効（グレーアウト・読み上げでも利用不可）にする。
-/// 置き場所自体は残す——帯の配置は「主ボタン + 「…」」を前提に組まれている（`overflow_index`）。
+/// Whether the "…" can be pressed. In a configuration with no command to put on it
+/// (`[command_bar] overflow = []`, #2604), pressing it would only make an empty menu close
+/// immediately, so it is disabled (grayed out, and unavailable in speech too). Its place itself
+/// is kept — the bar's layout is built on the premise "the primary buttons + the '…'"
+/// (`overflow_index`).
 fn overflow_enabled(layout: &CommandBarLayout) -> bool {
     layout
         .overflow
@@ -115,11 +125,12 @@ impl Toolbar {
         let handle = unsafe { Self::create_window(parent)? };
         Self::apply_accessible_name_to(handle);
 
-        // 起動時は `main` が `binding::init_from_config` を済ませてからウィンドウを作るので、
-        // ここで引くのは `[command_bar]` を反映した実効構成。
+        // At startup `main` creates the window after finishing `binding::init_from_config`, so what
+        // is obtained here is the effective configuration reflecting `[command_bar]`.
         let layout = crate::presentation::keyboard::binding::command_bar();
         let (mut buttons, group_breaks) = buttons_for(&layout, &CommandContext::default());
-        // 可否が届くまでは無効。押せてしまうより、押せないほうが害が小さい。
+        // Disabled until availability arrives. It does less harm for them to be unpressable than
+        // pressable.
         for b in &mut buttons {
             b.enabled = false;
         }
@@ -156,7 +167,7 @@ impl Toolbar {
         }
 
         let drive_bar = DriveBar::new(parent, drive_bar_id).ok();
-        // ツールは主ボタン + 「…」の 1 個。
+        // The tools are the primary buttons + one for the "…".
         let tooltip = Tooltip::new(parent, handle, state.buttons.len() + 1);
 
         let mut slf = Self {
@@ -168,7 +179,8 @@ impl Toolbar {
             drive_bar,
             tooltip,
         };
-        // テーマ確定前の暫定描画。確定後に apply_theme で正しい色・DPI へ差し替わる。
+        // A provisional drawing before the theme is settled. After it is settled, apply_theme
+        // replaces it with the correct color and DPI.
         slf.rebuild_icons();
         slf.refresh_tooltips();
         Ok(slf)
@@ -183,19 +195,20 @@ impl Toolbar {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                // 全面を WM_PAINT で塗るため背景ブラシは持たない。
+                // The whole surface is painted in WM_PAINT, so there is no background brush.
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視
+            RegisterClassExW(&wc); // an already-registered error is ignored
 
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 w!(""),
-                // WS_CLIPSIBLINGS: ドライブコンボは帯を覆う**兄弟**ウィンドウ（親の子）
-                // なので、これが無いとバーの WM_PAINT がコンボの上を塗ってちらつく。
+                // WS_CLIPSIBLINGS: the drive combo is a **sibling** window (a child of the parent)
+                // that covers the bar, so without this the bar's WM_PAINT paints over the combo
+                // and flickers.
                 WINDOW_STYLE(
                     WS_CHILD.0
                         | WS_VISIBLE.0
@@ -215,11 +228,12 @@ impl Toolbar {
         }
     }
 
-    /// ウィンドウプロシージャ本体。
+    /// The window procedure itself.
     ///
-    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
-    /// WinEvent を出す（#1222）。変化させた側に通知を覚えさせず、毎メッセージ後に現在値を
-    /// 導出して前回と比べる（#802 の一覧ビューと同型）。
+    /// The message handling itself is done by [`Self::dispatch`], and here, after it, the WinEvent
+    /// to assistive technology is emitted (#1222). Rather than making the side that changes things
+    /// remember to notify, the current value is derived after every message and compared with the
+    /// previous one (the same shape as the list view of #802).
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
@@ -233,9 +247,9 @@ impl Toolbar {
 
     unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
-            // 支援技術からの問い合わせ（#1222）。ボタンを公開するのは `OBJID_CLIENT` だけで、
-            // ウィンドウ枠は既定の標準オブジェクトに任せる。状態がまだ無くても答えられるよう
-            // `state_ptr` の判定より前に置く。
+            // A query from assistive technology (#1222). Only `OBJID_CLIENT` exposes the buttons;
+            // the window frame is left to the default standard object. It is placed before the
+            // `state_ptr` check so that it can answer even when there is no state yet.
             if message == WM_GETOBJECT
                 && crate::presentation::accessibility::bar::is_client_object(lparam)
             {
@@ -284,11 +298,13 @@ impl Toolbar {
         self.drive_bar.as_ref()
     }
 
-    /// 支援技術向けの名前（#802）を帯へ載せる。ボタンは自前描画で子ウィンドウを持たないため、
-    /// 個々のボタンの公開は後続 Issue。まずは帯自体に名前を付ける。
+    /// Sets the name for assistive technology (#802) on the bar. The buttons are owner-drawn and
+    /// have no child windows, so exposing the individual buttons is for a follow-up Issue. For now
+    /// the bar itself is given a name.
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。** 生成の途中（`Self` を組む前）にも
-    /// 呼ぶため、`&self` ではなく HWND を受ける関連関数にしてある。
+    /// **Both creation and the locale switch (#1667) go through here.** It is also called midway
+    /// through creation (before `Self` is assembled), so it is an associated function that takes
+    /// an HWND rather than `&self`.
     fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::set_accessible_name(
             handle,
@@ -306,15 +322,17 @@ impl Toolbar {
         }
     }
 
-    /// 現在のテーマ色・DPI で全ボタンのグリフを描き直す。有効時・無効時の 2 色分を持つ。
+    /// Redraws the glyphs of all buttons in the current theme color and DPI. Two colors are kept,
+    /// for the enabled and disabled states.
     fn rebuild_icons(&mut self) {
         let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
         let (normal, disabled) = (self.state.colors.icon, self.state.colors.icon_disabled);
 
         for item in self.state.buttons.iter_mut() {
-            // グリフはレジストリから引く。`[command_bar]`（#2604）で glyph を持たないコマンドも
-            // 置けるので、無ければ仮グリフ（ユーザー定義コマンドはターミナル）。「…」へ
-            // フォールバックすると、そのボタンが「…」と見分けられなくなる。
+            // The glyph is looked up from the registry. `[command_bar]` (#2604) can also place a
+            // command that has no glyph, so if there is none, a stand-in glyph (the terminal for a
+            // user-defined command). Falling back to the "…" would make that button
+            // indistinguishable from the "…".
             let g = commands::glyph_for(item.id);
             replace_icon(&mut item.icon, g, icon_px, normal);
             replace_icon(&mut item.icon_disabled, g, icon_px, disabled);
@@ -328,11 +346,12 @@ impl Toolbar {
         );
     }
 
-    /// 配色・DPI・フォントを反映する。DPI 変更とテーマ切替の双方から呼ばれる。
+    /// Reflects the colors, DPI and font. Called from both a DPI change and a theme switch.
     ///
-    /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
-    /// 描くため、コマンドバー本体（背景と一体）とは配色の導出が異なる。`menu_style` は
-    /// DriveBar のドロップダウン（自前ポップアップ、#853）の見た目で、DriveBar へそのまま渡す。
+    /// `drive_colors` is a separate color set for DriveBar (#832). DriveBar is drawn as an opaque
+    /// island on the Mica band, so its colors are derived differently from the command bar itself
+    /// (blended into the background). `menu_style` is the look of DriveBar's dropdown (an
+    /// own-drawn popup, #853), passed to DriveBar as it is.
     pub fn apply_theme(
         &mut self,
         colors: CommandBarColors,
@@ -347,14 +366,15 @@ impl Toolbar {
         if let Some(db) = &self.drive_bar {
             db.apply_theme(drive_colors, menu_style, dpi, font);
         }
-        // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。キー割当の変更
-        // （#2372）もこの張り替えで表記へ届く——`SettingsChanged` が実効束縛表を作り直してから
-        // `apply_theme_all` 経由でここへ来る順序に依存している。
+        // A language switch also changes the tooltip text, so they are re-set together here. A
+        // change of key bindings (#2372) also reaches the notation through this re-set — it
+        // depends on the order in which `SettingsChanged` rebuilds the effective binding table and
+        // only then comes here via `apply_theme_all`.
         self.refresh_tooltips();
         self.invalidate();
     }
 
-    /// コマンドの実行可否を更新する。変化が無ければ再描画しない。
+    /// Updates whether the commands can run. Does not repaint if nothing changed.
     pub fn set_command_context(&mut self, context: CommandContext) {
         if self.state.context == context {
             return;
@@ -363,8 +383,8 @@ impl Toolbar {
         for item in &mut self.state.buttons {
             item.enabled = commands::is_enabled(item.id, &context);
         }
-        // 無効になったボタンに hover / 押下 / フォーカスを残さない（押しても何も起きない
-        // ボタンがフォーカス枠を持ったままになる）。
+        // Do not leave hover / pressed / focus on a button that became disabled (a button where
+        // pressing does nothing would keep a focus frame).
         if self
             .state
             .hover
@@ -381,8 +401,9 @@ impl Toolbar {
         self.invalidate();
     }
 
-    /// 「…」に載せる行を、現在の文脈での可否付きで順に返す（区切り線を含む、#2604）。
-    /// メニューの構築（i18n 文言）は親側が行うため、id と可否だけを渡す。
+    /// Returns, in order, the rows to put on the "…" with availability in the current context
+    /// (including separators, #2604). Building the menu (the i18n text) is done by the parent, so
+    /// only the id and availability are handed over.
     pub fn overflow_items(&self) -> Vec<OverflowItem> {
         self.layout
             .overflow
@@ -397,14 +418,16 @@ impl Toolbar {
             .collect()
     }
 
-    /// 実効構成（#2604）を差し替える。同じ構成なら何もしない。
+    /// Swaps the effective configuration (#2604). Does nothing for the same configuration.
     ///
-    /// 設定の変更（`SettingsChanged`）で `binding::reload_from_config` の**後に**呼ぶこと。
-    /// ユーザー定義コマンドの id は実効表の版ごとの slot なので、表と同じ版の構成でなければ
-    /// 押したボタンが別のコマンドへ解ける。
+    /// Call it **after** `binding::reload_from_config` on a settings change (`SettingsChanged`).
+    /// The id of a user-defined command is a slot per version of the effective table, so unless
+    /// the configuration is of the same version as the table, a pressed button would resolve to a
+    /// different command.
     ///
-    /// 主ボタンの添字はすべて新しい並びでは別物を指すので、hover・押下・フォーカスは捨てる。
-    /// ツールチップはツールの数を生成時に決める作り（[`Tooltip::new`]）なので作り直す。
+    /// Every index of the primary buttons points at something else in the new order, so hover,
+    /// pressed and focus are dropped. The tooltip is built so that the number of tools is decided
+    /// at creation ([`Tooltip::new`]), so it is recreated.
     pub fn set_layout(&mut self, layout: CommandBarLayout) {
         if self.layout == layout {
             return;
@@ -424,7 +447,8 @@ impl Toolbar {
         self.tooltip = Tooltip::new(self.parent, self.handle, self.state.buttons.len() + 1);
         self.rebuild_icons();
         match self.bounds {
-            // 位置が決まっていれば並べ直す（`resize` がツールチップの矩形も張り直す）。
+            // If the position is already decided, lay out again (`resize` re-sets the tooltip
+            // rectangles too).
             Some((x, y, width, height)) => self.resize(x, y, width, height),
             None => {
                 self.refresh_tooltips();
@@ -440,14 +464,16 @@ impl Toolbar {
         let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
         let drive_width = self.scale(COMMAND_BAR_DRIVE_WIDTH);
 
-        // バー自体は帯全体を占める（親の地と同色で塗るため、余白も自分で持って構わない）。
+        // The bar itself occupies the whole band (it is painted in the same color as the parent's
+        // background, so it may own the margins too).
         unsafe {
             let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
         }
 
-        // DriveBar（#832）だけは子ウィンドウのまま。バーの外（親の座標系）に置く。
-        // 島の高さはボタンと揃え、帯の中で縦中央に置く。ドロップダウンは別窓（自前ポップアップ、
-        // #853）のため、ウィンドウ自体はフィールド高で足りる。
+        // Only DriveBar (#832) stays a child window. It is placed outside the bar (in the parent's
+        // coordinate system). The island's height matches the buttons, and it is vertically
+        // centered in the band. The dropdown is a separate window (an own-drawn popup, #853), so
+        // the window itself needs only the field height.
         if let Some(db) = &self.drive_bar {
             db.resize(x, y + (height - btn) / 2, drive_width, btn);
         }
@@ -457,11 +483,13 @@ impl Toolbar {
         self.invalidate();
     }
 
-    /// ボタン・区切り線の配置を計算する。バーのクライアント座標で組み立てる。
+    /// Computes the placement of the buttons and separators. Built in the bar's client coordinates.
     ///
-    /// 並びは既定で `[ドライブコンボの右] ナビ群 | ファイル操作群… | 「…」`。群の境目は
-    /// 実効構成の区切り線（`state.group_breaks`、#1038 / #2604）。区切り線と「…」を置く幅が
-    /// 無ければ、入るところまでのボタンだけを配置する（はみ出して描くよりは落とす）。
+    /// By default the order is `[right of the drive combo] navigation group | file-operation
+    /// group… | "…"`. The group boundaries are the separators of the effective configuration
+    /// (`state.group_breaks`, #1038 / #2604). If there is no width to place the separator and the
+    /// "…", only as many buttons as fit are laid out (dropping them is preferred to drawing them
+    /// overflowing).
     fn recompute_layout(
         &mut self,
         start_x: i32,
@@ -478,10 +506,12 @@ impl Toolbar {
         let top = (height - btn) / 2;
         let sep_margin = self.scale(COMMAND_BAR_SEPARATOR_MARGIN);
         let sep_height = self.scale(COMMAND_BAR_SEPARATOR_HEIGHT);
-        // 主ボタンの右に「区切り線 + 「…」」を必ず置けるよう、その分の幅を先に確保する。
+        // Reserve the width first so that "separator + '…'" can always be placed to the right of
+        // the primary buttons.
         let reserved = sep_margin * 2 + 1 + btn;
 
-        // `left` から始まる 1px の罫線。高さはボタンより短くして帯に馴染ませる。
+        // A 1px separator starting at `left`. Its height is shorter than the buttons so that it
+        // blends into the bar.
         let sep_rect = |left: i32| RECT {
             left,
             top: top + (btn - sep_height) / 2,
@@ -504,7 +534,8 @@ impl Toolbar {
         };
 
         for i in 0..self.state.buttons.len() {
-            // 群の境目（#1038）では、ボタン間の間隔を「余白 + 罫線 + 余白」へ置き換える。
+            // At a group boundary (#1038), the spacing between buttons is replaced by "margin +
+            // separator + margin".
             let group_break = i > 0 && self.state.group_breaks.contains(&i);
             let (sep_x, left) = if group_break {
                 let x = cursor - gap + sep_margin;
@@ -512,7 +543,8 @@ impl Toolbar {
             } else {
                 (None, cursor)
             };
-            // 幅が足りなければ罫線ごと落とす（ボタンの無い罫線が宙に浮くのを防ぐ）。
+            // If the width is short, drop it together with its separator (to prevent a separator
+            // with no button from dangling).
             if left + btn + reserved > width {
                 break;
             }
@@ -524,8 +556,9 @@ impl Toolbar {
         }
         self.state.primary_shown = self.state.layouts.len();
 
-        // 主ボタンを 1 個も置かない構成（`[command_bar] primary = []`、#2604）では、罫線を引かず
-        // 「…」だけを先頭へ置く。左に群が無いので罫線は宙に浮く。
+        // In a configuration that places no primary button at all (`[command_bar] primary = []`,
+        // #2604), no separator is drawn and only the "…" is placed at the start. There is no group
+        // on its left, so a separator would dangle.
         if self.state.buttons.is_empty() {
             if start_x + btn <= width {
                 push(&mut self.state, start_x);
@@ -533,7 +566,8 @@ impl Toolbar {
             return;
         }
 
-        // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない（罫線もこの時点で空）。
+        // If it is so narrow that not even one primary button fits, the "…" is not placed either
+        // (the separators are empty at this point, too).
         if self.state.layouts.is_empty() {
             return;
         }
@@ -544,22 +578,26 @@ impl Toolbar {
         push(&mut self.state, sep_x + 1 + sep_margin);
     }
 
-    /// ツールチップの当たり矩形と文言を現在のレイアウトへ合わせる。
+    /// Matches the tooltips' hit rectangles and text to the current layout.
     ///
-    /// ツールはバー自身（`TTF_SUBCLASS` の `hwnd`）へ紐づけているため、矩形は**バーの
-    /// クライアント座標**で渡す。親の座標へ換算してはいけない。
+    /// The tools are bound to the bar itself (the `hwnd` of `TTF_SUBCLASS`), so the rectangles are
+    /// passed in the **bar's client coordinates**. They must not be converted to the parent's
+    /// coordinates.
     ///
-    /// 幅が足りず落としたボタンのツールは、矩形を空にして当たらなくする（前回の矩形が
-    /// 残ると、そこに居ない ボタンのツールチップが出る）。
+    /// The tool of a button dropped for lack of width gets an empty rectangle so that it cannot be
+    /// hit (if the previous rectangle remained, the tooltip of a button that is not there would
+    /// appear).
     fn refresh_tooltips(&mut self) {
         let Some(tooltip) = &mut self.tooltip else {
             return;
         };
         let shown = self.state.primary_shown;
         let primary_count = self.state.buttons.len();
-        // ツールは「主ボタン全部 + 「…」」ぶん登録済み。表示中のものへ順に割り当てる。
+        // Tools are registered for "all primary buttons + the '…'". Assign them in order to the
+        // ones being shown.
         for i in 0..primary_count + 1 {
-            // 「…」のツールは登録順の末尾に固定し、配置は現在の末尾から取る。
+            // The "…" tool is fixed at the end of the registration order, and its placement is
+            // taken from the current end.
             let (layout_index, is_overflow) = if i == primary_count {
                 (shown, true)
             } else {
@@ -578,10 +616,11 @@ impl Toolbar {
     }
 }
 
-/// ボタン `index`（`buttons.len()` なら「…」）のツールチップ文言。ショートカットがあるコマンドは
-/// 併記する。
+/// The tooltip text of the button `index` (the "…" if `buttons.len()`). A command that has a
+/// shortcut gets it appended.
 ///
-/// 表示名は [`commands::label`]（内蔵はレジストリ、ユーザー定義コマンドはエイリアス）。
+/// The display name is [`commands::label`] (built-in ones from the registry, user-defined
+/// commands by alias).
 fn tooltip_text(buttons: &[ButtonItem], index: usize) -> String {
     if index == buttons.len() {
         return crate::fl!("cmd-overflow");
@@ -599,7 +638,7 @@ fn tooltip_text(buttons: &[ButtonItem], index: usize) -> String {
     }
 }
 
-/// `slot` のアイコンを破棄して空にする。
+/// Destroys the icon in `slot` and empties it.
 fn replace_icon_none(slot: &mut Option<HICON>) {
     if let Some(old) = slot.take() {
         unsafe {
@@ -608,7 +647,7 @@ fn replace_icon_none(slot: &mut Option<HICON>) {
     }
 }
 
-/// `slot` のアイコンを描き直す。古いアイコンは破棄する。
+/// Redraws the icon in `slot`. The old icon is destroyed.
 fn replace_icon(
     slot: &mut Option<HICON>,
     codepoint: u16,
@@ -672,8 +711,9 @@ impl super::specs::ToolbarOperation for Toolbar {
             self.state.mica_active = active;
             self.invalidate();
         }
-        // DriveBar（#832）も同じ帯上にあり、Mica 可否で島の描き方を変える。変化検出は
-        // DriveBar 側が持つため無条件に伝える。
+        // DriveBar (#832) is on the same band too and changes how it draws its island depending on
+        // Mica availability. Change detection belongs to DriveBar, so this is passed on
+        // unconditionally.
         if let Some(db) = &self.drive_bar {
             db.set_mica_active(active);
         }
@@ -682,12 +722,13 @@ impl super::specs::ToolbarOperation for Toolbar {
 
 impl Drop for Toolbar {
     fn drop(&mut self) {
-        // ウィンドウ破棄後に dangling pointer が読まれないよう先に切る。
+        // Detach first so that a dangling pointer is not read after the window is destroyed.
         unsafe {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
         }
-        // 進行中の hover フェード（#682）のタイマーを落とす。`GWLP_USERDATA` を切った後に
-        // `WM_TIMER` が来ても状態を引けず素通りするだけだが、張りっぱなしにはしない。
+        // Stop the timer of the in-progress hover fade (#682). Even if a `WM_TIMER` arrives after
+        // `GWLP_USERDATA` is detached, the state cannot be looked up and it merely slips through,
+        // but we do not leave the timer running.
         self.state.hover.stop(self.handle);
         for item in self
             .state
@@ -715,24 +756,24 @@ impl Drop for Toolbar {
 mod tests {
     use super::*;
 
-    /// 既定構成の主ボタン数。
+    /// The number of primary buttons in the default configuration.
     fn primary_len() -> usize {
         commands::split_primary(&commands::default_layout().primary)
             .0
             .len()
     }
 
-    /// 既定構成の区切り位置（#1038 の群の境目）。
+    /// The separator positions of the default configuration (the group boundaries of #1038).
     fn default_breaks() -> Vec<usize> {
         commands::split_primary(&commands::default_layout().primary).1
     }
 
-    /// HWND を必要としないダミーの Toolbar を組み立てる。レイアウト計算だけを検証する。
+    /// Builds a dummy Toolbar that needs no HWND. It verifies only the layout computation.
     fn make_toolbar(dpi: u32) -> Toolbar {
         make_toolbar_with(dpi, commands::default_layout())
     }
 
-    /// `layout` を構成に持つダミーの Toolbar。全ボタン有効。
+    /// A dummy Toolbar whose configuration is `layout`. All buttons enabled.
     fn make_toolbar_with(dpi: u32, layout: CommandBarLayout) -> Toolbar {
         let (mut buttons, group_breaks) = buttons_for(&layout, &CommandContext::default());
         for b in &mut buttons {
@@ -770,7 +811,8 @@ mod tests {
         }
     }
 
-    /// 実レイアウトと同じ引数で recompute_layout を呼ぶ（resize は HWND を触るため使えない）。
+    /// Calls recompute_layout with the same arguments as the real layout (resize cannot be used
+    /// because it touches an HWND).
     fn layout(tb: &mut Toolbar, width: i32, height: i32) {
         let btn = tb.scale(COMMAND_BAR_BUTTON_SIZE).min(height);
         let gap = tb.scale(COMMAND_BAR_BUTTON_GAP);
@@ -784,9 +826,9 @@ mod tests {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
 
-        // 主ボタン全部 + 「…」
+        // All the primary buttons + the "…"
         assert_eq!(tb.state.layouts.len(), primary_len() + 1);
-        // 群の境目（#1038）ぶん + 「…」の手前の 1 本。
+        // As many as the group boundaries (#1038) + the one before the "…".
         assert_eq!(tb.state.separators.len(), default_breaks().len() + 1);
         assert_eq!(tb.state.overflow_index(), primary_len());
     }
@@ -812,7 +854,8 @@ mod tests {
             .take(primary_len() - 1)
             .enumerate()
         {
-            // 群の境目（#1038）だけは、間隔が「余白 + 罫線 + 余白」へ広がる。
+            // Only at a group boundary (#1038) does the spacing widen to "margin + separator +
+            // margin".
             let expected = if default_breaks().contains(&(i + 1)) {
                 COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_SEPARATOR_MARGIN * 2 + 1
             } else {
@@ -830,7 +873,7 @@ mod tests {
     fn separator_sits_between_last_button_and_overflow() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
-        // 「…」の手前の 1 本は常に最後（群の境目より右）。
+        // The one before the "…" is always the last (right of the group boundaries).
         let sep = *tb.state.separators.last().expect("separator");
         let last_primary = tb.state.layouts[primary_len() - 1].rect;
         let overflow = tb.state.layouts[tb.state.overflow_index()].rect;
@@ -847,7 +890,8 @@ mod tests {
         assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
     }
 
-    /// 群の境目の罫線が、左隣のボタンと右隣のボタンの間に入ること（#1038）。
+    /// The separator at a group boundary must sit between the button to its left and the button to
+    /// its right (#1038).
     #[test]
     fn group_separator_sits_between_the_two_groups() {
         let mut tb = make_toolbar(96);
@@ -857,23 +901,32 @@ mod tests {
             let sep = tb.state.separators[n];
             let left_of = tb.state.layouts[brk - 1].rect;
             let right_of = tb.state.layouts[brk].rect;
-            assert!(sep.left >= left_of.right, "罫線は左の群より右");
-            assert!(sep.right <= right_of.left, "罫線は右の群より左");
-            assert_eq!(sep.right - sep.left, 1, "罫線は 1px");
+            assert!(
+                sep.left >= left_of.right,
+                "separator is right of the left group"
+            );
+            assert!(
+                sep.right <= right_of.left,
+                "separator is left of the right group"
+            );
+            assert_eq!(sep.right - sep.left, 1, "separator is 1px");
             assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
         }
     }
 
-    /// 群の境目のボタンが幅不足で落ちたら、その罫線も出さないこと（#1038）。
-    /// 罫線だけが宙に浮くと「ここにボタンがあるはず」という誤読になる。
+    /// When the button at a group boundary is dropped for lack of width, its separator must not be
+    /// drawn either (#1038). A separator left dangling alone would be misread as "there should be
+    /// a button here".
     #[test]
     fn dropped_group_break_does_not_leave_a_dangling_separator() {
         let brk = default_breaks()[0];
-        // 境目の直前まで（brk 個）はちょうど入り、境目のボタンは入らない幅。
+        // A width where exactly up to just before the boundary (`brk` buttons) fits, and the
+        // button at the boundary does not.
         let start = COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP;
         let stride = COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP;
         let reserved = COMMAND_BAR_SEPARATOR_MARGIN * 2 + 1 + COMMAND_BAR_BUTTON_SIZE;
-        // 境目のボタンの左端 = 直前のボタンの右端 + 余白 + 罫線 + 余白。
+        // The left edge of the boundary button = the right edge of the previous button + margin +
+        // separator + margin.
         let break_left = start + stride * brk as i32 - COMMAND_BAR_BUTTON_GAP
             + COMMAND_BAR_SEPARATOR_MARGIN * 2
             + 1;
@@ -882,14 +935,17 @@ mod tests {
         let mut tb = make_toolbar(96);
         layout(&mut tb, width, 36);
 
-        assert_eq!(tb.state.primary_shown, brk, "境目のボタンは落ちる");
+        assert_eq!(
+            tb.state.primary_shown, brk,
+            "the button at the boundary is dropped"
+        );
         assert_eq!(
             tb.state.separators.len(),
             1,
-            "残るのは「…」の手前の 1 本だけ"
+            "only the one before the \"…\" remains"
         );
 
-        // 1px 広ければ境目のボタンと罫線がそろって出る。
+        // With 1px more width, the boundary button and its separator appear together.
         let mut tb = make_toolbar(96);
         layout(&mut tb, width + 1, 36);
         assert_eq!(tb.state.primary_shown, brk + 1);
@@ -944,22 +1000,22 @@ mod tests {
     #[test]
     fn narrow_bar_drops_buttons_but_keeps_the_overflow() {
         let mut tb = make_toolbar(96);
-        // ドライブコンボ + ボタン 2 個 + 区切り + 「…」がぎりぎり入る程度の幅。
+        // A width where the drive combo + 2 buttons + a separator + the "…" just barely fit.
         layout(&mut tb, COMMAND_BAR_DRIVE_WIDTH + 130, 36);
 
         let count = tb.state.layouts.len();
         assert!(count >= 2, "at least one button and the overflow fit");
         assert!(count < primary_len() + 1, "not everything fits");
-        // 「…」は必ず最後に残り、バーの外へはみ出さない。
+        // The "…" always remains last and does not overflow outside the bar.
         assert!(!tb.state.separators.is_empty());
         assert!(tb.state.layouts[count - 1].rect.right <= COMMAND_BAR_DRIVE_WIDTH + 130);
     }
 
     #[test]
     fn overflow_index_follows_the_buttons_actually_shown() {
-        // ボタンを落とした幅でも、「…」の位置は最後に並べた配置と一致していなければ
-        // ならない。`buttons.len()` を使うと、落とした分だけ「…」のクリックが
-        // 別コマンド（名前の変更）へずれる。
+        // Even at a width where buttons were dropped, the position of the "…" must match the
+        // placement laid out last. Using `buttons.len()` would shift a click on the "…" by the
+        // number dropped, to a different command ("Rename").
         let mut tb = make_toolbar(96);
         layout(&mut tb, COMMAND_BAR_DRIVE_WIDTH + 130, 36);
 
@@ -973,7 +1029,7 @@ mod tests {
             overflow_index < primary_len(),
             "this width must actually drop a button, or the test proves nothing"
         );
-        // 「…」の配置に対応する実体が overflow であること（主ボタンではない）。
+        // The item corresponding to the "…" placement must be the overflow (not a primary button).
         let button = tb.state.button_at(overflow_index).expect("overflow item");
         assert!(!tb.state.buttons.iter().any(|b| std::ptr::eq(b, button)));
     }
@@ -1007,8 +1063,9 @@ mod tests {
         assert_eq!(l.rect.top, 0);
     }
 
-    /// `[command_bar]`（#2604）の区切り線が、そのまま帯の群の境目になること。
-    /// 区切り位置を既定の定数から取っていると、構成を変えても罫線が 3 番目の手前に残る。
+    /// The separators of `[command_bar]` (#2604) must become the bar's group boundaries as they
+    /// are. If the separator positions were taken from the default constants, the separator would
+    /// stay before the 3rd button even when the configuration changes.
     #[test]
     fn configured_separators_become_group_breaks() {
         use CommandBarEntry::{Command, Separator};
@@ -1028,7 +1085,7 @@ mod tests {
 
         assert_eq!(tb.state.buttons.len(), 4);
         assert_eq!(tb.state.layouts.len(), 4 + 1);
-        // 群の境目 2 本 + 「…」の手前の 1 本。
+        // 2 group boundaries + the one before the "…".
         assert_eq!(tb.state.separators.len(), 3);
         for (n, brk) in [1usize, 3].into_iter().enumerate() {
             let sep = tb.state.separators[n];
@@ -1037,7 +1094,8 @@ mod tests {
         }
     }
 
-    /// 主ボタンを 1 個も置かない構成でも「…」だけは並ぶこと。
+    /// Even in a configuration that places no primary button at all, the "…" alone must be laid
+    /// out.
     #[test]
     fn empty_primary_still_lays_out_the_overflow() {
         let cfg = CommandBarLayout {
@@ -1046,12 +1104,13 @@ mod tests {
         };
         let mut tb = make_toolbar_with(96, cfg);
         layout(&mut tb, 800, 36);
-        // 「主ボタンが 1 個も入らない幅なら「…」も置かない」規則を、空の構成へ当てはめない。
-        assert_eq!(tb.state.layouts.len(), 1, "「…」だけ");
+        // The rule "if not even one primary button fits, the '…' is not placed either" is not
+        // applied to an empty configuration.
+        assert_eq!(tb.state.layouts.len(), 1, "only the \"…\"");
         assert_eq!(tb.state.overflow_index(), 0);
         assert!(
             tb.state.separators.is_empty(),
-            "左に群が無いので罫線は引かない"
+            "no separator is drawn since there is no group on the left"
         );
         assert_eq!(
             tb.state.layouts[0].rect.left,
@@ -1059,8 +1118,9 @@ mod tests {
         );
     }
 
-    /// 構成の差し替えで、古い並びの添字に付いた押下・フォーカス・配置を持ち越さないこと。
-    /// 持ち越すと、押したまま差し替わったボタンが離した瞬間に別のコマンドとして発火する。
+    /// Swapping the configuration must not carry over the pressed / focus / layout attached to
+    /// indices of the old order. If carried over, a button swapped while held down would fire as a
+    /// different command the moment it is released.
     #[test]
     fn replacing_buttons_drops_index_based_state() {
         let mut tb = make_toolbar(96);
@@ -1079,7 +1139,11 @@ mod tests {
         );
         let old = tb.state.replace_buttons(buttons, breaks);
 
-        assert_eq!(old.len(), primary_len(), "外した古いボタンが返る");
+        assert_eq!(
+            old.len(),
+            primary_len(),
+            "the old buttons that were removed are returned"
+        );
         assert_eq!(tb.state.pressed, None);
         assert_eq!(tb.state.focused, None);
         assert!(tb.state.layouts.is_empty());
@@ -1087,8 +1151,9 @@ mod tests {
         assert_eq!(tb.state.buttons.len(), 1);
     }
 
-    /// 「…」に載せるコマンドが無い構成では「…」を押せないこと（区切り線だけでも同じ）。
-    /// 押せるままだと、空のメニューが即座に閉じて何も起きない。
+    /// In a configuration with no command to put on the "…", the "…" must not be pressable (the
+    /// same with separators alone). If it stayed pressable, an empty menu would close immediately
+    /// and nothing would happen.
     #[test]
     fn overflow_is_disabled_when_nothing_would_be_listed() {
         let with = |overflow| CommandBarLayout {
@@ -1100,7 +1165,8 @@ mod tests {
         assert!(overflow_enabled(&commands::default_layout()));
     }
 
-    /// ツールチップの文言は実際のボタン列から引くこと（宣言順の定数ではない）。
+    /// The tooltip text must be looked up from the actual button list (not from constants in
+    /// declaration order).
     #[test]
     fn tooltip_text_follows_the_configured_buttons() {
         crate::tests::i18n::init_i18n();

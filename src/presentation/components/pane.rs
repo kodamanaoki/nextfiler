@@ -22,36 +22,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 「アクティブタブの隣」で連続して開いたタブの連鎖（#1994）。
+/// The chain of tabs opened in succession "next to the active tab" (#1994).
 ///
-/// `anchor` は連鎖を始めたときのアクティブタブ、`last` は直前に挿したタブ。
-/// **2 つ持つのが要点**——`last` だけだと、別のタブへ移ってから開いたときに前の連鎖の
-/// 続きへ挿してしまう（手元とは無関係な場所にタブが生える）。
+/// `anchor` is the active tab at the time the chain started, and `last` is the tab inserted
+/// most recently. **Holding two is the point** — with `last` alone, opening a tab after moving to
+/// another tab would insert it continuing the previous chain (a tab would sprout at a place
+/// unrelated to where the user is working).
 #[derive(Debug, Clone, Copy)]
 struct AdjacentAnchor {
     anchor: ViewId,
     last: ViewId,
 }
 
-/// 「アクティブタブの隣」（#1994）の挿入位置を決める。返すのは
-/// [`Pane::add_tab_at`] へ渡す index。`from` は開いた基準のタブ
-/// （[`Pane::add_tab_positioned`] の `anchor`）。
+/// Decides the insertion position for "next to the active tab" (#1994). It returns the index to
+/// pass to [`Pane::add_tab_at`]. `from` is the base tab it was opened from (the `anchor` of
+/// [`Pane::add_tab_positioned`]).
 ///
-/// 素直に毎回 `from + 1` へ挿すと、**中クリックを連打したとき開いた順と並びが逆になる**
-/// （DOpus の「隣」設定がそうなる）。そこで直前に挿したタブ (`chain.1`) を覚えて
-/// その右へ続ける——「最初の 1 枚だけ隣、以降はその右」。連鎖は**入口で分けない**ので、
-/// 同じタブから開いたものは前面・背景・複製が混ざっても開いた順に並ぶ。
+/// Simply inserting at `from + 1` every time makes **the order reverse the opening order when
+/// middle-clicking repeatedly** (the "next" setting of DOpus does this). So it remembers the tab
+/// inserted most recently (`chain.1`) and continues to its right — "only the first one goes
+/// next to it, and the rest go to its right". The chain is **not split by entry point**, so tabs
+/// opened from the same tab line up in the order they were opened even if foreground,
+/// background and duplicated ones are mixed.
 ///
-/// 連鎖は次の**どれか 1 つでも外れたらやり直す**（`from + 1` へ戻る）。どれも
-/// 「利用者の手元が動いた／連鎖の足場が消えた」ことを意味するため:
+/// The chain is **restarted if any one of the following breaks** (back to `from + 1`). Each
+/// means "the user's working position moved / the scaffolding of the chain is gone":
 ///
-/// - 連鎖を始めたときの基準タブが、今の基準タブでない（別の場所から開いた）。
-/// - 直前に挿したタブがもう無い（閉じられた）。
-/// - 直前に挿したタブが基準タブより**手前**へ動かされた（#901 のドラッグ並べ替え）。
-///   そのまま続けると、新しいタブが基準タブより左に生える。
+/// - The base tab at the time the chain started is not the current base tab (opened from
+///   another place).
+/// - The tab inserted most recently no longer exists (it was closed).
+/// - The tab inserted most recently was moved **before** the base tab (the drag reordering of
+///   #901). Continuing as is would make the new tab sprout to the left of the base tab.
 ///
-/// この関数が毎回両方の `ViewId` を引き直すので、[`Pane::remove_tab`] /
-/// [`Pane::move_tab`] 側に連鎖の後始末は要らない。
+/// This function re-fetches both `ViewId`s every time, so [`Pane::remove_tab`] /
+/// [`Pane::move_tab`] need no cleanup of the chain.
 pub(crate) fn adjacent_insert_index(
     view_ids: &[ViewId],
     from: usize,
@@ -70,10 +74,12 @@ pub(crate) fn adjacent_insert_index(
     }
 }
 
-/// ペインの同一性（#1343）。ペイン番号
-/// （[`PaneManager::panes`](crate::presentation::windows::window_state::pane_manager::PaneManager::panes)
-/// の index）は左ペインを畳むと右ペインが 0 へ昇格し、1 ペイン→2 ペインで作り直すと同じ 1 番を
-/// 別物が使うので、番号は同一性にならない。生成時に発行し、二度と再利用しない。
+/// The identity of a pane (#1343). The pane number
+/// (the index of
+/// [`PaneManager::panes`](crate::presentation::windows::window_state::pane_manager::PaneManager::panes))
+/// is not an identity: if the left pane is collapsed, the right pane is promoted to 0, and if
+/// the panes are rebuilt from 1 pane to 2 panes, a different pane uses the same number 1. It is
+/// issued at creation and never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneId(pub u64);
 
@@ -84,40 +90,44 @@ fn next_pane_id() -> PaneId {
 }
 
 pub struct Pane {
-    /// ペインの同一性（#1343）。ペイン番号は左ペインの昇格や作り直しで別物を指しうるため、
-    /// 閉じたタブ履歴（`ClosedTab::pane_id`）の同一性判定にはこちらを使う。
+    /// The identity of the pane (#1343). The pane number can point to a different pane after the
+    /// left pane is promoted or the panes are rebuilt, so this is used to judge the identity in
+    /// the closed-tab history (`ClosedTab::pane_id`).
     pub id: PaneId,
     pub tabs: Vec<Tab>,
-    /// 表示中のタブ。**private なのは書き込みを 1 か所へ集めるため**（#1992）。
-    /// 読みは [`active_tab_index`](Self::active_tab_index)、書きは
-    /// [`set_active_tab_index`](Self::set_active_tab_index) を通す——後者が
-    /// [`activation_history`](Self::activation_history) を更新するので、公開フィールドの
-    /// ままだと「履歴に載らない活性化」が静かに生まれる。
+    /// The displayed tab. **It is private to gather the writes in one place** (#1992). Read it
+    /// through [`active_tab_index`](Self::active_tab_index) and write it through
+    /// [`set_active_tab_index`](Self::set_active_tab_index) — the latter updates
+    /// [`activation_history`](Self::activation_history), so with a public field an "activation
+    /// that is not recorded in the history" would silently be born.
     active_tab_index: usize,
-    /// このペインでタブがアクティブになった順（[`Tab::view_id`] を古い順に並べ、
-    /// **末尾が現在のアクティブタブ**）。外へ出る口は
-    /// [`activation_history_recent_first`](Self::activation_history_recent_first) だけで、
-    /// 読み手はそちらの doc に列挙してある（閉じたあとの落とし先 #1992 とタブ一覧 #1392）。
+    /// The order in which tabs became active in this pane ([`Tab::view_id`] in oldest-first order,
+    /// **the end being the current active tab**). The only way out is
+    /// [`activation_history_recent_first`](Self::activation_history_recent_first), and its readers
+    /// are listed in the doc there (the landing after a close #1992 and the tab list #1392).
     ///
-    /// index ではなく view_id で持つのは、並べ替え（[`move_tab`](Self::move_tab)）と
-    /// 削除（[`remove_tab`](Self::remove_tab)）で番号が動くため。同じ view_id は 1 度しか
-    /// 現れない（再活性化のたびに末尾へ移す）ので、長さはタブ数を超えない。
+    /// It is held by view_id rather than index because the numbers move on reordering
+    /// ([`move_tab`](Self::move_tab)) and removal ([`remove_tab`](Self::remove_tab)). The same
+    /// view_id appears only once (it is moved to the end at each re-activation), so the length
+    /// never exceeds the number of tabs.
     ///
-    /// セッション内だけの状態で、config へは保存しない。
+    /// State within the session only; not saved to the config.
     activation_history: Vec<ViewId>,
-    /// 「アクティブタブの隣」（#1994）で**連続して背景タブを開いた**ときの連鎖。
-    /// [`add_tab_positioned`](Self::add_tab_positioned) が背景タブのときだけ更新し、
-    /// 読むのは [`adjacent_insert_index`] 1 か所。
+    /// The chain for when **background tabs are opened in succession** with "next to the active
+    /// tab" (#1994). [`add_tab_positioned`](Self::add_tab_positioned) updates it only for a
+    /// background tab, and [`adjacent_insert_index`] is the one place that reads it.
     ///
-    /// 削除・並べ替えの後始末を持たないのは、[`adjacent_insert_index`] が**毎回 2 つの
-    /// `ViewId` を引き直して成立を確かめる**ため（外れていれば連鎖をやり直す）。
+    /// It has no cleanup for removal and reordering because [`adjacent_insert_index`] **re-fetches
+    /// the two `ViewId`s every time to confirm the chain holds** (if it has broken, the chain is
+    /// restarted).
     ///
-    /// セッション内だけの状態で、config へは保存しない。
+    /// State within the session only; not saved to the config.
     adjacent_anchor: Option<AdjacentAnchor>,
     pub tab_control: Option<Box<dyn TabControlOperation>>,
-    /// ホーム画面（#681）。**ペインに 1 枚**で、一覧ビューと同じ矩形に重ねて `home://` を
-    /// 表示している間だけ可視にする。タブごとに持たないのは、ホームの中身がタブではなく
-    /// 「今の環境」（ドライブ構成・ピン・Recent）で決まり、タブ間で変わらないため。
+    /// The Home screen (#681). **One per pane**; it is visible only while `home://` is displayed,
+    /// overlapping the same rectangle as the list view. It is not held per tab because the
+    /// content of Home is decided not by the tab but by "the current environment" (the drive
+    /// layout, Pinned, Recent) and does not vary between tabs.
     pub home_view: Option<crate::presentation::components::home_view::HomeView>,
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
@@ -132,9 +142,9 @@ pub struct Pane {
     pub wpd_devices: Arc<WpdDevices>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
-    /// タブの色分け・カスタム名（#1437）。キーはタブが開いているパスの正規 URL
-    /// （[`VirtualPath::to_canonical_url`]）。[`tab_caption`](Self::tab_caption) と
-    /// [`tab_color`](Self::tab_color) がここから引く。
+    /// The tab colors and custom names (#1437). The key is the canonical URL of the path the tab
+    /// has open ([`VirtualPath::to_canonical_url`]). [`tab_caption`](Self::tab_caption) and
+    /// [`tab_color`](Self::tab_color) look them up here.
     pub tab_decorations: Arc<TabDecorationManager>,
 }
 
@@ -199,18 +209,21 @@ impl Pane {
         }
     }
 
-    /// 表示中のタブの index。
+    /// The index of the displayed tab.
     pub fn active_tab_index(&self) -> usize {
         self.active_tab_index
     }
 
-    /// 表示中のタブを `index` にして、活性化履歴へ記録する（#1992）。
+    /// Makes the tab at `index` the displayed tab and records it in the activation history
+    /// (#1992).
     ///
-    /// **タブバーの選択（`TCM_SETCURSEL`）は動かさない。** 呼び出し側には帯を持たない経路
-    /// （起動時のペイン構築）や、別の理由で既に帯を合わせている経路があるため。
+    /// **It does not move the selection of the tab bar (`TCM_SETCURSEL`).** Some callers have no
+    /// tab bar (the pane construction at startup), and some have already aligned the tab bar for
+    /// another reason.
     ///
-    /// 範囲外の index は無視する（履歴も動かさない）。同じ index を渡し直しても履歴の順は
-    /// 変わらない——既に末尾にあるものを末尾へ移すだけになる。
+    /// An out-of-range index is ignored (the history does not move either). Passing the same
+    /// index again does not change the order of the history — it only moves what is already at
+    /// the end to the end.
     pub fn set_active_tab_index(&mut self, index: usize) {
         let Some(view_id) = self.tabs.get(index).map(|tab| tab.view_id) else {
             return;
@@ -219,18 +232,19 @@ impl Pane {
         self.note_activation(view_id);
     }
 
-    /// 起動時の復元でアクティブタブを据える（#1992）。
-    /// [`set_active_tab_index`](Self::set_active_tab_index) と違い、**活性化履歴をそのタブ
-    /// 1 件へ畳む**。
+    /// Sets the active tab on restoring at startup (#1992).
+    /// Unlike [`set_active_tab_index`](Self::set_active_tab_index), it **collapses the activation
+    /// history to that one tab**.
     ///
-    /// [`Pane::new`](Self::new) は先頭タブを「表示中」として履歴に積むが、復元では先頭タブが
-    /// **画面に出ないまま** `active_index` のタブへ差し替わる。そのまま残すと、起動直後に
-    /// アクティブタブを閉じた 1 回目で「直前にアクティブだったタブ」（[`CloseTabFocus::Recent`]）
-    /// が**このセッションで一度も表示していない先頭タブ**を指す——タブが多いほど、隣でも
-    /// 端でもない位置へ飛んで見える。
+    /// [`Pane::new`](Self::new) pushes the first tab into the history as "displayed", but in a
+    /// restore the first tab is replaced by the tab at `active_index` **without ever appearing on
+    /// screen**. If it were left as is, the first time the active tab is closed right after
+    /// startup, "the tab that was active just before" ([`CloseTabFocus::Recent`]) would point to
+    /// **the first tab that was never displayed in this session** — the more tabs there are, the
+    /// more it looks like a jump to a position that is neither adjacent nor at the end.
     ///
-    /// 畳んだあとは履歴が 1 件になるので、そこで閉じると `Recent` は
-    /// [`CloseTabFocus::Right`] の規則へ倒れる（履歴に残るタブが無いため）。
+    /// After collapsing, the history has 1 entry, so closing then makes `Recent` fall back to the
+    /// rule of [`CloseTabFocus::Right`] (no tab remains in the history).
     ///
     /// [`CloseTabFocus::Recent`]: crate::domain::config::CloseTabFocus::Recent
     /// [`CloseTabFocus::Right`]: crate::domain::config::CloseTabFocus::Right
@@ -241,22 +255,24 @@ impl Pane {
         self.activation_history.push(active);
     }
 
-    /// 活性化履歴の末尾へ `view_id` を移す（重複させない）。
+    /// Moves `view_id` to the end of the activation history (without duplicating it).
     fn note_activation(&mut self, view_id: ViewId) {
         self.activation_history.retain(|&id| id != view_id);
         self.activation_history.push(view_id);
     }
 
-    /// 活性化履歴を**新しい順**で返す（先頭が現在のアクティブタブ）。
+    /// Returns the activation history in **most-recent-first order** (the first is the current
+    /// active tab).
     ///
-    /// 読み手は 2 用途 3 か所:
+    /// Readers: 2 uses in 3 places:
     ///
-    /// - タブを閉じたあとの落とし先
-    ///   [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent)（#1992）。
-    ///   帯のクリックで 1 枚を閉じる `PaneLifecycleController::close_tab` と、それ以外の
-    ///   全経路（コマンド / キー・帯メニューの一括クローズ・#1991 の自動クローズ）が合流する
-    ///   `tab_ops::close_tabs` の 2 経路が、この列を `tab_ops::next_active_after_close` へ渡す。
-    /// - タブ一覧ポップアップ（`window_state::tab_list`、#1392）の「最終アクティブ順」。
+    /// - The landing after a tab is closed,
+    ///   [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent) (#1992). Two
+    ///   routes pass this sequence to `tab_ops::next_active_after_close`:
+    ///   `PaneLifecycleController::close_tab`, which closes one tab by a click on the tab bar, and
+    ///   `tab_ops::close_tabs`, where all the other routes (the command / key, the bulk close of
+    ///   the tab bar's context menu, the automatic close of #1991) merge.
+    /// - The "last active order" of the tab list popup (`window_state::tab_list`, #1392).
     pub fn activation_history_recent_first(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.activation_history.iter().rev().copied()
     }
@@ -277,12 +293,14 @@ impl Pane {
         self.active_tab().navigator.get_current_fs()
     }
 
-    /// 選択中アイテムの (path, 表示名) ペアを返す。表示名は `FileItem.name` で、
-    /// パス由来の `file_name()` ではないため、Google Drive の `gdrive://{id}` のように
-    /// パスと表示名が一致しない FS でも実名を保持できる。
+    /// Returns the (path, display name) pairs of the selected items. The display name is
+    /// `FileItem.name` and not a `file_name()` derived from the path, so the real name is kept
+    /// even on an FS where the path and the display name differ, like `gdrive://{id}` of Google
+    /// Drive.
     ///
-    /// 対象の規則（`..` の除外を含む）は [`get_selected_file_items`](Self::get_selected_file_items)
-    /// と同一——同じ関数から導く。
+    /// The rule for the target (including the exclusion of `..`) is the same as
+    /// [`get_selected_file_items`](Self::get_selected_file_items) — it is derived from the same
+    /// function.
     pub fn get_selected_items(&self) -> Vec<(PathBuf, String)> {
         self.get_selected_file_items()
             .into_iter()
@@ -297,24 +315,27 @@ impl Pane {
             .collect()
     }
 
-    /// 選択中アイテムの完全な [`FileItem`] を返す（#939）。属性・更新日時を含むため、属性/
-    /// タイムスタンプ一括変更の対象収集と旧値捕捉に使う。選択が無いときはフォーカス行 1 件へ
-    /// フォールバックする。
+    /// Returns the complete [`FileItem`]s of the selected items (#939). They include attributes
+    /// and modified time, so they are used to collect the targets of the bulk change of
+    /// attributes / timestamps and to capture the old values. When nothing is selected, it falls
+    /// back to the one focused row.
     ///
-    /// **`..`（[`FileType::ParentDir`](crate::domain::FileType::ParentDir)）は返さない**（#1274）。
-    /// `..` の `FileItem` は **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）
-    /// なので、通した先の操作はカレントではなく親フォルダーを対象にしてしまう（圧縮は親配下を
-    /// まるごと書庫にし、改名ダイアログは親フォルダーの名前を変える）。チェックでは `..` を
-    /// 選べないが、上のフォールバックが `..` にフォーカスのある状態を拾うため、ここで落とす。
+    /// **It does not return `..`
+    /// ([`FileType::ParentDir`](crate::domain::FileType::ParentDir))** (#1274). The `FileItem` of
+    /// `..` has **the parent folder itself as its path** (synthesized in
+    /// `local_filesystem/query.rs`), so an operation it is passed to would target the parent
+    /// folder rather than the current one (compress would make the whole parent an archive, and
+    /// the rename dialog would rename the parent folder). `..` cannot be chosen by checking, but
+    /// the fallback above picks up a state where `..` has the focus, so it is dropped here.
     ///
-    /// **落とすのは中央のここ 1 か所**。ガードを入口ごとに置いていた頃は、入口を足すたびに
-    /// 取りこぼしが再発した（削除 #862 / 複製 #1103 / プロパティ #1113 / 一括リネーム #935 は
-    /// 個別に手当てされ、圧縮と改名ダイアログが漏れていた ＝ #1274）。`..` を対象にしたい
-    /// 呼び出しは無い——「開く」「上へ」はここではなく `NavigationController::get_focused_item`
-    /// を見るので影響しない。
+    /// **It is dropped in this one central place.** When a guard was placed at each entry point,
+    /// the miss recurred every time an entry point was added (delete #862 / duplicate #1103 /
+    /// properties #1113 / batch rename #935 were handled individually, and compress and the
+    /// rename dialog were left out = #1274). No caller wants `..` as a target — "open" and "up"
+    /// look at `NavigationController::get_focused_item`, not here, so they are unaffected.
     pub fn get_selected_file_items(&self) -> Vec<crate::domain::FileItem> {
-        // `..` を落とす**前**に空かどうかを見る（`..` だけがマークされた状態でカーソル行へ
-        // フォールバックすると、従来は空だった結果が変わる）。
+        // Check for emptiness **before** dropping `..` (if only `..` is marked and it falls back
+        // to the cursor row, a result that used to be empty would change).
         let mut items = self.marked_rows_including_parent_dir();
         if items.is_empty()
             && let Some(lv) = &self.active_tab().list_view
@@ -327,10 +348,12 @@ impl Pane {
         items
     }
 
-    /// [`get_selected_file_items`](Self::get_selected_file_items) と**同じ選び方・同じ順**で、各項目に
-    /// 一覧モデルの走査済みメタデータ（#2578）を添えて返す。値は一覧モデルの `metadata_at`
-    /// から複製する。取れない（モデル無し・値を持たないモデル）ときは `Unscanned`。
-    /// タグ自動付与ルールとユーザーコマンドの `when` が、選択項目のメタデータ条件を評価するのに使う。
+    /// Returns each item with the scanned metadata (#2578) of the list model attached, selected
+    /// in **the same way and the same order** as
+    /// [`get_selected_file_items`](Self::get_selected_file_items). The value is cloned from
+    /// `metadata_at` of the list model. When it cannot be obtained (no model, or a model that
+    /// holds no value), it is `Unscanned`. The tag auto-assignment rules and the `when` of user
+    /// commands use it to evaluate the metadata conditions of the selected items.
     pub fn get_selected_file_items_with_metadata(
         &self,
     ) -> Vec<(
@@ -353,8 +376,9 @@ impl Pane {
         rows
     }
 
-    /// [`get_marked_file_items`](Self::get_marked_file_items) に走査済みメタデータ（#2578）を添えた
-    /// 版。詳細タブのタグが、マーク全部の値を引くのに使う。
+    /// The version of [`get_marked_file_items`](Self::get_marked_file_items) with the scanned
+    /// metadata (#2578) attached. The tags of the Details tab use it to look up the values of all
+    /// marks.
     pub fn get_marked_file_items_with_metadata(
         &self,
     ) -> Vec<(
@@ -366,11 +390,12 @@ impl Pane {
         rows
     }
 
-    /// マーク（チェック）済みの [`FileItem`] だけを一覧の順に返す。**カーソル行へのフォールバックを
-    /// しない**版の [`get_selected_file_items`](Self::get_selected_file_items)（`..` は同じく除く）。
+    /// Returns only the marked (checked) [`FileItem`]s in list order. The version of
+    /// [`get_selected_file_items`](Self::get_selected_file_items) that **does not fall back to the
+    /// cursor row** (`..` is likewise excluded).
     ///
-    /// 差分の対象選定（#1382）は「マーク 0 件」と「カーソルだけ」を区別する必要がある
-    /// （マーク 1 件と逆ペインのカーソルの組み合わせを許すため）。
+    /// The target selection of the diff (#1382) has to distinguish "0 marks" from "only the
+    /// cursor" (to allow the combination of 1 mark and the cursor of the opposite pane).
     ///
     /// [`FileItem`]: crate::domain::FileItem
     pub fn get_marked_file_items(&self) -> Vec<crate::domain::FileItem> {
@@ -379,8 +404,10 @@ impl Pane {
         items
     }
 
-    /// [`marked_rows_including_parent_dir`](Self::marked_rows_including_parent_dir) と同じ走査で、
-    /// 各行に一覧モデルの走査済みメタデータ（取れなければ `Unscanned`）を添える（#2578）。
+    /// In the same walk as
+    /// [`marked_rows_including_parent_dir`](Self::marked_rows_including_parent_dir), attaches to
+    /// each row the scanned metadata of the list model (`Unscanned` if it cannot be obtained)
+    /// (#2578).
     fn marked_rows_with_metadata_including_parent_dir(
         &self,
     ) -> Vec<(
@@ -403,7 +430,8 @@ impl Pane {
         rows
     }
 
-    /// マーク済みの行を一覧の順に返す（`..` を落とさない）。上の 2 つの共通の走査。
+    /// Returns the marked rows in list order (without dropping `..`). The walk shared by the two
+    /// above.
     fn marked_rows_including_parent_dir(&self) -> Vec<crate::domain::FileItem> {
         let mut items = Vec::new();
         if let Some(lv) = &self.active_tab().list_view {
@@ -419,11 +447,12 @@ impl Pane {
         items
     }
 
-    /// 一覧に表示されているフォルダーを一覧の順に返す（`..` は含めない）。
+    /// Returns the folders displayed in the list, in list order (`..` is not included).
     ///
-    /// 自動仕分け（#1368）が仕分け先の候補を採るのに使う。**表示行だけ**を見る——即時フィルター
-    /// などで隠れているフォルダーは候補にならない（画面に無い場所へ黙って運ばない）。読むのは
-    /// 一覧が既に持っている行だけで、FS には触れない。
+    /// The auto-sorting (#1368) uses it to take the candidates of the sorting destination. It
+    /// looks at **the displayed rows only** — folders hidden by the instant filter and the like
+    /// do not become candidates (nothing is silently carried to a place that is not on screen).
+    /// It reads only the rows the list already holds and does not touch the FS.
     pub fn listed_folders(&self) -> Vec<crate::domain::FileItem> {
         let Some(lv) = &self.active_tab().list_view else {
             return Vec::new();
@@ -434,26 +463,30 @@ impl Pane {
             .collect()
     }
 
-    /// 操作対象が**ちょうど 1 件のフォルダー**のとき、その [`FileItem`] を返す（#1501）。
+    /// When the operation target is **exactly one folder**, returns its [`FileItem`] (#1501).
     ///
     /// [`FileItem`]: crate::domain::FileItem
     ///
-    /// 対象の決め方は [`Self::get_selected_file_items`] と同じ規則
-    /// （チェック集合が空ならフォーカス行へフォールバックし、`..` は対象にしない）だが、
-    /// **全行を走査しない**。「対象がちょうど 1 件のフォルダーか」は選択が動くたびに組み直す
-    /// `CommandContext`（#1266 のホットパス）が問い合わせるため、10 万件の一覧で
-    /// `get_selected_file_items` を通すと打鍵 1 回ごとに全行ぶんの `FileItem` 複製が走る。
+    /// The target is decided by the same rule as [`Self::get_selected_file_items`] (if the
+    /// checked set is empty it falls back to the focused row, and `..` is not a target), but it
+    /// **does not scan all rows**. "Is the target exactly one folder?" is queried by
+    /// `CommandContext`, which is rebuilt every time the selection moves (the hot path of #1266),
+    /// so going through `get_selected_file_items` on a list of 100,000 items would run a clone of
+    /// a `FileItem` for every row on each keystroke.
     ///
-    /// **判定と実行はこの 1 か所を共有する。** 淡色表示（`needs_paste_into_folder`）と実行
-    /// （`FileOperationController::handle_paste_into_folder`）で別々に数えると、片方だけ規則が
-    /// 変わったときに「押せるのに何も起きない」／「実行できるのに押せない」ができる（#1753 の型）。
+    /// **The decision and the execution share this one place.** If the dimming
+    /// (`needs_paste_into_folder`) and the execution
+    /// (`FileOperationController::handle_paste_into_folder`) counted separately, then when only
+    /// one side's rule changed, "it can be pressed but nothing happens" / "it could run but cannot
+    /// be pressed" would arise (the pattern of #1753).
     ///
-    /// `..` を除くのは種別で見る——`ParentDir` は `Directory` ではないので、フォーカスが `..` に
-    /// あるだけの状態は自然に `None` になる（`get_selected_file_items` の `retain` と同じ結果）。
+    /// `..` is excluded by kind — `ParentDir` is not `Directory`, so a state where the focus is
+    /// merely on `..` naturally gives `None` (the same result as the `retain` of
+    /// `get_selected_file_items`).
     pub fn single_selected_folder(&self) -> Option<crate::domain::FileItem> {
         let lv = self.active_tab().list_view.as_ref()?;
         let index = if lv.has_any_checked() {
-            // チェックが 2 件以上なら宛先が 1 つに定まらない（`None`）。
+            // With 2 or more checks the destination is not fixed to one (`None`).
             lv.single_checked_index()?
         } else {
             usize::try_from(lv.get_focused_item_index()?).ok()?
@@ -473,7 +506,8 @@ impl Pane {
         if self.tab_control.is_none() {
             return;
         }
-        // 見出しは先に組む（`tab_caption` は `&self` を借りるので、帯を可変で借りる前に）。
+        // Build the headings first (`tab_caption` borrows `&self`, so do it before borrowing the
+        // tab bar mutably).
         let rows: Vec<_> = self
             .tabs
             .iter()
@@ -490,9 +524,10 @@ impl Pane {
         if let Some(tc) = self.tab_control.as_mut() {
             for (i, (icon, caption, color, locked)) in rows.into_iter().enumerate() {
                 tc.insert_tab(i, &caption, Some(icon));
-                // `insert_tab` は常に未ロックで挿す。帯を後から付ける起動時の経路
-                // （`main_window_initializer` / 2 ペイン化）では、復元済みのロック（#1395）を
-                // 渡せるのはここしか無い。同じ理由で色分け（#1437）もここでしか届かない。
+                // `insert_tab` always inserts unlocked. On the startup route that attaches the tab
+                // bar later (`main_window_initializer` / switching to 2 panes), this is the only
+                // place that can pass the restored lock (#1395). For the same reason, the coloring
+                // (#1437) also reaches the tab bar only here.
                 tc.set_tab_locked(i, locked);
                 tc.set_tab_color(i, color);
             }
@@ -500,16 +535,18 @@ impl Pane {
         }
     }
 
-    /// タブの帯へ表示する名前（#1437）。カスタム名（`TabDecorationManager`）があればそれを
-    /// （疑わしい制御文字を無害化した上で）、無ければフォルダー名を返す。
+    /// The name to show in the tab bar (#1437). Returns the custom name (`TabDecorationManager`)
+    /// if there is one (after neutralizing suspicious control characters), otherwise the folder
+    /// name.
     pub fn tab_caption(&self, tab: &Tab) -> String {
         self.custom_caption(tab.navigator.get_current_path())
             .unwrap_or_else(|| tab.get_name())
     }
 
-    /// 場所 `path` に付いているカスタム名（#1437）を、疑わしい制御文字を無害化して返す。
-    /// 未登録なら `None`。開いているタブ（[`tab_caption`](Self::tab_caption)）と、タブ一覧の
-    /// 「閉じたタブ」の行（#2301）が同じ規則で引くための共通部分。
+    /// Returns the custom name attached to location `path` (#1437), with suspicious control
+    /// characters neutralized. `None` if unregistered. The part shared so that an open tab
+    /// ([`tab_caption`](Self::tab_caption)) and the "closed tab" rows of the tab list (#2301)
+    /// look it up by the same rule.
     pub fn custom_caption(&self, path: &VirtualPath) -> Option<String> {
         self.tab_decorations
             .get(&path.to_canonical_url())
@@ -517,20 +554,21 @@ impl Pane {
             .map(|label| crate::domain::suspicious_name::display_safe(&label).into_owned())
     }
 
-    /// タブの色分け（#1437）。`TabDecorationManager` に登録が無ければ `None`。
+    /// The tab coloring (#1437). `None` if nothing is registered in `TabDecorationManager`.
     fn tab_color(&self, tab: &Tab) -> Option<TagColor> {
         let key = tab.navigator.get_current_path().to_canonical_url();
         self.tab_decorations.get(&key).and_then(|d| d.color)
     }
 
-    /// パス `key`（正規 URL）の装飾（色・カスタム名, #1437）が変わったとき、そのパスを
-    /// **今開いている**タブだけへ反映する。
+    /// When the decoration (color, custom name, #1437) of path `key` (canonical URL) changes,
+    /// reflects it only to the tabs that **currently have** that path open.
     ///
-    /// `text_changed` が真のときだけキャプション文字列を書き直す（色だけの変更で毎回
-    /// [`tab_caption`](Self::tab_caption) を組んで `set_item_text` を呼ぶ必要は無い）。
-    /// キーが違うタブには触らない — 帯の見出しを [`get_display_name`] 相当（FS 問い合わせ）で
-    /// 作り直す形にすると、到達不能な NAS を開いている無関係なタブで UI が固まる
-    /// （[`relabel_tab_for_locale`](Self::relabel_tab_for_locale) の doc と同じ理由）。
+    /// Only when `text_changed` is true is the caption string rewritten (there is no need to
+    /// build [`tab_caption`](Self::tab_caption) and call `set_item_text` every time for a
+    /// color-only change). Tabs with a different key are not touched — if the tab bar heading were
+    /// rebuilt in a way equivalent to [`get_display_name`] (an FS query), the UI would freeze on
+    /// an unrelated tab that has an unreachable NAS open (the same reason as the doc of
+    /// [`relabel_tab_for_locale`](Self::relabel_tab_for_locale)).
     pub fn apply_decoration(&mut self, key: &str, text_changed: bool) {
         for i in 0..self.tabs.len() {
             if !same_location(
@@ -554,13 +592,14 @@ impl Pane {
         }
     }
 
-    /// 各タブの「読み込み中」表示をバーへ反映する（#679）。
+    /// Reflects the "loading" display of each tab to the bar (#679).
     ///
-    /// 出どころは [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing)。
-    /// **列挙ジョブを投入した後と、完了で落とした後に呼ぶ。**全タブを毎回押し込むのは、
-    /// 変化した 1 枚だけを渡す形にすると呼び出し側が index を持ち回る必要があり、タブの
-    /// 増減・並べ替え（#901）と食い違う余地ができるため。バー側は値が変わったときだけ
-    /// 再描画するので、空振りは安い。
+    /// The source is
+    /// [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing).
+    /// **Call it after submitting a listing job and after dropping the flag on completion.** All
+    /// tabs are pushed every time because passing only the one that changed would make the caller
+    /// carry indices around, which leaves room for a mismatch with tabs being added, removed or
+    /// reordered (#901). The bar redraws only when a value changes, so a no-op call is cheap.
     pub fn sync_tab_loading(&mut self) {
         if let Some(tc) = self.tab_control.as_mut() {
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -569,17 +608,20 @@ impl Pane {
         }
     }
 
-    /// 各タブのロック表示（#1395）を帯へ反映する。
+    /// Reflects the lock display (#1395) of each tab to the tab bar.
     ///
-    /// 出どころは [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs) の
-    /// `locked`。[`sync_tab_loading`](Self::sync_tab_loading) と同じ理由で全タブを毎回押し込む
-    /// （変化した 1 枚だけを渡す形は index を持ち回る必要があり、増減・並べ替えと食い違う余地が
-    /// できる）。バー側は値が変わったときだけ再描画するので空振りは安い。
+    /// The source is `locked` of
+    /// [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs). For the same
+    /// reason as [`sync_tab_loading`](Self::sync_tab_loading), all tabs are pushed every time
+    /// (passing only the one that changed would require carrying indices around, which leaves
+    /// room for a mismatch with additions, removals and reordering). The bar redraws only when a
+    /// value changes, so a no-op call is cheap.
     ///
-    /// 呼ぶのはロックの書き込み口（`tab_ops::set_tab_locked`）。起動時の復元は帯がまだ無い
-    /// うちにタブを作るので、ここではなく帯を付けたときの [`sync_tabs`](Self::sync_tabs) が
-    /// 属性ごと押し込む。新規タブは常に未ロックで作られ、タブバー側の初期値も未ロックなので、
-    /// 通常の `add_tab`/`add_tab_at` はこれを呼ばなくても一致している。
+    /// The caller is the write entry of the lock (`tab_ops::set_tab_locked`). The restore at
+    /// startup creates the tabs while there is no tab bar yet, so [`sync_tabs`](Self::sync_tabs),
+    /// when the tab bar is attached, pushes the attributes in rather than this. A new tab is always
+    /// created unlocked and the initial value on the tab bar side is also unlocked, so the
+    /// ordinary `add_tab`/`add_tab_at` agree without calling this.
     pub fn sync_tab_locks(&mut self) {
         if let Some(tc) = self.tab_control.as_mut() {
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -588,12 +630,14 @@ impl Pane {
         }
     }
 
-    /// `index` のタブの見出し（名前とアイコン）を現在地から作り直す。**選択は動かさない**。
+    /// Rebuilds the heading (name and icon) of the tab at `index` from the current location. **It
+    /// does not move the selection.**
     ///
-    /// 通常は列挙完了時にアクティブタブぶんだけ更新すれば足りるが、無効化された接続を開いて
-    /// いた**背面タブをその場でホームへ据え直す**経路（#1593）では、列挙を伴わないまま見出し
-    /// だけが古い接続先を指したままになる。選択を動かさないのは、この経路が背面タブを触るため
-    /// （`set_current_sel` するとタブが切り替わってしまう）。
+    /// Normally it is enough to update only the active tab when a listing completes, but on the
+    /// route that **resets a background tab that had an invalidated connection open to Home on
+    /// the spot** (#1593), no listing is involved and the heading keeps pointing at the old
+    /// connection destination. The selection is not moved because this route touches a background
+    /// tab (calling `set_current_sel` would switch the tab).
     pub fn refresh_tab_label(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -608,21 +652,23 @@ impl Pane {
         }
     }
 
-    /// `index` のタブの見出しを**ロケール切替のために**載せ直す（#1675）。
+    /// Reloads the heading of the tab at `index` **for a locale switch** (#1675).
     ///
-    /// [`refresh_tab_label`](Self::refresh_tab_label) と違い、**セクション見出し（`home://` 等）を
-    /// 開いているタブだけ**を、アイコンに触らず文字列だけ書き換える。言語で変わるのはその
-    /// 見出しだけで、フォルダーのタブはフォルダー名なので変わらないため。
+    /// Unlike [`refresh_tab_label`](Self::refresh_tab_label), it rewrites only the string, without
+    /// touching the icon, and **only for tabs that have a section heading (`home://` etc.)
+    /// open**. What changes with the language is only that heading; a folder tab shows the folder
+    /// name and does not change.
     ///
-    /// 「変わらないものも一律に作り直す」形にしないのは値段のため——見出しの合成
-    /// （`Navigator::get_display_name`）は FS へ表示名を問い合わせ、アイコンは実パスへ
-    /// `SHGetFileInfoW` を投げる。どちらも UI スレッドで走るので、**切断ドライブや到達不能な
-    /// NAS のタブが 1 つ開いているだけで、言語を変えた瞬間にアプリが固まる**。
+    /// It is not made to rebuild everything uniformly "even what does not change" because of the
+    /// cost — composing the heading (`Navigator::get_display_name`) queries the FS for the
+    /// display name, and the icon calls `SHGetFileInfoW` on the real path. Both run on the UI
+    /// thread, so **with even one tab open on a disconnected drive or an unreachable NAS, the app
+    /// freezes the moment the language is changed**.
     pub fn relabel_tab_for_locale(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        // カスタム名（#1437）が付いているタブはロケールで変わらないので何もしない。
+        // A tab with a custom name (#1437) does not change with the locale, so do nothing.
         let key = tab.navigator.get_current_path().to_canonical_url();
         if self
             .tab_decorations
@@ -631,8 +677,8 @@ impl Pane {
         {
             return;
         }
-        // セクション見出し（`home://` 等）を開いているタブだけが対象。フォルダーのタブは
-        // 言語で変わらないので触らない。
+        // Only tabs that have a section heading (`home://` etc.) open are targeted. Folder tabs
+        // do not change with the language, so they are left alone.
         if crate::presentation::utils::section_display_name(tab.navigator.get_current_path())
             .is_none()
         {
@@ -652,27 +698,31 @@ impl Pane {
         }
     }
 
-    /// タブを**末尾へ**足す。
+    /// Adds a tab **to the end**.
     ///
-    /// **起動時のタブ復元（#1472）が使うのはこちら。** 挿入位置の設定（#1994）を通さないので、
-    /// 保存された並びがそのまま戻る——復元に「アクティブタブの隣」を掛けると前回の並びが
-    /// 壊れる。設定に従わせたい経路は [`add_tab_positioned`](Self::add_tab_positioned) を使う。
+    /// **The tab restore at startup (#1472) uses this one.** It does not go through the setting
+    /// for the insertion position (#1994), so the saved order comes back as it was — applying
+    /// "next to the active tab" to a restore would break the previous order. Routes that should
+    /// follow the setting use [`add_tab_positioned`](Self::add_tab_positioned).
     pub fn add_tab(&mut self, path: VirtualPath) -> usize {
         self.add_tab_at(path, self.tabs.len())
     }
 
-    /// タブを `index` へ挿す。範囲外の `index` は末尾へ丸める。返すのは**実際に入った位置**。
+    /// Inserts a tab at `index`. An out-of-range `index` is rounded to the end. It returns **the
+    /// position where it actually went in**.
     ///
-    /// **タブを作る経路はすべてここへ合流する**（[`add_tab`](Self::add_tab) も
-    /// [`add_tab_positioned`](Self::add_tab_positioned) もここへ委譲する）。帯への反映と
-    /// 番号の追随を 1 か所に持つためで、別々に書くと片方だけ
-    /// [`active_tab_index`](Self::active_tab_index) の繰り下がりを落とす。
+    /// **Every route that creates a tab merges here** (both [`add_tab`](Self::add_tab) and
+    /// [`add_tab_positioned`](Self::add_tab_positioned) delegate here). This is to keep the
+    /// reflection to the tab bar and the following of the number in one place; if written
+    /// separately, one of them would drop the shift of
+    /// [`active_tab_index`](Self::active_tab_index).
     ///
-    /// アクティブタブは **index ではなく位置関係で追随する**——挿し込みが表示中のタブより
-    /// 手前なら番号が 1 つ後ろへずれる。ここを飛ばすと、表示中の一覧はそのままなのに別の
-    /// タブが選択中として描かれる（[`move_tab`](Self::move_tab) と同じ形）。
-    /// 帯の選択（`selected_index`）は `TabControlOperation::insert_tab` が同じ規則で
-    /// ずらすので、ここから `set_current_sel` は呼ばない。
+    /// The active tab **follows by positional relationship, not by index** — if the insertion is
+    /// before the displayed tab, its number shifts back by 1. If this is skipped, the displayed
+    /// list stays as it is while a different tab is drawn as selected (the same form as
+    /// [`move_tab`](Self::move_tab)). The selection of the tab bar (`selected_index`) is shifted by
+    /// `TabControlOperation::insert_tab` by the same rule, so `set_current_sel` is not called from
+    /// here.
     pub fn add_tab_at(&mut self, path: VirtualPath, index: usize) -> usize {
         let new_tab = Tab::new(
             path,
@@ -692,8 +742,8 @@ impl Pane {
         );
         let new_index = index.min(self.tabs.len());
         self.tabs.insert(new_index, new_tab);
-        // 生まれたタブはまだアクティブではない（#1418 の背景タブがある）。履歴へは
-        // `set_active_tab_index` が実際に切り替わったときだけ載せる。
+        // The newborn tab is not active yet (there are the background tabs of #1418). It is put
+        // in the history only when `set_active_tab_index` actually switches.
         if new_index <= self.active_tab_index {
             self.active_tab_index += 1;
         }
@@ -710,20 +760,25 @@ impl Pane {
         new_index
     }
 
-    /// 設定（#1994）に従った位置へタブを挿す。**挿入位置の規則を持つ唯一の場所**で、
-    /// 前面で開く経路（`NavigationController::open_path_in_new_tab`）と背景タブ
-    /// （`tab_ops::open_path_in_background_tab`）が共有する。
+    /// Inserts a tab at the position following the setting (#1994). **The only place that holds
+    /// the rule for the insertion position**, shared by the route that opens in the foreground
+    /// (`NavigationController::open_path_in_new_tab`) and the background tab
+    /// (`tab_ops::open_path_in_background_tab`).
     ///
-    /// `anchor` は**そのタブから開いた**とみなす基準（「隣」はここの右隣）。ほとんどの経路は
-    /// アクティブタブだが、**タブの複製（#1993）は押されたタブ**を渡す——右クリックメニューは
-    /// 非アクティブなタブを押せるので、アクティブ基準にすると押した場所から離れて複製が生える。
-    /// 場所も履歴も表示状態も押したタブから採る #1993 の規約に、挿し先も揃える。
+    /// `anchor` is the base regarded as **"opened from that tab"** ("next" means its right
+    /// neighbor). Most routes pass the active tab, but **duplicating a tab (#1993) passes the tab
+    /// that was clicked** — the right-click menu can be pressed on an inactive tab, so with the
+    /// active tab as the base the duplicate would sprout away from where it was clicked. The
+    /// insertion destination is aligned with the convention of #1993, which takes the location,
+    /// history and display state from the clicked tab.
     ///
-    /// **連鎖（[`adjacent_insert_index`]）は入口で分けない。** `Adjacent` で挿した回は必ず
-    /// 「`anchor` から最後に開いたタブ」を更新する——読むときだけ連鎖を見て更新しない経路が
-    /// あると、その次に同じ `anchor` から開いたタブが**先に開いたタブより左**へ入り、
-    /// #1994 が消したはずの逆順がそのまま戻る（セルフレビュー high）。前面で開く経路は開いた
-    /// タブへ移るので、次回の `anchor` が連鎖の基準と一致せず自然にやり直しになる。
+    /// **The chain ([`adjacent_insert_index`]) is not split by entry point.** A time inserted with
+    /// `Adjacent` always updates "the tab last opened from `anchor`" — if any route only reads the
+    /// chain and does not update it, the tab opened next from the same `anchor` goes **to the left
+    /// of the previously opened tab**, and the reversed order that #1994 was meant to eliminate
+    /// comes right back (self-review high). A route that opens in the foreground moves to the
+    /// opened tab, so the next `anchor` does not match the base of the chain and the chain
+    /// naturally restarts.
     pub fn add_tab_positioned(
         &mut self,
         path: VirtualPath,
@@ -753,30 +808,34 @@ impl Pane {
         inserted
     }
 
-    /// `index` のタブを消す。最後の 1 枚は消さない（`false` を返す）。
+    /// Removes the tab at `index`. The last remaining tab is not removed (returns `false`).
     ///
-    /// # アクティブタブの扱い（#1992）
+    /// # Handling of the active tab (#1992)
     ///
-    /// ここが行うのは**範囲の丸め込みだけ**で、活性化履歴には何も書かない。落とし先を選ぶのは
-    /// 呼び出し側（`tab_ops::close_tabs` と `PaneLifecycleController::close_tab`）の責務で、
-    /// どちらも**削除の前に**落とし先を view_id で確定し、削除後に
-    /// [`set_active_tab_index`](Self::set_active_tab_index) で据える。
+    /// What this does is **only the clamping of the range**, and it writes nothing to the
+    /// activation history. Choosing the landing is the responsibility of the callers
+    /// (`tab_ops::close_tabs` and `PaneLifecycleController::close_tab`); both settle the landing
+    /// by view_id **before the removal** and set it with
+    /// [`set_active_tab_index`](Self::set_active_tab_index) after the removal.
     ///
-    /// 丸め込みで履歴を書かないのは、一括クローズが降順で 1 枚ずつ消すため——途中の丸め込みを
-    /// 履歴に載せると、**一度も表示していないタブ**が「直前にアクティブだったタブ」の先頭へ
-    /// 割り込む。
+    /// The history is not written by the clamping because the bulk close removes one tab at a
+    /// time in descending order — if an intermediate clamping were put in the history, **a tab
+    /// that was never displayed** would cut in at the head of "the tab that was active just
+    /// before".
     ///
-    /// **本番の呼び出しは
-    /// [`PaneManager::remove_tab`](crate::presentation::windows::window_state::pane_manager::PaneManager::remove_tab)
-    /// を通す**（閉じたタブ履歴 #1343 がそこで記録される）。ここを直接呼ぶ経路は記録されない。
+    /// **Production callers go through
+    /// [`PaneManager::remove_tab`](crate::presentation::windows::window_state::pane_manager::PaneManager::remove_tab)**
+    /// (the closed-tab history #1343 is recorded there). A route that calls this directly is not
+    /// recorded.
     pub fn remove_tab(&mut self, index: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;
         }
 
         let removed = self.tabs.remove(index);
-        // 消えたタブは履歴からも落とす（#1992）。残しておくと、同じ view_id が二度と
-        // 現れないぶん無害には見えるが、履歴がタブ数を超えて伸び続ける。
+        // Drop the removed tab from the history too (#1992). Leaving it looks harmless because the
+        // same view_id never appears again, but the history would keep growing beyond the number
+        // of tabs.
         self.activation_history.retain(|&id| id != removed.view_id);
         if let Some(tc) = self.tab_control.as_mut() {
             tc.delete_tab(index);
@@ -792,14 +851,17 @@ impl Pane {
         true
     }
 
-    /// タブを `from` から `to` へ移す（ドラッグ並べ替え, #901）。実際に動いたら `true`。
+    /// Moves a tab from `from` to `to` (drag reordering, #901). Returns `true` if it actually
+    /// moved.
     ///
-    /// `to` は **`from` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert`
-    /// と同じ規約）。タブバーが落とし先として渡してくる値がこれ。
+    /// `to` is the insertion position in **the sequence after `from` is removed** (the same
+    /// convention as `Vec::remove` followed by `Vec::insert`). It is the value the tab bar passes
+    /// as the drop destination.
     ///
-    /// アクティブタブは index ではなく**同一性で追随**する。並べ替えで
-    /// [`active_tab_index`](Self::active_tab_index) を据え置くと、表示中の一覧はそのままなのに
-    /// 別のタブが選択中として描かれ、以後の操作が食い違う。
+    /// The active tab **follows by identity**, not by index. If
+    /// [`active_tab_index`](Self::active_tab_index) were left in place on a reorder, the displayed
+    /// list would stay as it is while a different tab is drawn as selected, and later operations
+    /// would disagree.
     pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
         let len = self.tabs.len();
         if from >= len || to >= len || from == to {
@@ -807,8 +869,9 @@ impl Pane {
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
-        // 表示中のタブは変わらない（番号だけが動く）ので、活性化履歴は触らない——履歴は
-        // view_id で持っており、並べ替えで同一性は動かないため（#1992）。
+        // The displayed tab does not change (only the number moves), so the activation history is
+        // left alone — the history is held by view_id, and the identity does not move on a
+        // reorder (#1992).
         self.active_tab_index = follow_index(self.active_tab_index, from, to);
 
         if let Some(tc) = self.tab_control.as_mut() {
@@ -831,9 +894,10 @@ impl Pane {
         self.tabs.iter().map(Self::tab_path_string).collect()
     }
 
-    /// [`get_tab_paths`](Self::get_tab_paths) と同じ変換に、各タブの
-    /// [`TabAttributes`] を添えて返す（#1395）。保存側（`LayoutController::save_config` →
-    /// `compute_pane_save_fields`）がロックを path と対で扱うための入口。
+    /// Returns the same conversion as [`get_tab_paths`](Self::get_tab_paths) with the
+    /// [`TabAttributes`] of each tab attached (#1395). The entry for the saving side
+    /// (`LayoutController::save_config` → `compute_pane_save_fields`) to handle the lock paired
+    /// with the path.
     pub fn get_tab_paths_with_attrs(&self) -> Vec<(String, TabAttributes)> {
         self.tabs
             .iter()
@@ -870,9 +934,10 @@ mod tests {
         create_dummy_pane_with_fs().0
     }
 
-    /// [`create_dummy_pane`] と同じ Pane を、注入した FS ごと返す。`get_current_fs()` の
-    /// 解決先を**参照同一性**で突き合わせるために、ローカル FS とシェル FS を呼び出し側へ
-    /// 渡す（#894）。両者は別インスタンスなので、取り違えを `Arc::ptr_eq` で区別できる。
+    /// Returns the same Pane as [`create_dummy_pane`], together with the injected FSs. To match
+    /// the resolution target of `get_current_fs()` by **reference identity**, it hands the local
+    /// FS and the shell FS to the caller (#894). The two are separate instances, so a mix-up can
+    /// be told apart with `Arc::ptr_eq`.
     fn create_dummy_pane_with_fs() -> (Pane, Arc<dyn FileSystem>, Arc<dyn FileSystem>) {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -919,7 +984,7 @@ mod tests {
         );
     }
 
-    /// カスタム名（#1437）が付いているタブは、帯へフォルダー名ではなくその名前を書く。
+    /// A tab with a custom name (#1437) writes that name to the tab bar instead of the folder name.
     #[test]
     fn caption_prefers_decoration_label() {
         let pane = create_dummy_pane();
@@ -931,8 +996,9 @@ mod tests {
         assert_eq!(caption, "お気に入り");
     }
 
-    /// `sync_tabs` は色付きのタブへ `set_tab_color` を色つきで押し込む（#1437）。
-    /// 起動時は帯が後付けなので、ここでしか色が届かない（#1395 と同じ型）。
+    /// `sync_tabs` pushes `set_tab_color` with the color into a colored tab (#1437).
+    /// At startup the tab bar is attached later, so the color reaches it only here (the same
+    /// pattern as #1395).
     #[test]
     fn sync_tabs_pushes_decoration_color() {
         let mut pane = create_dummy_pane();
@@ -950,12 +1016,12 @@ mod tests {
             calls
                 .iter()
                 .any(|c: &String| c == &format!("set_tab_color(0, {:?})", Some(TagColor::Red))),
-            "色付きタブの set_tab_color が呼ばれていない: {calls:?}"
+            "set_tab_color was not called for the colored tab: {calls:?}"
         );
     }
 
-    /// `apply_decoration` は正規 URL が一致するタブだけへ触る。無関係なタブへ
-    /// `set_item_text` / `set_tab_color` が呼ばれれば落ちる。
+    /// `apply_decoration` touches only the tabs whose canonical URL matches. It fails if
+    /// `set_item_text` / `set_tab_color` is called on an unrelated tab.
     #[test]
     fn apply_decoration_touches_only_matching_tabs() {
         let mut pane = create_dummy_pane();
@@ -979,15 +1045,16 @@ mod tests {
             calls
                 .iter()
                 .any(|c: &String| c.starts_with("set_item_text(0")),
-            "一致したタブ(0)へ set_item_text が呼ばれていない: {calls:?}"
+            "set_item_text was not called on the matching tab (0): {calls:?}"
         );
         assert!(
             !calls.iter().any(|c: &String| c.contains("(1,")),
-            "無関係なタブ(1)へ呼ばれてはならない: {calls:?}"
+            "must not be called on the unrelated tab (1): {calls:?}"
         );
     }
 
-    /// `apply_decoration` はキーが大小違いの綴りでも同じ場所として一致させる（#2302）。
+    /// `apply_decoration` matches a key that differs only in letter case as the same location
+    /// (#2302).
     #[test]
     fn apply_decoration_matches_other_case() {
         let mut pane = create_dummy_pane();
@@ -1000,8 +1067,8 @@ mod tests {
         assert_eq!(pane.tab_color(&pane.tabs[0]), Some(TagColor::Red));
     }
 
-    /// `text_changed = false` なら `apply_decoration` はキャプションを書き直さない
-    /// （色だけの変更で毎回 `set_item_text` を呼ぶと安くならない）。
+    /// With `text_changed = false`, `apply_decoration` does not rewrite the caption (calling
+    /// `set_item_text` every time for a color-only change would not be cheap).
     #[test]
     fn apply_decoration_color_only_does_not_rewrite_text() {
         let mut pane = create_dummy_pane();
@@ -1021,17 +1088,18 @@ mod tests {
             !calls
                 .iter()
                 .any(|c: &String| c.starts_with("set_item_text")),
-            "text_changed=false では set_item_text を呼んではならない: {calls:?}"
+            "set_item_text must not be called with text_changed=false: {calls:?}"
         );
         assert!(
             calls
                 .iter()
                 .any(|c: &String| c == &format!("set_tab_color(0, {:?})", Some(TagColor::Green))),
-            "set_tab_color は呼ばれる必要がある: {calls:?}"
+            "set_tab_color must be called: {calls:?}"
         );
     }
 
-    /// カスタム名（#1437）が付いたセクションタブは、ロケール切替の載せ直しで書き換わらない。
+    /// A section tab with a custom name (#1437) is not rewritten by the reload for a locale
+    /// switch.
     #[test]
     fn locale_relabel_keeps_custom_label() {
         let mut pane = create_dummy_pane();
@@ -1054,11 +1122,11 @@ mod tests {
             !calls
                 .iter()
                 .any(|c: &String| c.starts_with(&format!("set_item_text({index}"))),
-            "カスタム名のあるタブはロケール載せ直しで書き換わってはならない: {calls:?}"
+            "a tab with a custom name must not be rewritten by the locale reload: {calls:?}"
         );
     }
 
-    /// 列挙中のタブだけがスピナー（#679）を立て、完了で落ちる。
+    /// Only a tab that is being listed raises the spinner (#679), and it drops on completion.
     #[test]
     fn sync_tab_loading_mirrors_in_flight_listing() {
         use crate::application::job_manager::JobId;
@@ -1070,19 +1138,19 @@ mod tests {
         pane.sync_tabs();
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
 
-        // 2 枚目だけ列挙中。
+        // Only the second tab is being listed.
         pane.tabs[1].in_flight_listing = Some(JobId::from_raw(1));
         pane.sync_tab_loading();
         assert_eq!(*loading.lock().unwrap(), vec![false, true]);
 
-        // 完了して in-flight が落ちればスピナーも消える。
+        // When it completes and in-flight drops, the spinner disappears too.
         pane.tabs[1].in_flight_listing = None;
         pane.sync_tab_loading();
         assert_eq!(*loading.lock().unwrap(), vec![false, false]);
     }
 
-    /// 読み込み中の印は index ではなく**タブ**に付く（#679）。並べ替え（#901）で
-    /// 追随しないと、止まっているタブが回り続ける。
+    /// The loading mark is attached to the **tab**, not to the index (#679). If it did not follow
+    /// a reorder (#901), a tab that has stopped would keep spinning.
     #[test]
     fn the_loading_mark_follows_the_tab_through_a_reorder() {
         use crate::application::job_manager::JobId;
@@ -1099,7 +1167,7 @@ mod tests {
         pane.sync_tab_loading();
         assert_eq!(*loading.lock().unwrap(), vec![false, false, true]);
 
-        // 末尾を先頭へ。バー側の印も一緒に動く。
+        // Move the last to the first. The mark on the bar side moves together.
         pane.move_tab(2, 0);
         assert_eq!(*loading.lock().unwrap(), vec![true, false, false]);
     }
@@ -1171,7 +1239,7 @@ mod tests {
         let mut pane = create_dummy_pane();
         let mock_lv = Box::new(MockListView::new());
 
-        // 単一ソース化 (#625): items はモデル経由で供給する。
+        // Single source (#625): supply the items through the model.
         use crate::application::item_model::FileItemModel;
         use crate::domain::{FileItem, FileType};
         use crate::presentation::components::specs::ListViewOperation;
@@ -1193,7 +1261,7 @@ mod tests {
                 0,
             ),
         ];
-        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        // set_model resets the selection state, so call it before setting the checks.
         mock_lv.set_model(Box::new(FileItemModel::new(items)));
         mock_lv.checked_indices.lock().unwrap().push(1); // Select item at index 1
 
@@ -1205,9 +1273,10 @@ mod tests {
         assert_eq!(paths[0], PathBuf::from("C:\\item2"));
     }
 
-    /// `..` を先頭に、通常ファイルを 1 件持つ一覧を据える（フォルダーを開いた直後の形）。
-    /// `..` の `FileItem` は実装（`local_filesystem/query.rs`）と同じく **path が親フォルダー
-    /// 自身**にする——ここを `..` という相対パスにすると、落とし損ねても無害に見えてしまう。
+    /// Sets up a list with `..` first and one plain file (the shape right after opening a
+    /// folder). The `FileItem` of `..` has **the parent folder itself as its path**, as in the
+    /// implementation (`local_filesystem/query.rs`) — if it were a relative path named `..`
+    /// here, a failure to drop it would look harmless.
     #[allow(clippy::type_complexity)]
     fn attach_parent_dir_listing(
         pane: &mut Pane,
@@ -1240,17 +1309,18 @@ mod tests {
                 0,
             ),
         ];
-        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        // set_model resets the selection state, so call it before setting the checks.
         mock_lv.set_model(Box::new(FileItemModel::new(items)));
         pane.active_tab_mut().list_view = Some(mock_lv);
         (focused, checked)
     }
 
-    /// `..` にフォーカスがあるだけ（チェック 0 件）のとき、操作対象は空になる（#1274）。
+    /// When the focus is merely on `..` (0 checks), the operation target is empty (#1274).
     ///
-    /// チェックが空のときのフォーカス行へのフォールバックがそのまま `..` を拾うと、その path は
-    /// **親フォルダー自身**なので、圧縮は親配下をまるごと書庫にし、改名ダイアログは親フォルダー
-    /// の名前を変えてしまう。3 アクセサすべてを見るのは、入口によってどれを使うかが違うため。
+    /// If the fallback to the focused row when the checks are empty picked up `..` as it is, its
+    /// path is **the parent folder itself**, so compress would make the whole parent an archive
+    /// and the rename dialog would rename the parent folder. All 3 accessors are checked because
+    /// which one is used differs by entry point.
     #[test]
     fn selection_excludes_the_parent_dir_entry_on_focus_fallback() {
         let mut pane = create_dummy_pane();
@@ -1259,12 +1329,12 @@ mod tests {
 
         assert!(
             pane.get_selected_file_items().is_empty(),
-            "`..` を操作対象にしてはならない"
+            "`..` must not be an operation target"
         );
         assert!(pane.get_selected_items().is_empty());
         assert!(pane.get_selected_paths().is_empty());
 
-        // 対照: 通常行にフォーカスがあればフォールバックはこれまでどおり効く。
+        // Control: if a plain row has the focus, the fallback works as before.
         *focused.lock().unwrap() = Some(1);
         assert_eq!(
             pane.get_selected_paths(),
@@ -1272,10 +1342,10 @@ mod tests {
         );
     }
 
-    /// ステータスバーの「N 個選択」（`selection_summary`）は操作の対象と同じ件数を数える（#2424）。
-    /// モックの要約がチェック集合の分岐を持たない（常にフォーカス行を数える）と、「マーク 1 件・
-    /// フォーカスは `..`」で 0 件になって落ちる。実ビュー側の規則は
-    /// `item_list_view::selection_ops::tests` が守る。
+    /// The status bar's "N selected" (`selection_summary`) counts the same number as the
+    /// operation targets (#2424). If the mock's summary had no branch for the checked set (always
+    /// counting the focused row), it would give 0 for "1 mark, focus on `..`" and fail. The rules
+    /// of the real view are guarded by `item_list_view::selection_ops::tests`.
     #[test]
     fn selection_summary_counts_the_same_items_as_the_operation_targets() {
         let mut pane = create_dummy_pane();
@@ -1284,52 +1354,53 @@ mod tests {
             pane.active_tab()
                 .list_view
                 .as_ref()
-                .expect("一覧が無い")
+                .expect("no list")
                 .selection_summary()
                 .count
         };
 
         for (focus, marks, expected) in [
-            (Some(1), vec![], 1),  // マーク無し → カーソル行
-            (Some(0), vec![], 0),  // マーク無し・カーソルが `..` → 数えない
-            (Some(0), vec![1], 1), // マーク 1 件 → カーソル（`..`）ではなくマーク
-            (Some(1), vec![0], 0), // `..` だけがマーク → フォールバックせず 0
+            (Some(1), vec![], 1),  // no marks → the cursor row
+            (Some(0), vec![], 0),  // no marks, cursor on `..` → not counted
+            (Some(0), vec![1], 1), // 1 mark → the mark, not the cursor (`..`)
+            (Some(1), vec![0], 0), // only `..` is marked → 0, no fallback
         ] {
             *focused.lock().unwrap() = focus;
             *checked.lock().unwrap() = marks.clone();
             assert_eq!(
                 pane.get_selected_file_items().len(),
                 expected,
-                "操作対象 focus={focus:?} marks={marks:?}"
+                "operation target focus={focus:?} marks={marks:?}"
             );
             assert_eq!(
                 summary_count(&pane),
                 expected,
-                "要約 focus={focus:?} marks={marks:?}"
+                "summary focus={focus:?} marks={marks:?}"
             );
         }
     }
 
-    /// チェック集合に `..` が混ざっても落とす（#1274）。
+    /// Even if `..` is mixed into the checked set, it is dropped (#1274).
     ///
-    /// 実ビューの `select_all` / `toggle_selection` は `..` を除外するが、除外の根拠を
-    /// 「チェックできないこと」に置くと、選択経路が増えたときに黙って通る。
+    /// The real view's `select_all` / `toggle_selection` exclude `..`, but if the ground for the
+    /// exclusion is "it cannot be checked", it would silently pass when selection routes are
+    /// added.
     #[test]
     fn selection_excludes_the_parent_dir_entry_even_when_checked() {
         let mut pane = create_dummy_pane();
         let (_focused, checked) = attach_parent_dir_listing(&mut pane);
-        // `MockListView` のチェック集合は表示 index の生の列。ここへ `..` を混ぜる。
+        // The checked set of `MockListView` is a raw sequence of display indices. Mix `..` in.
         *checked.lock().unwrap() = vec![0, 1];
 
         assert_eq!(
             pane.get_selected_paths(),
             vec![PathBuf::from("C:\\parent\\current\\item1")],
-            "`..` だけが落ち、通常の選択は残るべき"
+            "only `..` should be dropped and the ordinary selection should remain"
         );
     }
 
-    /// `..` を先頭に、フォルダー 2 件とファイル 1 件を持つ一覧を据える（#1501）。
-    /// index は `0=..` / `1=dirA` / `2=dirB` / `3=file.txt`。
+    /// Sets up a list with `..` first, 2 folders and 1 file (#1501).
+    /// The indices are `0=..` / `1=dirA` / `2=dirB` / `3=file.txt`.
     #[allow(clippy::type_complexity)]
     fn attach_folders_and_file_listing(
         pane: &mut Pane,
@@ -1378,38 +1449,40 @@ mod tests {
                 0,
             ),
         ];
-        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        // set_model resets the selection state, so call it before setting the checks.
         mock_lv.set_model(Box::new(FileItemModel::new(items)));
         pane.active_tab_mut().list_view = Some(mock_lv);
         (focused, checked)
     }
 
-    /// 「対象がちょうど 1 件のフォルダーか」は `get_selected_file_items` と**同じ規則**で答える
-    /// （#1501）。
+    /// "Is the target exactly one folder?" is answered by **the same rule** as
+    /// `get_selected_file_items` (#1501).
     ///
-    /// 走査を避けた別実装なので、規則がずれると淡色表示と実行で対象が食い違う。ここでは
-    /// 両者を同じ入力で突き合わせ、ずれたら落ちるようにしてある。
+    /// It is a separate implementation that avoids the scan, so if the rules drift, the dimming
+    /// and the execution would disagree on the target. Here the two are matched against the same
+    /// input so that a drift fails the test.
     #[test]
     fn a_single_selected_folder_follows_the_same_rule_as_the_selection() {
         let mut pane = create_dummy_pane();
         let (focused, checked) = attach_folders_and_file_listing(&mut pane);
 
         for (why, focus, checks, expected) in [
-            ("チェック 1 件がフォルダー", None, vec![1], Some("dirA")),
-            ("チェック 1 件がファイル", None, vec![3], None),
-            ("チェック 2 件", None, vec![1, 2], None),
+            ("1 check, a folder", None, vec![1], Some("dirA")),
+            ("1 check, a file", None, vec![3], None),
+            ("2 checks", None, vec![1, 2], None),
             (
-                "チェック 0 件・カーソルがフォルダー",
+                "0 checks, cursor on a folder",
                 Some(2),
                 vec![],
                 Some("dirB"),
             ),
-            ("チェック 0 件・カーソルがファイル", Some(3), vec![], None),
-            ("チェック 0 件・カーソルが `..`", Some(0), vec![], None),
-            ("チェック 0 件・カーソルも無い", None, vec![], None),
-            // チェックがあればカーソルは見ない（`get_selected_file_items` と同じ優先順）。
+            ("0 checks, cursor on a file", Some(3), vec![], None),
+            ("0 checks, cursor on `..`", Some(0), vec![], None),
+            ("0 checks, no cursor either", None, vec![], None),
+            // With checks, the cursor is not looked at (the same priority as
+            // `get_selected_file_items`).
             (
-                "チェック 1 件・カーソルは別行",
+                "1 check, cursor on another row",
                 Some(3),
                 vec![2],
                 Some("dirB"),
@@ -1422,20 +1495,28 @@ mod tests {
             assert_eq!(
                 got.as_ref().map(|i| i.name.as_str()),
                 expected,
-                "{why}: 想定と違うフォルダーを返している"
+                "{why}: returned a different folder than expected"
             );
 
-            // 対象の集め方そのものは中央の 1 か所（`get_selected_file_items`）が正典。
-            // こちらが「1 件のフォルダー」と答えるなら、あちらも同じ 1 件を返すはず。
+            // How the targets are collected is canonical in the one central place
+            // (`get_selected_file_items`). If this answers "one folder", that one should return
+            // the same one.
             let items = pane.get_selected_file_items();
             match got {
                 Some(folder) => {
-                    assert_eq!(items.len(), 1, "{why}: 中央の対象収集と件数が食い違う");
-                    assert_eq!(items[0].path, folder.path, "{why}: 対象そのものが食い違う");
+                    assert_eq!(
+                        items.len(),
+                        1,
+                        "{why}: count differs from the central collection"
+                    );
+                    assert_eq!(
+                        items[0].path, folder.path,
+                        "{why}: the target itself differs"
+                    );
                 }
                 None => assert!(
                     items.len() != 1 || items[0].file_type != crate::domain::FileType::Directory,
-                    "{why}: 中央の対象収集は 1 件のフォルダーを返しているのに `None` にしている"
+                    "{why}: the central collection returns one folder but this gave `None`"
                 ),
             }
         }
@@ -1498,17 +1579,18 @@ mod tests {
         assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
     }
 
-    /// モックのタブバーが見せている並びと選択（[`pane_with_three_tabs`] が返す覗き窓）。
+    /// The order and selection that the mock tab bar shows (a peephole returned by
+    /// [`pane_with_three_tabs`]).
     struct BarView {
         tabs: Arc<Mutex<Vec<String>>>,
         selected: Arc<Mutex<usize>>,
-        /// タブロック（#1395）の表示状態。
+        /// The display state of the tab lock (#1395).
         locked: Arc<Mutex<Vec<bool>>>,
     }
 
-    /// タブ 3 枚（`C:\` / `D:\` / `E:\`）にモックのタブバーを繋いだペイン。
+    /// A pane with 3 tabs (`C:\` / `D:\` / `E:\`) connected to a mock tab bar.
     fn pane_with_three_tabs() -> (Pane, BarView) {
-        let mut pane = create_dummy_pane(); // 初期タブは C:\
+        let mut pane = create_dummy_pane(); // the initial tab is C:\
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("E:\\")));
 
@@ -1516,8 +1598,9 @@ mod tests {
         let tabs = mock_tc.tabs.clone();
         let sel = mock_tc.current_sel.clone();
         let locked = mock_tc.locked.clone();
-        // バーの並びはモデルと 1:1。`sync_tabs` は経由しない（シェルからアイコンと表示名を
-        // 引くため、ここで見たい「並び」がドライブの表示名に左右されてしまう）。
+        // The order of the bar is 1:1 with the model. It does not go through `sync_tabs` (that
+        // fetches the icon and the display name from the shell, so the "order" we want to see
+        // here would depend on the display names of the drives).
         for (i, drive) in ["C", "D", "E"].iter().enumerate() {
             mock_tc.insert_tab(i, drive, None);
         }
@@ -1539,36 +1622,38 @@ mod tests {
             .collect()
     }
 
-    /// 掴んだタブ自身がアクティブなら、アクティブは移動先へ付いていく（#901）。
+    /// If the grabbed tab itself is active, the active tab goes along to the destination (#901).
     ///
-    /// `active_tab_index` を据え置くと、一覧の中身は動いていないのに別のタブが選択中として
-    /// 描かれる。受け入れ条件「並べ替え後もアクティブタブ・表示内容が維持される」はここ。
+    /// If `active_tab_index` were left in place, a different tab would be drawn as selected
+    /// although the content of the list has not moved. The acceptance criterion "the active tab
+    /// and the displayed content are maintained after a reorder" is here.
     #[test]
     fn test_move_tab_active_follows_the_dragged_tab() {
         let (mut pane, bar) = pane_with_three_tabs();
-        pane.switch_tab(0); // C:\ をアクティブに
+        pane.switch_tab(0); // make C:\ active
 
-        assert!(pane.move_tab(0, 2), "先頭タブを末尾へ");
+        assert!(pane.move_tab(0, 2), "first tab to the end");
 
         assert_eq!(tab_drives(&pane), vec!["D:\\", "E:\\", "C:\\"]);
         assert_eq!(pane.active_tab_index, 2);
         assert_eq!(
             pane.get_current_path().address_bar_path(),
             "C:\\",
-            "アクティブタブの中身は変わらない"
+            "the content of the active tab does not change"
         );
-        // バーの並びと選択もモデルと一致する。
+        // The order and selection of the bar also match the model.
         assert_eq!(*bar.tabs.lock().unwrap(), vec!["D", "E", "C"]);
         assert_eq!(*bar.selected.lock().unwrap(), 2);
     }
 
-    /// 掴んだタブに追い越された側がアクティブなら、アクティブ index はずれて追随する（#901）。
+    /// If the tab that was overtaken by the grabbed tab is active, the active index shifts and
+    /// follows (#901).
     #[test]
     fn test_move_tab_active_bystander_shifts() {
         let (mut pane, bar) = pane_with_three_tabs();
-        pane.switch_tab(1); // D:\ をアクティブに
+        pane.switch_tab(1); // make D:\ active
 
-        // 末尾 E:\ を先頭へ → [E, C, D]。D は 1 → 2 へずれる。
+        // Move the last E:\ to the first → [E, C, D]. D shifts from 1 to 2.
         assert!(pane.move_tab(2, 0));
 
         assert_eq!(tab_drives(&pane), vec!["E:\\", "C:\\", "D:\\"]);
@@ -1578,12 +1663,13 @@ mod tests {
         assert_eq!(*bar.selected.lock().unwrap(), 2);
     }
 
-    /// 起動時の復元（#1395）は帯を付ける前にタブへロックを載せる。帯を後から付けたときの
-    /// `sync_tabs` がそのロックを帯へ届けないと、錠が出ず × が押せそうに見えたまま、押すと
-    /// 「ロック中」で拒否される（`insert_tab` は常に未ロックで挿すため）。
+    /// The restore at startup (#1395) puts the lock on the tab before the tab bar is attached. If
+    /// `sync_tabs`, when the tab bar is attached later, does not deliver that lock to the tab bar,
+    /// no padlock appears and the × looks pressable, yet pressing it is rejected with "This tab is
+    /// locked and can't be closed." (because `insert_tab` always inserts unlocked).
     #[test]
     fn sync_tabs_pushes_restored_locks_to_the_bar() {
-        let mut pane = create_dummy_pane(); // 初期タブは C:\
+        let mut pane = create_dummy_pane(); // the initial tab is C:\
         pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
         pane.tabs[1].attrs.locked = true;
 
@@ -1595,58 +1681,63 @@ mod tests {
         assert_eq!(*locked.lock().unwrap(), vec![false, true]);
     }
 
-    /// 並べ替えでロック印（#1395）が別のタブへ移らない。`Tab::attrs`（モデル側）と
-    /// `TabItem.locked`（帯側、モックで観測）の両方が、移動後も同じタブへ付いていることを見る。
+    /// The lock mark (#1395) does not move to another tab on a reorder. It checks that both
+    /// `Tab::attrs` (the model side) and `TabItem.locked` (the tab bar side, observed through the
+    /// mock) stay attached to the same tab after the move.
     #[test]
     fn move_tab_carries_locked_flag() {
         let (mut pane, bar) = pane_with_three_tabs();
-        // D:\（index 1）をロックする。
+        // Lock D:\ (index 1).
         pane.tabs[1].attrs.locked = true;
         if let Some(tc) = pane.tab_control.as_mut() {
             tc.set_tab_locked(1, true);
         }
 
-        // 先頭 C:\ を末尾へ → [D, E, C]。ロックは D に付いたまま先頭(index 0)へ移る。
+        // Move the first C:\ to the end → [D, E, C]. The lock stays on D and moves to the
+        // first (index 0).
         assert!(pane.move_tab(0, 2));
 
         assert_eq!(tab_drives(&pane), vec!["D:\\", "E:\\", "C:\\"]);
-        assert!(pane.tabs[0].attrs.locked, "D:\\ のロックが残っていない");
-        assert!(!pane.tabs[1].attrs.locked, "E:\\ がロックされてしまった");
-        assert!(!pane.tabs[2].attrs.locked, "C:\\ がロックされてしまった");
+        assert!(pane.tabs[0].attrs.locked, "the lock of D:\\ did not remain");
+        assert!(!pane.tabs[1].attrs.locked, "E:\\ became locked");
+        assert!(!pane.tabs[2].attrs.locked, "C:\\ became locked");
         assert_eq!(*bar.locked.lock().unwrap(), vec![true, false, false]);
     }
 
-    /// 動かない指定は何もせず `false`（バーへも伝えない）。
+    /// A specification that does not move does nothing and returns `false` (the bar is not told
+    /// either).
     #[test]
     fn test_move_tab_rejects_no_op_and_out_of_range() {
         let (mut pane, bar) = pane_with_three_tabs();
         let before = tab_drives(&pane);
 
-        assert!(!pane.move_tab(1, 1), "同じ位置");
-        assert!(!pane.move_tab(3, 0), "存在しない移動元");
-        assert!(!pane.move_tab(0, 3), "存在しない移動先");
+        assert!(!pane.move_tab(1, 1), "same position");
+        assert!(!pane.move_tab(3, 0), "nonexistent source");
+        assert!(!pane.move_tab(0, 3), "nonexistent destination");
 
         assert_eq!(tab_drives(&pane), before);
         assert_eq!(*bar.tabs.lock().unwrap(), vec!["C", "D", "E"]);
         assert_eq!(pane.active_tab_index, 0);
     }
 
-    /// `get_current_fs()` は **アクティブタブの現在地に対応する FS** を返す。
+    /// `get_current_fs()` returns **the FS corresponding to the current location of the active
+    /// tab**.
     ///
-    /// 呼ぶだけの旧テスト（#894）では、常にローカル FS を返す退行も、非アクティブタブの
-    /// FS を返す退行も緑のままだった。参照同一性で「どの FS か」まで押さえる。
+    /// The old test (#894), which only called it, stayed green both for a regression that always
+    /// returns the local FS and for one that returns the FS of an inactive tab. It pins down
+    /// "which FS" by reference identity.
     #[test]
     fn test_get_current_fs_follows_active_tab() {
         let (mut pane, local_fs, shell_fs) = create_dummy_pane_with_fs();
 
-        // 初期タブは Physical `C:\` ＝ 注入したローカル FS そのもの（シェル FS ではない）。
+        // The initial tab is Physical `C:\` = the injected local FS itself (not the shell FS).
         assert!(
             Arc::ptr_eq(&pane.get_current_fs(), &local_fs),
-            "物理パスのタブではローカル FS が返る"
+            "the local FS is returned for a tab with a physical path"
         );
         assert!(!Arc::ptr_eq(&pane.get_current_fs(), &shell_fs));
 
-        // アーカイブ内を開くタブでは、ファクトリが作った別の FS になる（#1199）。
+        // A tab that opens inside an archive gets another FS made by the factory (#1199).
         pane.add_tab(VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\archive.zip"))),
             internal_path: PathBuf::new(),
@@ -1655,21 +1746,23 @@ mod tests {
         let archive_fs = pane.get_current_fs();
         assert!(
             !Arc::ptr_eq(&archive_fs, &local_fs),
-            "アーカイブのタブでローカル FS が返ってはいけない"
+            "the local FS must not be returned for an archive tab"
         );
 
-        // タブを戻せばローカル FS へ戻る ＝ アクティブタブに追従している。
+        // Switching the tab back returns to the local FS = it follows the active tab.
         pane.switch_tab(0);
         assert!(Arc::ptr_eq(&pane.get_current_fs(), &local_fs));
-        // 非アクティブになったタブの FS は保持されたまま（作り直されない）。
+        // The FS of a tab that became inactive is kept as it is (not recreated).
         pane.switch_tab(1);
         assert!(Arc::ptr_eq(&pane.get_current_fs(), &archive_fs));
     }
 
-    /// 活性化履歴は**切り替えたときだけ**伸び、同じタブを何度選んでも重複しない（#1992）。
+    /// The activation history grows **only when switching**, and choosing the same tab many times
+    /// does not duplicate it (#1992).
     ///
-    /// 「直前にアクティブだったタブ」はこの順だけで決まるので、順そのものを見る。
-    /// 期待は**新しい順**（`activation_history_recent_first`）で、先頭が現在のアクティブ。
+    /// "The tab that was active just before" is decided by this order alone, so the order itself
+    /// is checked. The expectation is in **most-recent-first order**
+    /// (`activation_history_recent_first`), with the current active tab first.
     #[test]
     fn the_activation_history_orders_tabs_by_when_they_were_last_shown() {
         let mut pane = create_dummy_pane();
@@ -1681,26 +1774,27 @@ mod tests {
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             vec![ids[0]],
-            "生まれただけのタブは履歴に載らない（#1418 の背景タブ）"
+            "a tab that was merely born is not in the history (the background tabs of #1418)"
         );
 
         pane.switch_tab(2);
         pane.switch_tab(1);
-        pane.switch_tab(1); // 同じタブをもう一度: 重複させない
+        pane.switch_tab(1); // the same tab once more: no duplicate
         pane.switch_tab(3);
 
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             vec![ids[3], ids[1], ids[2], ids[0]],
-            "新しい順に並ばない"
+            "not in most-recent-first order"
         );
     }
 
-    /// 起動時の復元は履歴を**アクティブタブ 1 件へ畳む**（#1992）。
+    /// The restore at startup **collapses the history to the one active tab** (#1992).
     ///
-    /// `Pane::new` は先頭タブを履歴に積むので、素の `set_active_tab_index` で据えると
-    /// 履歴が 2 件（`[先頭, 復元したアクティブ]`）になり、起動直後に閉じた 1 回目で
-    /// **一度も表示していない先頭タブ**へ落ちる。畳んだあとは `Recent` が既定の規則へ倒れる。
+    /// `Pane::new` pushes the first tab into the history, so setting with a plain
+    /// `set_active_tab_index` would make the history 2 entries (`[first, restored active]`), and
+    /// the first close right after startup would land on **the first tab that was never
+    /// displayed**. After collapsing, `Recent` falls back to the default rule.
     #[test]
     fn restoring_the_active_tab_collapses_the_history_to_that_tab() {
         let mut pane = create_dummy_pane();
@@ -1715,12 +1809,12 @@ mod tests {
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             vec![ids[2]],
-            "先頭タブ（画面に出ていない）が履歴に残っている"
+            "the first tab (not on screen) remains in the history"
         );
     }
 
-    /// 範囲外の index では履歴が動かない（#1992）。`set_active_tab_index` は
-    /// 「あるタブをアクティブにする」以外の副作用を持たない。
+    /// An out-of-range index does not move the history (#1992). `set_active_tab_index` has no
+    /// side effect other than "making a tab active".
     #[test]
     fn setting_an_out_of_range_active_index_changes_nothing() {
         let mut pane = create_dummy_pane();
@@ -1730,15 +1824,16 @@ mod tests {
 
         pane.set_active_tab_index(99);
 
-        assert_eq!(pane.active_tab_index(), 1, "アクティブが動いてはいけない");
+        assert_eq!(pane.active_tab_index(), 1, "the active tab must not move");
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             before,
-            "履歴も動いてはいけない"
+            "the history must not move either"
         );
     }
 
-    /// 閉じたタブは履歴から落ちる（#1992）。残すと履歴がタブ数を超えて伸び続ける。
+    /// A closed tab drops out of the history (#1992). If it were kept, the history would keep
+    /// growing beyond the number of tabs.
     #[test]
     fn removing_a_tab_drops_it_from_the_activation_history() {
         let mut pane = create_dummy_pane();
@@ -1754,12 +1849,12 @@ mod tests {
         assert_eq!(
             pane.activation_history_recent_first().collect::<Vec<_>>(),
             vec![ids[2], ids[0]],
-            "閉じたタブが履歴に残っている"
+            "the closed tab remains in the history"
         );
     }
 
-    /// 並べ替えでは履歴が動かない（#1992）。履歴は view_id で持っているので、番号が動いても
-    /// 「いつ表示したか」の順は変わらない。
+    /// A reorder does not move the history (#1992). The history is held by view_id, so even if
+    /// the numbers move, the order of "when it was displayed" does not change.
     #[test]
     fn reordering_tabs_leaves_the_activation_history_alone() {
         let mut pane = create_dummy_pane();
@@ -1779,15 +1874,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 新規タブの挿入位置（#1994）
+    // The insertion position of a new tab (#1994)
     // -----------------------------------------------------------------------
 
-    /// `D:\one` のような綴りから 1 枚ぶんのパスを作る。
+    /// Builds the path of one tab from a spelling like `D:\one`.
     fn vpath(name: &str) -> VirtualPath {
         VirtualPath::from_physical(PathBuf::from(name))
     }
 
-    /// タブの並びを場所で読む（`get_tab_paths` は書庫の畳み込みが入るので素で見る）。
+    /// Reads the order of the tabs by location (`get_tab_paths` involves the archive folding, so
+    /// look at the raw paths).
     fn tab_paths(pane: &Pane) -> Vec<VirtualPath> {
         pane.tabs
             .iter()
@@ -1795,13 +1891,13 @@ mod tests {
             .collect()
     }
 
-    /// 期待する並びを綴りから組む。
+    /// Builds the expected order from spellings.
     fn paths(names: &[&str]) -> Vec<VirtualPath> {
         names.iter().map(|n| vpath(n)).collect()
     }
 
-    /// `n` 枚のタブ（`C:\` ＋ `D:\1`..）を持ち、`active` を表示中にしたペイン。
-    /// 帯（モック）も繋いで、モデルと帯がずれたら分かるようにする。
+    /// A pane that has `n` tabs (`C:\` plus `D:\1`..) and shows `active`. The tab bar (a mock) is
+    /// connected too, so that a drift between the model and the tab bar is noticed.
     fn pane_with_tabs(extra: usize, active: usize) -> (Pane, Arc<Mutex<usize>>) {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
@@ -1815,29 +1911,39 @@ mod tests {
         (pane, current_sel)
     }
 
-    /// **`add_tab` は末尾へ足したまま。** 起動時のタブ復元がこれを使うので、挿入位置の設定
-    /// （#1994）が入っても意味が変わってはいけない。表示中のタブの番号も動かない。
+    /// **`add_tab` still appends at the end.** The tab restore at startup uses it, so its meaning
+    /// must not change when the setting for the insertion position (#1994) comes in. The number
+    /// of the displayed tab does not move either.
     #[test]
     fn add_tab_still_appends_at_the_end() {
         let (mut pane, current_sel) = pane_with_tabs(2, 1);
 
         let index = pane.add_tab(vpath(r"E:\new"));
 
-        assert_eq!(index, 3, "末尾へ入る");
+        assert_eq!(index, 3, "goes in at the end");
         assert_eq!(
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\1", r"D:\2", r"E:\new"]),
-            "並びは保存順のまま"
+            "the order stays as saved"
         );
-        assert_eq!(pane.active_tab_index(), 1, "表示中のタブは動かない");
-        assert_eq!(*current_sel.lock().unwrap(), 1, "帯の選択も動かない");
+        assert_eq!(
+            pane.active_tab_index(),
+            1,
+            "the displayed tab does not move"
+        );
+        assert_eq!(
+            *current_sel.lock().unwrap(),
+            1,
+            "the tab bar selection does not move either"
+        );
     }
 
-    /// 表示中のタブより**手前**へ挿すと、表示中のタブの番号が 1 つ後ろへずれる。
+    /// Inserting **before** the displayed tab shifts the number of the displayed tab back by 1.
     ///
-    /// 本番の 2 経路はどちらも `active + 1` 以降にしか挿さないので、この枝は
-    /// [`Pane::add_tab_at`] を直接呼ばないと通らない。追随を落とすと、見えている一覧は
-    /// そのままなのに別のタブが選択中として描かれる（`move_tab` と同じ形）。
+    /// Both production routes insert only at `active + 1` or later, so this branch is reached
+    /// only by calling [`Pane::add_tab_at`] directly. If the following is dropped, a different
+    /// tab is drawn as selected although the visible list stays as it is (the same form as
+    /// `move_tab`).
     #[test]
     fn add_tab_at_shifts_the_active_index_when_inserted_before_it() {
         let (mut pane, current_sel) = pane_with_tabs(3, 2);
@@ -1853,21 +1959,22 @@ mod tests {
         assert_eq!(
             pane.active_tab_index(),
             3,
-            "表示中のタブが 1 つ後ろへずれる"
+            "the displayed tab shifts back by 1"
         );
         assert_eq!(
             pane.active_tab().view_id,
             active_before,
-            "指しているタブ自体は変わらない"
+            "the tab pointed at does not change"
         );
         assert_eq!(
             *current_sel.lock().unwrap(),
             3,
-            "帯の選択も同じタブを指したまま（`insert_tab` が同じ規則でずらす）"
+            "the tab bar selection keeps pointing at the same tab (`insert_tab` shifts it by the \
+             same rule)"
         );
     }
 
-    /// 範囲外の index は末尾へ丸める。
+    /// An out-of-range index is rounded to the end.
     #[test]
     fn add_tab_at_clamps_an_out_of_range_index_to_the_end() {
         let (mut pane, _) = pane_with_tabs(1, 0);
@@ -1876,24 +1983,30 @@ mod tests {
         assert_eq!(tab_paths(&pane), paths(&[r"C:\", r"D:\1", r"E:\new"]));
     }
 
-    /// 連鎖が無ければ「アクティブタブの隣」＝ `active + 1`。
+    /// Without a chain, "next to the active tab" = `active + 1`.
     #[test]
     fn adjacent_insert_index_lands_next_to_the_active_tab_without_a_chain() {
         let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
         assert_eq!(adjacent_insert_index(&ids, 1, None), 2);
-        assert_eq!(adjacent_insert_index(&ids, 3, None), 4, "末尾でも溢れない");
+        assert_eq!(
+            adjacent_insert_index(&ids, 3, None),
+            4,
+            "does not overflow at the end"
+        );
     }
 
-    /// 連鎖の足場が生きているあいだは**直前に挿したタブの右**へ続ける（開いた順を保つ）。
+    /// While the scaffolding of the chain is alive, it continues **to the right of the tab
+    /// inserted most recently** (keeping the opening order).
     #[test]
     fn adjacent_insert_index_continues_the_chain_while_the_anchor_is_active() {
         let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
 
-        // アクティブ = ids[0] から連鎖を始め、直前に挿したのが ids[2]。
+        // The chain started from the active = ids[0], and the most recently inserted is ids[2].
         assert_eq!(adjacent_insert_index(&ids, 0, Some((ids[0], ids[2]))), 3);
     }
 
-    /// 別のタブへ移ってから開いたら連鎖をやり直す。続けると手元と無関係な場所にタブが生える。
+    /// If a tab is opened after moving to another tab, the chain restarts. Continuing would
+    /// make a tab sprout at a place unrelated to where the user is working.
     #[test]
     fn adjacent_insert_index_restarts_when_the_active_tab_changed() {
         let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
@@ -1901,7 +2014,7 @@ mod tests {
         assert_eq!(adjacent_insert_index(&ids, 1, Some((ids[0], ids[2]))), 2);
     }
 
-    /// 直前に挿したタブが閉じられていたら連鎖をやり直す。
+    /// If the tab inserted most recently has been closed, the chain restarts.
     #[test]
     fn adjacent_insert_index_restarts_when_the_last_tab_is_gone() {
         let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
@@ -1910,8 +2023,9 @@ mod tests {
         assert_eq!(adjacent_insert_index(&ids, 0, Some((ids[0], gone))), 1);
     }
 
-    /// 直前に挿したタブがアクティブタブより手前へ動かされていたら連鎖をやり直す（#901）。
-    /// そのまま続けると、新しいタブがアクティブタブより左に生える。
+    /// If the tab inserted most recently has been moved before the active tab, the chain
+    /// restarts (#901). Continuing as is would make the new tab sprout to the left of the active
+    /// tab.
     #[test]
     fn adjacent_insert_index_restarts_when_the_last_tab_moved_before_the_active_tab() {
         let ids: Vec<ViewId> = (1..=4).map(ViewId).collect();
@@ -1919,8 +2033,9 @@ mod tests {
         assert_eq!(adjacent_insert_index(&ids, 2, Some((ids[2], ids[0]))), 3);
     }
 
-    /// **連続して開いても開いた順に右へ並ぶ**（#1994 の本命）。毎回「アクティブの隣」へ挿す
-    /// 実装だと `[C:\, C, B, A]` と逆順になる。
+    /// **Even when opened in succession, they line up to the right in the opening order** (the
+    /// main point of #1994). An implementation that inserts "next to the active tab" every time
+    /// would give the reverse order `[C:\, C, B, A]`.
     #[test]
     fn consecutive_adjacent_inserts_keep_the_opening_order() {
         let (mut pane, current_sel) = pane_with_tabs(0, 0);
@@ -1932,13 +2047,17 @@ mod tests {
         assert_eq!(
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\C"]),
-            "開いた順に右へ並ぶ"
+            "they line up to the right in the opening order"
         );
-        assert_eq!(pane.active_tab_index(), 0, "背景タブは手元を動かさない");
+        assert_eq!(
+            pane.active_tab_index(),
+            0,
+            "a background tab does not move where the user is"
+        );
         assert_eq!(*current_sel.lock().unwrap(), 0);
     }
 
-    /// 連鎖の途中で別のタブへ移ったら、そこから新しい連鎖が始まる。
+    /// If the user moves to another tab in the middle of a chain, a new chain starts from there.
     #[test]
     fn switching_tabs_starts_a_new_adjacent_chain() {
         let (mut pane, _) = pane_with_tabs(1, 0);
@@ -1950,7 +2069,8 @@ mod tests {
             paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\1"])
         );
 
-        // 末尾の `D:\1` へ移ってから開く。前の連鎖（`D:\B` の右）へは続かない。
+        // Open after moving to the last `D:\1`. It does not continue the previous chain (to the
+        // right of `D:\B`).
         pane.switch_tab(3);
         pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, 3);
 
@@ -1960,41 +2080,46 @@ mod tests {
         );
     }
 
-    /// **入口が混ざっても、同じタブから開いたものは開いた順に右へ並ぶ**（セルフレビュー high）。
+    /// **Even when entry points are mixed, tabs opened from the same tab line up to the right in
+    /// the opening order** (self-review high).
     ///
-    /// 連鎖を「読むが更新しない」経路があると、ここで後から開いた `C` が先に開いた `B` の左へ
-    /// 入る——#1994 が消したはずの逆順が、背景と前面をまたいだときだけ戻ってくる。
+    /// If a route reads the chain but does not update it, `C`, opened later here, goes to the
+    /// left of `B`, opened earlier — the reversed order that #1994 was meant to eliminate comes
+    /// back only when background and foreground are mixed.
     #[test]
     fn a_live_chain_keeps_the_opening_order_across_entry_points() {
         let (mut pane, _) = pane_with_tabs(1, 0);
 
-        // 先頭タブから背景で 1 枚（例: 中クリック）。
+        // One in the background from the first tab (e.g. a middle click).
         pane.add_tab_positioned(vpath(r"D:\A"), NewTabPosition::Adjacent, 0);
-        // 同じ先頭タブから前面で 1 枚（例: 複製・`Ctrl+Insert`）。
+        // One in the foreground from the same first tab (e.g. duplicate, `Ctrl+Insert`).
         pane.add_tab_positioned(vpath(r"D:\B"), NewTabPosition::Adjacent, 0);
-        // また背景で 1 枚。
+        // One more in the background.
         pane.add_tab_positioned(vpath(r"D:\C"), NewTabPosition::Adjacent, 0);
 
         assert_eq!(
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\A", r"D:\B", r"D:\C", r"D:\1"]),
-            "前面で開いた 1 枚を挟んでも開いた順のまま"
+            "the opening order is kept even with a foreground tab in between"
         );
     }
 
-    /// 挿し先が**表示中のタブと同じ位置**になる回（`new_index == active_tab_index`）。
+    /// The case where the insertion destination is **the same position as the displayed tab**
+    /// (`new_index == active_tab_index`).
     ///
-    /// 本番では設定「隣」＋「アクティブの 1 つ手前のタブを右クリック複製」で踏む。
-    /// [`Pane::add_tab_at`] の追随条件が `<=` から `<` へ退化すると、`active_tab_index` が
-    /// **新しいタブ自身**を指し、呼び出し側（`open_path_in_new_tab`）が隠すつもりで
-    /// 掴む一覧が空の新タブになって旧一覧が可視のまま残る。帯だけは正しくずれるので、
-    /// モデルと帯が食い違う（セルフレビュー medium）。
+    /// In production it is hit by the setting "next" plus "right-click duplicate the tab one
+    /// before the active one". If the following condition of [`Pane::add_tab_at`] regresses from
+    /// `<=` to `<`, `active_tab_index` points to **the new tab itself**, the list that the caller
+    /// (`open_path_in_new_tab`) grabs in order to hide it becomes the empty new tab, and the old
+    /// list stays visible. Only the tab bar shifts correctly, so the model and the tab bar disagree
+    /// (self-review medium).
     #[test]
     fn inserting_exactly_at_the_active_index_shifts_it() {
         let (mut pane, current_sel) = pane_with_tabs(2, 2);
         let active_before = pane.active_tab().view_id;
 
-        // 表示中は 2 番目。基準はその 1 つ手前なので挿し先は 2＝表示中と同じ位置。
+        // The displayed one is the 2nd. The base is the one before it, so the destination is
+        // 2 = the same position as the displayed tab.
         let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 1);
 
         assert_eq!(index, 2);
@@ -2005,24 +2130,28 @@ mod tests {
         assert_eq!(
             pane.active_tab_index(),
             3,
-            "表示中のタブが 1 つ後ろへずれる"
+            "the displayed tab shifts back by 1"
         );
         assert_eq!(
             pane.active_tab().view_id,
             active_before,
-            "指しているタブ自体は変わらない（新しいタブを指してはいけない）"
+            "the tab pointed at does not change (it must not point at the new tab)"
         );
-        assert_eq!(*current_sel.lock().unwrap(), 3, "帯の選択も同じタブを指す");
+        assert_eq!(
+            *current_sel.lock().unwrap(),
+            3,
+            "the tab bar selection points at the same tab"
+        );
     }
 
-    /// 挿し先の基準は**渡された `anchor`** であって、表示中のタブではない（#1993 の複製）。
-    /// アクティブタブ基準に読み替えると、右クリックで押した非アクティブなタブの複製が
-    /// 押した場所から離れて生える。
+    /// The base of the insertion destination is **the `anchor` passed in**, not the displayed
+    /// tab (the duplicate of #1993). If it were read as based on the active tab, the duplicate of
+    /// an inactive tab that was right-clicked would sprout away from where it was clicked.
     #[test]
     fn the_anchor_decides_where_the_tab_lands_not_the_active_tab() {
         let (mut pane, _) = pane_with_tabs(3, 0);
 
-        // 表示中は先頭（0）だが、基準は 2 番目のタブ。
+        // The displayed one is the first (0), but the base is the 2nd tab.
         let index = pane.add_tab_positioned(vpath(r"E:\new"), NewTabPosition::Adjacent, 2);
 
         assert_eq!(index, 3);
@@ -2030,10 +2159,15 @@ mod tests {
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\1", r"D:\2", r"E:\new", r"D:\3"])
         );
-        assert_eq!(pane.active_tab_index(), 0, "表示中のタブは動かない");
+        assert_eq!(
+            pane.active_tab_index(),
+            0,
+            "the displayed tab does not move"
+        );
     }
 
-    /// 範囲外の `anchor` は末尾のタブへ丸める（呼び出し側が古い index を持っていても落ちない）。
+    /// An out-of-range `anchor` is rounded to the last tab (it does not crash even if the caller
+    /// holds a stale index).
     #[test]
     fn an_out_of_range_anchor_clamps_to_the_last_tab() {
         let (mut pane, _) = pane_with_tabs(1, 0);
@@ -2044,8 +2178,8 @@ mod tests {
         assert_eq!(tab_paths(&pane), paths(&[r"C:\", r"D:\1", r"E:\new"]));
     }
 
-    /// 既定（末尾）は連鎖が立っていても末尾へ足す。**設定を読まずに常に隣へ挿す実装との差**が
-    /// ここで出る。
+    /// The default (end) appends to the end even when a chain exists. **The difference from an
+    /// implementation that always inserts next to it without reading the setting** shows up here.
     #[test]
     fn end_placement_appends_even_when_a_chain_exists() {
         let (mut pane, _) = pane_with_tabs(2, 0);
@@ -2060,7 +2194,8 @@ mod tests {
         );
     }
 
-    /// `..` と 3 行の一覧を据え、カーソルを `cursor`、マークを `marked` にしたペインを作る。
+    /// Builds a pane with a list of `..` and 3 rows, with the cursor at `cursor` and the marks
+    /// at `marked`.
     fn pane_with_marks(cursor: i32, marked: &[i32]) -> Pane {
         use crate::domain::{FileItem, FileType};
         let mut pane = create_dummy_pane();
@@ -2091,9 +2226,9 @@ mod tests {
         pane
     }
 
-    /// マークが 0 件のとき `get_marked_file_items` はカーソル行へ落ちず空を返す（#1382）。
-    /// 差分の対象選定は「マーク 0 件」と「カーソルだけ」を区別する必要がある。対して
-    /// `get_selected_file_items` は従来どおりカーソル行へフォールバックする。
+    /// With 0 marks, `get_marked_file_items` returns empty without falling back to the cursor
+    /// row (#1382). The target selection of the diff has to distinguish "0 marks" from "only the
+    /// cursor". In contrast, `get_selected_file_items` falls back to the cursor row as before.
     #[test]
     fn marked_items_do_not_fall_back_to_cursor() {
         let pane = pane_with_marks(2, &[]);
@@ -2104,7 +2239,7 @@ mod tests {
         assert_eq!(selected[0].name, "b.txt");
     }
 
-    /// マークがあればその行だけを一覧の順に返し、`..` は含めない。
+    /// If there are marks, it returns only those rows in list order and does not include `..`.
     #[test]
     fn marked_items_are_the_marked_rows_without_parent_dir() {
         let pane = pane_with_marks(1, &[0, 3, 1]);

@@ -1,27 +1,32 @@
-//! パス編集でのリモートスキームの入力補助（#1493）の純粋な規則。
+//! The pure rules of the input assist for remote schemes in path editing (#1493).
 //!
-//! 空欄やスキーム名の打ちかけ（`s` / `sftp:`）に、手で打てる接続型スキーム（`sftp://` 等）を
-//! 説明付きで並べる。候補の出どころは [`REMOTE_SCHEMES`]——パーサーが `VirtualPath` を
-//! 組むときに引くのと同じ表なので、スキームを足せば候補にも自動で並ぶ。
+//! For an empty field or a partly typed scheme name (`s` / `sftp:`), lists the connection
+//! schemes that can be typed by hand (`sftp://` and so on) with descriptions. The candidates come
+//! from [`REMOTE_SCHEMES`] — the same table the parser consults when it builds a `VirtualPath`,
+//! so adding a scheme lists it as a candidate automatically.
 //!
-//! COMBOBOX の行は矢印で選ぶとそのまま EDIT へ写るので、行の文字列（[`row_label`]）と確定で
-//! 差し込む文字列（[`accept_text`]）を分けて持つ。確定するまで EDIT に説明が混ざるのは
-//! コマンドモード（#1355）と同じ。
+//! A COMBOBOX row chosen with the arrow keys is copied into the EDIT as it is, so the row's
+//! string ([`row_label`]) and the string inserted on accept ([`accept_text`]) are kept apart.
+//! Having the description mixed into the EDIT until the accept is the same as in command mode
+//! (#1355).
 
 use crate::domain::virtual_path::{REMOTE_SCHEMES, RemoteFamily, RemoteScheme};
 use crate::fl;
 
-/// 入力 `text` に合うスキームを表の順に返す。補助の対象でない入力なら空。
+/// Returns the schemes matching the input `text`, in table order. Empty when the input is not a
+/// target of the assist.
 ///
-/// 対象は、前後の空白を除いて**空**か、`英字 英数字* (":" "/"?)?` の形のときだけ。
+/// The target is only an input that, with surrounding whitespace removed, is **empty** or has the
+/// form `letter alphanumeric* (":" "/"?)?`.
 ///
-/// - 空 … 全部。
-/// - `s` … 名前の前方一致（大文字小文字は区別しない）。
-/// - `s3:` / `s3:/` … `:` まで打ったら名前の**完全一致**だけ。`d:` がドライブレターを打つ
-///   途中なのか `davs:` の打ち間違いなのかを候補で迷わせない。
+/// - Empty … everything.
+/// - `s` … a prefix match on the name (case-insensitive).
+/// - `s3:` / `s3:/` … once the `:` is typed, only an **exact match** of the name. The candidates
+///   do not leave it unclear whether `d:` is the middle of typing a drive letter or a typo of
+///   `davs:`.
 ///
-/// `sftp://` まで打てば対象外（以後はサブフォルダー補完の領分）。`C:\`・`/名前`・`~` も
-/// 形が合わないので出さない。
+/// Once `sftp://` is typed it is out of scope (from there on it is the territory of subfolder
+/// completion). `C:\`, `/name` and `~` are not shown either, because their form does not match.
 pub fn scheme_candidates(text: &str) -> Vec<&'static RemoteScheme> {
     let text = text.trim();
     let (name, exact) = match text.find(':') {
@@ -55,21 +60,25 @@ pub fn scheme_candidates(text: &str) -> Vec<&'static RemoteScheme> {
         .collect()
 }
 
-/// ドロップダウンに出す 1 行（`sftp://  —  説明`）。区切りはコマンドモードの行（#1355）に揃える。
+/// One row shown in the dropdown (`sftp://  —  description`). The separator matches the rows of
+/// command mode (#1355).
 pub fn row_label(scheme: &RemoteScheme) -> String {
     format!("{}  —  {}", accept_text(scheme), description(scheme))
 }
 
-/// 候補を確定したときに EDIT へ書く文字列（`sftp://`）。続けてホスト名を打つ。
+/// The string written into the EDIT when a candidate is accepted (`sftp://`). The host name is
+/// typed after it.
 pub fn accept_text(scheme: &RemoteScheme) -> String {
     format!("{}://", scheme.name)
 }
 
-/// EDIT の文字列 `text` がスキームの行（[`row_label`]）そのものなら、確定で書く文字列を返す。
+/// If the EDIT's string `text` is exactly a scheme row ([`row_label`]), returns the string to
+/// write on accept.
 ///
-/// 矢印で選んだ行は EDIT へ写ったまま残る（`Esc` で候補を閉じても COMBOBOX は EDIT を戻さない）。
-/// 写った `sftp://  —  説明` は開ける場所ではないので、`Enter` はドロップダウンの開閉や控えに
-/// よらず、文字列だけでこれを見分ける。
+/// A row chosen with the arrow keys stays copied in the EDIT (even if `Esc` dismisses the
+/// candidates, the COMBOBOX does not restore the EDIT). The copied `sftp://  —  description` is
+/// not a place that can be opened, so `Enter` recognizes it by the string alone, regardless of
+/// whether the dropdown is open or closed and of what was noted.
 pub fn accept_for_row(text: &str) -> Option<String> {
     REMOTE_SCHEMES
         .iter()
@@ -77,8 +86,8 @@ pub fn accept_for_row(text: &str) -> Option<String> {
         .map(accept_text)
 }
 
-/// スキームの説明。`fl!` はリテラルのキーしか取れないので種別で引く（網羅 `match` なので、
-/// 種別を足せばここでコンパイルが止まる）。
+/// The description of a scheme. `fl!` takes only a literal key, so it is looked up by kind (the
+/// `match` is exhaustive, so adding a kind stops the compile here).
 fn description(scheme: &RemoteScheme) -> String {
     match (scheme.family, scheme.secure) {
         (RemoteFamily::Sftp, _) => fl!("address-scheme-sftp"),
@@ -123,7 +132,7 @@ mod tests {
     fn colon_requires_exact() {
         assert_eq!(names("s3:"), ["s3"]);
         assert_eq!(names("SFTP:/"), ["sftp"]);
-        // ドライブレターの打ちかけを奪わない。
+        // Does not steal a partly typed drive letter.
         assert!(names("d:").is_empty());
         assert!(names("s:").is_empty());
         assert!(names(":").is_empty());
@@ -156,7 +165,7 @@ mod tests {
         for scheme in REMOTE_SCHEMES {
             let row = row_label(scheme);
             assert!(row.starts_with(&accept_text(scheme)), "{row}");
-            assert_ne!(row, accept_text(scheme), "説明が付いていない: {row}");
+            assert_ne!(row, accept_text(scheme), "no description attached: {row}");
         }
     }
 }

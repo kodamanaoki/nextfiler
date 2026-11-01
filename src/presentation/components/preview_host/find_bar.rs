@@ -1,20 +1,22 @@
-//! プレビュー本文の検索バー（#1362）。
+//! The find bar of the preview body (#1362).
 //!
-//! ペイン下端（詳細ストリップの上）へ出るインラインの帯。入力欄は 1 枚の EDIT で、帯の地と
-//! 件数表示は親（[`super::PreviewHost`]）が `WM_PAINT` で描く。帯そのものをウィンドウにしない
-//! のは、クラス登録とウィンドウプロシージャがもう 1 組増えるわりに、得られるのが「矩形の中に
-//! 文字を描く」だけだからである。
+//! An inline bar that appears at the bottom edge of the pane (above the details strip). The input
+//! field is a single EDIT, and the bar's background and the match count display are drawn by the
+//! parent ([`super::PreviewHost`]) in `WM_PAINT`. The bar itself is not made a window because that
+//! would add one more window class registration and window procedure, and all it would gain is
+//! "drawing text inside a rectangle".
 //!
-//! # 状態と窓を割る
+//! # Splitting the state from the window
 //!
-//! 「どこに一致したか・いま何番目か」は [`FindState`] が持ち、**語も本文も引数で受ける**。
-//! こうすると窓を作らずに巡回と件数の表を固定できる（一致の探索そのものは [`super::search`] の
-//! 純関数）。[`FindBar`] はその上に「入力欄の EDIT から語を読んで渡す」だけを重ねた薄い層で、
-//! 判断は 1 つも持たない。
+//! "Where it matched and which one is current" is held by [`FindState`], which **takes both the
+//! word and the body as arguments**. This lets the cycling and the count table be pinned down
+//! without creating a window (the match search itself is a pure function in [`super::search`]).
+//! [`FindBar`] is a thin layer on top that only "reads the word from the input EDIT and passes it
+//! on", and holds no decisions at all.
 //!
-//! 受け取る本文が `&str` ではなく [`BodyIndex`] なのは #2002 から。本文が MiB 級になりうる
-//! ようになり、打鍵のたびに本文を開き直すと打鍵そのものが引っかかるため、**開いた表を
-//! 呼び出し側（[`super::HostState`]）が持ち回る**形にしてある。
+//! The body it receives is a [`BodyIndex`] rather than a `&str` since #2002. The body can now be
+//! MiB-sized, and reopening the body on every keystroke would make the typing itself stutter, so
+//! the design is that **the caller ([`super::HostState`]) carries the opened table around**.
 
 use super::search::{self, BodyIndex, TextMatch};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -28,22 +30,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// 帯の右端に出す状態表示。
+/// The status display shown at the right end of the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindStatus {
-    /// 語が空（まだ何も打っていない）。何も出さない。
+    /// The word is empty (nothing has been typed yet). Shows nothing.
     Idle,
-    /// 語はあるが一致が無い。
+    /// There is a word but no match.
     NoMatches,
-    /// `index` 件目 / 全 `total` 件（`index` は 1 始まり）。
+    /// The `index`-th match of `total` (`index` is 1-based).
     Count { index: usize, total: usize },
 }
 
 impl FindStatus {
-    /// 帯へ描く文字列。`Idle` は空。
+    /// The string drawn on the bar. Empty for `Idle`.
     ///
-    /// 件数は `3 / 17` という数字と区切りだけの形にする。ここは語順も助数詞も持たないので
-    /// ロケールごとの差が出ず、`fl!` を 1 つ増やさずに済む。
+    /// The count takes the form of just numbers and a separator, like `3 / 17`. It has neither
+    /// word order nor counters, so there is no difference between locales and no extra `fl!`
+    /// is needed.
     pub fn text(&self) -> String {
         match self {
             Self::Idle => String::new(),
@@ -53,53 +56,60 @@ impl FindStatus {
     }
 }
 
-/// 検索の状態（窓を持たない）。
+/// The search state (holds no window).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FindState {
-    /// 直近の照合結果（本文先頭からの UTF-16 オフセット）。
+    /// The most recent match results (UTF-16 offsets from the start of the body).
     matches: Vec<TextMatch>,
-    /// いま見ている候補（[`Self::matches`] の添字）。一致が無いときは `None`。
+    /// The candidate currently shown (an index into [`Self::matches`]). `None` when there is no
+    /// match.
     current: Option<usize>,
 }
 
 impl FindState {
-    /// 語が変わったときの再照合。`caret` 以降で最初の候補を選ぶ（インクリメンタル検索）。
+    /// Matches again when the word changed. Selects the first candidate at or after `caret`
+    /// (incremental search).
     ///
-    /// 語を 1 文字足すたびに先頭へ戻るのではなく、いま見ている位置から前へ進む形にする。
+    /// Instead of returning to the start each time a character is added to the word, it moves
+    /// forward from the position currently shown.
     pub fn recompute(&mut self, body: &BodyIndex, query: &str, caret: u32) {
         self.matches = body.find(query);
         self.current = search::next_index(&self.matches, caret);
     }
 
-    /// 次の候補へ進める。
+    /// Advances to the next candidate.
     ///
-    /// `caret` には現在の選択の**終端**を渡す（開始から探すと同じ候補を引き続けて進まない）。
+    /// Pass the **end** of the current selection as `caret` (searching from the start would keep
+    /// hitting the same candidate and never advance).
     pub fn go_next(&mut self, caret: u32) -> Option<TextMatch> {
         self.current = search::next_index(&self.matches, caret);
         self.current_match()
     }
 
-    /// 前の候補へ戻る。`caret` には現在の選択の**開始**を渡す。
+    /// Goes back to the previous candidate. Pass the **start** of the current selection as
+    /// `caret`.
     pub fn go_prev(&mut self, caret: u32) -> Option<TextMatch> {
         self.current = search::prev_index(&self.matches, caret);
         self.current_match()
     }
 
-    /// いま見ている候補の範囲。
+    /// The range of the candidate currently shown.
     pub fn current_match(&self) -> Option<TextMatch> {
         self.current.and_then(|i| self.matches.get(i).copied())
     }
 
-    /// 照合結果を捨てる。
+    /// Discards the match results.
     pub fn clear(&mut self) {
         self.matches.clear();
         self.current = None;
     }
 
-    /// 帯の右端へ描く状態。`query_empty` は入力欄が空かどうか。
+    /// The status drawn at the right end of the bar. `query_empty` is whether the input field is
+    /// empty.
     ///
-    /// **語が空のときは `NoMatches` ではなく `Idle`。** 開いた直後にいきなり警告色の
-    /// 「見つかりません」が出ると、まだ何も探していないのに失敗したように見える。
+    /// **When the word is empty it is `Idle`, not `NoMatches`.** If "No matches" appeared in the
+    /// warning color right after opening, it would look as if a search had failed although
+    /// nothing has been searched for yet.
     pub fn status(&self, query_empty: bool) -> FindStatus {
         if query_empty {
             return FindStatus::Idle;
@@ -114,7 +124,7 @@ impl FindState {
     }
 }
 
-/// 本文内検索の帯。
+/// The in-text find bar.
 pub struct FindBar {
     input: HWND,
     open: bool,
@@ -122,7 +132,8 @@ pub struct FindBar {
 }
 
 impl FindBar {
-    /// 親の子として非表示で生成する。失敗したら `None`（検索そのものが使えなくなるだけ）。
+    /// Creates it hidden as a child of the parent. `None` on failure (only the search itself
+    /// becomes unavailable).
     pub fn create(parent: HWND, id: i32) -> Option<Self> {
         let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32;
         let input = unsafe {
@@ -159,7 +170,8 @@ impl FindBar {
         self.open
     }
 
-    /// 入力欄のプレースホルダーを現在のロケールで載せ直す（#1667 と同じ扱い）。
+    /// Applies the input field's placeholder again in the current locale (handled the same way as
+    /// #1667).
     pub fn apply_cue_banner(&self) {
         let wide: Vec<u16> = crate::fl!("preview-find-placeholder")
             .encode_utf16()
@@ -214,12 +226,13 @@ impl FindBar {
         }
     }
 
-    /// 帯を開き、語を全選択して打ち直せる状態にする（前の語をもう一度探したいときは、そのまま
-    /// `Enter` で次候補へ進める）。
+    /// Opens the bar and selects the whole word so that it can be retyped (to search for the
+    /// previous word again, press `Enter` as is to go to the next candidate).
     ///
-    /// **フォーカスも照合もここでは行わない。** 開いた時点では入力欄がまだ配置されておらず
-    /// （帯の高さが決まるのは [`Self::is_open`] が真になった後の割り付け）、順に
-    /// 「開く → 配置する → [`Self::focus_input`] → [`Self::recompute`]」と進む必要がある。
+    /// **Neither focusing nor matching is done here.** At the moment it opens, the input field
+    /// has not been placed yet (the bar's height is decided by the layout after
+    /// [`Self::is_open`] becomes true), so the order must be "open → place →
+    /// [`Self::focus_input`] → [`Self::recompute`]".
     pub fn open(&mut self) {
         self.open = true;
         unsafe {
@@ -228,18 +241,20 @@ impl FindBar {
         }
     }
 
-    /// 入力欄へフォーカスを移す。配置が済んでから呼ぶ（[`Self::open`] 参照）。
+    /// Moves the focus to the input field. Call it after the placement is done (see
+    /// [`Self::open`]).
     pub fn focus_input(&self) {
         unsafe {
             let _ = SetFocus(Some(self.input));
         }
     }
 
-    /// 帯を閉じ、照合結果と語を捨てる。
+    /// Closes the bar and discards the match results and the word.
     ///
-    /// **語を消すのは隠すより先。** `SetWindowTextW` は親へ `EN_CHANGE` を送るので、閉じた後に
-    /// 消すと「閉じているのに再照合が走る」順序になる（[`super`] の `WM_COMMAND` は投函して
-    /// 再入を切っているが、順序そのものをここで固定しておく）。
+    /// **The word is cleared before hiding.** `SetWindowTextW` sends `EN_CHANGE` to the parent,
+    /// so clearing it after closing would give the order "re-matching runs although it is closed"
+    /// (the `WM_COMMAND` of [`super`] posts to cut re-entry, but the order itself is pinned down
+    /// here).
     pub fn close(&mut self) {
         unsafe {
             let _ = SetWindowTextW(self.input, w!(""));
@@ -251,27 +266,28 @@ impl FindBar {
         }
     }
 
-    /// 入力欄の語。
+    /// The word in the input field.
     pub fn query(&self) -> String {
         unsafe {
             let len = GetWindowTextLengthW(self.input);
             if len <= 0 {
                 return String::new();
             }
-            // 終端の NUL ぶんを足した器を渡し、実際に書かれた長さで切る。
+            // Pass a container with room for the terminating NUL, and cut at the length actually
+            // written.
             let mut buf = vec![0u16; len as usize + 1];
             let written = GetWindowTextW(self.input, &mut buf);
             String::from_utf16_lossy(&buf[..written.max(0) as usize])
         }
     }
 
-    /// 入力欄の語で照合し直す。
+    /// Matches again with the word in the input field.
     pub fn recompute(&mut self, body: &BodyIndex, caret: u32) {
         let query = self.query();
         self.state.recompute(body, &query, caret);
     }
 
-    /// 次の候補へ。まだ照合していなければ先に照合する。
+    /// To the next candidate. If nothing has been matched yet, it matches first.
     pub fn go_next(&mut self, body: &BodyIndex, caret: u32) -> Option<TextMatch> {
         if self.state.matches.is_empty() {
             self.recompute(body, caret);
@@ -279,7 +295,7 @@ impl FindBar {
         self.state.go_next(caret)
     }
 
-    /// 前の候補へ。
+    /// To the previous candidate.
     pub fn go_prev(&mut self, body: &BodyIndex, caret: u32) -> Option<TextMatch> {
         if self.state.matches.is_empty() {
             self.recompute(body, caret);
@@ -287,12 +303,12 @@ impl FindBar {
         self.state.go_prev(caret)
     }
 
-    /// いま見ている候補の範囲。
+    /// The range of the candidate currently shown.
     pub fn current_match(&self) -> Option<TextMatch> {
         self.state.current_match()
     }
 
-    /// 帯の右端へ描く状態。
+    /// The status drawn at the right end of the bar.
     pub fn status(&self) -> FindStatus {
         self.state.status(self.query().is_empty())
     }
@@ -316,7 +332,7 @@ mod tests {
         assert_eq!(seeded("foo", 1).current_match().map(|m| m.start), Some(8));
     }
 
-    /// 件数は **1 始まり**で出す。`i + 1` を落とすと「0 / 3」から始まる。
+    /// The count is shown **1-based**. Dropping the `i + 1` makes it start from "0 / 3".
     #[test]
     fn the_counter_is_one_based_and_carries_the_total() {
         assert_eq!(
@@ -328,29 +344,38 @@ mod tests {
         assert_eq!(s.status(false), FindStatus::Count { index: 2, total: 3 });
     }
 
-    /// 語が空なら無表示、語はあるが当たらなければ「見つかりません」。
+    /// An empty word shows nothing; a word that matches nothing shows "No matches".
     ///
-    /// ここを取り違えると、開いた直後（語が空）にいきなり警告色が出る。
+    /// Confusing the two makes the warning color appear right after opening (when the word is
+    /// empty).
     #[test]
     fn an_empty_query_is_idle_and_a_missing_one_reports_no_matches() {
         assert_eq!(FindState::default().status(true), FindStatus::Idle);
         assert_eq!(seeded("zzz", 0).status(false), FindStatus::NoMatches);
-        // 語が空のときは、直前の照合結果が残っていても無表示。
+        // When the word is empty, nothing is shown even if the previous match results remain.
         assert_eq!(seeded("foo", 0).status(true), FindStatus::Idle);
     }
 
     #[test]
     fn next_and_prev_walk_the_matches_and_wrap() {
         let mut s = seeded("foo", 0);
-        // 3 件（0 / 8 / 16）。終端から次を探すと 2 件目へ。
+        // 3 matches (0 / 8 / 16). Searching for the next one from the end goes to the 2nd.
         assert_eq!(s.go_next(3).map(|m| m.start), Some(8));
         assert_eq!(s.go_next(11).map(|m| m.start), Some(16));
-        assert_eq!(s.go_next(19).map(|m| m.start), Some(0), "末尾から先頭へ");
-        assert_eq!(s.go_prev(0).map(|m| m.start), Some(16), "先頭から末尾へ");
+        assert_eq!(
+            s.go_next(19).map(|m| m.start),
+            Some(0),
+            "from the end to the start"
+        );
+        assert_eq!(
+            s.go_prev(0).map(|m| m.start),
+            Some(16),
+            "from the start to the end"
+        );
         assert_eq!(s.go_prev(16).map(|m| m.start), Some(8));
     }
 
-    /// 一致が無ければ巡回しても `None` のまま（`current` が古い添字に残らない）。
+    /// With no matches it stays `None` even when cycling (`current` does not keep a stale index).
     #[test]
     fn walking_without_matches_yields_nothing() {
         let mut s = seeded("zzz", 0);
@@ -359,7 +384,8 @@ mod tests {
         assert_eq!(s.go_prev(0), None);
     }
 
-    /// 照合を捨てたら候補も件数も消える（内容が差し替わったときに前のファイルの件数が残らない）。
+    /// Discarding the matches removes both the candidate and the count (when the content is
+    /// replaced, the previous file's count does not remain).
     #[test]
     fn clearing_drops_both_the_matches_and_the_cursor() {
         let mut s = seeded("foo", 0);
@@ -369,18 +395,20 @@ mod tests {
         assert_eq!(s.status(false), FindStatus::NoMatches);
     }
 
-    /// 語を伸ばしている間は、いま見ている位置から前へ進む（先頭へ戻らない）。
+    /// While the word is being extended, it moves forward from the position currently shown (it
+    /// does not return to the start).
     #[test]
     fn extending_the_query_keeps_looking_forward_from_the_caret() {
         let mut s = FindState::default();
-        // **表は 1 つを使い回す**（#2002）。打鍵のたびに組み直さないのが実行時の形。
+        // **One table is reused** (#2002). Not rebuilding it on every keystroke is the runtime
+        // shape.
         let index = BodyIndex::build(BODY);
         s.recompute(&index, "b", 0);
         assert_eq!(s.current_match().map(|m| m.start), Some(4), "bar");
-        // 4 文字目から探し直すと、同じ位置の候補に留まる。
+        // Searching again from the 4th character stays on the candidate at the same position.
         s.recompute(&index, "ba", 4);
         assert_eq!(s.current_match().map(|m| m.start), Some(4));
-        // さらに絞ると次の候補（baz）へ。
+        // Extending the word further moves to the next candidate (baz).
         s.recompute(&index, "baz", 5);
         assert_eq!(s.current_match().map(|m| m.start), Some(12));
     }

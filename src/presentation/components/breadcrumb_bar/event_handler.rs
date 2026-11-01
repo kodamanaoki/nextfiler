@@ -16,11 +16,13 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
     }
 }
 
-/// `pt` が乗っている領域を判定する。
+/// Determines the region `pt` is on.
 fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
-    // 矩形は島の枠の内側（縦に inset だけ狭い, #2609）。縦は矩形でなく帯全体で判定し、
-    // 枠の位置のクリックが Blank に落ちないようにする。帯の外（`SetCapture` 中に外で離した
-    // 位置）は従来どおり Blank——押下と食い違って誤クリック扱いになる。
+    // The rectangles are inside the island's frame (narrower vertically by the inset, #2609). The
+    // vertical extent is judged by the whole bar, not by the rectangle, so that a click at the
+    // frame's position does not fall into Blank. Outside the bar (a position released outside
+    // during `SetCapture`) is Blank as before — it disagrees with the press and is treated as a
+    // mis-click.
     if pt.y < 0 || pt.y >= state.client_height {
         return HitZone::Blank;
     }
@@ -43,15 +45,16 @@ fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
     HitZone::Blank
 }
 
-/// [`hit_test`] のテスト用公開ラッパー（判定表そのものを検証するため）。
+/// A public wrapper of [`hit_test`] for tests (to verify the judgment table itself).
 #[cfg(test)]
 pub(crate) fn hit_zone_for_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
     hit_test(state, pt)
 }
 
-/// ホバーのバックプレートを描く対象。真の空白なら `None`。
+/// The target to draw the hover backplate for. `None` for true blank space.
 ///
-/// セグメントに加えてシェブロンと「…」も対象にする（どれも押せる＝押せることを見せる）。
+/// Besides segments, chevrons and the "…" are targets too (all of them can be pressed = it shows
+/// that they can be pressed).
 fn hovered_zone(state: &BreadcrumbState, pt: POINT) -> Option<HitZone> {
     match hit_test(state, pt) {
         HitZone::Blank => None,
@@ -59,7 +62,7 @@ fn hovered_zone(state: &BreadcrumbState, pt: POINT) -> Option<HitZone> {
     }
 }
 
-/// WM_MOUSEMOVE ハンドラー。ホバー状態を更新し、変化時のみ再描画する。
+/// The WM_MOUSEMOVE handler. Updates the hover state and repaints only on change.
 pub(crate) unsafe fn handle_mouse_move(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -69,16 +72,17 @@ pub(crate) unsafe fn handle_mouse_move(
 ) -> LRESULT {
     unsafe {
         let new_hovered = hovered_zone(state, lparam_to_point(lparam));
-        // フェード（#682）が再描画とタイマーまで面倒を見る。
+        // The fade (#682) takes care of the repaint and the timer too.
         state
             .hover
             .set_target(window, new_hovered, state.colors.high_contrast);
-        // 帯の上にいるあいだは島の面も hover 色へ寄せる（#2609）。
+        // While the cursor is over the bar, the island's surface is also moved toward the hover
+        // color (#2609).
         state
             .field_hover
             .set_target(window, Some(()), state.colors.high_contrast);
 
-        // WM_MOUSELEAVE を受け取るためにトラッキング登録
+        // Register tracking so that WM_MOUSELEAVE is received
         if !state.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -94,7 +98,7 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
-/// WM_MOUSELEAVE ハンドラー。ホバーを消して再描画する。
+/// The WM_MOUSELEAVE handler. Clears hover and repaints.
 pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state
         .hover
@@ -106,19 +110,19 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
     LRESULT(0)
 }
 
-/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+/// The frame-by-frame advance (`WM_TIMER`) of the hover fade (#682).
 pub(crate) fn on_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state.hover.tick(window);
     LRESULT(0)
 }
 
-/// 島の hover フェード（#2609）のコマ送り（`WM_TIMER`）。
+/// The frame-by-frame advance (`WM_TIMER`) of the island's hover fade (#2609).
 pub(crate) fn on_field_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state.field_hover.tick(window);
     LRESULT(0)
 }
 
-/// WM_LBUTTONDOWN ハンドラー。押下位置を記録してキャプチャを取る。
+/// The WM_LBUTTONDOWN handler. Records the press position and takes capture.
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -127,7 +131,7 @@ pub(crate) unsafe fn handle_lbutton_down(
     unsafe {
         let zone = hit_test(state, lparam_to_point(lparam));
         state.pressed = Some(zone);
-        // 空白以外は押下バックプレートを描くので再描画する。
+        // Anything but blank space draws the pressed backplate, so repaint.
         if zone != HitZone::Blank {
             let _ = InvalidateRect(Some(window), None, false);
         }
@@ -136,11 +140,11 @@ pub(crate) unsafe fn handle_lbutton_down(
     }
 }
 
-/// WM_LBUTTONUP ハンドラー。
+/// The WM_LBUTTONUP handler.
 ///
-/// 押下と同じ場所で離されたときだけ動作する（食い違いは誤クリック扱いで何もしない）。
-/// セグメントならその階層へ移動、シェブロン / 「…」ならフライアウト（#825）、空白部なら
-/// 編集モードへ。
+/// Acts only when released at the same place as the press (a mismatch is treated as a mis-click
+/// and does nothing). A segment navigates to that level, a chevron / the "…" opens a flyout
+/// (#825), and blank space enters edit mode.
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -157,27 +161,27 @@ pub(crate) unsafe fn handle_lbutton_up(
         };
 
         match (pressed, released_on) {
-            // セグメントのクリック → その階層へ移動
+            // A click on a segment → navigate to that level
             (Some(HitZone::Segment(p)), HitZone::Segment(r)) if p == r => {
                 send_app_message(
                     parent,
                     AppMessage::BreadcrumbSegmentClicked { segment_index: p },
                 );
             }
-            // シェブロンのクリック → その階層の子フォルダーのフライアウト（#825）
+            // A click on a chevron → the flyout of that level's child folders (#825)
             (Some(HitZone::Chevron(p)), HitZone::Chevron(r)) if p == r => {
                 if let Some(request) = flyout_request(state, window, FlyoutOrigin::Chevron(p)) {
                     post_flyout_request(parent, request);
                 }
             }
-            // 「…」のクリック → 省略された祖先のフライアウト（#825）
+            // A click on the "…" → the flyout of the omitted ancestors (#825)
             (Some(HitZone::Overflow), HitZone::Overflow) => {
                 if let Some(request) = flyout_request(state, window, FlyoutOrigin::Overflow) {
                     post_flyout_request(parent, request);
                 }
             }
-            // 空白部のクリック → 編集モードへ（Explorer / Files と同じ）。
-            // シェブロン・「…」上のクリックはここに落とさない。
+            // A click on blank space → enter edit mode (the same as Explorer / Files).
+            // A click on a chevron or the "…" must not fall through to here.
             (Some(HitZone::Blank), HitZone::Blank) => {
                 send_app_message(parent, AppMessage::BreadcrumbEditRequested);
             }
@@ -187,11 +191,12 @@ pub(crate) unsafe fn handle_lbutton_up(
     }
 }
 
-/// WM_RBUTTONDOWN ハンドラー（#1714）。押下位置を記録してキャプチャを取る。
+/// The WM_RBUTTONDOWN handler (#1714). Records the press position and takes capture.
 ///
-/// 左と違い**押下バックプレートは描かない**（Explorer / Files もコンテキストメニューの
-/// 呼び出しでは手応えを出さない）。記録先も左とは別の
-/// [`BreadcrumbState::right_pressed`](super::state::BreadcrumbState::right_pressed)。
+/// Unlike the left button it **does not draw the pressed backplate** (Explorer / Files also give
+/// no tactile feedback when invoking a context menu). It also records into a place separate from
+/// the left's,
+/// [`BreadcrumbState::right_pressed`](super::state::BreadcrumbState::right_pressed).
 pub(crate) unsafe fn handle_rbutton_down(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -204,11 +209,12 @@ pub(crate) unsafe fn handle_rbutton_down(
     }
 }
 
-/// WM_RBUTTONUP ハンドラー（#1714）。
+/// The WM_RBUTTONUP handler (#1714).
 ///
-/// 押下と同じセグメント上で離されたときだけコンテキストメニューを要求する。シェブロン・
-/// 「…」・空白では何も出さない——それぞれ左クリックに固有の意味（フライアウト / 編集モード）
-/// があり、そこへ「このフォルダーを開く」メニューを出すと対象が曖昧になる。
+/// Requests the context menu only when released over the same segment as the press. Nothing is
+/// shown on a chevron, the "…" or blank space — each has a meaning specific to the left click
+/// (flyout / edit mode), and showing an "open this folder" menu there would make the target
+/// ambiguous.
 pub(crate) unsafe fn handle_rbutton_up(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -224,8 +230,9 @@ pub(crate) unsafe fn handle_rbutton_up(
             return LRESULT(0);
         };
         if let Some(index) = context_menu_segment(pressed, released_on) {
-            // アンカーはクリック位置そのもの（コンテキストメニューの作法）。矩形の左下から
-            // 開くシェブロンのフライアウト（#825）とはここが違う。
+            // The anchor is the click position itself (the convention for a context menu). This
+            // differs from the chevron's flyout (#825), which opens from the lower left of the
+            // rectangle.
             let mut anchor = point;
             let _ = ClientToScreen(window, &mut anchor);
             post_context_menu_request(parent, index, anchor);
@@ -234,12 +241,13 @@ pub(crate) unsafe fn handle_rbutton_up(
     }
 }
 
-/// 右クリックがコンテキストメニューを出す条件（#1714）。出すなら対象セグメントの絶対
-/// インデックス。
+/// The condition under which a right click shows the context menu (#1714). If it does, the
+/// absolute index of the target segment.
 ///
-/// 押下と離上が**同じセグメント**でなければ出さない。左クリックと同じ規律で、押した場所と
-/// 違うところで離すのは誤クリック扱い。セグメント以外のゾーン（シェブロン・「…」・空白）は
-/// そもそも対象のフォルダーを持たないので出さない。
+/// It is not shown unless the press and release are on the **same segment**. By the same
+/// discipline as the left click, releasing somewhere different from where it was pressed is
+/// treated as a mis-click. Zones other than a segment (chevron, "…", blank space) have no target
+/// folder to begin with, so nothing is shown.
 fn context_menu_segment(pressed: Option<HitZone>, released_on: HitZone) -> Option<usize> {
     match (pressed, released_on) {
         (Some(HitZone::Segment(p)), HitZone::Segment(r)) if p == r => Some(p),
@@ -247,12 +255,12 @@ fn context_menu_segment(pressed: Option<HitZone>, released_on: HitZone) -> Optio
     }
 }
 
-/// コンテキストメニューの表示を親へ依頼する（#1714）。
+/// Asks the parent to show the context menu (#1714).
 ///
-/// フライアウト（[`post_flyout_request`]）と同じく**投函**する。`TrackPopupMenu` は閉じるまで
-/// 戻らないモーダルループなので、同期送信すると `wnd_proc` が握っている
-/// `&mut BreadcrumbState` の内側でメニューが回り、しかもマウスキャプチャを握ったままになる。
-/// 投函なら `wnd_proc` が戻り、キャプチャも解放されたあとで開く。
+/// Like the flyout ([`post_flyout_request`]), it is **posted**. `TrackPopupMenu` is a modal loop
+/// that does not return until closed, so sending synchronously would run the menu inside the
+/// `&mut BreadcrumbState` that `wnd_proc` holds, and with the mouse capture still held. Posting
+/// opens it after `wnd_proc` has returned and the capture has been released.
 fn post_context_menu_request(parent: HWND, segment_index: usize, anchor: POINT) {
     post_app_message(
         parent,
@@ -264,28 +272,29 @@ fn post_context_menu_request(parent: HWND, segment_index: usize, anchor: POINT) 
     );
 }
 
-/// フライアウトの出どころ。
+/// Where a flyout comes from.
 pub(crate) enum FlyoutOrigin {
-    /// セグメント直後のシェブロン。値はセグメントの絶対インデックス。
+    /// The chevron right after a segment. The value is the segment's absolute index.
     Chevron(usize),
-    /// 省略記号「…」。
+    /// The ellipsis "…".
     Overflow,
 }
 
-/// フライアウトを開く要求（[`post_flyout_request`] へ渡す）。
+/// A request to open a flyout (passed to [`post_flyout_request`]).
 pub(crate) struct FlyoutRequest {
-    /// 子を出す対象セグメント。`None` は「…」（省略された祖先）。
+    /// The target segment whose children to list. `None` means the "…" (the omitted ancestors).
     pub segment_index: Option<usize>,
-    /// メニューを開くスクリーン座標。
+    /// The screen coordinates to open the menu at.
     pub anchor: POINT,
 }
 
-/// `origin` の矩形からフライアウトの要求を組み立てる（#825）。
+/// Builds a flyout request from the rectangle of `origin` (#825).
 ///
-/// アンカーは矩形の**左下**をスクリーン座標へ写したもので、メニューは帯の直下へ開く。
-/// 矩形が無い（畳まれた祖先・右端で潰れたシェブロン・省略なし）なら開く位置が決まらないので
-/// `None`。送信と分けてあるのは、バーの状態を借用したまま親へ送らないため
-/// （親はこの通知の中でこのバーを読み書きする）。
+/// The anchor is the **lower left** of the rectangle mapped to screen coordinates, and the menu
+/// opens right below the bar. `None` when there is no rectangle (a collapsed ancestor, a chevron
+/// squeezed out at the right edge, or nothing omitted), because the position to open at cannot be
+/// decided. It is kept separate from sending so that the bar's state is not borrowed while
+/// sending to the parent (the parent reads and writes this bar during this notification).
 pub(crate) fn flyout_request(
     state: &BreadcrumbState,
     window: HWND,
@@ -311,14 +320,16 @@ pub(crate) fn flyout_request(
     })
 }
 
-/// フライアウトの表示を親へ依頼する。子一覧の取得は親（`OmnibarController`）が非同期に
-/// 投げるので、ここで渡すのは対象と位置だけ。
+/// Asks the parent to show the flyout. The parent (`OmnibarController`) posts the fetching of the
+/// child list asynchronously, so all that is passed here is the target and the position.
 ///
-/// 他の子ウィンドウ起点の通知と違い、**同期送信（`send_app_message`）ではなく投函する**。
-/// 親の処理はこのバーの状態を書き換える（取得待ちのシェブロンを押下状態にする）ので、同期に
-/// すると `wnd_proc` が握っている `&mut BreadcrumbState` の内側で同じ状態がもう一度可変借用
-/// される。投函なら `wnd_proc` が戻ってから処理されるため、その入れ子が構造的に起きない。
-/// フライアウト自体もともと非同期（子一覧の列挙を待つ）なので、1 メッセージ分の遅れは見えない。
+/// Unlike notifications originating from other child windows, it **posts rather than sending
+/// synchronously (`send_app_message`)**. The parent's processing rewrites this bar's state (it puts
+/// the chevron waiting for the fetch into the pressed state), so doing it synchronously would
+/// mutably borrow the same state a second time inside the `&mut BreadcrumbState` that `wnd_proc`
+/// holds. Posting is processed after `wnd_proc` returns, so that nesting structurally cannot
+/// happen. The flyout is asynchronous to begin with (it waits for the child list to be
+/// enumerated), so a delay of one message is invisible.
 pub(crate) fn post_flyout_request(parent: HWND, request: FlyoutRequest) {
     post_app_message(
         parent,
@@ -334,7 +345,7 @@ pub(crate) fn post_flyout_request(parent: HWND, request: FlyoutRequest) {
 mod tests {
     use super::*;
 
-    /// セグメント上で押して同じセグメントで離したときだけメニューを出す（#1714）。
+    /// The menu is shown only when pressed on a segment and released on the same segment (#1714).
     #[test]
     fn the_context_menu_targets_the_segment_that_was_pressed_and_released() {
         assert_eq!(
@@ -343,8 +354,9 @@ mod tests {
         );
     }
 
-    /// 押下と離上のセグメントが違えば誤クリック（左クリックと同じ規律）。ここを緩めると、
-    /// 押した祖先ではなく指を離した先のフォルダーを対象にしたメニューが出る。
+    /// If the pressed and released segments differ, it is a mis-click (the same discipline as the
+    /// left click). If this were loosened, a menu targeting the folder where the finger was
+    /// released, not the ancestor that was pressed, would appear.
     #[test]
     fn a_release_on_another_segment_opens_nothing() {
         assert_eq!(
@@ -353,21 +365,23 @@ mod tests {
         );
     }
 
-    /// セグメント以外のゾーンでは出さない。シェブロン・「…」は左クリックでフライアウト、
-    /// 空白は編集モードという固有の意味を持ち、対象のフォルダーも決まらない。
+    /// Nothing is shown for zones other than a segment. A chevron and the "…" open a flyout on a
+    /// left click, and blank space enters edit mode — each has its own meaning, and no target
+    /// folder is decided either.
     #[test]
     fn non_segment_zones_open_nothing() {
         for zone in [HitZone::Chevron(0), HitZone::Overflow, HitZone::Blank] {
             assert_eq!(
                 context_menu_segment(Some(zone), zone),
                 None,
-                "{zone:?} でメニューを出してはいけない"
+                "{zone:?} must not show the menu"
             );
         }
     }
 
-    /// 右ボタンを押していない状態（`None`）で離上だけ届いても出さない。バーの外で押して
-    /// バーの上で離した場合がこれ（キャプチャを取っていない側のボタン）。
+    /// Nothing is shown even if only a release arrives without the right button having been pressed
+    /// (`None`). This is the case of pressing outside the bar and releasing over it (the button on
+    /// the side that did not take capture).
     #[test]
     fn a_release_without_a_press_opens_nothing() {
         assert_eq!(context_menu_segment(None, HitZone::Segment(0)), None);

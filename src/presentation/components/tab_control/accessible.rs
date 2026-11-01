@@ -1,20 +1,23 @@
-//! タブバー（#75）の項目を支援技術へ公開する（#1222）。
+//! Exposes the items of the tab bar (#75) to assistive technology (#1222).
 //!
-//! COM の作法・child id の規約・WinEvent の送出は
-//! [`accessibility::bar`](crate::presentation::accessibility::bar) が持つ。ここが担うのは
-//! 「今どのタブが、どんな状態で並んでいるか」を数え上げることだけ。
+//! The COM conventions, the child id rules and the sending of WinEvents are held by
+//! [`accessibility::bar`](crate::presentation::accessibility::bar). All that is done here is to
+//! enumerate "which tabs are lined up right now, and in what state".
 //!
-//! タブは `items` と `layouts` が 1:1 なので、child id は素直に表示順 + 1 になる。ただし
-//! **窓からはみ出したタブ**は `OFFSCREEN` として報告する。タブ幅圧縮（#1255）が効いている
-//! 間ははみ出さないので、実際に報告されるのは横スクロール（#1257）に切り替わったときだけ。
-//! 送るたびに出入りするので、状態の版数（[`BarSignature::states`]）にも畳んで通知へ乗せる。
+//! Tabs map 1:1 between `items` and `layouts`, so the child id is simply display order + 1.
+//! However, **a tab that sticks out of the viewport** is reported as `OFFSCREEN`. While tab width
+//! compression (#1255) is in effect nothing sticks out, so in practice this is reported only after
+//! switching to horizontal scrolling (#1257). Tabs come and go with each scroll, so this is also
+//! mixed into the state version ([`BarSignature::states`]) to be carried by the notification.
 //!
-//! 末尾には帯の付属物を足す — 新規タブ(+)ボタン（#679）は常に 1 件、横スクロールのシェブロン
-//! （#1257）は溢れている間だけ 2 件。どれも自前描画で子ウィンドウを持たないので、公開しなければ
-//! マウスでしか押せないボタンになってしまう。
+//! The tab bar's attachments are added at the end — the new-tab (+) button (#679) is always 1
+//! item, and the horizontal-scroll chevrons (#1257) are 2 items only while overflowing. All of
+//! them are self-drawn and have no child window, so if they were not exposed they would be buttons
+//! that can be pressed only with the mouse.
 //!
-//! 並びは [`item_actions`] 1 か所から作る。数え上げ・既定アクション・件数を別々に書くと、
-//! 「最後のタブを選んだつもりが + が押される」形のずれが出る。
+//! The order is built from one place, [`item_actions`]. If the enumeration, the default action and
+//! the count were written separately, a mismatch of the form "meant to select the last tab but the
+//! + is pressed" would arise.
 
 use super::scroll::{self, ScrollDir};
 use super::state::TabState;
@@ -28,18 +31,18 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダーへ渡す口。
+/// The hook that hands this bar's implementation to the common provider.
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
     focus_item: None,
 };
 
-/// 生きているタブバーの状態。既に無ければ `None`。
+/// The state of the live tab bar. `None` if it is already gone.
 ///
 /// # Safety
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// Assuming a single UI thread and no reentrancy, use it only in short scopes.
 unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut TabState> {
     if !bar::is_class(hwnd, CLASS_NAME) {
         return None;
@@ -47,11 +50,12 @@ unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut TabState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TabState).as_mut() }
 }
 
-/// `rect` が `band` に少しでも掛かっているか。
+/// Whether `rect` overlaps `band` even slightly.
 ///
-/// 幅圧縮（#1255）の下限でも収まらない枚数では、窓の外のタブは配置だけ作られて画面に出ない
-/// （#1257 の横スクロールで送れば出てくる）。矩形の有無ではなく重なりで判定しないと、
-/// 見えないタブを「見えている」と報告してしまう。
+/// For a tab count that does not fit even at the lower limit of width compression (#1255), tabs
+/// outside the viewport get only a layout and do not appear on screen (they come out when
+/// scrolled by the horizontal scrolling of #1257). Unless this is judged by overlap rather than by
+/// the existence of a rectangle, an invisible tab would be reported as "visible".
 fn intersects(band: RECT, rect: RECT) -> bool {
     rect.left < band.right
         && rect.right > band.left
@@ -59,11 +63,12 @@ fn intersects(band: RECT, rect: RECT) -> bool {
         && rect.bottom > band.top
 }
 
-/// タブが**実際に描かれる**範囲（クライアント矩形 ∩ 窓, #1257）。
+/// The range in which tabs are **actually drawn** (client rectangle ∩ viewport, #1257).
 ///
-/// 帯の付属物（+ ボタン・シェブロン）は窓の外に居るので、そちらの可視はクライアント矩形で
-/// 見る。タブをクライアント矩形で見てはいけない — 左へ送ってシェブロンの裏側へ回ったタブは
-/// クライアント矩形には掛かっているが、描画は窓でクリップされるので**見えていない**。
+/// The tab bar's attachments (the + button and the chevrons) sit outside the viewport, so their
+/// visibility is judged by the client rectangle. Tabs must not be judged by the client rectangle —
+/// a tab scrolled left and tucked behind a chevron overlaps the client rectangle, but drawing is
+/// clipped to the viewport, so it is **not visible**.
 fn visible_band(hwnd: HWND) -> (RECT, RECT) {
     let mut client = RECT::default();
     unsafe {
@@ -80,18 +85,20 @@ fn visible_band(hwnd: HWND) -> (RECT, RECT) {
     (client, band)
 }
 
-/// タブの矩形を窓で切り取る（#1257）。
+/// Clips a tab's rectangle to the viewport (#1257).
 ///
-/// 支援技術へ渡す矩形は**描画・マウスのヒットテストと同じ境界**にする。切り取らずに渡すと、
-/// 共通プロバイダーの `accHitTest` は項目を先頭から走査する（タブが付属物より前に並ぶ）ため、
-/// シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットし、`accLocation` も付属物の
-/// 下まで広がった境界を報告する。
+/// The rectangle handed to assistive technology is made **the same boundary as drawing and mouse
+/// hit testing**. If handed without clipping, the common provider's `accHitTest` scans items from
+/// the start (tabs come before the attachments), so a tab with only part of it left behind a
+/// chevron would be hit before the chevron, and `accLocation` would also report a boundary
+/// extending under the attachment.
 ///
-/// 窓に掛からないタブは幅 0 になり、`PtInRect` に勝てなくなる。`rect: None` にはしない —
-/// 共通プロバイダーの `accLocation` は `None` をバー全体へフォールバックさせるので、かえって
-/// 大きく嘘をつく。
+/// A tab that does not overlap the viewport gets width 0 and can no longer win a `PtInRect`. It is
+/// not made `rect: None` — the common provider's `accLocation` makes `None` fall back to the whole
+/// bar, which would lie even more broadly.
 fn clip_to_band(rect: RECT, band: RECT) -> RECT {
-    // 帯より窓が広い/反転した並びでも `clamp` が panic しないよう先に畳む。
+    // Settle first so that `clamp` does not panic even when the viewport is wider than the tab
+    // bar or inverted.
     let (band_left, band_right) = (band.left, band.right.max(band.left));
     let (band_top, band_bottom) = (band.top, band.bottom.max(band.top));
     let left = rect.left.clamp(band_left, band_right);
@@ -104,11 +111,12 @@ fn clip_to_band(rect: RECT, band: RECT) -> RECT {
     }
 }
 
-/// タブの可視と、端に着いたシェブロンの可否を並べたもの。
+/// The visibility of tabs and the availability of the chevrons that reached an end, lined up.
 ///
-/// [`snapshot`] が報告する `OFFSCREEN` / `UNAVAILABLE` と、変化通知の版数
-/// （[`BarSignature::states`]）を**同じ導出から**作るために切り出してある。矩形そのものを
-/// 版数に混ぜると、送っていないただのリサイズでも状態変化として流れてしまう。
+/// It is split out so that the `OFFSCREEN` / `UNAVAILABLE` reported by [`snapshot`] and the version
+/// of the change notification ([`BarSignature::states`]) are built **from the same derivation**.
+/// Mixing the rectangles themselves into the version would let a mere resize without scrolling
+/// flow as a state change.
 fn item_states(state: &TabState, band: RECT) -> (Vec<bool>, [bool; 2]) {
     let on_screen = state
         .layouts
@@ -122,22 +130,24 @@ fn item_states(state: &TabState, band: RECT) -> (Vec<bool>, [bool; 2]) {
     (on_screen, chevrons)
 }
 
-/// child id が指す項目の既定アクション。
+/// The default action of the item a child id points to.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ItemAction {
-    /// 表示順 `usize` のタブへ切り替える。
+    /// Switch to the tab at display order `usize`.
     SelectTab(usize),
-    /// 新規タブ(+)ボタン（#679）を押す。
+    /// Press the new-tab (+) button (#679).
     NewTab,
-    /// 横スクロール（#1257）のシェブロンを押す。
+    /// Press a horizontal-scroll (#1257) chevron.
     Scroll(ScrollDir),
 }
 
-/// タブの支援技術向け表示名。色が付いていれば `"{caption}, {色名}"`（#1437）。
+/// The display name of a tab for assistive technology. If it has a color, `"{caption}, {color
+/// name}"` (#1437).
 ///
-/// 変化検知の digest は同じ材料（キャプションと色, [`tab_digest_key`]）を畳む——色だけを
-/// 変えてもキャプション文字列自体は変わらないため、キャプションだけを畳むと色の変化で
-/// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
+/// The change-detection digest hashes the same material (caption and color, [`tab_digest_key`]) —
+/// changing only the color does not change the caption string itself, so hashing only the caption
+/// would mean `EVENT_OBJECT_REORDER` is not sent on a color change, and assistive technology would
+/// keep holding the old color name.
 fn tab_display_name(item: &super::state::TabItem) -> String {
     match item.color {
         Some(color) => format!(
@@ -149,20 +159,22 @@ fn tab_display_name(item: &super::state::TabItem) -> String {
     }
 }
 
-/// タブ 1 枚ぶんの digest の材料（#1437）。[`tab_display_name`] を組まずに**その材料**を
-/// 畳むのは、`notify_changes` が毎メッセージ後に走るため——名前を組むと色付きのタブごとに
-/// 文字列の確保と Fluent の検索が `WM_MOUSEMOVE` のたびに走る。
+/// The digest material for one tab (#1437). The reason to hash **that material** without building
+/// [`tab_display_name`] is that `notify_changes` runs after every message — building the name
+/// would run a string allocation and a Fluent lookup for every colored tab on every
+/// `WM_MOUSEMOVE`.
 fn tab_digest_key(item: &super::state::TabItem) -> (&str, Option<crate::domain::tag::TagColor>) {
     (item.caption.as_str(), item.color)
 }
 
-/// 公開する child の並びの版数（[`BarSignature::structure`]）。並びの材料に、言語切替の版数
-/// （[`TabState::locale_epoch`](super::state::TabState::locale_epoch)）を混ぜる——色名は
-/// 今のロケールで訳されるので、言語だけが変わっても名前は変わる（#1437）。
+/// The version of the order of exposed children ([`BarSignature::structure`]). The version of the
+/// language switch ([`TabState::locale_epoch`](super::state::TabState::locale_epoch)) is mixed into
+/// the material of the order — color names are translated in the current locale, so the name
+/// changes even if only the language changes (#1437).
 fn structure_digest(state: &super::state::TabState, actions: &[ItemAction]) -> u64 {
     let items = bar::digest(actions.iter().map(|action| match action {
         ItemAction::SelectTab(i) => tab_digest_key(&state.items[*i]),
-        // キャプションと衝突しないよう、付属物には識別子を割り当てる。
+        // Assign identifiers to the attachments so that they do not collide with captions.
         ItemAction::NewTab => ("\u{0}new-tab", None),
         ItemAction::Scroll(ScrollDir::Left) => ("\u{0}scroll-left", None),
         ItemAction::Scroll(ScrollDir::Right) => ("\u{0}scroll-right", None),
@@ -170,10 +182,11 @@ fn structure_digest(state: &super::state::TabState, actions: &[ItemAction]) -> u
     bar::digest([items, u64::from(state.locale_epoch.get())].into_iter())
 }
 
-/// 公開する項目の並び。**数え上げ・既定アクション・件数はすべてここから作る。**
+/// The order of exposed items. **The enumeration, the default action and the count are all built
+/// from here.**
 ///
-/// タブが先で、付属物が後。シェブロン（#1257）は溢れている間だけ現れるので、件数は
-/// `タブ枚数 + 1` か `+ 3` のどちらかになる。
+/// Tabs come first, attachments after. The chevrons (#1257) appear only while overflowing, so the
+/// count is either `tab count + 1` or `+ 3`.
 fn item_actions(tab_count: usize, overflow: bool) -> Vec<ItemAction> {
     let mut actions: Vec<ItemAction> = (0..tab_count).map(ItemAction::SelectTab).collect();
     actions.push(ItemAction::NewTab);
@@ -184,7 +197,7 @@ fn item_actions(tab_count: usize, overflow: bool) -> Vec<ItemAction> {
     actions
 }
 
-/// 現在並んでいる項目を数え上げる。
+/// Enumerates the items currently lined up.
 fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     let (client, band) = visible_band(hwnd);
     let state = unsafe { live_state(hwnd) }?;
@@ -198,7 +211,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
         .into_iter()
         .map(|action| match action {
             ItemAction::SelectTab(index) => {
-                // 描画と同じ境界で公開する（窓の外にはみ出した部分は渡さない）。
+                // Expose at the same boundary as drawing (the part sticking out of the viewport is
+                // not handed over).
                 let rect = state
                     .layouts
                     .get(index)
@@ -211,8 +225,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                         selectable: true,
                         selected,
                         focusable: true,
-                        // タブバーは項目単位のキーボードフォーカスを持たない。選択中のタブが
-                        // フォーカス位置でもある（Explorer のタブと同じ扱い）。
+                        // The tab bar has no per-item keyboard focus. The selected tab is also the
+                        // focus position (the same treatment as Explorer's tabs).
                         focused: selected,
                         bar_focused,
                         available: true,
@@ -224,8 +238,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     action: Some(switch.clone()),
                 }
             }
-            // + ボタンは帯の右端へ留まるので、タブと違って画面外にはならない（幅がボタン
-            // 1 個ぶんも無い間だけ掛からない）。
+            // The + button stays at the right end of the tab bar, so unlike tabs it does not go
+            // off screen (it fails to overlap only while the width is less than one button).
             ItemAction::NewTab => {
                 let rect = new_tab_button::rect_for(
                     &state.layouts,
@@ -249,8 +263,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     action: Some(press.clone()),
                 }
             }
-            // 端に着いたシェブロンは `UNAVAILABLE`。押しても動かないことを、見た目（淡色）と
-            // 同じだけ支援技術にも伝える。
+            // A chevron that reached an end is `UNAVAILABLE`. That pressing it does not move is
+            // conveyed to assistive technology just as much as by the look (faded color).
             ItemAction::Scroll(dir) => {
                 let rect = scroll::button_rect(dir, state.client_width, state.dpi);
                 let enabled = chevron_enabled[usize::from(dir == ScrollDir::Right)];
@@ -270,10 +284,11 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                         ..Default::default()
                     }),
                     rect: Some(rect),
-                    // 端に着いたら既定アクションごと落とす。共通プロバイダーは
-                    // 「アクションを持たない項目＝無効なボタン」として `accDoDefaultAction` を
-                    // `S_FALSE` で断る。`UNAVAILABLE` と言いながら押せるアクションを見せると、
-                    // 支援技術からは「成功したのに何も起きない」状態になる。
+                    // On reaching an end, drop the default action along with it. The common
+                    // provider refuses `accDoDefaultAction` with `S_FALSE` as "an item without an
+                    // action = a disabled button". Showing an executable action while saying
+                    // `UNAVAILABLE` would put assistive technology in a state of "succeeded but
+                    // nothing happened".
                     action: enabled.then(|| press.clone()),
                 }
             }
@@ -283,13 +298,13 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     Some(BarSnapshot {
         role: ROLE_SYSTEM_PAGETABLIST,
         extra_state: 0,
-        // フォーカスは Win32 のもの（クリックで受け取る帯）。
+        // Focus belongs to Win32 (a tab bar that receives it by click).
         focus_authority: None,
         items,
     })
 }
 
-/// 表示順 `index` の項目の既定アクションを実行する。
+/// Runs the default action of the item at display order `index`.
 fn do_default_action(hwnd: HWND, index: usize) -> bool {
     let message = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
@@ -298,11 +313,12 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
         let actions = item_actions(state.items.len(), state.geometry.overflow);
         match actions.get(index) {
             None => return false,
-            // スクロール（#1257）は親へ知らせるものが無い（帯の中で完結する）。
+            // Scrolling (#1257) has nothing to tell the parent (it completes within the tab bar).
             Some(ItemAction::Scroll(dir)) => {
-                // 端に着いていたら**失敗**を返す。`snapshot` 側で既定アクションごと落として
-                // あるので通常はここへ届かないが、成否を可否と同じ 1 つの条件から出しておく
-                // （「成功したのに何も起きない」が起きえない形にする）。
+                // If it has reached an end, return **failure**. `snapshot` has already dropped the
+                // default action in that case, so normally this is not reached, but derive the
+                // success/failure from the same single condition as the availability (so that
+                // "succeeded but nothing happened" cannot occur).
                 if !scroll::can_scroll(&state.geometry, state.scroll_x, *dir) {
                     return false;
                 }
@@ -324,17 +340,19 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
             Some(ItemAction::SelectTab(i)) => event_handler::select_tab(state, hwnd, *i),
         }
     };
-    // 借用を手放してから送る（親はこの通知の中でタブ内容を差し替え、このバーを読み返す）。
+    // Release the borrow before sending (the parent swaps the tab contents inside this
+    // notification and reads this bar back).
     event_handler::send_to_parent(hwnd, message);
     true
 }
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`).
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     bar::on_get_object(hwnd, wparam, ACCESS)
 }
 
-/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
+/// Sends WinEvents if anything changed since the last notification. Assumed to be called after
+/// every message.
 pub(super) fn notify_changes(hwnd: HWND) {
     let (_, band) = visible_band(hwnd);
     let events = {
@@ -344,17 +362,20 @@ pub(super) fn notify_changes(hwnd: HWND) {
         let (on_screen, chevron_enabled) = item_states(state, band);
         let actions = item_actions(state.items.len(), state.geometry.overflow);
         let current = BarSignature {
-            // **公開する child の並びそのもの**を版数にする。キャプションだけだと、溢れの
-            // 有無でシェブロン 2 件が出入りしても値が変わらず（#1257）、`EVENT_OBJECT_REORDER`
-            // が飛ばないまま支援技術が古い child id 列を握り続ける。
+            // Make **the order of exposed children itself** the version. With captions alone, the
+            // value would not change when the 2 chevrons come and go with overflow (#1257), and
+            // without `EVENT_OBJECT_REORDER` being sent assistive technology would keep holding
+            // the old child id sequence.
             structure: structure_digest(state, &actions),
-            // タブに可否の概念は無い（常に切り替えられる）。+ ボタン（#679）も常に押せる。
-            // 変わるのは横スクロール（#1257）まわり — 端に着いたシェブロンの可否と、送りで
-            // 出入りするタブの可視。**報告する値そのもの**を版数にするので、ただのリサイズや
-            // 幅圧縮では流れず、見え方が実際に変わったときだけ通知が出る。
+            // Tabs have no notion of availability (they can always be switched to). The + button
+            // (#679) can always be pressed too. What changes is around horizontal scrolling
+            // (#1257) — the availability of a chevron that reached an end, and the visibility of
+            // tabs that come and go with scrolling. The **reported values themselves** are made
+            // the version, so a mere resize or width compression does not flow, and a notification
+            // goes out only when the appearance actually changes.
             states: bar::digest(on_screen.into_iter().chain(chevron_enabled)),
-            // 付属物のぶんだけ多い。スナップショットの件数と食い違うと、可否変化の通知が
-            // 末尾の child id へ届かなくなる。
+            // Larger by the attachments. If it disagrees with the snapshot's count, the
+            // notification of an availability change no longer reaches the last child id.
             item_count: actions.len(),
             focused: state.selected_index,
             selected: state.selected_index,
@@ -362,8 +383,8 @@ pub(super) fn notify_changes(hwnd: HWND) {
         };
         bar::events_for(current, &mut state.last_a11y)
     };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのバーを読み返しても状態を二重借用しない。
+    // Release the borrow before sending. WinEvent hooks can run synchronously in-process, so even
+    // if a client reads this bar back, the state is not borrowed twice.
     bar::emit(hwnd, events);
 }
 
@@ -385,42 +406,45 @@ mod tests {
         let client = rect(0, 200);
         assert!(intersects(client, rect(0, 100)));
         assert!(intersects(client, rect(100, 200)));
-        // 右端に少しでも掛かっていれば見えている。
+        // If it overlaps the right edge even slightly, it is visible.
         assert!(intersects(client, rect(199, 300)));
     }
 
     #[test]
     fn tabs_pushed_past_the_right_edge_are_not_on_screen() {
-        // 窓を超えたタブは配置だけあって見えない（送れば出てくる, #1257）。矩形の有無で
-        // 判定すると、これを「見えている」と報告してしまう。
+        // A tab beyond the viewport has only a layout and is invisible (it comes out when
+        // scrolled, #1257). Judging by the existence of a rectangle would report it as "visible".
         let client = rect(0, 200);
         assert!(!intersects(client, rect(200, 300)));
         assert!(!intersects(client, rect(400, 500)));
-        // 左へ送って窓の外へ出たタブも同じ。
+        // The same for a tab scrolled left and out of the viewport.
         assert!(!intersects(client, rect(-120, -20)));
     }
 
-    /// タブの可視は**クライアント矩形ではなく窓**で決まる（#1257）。
+    /// The visibility of a tab is decided by **the viewport, not the client rectangle** (#1257).
     ///
-    /// 左へ送ってシェブロンの裏側へ回ったタブはクライアント矩形には掛かっているが、描画は
-    /// 窓でクリップされるので見えていない。クライアント矩形で判定すると、支援技術には
-    /// 「見えている」と報告しながら画面には出ていない状態になる。
+    /// A tab scrolled left and tucked behind a chevron overlaps the client rectangle, but drawing
+    /// is clipped to the viewport so it is not visible. Judging by the client rectangle would
+    /// leave assistive technology told "visible" while it does not appear on screen.
     #[test]
     fn a_tab_hidden_behind_the_chevron_is_reported_offscreen() {
         let client = rect(0, 200);
-        // 帯 [0,200) に対し、シェブロンぶんを除いた窓が [45,160)。
+        // For the tab bar [0,200), the viewport excluding the chevrons is [45,160).
         let band = RECT {
             left: 45,
             right: 160,
             ..client
         };
-        // 左シェブロンの裏側にだけ掛かっているタブ。
-        assert!(intersects(client, rect(-45, 45)), "帯には掛かっている");
-        assert!(!intersects(band, rect(-45, 45)), "窓には出ていない");
-        // 右シェブロン側も同じ。
+        // A tab that overlaps only behind the left chevron.
+        assert!(intersects(client, rect(-45, 45)), "it overlaps the tab bar");
+        assert!(
+            !intersects(band, rect(-45, 45)),
+            "it is not in the viewport"
+        );
+        // The same on the right chevron side.
         assert!(intersects(client, rect(160, 250)));
         assert!(!intersects(band, rect(160, 250)));
-        // 窓に 1px でも掛かっていれば見えている。
+        // If it overlaps the viewport even by 1px, it is visible.
         assert!(intersects(band, rect(-45, 46)));
         assert!(intersects(band, rect(159, 250)));
     }
@@ -438,24 +462,25 @@ mod tests {
         }
     }
 
-    /// 色付きタブの支援技術向け名前には色名が含まれる（#1437）。
+    /// The accessible name of a colored tab includes the color name (#1437).
     #[test]
     fn colored_tab_name_includes_the_color_name() {
         let item = tab_item("Work", Some(crate::domain::tag::TagColor::Red));
         let name = tab_display_name(&item);
         assert!(name.starts_with("Work"));
-        assert_ne!(name, "Work", "色名が付いていない: {name}");
+        assert_ne!(name, "Work", "no color name attached: {name}");
     }
 
-    /// 無色のタブは従来どおりキャプションそのまま。
+    /// An uncolored tab is just the caption as before.
     #[test]
     fn uncolored_tab_name_is_just_the_caption() {
         let item = tab_item("Work", None);
         assert_eq!(tab_display_name(&item), "Work");
     }
 
-    /// 色だけを変えても、通知の構造版数（digest）は変わる必要がある——さもないと
-    /// `EVENT_OBJECT_REORDER` が飛ばず、支援技術が古い色名を握り続ける。
+    /// Even when only the color changes, the notification's structure version (digest) must change
+    /// — otherwise `EVENT_OBJECT_REORDER` is not sent, and assistive technology keeps holding the
+    /// old color name.
     #[test]
     fn digest_changes_when_only_the_color_changes() {
         let plain = tab_item("Work", None);
@@ -465,8 +490,9 @@ mod tests {
         assert_ne!(uncolored, colored);
     }
 
-    /// 言語切替（`apply_accessible_name` が版数を進める）だけでも並びの版数は変わる——色名は
-    /// 今のロケールで訳すので、キャプションも色も同じまま名前が変わる（#1437 PR レビュー P2）。
+    /// The version of the order changes with only a language switch (`apply_accessible_name`
+    /// advances the version) — color names are translated in the current locale, so the name
+    /// changes while the caption and the color stay the same (#1437 PR review P2).
     #[test]
     fn structure_digest_changes_when_only_the_locale_epoch_advances() {
         let state = super::super::state::TabState {
@@ -478,26 +504,26 @@ mod tests {
         assert_eq!(
             before,
             structure_digest(&state, &actions),
-            "同じ入力なら同じ版数"
+            "the same input gives the same version"
         );
         state.locale_epoch.set(state.locale_epoch.get() + 1);
         assert_ne!(before, structure_digest(&state, &actions));
     }
 
-    /// 末尾の 1 件は + ボタン、その先は無い（#679）。
+    /// The last item is the + button, and there is nothing beyond it (#679).
     #[test]
     fn the_last_item_is_the_new_tab_button() {
         let actions = item_actions(3, false);
         assert_eq!(actions[0], ItemAction::SelectTab(0));
         assert_eq!(actions[2], ItemAction::SelectTab(2));
         assert_eq!(actions[3], ItemAction::NewTab);
-        assert_eq!(actions.len(), 4, "+ の先は無い");
+        assert_eq!(actions.len(), 4, "nothing beyond the +");
     }
 
-    /// 溢れている間はシェブロン 2 件が + の後ろに付く（#1257）。
+    /// While overflowing, the 2 chevrons come after the + (#1257).
     ///
-    /// 件数は通知の版数（`item_count`）にも使うので、ここがずれると可否変化が末尾の child id
-    /// へ届かなくなる。
+    /// The count is also used for the notification version (`item_count`), so if it drifts here
+    /// an availability change no longer reaches the last child id.
     #[test]
     fn the_scroll_chevrons_appear_only_while_the_strip_overflows() {
         let actions = item_actions(3, true);
@@ -512,19 +538,26 @@ mod tests {
                 ItemAction::Scroll(ScrollDir::Right),
             ]
         );
-        assert_eq!(item_actions(3, false).len(), 4, "溢れていなければ出ない");
+        assert_eq!(
+            item_actions(3, false).len(),
+            4,
+            "not shown when nothing overflows"
+        );
     }
 
-    /// タブが 1 枚も無くても + はある（`Pane` は必ず 1 枚持つが、公開側で前提にはしない）。
+    /// Even with no tabs at all, the + exists (`Pane` always holds one, but the exposing side does
+    /// not assume it).
     #[test]
     fn a_bar_without_tabs_still_offers_the_new_tab_button() {
         assert_eq!(item_actions(0, false), vec![ItemAction::NewTab]);
     }
 
-    /// 支援技術へ渡す矩形は窓で切り取る（#1257, PR#1265 レビュー指摘）。
+    /// The rectangle handed to assistive technology is clipped to the viewport (#1257, PR#1265
+    /// review comment).
     ///
-    /// 共通プロバイダーの `accHitTest` は項目を**先頭から**走査し、タブは付属物より前に並ぶ。
-    /// 切り取らずに渡すと、シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットする。
+    /// The common provider's `accHitTest` scans items **from the start**, and tabs come before the
+    /// attachments. If handed without clipping, a tab with only part of it left behind a chevron is
+    /// hit before the chevron.
     #[test]
     fn the_rect_handed_to_assistive_tech_stops_at_the_viewport() {
         let band = RECT {
@@ -534,22 +567,24 @@ mod tests {
             bottom: 30,
         };
 
-        // まるごと窓の中なら素通し。
+        // Entirely inside the viewport passes through as is.
         assert_eq!(clip_to_band(rect(60, 140), band), rect(60, 140));
 
-        // 左右に食み出したぶんは落とす。
+        // The parts sticking out to the left and right are dropped.
         assert_eq!(clip_to_band(rect(-20, 90), band), rect(45, 90));
         assert_eq!(clip_to_band(rect(120, 250), band), rect(120, 160));
 
-        // 窓に掛からないタブは幅 0 ＝ `PtInRect` に勝てない（`None` にするとプロバイダーが
-        // バー全体へフォールバックしてしまうので、潰した矩形を渡す）。
+        // A tab that does not overlap the viewport gets width 0 = it cannot win a `PtInRect`
+        // (making it `None` would let the provider fall back to the whole bar, so hand over a
+        // collapsed rectangle).
         let hidden = clip_to_band(rect(-120, -20), band);
         assert_eq!(hidden.right - hidden.left, 0);
         assert!(hidden.left >= band.left && hidden.right <= band.right);
         let hidden = clip_to_band(rect(200, 300), band);
         assert_eq!(hidden.right - hidden.left, 0);
 
-        // 窓が潰れていても矩形は反転しない（`clamp` の panic 条件でもある）。
+        // Even with a collapsed viewport the rectangle does not invert (it is also the panic
+        // condition of `clamp`).
         let empty = RECT {
             left: 60,
             right: 40,
@@ -559,10 +594,11 @@ mod tests {
         assert!(clipped.left <= clipped.right && clipped.top <= clipped.bottom);
     }
 
-    /// 溢れの有無で公開する child の並びが変われば `structure` も変わる（#1257, PR#1265）。
+    /// If the order of exposed children changes with the presence of overflow, `structure` changes
+    /// too (#1257, PR#1265).
     ///
-    /// キャプションだけの版数だと、シェブロン 2 件の出入りで `EVENT_OBJECT_REORDER` が飛ばず、
-    /// 支援技術が古い child id 列を握り続ける。
+    /// With a version of captions only, `EVENT_OBJECT_REORDER` is not sent when the 2 chevrons come
+    /// and go, and assistive technology keeps holding the old child id sequence.
     #[test]
     fn the_structure_signature_notices_the_chevrons_coming_and_going() {
         let captions = ["A", "B", "C"];
@@ -580,13 +616,13 @@ mod tests {
         assert_ne!(
             structure(true),
             structure(false),
-            "シェブロンが出入りしても版数が同じ ＝ reorder が飛ばない"
+            "same version although the chevrons come and go = no reorder is sent"
         );
     }
 
     #[test]
     fn an_empty_bar_shows_nothing() {
-        // resize 前はクライアント幅が 0 になりうる。そのとき全タブが画面外。
+        // Before a resize the client width can be 0. In that case every tab is off screen.
         let client = rect(0, 0);
         assert!(!intersects(client, rect(0, 100)));
     }

@@ -1,21 +1,25 @@
-//! DriveBar（#832）。利用可能なドライブ（`C:\` 等）を選択する自前描画コントロール。
+//! DriveBar (#832). A self-drawn control for choosing among the available drives (`C:\` etc.).
 //!
-//! 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）だったが、ヘッダー帯へ Mica を広げた
-//! （#822）結果、システム COMBOBOX の描画がグラス面でアルファ 0 を残して**退色**した
-//! （ライトは文字が薄れ、ダークは白箱で悪目立ち）。親（`WS_CLIPCHILDREN`）とツールバー
-//! （`WS_CLIPSIBLINGS`）が子矩形をクリップするため背後へ不透明バックプレートを敷けない。
+//! It used to be a plain `WC_COMBOBOX` (`CBS_DROPDOWNLIST`), but after Mica was extended into the
+//! header band (#822), the system COMBOBOX drawing left alpha 0 on the glass surface and
+//! **faded** (in light the text got pale, and in dark it stood out as a white box). The parent
+//! (`WS_CLIPCHILDREN`) and the toolbar (`WS_CLIPSIBLINGS`) clip the child rectangle, so an
+//! opaque backplate cannot be laid behind it.
 //!
-//! そこでコマンドバー（#677）／パンくず（#676）と同じ流儀の**自前描画ウィンドウ**にし、
-//! 島（角丸フィールド）を [`AaCanvas`](crate::presentation::gdiplus::AaCanvas) で不透明に
-//! 塗って「Mica 帯上の不透明の島」として見せる。ドロップダウンは自前ポップアップ
-//! （`popup_menu`、#853）で、`popup_host` を通して開く。
+//! So it was made a **self-drawn window** in the same style as the command bar (#677) and the
+//! breadcrumb (#676), and the island (a rounded-corner field) is painted opaquely with
+//! [`AaCanvas`](crate::presentation::gdiplus::AaCanvas) so that it shows up as "an opaque island
+//! on the Mica band". The dropdown is a self-drawn popup (`popup_menu`, #853), opened through
+//! `popup_host`.
 //!
-//! トレイト [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation) の
-//! 契約（`add_drive` / `get_selected_drive` / `select_drive_from_path` 等）と、選択時に親へ
-//! 送る `WM_COMMAND(id, CBN_SELCHANGE)` は #832 の置換時点では従来どおりで、呼び出し側
-//! （`pane_controller` / `control.rs` / 初期化）とナビゲーション経路は無変更だった。ただし
-//! 通知の**条件**だけはその後システム COMBOBOX から意図的に外している（#972。同一項目の
-//! 再選択でも通知する。[`event_handler`] 参照）。
+//! The contract of the trait
+//! [`DriveBarOperation`](crate::presentation::components::specs::DriveBarOperation)
+//! (`add_drive` / `get_selected_drive` / `select_drive_from_path` etc.) and the
+//! `WM_COMMAND(id, CBN_SELCHANGE)` sent to the parent on selection stayed as before at the time
+//! of the #832 replacement, and the callers (`pane_controller` / `control.rs` / initialization)
+//! and the navigation route were unchanged. Only the **condition** of the notification was
+//! later deliberately detached from the system COMBOBOX (#972: re-selecting the same item also
+//! notifies; see [`event_handler`]).
 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::theme::DriveBarColors;
@@ -42,24 +46,28 @@ mod state;
 
 use state::DriveBarState;
 
-/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+/// The window class name. The single definition for registration, creation and the class check
+/// of [`accessible`].
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerDriveBar");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。この島が張る唯一のタイマー。
+/// The `SetTimer` ID that advances the hover fade (#682). The only timer this island sets.
 const HOVER_FADE_TIMER_ID: usize = 1;
 
-/// `path` のドライブレター（`X:`）に一致する `drives` 内のインデックスを返す。
+/// Returns the index in `drives` that matches the drive letter (`X:`) of `path`.
 ///
-/// ディスク配下でないパス（ホーム/セクション/クラウド）や一致なしでは `None`。
+/// Returns `None` for a path that is not under a disk (home / section / cloud) or when nothing
+/// matches.
 ///
-/// 比較は大文字小文字を無視し、**項目側の末尾区切り（`\` / `/`）を落としてから**行う。
-/// 項目の供給元 `FileSystem::list_drives()` はローカルで `"C:\"` 形式を返す一方、パスから
-/// 作れるのは `"C:"` なので、素の完全一致では永久に噛み合わない（#972）。自前描画化（#832）
-/// 以前は `CB_FINDSTRING` の**前方一致**が `"C:"` を `"C:\"` に噛み合わせており、完全一致へ
-/// 置き換えた時点でこの正規化が必要になっていた。
+/// The comparison ignores case and is done **after dropping the trailing separator (`\` / `/`)
+/// on the item side**. The item source `FileSystem::list_drives()` returns the `"C:\"` form
+/// locally, while all that can be built from a path is `"C:"`, so a plain exact match never
+/// matches (#972). Before the move to self-drawing (#832), the **prefix match** of
+/// `CB_FINDSTRING` made `"C:"` match `"C:\"`, and this normalization became necessary the
+/// moment it was replaced with an exact match.
 ///
-/// テストモック `MockDriveBar`（#976）もこの関数をそのまま使う。モック側で規則を書き直すと
-/// 本番と乖離し、乖離そのものを検出できないテストになるため。
+/// The test mock `MockDriveBar` (#976) also uses this function as is. If the rule were rewritten
+/// on the mock side, it would diverge from production, and the test could not detect the
+/// divergence itself.
 pub(crate) fn drive_index_for_path(drives: &[String], path: &str) -> Option<usize> {
     let path = std::path::Path::new(path);
     let std::path::Component::Prefix(prefix) = path.components().next()? else {
@@ -92,7 +100,8 @@ impl DriveBar {
                 state.as_mut() as *mut DriveBarState as isize,
             );
         }
-        // 空き容量ツールチップ（#881）。文字列と矩形は選択・リサイズ・hover 開始で張り替える。
+        // The free-space tooltip (#881). The string and the rectangle are re-set on selection,
+        // resize and hover start.
         *state.tooltip.borrow_mut() = capacity::create_tooltip(parent, handle);
 
         Self::apply_accessible_name_to(handle);
@@ -100,10 +109,11 @@ impl DriveBar {
         Ok(Self { handle, state })
     }
 
-    /// 支援技術向けの名前（#802）を帯へ載せる。ドライブ項目は自前描画・ドロップダウンは
-    /// ポップアップメニューのため、項目単位の公開は後続 Issue。
+    /// Puts the name for assistive technology (#802) on the band. The drive items are
+    /// self-drawn and the dropdown is a popup menu, so exposing them per item is left to a
+    /// follow-up Issue.
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    /// **Both creation and the locale switch (#1667) go through here.**
     fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::set_accessible_name(
             handle,
@@ -120,19 +130,19 @@ impl DriveBar {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                // 全面を WM_PAINT で塗るため背景ブラシは持たない。
+                // The whole surface is painted in WM_PAINT, so there is no background brush.
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視
+            RegisterClassExW(&wc); // Ignore the already-registered error
 
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 w!(""),
-                // WS_CLIPSIBLINGS: コマンドバーと帯を共有する兄弟のため、互いの描画が
-                // 重ならないようクリップする。
+                // WS_CLIPSIBLINGS: it is a sibling that shares the band with the command bar, so
+                // clip so that their drawing does not overlap.
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0),
                 0,
                 0,
@@ -146,11 +156,13 @@ impl DriveBar {
         }
     }
 
-    /// ウィンドウプロシージャ本体。
+    /// The window procedure body.
     ///
-    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
-    /// WinEvent を出す（#1222）。選択はナビゲーションに追随して外から動くため、変化させた側に
-    /// 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
+    /// The message handling itself is done by [`Self::dispatch`]; here, after handling, a
+    /// WinEvent is raised for assistive technology (#1222). The selection moves from outside
+    /// following the navigation, so instead of making the side that changed it remember to
+    /// notify, the current value is derived after every message and compared with the previous
+    /// one.
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
@@ -164,8 +176,8 @@ impl DriveBar {
 
     unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
-            // 支援技術からの問い合わせ（#1222）。ドライブ項目を公開するのは `OBJID_CLIENT`
-            // だけで、ウィンドウ枠は既定の標準オブジェクトに任せる。
+            // A query from assistive technology (#1222). Only `OBJID_CLIENT` exposes the drive
+            // items; the window frame is left to the default standard object.
             if message == WM_GETOBJECT
                 && crate::presentation::accessibility::bar::is_client_object(lparam)
             {
@@ -189,7 +201,7 @@ impl DriveBar {
                     event_handler::on_hover_fade_tick(state, window)
                 }
                 WM_LBUTTONDOWN => event_handler::handle_lbutton_down(state, window),
-                // 取り外し（#1495）。右クリックと Shift+F10 / アプリケーションキーの両方。
+                // Eject (#1495). Both right-click and Shift+F10 / the Application key.
                 WM_CONTEXTMENU => event_handler::handle_context_menu(state, window, lparam),
                 WM_GETDLGCODE => event_handler::handle_getdlgcode(),
                 WM_KEYDOWN => {
@@ -208,10 +220,12 @@ impl DriveBar {
         }
     }
 
-    /// 配色・DPI・フォントを反映する（`Toolbar` のテーマ適用・DPI 変更から呼ばれる）。
+    /// Applies the colors, DPI and font (called from the theme application and DPI change of
+    /// `Toolbar`).
     ///
-    /// `menu_style` はドロップダウンを自前ポップアップ（#853）で描くためのテーマ。開くたびに
-    /// 読むので、ここで最新へ差し替えておけばテーマ切替は次に開いた時点で反映される。
+    /// `menu_style` is the theme for drawing the dropdown with the self-drawn popup (#853). It is
+    /// read each time the popup opens, so if it is swapped for the latest here, a theme switch
+    /// takes effect the next time it opens.
     pub fn apply_theme(
         &self,
         colors: DriveBarColors,
@@ -226,7 +240,8 @@ impl DriveBar {
         self.invalidate_self();
     }
 
-    /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき島の外周を塗らずグラスを残す。
+    /// Applies whether Mica is extended into the header band (#822). When true, the outer edge of
+    /// the island is not painted and the glass is left.
     pub fn set_mica_active(&self, active: bool) {
         if self.state.mica_active.get() != active {
             self.state.mica_active.set(active);
@@ -256,9 +271,10 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
 
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
-            // HWND_TOP で兄弟の最前面へ置く。コマンドバー（#677）は WS_CLIPSIBLINGS で
-            // **上位の兄弟**を避けて描くため、DriveBar が上位でないとコマンドバーの塗りに
-            // 島が覆われて消える（共有サーフェス上の子ウィンドウのため）。
+            // Place it at the front of its siblings with HWND_TOP. The command bar (#677) draws
+            // around its **higher siblings** with WS_CLIPSIBLINGS, so unless the DriveBar is
+            // higher, the island is covered by the command bar's paint and disappears (because
+            // they are child windows on a shared surface).
             let _ = SetWindowPos(
                 self.handle,
                 Some(HWND_TOP),
@@ -269,8 +285,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
                 SWP_NOACTIVATE,
             );
         }
-        // ツールチップのツール矩形は島のクライアント全体。サイズが変わったら追随させる（#881）。
-        // リサイズはドラッグ中に連続で飛ぶため、ここで容量を問い合わせてはいけない（キャッシュのみ）。
+        // The tool rectangle of the tooltip is the whole client area of the island. Make it follow
+        // when the size changes (#881). Resizes arrive continuously during a drag, so the
+        // capacity must not be queried here (cache only).
         capacity::refresh_tooltip(&self.state, self.handle, false);
     }
 
@@ -281,8 +298,9 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     fn clear_drives(&self) {
         self.state.drives.borrow_mut().clear();
         self.state.selected.set(None);
-        // ドライブ構成の作り直し（ホットプラグ #661）。同じドライブ文字が別デバイスへ再割り当て
-        // されうるので、持ち越すと別デバイスの容量を出す（#881）。
+        // Rebuilding the drive configuration (hot plug, #661). The same drive letter can be
+        // reassigned to a different device, so if it were carried over, the capacity of a
+        // different device would be shown (#881).
         capacity::clear_cache(&self.state.capacities);
     }
 
@@ -291,17 +309,18 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     }
 
     fn select_drive_from_path(&self, path: &str) {
-        // パスから "X:" を取り出し、一致する項目を選ぶ。ディスク配下でないパス
-        // （ホーム/セクション/クラウド）では選択を変えない（従来の CB_FINDSTRING と同じ）。
+        // Extract "X:" from the path and select the matching item. For a path that is not under a
+        // disk (home / section / cloud) the selection is not changed (same as the old
+        // CB_FINDSTRING).
         let index = drive_index_for_path(&self.state.drives.borrow(), path);
         if let Some(i) = index
             && self.state.selected.get() != Some(i)
         {
             self.state.selected.set(Some(i));
             self.invalidate_self();
-            // 表示中ドライブが変わったのでツールチップも張り替え、次回 hover に備えて容量を
-            // 先読みしておく（#881）。ここは選択が**実際に変わったとき**にしか通らず、待ちも
-            // 発生しない（投げっぱなし）ので、ナビゲーションを遅らせることはない。
+            // The displayed drive changed, so re-set the tooltip too, and prefetch the capacity
+            // for the next hover (#881). This is reached only when the selection **actually
+            // changes** and involves no wait (fire-and-forget), so it never delays navigation.
             capacity::refresh_tooltip(&self.state, self.handle, true);
         }
     }
@@ -315,7 +334,8 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     }
 
     fn set_item_height(&self, _index: i32, _height: i32) {
-        // 自前描画のため不要（フィールド高はウィンドウ高で決まる）。
+        // Not needed because it is self-drawn (the field height is determined by the window
+        // height).
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -326,10 +346,10 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
 
 impl Drop for DriveBar {
     fn drop(&mut self) {
-        // 進行中の hover フェード（#682）のタイマーを落とす。
+        // Kill the timer of the hover fade in progress (#682).
         self.state.stop_hover(self.handle);
         unsafe {
-            // 破棄後に wnd_proc が dangling な state を触らないよう先に切り離す。
+            // Detach first so that wnd_proc does not touch a dangling state after destruction.
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
             if !self.handle.0.is_null() {
                 let _ = DestroyWindow(self.handle);
@@ -342,9 +362,10 @@ impl Drop for DriveBar {
 mod tests {
     use super::drive_index_for_path;
 
-    /// 項目は実際の供給元 `FileSystem::list_drives()` と同じ **末尾 `\` 付き**の形式。
-    /// 以前のフィクスチャは `"C:"` 形式で実データと乖離しており、#972（末尾 `\` の不一致で
-    /// 一切選択されない）を緑のまま通していた。
+    /// The items are in the same **form with a trailing `\`** as the actual source
+    /// `FileSystem::list_drives()`. The earlier fixture used the `"C:"` form, which diverged
+    /// from real data and let #972 (nothing is ever selected because of the trailing `\`
+    /// mismatch) pass green.
     fn drives() -> Vec<String> {
         vec!["C:\\".to_string(), "D:\\".to_string(), "Z:\\".to_string()]
     }
@@ -356,20 +377,22 @@ mod tests {
 
     #[test]
     fn matches_drive_root_path() {
-        // ドライブ直下（起動引数 / IPC で開く典型）でも一致する。
+        // It matches directly under a drive too (the typical case of opening via a startup
+        // argument / IPC).
         assert_eq!(drive_index_for_path(&drives(), r"Z:\"), Some(2));
     }
 
     #[test]
     fn match_is_case_insensitive() {
-        // list_drives の "C:\" に対しパスが小文字ドライブでも一致する。
+        // It matches the "C:\" of list_drives even when the path has a lowercase drive letter.
         assert_eq!(drive_index_for_path(&drives(), r"c:\users"), Some(0));
     }
 
     #[test]
     fn matches_regardless_of_item_trailing_separator() {
-        // 項目側の末尾区切りは正規化する。"C:\" / "C:/" / "C:" のいずれの供給形式でも一致する
-        // （#972: `list_drives` は "C:\" を返すが、素の完全一致は "C:" としか噛み合わなかった）。
+        // The trailing separator on the item side is normalized. It matches whichever of "C:\" /
+        // "C:/" / "C:" the supply form is (#972: `list_drives` returns "C:\", but a plain exact
+        // match only matched "C:").
         let variants = ["C:\\".to_string(), "C:/".to_string(), "C:".to_string()];
         for d in variants {
             assert_eq!(
@@ -382,14 +405,15 @@ mod tests {
 
     #[test]
     fn non_disk_path_selects_nothing() {
-        // ホーム/セクション/クラウド（ディスク接頭辞なし）は選択を変えない。
+        // Home / section / cloud (no disk prefix) does not change the selection.
         assert_eq!(drive_index_for_path(&drives(), "search://name?q=x"), None);
         assert_eq!(drive_index_for_path(&drives(), r"\\server\share"), None);
     }
 
     #[test]
     fn unknown_drive_selects_nothing() {
-        // 一覧に無いドライブ（取り外し等）では None。呼び出し側が既定へフォールバックする。
+        // `None` for a drive that is not in the list (ejected, etc.). The caller falls back to the
+        // default.
         assert_eq!(drive_index_for_path(&drives(), r"E:\"), None);
     }
 }

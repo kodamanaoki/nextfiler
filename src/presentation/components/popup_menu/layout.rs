@@ -1,58 +1,67 @@
-//! 自前ポップアップメニューの寸法・配置・キーボード送りの**純粋ロジック**（#853）。
+//! The **pure logic** of dimensions, placement and keyboard stepping of the custom popup menu
+//! (#853).
 //!
-//! ここには HWND も DC も出てこない。テキスト幅だけは DC が要るので測った値を
-//! [`ItemMetrics::text_width`] として受け取り、以降の計算はすべてこの層で閉じる。
-//! `TrackPopupMenu` が OS の中で持っていた「画面端で反転する」「画面より高いメニューを
-//! スクロールさせる」「区切り線と無効項目を跨いで ↑↓ を送る」を自前で持ち直す部分なので、
-//! 実機でしか確かめられない描画から切り離して単体テストの対象にする。
+//! No HWND or DC appears here. Only the text width needs a DC, so the measured value is received
+//! as [`ItemMetrics::text_width`] and every later calculation is closed inside this layer. This
+//! is the part that takes back by itself what `TrackPopupMenu` did inside the OS — "flip at the
+//! screen edge", "scroll a menu taller than the screen", "step ↑↓ across separators and disabled
+//! items" — so it is cut off from the drawing, which can be checked only on a real machine, and
+//! made a target of unit tests.
 
 use windows::Win32::Foundation::RECT;
 
-/// 96 DPI 基準の論理ピクセル値を `dpi` へ換算する。
+/// Converts a logical pixel value based on 96 DPI to `dpi`.
 fn scale(dpi: u32, value: i32) -> i32 {
     value * dpi as i32 / 96
 }
 
-/// ポップアップの寸法トークン（すべて device px。[`Metrics::for_dpi`] が唯一の作り方）。
+/// The dimension tokens of the popup (all in device px; [`Metrics::for_dpi`] is the only way to
+/// build them).
 ///
-/// 論理値は Windows 11 のコンテキストメニューの実測に合わせている。角丸 8px の外形と、
-/// 項目 1 段 32px・アイコン列 16px・テキスト開始 40px という内訳がその要点。
+/// The logical values match the measurements of the Windows 11 context menu. The key points are
+/// the outline with 8px rounded corners and the breakdown of 32px per item, a 16px icon column and
+/// text starting at 40px.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
-    /// ウィンドウ端から項目矩形までの左右の余白。ホバーの角丸バックプレートがここに収まる。
+    /// The left/right margin from the window edge to the item rectangle. The rounded hover
+    /// backplate fits in here.
     pub pad_x: i32,
-    /// ウィンドウ端から最初/最後の項目までの上下の余白。
+    /// The top/bottom margin from the window edge to the first/last item.
     pub pad_y: i32,
-    /// 通常項目 1 段の高さ。
+    /// The height of one normal item.
     pub item_height: i32,
-    /// 区切り線 1 段の高さ（線そのものは中央に 1px）。
+    /// The height of one separator (the line itself is 1px in the center).
     pub separator_height: i32,
-    /// アイコン（グリフ）の一辺。
+    /// The side length of the icon (glyph).
     pub icon_size: i32,
-    /// 項目矩形の左端からアイコン左端までの距離。
+    /// The distance from the left edge of the item rectangle to the left edge of the icon.
     pub icon_left: i32,
-    /// 項目矩形の左端からテキスト左端までの距離。
+    /// The distance from the left edge of the item rectangle to the left edge of the text.
     pub text_left: i32,
-    /// テキスト右端から項目矩形の右端（サブメニュー矢印があればその左端）までの距離。
+    /// The distance from the right edge of the text to the right edge of the item rectangle (or
+    /// the left edge of the submenu arrow, if there is one).
     pub text_right_pad: i32,
-    /// サブメニュー矢印が取る幅。持たない項目では 0 として扱う。
+    /// The width the submenu arrow takes. Treated as 0 for items without one.
     pub submenu_arrow: i32,
-    /// 文言とショートカット表記（`\t` 以降、[`split_shortcut`]）の最小の間隔。
+    /// The minimum gap between the text and the shortcut notation (from `\t` on,
+    /// [`split_shortcut`]).
     pub shortcut_gap: i32,
-    /// ウィンドウの最小幅。項目が短くても細くなりすぎないようにする。
+    /// The minimum width of the window. Keeps it from becoming too narrow even if the items are
+    /// short.
     pub min_width: i32,
-    /// テキストに許す最大幅。これを超える文言は省略記号で切る。
+    /// The maximum width allowed for the text. Text beyond it is cut with an ellipsis.
     pub max_text_width: i32,
-    /// ウィンドウ外形の角丸半径（DWM へ渡す値ではなく、自前で塗る側の半径）。
+    /// The corner radius of the window outline (not the value passed to the DWM but the radius on
+    /// the side we paint ourselves).
     pub corner_radius: i32,
-    /// ホバー/選択バックプレートの角丸半径。
+    /// The corner radius of the hover/selection backplate.
     pub item_radius: i32,
-    /// スクロール時に上下へ出る矢印帯の高さ。
+    /// The height of the arrow bands that appear at the top and bottom when scrolling.
     pub scroll_arrow_height: i32,
 }
 
 impl Metrics {
-    /// 96 DPI 基準の論理値。
+    /// Logical values based on 96 DPI.
     const PAD_X: i32 = 4;
     const PAD_Y: i32 = 4;
     const ITEM_HEIGHT: i32 = 32;
@@ -90,25 +99,27 @@ impl Metrics {
     }
 }
 
-/// レイアウト計算に要る項目 1 つぶんの情報。文言そのものは要らない（幅だけ）。
+/// The information of one item needed for the layout calculation. The text itself is not needed
+/// (only the width).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct ItemMetrics {
-    /// 区切り線か。真なら高さが変わり、選択もできない。
+    /// Whether this is a separator. If true, the height differs and it cannot be selected.
     pub separator: bool,
-    /// サブメニューを持つか。真なら右端に矢印ぶんの幅を確保する。
+    /// Whether it has a submenu. If true, the width of the arrow is reserved at the right edge.
     pub has_submenu: bool,
-    /// 実測したテキスト幅（device px）。ショートカット表記を持つ項目では `\t` より前の部分。
+    /// The measured text width (device px). For an item with a shortcut notation, the part before
+    /// `\t`.
     pub text_width: i32,
-    /// 実測したショートカット表記（`\t` 以降）の幅。持たない項目は 0。
+    /// The measured width of the shortcut notation (from `\t` on). 0 for items without one.
     pub shortcut_width: i32,
 }
 
-/// 項目の文言を、表示名とショートカット表記（`\t` 以降）に分ける。
+/// Splits the text of an item into the display name and the shortcut notation (from `\t` on).
 ///
-/// Win32 のメニューと同じ書式で、`"新しいフォルダー\tK"` のキー表記は右端へ揃えて描く
-/// （コマンドバーの「…」、#2372）。`\t` が無い・`\t` 以降が空なら表記は `None`。
-/// 分けずに 1 本で描くと `DrawText` はタブを詰めて描き、`新しいフォルダーK` と名前に
-/// 貼り付いて見える。
+/// In the same format as Win32 menus, the key notation of `"新しいフォルダー\tK"` is drawn aligned
+/// to the right edge (the "…" of the command bar, #2372). If there is no `\t`, or nothing after
+/// `\t`, the notation is `None`. If it were drawn as one piece without splitting, `DrawText`
+/// would draw the tab collapsed and it would look stuck to the name like `新しいフォルダーK`.
 pub(crate) fn split_shortcut(label: &str) -> (&str, Option<&str>) {
     match label.split_once('\t') {
         Some((name, keys)) if !keys.is_empty() => (name, Some(keys)),
@@ -117,27 +128,28 @@ pub(crate) fn split_shortcut(label: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// 計算済みのレイアウト。座標は**コンテンツ空間**（スクロール量を足す前）。
+/// The computed layout. Coordinates are in **content space** (before adding the scroll offset).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PopupLayout {
-    /// ウィンドウ幅。
+    /// The window width.
     pub width: i32,
-    /// ウィンドウ高さ。スクロールするときは上限に張り付く。
+    /// The window height. When scrolling, it sticks to the upper limit.
     pub height: i32,
-    /// 全項目を収めるのに要る高さ（上下パディング込み）。
+    /// The height needed to fit all items (including the top/bottom padding).
     pub content_height: i32,
-    /// 各項目のコンテンツ空間での上端。
+    /// The top edge of each item in content space.
     pub tops: Vec<i32>,
-    /// 各項目の高さ。
+    /// The height of each item.
     pub heights: Vec<i32>,
-    /// 画面に収まらずスクロールが要るか。
+    /// Whether it does not fit on the screen and needs scrolling.
     pub scrollable: bool,
-    /// スクロール量の上限（0..=max_scroll）。
+    /// The upper limit of the scroll offset (0..=max_scroll).
     pub max_scroll: i32,
 }
 
 impl PopupLayout {
-    /// 項目が実際に描かれる帯（スクロール矢印を除いたクライアント領域）の高さ。
+    /// The height of the band where the items are actually drawn (the client area minus the scroll
+    /// arrows).
     pub fn viewport_height(&self, m: Metrics) -> i32 {
         if self.scrollable {
             (self.height - m.scroll_arrow_height * 2).max(0)
@@ -146,7 +158,8 @@ impl PopupLayout {
         }
     }
 
-    /// クライアント座標の帯の上端（スクロール時は上矢印のぶん下がる）。
+    /// The top edge of the band in client coordinates (when scrolling, it moves down by the upper
+    /// arrow).
     pub fn viewport_top(&self, m: Metrics) -> i32 {
         if self.scrollable {
             m.scroll_arrow_height
@@ -156,10 +169,11 @@ impl PopupLayout {
     }
 }
 
-/// 項目の並びとテキスト幅からレイアウトを決める。
+/// Decides the layout from the sequence of items and the text widths.
 ///
-/// `max_height` はウィンドウ高さの上限。これを超えるとスクロール扱いになる。ルートでは
-/// [`root_max_height`]（除外矩形が無ければ作業領域の高さ）、サブメニューでは作業領域の高さが来る。
+/// `max_height` is the upper limit of the window height. Beyond it, the menu is treated as
+/// scrolling. For the root it is [`root_max_height`] (the height of the work area if there is no
+/// exclusion rectangle), and for a submenu it is the height of the work area.
 pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32) -> PopupLayout {
     let mut width = m.min_width;
     for item in items {
@@ -195,7 +209,8 @@ pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32)
     }
     let content_height = y + m.pad_y;
 
-    // 上限は最低でも矢印 2 本ぶん + 1 段は残す（極端に低い作業領域で高さが負にならないように）。
+    // Leave at least two arrows plus one item row as the upper limit (so that the height does not
+    // go negative in an extremely short work area).
     let floor = m.scroll_arrow_height * 2 + m.item_height;
     let limit = max_height.max(floor);
     if content_height <= limit {
@@ -221,20 +236,21 @@ pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32)
     }
 }
 
-/// クライアント座標のヒットテスト結果。
+/// The result of a hit test in client coordinates.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Hit {
-    /// 上スクロール矢印の帯。
+    /// The band of the up scroll arrow.
     ScrollUp,
-    /// 下スクロール矢印の帯。
+    /// The band of the down scroll arrow.
     ScrollDown,
-    /// 表示順 `index` の項目（区切り線・無効項目も含む。可否は呼び出し側が見る）。
+    /// The item at display order `index` (separators and disabled items included; the caller
+    /// checks availability).
     Item(usize),
-    /// どれでもない（パディング部分）。
+    /// None of them (the padding part).
     None,
 }
 
-/// クライアント座標 `y` がどこを指すか。`scroll` は現在のスクロール量。
+/// What the client coordinate `y` points at. `scroll` is the current scroll offset.
 pub(crate) fn hit_test(layout: &PopupLayout, m: Metrics, y: i32, scroll: i32) -> Hit {
     if layout.scrollable {
         if y < m.scroll_arrow_height {
@@ -253,9 +269,11 @@ pub(crate) fn hit_test(layout: &PopupLayout, m: Metrics, y: i32, scroll: i32) ->
     Hit::None
 }
 
-/// 選択できる項目のうち、`current` の次（`forward`）／前を返す。端では反対側へ回り込む。
+/// Returns, among the selectable items, the one after (`forward`) / before `current`. At the end
+/// it wraps around to the opposite side.
 ///
-/// `selectable` は「区切り線でなく、かつ有効」。選べる項目が 1 つも無ければ `None`。
+/// `selectable` means "not a separator and enabled". If there is no selectable item at all, it is
+/// `None`.
 pub(crate) fn step_selection(
     selectable: &[bool],
     current: Option<usize>,
@@ -265,7 +283,8 @@ pub(crate) fn step_selection(
     if n == 0 || !selectable.iter().any(|&s| s) {
         return None;
     }
-    // 未選択からは、前方なら先頭・後方なら末尾から探し始める。
+    // From the unselected state, start searching from the head when going forward and from the
+    // tail when going backward.
     let start = match current {
         Some(i) => i,
         None => {
@@ -289,7 +308,7 @@ pub(crate) fn step_selection(
     None
 }
 
-/// 選択できる最初／最後の項目（Home / End）。
+/// The first / last selectable item (Home / End).
 pub(crate) fn edge_selection(selectable: &[bool], first: bool) -> Option<usize> {
     if first {
         selectable.iter().position(|&s| s)
@@ -298,10 +317,11 @@ pub(crate) fn edge_selection(selectable: &[bool], first: bool) -> Option<usize> 
     }
 }
 
-/// 項目のアクセラレータ文字。
+/// The accelerator character of an item.
 ///
-/// 文言の `&` の直後の 1 文字（`開く(&O)` なら `O`）。`&&` はリテラルの `&` なので飛ばす。
-/// `&` を持たない文言は先頭の 1 文字を使う（区切り線など文言が空なら `None`）。
+/// The one character right after the `&` in the text (`O` for `開く(&O)`). `&&` is a literal `&`,
+/// so it is skipped. For text without `&`, the first character is used (`None` if the text is
+/// empty, as for a separator).
 pub(crate) fn mnemonic(label: &str) -> Option<char> {
     let mut chars = label.chars().peekable();
     while let Some(c) = chars.next() {
@@ -309,7 +329,7 @@ pub(crate) fn mnemonic(label: &str) -> Option<char> {
             continue;
         }
         match chars.peek() {
-            // `&&` は表示上の `&` 1 文字。アクセラレータではないので読み飛ばす。
+            // `&&` is a single `&` as displayed. It is not an accelerator, so skip it.
             Some('&') => {
                 chars.next();
             }
@@ -320,9 +340,10 @@ pub(crate) fn mnemonic(label: &str) -> Option<char> {
     label.chars().next()
 }
 
-/// アクセラレータが `ch` に一致する項目を `after` の次から巡回して探す。
+/// Searches cyclically, starting after `after`, for the item whose accelerator matches `ch`.
 ///
-/// 大小の違いは畳む（`to_lowercase`）。同じ文字で複数当たるときは押すたびに次の候補へ回る。
+/// Case differences are normalized (`to_lowercase`). When several items match the same
+/// character, each press moves on to the next candidate.
 pub(crate) fn find_by_mnemonic(
     labels: &[String],
     selectable: &[bool],
@@ -351,18 +372,21 @@ pub(crate) fn find_by_mnemonic(
     None
 }
 
-/// ルートポップアップの左上位置（スクリーン座標）を決める。
+/// Decides the top-left position (screen coordinates) of the root popup.
 ///
-/// カーソル位置の右下へ置き、右／下で作業領域を越えるときは反対側へ**反転**させる
-/// （Explorer と同じ。単に内側へ寄せるとカーソルがメニューの下に隠れる）。反転しても
-/// 収まらないときは作業領域の内側へクランプする。
+/// It is placed at the lower right of the cursor position, and when it crosses the work area on
+/// the right / bottom, it is **flipped** to the opposite side (the same as Explorer; merely
+/// pushing it inward would hide the cursor under the menu). If it still does not fit after
+/// flipping, it is clamped to the inside of the work area.
 ///
-/// `exclude` は**覆ってはいけない矩形**（`TrackPopupMenuEx` の `TPMPARAMS.rcExclude` 相当、#2558）。
-/// ドロップダウンのように anchor が押したコントロールの下端にあるとき、上へ反転する基準を
-/// anchor ではなくその上端にする。anchor 基準のままだとポップアップの下端がコントロールの
-/// 下端に揃って重なり、押下で開くドライブバーでは**開いた押下の離しが項目の上に落ちて**
-/// 押しただけで項目が実行される。高さは [`root_max_height`] で上下の広い側に収めておくこと
-/// （収まっていないとクランプで結局重なる）。
+/// `exclude` is a **rectangle that must not be covered** (equivalent to `TPMPARAMS.rcExclude` of
+/// `TrackPopupMenuEx`, #2558). When the anchor is at the bottom edge of the pressed control, as
+/// with a dropdown, the reference for flipping upward is the top edge of that control, not the
+/// anchor. With the anchor as the reference, the bottom edge of the popup would line up with the
+/// bottom edge of the control and overlap it, and in the drive bar, which opens on press, **the
+/// release of the opening press would land on an item** and the item would be executed by merely
+/// pressing. Keep the height within the larger side above/below with [`root_max_height`] (if it
+/// does not fit, the clamp makes them overlap after all).
 pub(crate) fn place_root(
     anchor: (i32, i32),
     size: (i32, i32),
@@ -384,15 +408,18 @@ pub(crate) fn place_root(
     )
 }
 
-/// ルートポップアップに許す高さの上限（device px）。これを超えるメニューはスクロールさせる。
+/// The upper limit (device px) of the height allowed for the root popup. A menu taller than this
+/// is made to scroll.
 ///
-/// 除外矩形が無ければ作業領域の高さ。あれば、その下と上の余白のうち広い側の高さ——
-/// [`place_root`] は下に収まらないときだけ上へ出すので、上限が広い側に収まっていれば
-/// どちらへ出ても除外矩形に重ならない（#2558）。除外矩形が作業領域をほぼ塞いで両側とも
-/// 余白が無いときは、重なりを避けようがないので作業領域の高さへ戻す。広い側でも
-/// [`compute_layout`] の下限（矢印帯 2 本＋1 段）に満たないときは下限が勝つので、そこでも
-/// 重なりうる（島 1 つぶんの高さでは広い側が作業領域の半分を下回らないので、ドライブバーでは
-/// 起きない）。
+/// Without an exclusion rectangle, the height of the work area. With one, the height of the
+/// larger side of the margins below and above it — [`place_root`] puts the popup above only when
+/// it does not fit below, so if the upper limit fits in the larger side, it does not overlap the
+/// exclusion rectangle wherever it appears (#2558). When the exclusion rectangle covers almost
+/// the whole work area and there is no margin on either side, the overlap cannot be avoided, so
+/// it falls back to the height of the work area. When even the larger side is below the lower
+/// bound of [`compute_layout`] (two arrow bands + one item row), the lower bound wins, so an
+/// overlap is possible there too (with the height of a single island, the larger side never falls
+/// below half of the work area, so it does not happen in the drive bar).
 pub(crate) fn root_max_height(work: RECT, exclude: Option<RECT>) -> i32 {
     let full = work.bottom - work.top;
     let Some(r) = exclude else {
@@ -402,10 +429,12 @@ pub(crate) fn root_max_height(work: RECT, exclude: Option<RECT>) -> i32 {
     if side > 0 { side.min(full) } else { full }
 }
 
-/// サブメニューの左上位置（スクリーン座標）を決める。
+/// Decides the top-left position (screen coordinates) of a submenu.
 ///
-/// 親項目の右隣へ出し、右で収まらないときは親の左側へ反転する。縦は親項目の上端に
-/// 最初の項目が並ぶよう `pad_y` ぶん持ち上げ、下端で溢れるぶんだけ上へ寄せる。
+/// It appears to the right of the parent item, and when it does not fit on the right, it flips to
+/// the left side of the parent. Vertically, it is raised by `pad_y` so that the first item lines
+/// up with the top edge of the parent item, and pushed up only by the amount it overflows at the
+/// bottom edge.
 pub(crate) fn place_submenu(
     parent_window: RECT,
     item_top: i32,
@@ -428,10 +457,12 @@ pub(crate) fn place_submenu(
     )
 }
 
-/// キーボードで `index` を選んだときに必要なスクロール量（現在値 `scroll` からの補正後の値）。
+/// The scroll offset needed when `index` is chosen with the keyboard (the value after correcting
+/// from the current value `scroll`).
 ///
-/// 両端では上下パディングぶんだけ余分に送って端へ吸着させる。項目の縁でちょうど止めると、
-/// 先頭/末尾を選んでいるのに 4px の余白が隠れたままになり「まだ先がある」ように見える。
+/// At both ends it scrolls extra by the top/bottom padding and snaps to the end. If it stopped
+/// exactly at the edge of the item, the 4px margin would stay hidden even though the first/last
+/// item is selected, and it would look as if "there is more beyond".
 pub(crate) fn scroll_to_reveal(layout: &PopupLayout, m: Metrics, index: usize, scroll: i32) -> i32 {
     if !layout.scrollable {
         return 0;
@@ -468,7 +499,8 @@ mod tests {
         }
     }
 
-    /// ショートカット表記は `\t` で分かれ、空の表記は無いものとして扱う（#2372）。
+    /// The shortcut notation is split at `\t`, and an empty notation is treated as absent
+    /// (#2372).
     #[test]
     fn split_shortcut_separates_keys_after_tab() {
         assert_eq!(
@@ -483,7 +515,8 @@ mod tests {
         assert_eq!(split_shortcut("名前\t"), ("名前", None));
     }
 
-    /// ショートカット表記の幅と間隔ぶんだけ広くなる。忘れると表記が文言に重なる（#2372）。
+    /// The width grows by the width of the shortcut notation plus the gap. If forgotten, the
+    /// notation overlaps the text (#2372).
     #[test]
     fn shortcut_reserves_room_after_the_label() {
         let m = Metrics::for_dpi(DPI);
@@ -518,18 +551,19 @@ mod tests {
     #[test]
     fn width_follows_the_widest_item_and_never_goes_below_the_minimum() {
         let m = Metrics::for_dpi(DPI);
-        // 短い項目だけなら最小幅。
+        // With only short items, the minimum width.
         let narrow = compute_layout(&[item(10), item(20)], m, 1000);
         assert_eq!(narrow.width, m.min_width);
 
-        // 一番広い項目が最小幅を超えたらそれに合わせる。
+        // When the widest item exceeds the minimum width, match it.
         let wide = compute_layout(&[item(10), item(300)], m, 1000);
         assert_eq!(
             wide.width,
             m.pad_x * 2 + m.text_left + 300 + m.text_right_pad
         );
 
-        // 区切り線は幅に効かない（テキストを持たないので効かせると最小幅を割る計算になる）。
+        // A separator does not affect the width (it has no text, so counting it would give a
+        // calculation below the minimum width).
         let with_sep = compute_layout(&[separator(), item(300)], m, 1000);
         assert_eq!(with_sep.width, wide.width);
     }
@@ -546,7 +580,7 @@ mod tests {
             m,
             1000,
         );
-        // 矢印ぶんだけ広い。ここを忘れると矢印が文字に重なる。
+        // Wider by the arrow. If this is forgotten, the arrow overlaps the text.
         assert_eq!(sub.width - plain.width, m.submenu_arrow);
     }
 
@@ -593,11 +627,12 @@ mod tests {
 
         assert!(
             l.scrollable,
-            "40 段 = {}px は 300px に収まらない",
+            "40 rows = {}px do not fit in 300px",
             l.content_height
         );
         assert_eq!(l.height, max_height);
-        // 見える帯は矢印 2 本ぶん狭い。ここを content_height 側で引くと最下段へ辿り着けない。
+        // The visible band is narrower by two arrows. If they were subtracted on the
+        // content_height side, the bottom row could not be reached.
         assert_eq!(l.viewport_height(m), max_height - m.scroll_arrow_height * 2);
         assert_eq!(l.max_scroll, l.content_height - l.viewport_height(m));
     }
@@ -607,24 +642,26 @@ mod tests {
         let m = Metrics::for_dpi(DPI);
         let l = compute_layout(&[item(10), separator(), item(10)], m, 1000);
 
-        // 上下パディングはどの項目でもない。
+        // The top/bottom padding is not any item.
         assert_eq!(hit_test(&l, m, 0, 0), Hit::None);
         assert_eq!(hit_test(&l, m, m.pad_y, 0), Hit::Item(0));
         assert_eq!(hit_test(&l, m, m.pad_y + m.item_height, 0), Hit::Item(1));
         assert_eq!(hit_test(&l, m, l.content_height - 1, 0), Hit::None);
 
-        // スクロールする版では矢印帯が上下を占め、項目はスクロール量ぶんずれる。
+        // In the scrolling version, the arrow bands occupy the top and bottom, and the items shift
+        // by the scroll offset.
         let many: Vec<ItemMetrics> = (0..40).map(|_| item(10)).collect();
         let s = compute_layout(&many, m, 300);
         assert_eq!(hit_test(&s, m, 0, 0), Hit::ScrollUp);
         assert_eq!(hit_test(&s, m, s.height - 1, 0), Hit::ScrollDown);
-        // 矢印帯の直下はまだ上パディング。最初の項目はその 1 段あと。
+        // Right below the arrow band is still the top padding. The first item comes one step
+        // after it.
         assert_eq!(hit_test(&s, m, m.scroll_arrow_height, 0), Hit::None);
         assert_eq!(
             hit_test(&s, m, m.scroll_arrow_height + m.pad_y, 0),
             Hit::Item(0)
         );
-        // 1 段ぶんスクロールすれば、同じ位置が次の項目になる。
+        // After scrolling by one row, the same position becomes the next item.
         assert_eq!(
             hit_test(&s, m, m.scroll_arrow_height + m.pad_y, m.item_height),
             Hit::Item(1)
@@ -633,29 +670,29 @@ mod tests {
 
     #[test]
     fn arrow_keys_skip_separators_and_disabled_items_and_wrap() {
-        // [有効, 区切り, 無効, 有効]
+        // [enabled, separator, disabled, enabled]
         let selectable = [true, false, false, true];
         assert_eq!(step_selection(&selectable, Some(0), true), Some(3));
         assert_eq!(
             step_selection(&selectable, Some(3), true),
             Some(0),
-            "末尾から先頭へ回る"
+            "wraps from the tail to the head"
         );
         assert_eq!(step_selection(&selectable, Some(3), false), Some(0));
         assert_eq!(
             step_selection(&selectable, Some(0), false),
             Some(3),
-            "先頭から末尾へ回る"
+            "wraps from the head to the tail"
         );
-        // 未選択からは ↓ で先頭・↑ で末尾。
+        // From the unselected state, ↓ goes to the head and ↑ to the tail.
         assert_eq!(step_selection(&selectable, None, true), Some(0));
         assert_eq!(step_selection(&selectable, None, false), Some(3));
     }
 
     #[test]
     fn arrow_keys_do_nothing_when_no_item_can_be_selected() {
-        // 「貼り付け（無効）」だけのような、選べる項目が 1 つも無いメニュー。
-        // ここで回り込みを止めないと無限ループになる。
+        // A menu with no selectable item at all, such as one with only "Paste (disabled)".
+        // If the wrap-around were not stopped here, it would loop forever.
         let selectable = [false, false];
         assert_eq!(step_selection(&selectable, None, true), None);
         assert_eq!(step_selection(&selectable, Some(0), false), None);
@@ -671,16 +708,18 @@ mod tests {
 
     #[test]
     fn the_mnemonic_is_the_letter_after_the_ampersand() {
-        // 文言は i18n カタログどおり `開く(&O)` の形。ここで `&` を読まずに先頭文字を採ると、
-        // 日本語 UI ではアクセラレータが全部「開」「コ」…になって用を成さない。
+        // The text has the form `開く(&O)` as in the i18n catalog. If the first character were
+        // taken without reading the `&`, in the Japanese UI the accelerators would all become
+        // `開`, `コ`, … and be useless.
         assert_eq!(mnemonic("開く(&O)"), Some('O'));
         assert_eq!(mnemonic("&New"), Some('N'));
-        // `&&` は表示上の `&` 1 文字。アクセラレータではないので次の `&` を見る。
+        // `&&` is a single `&` as displayed. It is not an accelerator, so look at the next `&`.
         assert_eq!(mnemonic("A && B (&C)"), Some('C'));
-        // `&` を持たない文言は先頭文字（ユーザー定義コマンド名など素のラベル）。
+        // Text without `&` uses the first character (a plain label such as a user-defined command
+        // name).
         assert_eq!(mnemonic("フルパス"), Some('フ'));
         assert_eq!(mnemonic(""), None);
-        // 末尾の裸の `&` は指す文字が無いので先頭文字へ落ちる。
+        // A bare `&` at the end points at no character, so it falls back to the first character.
         assert_eq!(mnemonic("末尾&"), Some('末'));
     }
 
@@ -692,19 +731,19 @@ mod tests {
             .collect();
         let selectable = [true, true, true, true];
         assert_eq!(find_by_mnemonic(&labels, &selectable, 'c', None), Some(1));
-        // 同じ文字をもう一度押すと次の候補へ。
+        // Pressing the same character again moves on to the next candidate.
         assert_eq!(
             find_by_mnemonic(&labels, &selectable, 'c', Some(1)),
             Some(3)
         );
-        // 末尾まで行ったら先頭へ回る。
+        // After reaching the tail, it wraps around to the head.
         assert_eq!(
             find_by_mnemonic(&labels, &selectable, 'c', Some(3)),
             Some(1)
         );
-        // 大小は畳む。
+        // Case is normalized.
         assert_eq!(find_by_mnemonic(&labels, &selectable, 'C', None), Some(1));
-        // 当たらない文字。
+        // A character that matches nothing.
         assert_eq!(find_by_mnemonic(&labels, &selectable, 'z', None), None);
     }
 
@@ -714,7 +753,8 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        // 先頭が無効なら次の候補へ飛ぶ（無効項目へフォーカスを置くと Enter が無反応になる）。
+        // If the first is disabled, jump to the next candidate (placing the focus on a disabled
+        // item would make Enter unresponsive).
         assert_eq!(
             find_by_mnemonic(&labels, &[false, true], 'c', None),
             Some(1)
@@ -724,25 +764,28 @@ mod tests {
     #[test]
     fn the_popup_flips_instead_of_sliding_when_it_would_leave_the_work_area() {
         let w = work(0, 0, 1000, 800);
-        // 余裕があるならカーソルの右下。
+        // With room to spare, at the lower right of the cursor.
         assert_eq!(place_root((100, 100), (200, 300), w, None), (100, 100));
-        // 右で溢れるならカーソルの左へ反転する（ずらすだけだとカーソルが覆われる）。
+        // If it overflows on the right, flip to the left of the cursor (merely shifting would
+        // cover the cursor).
         assert_eq!(place_root((950, 100), (200, 300), w, None), (750, 100));
-        // 下で溢れるならカーソルの上へ反転する。
+        // If it overflows at the bottom, flip above the cursor.
         assert_eq!(place_root((100, 700), (200, 300), w, None), (100, 400));
-        // 反転しても入らないときは作業領域の内側へクランプする。
+        // If it does not fit even after flipping, clamp to the inside of the work area.
         assert_eq!(place_root((100, 100), (200, 900), w, None), (100, 0));
     }
 
     #[test]
     fn the_popup_respects_a_work_area_that_does_not_start_at_the_origin() {
-        // 副モニターが左や上にある配置（負の座標）でクランプが効くこと。
+        // The clamp works in a layout where the secondary monitor is on the left or above
+        // (negative coordinates).
         let w = work(-1920, -100, 0, 980);
         assert_eq!(place_root((-100, 900), (200, 300), w, None), (-300, 600));
         assert_eq!(place_root((-1900, -90), (200, 300), w, None), (-1900, -90));
     }
 
-    /// 作業領域の下端近くにある島（ドライブバー）と、その下端左の anchor。
+    /// An island (the drive bar) near the bottom edge of the work area, and the anchor at its
+    /// lower left.
     const ISLAND: RECT = RECT {
         left: 100,
         top: 650,
@@ -753,8 +796,10 @@ mod tests {
     #[test]
     fn flipping_up_clears_the_exclude_rect() {
         let w = work(0, 0, 1000, 800);
-        // 下に入らないので上へ出す。基準は anchor（島の下端）ではなく島の上端（#2558）。
-        // anchor 基準の 400 だと下端 700 が島の下端に揃い、島を丸ごと覆う。
+        // It does not fit below, so it goes above. The reference is the top edge of the island, not
+        // the anchor (the bottom edge of the island) (#2558). With 400, based on the anchor, the
+        // bottom edge 700 would line up with the bottom edge of the island and cover the whole
+        // island.
         assert_eq!(
             place_root((100, 700), (200, 300), w, Some(ISLAND)),
             (100, 350)
@@ -764,7 +809,7 @@ mod tests {
     #[test]
     fn fitting_below_ignores_the_exclude_rect() {
         let w = work(0, 0, 1000, 800);
-        // 下に収まるなら除外矩形があっても直下のまま。
+        // If it fits below, it stays right below even with an exclusion rectangle.
         assert_eq!(
             place_root((100, 700), (200, 100), w, Some(ISLAND)),
             (100, 700)
@@ -775,12 +820,13 @@ mod tests {
     fn root_max_height_takes_the_larger_side_of_the_exclude_rect() {
         let w = work(0, 0, 1000, 800);
         assert_eq!(root_max_height(w, None), 800);
-        // 下 100 / 上 650 なら上の 650。
+        // With 100 below and 650 above, the upper 650.
         assert_eq!(root_max_height(w, Some(ISLAND)), 650);
-        // 上端近くの島なら下の側。
+        // For an island near the top edge, the lower side.
         let near_top = work(100, 20, 300, 70);
         assert_eq!(root_max_height(w, Some(near_top)), 730);
-        // 島が作業領域を塞いで両側とも余白が無いときは作業領域の高さへ戻す。
+        // When the island blocks the work area and there is no margin on either side, fall back to
+        // the height of the work area.
         assert_eq!(root_max_height(w, Some(work(0, 0, 1000, 800))), 800);
     }
 
@@ -788,13 +834,14 @@ mod tests {
     fn a_tall_menu_stays_off_the_exclude_rect() {
         let w = work(0, 0, 1000, 800);
         for island in [ISLAND, work(100, 20, 300, 70), work(100, 380, 300, 430)] {
-            // 作業領域より高いメニューも、上限で切った高さなら島に重ならない。
+            // Even a menu taller than the work area does not overlap the island if its height is
+            // cut at the upper limit.
             let h = 2000.min(root_max_height(w, Some(island)));
             let anchor = (island.left, island.bottom);
             let (_, y) = place_root(anchor, (200, h), w, Some(island));
             assert!(
                 y + h <= island.top || y >= island.bottom,
-                "島 {:?} に重なった: y={y} h={h}",
+                "overlapped island {:?}: y={y} h={h}",
                 (island.top, island.bottom)
             );
         }
@@ -804,11 +851,11 @@ mod tests {
     fn submenus_open_to_the_right_and_flip_to_the_left_when_blocked() {
         let w = work(0, 0, 1000, 800);
         let parent = work(700, 100, 900, 400);
-        // 右に入るならそのまま。縦は親項目の上端 - pad_y。
+        // If it fits on the right, leave it. Vertically, the top edge of the parent item - pad_y.
         assert_eq!(place_submenu(parent, 200, (80, 200), 4, w), (900, 196));
-        // 右に入らないなら親の左へ。
+        // If it does not fit on the right, to the left of the parent.
         assert_eq!(place_submenu(parent, 200, (300, 200), 4, w), (400, 196));
-        // 下端で溢れるぶんは上へ寄せる。
+        // The amount that overflows at the bottom edge is pushed up.
         assert_eq!(place_submenu(parent, 700, (80, 200), 4, w), (900, 600));
     }
 
@@ -818,17 +865,18 @@ mod tests {
         let items: Vec<ItemMetrics> = (0..40).map(|_| item(10)).collect();
         let l = compute_layout(&items, m, 300);
 
-        // 先頭付近は動かない。
+        // Near the head, it does not move.
         assert_eq!(scroll_to_reveal(&l, m, 0, 0), 0);
-        // 末尾を選んだら下端に合わせて上限まで送る（下パディングぶんは端へ吸着させる）。
+        // When the tail is chosen, it scrolls to the upper limit to match the bottom edge (the
+        // bottom padding is snapped to the end).
         assert_eq!(scroll_to_reveal(&l, m, 39, 0), l.max_scroll);
-        // 上へ戻ると先頭まで戻す（上パディングを隠したまま止めない）。
+        // Going back up returns to the head (it does not stop with the top padding hidden).
         assert_eq!(scroll_to_reveal(&l, m, 0, l.max_scroll), 0);
-        // 中ほどの項目は必要なぶんだけ送る（端への吸着はしない）。
+        // An item in the middle scrolls only as much as needed (no snapping to the end).
         let middle = scroll_to_reveal(&l, m, 20, 0);
         assert_eq!(middle, l.tops[20] + l.heights[20] - l.viewport_height(m));
         assert!(middle > 0 && middle < l.max_scroll);
-        // スクロールしないメニューでは常に 0。
+        // Always 0 for a menu that does not scroll.
         let short = compute_layout(&[item(10)], m, 1000);
         assert_eq!(scroll_to_reveal(&short, m, 0, 0), 0);
     }

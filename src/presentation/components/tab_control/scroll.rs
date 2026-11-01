@@ -1,19 +1,21 @@
-//! タブバーの横スクロール（#1257）。
+//! Horizontal scrolling of the tab bar (#1257).
 //!
-//! タブ幅圧縮（#1255）は `TAB_MIN_WIDTH` で下げ止まるので、**最小幅でも収まらない枚数**では
-//! タブ列が帯を超える。そこへ到達する手段がこのモジュールで、送り量は
-//! [`TabState::scroll_x`] 1 本に集約する。
+//! Tab width compression (#1255) bottoms out at `TAB_MIN_WIDTH`, so for a **tab count that does
+//! not fit even at the minimum width** the tab strip exceeds the tab bar. This module is the means
+//! of reaching the part beyond, and the scroll offset is consolidated into the single field
+//! [`TabState::scroll_x`].
 //!
-//! # 送り量を配置へ焼き込む
+//! # Baking the scroll offset into the layout
 //!
-//! `scroll_x` は [`layout::recompute`](super::layout::recompute) が配置を作る時点で原点へ
-//! 織り込まれ、[`layouts`](super::state::TabState::layouts) は**常にクライアント座標**になる。
-//! ヒットテスト・ドラッグ並べ替え（#901）・支援技術への公開（#1222）・+ ボタン（#679）は
-//! どれも `layouts` を読むだけなので、送り量を各経路で足し直す必要が無い — 足し忘れは
-//! 経路の数だけ再発するため、変換は 1 か所に閉じ込める。
+//! `scroll_x` is incorporated into the origin at the point where
+//! [`layout::recompute`](super::layout::recompute) builds the layout, and
+//! [`layouts`](super::state::TabState::layouts) is **always in client coordinates**. Hit testing,
+//! drag reorder (#901), exposure to assistive technology (#1222) and the + button (#679) all just
+//! read `layouts`, so the scroll offset does not have to be added again on each path — a forgotten
+//! addition would recur once per path, so the conversion is confined to one place.
 //!
-//! ここに置くのは Win32 に触れない幾何の純関数と、`scroll_x` を書き換える唯一の入口
-//! （[`set_scroll`]）だけ。
+//! What lives here is the pure geometry functions that do not touch Win32, and the only entry
+//! point that rewrites `scroll_x` ([`set_scroll`]).
 
 use super::layout::scale;
 use super::new_tab_button;
@@ -24,35 +26,39 @@ use crate::presentation::constants::layout::{
 };
 use windows::Win32::Foundation::RECT;
 
-/// 帯を送る向き。
+/// The direction in which the tab bar scrolls.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ScrollDir {
     Left,
     Right,
 }
 
-/// タブを見せる範囲と、そこへ収まらないぶんの送り量の上限（#1257）。
+/// The range in which tabs are shown, and the upper limit of the scroll offset for what does not
+/// fit in it (#1257).
 ///
-/// [`layout::recompute`](super::layout::recompute) だけが作り、描画・入力・支援技術は
-/// これを読む。溢れていなければ従来どおり帯の左端から + ボタンの手前までがそのまま viewport で、
-/// [`max_scroll`](Self::max_scroll) は 0 になる。
+/// Only [`layout::recompute`](super::layout::recompute) builds it; drawing, input and assistive
+/// technology read it. When nothing overflows, as before, the span from the left end of the tab
+/// bar to just before the + button is the viewport as is, and [`max_scroll`](Self::max_scroll) is
+/// 0.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StripGeometry {
     pub(crate) viewport_left: i32,
     pub(crate) viewport_right: i32,
-    /// 最小幅まで詰めても収まらない ＝ シェブロンを出してスクロールする状態。
+    /// Not fitting even squeezed to the minimum width = the state in which chevrons are shown and
+    /// the strip scrolls.
     pub(crate) overflow: bool,
-    /// [`TabState::scroll_x`] の上限。0 なら動かせない。
+    /// The upper limit of [`TabState::scroll_x`]. If 0, it cannot be moved.
     pub(crate) max_scroll: i32,
 }
 
-/// 左シェブロンがタブ列に譲らない幅（帯の左端からタブ列の左端まで）。
+/// Width the left chevron does not yield to the tab strip (from the left end of the tab bar to the
+/// left end of the tab strip).
 pub(crate) fn reserved_left(dpi: u32) -> i32 {
     scale(TAB_SCROLL_BUTTON_MARGIN, dpi) + scale(TAB_SCROLL_BUTTON_SIZE, dpi) + gap(dpi)
 }
 
-/// 右シェブロンがタブ列に譲らない幅。右端の余白は + ボタン（#679）の予約幅が持つので、
-/// ここは記号ぶんと間隔だけ。
+/// Width the right chevron does not yield to the tab strip. The margin at the right end is held by
+/// the reserved width of the + button (#679), so this is only the symbol and the gap.
 pub(crate) fn reserved_right(dpi: u32) -> i32 {
     gap(dpi) + scale(TAB_SCROLL_BUTTON_SIZE, dpi)
 }
@@ -61,23 +67,24 @@ fn gap(dpi: u32) -> i32 {
     scale(TAB_SCROLL_BUTTON_GAP, dpi)
 }
 
-/// 溢れているときにタブを見せる範囲（クライアント座標）。
+/// The range in which tabs are shown while overflowing (client coordinates).
 ///
 /// ```text
-/// │[◀]  [ タブ列を覗く窓 ]  [▶] [+] │
+/// │[◀]  [ peephole onto the tab strip ]  [▶] [+] │
 /// ```
 ///
-/// 帯が狭すぎて両シェブロンと + で埋まる場合は幅 0 の範囲を返す（負にはしない）。
+/// If the tab bar is so narrow that it is filled by both chevrons and the +, a range of width 0 is
+/// returned (never negative).
 pub(crate) fn viewport(client_width: i32, dpi: u32) -> (i32, i32) {
     let left = reserved_left(dpi);
     let right = client_width - new_tab_button::reserved_width(dpi) - reserved_right(dpi);
     (left, right.max(left))
 }
 
-/// シェブロン 1 つの矩形。描画・ヒットテストの共通の導出元。
+/// The rectangle of one chevron. The common derivation source for drawing and hit testing.
 ///
-/// [`viewport`] と**同じ値から**組み立てる（別々に足すと DPI スケールの端数でずれ、タブ列と
-/// 記号が重なる）。
+/// Build it **from the same values** as [`viewport`] (added separately, the DPI-scale rounding
+/// makes them drift, and the tab strip and the symbol overlap).
 pub(crate) fn button_rect(dir: ScrollDir, client_width: i32, dpi: u32) -> RECT {
     let (viewport_left, viewport_right) = viewport(client_width, dpi);
     let size = scale(TAB_SCROLL_BUTTON_SIZE, dpi);
@@ -94,7 +101,8 @@ pub(crate) fn button_rect(dir: ScrollDir, client_width: i32, dpi: u32) -> RECT {
     }
 }
 
-/// `dir` へまだ送れるか。端に着いたシェブロンは押しても何も起きない（無効表示）。
+/// Whether it can still scroll toward `dir`. A chevron that has reached the end does nothing when
+/// pressed (shown disabled).
 pub(crate) fn can_scroll(geometry: &StripGeometry, scroll_x: i32, dir: ScrollDir) -> bool {
     match dir {
         ScrollDir::Left => scroll_x > 0,
@@ -102,19 +110,21 @@ pub(crate) fn can_scroll(geometry: &StripGeometry, scroll_x: i32, dir: ScrollDir
     }
 }
 
-/// シェブロン 1 クリックで送る量（`scroll_x` の差分）。
+/// The amount scrolled by one click of a chevron (a difference in `scroll_x`).
 ///
-/// 「次の 1 枚がちょうど収まる位置」まで送る。固定幅で送ると、タブの幅がまちまちなときに
-/// 端で必ず 1 枚が半端に切れたままになる。
+/// Scrolls to "the position where the next tab fits exactly". With a fixed width, when tab widths
+/// vary one tab would always be left cut off partway at the edge.
 pub(crate) fn step_delta(layouts: &[TabLayout], geometry: &StripGeometry, dir: ScrollDir) -> i32 {
     match dir {
-        // 右端から食み出している最初のタブの右端を、窓の右端へ合わせる。
+        // Align the right end of the first tab sticking out of the right edge with the right edge
+        // of the viewport.
         ScrollDir::Right => layouts
             .iter()
             .map(|l| l.tab_rect.right)
             .find(|&right| right > geometry.viewport_right)
             .map_or(0, |right| right - geometry.viewport_right),
-        // 左端から食み出している最後のタブの左端を、窓の左端へ合わせる。
+        // Align the left end of the last tab sticking out of the left edge with the left edge of
+        // the viewport.
         ScrollDir::Left => layouts
             .iter()
             .map(|l| l.tab_rect.left)
@@ -123,10 +133,11 @@ pub(crate) fn step_delta(layouts: &[TabLayout], geometry: &StripGeometry, dir: S
     }
 }
 
-/// 表示順 `index` のタブを窓の中へ入れるのに要る送り量（`scroll_x` の差分）。
+/// The scroll amount needed to bring the tab at display order `index` into the viewport (a
+/// difference in `scroll_x`).
 ///
-/// 左右どちらへも食み出しうるときは**左端を優先**する（キャプションの頭が読めるほうが手掛かりに
-/// なる）。既に収まっていれば 0。
+/// When it could stick out on either side, **the left edge takes priority** (being able to read the
+/// start of the caption is a better clue). 0 if it already fits.
 pub(crate) fn into_view_delta(
     layouts: &[TabLayout],
     geometry: &StripGeometry,
@@ -144,11 +155,14 @@ pub(crate) fn into_view_delta(
     }
 }
 
-/// ホイールの回転量から送り量（`scroll_x` の差分）と持ち越しを求める。
+/// Computes the scroll amount (a difference in `scroll_x`) and the carry-over from the wheel
+/// rotation.
 ///
-/// 高分解能ホイールは 1 ノッチを刻んで送ってくるので、`WHEEL_DELTA`(120) に満たない回転は
-/// `accum` へ溜める。溜めずに切り捨てると、細かく回すだけのホイールでは永久に動かない。
-/// 手前へ回す（`delta` が負）と右へ送る — 縦スクロールの「先へ進む」と向きを揃える。
+/// A high-resolution wheel sends one notch in fine increments, so rotation short of
+/// `WHEEL_DELTA` (120) is accumulated in `accum`. If it were discarded instead of accumulated, a
+/// wheel that is only turned in small increments would never move. Rotating toward the user
+/// (`delta` negative) scrolls to the right — matching the direction of "moving forward" in
+/// vertical scrolling.
 pub(crate) fn wheel_delta(wheel: i32, accum: i32, dpi: u32) -> (i32, i32) {
     let total = accum + wheel;
     let notches = total / 120;
@@ -158,10 +172,12 @@ pub(crate) fn wheel_delta(wheel: i32, accum: i32, dpi: u32) -> (i32, i32) {
     )
 }
 
-/// ドラッグ並べ替え（#901）中に帯を送る向き。窓の中に居る間は `None`。
+/// The direction in which the tab bar scrolls during a drag reorder (#901). `None` while the
+/// pointer is inside the viewport.
 ///
-/// 掴んだタブは窓の内側へ丸められる（[`drag::clamp_offset`](super::drag::clamp_offset)）ので、
-/// 窓の外まで運ぼうとした状態＝「もっと先へ落としたい」の合図として送りに変える。
+/// The grabbed tab is clamped to the inside of the viewport
+/// ([`drag::clamp_offset`](super::drag::clamp_offset)), so the state of trying to carry it past the
+/// viewport = a signal of "I want to drop it further on" is turned into scrolling.
 pub(crate) fn drag_scroll_dir(geometry: &StripGeometry, pointer_x: i32) -> Option<ScrollDir> {
     if !geometry.overflow {
         return None;
@@ -175,7 +191,7 @@ pub(crate) fn drag_scroll_dir(geometry: &StripGeometry, pointer_x: i32) -> Optio
     }
 }
 
-/// ドラッグ中の端送り 1 コマぶんの差分。
+/// The difference for one frame of edge scrolling during a drag.
 pub(crate) fn drag_step_delta(dir: ScrollDir, dpi: u32) -> i32 {
     let step = scale(TAB_DRAG_SCROLL_STEP, dpi).max(1);
     match dir {
@@ -184,11 +200,13 @@ pub(crate) fn drag_step_delta(dir: ScrollDir, dpi: u32) -> i32 {
     }
 }
 
-/// 送り量を `new_scroll` にする。**`scroll_x` を書き換える唯一の入口**。動いたら `true`。
+/// Sets the scroll offset to `new_scroll`. **The only entry point that rewrites `scroll_x`**.
+/// Returns `true` if it moved.
 ///
-/// 配置は作り直さず平行移動で済ませる（幅は送っても変わらないので、キャプションを測り直す
-/// 必要が無い）。移動は [`drag::offset_layout`](super::drag::offset_layout) を通し、タブの各部が
-/// ばらけない形を 1 つに保つ。
+/// The layout is not rebuilt; a translation suffices (widths do not change with scrolling, so the
+/// captions need not be re-measured). The move goes through
+/// [`drag::offset_layout`](super::drag::offset_layout), keeping a single form in which the parts
+/// of a tab do not come apart.
 pub(crate) fn set_scroll(state: &mut TabState, new_scroll: i32) -> bool {
     let clamped = new_scroll.clamp(0, state.geometry.max_scroll);
     let delta = clamped - state.scroll_x;
@@ -216,7 +234,7 @@ mod tests {
         }
     }
 
-    /// 幅 `width` のタブを `count` 枚、`origin` から左詰めで並べた配置。
+    /// A layout of `count` tabs of width `width`, lined up left-aligned from `origin`.
     fn strip(count: usize, width: i32, origin: i32) -> Vec<TabLayout> {
         (0..count)
             .map(|i| {
@@ -237,7 +255,7 @@ mod tests {
             .collect()
     }
 
-    /// シェブロンは窓のすぐ外側に並び、タブ列とは重ならない。
+    /// The chevrons sit just outside the viewport and do not overlap the tab strip.
     #[test]
     fn the_chevrons_sit_just_outside_the_viewport() {
         for dpi in [96, 120, 144, 192] {
@@ -247,18 +265,19 @@ mod tests {
             let forward = button_rect(ScrollDir::Right, client, dpi);
 
             assert_eq!(back.left, scale(TAB_SCROLL_BUTTON_MARGIN, dpi), "dpi={dpi}");
-            assert!(back.right <= left, "dpi={dpi}: ◀ が窓へ食い込んだ");
-            assert!(forward.left >= right, "dpi={dpi}: ▶ が窓へ食い込んだ");
-            // ▶ の右には + ボタン（#679）ぶんだけが残る。
+            assert!(back.right <= left, "dpi={dpi}: ◀ cut into the viewport");
+            assert!(forward.left >= right, "dpi={dpi}: ▶ cut into the viewport");
+            // To the right of the ▶ only the room for the + button (#679) remains.
             assert_eq!(
                 forward.right,
                 client - scale(TAB_NEW_BUTTON_MARGIN, dpi) - scale(24, dpi) - scale(2, dpi),
-                "dpi={dpi}: ▶ と + の間隔がずれた"
+                "dpi={dpi}: the gap between ▶ and + drifted"
             );
         }
     }
 
-    /// 予約幅と窓は同じ値から導く（別々に足すと端数でずれる）。
+    /// The reserved width and the viewport are derived from the same values (added separately,
+    /// rounding makes them drift).
     #[test]
     fn the_viewport_matches_what_the_chevrons_reserve() {
         for dpi in [96, 120, 144, 192] {
@@ -273,26 +292,27 @@ mod tests {
         }
     }
 
-    /// 帯がシェブロンと + で埋まる幅でも窓は反転しない。
+    /// Even at a width where the tab bar is filled by the chevrons and the +, the viewport does not
+    /// invert.
     #[test]
     fn a_bar_too_narrow_for_the_chevrons_has_an_empty_viewport() {
         let (left, right) = viewport(10, 96);
-        assert_eq!(left, right, "窓が反転した");
+        assert_eq!(left, right, "the viewport inverted");
     }
 
-    /// 1 クリックで、切れていた次の 1 枚がちょうど収まる。
+    /// One click makes the next, previously cut-off tab fit exactly.
     #[test]
     fn one_click_brings_the_next_tab_fully_into_view() {
-        // 幅 100 のタブ 6 枚を [0,600) に並べ、窓は [0,250)。
+        // Six tabs of width 100 laid out over [0,600), and the viewport is [0,250).
         let layouts = strip(6, 100, 0);
         let geo = geometry(0, 250, 350);
 
-        // 右へ: 250 を跨いでいるのは 3 枚目 [200,300) なので 50 送る。
+        // To the right: the one straddling 250 is the 3rd tab [200,300), so scroll by 50.
         assert_eq!(step_delta(&layouts, &geo, ScrollDir::Right), 50);
-        // 左へ: 窓の左端より左に居るタブは無い。
+        // To the left: no tab is to the left of the viewport's left edge.
         assert_eq!(step_delta(&layouts, &geo, ScrollDir::Left), 0);
 
-        // 120 送った状態（配置は左へ 120 ずれる）。
+        // The state after scrolling by 120 (the layout shifts 120 to the left).
         let scrolled = strip(6, 100, -120);
         assert_eq!(
             step_delta(&scrolled, &geo, ScrollDir::Right),
@@ -302,11 +322,11 @@ mod tests {
         assert_eq!(
             step_delta(&scrolled, &geo, ScrollDir::Left),
             -20,
-            "左で切れている [-20,80) の頭を出す"
+            "reveal the head of [-20,80), which is cut off on the left"
         );
     }
 
-    /// 収まっているタブは動かさない。左右どちらへ外れていても 1 手で入る。
+    /// A tab that fits is not moved. Whichever side it is off, it comes in with one move.
     #[test]
     fn scrolling_a_tab_into_view_moves_only_as_far_as_needed() {
         let layouts = strip(6, 100, -120);
@@ -315,27 +335,27 @@ mod tests {
         assert_eq!(
             into_view_delta(&layouts, &geo, 1),
             -20,
-            "[-20,80) の頭が出る"
+            "the head of [-20,80) comes out"
         );
-        assert_eq!(
-            into_view_delta(&layouts, &geo, 2),
-            0,
-            "[80,180) は収まっている"
-        );
+        assert_eq!(into_view_delta(&layouts, &geo, 2), 0, "[80,180) fits");
         assert_eq!(
             into_view_delta(&layouts, &geo, 3),
             30,
-            "[180,280) の右が出る"
+            "the right of [180,280) comes out"
         );
         assert_eq!(
             into_view_delta(&layouts, &geo, 0),
             -120,
-            "[-120,-20) は左端へ"
+            "[-120,-20) goes to the left edge"
         );
-        assert_eq!(into_view_delta(&layouts, &geo, 99), 0, "範囲外は動かさない");
+        assert_eq!(
+            into_view_delta(&layouts, &geo, 99),
+            0,
+            "out of range is not moved"
+        );
     }
 
-    /// 窓より広いタブは左端を合わせる（キャプションの頭を残す）。
+    /// A tab wider than the viewport aligns its left edge (keeping the head of the caption).
     #[test]
     fn a_tab_wider_than_the_viewport_aligns_to_its_left_edge() {
         let layouts = strip(1, 400, -50);
@@ -343,7 +363,7 @@ mod tests {
         assert_eq!(into_view_delta(&layouts, &geo, 0), -50);
     }
 
-    /// 端では送れない ＝ シェブロンは無効。
+    /// Cannot scroll at an end = the chevron is disabled.
     #[test]
     fn the_chevrons_go_dead_at_both_ends() {
         let geo = geometry(0, 250, 350);
@@ -353,14 +373,23 @@ mod tests {
         assert!(!can_scroll(&geo, 350, ScrollDir::Right));
     }
 
-    /// ホイールは手前へ回すと右へ送る。細かい回転は溜めてから効く。
+    /// Rotating the wheel toward the user scrolls right. Fine rotation takes effect after being
+    /// accumulated.
     #[test]
     fn a_high_resolution_wheel_accumulates_until_it_makes_a_notch() {
         let step = scale(TAB_SCROLL_WHEEL_STEP, 96);
-        assert_eq!(wheel_delta(-120, 0, 96), (step, 0), "1 ノッチ手前 ＝ 右へ");
-        assert_eq!(wheel_delta(120, 0, 96), (-step, 0), "奥へ ＝ 左へ");
+        assert_eq!(
+            wheel_delta(-120, 0, 96),
+            (step, 0),
+            "one notch toward the user = right"
+        );
+        assert_eq!(
+            wheel_delta(120, 0, 96),
+            (-step, 0),
+            "away from the user = left"
+        );
 
-        // 40 ずつ 3 回で 1 ノッチ。切り捨てると永久に動かない。
+        // Three times by 40 make one notch. If discarded, it would never move.
         let (delta, accum) = wheel_delta(-40, 0, 96);
         assert_eq!((delta, accum), (0, -40));
         let (delta, accum) = wheel_delta(-40, accum, 96);
@@ -369,7 +398,7 @@ mod tests {
         assert_eq!((delta, accum), (step, 0));
     }
 
-    /// 送り幅は DPI に比例する。
+    /// The scroll step is proportional to DPI.
     #[test]
     fn the_wheel_step_scales_with_dpi() {
         assert_eq!(wheel_delta(-120, 0, 192).0, wheel_delta(-120, 0, 96).0 * 2);
@@ -383,16 +412,24 @@ mod tests {
         );
     }
 
-    /// ドラッグ中は窓の外へ運ぼうとしたときだけ送る。
+    /// During a drag, it scrolls only when trying to carry past the viewport.
     #[test]
     fn dragging_past_the_edge_starts_scrolling() {
         let geo = geometry(30, 250, 350);
         assert_eq!(drag_scroll_dir(&geo, 251), Some(ScrollDir::Right));
         assert_eq!(drag_scroll_dir(&geo, 29), Some(ScrollDir::Left));
-        assert_eq!(drag_scroll_dir(&geo, 100), None, "窓の中では送らない");
-        assert_eq!(drag_scroll_dir(&geo, 250), None, "端ちょうどはまだ中");
+        assert_eq!(
+            drag_scroll_dir(&geo, 100),
+            None,
+            "no scrolling inside the viewport"
+        );
+        assert_eq!(
+            drag_scroll_dir(&geo, 250),
+            None,
+            "exactly at the edge is still inside"
+        );
 
-        // 溢れていなければ端まで運んでも送らない。
+        // Without overflow, carrying to the edge does not scroll.
         let mut roomy = geometry(0, 250, 0);
         roomy.overflow = false;
         assert_eq!(drag_scroll_dir(&roomy, 10_000), None);

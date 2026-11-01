@@ -1,10 +1,12 @@
-//! 登録フォルダー常設バー（#1431）のマウス・キーボード・ドラッグ処理。
+//! The mouse, keyboard and drag handling of the persistent bookmark folder bar (#1431).
 //!
-//! 動作はすべて親への**投函**（`post_app_message`）で渡す。移動やポップアップは親の
-//! `WindowState` を書き換え、ポップアップはモーダルループを回すので、`wnd_proc` が握っている
-//! `&mut FolderBarState` の内側で走らせない（パンくずのフライアウトと同じ理由, #825 / #1714）。
-//! 宛先は登録の index と、その index を数えた世代（[`FolderBarState::generation`]）の組で渡す。
-//! 投函から処理までの間に一覧が変わっていたら、親は世代の食い違いで捨てる。
+//! Every action is handed to the parent by **posting** (`post_app_message`). Navigation and
+//! popups rewrite the parent's `WindowState`, and a popup runs a modal loop, so they must not be
+//! run inside the `&mut FolderBarState` that `wnd_proc` holds (the same reason as the breadcrumb
+//! flyout, #825 / #1714). The destination is passed as a pair of the bookmark index and the
+//! generation in which that index was counted ([`FolderBarState::generation`]). If the list
+//! changed between the post and the handling, the parent discards the message because the
+//! generations disagree.
 
 use super::state::{FolderBarState, HitZone};
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
@@ -32,8 +34,9 @@ fn invalidate(window: HWND) {
     }
 }
 
-/// `pt` が乗っている項目。縦は矩形でなく帯全体で見る（上下の余白でのクリックを落とさない）。
-/// 帯の外（キャプチャ中に外で離した位置）は `None`。
+/// The item that `pt` is on. Vertically it looks at the whole band, not the rectangle (so a
+/// click in the top or bottom margin is not dropped). `None` outside the band (a position
+/// released outside while captured).
 pub(crate) fn hit_test(state: &FolderBarState, pt: POINT) -> Option<HitZone> {
     if pt.y < 0 || pt.y >= state.client_height {
         return None;
@@ -52,9 +55,11 @@ fn parent_of(window: HWND) -> Option<HWND> {
     unsafe { GetParent(window) }.ok()
 }
 
-/// 項目を「開く」ときに親へ送るもの。押下と離上が同じ項目だったときだけ作る。
+/// What is sent to the parent when an item is "opened". It is made only when the press and the
+/// release were on the same item.
 ///
-/// ボタンは移動（`new_tab` なら新しいタブ）、「»」は入りきらなかった一覧のポップアップ。
+/// A button navigates (a new tab if `new_tab`), and the "»" shows a popup of the list that did
+/// not fit.
 pub(crate) fn activate(state: &FolderBarState, window: HWND, zone: HitZone, new_tab: bool) {
     let (Some(parent), Some(generation)) = (parent_of(window), state.generation) else {
         return;
@@ -74,7 +79,7 @@ pub(crate) fn activate(state: &FolderBarState, window: HWND, zone: HitZone, new_
             let Some(rect) = state.chevron_rect else {
                 return;
             };
-            // 「»」の左下から開く（帯の直下）。
+            // Open from the bottom-left of the "»" (directly below the band).
             let mut anchor = POINT {
                 x: rect.left,
                 y: rect.bottom,
@@ -94,7 +99,7 @@ pub(crate) fn activate(state: &FolderBarState, window: HWND, zone: HitZone, new_
     }
 }
 
-/// ボタン `index` のコンテキストメニューを親へ依頼する。`anchor` はスクリーン座標。
+/// Asks the parent for the context menu of button `index`. `anchor` is in screen coordinates.
 fn request_context_menu(state: &FolderBarState, window: HWND, index: usize, anchor: POINT) {
     let (Some(parent), Some(generation)) = (parent_of(window), state.generation) else {
         return;
@@ -151,7 +156,8 @@ pub(crate) unsafe fn handle_lbutton_down(
 ) -> LRESULT {
     unsafe {
         let zone = hit_test(state, lparam_to_point(lparam));
-        // 帯のどこを押してもフォーカスを取る（コマンドバーと同じ。キーボード操作への入口）。
+        // Take focus wherever on the band it is pressed (the same as the command bar; the entry
+        // point to keyboard operation).
         let _ = SetFocus(Some(window));
         if zone.is_some() {
             state.focused = zone;
@@ -180,7 +186,8 @@ pub(crate) unsafe fn handle_lbutton_up(
     }
 }
 
-/// 中ボタンは新しいタブで開く（ブラウザーのブックマークと同じ）。「»」では何もしない。
+/// The middle button opens in a new tab (the same as browser bookmarks). Nothing happens on the
+/// "»".
 pub(crate) unsafe fn handle_mbutton_down(
     state: &mut FolderBarState,
     window: HWND,
@@ -211,7 +218,8 @@ pub(crate) unsafe fn handle_mbutton_up(
     }
 }
 
-/// 右ボタンの押下は左とは別に記録する（#1714 と同じ理由。混ぜると押していないボタンの動作が走る）。
+/// The press of the right button is recorded separately from the left (the same reason as #1714;
+/// mixing them makes the action of a button that was not pressed run).
 pub(crate) unsafe fn handle_rbutton_down(
     state: &mut FolderBarState,
     window: HWND,
@@ -243,7 +251,8 @@ pub(crate) unsafe fn handle_rbutton_up(
     }
 }
 
-/// 押下と離上が同じ項目なら、その項目（食い違いは誤クリック扱い）。
+/// If the press and the release are on the same item, that item (a mismatch is treated as a
+/// misclick).
 fn same_zone(pressed: Option<HitZone>, released: Option<HitZone>) -> Option<HitZone> {
     match (pressed, released) {
         (Some(p), Some(r)) if p == r => Some(p),
@@ -251,8 +260,8 @@ fn same_zone(pressed: Option<HitZone>, released: Option<HitZone>) -> Option<HitZ
     }
 }
 
-/// 右クリックがコンテキストメニューを出す対象。ボタンの上で押して離したときだけ（「»」は
-/// 対象のフォルダーを持たない）。
+/// The target for which a right-click shows the context menu. Only when pressed and released on
+/// a button (the "»" has no target folder).
 fn context_menu_target(pressed: Option<HitZone>, released: Option<HitZone>) -> Option<usize> {
     match same_zone(pressed, released) {
         Some(HitZone::Button(index)) => Some(index),
@@ -264,12 +273,13 @@ pub(crate) fn handle_getdlgcode() -> LRESULT {
     LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize)
 }
 
-/// ←→ でフォーカス移動（端で止まる）、Space / Enter で開く。
+/// ←→ moves the focus (stops at the ends), Space / Enter opens.
 ///
-/// コンテキストメニューのキー（`Shift+F10` / アプリケーションキー）はここで拾わない。`F10` は
-/// `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` の分岐には来ない（PR#2748 レビュー P2）。どちらのキーも
-/// `DefWindowProc` がキーボード由来の `WM_CONTEXTMENU` に変えて送ってくるので、そちら
-/// （[`handle_context_menu`]）の 1 か所で受ける——ここでも拾うと、アプリケーションキーで 2 回開く。
+/// The context-menu keys (`Shift+F10` / the Application key) are not picked up here. `F10`
+/// arrives as `WM_SYSKEYDOWN`, so it never reaches the `WM_KEYDOWN` branch (PR#2748 review P2).
+/// `DefWindowProc` turns both keys into a keyboard-originated `WM_CONTEXTMENU` and sends it, so
+/// they are received in that one place ([`handle_context_menu`]) — picking them up here too
+/// would open the menu twice with the Application key.
 pub(crate) unsafe fn handle_key_down(
     state: &mut FolderBarState,
     window: HWND,
@@ -298,12 +308,14 @@ pub(crate) unsafe fn handle_key_down(
     }
 }
 
-/// `WM_CONTEXTMENU`。**キーボード由来（`Shift+F10` / アプリケーションキー。`lparam` が
-/// `(-1, -1)`）のときだけ**、フォーカス中のボタンのメニューをそのボタンの左下から開く。
+/// `WM_CONTEXTMENU`. **Only when it is keyboard-originated (`Shift+F10` / the Application key;
+/// `lparam` is `(-1, -1)`)**, it opens the menu of the focused button from the bottom-left of
+/// that button.
 ///
-/// マウスの右クリックは `WM_RBUTTONUP` が押下と離上の照合つきで扱い、`DefWindowProc` へ渡さない
-/// ので、ここへはマウス由来の `WM_CONTEXTMENU` は来ない（来ても開かない——開くと右クリック
-/// 1 回でメニューが 2 回出る）。
+/// A mouse right-click is handled by `WM_RBUTTONUP` with a check that the press and the release
+/// match, and is not passed to `DefWindowProc`, so a mouse-originated `WM_CONTEXTMENU` does not
+/// come here (and even if it did, it would not open — opening would show the menu twice for one
+/// right-click).
 pub(crate) fn handle_context_menu(state: &FolderBarState, window: HWND, lparam: LPARAM) -> LRESULT {
     if let Some(index) = keyboard_menu_target(state.focused, lparam)
         && let Some(layout) = state.layout_of(index)
@@ -320,10 +332,11 @@ pub(crate) fn handle_context_menu(state: &FolderBarState, window: HWND, lparam: 
     LRESULT(0)
 }
 
-/// キーボード由来の `WM_CONTEXTMENU` が対象にするボタン（登録の index）。キーボード由来でない・
-/// フォーカスがボタンに無い（「»」・未フォーカス）なら `None`。
+/// The button (the bookmark index) that a keyboard-originated `WM_CONTEXTMENU` targets. `None` if
+/// it is not keyboard-originated or the focus is not on a button (the "»" or unfocused).
 fn keyboard_menu_target(focused: Option<HitZone>, lparam: LPARAM) -> Option<usize> {
-    // `GET_X_LPARAM` / `GET_Y_LPARAM` が両方 -1 ＝キーボード由来（WM_CONTEXTMENU の規約）。
+    // `GET_X_LPARAM` / `GET_Y_LPARAM` both -1 = keyboard-originated (the WM_CONTEXTMENU
+    // convention).
     let from_keyboard = lparam.0 as u32 == u32::MAX;
     match focused {
         Some(HitZone::Button(index)) if from_keyboard => Some(index),
@@ -331,8 +344,8 @@ fn keyboard_menu_target(focused: Option<HitZone>, lparam: LPARAM) -> Option<usiz
     }
 }
 
-/// Space / Enter による実行の前に、対になる `WM_CHAR` を捨てる（コマンドバーと同じ。開いた
-/// ポップアップがニーモニック不一致の警告音を鳴らすのを防ぐ）。
+/// Before executing with Space / Enter, discards the paired `WM_CHAR` (the same as the command
+/// bar; prevents the popup that was opened from sounding the mnemonic-mismatch beep).
 unsafe fn discard_pending_char(window: HWND) {
     let mut msg = MSG::default();
     unsafe {
@@ -347,7 +360,8 @@ fn move_focus(state: &mut FolderBarState, window: HWND, step: i32) {
     }
 }
 
-/// `step` 方向の次の項目。端で止まる（巡回しない）。未フォーカスなら進行方向の端から。
+/// The next item in the `step` direction. Stops at the ends (does not wrap). When unfocused,
+/// starts from the end in the direction of travel.
 pub(crate) fn next_focus(state: &FolderBarState, step: i32) -> Option<HitZone> {
     let order = state.focus_order();
     if order.is_empty() {
@@ -375,14 +389,16 @@ pub(crate) fn handle_set_focus(state: &mut FolderBarState, window: HWND) -> LRES
 }
 
 pub(crate) fn handle_kill_focus(state: &mut FolderBarState, window: HWND) -> LRESULT {
-    // フォーカス枠を消す（コマンドバーと同じ。戻ってきたら先頭から始める）。
+    // Remove the focus frame (the same as the command bar; start from the front when it comes
+    // back).
     state.focused = None;
     invalidate(window);
     LRESULT(0)
 }
 
-/// ファイルのドラッグが `lparam` の点にある（`NFFB_DRAG_OVER`）。指しているボタンを強調し、
-/// 「登録の index + 1」を返す（0 = どこも指していない）。「»」はドロップ先にならない。
+/// A file drag is at the point `lparam` (`NFFB_DRAG_OVER`). Highlights the button being pointed
+/// at and returns "the bookmark index + 1" (0 = pointing at nothing). The "»" is not a drop
+/// target.
 pub(crate) fn handle_drag_over(
     state: &mut FolderBarState,
     window: HWND,
@@ -419,9 +435,9 @@ mod tests {
         assert_eq!(same_zone(b(1), None), None);
     }
 
-    /// キーボード由来（`lparam` が -1）の `WM_CONTEXTMENU` だけが、フォーカス中のボタンを対象にする
-    /// （PR#2748 レビュー P2: `Shift+F10` は `WM_SYSKEYDOWN` で届くので `WM_KEYDOWN` では拾えない）。
-    /// マウス由来・「»」・未フォーカスでは開かない。
+    /// Only a keyboard-originated `WM_CONTEXTMENU` (`lparam` is -1) targets the focused button
+    /// (PR#2748 review P2: `Shift+F10` arrives as `WM_SYSKEYDOWN`, so it cannot be picked up in
+    /// `WM_KEYDOWN`). It does not open for a mouse-originated one, the "»" or when unfocused.
     #[test]
     fn keyboard_context_menu_targets_the_focused_button() {
         let keyboard = LPARAM(-1);
@@ -433,7 +449,7 @@ mod tests {
         assert_eq!(
             keyboard_menu_target(Some(HitZone::Button(3)), mouse),
             None,
-            "マウス由来は WM_RBUTTONUP 側が扱う（2 回開かない）"
+            "a mouse-originated one is handled by the WM_RBUTTONUP side (does not open twice)"
         );
         assert_eq!(keyboard_menu_target(Some(HitZone::Chevron), keyboard), None);
         assert_eq!(keyboard_menu_target(None, keyboard), None);

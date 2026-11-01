@@ -1,28 +1,34 @@
-//! ホームビュー（#681）。`home://` で表示するカード型のホーム画面。
+//! The home view (#681). A card-style home screen shown at `home://`.
 //!
-//! Explorer の「ホーム」/ Files の「Home」に相当する画面で、ドライブ（容量バー付き）・
-//! ピン留め・最近のファイルをカードで並べ、**クリック 1 回でその場所へ移動する**。
+//! A screen corresponding to Explorer's "Home" / Files' "Home". It lines up the drives (with
+//! capacity bars), pinned items and recent files as cards, and **a single click navigates to
+//! that place**.
 //!
-//! # なぜ一覧ビューと別の窓なのか
+//! # Why a window separate from the list view
 //!
-//! [`ItemListView`](crate::presentation::itemviews::item_list_view) は「同じ形の行／セルが
-//! 均一に並ぶ」前提で選択・D&D・インライン編集・UIA・列ヘッダーが組まれている。ホームは
-//! セクション見出しを挟んだ**寸法の違うカード**の集まりで、選択もドラッグもリネームもしない。
-//! 既存ビューへモードを足すと、その全経路にホーム専用の分岐が入る。そこで Issue #681 の方針
-//! どおり、コマンドバー（#677）／パンくず（#676）／DriveBar（#832）と同じ流儀の**自前描画の
-//! 子ウィンドウ**として独立させ、ペインの中で一覧ビューと入れ替えて見せる。
+//! [`ItemListView`](crate::presentation::itemviews::item_list_view) is built on the premise that
+//! "rows / cells of the same shape line up uniformly", and its selection, drag and drop, inline
+//! editing, UIA and column headers are all organized around that. The home is a collection of
+//! **cards of differing dimensions** with section headings between them, and it supports no
+//! selection, dragging or renaming. Adding a mode to the existing view would put home-specific
+//! branches into all of its routes. So, following the policy of Issue #681, it is made
+//! independent as a **self-drawn child window** in the same style as the command bar (#677), the
+//! breadcrumb (#676) and the DriveBar (#832), and is shown by swapping it with the list view
+//! inside the pane.
 //!
-//! # 中身の供給
+//! # Supplying the contents
 //!
-//! 表示内容（[`HomeContent`]）は**呼び出し側が背景スレッドで作って渡す**。ドライブ列挙・
-//! ピンの表示名解決・Recent の `.lnk` 解決・アイコン解決・容量取得はいずれも切断ドライブや
-//! ネットワーク共有でブロックしうる（`Path::exists()` が SMB で最大 47 秒待った実測がある,
-//! #1198）。このビューは受け取った内容を描くだけで、自分からファイルシステムへは触らない。
+//! The display contents ([`HomeContent`]) are **built on a background thread by the caller and
+//! handed over**. Drive enumeration, resolving the display names of pins, resolving the `.lnk`
+//! files of Recent, resolving icons and obtaining capacities can all block on a disconnected
+//! drive or a network share (`Path::exists()` was measured waiting up to 47 seconds on SMB,
+//! #1198). This view only draws what it receives and never touches the file system itself.
 //!
-//! # 親への通知
+//! # Notification to the parent
 //!
-//! カードが活性化されたら [`HVN_ITEM_ACTIVATED`] を `WM_NOTIFY` で送る。親は
-//! [`HomeView::take_activated`] で行き先を引き取り、通常のナビゲーション経路へ流す。
+//! When a card is activated, it sends [`HVN_ITEM_ACTIVATED`] with `WM_NOTIFY`. The parent takes
+//! over the destination with [`HomeView::take_activated`] and passes it to the normal navigation
+//! route.
 
 use crate::application::home_model::HomeCardKind;
 use crate::presentation::theme::{HomeColors, TextStyle, Theme};
@@ -52,38 +58,40 @@ use event_handler::KeyOutcome;
 pub use state::HomeContent;
 use state::HomeViewState;
 
-/// ウィンドウクラス名。
+/// The window class name.
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerHomeView");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。このビューが張る唯一のタイマー。
+/// The `SetTimer` ID that advances the hover fade (#682). The only timer this view sets.
 const HOVER_FADE_TIMER_ID: usize = 1;
 
-/// カードが活性化された（クリック / Enter / Space）。親は通知元から
-/// [`HomeView::take_activated`] で行き先を引き取り、ナビゲーションへ流す。
+/// A card was activated (click / Enter / Space). The parent takes over the destination from the
+/// notification source with [`HomeView::take_activated`] and passes it to navigation.
 ///
-/// 値は [`ItemListView`](crate::presentation::itemviews::item_list_view) の `ILVN_*`
-/// （`0x1B00` 台）と衝突しない帯を使う。
+/// The value uses a band that does not collide with the `ILVN_*` (in the `0x1B00` range) of
+/// [`ItemListView`](crate::presentation::itemviews::item_list_view).
 pub const HVN_ITEM_ACTIVATED: u32 = 0x1C00;
-/// このビューがキーボードフォーカスを得た。親はアクティブペインを切り替える
-/// （`ILVN_GOT_FOCUS` と同じ役割）。
+/// This view gained keyboard focus. The parent switches the active pane (the same role as
+/// `ILVN_GOT_FOCUS`).
 pub const HVN_GOT_FOCUS: u32 = 0x1C01;
 
-/// 活性化されたカード 1 枚（[`HomeView::take_activated`] の戻り）。
+/// One activated card (the return of [`HomeView::take_activated`]).
 ///
-/// `is_file` を運ぶのは、開き方が**フォルダーとファイルで別の入口**だから（前者はペイン内の
-/// ナビゲーション、後者はシェル／クラウドの実行経路）。呼び出し側にパスから種別を推測させると、
-/// クラウドのピン（`gdrive://<id>`）のように拡張子を持たないパスで必ず外す。
+/// `is_file` is carried because the way to open is **a separate entry point for folders and
+/// files** (the former is navigation inside the pane, the latter is the shell / cloud execution
+/// route). If the caller were made to infer the kind from the path, it would always miss for a
+/// path without an extension, such as a cloud pin (`gdrive://<id>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivatedCard {
-    /// 行き先（ローカルは実体の絶対パス、クラウドは正規 URL 文字列）。
+    /// The destination (the absolute path of the real entity for local, the canonical URL string
+    /// for cloud).
     pub target: PathBuf,
-    /// 表示名。ファイルの実行経路が拡張子判定へ使う。
+    /// The display name. The file execution route uses it for extension detection.
     pub name: String,
-    /// 最近のファイル（＝ファイル）か。
+    /// Whether it is a recent file (= a file).
     pub is_file: bool,
 }
 
-/// ホーム画面の子ウィンドウ。
+/// The child window of the home screen.
 pub struct HomeView {
     handle: HWND,
     state: Box<HomeViewState>,
@@ -109,14 +117,15 @@ impl HomeView {
         Ok(view)
     }
 
-    /// 支援技術向けの名前（#802）を載せる。カード単位の公開は後続（#1222 の自前描画バーと同様）。
+    /// Puts the name for assistive technology (#802). Exposing per card is left for later (as
+    /// with the self-drawn bars of #1222).
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    /// **Both creation and the locale switch (#1667) go through here.**
     fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::set_accessible_name(handle, &crate::fl!("tree-home"));
     }
 
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    /// Puts the name for assistive technology (#802) again with the current locale (#1667).
     pub fn apply_accessible_name(&self) {
         Self::apply_accessible_name_to(self.handle);
     }
@@ -130,18 +139,19 @@ impl HomeView {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                // 全面を WM_PAINT で塗るため背景ブラシは持たない（`WM_ERASEBKGND` も潰す）。
+                // The whole surface is painted in WM_PAINT, so there is no background brush (and
+                // `WM_ERASEBKGND` is swallowed too).
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視
+            RegisterClassExW(&wc); // Ignore the already-registered error
 
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 w!(""),
-                // 生成時は非表示。`home://` を表示するときだけ一覧ビューと入れ替える。
+                // Hidden at creation. Swapped in for the list view only when `home://` is shown.
                 WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_VSCROLL.0),
                 0,
                 0,
@@ -197,7 +207,8 @@ impl HomeView {
                 },
                 WM_SETFOCUS => {
                     state.focused.set(true);
-                    // フォーカスカードが未設定なら先頭を指す（キーボードだけで触り始められる）。
+                    // If no focus card is set, point at the first one (so it can be started with
+                    // the keyboard alone).
                     if state.focused_card.get().is_none() && state.card_count() > 0 {
                         state.focused_card.set(Some(0));
                     }
@@ -219,17 +230,18 @@ impl HomeView {
         }
     }
 
-    /// 活性化されたカードを状態へ記録してから親へ通知する。
+    /// Records the activated card in the state and then notifies the parent.
     ///
-    /// ウィンドウプロシージャは `GWLP_USERDATA` の `&HomeViewState` しか触れず、`HomeView`
-    /// 本体（`&self`）には届かない。そこで `ItemListView` の `take_pending_*` と同じ形で
-    /// 状態へ置き、通知を受けた親が [`Self::take_activated_target`] で引き取る。
+    /// The window procedure can touch only the `&HomeViewState` in `GWLP_USERDATA`, and cannot
+    /// reach the `HomeView` itself (`&self`). So, in the same form as `take_pending_*` of
+    /// `ItemListView`, it is placed in the state, and the parent that received the notification
+    /// takes it over with [`Self::take_activated_target`].
     unsafe fn notify_activation(window: HWND, state: &HomeViewState, card_index: usize) {
         state.pending_activation.set(Some(card_index));
         unsafe { Self::notify_parent(window, HVN_ITEM_ACTIVATED) };
     }
 
-    /// 親へ `WM_NOTIFY` を送る。
+    /// Sends `WM_NOTIFY` to the parent.
     unsafe fn notify_parent(window: HWND, code: u32) {
         unsafe {
             let Ok(parent) = GetParent(window) else {
@@ -250,17 +262,19 @@ impl HomeView {
         }
     }
 
-    /// ウィンドウハンドル。
+    /// The window handle.
     pub fn handle(&self) -> HWND {
         self.handle
     }
 
-    /// 表示内容を差し替える。配置を作り直す。
+    /// Replaces the display contents. Rebuilds the layout.
     ///
-    /// **並んでいるカードが同じなら、スクロール位置とフォーカスは保つ。** 中身の収集は
-    /// 2 段階で届く（先にカード、あとから容量, #681）ため、2 通目で毎回先頭へ戻すと、
-    /// 読み始めた画面が数秒後に勝手に巻き戻る。カードの並びが変わったとき（別の読み込み・
-    /// ドライブのホットプラグ）は px 位置に意味が無いので先頭へ戻す。
+    /// **If the cards laid out are the same, the scroll position and the focus are kept.** The
+    /// contents are collected in two stages (the cards first, the capacities afterward, #681),
+    /// so if it returned to the top on every second delivery, the screen the user had started
+    /// reading would be rewound by itself a few seconds later. When the arrangement of the cards
+    /// changes (a different load, a drive hot plug), a px position has no meaning, so it returns
+    /// to the top.
     pub fn set_content(&self, content: HomeContent) {
         let same_cards = targets_of(&self.state.content.borrow()) == targets_of(&content);
         *self.state.content.borrow_mut() = content;
@@ -273,8 +287,8 @@ impl HomeView {
         self.invalidate();
     }
 
-    /// 直近に活性化されたカードを取り出す（1 回だけ取れる）。
-    /// `HVN_ITEM_ACTIVATED` を受けた親が呼ぶ。
+    /// Takes out the most recently activated card (it can be taken only once).
+    /// Called by the parent that received `HVN_ITEM_ACTIVATED`.
     pub fn take_activated(&self) -> Option<ActivatedCard> {
         let card_index = self.state.pending_activation.take()?;
         let content = self.state.content.borrow();
@@ -293,7 +307,7 @@ impl HomeView {
         None
     }
 
-    /// 配色・DPI・フォントを反映する（テーマ切替・DPI 変更で呼ぶ）。
+    /// Applies the colors, DPI and fonts (called on a theme switch or DPI change).
     pub fn apply_theme(&self, theme: &Theme) {
         self.state
             .colors
@@ -306,17 +320,19 @@ impl HomeView {
             theme.create_text_font(TextStyle::BodyStrong),
             theme.create_text_font(TextStyle::Caption),
         );
-        // 寸法が変わったので折り返しから計算し直す。
+        // The dimensions changed, so recompute starting from the wrapping.
         self.state.relayout();
         event_handler::update_scrollbar(self.handle, &self.state);
         self.invalidate();
     }
 
-    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
-    /// 不透明度で、0 は減光しない。値が変わったときだけ再描画する。
+    /// Sets the dimming amount of the inactive pane (#1429). `alpha` is the opacity of the
+    /// background-color veil laid over the contents, and 0 means no dimming. Redraws only when
+    /// the value changes.
     ///
-    /// 一覧（[`ItemListView::set_inactive_dim`]）と対で要る。ホームを表示しているペインだけ
-    /// 明るいままだと、「非アクティブ側が暗くなる」という規則が中身によって崩れる。
+    /// It is needed as a pair with the list ([`ItemListView::set_inactive_dim`]). If only the
+    /// pane showing the home stayed bright, the rule "the inactive side gets darker" would break
+    /// depending on the contents.
     ///
     /// [`ItemListView::set_inactive_dim`]: crate::presentation::itemviews::item_list_view::ItemListView::set_inactive_dim
     pub fn set_inactive_dim(&self, alpha: u8) {
@@ -327,16 +343,17 @@ impl HomeView {
         self.invalidate();
     }
 
-    /// キーボードフォーカスをこのビューへ移す。
+    /// Moves keyboard focus to this view.
     ///
-    /// 非表示のうちは何もしない。`SetFocus` は隠れたウィンドウにも通るため、ホームを
-    /// 表示していないのに呼ぶと**見えないビューが矢印キーを食う**。
+    /// Does nothing while hidden. `SetFocus` also goes through to hidden windows, so calling it
+    /// when the home is not displayed makes **an invisible view eat the arrow keys**.
     ///
-    /// 見るのは**このビュー自身の** `WS_VISIBLE` で、`IsWindowVisible`（祖先まで辿る）では
-    /// ない。祖先を含めると、メインウィンドウが `ShowWindow` される前＝`WM_CREATE` 内の
-    /// 初期フォーカス設定でも「非表示」と答えてしまい、ホームで起動したときにフォーカスが
-    /// 隠れた一覧に残る（#1472）。ここで防ぎたいのは
-    /// [`set_visible(false)`](Self::set_visible) で自分が引っ込んでいる場合だけである。
+    /// What is checked is **this view's own** `WS_VISIBLE`, not `IsWindowVisible` (which walks up
+    /// the ancestors). If the ancestors were included, even the initial focus setting inside
+    /// `WM_CREATE`, before the main window is `ShowWindow`ed, would answer "hidden", and when
+    /// starting on the home the focus would stay on the hidden list (#1472). All that we want to
+    /// prevent here is the case where it has retracted itself with
+    /// [`set_visible(false)`](Self::set_visible).
     pub fn set_focus(&self) {
         unsafe {
             let style = GetWindowLongW(self.handle, GWL_STYLE) as u32;
@@ -346,14 +363,14 @@ impl HomeView {
         }
     }
 
-    /// 表示/非表示を切り替える（一覧ビューとの入れ替え）。
+    /// Switches between shown and hidden (swapping with the list view).
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.handle, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
 
-    /// 現在の配色（テストと親からの問い合わせ用）。
+    /// The current colors (for tests and queries from the parent).
     pub fn colors(&self) -> HomeColors {
         self.state.colors.get()
     }
@@ -365,10 +382,12 @@ impl HomeView {
     }
 }
 
-/// 並んでいるカードの同一性を表す鍵（セクション順・カード順の行き先の列）。
+/// A key representing the identity of the cards laid out (the sequence of destinations in
+/// section order and card order).
 ///
-/// 容量だけが違う 2 通目の内容を「同じ並び」と判定するために、行き先だけを見る
-/// （[`HomeView::set_content`] がスクロール位置を保つかの判断に使う）。
+/// To judge the second delivery, which differs only in capacities, as "the same arrangement", it
+/// looks only at the destinations (used by [`HomeView::set_content`] to decide whether to keep
+/// the scroll position).
 fn targets_of(content: &HomeContent) -> Vec<&std::path::Path> {
     content
         .model
@@ -381,17 +400,19 @@ fn targets_of(content: &HomeContent) -> Vec<&std::path::Path> {
 
 impl Drop for HomeView {
     fn drop(&mut self) {
-        // 進行中の hover フェード（#682）のタイマーを落とす。
+        // Kill the timer of the hover fade in progress (#682).
         self.state.stop_hover(self.handle);
         unsafe {
-            // 状態は `Box` で自分が持っているので、参照が残らないよう先に切り離す。
+            // The state is owned by itself as a `Box`, so detach first so that no reference
+            // remains.
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.handle);
         }
-        // **フォントはここで捨てる。** 上で `GWLP_USERDATA` を外しているため、`DestroyWindow`
-        // が送る `WM_DESTROY` は状態を引けず素通りする（＝`release_fonts` が呼ばれない）。
-        // 2 ペインの切り替えのたびに `HomeView` が作り直されるので、捨てないと `HFONT` が
-        // 積み上がる。二重解放にはならない — `release_fonts` は捨てたスロットを無効化する。
+        // **The fonts are discarded here.** Since `GWLP_USERDATA` was detached above, the
+        // `WM_DESTROY` that `DestroyWindow` sends cannot look up the state and slips through
+        // (= `release_fonts` is not called). `HomeView` is rebuilt every time the two panes are
+        // switched, so unless they are discarded, `HFONT`s pile up. It is not a double free —
+        // `release_fonts` invalidates the slots it discarded.
         self.state.release_fonts();
     }
 }
@@ -402,8 +423,9 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{WS_CLIPCHILDREN, WS_POPUP};
 
-    /// 親を `ShowWindow` していない検証用ウィンドウ。**起動時（`WM_CREATE` 内）と同じ状態**で、
-    /// ここが `set_focus` の可視判定の分かれ目になる。
+    /// A verification window whose parent has not been `ShowWindow`ed. It is **the same state as
+    /// at startup (inside `WM_CREATE`)**, and this is the dividing line of the visibility check
+    /// of `set_focus`.
     fn hidden_parent() -> HWND {
         unsafe {
             CreateWindowExW(
@@ -421,18 +443,21 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the verification window")
     }
 
-    /// #1472: 親がまだ表示されていなくても、ホームビュー自身が表示中ならフォーカスを取る。
+    /// #1472: Even if the parent is not yet shown, the home view takes focus if it itself is
+    /// shown.
     ///
-    /// 起動時の初期フォーカスは `WM_CREATE` の中で決まり、その時点でメインウィンドウは
-    /// まだ `ShowWindow` されていない。`IsWindowVisible`（祖先まで辿る）で判定していると
-    /// ここが必ず偽になり、ホームで起動したときにフォーカスが隠れた一覧に残る。
+    /// The initial focus at startup is decided inside `WM_CREATE`, and at that point the main
+    /// window has not been `ShowWindow`ed yet. If the check used `IsWindowVisible` (which walks
+    /// up the ancestors), this would always be false, and when starting on the home the focus
+    /// would stay on the hidden list.
     #[test]
     fn takes_focus_while_visible_even_before_the_parent_is_shown() {
         let parent = hidden_parent();
-        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        let view =
+            HomeView::new(parent, 1, &Theme::new(&None)).expect("cannot create the home view");
         view.set_visible(true);
 
         view.set_focus();
@@ -443,12 +468,13 @@ mod tests {
         }
     }
 
-    /// #681: 引っ込んでいるあいだはフォーカスを取らない。`SetFocus` は隠れたウィンドウにも
-    /// 通るので、ここが抜けると**見えないビューが矢印キーを食う**。
+    /// #681: It does not take focus while retracted. `SetFocus` also goes through to hidden
+    /// windows, so if this is missing, **an invisible view eats the arrow keys**.
     #[test]
     fn refuses_focus_while_hidden() {
         let parent = hidden_parent();
-        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        let view =
+            HomeView::new(parent, 1, &Theme::new(&None)).expect("cannot create the home view");
         view.set_visible(false);
 
         let before = unsafe { GetFocus() };

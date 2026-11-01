@@ -1,47 +1,56 @@
-//! プレビュー本文を載せる読み取り専用の EDIT 子ウィンドウ（#1362）。
+//! A read-only EDIT child window that holds the preview body (#1362).
 //!
-//! #795 から #1361 までの本文表示は `DrawTextW(DT_WORDBREAK)` の一発描画で、**ペインに収まら
-//! ない部分は単に見えなかった**（スクロールバーも無い）。本文内検索・範囲選択・コピーを足すに
-//! あたって自前の行レイアウトを起こすこともできるが、行分割・ヒットテスト・キャレット・選択
-//! 範囲・クリップボード・キーボード移動・IME を全部書き起こすことになる。ここでは代わりに
-//! **読み取り専用の EDIT を 1 枚敷く**——選択・`Ctrl+C`・スクロール・`PageUp`/`Home` などが
-//! Win32 の実装でそのまま入り、検索の候補ジャンプも `EM_SETSEL` + `EM_SCROLLCARET` で足りる。
+//! The body display from #795 through #1361 was a one-shot `DrawTextW(DT_WORDBREAK)` draw, and
+//! **the part that did not fit in the pane simply could not be seen** (there was not even a
+//! scrollbar). To add in-text search, range selection and copying, we could build our own line
+//! layout, but that would mean writing out line splitting, hit testing, the caret, the selection
+//! range, the clipboard, keyboard movement and the IME. Here, instead, we **lay down one read-only
+//! EDIT** — selection, `Ctrl+C`, scrolling, `PageUp`/`Home` and so on come in as they are from the
+//! Win32 implementation, and `EM_SETSEL` + `EM_SCROLLCARET` is enough for jumping to a search
+//! candidate.
 //!
-//! 配色は親（[`super::PreviewHost`]）が返すブラシと文字色で与える。**`ES_READONLY` の EDIT が
-//! 親へ送るのは `WM_CTLCOLOREDIT` ではなく `WM_CTLCOLORSTATIC`** なので、親は両方を受ける
-//! （`dialog_theme::on_ctl_color` も同じ規則で分岐している）。EDIT へ `DarkMode_CFD` を掛けると
-//! `WM_CTLCOLOR*` が飛ばなくなる（#833 実測）ので、ここで当てるのはスクロールバーのための
-//! `DarkMode_Explorer` だけにする。
+//! The colors are given by the parent ([`super::PreviewHost`]) through the brush and text color it
+//! returns. **What an `ES_READONLY` EDIT sends to its parent is `WM_CTLCOLORSTATIC`, not
+//! `WM_CTLCOLOREDIT`**, so the parent accepts both (`dialog_theme::on_ctl_color` branches by the
+//! same rule). Applying `DarkMode_CFD` to the EDIT stops `WM_CTLCOLOR*` from being sent (measured
+//! in #833), so the only theme applied here is `DarkMode_Explorer`, for the scrollbar.
 //!
-//! # 矩形（ブロック）選択は EDIT の上に重ねる（#2003）
+//! # The rectangular (block) selection is overlaid on the EDIT (#2003)
 //!
-//! EDIT の選択は「開始〜終了」の 1 区間しか表せず、`EM_SETSEL` もその形しか受けないので、
-//! 行ごとに桁範囲を持つ矩形選択は EDIT では表現できない。かといって RichEdit へ移っても矩形
-//! 選択は無く、自前の行レイアウトへ踏み込むと #1362 が避けた費用をそのまま払う。ここでは
-//! **EDIT を残し、サブクラスで 3 つを足す**——(1) 行 index × x ピクセルの選択モデル
-//! （[`super::block_selection`]）、(2) EDIT を `WM_PRINTCLIENT` でメモリ DC へ描かせて矩形を
-//! 重ね、更新矩形ぶんだけ転送するダブルバッファの重ね描き、(3) `Alt`+ドラッグのマウス処理と
-//! 行ごとの切り出し。
+//! The selection of an EDIT can express only a single span of "start to end", and `EM_SETSEL`
+//! accepts only that shape, so a rectangular selection that has a column range per line cannot be
+//! expressed in an EDIT. Moving to a RichEdit would not help either since it has no rectangular
+//! selection, and stepping into our own line layout would pay exactly the cost that #1362 avoided.
+//! Here we **keep the EDIT and add three things with a subclass** — (1) a selection model of line
+//! index × x pixel ([`super::block_selection`]), (2) a double-buffered overlay drawing that has the
+//! EDIT draw into a memory DC with `WM_PRINTCLIENT`, overlays the rectangle, and transfers only the
+//! update rectangle, and (3) the mouse handling of `Alt`+drag and the per-line cut-out.
 //!
-//! **重ね描きが成立する不変条件は「矩形があるあいだ EDIT 自身の選択は空」である。** EDIT は
-//! 選択の変化を `WM_PAINT` を経ずに直接描く（実測: `EM_SETSEL` の直後、`UpdateWindow` の前に
-//! ハイライト色が載り、paint 回数は増えない）。EDIT の選択が動くと重ね描きの上から塗られる
-//! ので、矩形を始めるときに EDIT の選択をキャレットだけへ畳み、EDIT の選択が変わる操作
-//! （`EM_SETSEL`・キーボード移動・Alt なしクリック）では矩形のほうを捨てる。スクロールは
-//! `ScrollWindow` で画素ごと動くので、矩形は行に張り付いたまま動き、露出した帯だけが
-//! `WM_PAINT` で描き直される。EDIT に画面へ直接描かせてから矩形を重ねる 2 段階は、ドラッグの
-//! たびに「地色の文字 → 反転色」が画面に出て激しくちらつく（実機で確認）ので採らない。
+//! **The invariant that makes the overlay drawing hold is "while a rectangle exists, the EDIT's own
+//! selection is empty".** The EDIT draws selection changes directly without going through
+//! `WM_PAINT` (measured: right after `EM_SETSEL`, before `UpdateWindow`, the highlight color is
+//! laid down and the paint count does not increase). If the EDIT's selection moves, it is painted
+//! over the overlay, so when starting a rectangle the EDIT's selection is collapsed to just the
+//! caret, and operations that change the EDIT's selection (`EM_SETSEL`, keyboard movement, a click
+//! without Alt) discard the rectangle instead. Scrolling moves pixels together with `ScrollWindow`,
+//! so the rectangle moves while staying stuck to the lines, and only the exposed strip is redrawn
+//! by `WM_PAINT`. The two-step approach of having the EDIT draw directly to the screen and then
+//! overlaying the rectangle makes "text in the background color → inverted color" appear on screen
+//! at every drag and flicker badly (confirmed on a real machine), so it is not adopted.
 //!
-//! キーボードでの伸長（#2050、`Alt+Shift+矢印/Home/End`）も同じ矩形モデルに載る。矩形が無ければ
-//! EDIT のキャレットを anchor にして始め（[`caret_point`]）、以後は active だけを 1 行 / 1 桁
-//! ずつ動かす（[`step_block`]）。作る・伸ばすの合流点は [`begin_block_at_point`] /
-//! [`extend_block_to_point`] の 2 つで、マウスもキーボードもそこへ落ちる。`Alt` 併用キーは
-//! `WM_SYSKEYDOWN` で届くので、下の「キーで捨てる」（`WM_KEYDOWN`）には掛からない。
+//! Extension from the keyboard (#2050, `Alt+Shift+Arrow/Home/End`) rides on the same rectangle
+//! model. If there is no rectangle, it starts with the EDIT's caret as the anchor
+//! ([`caret_point`]) and from then on moves only the active corner one line / one column at a time
+//! ([`step_block`]). The merge points for creating and extending are the two functions
+//! [`begin_block_at_point`] / [`extend_block_to_point`], and both the mouse and the keyboard land
+//! there. Keys combined with `Alt` arrive as `WM_SYSKEYDOWN`, so they are not caught by the
+//! "discard on key" (`WM_KEYDOWN`) below.
 //!
-//! 行の同定は `EM_LINEINDEX` / `EM_GETFIRSTVISIBLELINE`（32bit）で行い、`EM_CHARFROMPOS` は
-//! 使わない——戻り値が 16bit に丸まる（#1362 の `EM_GETSEL` と同型。70,000 行で実測）。
-//! x → 桁は `GetTextExtentExPointW` の累積幅で、タブだけは GDI が展開しないので自前で
-//! `8 × tmAveCharWidth` の位置へ飛ばす。
+//! Lines are identified with `EM_LINEINDEX` / `EM_GETFIRSTVISIBLELINE` (32bit), and
+//! `EM_CHARFROMPOS` is not used — its return value is rounded to 16bit (the same kind as the
+//! `EM_GETSEL` of #1362; measured with 70,000 lines). The conversion x → column uses the
+//! cumulative widths of `GetTextExtentExPointW`, and only tabs, which GDI does not expand, are
+//! jumped by ourselves to the position `8 × tmAveCharWidth`.
 
 use super::block_selection::{
     BlockPoint, BlockSelection, BlockStep, RowSpan, char_boundaries, join_rows, line_at, row_span,
@@ -77,73 +86,83 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// 本文 EDIT のサブクラス ID。
+/// The subclass ID of the body EDIT.
 const BODY_SUBCLASS_ID: usize = 1;
 
-/// 矩形選択のドラッグ中、ペインの外へ出たときの自動スクロールのタイマー ID（#2003）。
+/// The timer ID for auto-scrolling when the pointer goes outside the pane during a rectangular
+/// selection drag (#2003).
 const BLOCK_SCROLL_TIMER_ID: usize = 0x2003;
-/// 自動スクロールの間隔（ms）。EDIT 自身のドラッグ選択の自動スクロールと同程度の速さ。
+/// The auto-scroll interval (ms). About as fast as the auto-scroll of the EDIT's own drag
+/// selection.
 const BLOCK_SCROLL_INTERVAL_MS: u32 = 50;
-/// EDIT の既定のタブ幅は平均文字幅の 8 倍（`EM_SETTABSTOPS` を送っていない本文に対して）。
+/// The EDIT's default tab width is 8 times the average character width (for a body to which
+/// `EM_SETTABSTOPS` has not been sent).
 const EDIT_DEFAULT_TAB_CHARS: i32 = 8;
 
-/// 矩形選択の状態（#2003）。サブクラスへ `dwRefData` として生ポインタで渡す。
+/// The state of the rectangular selection (#2003). Passed to the subclass as a raw pointer in
+/// `dwRefData`.
 ///
-/// `RefCell` なのは、`TextBody` のメソッド（`&self`）とサブクラス手続きの両方から触るため。
-/// UI スレッドの上でしか動かないので競合はしないが、**借用を握ったまま Win32 を呼ばない**
-/// （`SetFocus` / `EM_LINESCROLL` は同期で再入する）。
+/// It is a `RefCell` because both the methods of `TextBody` (`&self`) and the subclass procedure
+/// touch it. It runs only on the UI thread so there is no contention, but **do not call Win32 while
+/// holding a borrow** (`SetFocus` / `EM_LINESCROLL` re-enter synchronously).
 #[derive(Default)]
 struct BlockState {
-    /// 現在の矩形。`None` は選択なし。
+    /// The current rectangle. `None` means no selection.
     ///
-    /// **`Alt`+クリックの直後、最初にマウスが動くまでは幅 0 の矩形がここに居る**（anchor と
-    /// active が同じ点）。それを「選択がある」と外へ見せると、その一瞬に `Ctrl+C` が来た
-    /// ときに空文字列でクリップボードを上書きする。外へ出す入口は [`Self::selected`] に
-    /// 限り、幅 0 はそこで `None` に畳む。ドラッグを終えた時点で幅 0 なら捨てる（`end_drag`）。
+    /// **Right after an `Alt`+click, until the mouse first moves, a rectangle of width 0 lives
+    /// here** (anchor and active are the same point). If it were shown to the outside as "there is
+    /// a selection", a `Ctrl+C` arriving at that instant would overwrite the clipboard with an
+    /// empty string. The only entrance to the outside is [`Self::selected`], and a width of 0 is
+    /// collapsed to `None` there. If the width is 0 when the drag ends, it is discarded
+    /// (`end_drag`).
     selection: Option<BlockSelection>,
-    /// `Alt`+ドラッグの最中か（マウスを捕捉している）。
+    /// Whether an `Alt`+drag is in progress (the mouse is captured).
     dragging: bool,
 }
 
 impl BlockState {
-    /// 幅のある矩形。幅 0（クリックしただけ）は選択と見なさない。
+    /// A rectangle that has width. A width of 0 (just clicked) is not regarded as a selection.
     fn selected(&self) -> Option<BlockSelection> {
         self.selection.filter(|s| !s.is_empty())
     }
 }
 
-/// 矩形選択の算出に要る EDIT の寸法。塗るたび・切り出すたびに EDIT から取り直す。
+/// The EDIT dimensions needed to compute the rectangular selection. They are re-fetched from the
+/// EDIT every time it is painted and every time it is cut out.
 #[derive(Debug, Clone, Copy)]
 struct EditMetrics {
-    /// 書式矩形（`EM_GETRECT`）。本文はこの中に描かれ、行の x 原点は `left`。
-    /// **左余白（`EM_GETMARGINS`）は既にこの矩形へ畳まれている**（実測: 余白 3 のとき
-    /// `left` = 3 で、`EM_POSFROMCHAR(0).x` も 3）。余白をもう一度足すと全桁が右へずれる。
+    /// The formatting rectangle (`EM_GETRECT`). The body is drawn inside it, and the x origin of a
+    /// line is `left`. **The left margin (`EM_GETMARGINS`) is already included in this rectangle**
+    /// (measured: with a margin of 3, `left` = 3, and `EM_POSFROMCHAR(0).x` is also 3). Adding the
+    /// margin again shifts every column to the right.
     fmt: RECT,
     first_visible: i32,
     line_count: i32,
-    /// 1 行の高さ。EDIT は `tmHeight` で行を刻む（external leading は足さない。実測）。
+    /// The height of one line. The EDIT steps lines by `tmHeight` (external leading is not added;
+    /// measured).
     line_height: i32,
-    /// タブ幅（ピクセル）。
+    /// The tab width (pixels).
     tab_width: i32,
-    /// 平均文字幅（`tmAveCharWidth`）。等幅フォントなので「1 桁」の幅に一致する。キーボードで
-    /// 行末より右へ矩形を伸ばすときの 1 歩（#2050）。
+    /// The average character width (`tmAveCharWidth`). The font is monospaced, so it matches the
+    /// width of "one column". One step when extending the rectangle to the right of the line end
+    /// from the keyboard (#2050).
     ave_char_width: i32,
     font: HFONT,
 }
 
 impl EditMetrics {
-    /// 行の x 原点（桁 0 の x）。横スクロールは無い（`ES_AUTOHSCROLL` を付けていない）ので
-    /// 全行で同じ。
+    /// The x origin of a line (x of column 0). There is no horizontal scrolling (`ES_AUTOHSCROLL`
+    /// is not set), so it is the same for all lines.
     fn origin_x(&self) -> i32 {
         self.fmt.left
     }
 
-    /// 見た目の行 `line` の上端 y。
+    /// The top y of visual line `line`.
     fn line_top(&self, line: i32) -> i32 {
         self.fmt.top + (line - self.first_visible) * self.line_height
     }
 
-    /// 書式矩形に収まる最後の行（部分的に見えている行を含む）。
+    /// The last line that fits in the formatting rectangle (including a partially visible line).
     fn last_visible(&self) -> i32 {
         if self.line_height <= 0 {
             return self.first_visible;
@@ -152,9 +171,10 @@ impl EditMetrics {
         (self.first_visible + rows).min(self.line_count - 1)
     }
 
-    /// 書式矩形に**まるごと**収まる最後の行。キーボードで矩形を下へ伸ばしたとき、ここより下の行へ
-    /// 行くならスクロールで追随する（#2050）。半分だけ見えている行で止めると、伸ばした先の
-    /// 文字が読めない。
+    /// The last line that fits **entirely** in the formatting rectangle. When the rectangle is
+    /// extended downward from the keyboard, going to a line below this one follows with scrolling
+    /// (#2050). If it stopped at a line that is only half visible, the text at the extended end
+    /// could not be read.
     fn last_fully_visible(&self) -> i32 {
         if self.line_height <= 0 {
             return self.first_visible;
@@ -164,34 +184,39 @@ impl EditMetrics {
     }
 }
 
-/// EDIT が一度に抱えられる文字数の上限。
+/// The upper limit of the number of characters an EDIT can hold at once.
 ///
-/// 本文は [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]（全文読み込み, #2002）で頭打ちだが、そこはバイト数
-/// で、UTF-16 の文字数とは一致しない。最悪は 1 バイト文字ばかりのファイルで、8MiB のバイト列が
-/// そのまま 8Mi 文字になる。さらに [`to_edit_text`] が改行を `\r\n` へ揃えるので、全部が改行なら
-/// **倍の 16Mi 文字**になり、そこへ「以下省略」の注記が数十文字乗る。境界ちょうどで足りなく
-/// なる値を選ばないよう、素の上限の 4 倍を明示しておく（上限を積むだけなので余らせても費用は
-/// 無い）。既定のままだと OS のバージョンによって切り詰められる（#1362 の実測）。
+/// The body is capped by [`TEXT_PREVIEW_FULL_LIMIT_BYTES`] (whole-text loading, #2002), but that is
+/// a byte count and does not match the number of UTF-16 characters. The worst case is a file made
+/// only of single-byte characters, where an 8MiB byte sequence becomes 8Mi characters as is.
+/// Further, [`to_edit_text`] normalizes line breaks to `\r\n`, so if everything is a line break it
+/// becomes **double, 16Mi characters**, and a note of a few dozen characters for "the rest is
+/// omitted" is added on top. So as not to choose a value that falls short right at the boundary, 4
+/// times the plain limit is stated explicitly (it only sets a ceiling, so leaving room costs
+/// nothing). Left at the default, it is truncated depending on the OS version (measured in #1362).
 ///
-/// **ここが本文より小さいと、載らなかった範囲へ検索が一致を返す**（EDIT に無い場所を
-/// `EM_SETSEL` で指すことになる）。全文の上限を上げるならここも一緒に上げること。
+/// **If this is smaller than the body, a search returns matches in the range that was not loaded**
+/// (it would point with `EM_SETSEL` at a place the EDIT does not have). If the whole-text limit is
+/// raised, raise this together with it.
 ///
 /// [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]: crate::application::preview::TEXT_PREVIEW_FULL_LIMIT_BYTES
 const TEXT_LIMIT_CHARS: usize = 32 * 1024 * 1024;
 
-/// 本文を載せる読み取り専用の EDIT。
+/// The read-only EDIT that holds the body.
 pub struct TextBody {
     hwnd: HWND,
-    /// 矩形選択の状態（#2003）。サブクラス手続きが `dwRefData` 経由で同じ Box を見る。
+    /// The state of the rectangular selection (#2003). The subclass procedure sees the same Box via
+    /// `dwRefData`.
     block: Box<RefCell<BlockState>>,
 }
 
 impl Drop for TextBody {
     fn drop(&mut self) {
-        // サブクラスは `block` の生ポインタを持っているので、Box を落とす前に外す。
-        // ホスト（親）の `WM_DESTROY` で `HostState` ごと落ちる時点では EDIT はまだ生きている
-        // （子の破棄は親の `WM_DESTROY` の後）。外せなかった（窓が既に無い）なら以後この
-        // 手続きは呼ばれないので、そのまま落として問題ない。
+        // The subclass holds a raw pointer to `block`, so remove it before dropping the Box. At
+        // the point where the host (parent)'s `WM_DESTROY` drops the whole `HostState`, the EDIT
+        // is still alive (children are destroyed after the parent's `WM_DESTROY`). If it could not
+        // be removed (the window is already gone), the procedure will not be called any more, so
+        // it is fine to just drop it.
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(body_subclass_proc), BODY_SUBCLASS_ID);
         }
@@ -199,16 +224,17 @@ impl Drop for TextBody {
 }
 
 impl TextBody {
-    /// 親の子として非表示で生成する。
+    /// Creates it hidden as a child of the parent.
     ///
-    /// 失敗したら `None`。そのときテキストのプレビューは**空のペイン**になる（本文を描く経路は
-    /// この EDIT だけなので、代わりの描画は持たない）。`CreateWindowExW` がここで失敗するのは
-    /// プロセスがウィンドウを作れない状況で、ホスト自身（`PreviewHost::create`）や検索バーも
-    /// 同様に失敗する。
+    /// `None` on failure. In that case the text preview becomes an **empty pane** (this EDIT is the
+    /// only route that draws the body, so there is no alternative drawing). `CreateWindowExW`
+    /// failing here means a situation where the process cannot create windows, and the host itself
+    /// (`PreviewHost::create`) and the find bar would fail in the same way.
     pub fn create(parent: HWND, id: i32) -> Option<Self> {
-        // 折り返しは EDIT の既定（`ES_AUTOHSCROLL` を付けないこと）で、従来の `DT_WORDBREAK` と
-        // 同じ見え方になる。`ES_NOHIDESEL` は検索バーへフォーカスが移っても選択を残すために要る
-        // ——これが無いと「見つかった場所」が入力欄へ移った瞬間に見えなくなる。
+        // Wrapping is the EDIT's default (do not set `ES_AUTOHSCROLL`), which looks the same as the
+        // former `DT_WORDBREAK`. `ES_NOHIDESEL` is needed to keep the selection even when focus
+        // moves to the find bar — without it the "found place" would become invisible the moment
+        // focus moves to the input field.
         let style = WS_CHILD.0
             | WS_VSCROLL.0
             | ES_MULTILINE as u32
@@ -240,9 +266,10 @@ impl TextBody {
                 Some(WPARAM(TEXT_LIMIT_CHARS)),
                 Some(LPARAM(0)),
             );
-            // 右クリックを親（ホスト）へ通し、矩形選択を載せる（下の `body_subclass_proc` 参照）。
-            // `dwRefData` は Box の中身へのポインタ。Box は `TextBody` が所有し、`Drop` で
-            // サブクラスを外してから落ちる。
+            // Pass the right click through to the parent (the host) and mount the rectangular
+            // selection (see `body_subclass_proc` below). `dwRefData` is a pointer to the contents
+            // of the Box. The Box is owned by `TextBody`, and is dropped after `Drop` removes the
+            // subclass.
             let _ = SetWindowSubclass(
                 hwnd,
                 Some(body_subclass_proc),
@@ -257,10 +284,11 @@ impl TextBody {
         self.hwnd
     }
 
-    /// スクロールバーの配色をテーマへ合わせる。
+    /// Matches the scrollbar's colors to the theme.
     ///
-    /// 面と文字は親の `WM_CTLCOLOREDIT` が担うので、ここで触るのは非クライアント側だけ。
-    /// ライトへ戻すときはテーマを外す（`DarkMode_Explorer` を当てたままだと暗いつまみが残る）。
+    /// The surface and the text are handled by the parent's `WM_CTLCOLOREDIT`, so what is touched
+    /// here is only the non-client side. When going back to light, the theme is removed (leaving
+    /// `DarkMode_Explorer` applied keeps a dark thumb).
     pub fn apply_theme(&self, dark: bool) {
         crate::presentation::dark_mode::allow_dark_mode_for_window(self.hwnd, dark);
         unsafe {
@@ -276,7 +304,7 @@ impl TextBody {
         }
     }
 
-    /// 本文のフォントを差し替える（DPI 変更時, #1126）。
+    /// Replaces the body font (on a DPI change, #1126).
     pub fn set_font(&self, font: Option<HFONT>) {
         unsafe {
             SendMessageW(
@@ -288,14 +316,16 @@ impl TextBody {
         }
     }
 
-    /// 本文を差し替える。渡す文字列は [`to_edit_text`] 済みであること。
+    /// Replaces the body. The string passed must already have gone through [`to_edit_text`].
     ///
-    /// 検索の位置合わせは EDIT が持っている文字列の UTF-16 オフセットで行うので、
-    /// **ここへ渡した文字列と検索対象の文字列は同一でなければならない**。正規化を
-    /// この中でやらないのはそのためで、呼び出し側が正規化済みの 1 本を両方へ配る。
+    /// The alignment of search positions is done with the UTF-16 offsets of the string the EDIT
+    /// holds, so **the string passed here and the string searched must be identical**. That is why
+    /// the normalization is not done inside this function: the caller hands the single normalized
+    /// string to both.
     ///
-    /// 渡すのは NUL 終端の文字列なので、[`to_edit_text`] を通していない本文に `U+0000` が
-    /// 混じっていると**そこから先が載らない**（そして検索だけが載っていない領域を指す）。
+    /// What is passed is a NUL-terminated string, so if a body that has not gone through
+    /// [`to_edit_text`] contains a `U+0000`, **nothing after it is loaded** (and only the search
+    /// points into the area that was not loaded).
     pub fn set_text(&self, body: &str) {
         let wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -328,7 +358,8 @@ impl TextBody {
         }
     }
 
-    /// 範囲を選択してその位置までスクロールする（検索の候補ジャンプ）。位置は UTF-16 オフセット。
+    /// Selects a range and scrolls to that position (jumping to a search candidate). Positions are
+    /// UTF-16 offsets.
     pub fn select(&self, start: u32, end: u32) {
         unsafe {
             SendMessageW(
@@ -341,21 +372,23 @@ impl TextBody {
         }
     }
 
-    /// 本文をすべて選ぶ（`Ctrl+A`）。
+    /// Selects the whole body (`Ctrl+A`).
     ///
-    /// **`ES_READONLY` の EDIT は `Ctrl+A` を実装していない**（実測。同じ窓を
-    /// `EM_SETREADONLY(0)` で書き込み可へ戻すと効く）。既定処理へ渡しても何も起きないので、
-    /// キーの受け口（`PreviewKeyHandler`）から明示的にここを呼ぶ。
+    /// **An `ES_READONLY` EDIT does not implement `Ctrl+A`** (measured; it works if the same window
+    /// is returned to writable with `EM_SETREADONLY(0)`). Nothing happens even if it is passed to
+    /// the default handling, so the key entry (`PreviewKeyHandler`) calls this explicitly.
     ///
-    /// 終端は `-1`。長さを数えて渡すと 32bit の位置として解釈が割れるが、`-1` は「末尾」の
-    /// 一義になる（アドレスバーの `select_all` と同じ流儀）。
+    /// The end is `-1`. Counting the length and passing it would leave the interpretation as a
+    /// 32bit position ambiguous, but `-1` unambiguously means "the end" (the same practice as the
+    /// address bar's `select_all`).
     pub fn select_all(&self) {
         unsafe {
             SendMessageW(self.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
-    /// 現在の選択範囲（UTF-16 オフセットの `(start, end)`）。選択が無ければ両方がキャレット位置。
+    /// The current selection range (`(start, end)` in UTF-16 offsets). With no selection, both are
+    /// the caret position.
     pub fn selection(&self) -> (u32, u32) {
         let mut start = 0u32;
         let mut end = 0u32;
@@ -370,74 +403,80 @@ impl TextBody {
         (start, end)
     }
 
-    /// EDIT 自身の（線形の）選択が空でないか。
+    /// Whether the EDIT's own (linear) selection is non-empty.
     pub fn has_linear_selection(&self) -> bool {
         let (start, end) = self.selection();
         start != end
     }
 
-    /// EDIT 自身の選択をクリップボードへ（`WM_COPY`。読み取り専用でも効く）。
+    /// Copies the EDIT's own selection to the clipboard (`WM_COPY`; it works even when read-only).
     pub fn copy_linear_selection(&self) {
         unsafe {
             SendMessageW(self.hwnd, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
         }
     }
 
-    // --- 矩形選択（#2003）---
+    // --- Rectangular selection (#2003) ---
 
-    /// 幅のある矩形選択があるか。
+    /// Whether there is a rectangular selection that has width.
     pub fn has_block_selection(&self) -> bool {
         self.block.borrow().selected().is_some()
     }
 
-    /// 矩形選択を捨てる（塗りも消す）。無ければ何もしない。
+    /// Discards the rectangular selection (the paint is erased too). Does nothing if there is none.
     pub fn clear_block_selection(&self) {
         unsafe { clear_block(self.hwnd, &self.block) };
     }
 
-    /// 矩形選択を EDIT クライアント座標 `(x, y)` から始める。
+    /// Starts the rectangular selection from EDIT client coordinates `(x, y)`.
     ///
-    /// マウスの `Alt`+クリックが通る関数で、テストからも同じ経路で矩形を作れるように公開
-    /// している。EDIT 自身の選択はキャレットだけへ畳む（モジュール doc の不変条件）。
+    /// This is the function the mouse's `Alt`+click goes through, and it is public so that tests
+    /// can also make a rectangle through the same route. The EDIT's own selection is collapsed to
+    /// just the caret (the invariant in the module doc).
     pub fn begin_block_at(&self, x: i32, y: i32) {
         unsafe { begin_block(self.hwnd, &self.block, x, y, false) };
     }
 
-    /// 矩形選択の対角を `(x, y)` へ伸ばす。矩形が無ければ何もしない。
+    /// Extends the diagonal corner of the rectangular selection to `(x, y)`. Does nothing if there
+    /// is no rectangle.
     pub fn extend_block_to(&self, x: i32, y: i32) {
         unsafe { extend_block(self.hwnd, &self.block, x, y) };
     }
 
-    /// 矩形選択の対角をキーボードで 1 歩動かす（#2050、`Alt+Shift+矢印/Home/End`）。
+    /// Moves the diagonal corner of the rectangular selection one step from the keyboard (#2050,
+    /// `Alt+Shift+Arrow/Home/End`).
     ///
-    /// 矩形が無ければ EDIT のキャレット位置を anchor にして始め、そこから 1 歩動かす。
-    /// 動かした先の行が見えていなければ `EM_LINESCROLL` で追随する（マウスの自動スクロールと
-    /// 同じ見え方）。本文が無い（フォント未設定）なら何もしない。
+    /// If there is no rectangle, it starts with the EDIT's caret position as the anchor and moves
+    /// one step from there. If the line it moved to is not visible, it follows with
+    /// `EM_LINESCROLL` (looks the same as the mouse's auto-scroll). Does nothing if there is no
+    /// body (no font set).
     pub fn extend_block_by(&self, step: BlockStep) {
         unsafe { step_block(self.hwnd, &self.block, step) };
     }
 
-    /// 矩形選択の中身。各行の該当する桁範囲を切り出し、`\r\n` で連結したもの。
-    /// 矩形が無ければ `None`。
+    /// The contents of the rectangular selection: the corresponding column range of each line cut
+    /// out and joined with `\r\n`. `None` if there is no rectangle.
     pub fn block_text(&self) -> Option<String> {
         let selection = self.block.borrow().selected()?;
         unsafe { Some(block_text(self.hwnd, selection)) }
     }
 }
 
-/// 本文 EDIT のサブクラス。右クリックを親へ通し、矩形選択を載せる。
+/// The subclass of the body EDIT. It passes the right click through to the parent and mounts the
+/// rectangular selection.
 ///
-/// **EDIT クラスは `WM_CONTEXTMENU` を自分で処理して標準メニュー（コピー / すべて選択）を出し、
-/// 親へ転送しない。** 本文の EDIT は内容領域のほぼ全域を覆うので、素のままだと
-/// 「文字コードを指定して再表示」（#1361）へ繋がるホストの `WM_CONTEXTMENU` には
-/// **12 論理px の余白でしか当たらなくなる**。ここで親へ回して従来どおりの入口を保つ。
-/// その結果 EDIT 標準のコピーメニューも出なくなるので、コピーの入口はキー（`Ctrl+C`）と
-/// ホストの右クリックメニュー（`IDM_PREVIEW_COPY_TEXT`）になる。
+/// **The EDIT class handles `WM_CONTEXTMENU` itself, shows the standard menu (Copy / Select All),
+/// and does not forward it to the parent.** The body EDIT covers almost the whole content area, so
+/// left as it is, the host's `WM_CONTEXTMENU`, which leads to "re-display with a specified
+/// character encoding" (#1361), **would be hit only in a 12 logical px margin**. Here it is routed
+/// to the parent to keep the entry point as before. As a result the EDIT's standard copy menu no
+/// longer appears either, so the entry points for copying are the key (`Ctrl+C`) and the host's
+/// right-click menu (`IDM_PREVIEW_COPY_TEXT`).
 ///
-/// 矩形選択（#2003）のメッセージはここが**唯一の合流点**である。EDIT の状態が変わる操作
-/// （`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` / `EM_SETSEL` / キー / Alt なしクリック）は
-/// 呼び出し元がどこであれ EDIT へのメッセージに畳まれるので、呼び出し元ごとに「矩形を捨てる」
-/// を書かず、ここで一括して捨てる。
+/// For the messages of the rectangular selection (#2003), this is the **only merge point**.
+/// Operations that change the state of the EDIT (`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` /
+/// `EM_SETSEL` / keys / a click without Alt) all end up as messages to the EDIT wherever the
+/// caller is, so "discard the rectangle" is not written per caller and is done here in one place.
 unsafe extern "system" fn body_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -450,8 +489,9 @@ unsafe extern "system" fn body_subclass_proc(
         if msg == WM_CONTEXTMENU
             && let Ok(parent) = GetParent(hwnd)
         {
-            // `wparam` は本来メニューを要求したウィンドウ。親が自分の分岐（表示中の内容で
-            // 出し分ける）を引けるよう、送り元を親に付け替えて転送する。
+            // `wparam` is originally the window that requested the menu. So that the parent can
+            // reach its own branch (which varies by the content being shown), forward it with the
+            // sender re-pointed to the parent.
             return SendMessageW(
                 parent,
                 WM_CONTEXTMENU,
@@ -459,24 +499,28 @@ unsafe extern "system" fn body_subclass_proc(
                 Some(lparam),
             );
         }
-        // SAFETY: `dwRefData` は `TextBody::create` が渡した `Box<RefCell<BlockState>>` の中身で、
-        // `TextBody::drop` がサブクラスを外すまで生きている。
+        // SAFETY: `dwRefData` is the contents of the `Box<RefCell<BlockState>>` that
+        // `TextBody::create` passed, and it stays alive until `TextBody::drop` removes the
+        // subclass.
         let Some(block) = (data as *const RefCell<BlockState>).as_ref() else {
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         };
         match msg {
             WM_PAINT => {
-                // 借用を外してから描く（描画の中で EDIT へ送るメッセージがこの手続きを再入する）。
+                // Release the borrow before drawing (messages sent to the EDIT during drawing
+                // re-enter this procedure).
                 let selection = block.borrow().selected();
                 let Some(selection) = selection else {
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 };
-                // **矩形があるあいだはダブルバッファで描く。** EDIT に画面へ直接描かせてから
-                // その上に矩形を塗ると、行ごとに「地色で塗られた文字 → 反転色」の 2 段階が
-                // 画面に出て、ドラッグ中はそれが毎回走るので激しくちらつく（実機で確認）。
-                // 代わりに EDIT を `WM_PRINTCLIENT` でメモリ DC へ描かせ、矩形を重ねてから
-                // 更新矩形ぶんだけを 1 回で転送する。`DefSubclassProc` は次の手続きへ渡す
-                // だけなので、ここから `WM_PRINTCLIENT` を渡してもこの腕は再入しない。
+                // **While a rectangle exists, draw with a double buffer.** If the EDIT is made to
+                // draw directly to the screen and the rectangle is painted over it, the two steps
+                // of "text painted in the background color → inverted color" appear on screen per
+                // line, and during a drag that runs every time, so it flickers badly (confirmed on
+                // a real machine). Instead, have the EDIT draw into a memory DC with
+                // `WM_PRINTCLIENT`, overlay the rectangle, and transfer only the update rectangle
+                // in one go. `DefSubclassProc` merely passes to the next procedure, so even if
+                // `WM_PRINTCLIENT` is passed from here, this arm is not re-entered.
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !hdc.is_invalid() {
@@ -488,10 +532,11 @@ unsafe extern "system" fn body_subclass_proc(
             WM_LBUTTONDOWN => {
                 let (x, y) = client_point(lparam);
                 if GetKeyState(VK_MENU.0 as i32) < 0 {
-                    // `Alt`+クリックで矩形を始める（`Shift` も押していれば既存の矩形を伸ばす）。
-                    // EDIT の既定処理へは渡さない——渡すと EDIT 自身のドラッグ選択が始まり、
-                    // 不変条件（EDIT の選択は空）が崩れる。フォーカスは EDIT が取るはずだった
-                    // ぶんを自分で取る。
+                    // An `Alt`+click starts a rectangle (if `Shift` is also held, it extends the
+                    // existing rectangle). It is not passed to the EDIT's default handling — doing
+                    // so would start the EDIT's own drag selection and break the invariant (the
+                    // EDIT's selection is empty). The focus that the EDIT would have taken is
+                    // taken here ourselves.
                     let _ = SetFocus(Some(hwnd));
                     let extend = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     begin_block(hwnd, block, x, y, extend);
@@ -499,7 +544,8 @@ unsafe extern "system" fn body_subclass_proc(
                     SetCapture(hwnd);
                     return LRESULT(0);
                 }
-                // Alt なしのクリックは EDIT のキャレット移動・選択。矩形は捨てて素通し。
+                // A click without Alt moves the EDIT's caret / selects. Discard the rectangle and
+                // pass it through.
                 clear_block(hwnd, block);
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -509,8 +555,8 @@ unsafe extern "system" fn body_subclass_proc(
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == BLOCK_SCROLL_TIMER_ID => {
-                // ペインの外で止まっているカーソルぶんのスクロールを続ける。捕捉が外れていたら
-                // （`WM_CAPTURECHANGED` を取りこぼした場合の保険）止める。
+                // Keep scrolling for the cursor resting outside the pane. If the capture has been
+                // lost, stop (insurance in case `WM_CAPTURECHANGED` was missed).
                 if block.borrow().dragging && GetCapture() == hwnd {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
@@ -523,8 +569,8 @@ unsafe extern "system" fn body_subclass_proc(
                 LRESULT(0)
             }
             WM_LBUTTONUP if block.borrow().dragging => {
-                // `ReleaseCapture` は同期で `WM_CAPTURECHANGED` を起こし、そこでドラッグを
-                // 終える（外から捕捉を取り上げられた場合と同じ経路にする）。
+                // `ReleaseCapture` raises `WM_CAPTURECHANGED` synchronously, and the drag ends
+                // there (the same route as when the capture is taken away from outside).
                 let _ = ReleaseCapture();
                 LRESULT(0)
             }
@@ -537,10 +583,11 @@ unsafe extern "system" fn body_subclass_proc(
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN => {
-                // 修飾キー単独では捨てない（`Ctrl` を押した時点で消えると `Ctrl+C` が
-                // 空振りする）。それ以外のキーは EDIT のキャレットか選択を動かすので捨てる。
-                // `Ctrl+C` / `Esc` 自体はキーのレーン（`PreviewKeyHandler`）が先に消費して
-                // いるので、矩形があるあいだここへは届かない。
+                // A modifier key alone does not discard it (if it vanished the moment `Ctrl` was
+                // pressed, `Ctrl+C` would be a no-op). Other keys move the EDIT's caret or
+                // selection, so they discard it. `Ctrl+C` / `Esc` themselves are consumed first by
+                // the key lane (`PreviewKeyHandler`), so while a rectangle exists they do not
+                // reach here.
                 let vk = wparam.0 as u16;
                 let is_modifier =
                     [VK_SHIFT.0, VK_CONTROL.0, VK_MENU.0, VK_LWIN.0, VK_RWIN.0].contains(&vk);
@@ -549,10 +596,11 @@ unsafe extern "system" fn body_subclass_proc(
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
-            // 本文・フォント・寸法が変わると行の折り返しが変わり、矩形の行 index も x も
-            // 別の場所を指す。EDIT 自身の選択が変わるときは重ね描きの上から塗られる。
-            // どれも矩形を捨てる（`EM_SETSEL` は `begin_block` 自身も送るので、そちらは
-            // 先に捨ててから送っている）。
+            // When the body, the font or the dimensions change, the line wrapping changes, and the
+            // rectangle's line index and x point to a different place. When the EDIT's own
+            // selection changes, it is painted over the overlay. All of them discard the
+            // rectangle (`begin_block` itself also sends `EM_SETSEL`, so there it discards first
+            // and then sends).
             WM_SETTEXT | WM_SETFONT | WM_SIZE => {
                 clear_block(hwnd, block);
                 DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -566,14 +614,16 @@ unsafe extern "system" fn body_subclass_proc(
     }
 }
 
-/// `WM_LBUTTONDOWN` などの `lParam` からクライアント座標を取り出す（符号付き 16bit × 2）。
+/// Extracts client coordinates from the `lParam` of `WM_LBUTTONDOWN` and the like (signed 16bit
+/// × 2).
 fn client_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
 }
 
-/// EDIT から寸法一式を取る。フォントが無い（`WM_SETFONT` 前）なら `None`。
+/// Takes the full set of dimensions from the EDIT. `None` if there is no font (before
+/// `WM_SETFONT`).
 unsafe fn edit_metrics(hwnd: HWND) -> Option<EditMetrics> {
     unsafe {
         let font =
@@ -619,7 +669,7 @@ unsafe fn edit_metrics(hwnd: HWND) -> Option<EditMetrics> {
     }
 }
 
-/// 見た目の行 `line` の文字列（改行を含まない。`EM_GETLINE`）。
+/// The string of visual line `line` (without the line break; `EM_GETLINE`).
 unsafe fn line_text(hwnd: HWND, line: i32) -> Vec<u16> {
     unsafe {
         let index = SendMessageW(
@@ -643,7 +693,8 @@ unsafe fn line_text(hwnd: HWND, line: i32) -> Vec<u16> {
         if len == 0 {
             return Vec::new();
         }
-        // `EM_GETLINE` は先頭の 1 ワードにバッファ長を入れて渡す。コピーされた長さが返る。
+        // `EM_GETLINE` takes the buffer length put in the first word. The copied length is
+        // returned.
         let mut buf = vec![0u16; len + 1];
         buf[0] = (len + 1).min(u16::MAX as usize) as u16;
         let copied = SendMessageW(
@@ -659,7 +710,8 @@ unsafe fn line_text(hwnd: HWND, line: i32) -> Vec<u16> {
     }
 }
 
-/// 行の文字ごとの x 境界（クライアント座標）。`hdc` にはフォントが選択済みであること。
+/// The x boundary of each character of a line (client coordinates). The font must already be
+/// selected into `hdc`.
 unsafe fn boundaries_on(hdc: HDC, metrics: &EditMetrics, chars: &[u16]) -> Vec<i32> {
     let origin = metrics.origin_x();
     let mut boundaries = char_boundaries(chars, metrics.tab_width, |run| unsafe {
@@ -676,7 +728,8 @@ unsafe fn boundaries_on(hdc: HDC, metrics: &EditMetrics, chars: &[u16]) -> Vec<i
         )
         .as_bool();
         if !ok {
-            // 測れなければ幅 0 で並べる（塗りが行頭に寄るだけで落ちはしない）。
+            // If it cannot be measured, line them up with width 0 (the paint just shifts to the
+            // line start and nothing crashes).
             dx.fill(0);
         }
         dx
@@ -687,7 +740,8 @@ unsafe fn boundaries_on(hdc: HDC, metrics: &EditMetrics, chars: &[u16]) -> Vec<i
     boundaries
 }
 
-/// EDIT クライアント座標の点を矩形の点へ写す。x は書式矩形の横幅へ、行は本文の範囲へ畳む。
+/// Maps a point in EDIT client coordinates to a rectangle point. x is clamped to the width of the
+/// formatting rectangle, and the line to the range of the body.
 fn block_point(metrics: &EditMetrics, x: i32, y: i32) -> BlockPoint {
     BlockPoint {
         line: line_at(
@@ -701,9 +755,10 @@ fn block_point(metrics: &EditMetrics, x: i32, y: i32) -> BlockPoint {
     }
 }
 
-/// 矩形を `(x, y)` から始める（`extend` なら既存の矩形の対角をそこへ動かす）。
+/// Starts a rectangle from `(x, y)` (if `extend`, moves the diagonal corner of the existing
+/// rectangle there).
 ///
-/// マウスの入口。EDIT のキャレットはクリックした行の行頭へ畳む。
+/// The mouse's entry point. The EDIT's caret is collapsed to the start of the clicked line.
 unsafe fn begin_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32, extend: bool) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -721,12 +776,14 @@ unsafe fn begin_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32, e
     }
 }
 
-/// 矩形を `point` から始める（`extend` なら既存の矩形の対角をそこへ動かす）。マウス
-/// （[`begin_block`]）とキーボード（[`step_block`]）の合流点。
+/// Starts a rectangle from `point` (if `extend`, moves the diagonal corner of the existing
+/// rectangle there). The merge point of the mouse ([`begin_block`]) and the keyboard
+/// ([`step_block`]).
 ///
-/// `caret` は EDIT 自身の選択を畳む先（UTF-16 オフセット）。矩形があるあいだ EDIT の選択は
-/// 空でなければならない（モジュール doc の不変条件）が、**キャレットの位置そのものは
-/// 入口ごとに違う**——マウスは行頭、キーボードは anchor にしたキャレットをそのまま残す。
+/// `caret` is where the EDIT's own selection is collapsed to (a UTF-16 offset). While a rectangle
+/// exists the EDIT's selection must be empty (the invariant in the module doc), but **the position
+/// of the caret itself differs per entry point** — the mouse puts it at the line start, and the
+/// keyboard leaves the caret that was made the anchor as it is.
 unsafe fn begin_block_at_point(
     hwnd: HWND,
     block: &RefCell<BlockState>,
@@ -743,8 +800,8 @@ unsafe fn begin_block_at_point(
             }
             _ => BlockSelection::new(point),
         };
-        // EDIT 自身の選択をキャレットだけへ畳む（不変条件）。`EM_SETSEL` はサブクラスで
-        // 「矩形を捨てる」に繋いであるので、**畳んでから**矩形を置く。
+        // Collapse the EDIT's own selection to just the caret (the invariant). `EM_SETSEL` is wired
+        // to "discard the rectangle" in the subclass, so place the rectangle **after collapsing**.
         block.borrow_mut().selection = None;
         SendMessageW(
             hwnd,
@@ -757,7 +814,7 @@ unsafe fn begin_block_at_point(
     }
 }
 
-/// 見た目の行 `line` の文字列と桁境界（クライアント座標）をまとめて取る。
+/// Takes the string of visual line `line` and its column boundaries (client coordinates) together.
 unsafe fn line_boundaries(
     hwnd: HWND,
     metrics: &EditMetrics,
@@ -777,23 +834,26 @@ unsafe fn line_boundaries(
     }
 }
 
-/// EDIT のキャレットを矩形の点へ写す。フォントが無ければ `None`。
+/// Maps the EDIT's caret to a rectangle point. `None` if there is no font.
 ///
-/// 戻り値の 2 つ目はキャレットのオフセット（`EM_GETSEL` の始点。畳む先として
-/// `begin_block_at_point` へ渡す）。
+/// The second return value is the caret offset (the start of `EM_GETSEL`; passed to
+/// `begin_block_at_point` as the place to collapse to).
 ///
-/// **行は表示上のキャレット（`GetCaretPos`）から決める。** 本文は自動折り返しなので、折り返し
-/// 境界では前の見た目行の末尾と次の見た目行の先頭が同じオフセットを共有する。そのオフセットを
-/// `EM_LINEFROMCHAR` へ渡すと必ず「文字を含む側」（次の行の先頭）に決まるが、EDIT はキャレットを
-/// 前の行の末尾に描いている（実測: 折り返し行で `End` を押すと `EM_GETSEL` = 次行の先頭、
-/// `EM_LINEFROMCHAR` = 次行、`GetCaretPos` = 前行の右端。`EM_SETSEL` で同じオフセットを
-/// 指しても同じ）。表示と違う行を anchor にすると、`Alt+Shift+↓` の対象行が 1 つずれる。
-/// キャレットの y から行を引き、桁はその行の先頭からのオフセット差で決める（境界ちょうどなら
-/// 前の行の末尾＝`chars.len()` になる）。
+/// **The line is decided from the caret as displayed (`GetCaretPos`).** The body wraps
+/// automatically, so at a wrap boundary the end of the previous visual line and the start of the
+/// next visual line share the same offset. Passing that offset to `EM_LINEFROMCHAR` always
+/// resolves to "the side that contains the character" (the start of the next line), but the EDIT
+/// draws the caret at the end of the previous line (measured: pressing `End` on a wrapped line
+/// gives `EM_GETSEL` = the start of the next line, `EM_LINEFROMCHAR` = the next line, and
+/// `GetCaretPos` = the right edge of the previous line; the same even when pointing at the same
+/// offset with `EM_SETSEL`). If a line different from what is displayed is made the anchor, the
+/// target line of `Alt+Shift+↓` is off by one. The line is looked up from the caret's y, and the
+/// column is decided by the offset difference from the start of that line (exactly on the
+/// boundary, it becomes the end of the previous line = `chars.len()`).
 ///
-/// `GetCaretPos` はフォーカスを持つ窓のキャレットしか返さないので、この EDIT にフォーカスが
-/// 無いとき（ホスト自身にある等）と、読んだ座標がオフセットと整合しないときは
-/// `EM_LINEFROMCHAR` へ落とす。
+/// `GetCaretPos` returns only the caret of the window that has focus, so when this EDIT does not
+/// have focus (for instance the host itself has it), and when the coordinates read are not
+/// consistent with the offset, it falls back to `EM_LINEFROMCHAR`.
 unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, usize)> {
     unsafe {
         let mut start = 0u32;
@@ -817,8 +877,9 @@ unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, 
             .max(0) as usize
         };
 
-        // 表示上のキャレットの行。オフセットがその行の範囲（末尾の境界を含む）に無ければ
-        // 信用しない（キャレットがまだ置かれていない・別の窓のものを読んだ）。
+        // The line of the caret as displayed. If the offset is not within that line's range
+        // (including the boundary at the end), do not trust it (the caret has not been placed yet,
+        // or the one read belongs to another window).
         let mut pt = POINT::default();
         let visual_line = if GetFocus() == hwnd && GetCaretPos(&mut pt).is_ok() {
             let line = line_at(
@@ -855,13 +916,16 @@ unsafe fn caret_point(hwnd: HWND, metrics: &EditMetrics) -> Option<(BlockPoint, 
     }
 }
 
-/// キーボードで矩形の対角を 1 歩動かす（#2050）。矩形が無ければキャレットを anchor にして始める。
+/// Moves the diagonal corner of the rectangle one step from the keyboard (#2050). If there is no
+/// rectangle, it starts with the caret as the anchor.
 ///
-/// 縦（`Up` / `Down`）は行 ±1 を本文の範囲へ畳み、横（`Left` / `Right` / `Home` / `End`）は
-/// active の行の桁境界で [`step_x`] が決める。動かした先の行が書式矩形の外なら、その行が
-/// まるごと見えるところまで `EM_LINESCROLL` で追随する。**スクロールしてから対角を置く**
-/// （`drag_block_to` と同じ順。`extend_block_to_point` の描き直し矩形はスクロール後の寸法で
-/// 計算しなければ、動いた分だけずれた帯を無効化する）。
+/// Vertically (`Up` / `Down`) the line ±1 is clamped to the range of the body, and horizontally
+/// (`Left` / `Right` / `Home` / `End`) [`step_x`] decides on the column boundaries of the active
+/// line. If the line it moved to is outside the formatting rectangle, it follows with
+/// `EM_LINESCROLL` until that line is entirely visible. **Scroll first, then place the corner**
+/// (the same order as `drag_block_to`; the redraw rectangle of `extend_block_to_point` must be
+/// computed with the dimensions after scrolling, otherwise it invalidates a strip shifted by the
+/// amount scrolled).
 unsafe fn step_block(hwnd: HWND, block: &RefCell<BlockState>, step: BlockStep) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -892,7 +956,7 @@ unsafe fn step_block(hwnd: HWND, block: &RefCell<BlockState>, step: BlockStep) {
                     .clamp(metrics.fmt.left, metrics.fmt.right.max(metrics.fmt.left))
             }
         };
-        // 見えていない行へ動くならスクロールで追随する。
+        // If moving to a line that is not visible, follow with scrolling.
         let scroll = if line < metrics.first_visible {
             line - metrics.first_visible
         } else if line > metrics.last_fully_visible() {
@@ -912,7 +976,7 @@ unsafe fn step_block(hwnd: HWND, block: &RefCell<BlockState>, step: BlockStep) {
     }
 }
 
-/// 矩形の対角を `(x, y)` へ動かす。矩形が無ければ何もしない。
+/// Moves the diagonal corner of the rectangle to `(x, y)`. Does nothing if there is no rectangle.
 unsafe fn extend_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -923,9 +987,10 @@ unsafe fn extend_block(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) 
     }
 }
 
-/// 矩形の対角を `point` へ動かす。矩形が無ければ何もしない。マウス（[`extend_block`]）と
-/// キーボード（[`step_block`]）の合流点。寸法は取り直す（呼び出し側がスクロールした後の
-/// `first_visible` で描き直し矩形を計算するため）。
+/// Moves the diagonal corner of the rectangle to `point`. Does nothing if there is no rectangle.
+/// The merge point of the mouse ([`extend_block`]) and the keyboard ([`step_block`]). The
+/// dimensions are re-fetched (so that the redraw rectangle is computed with the `first_visible`
+/// after the caller scrolled).
 unsafe fn extend_block_to_point(hwnd: HWND, block: &RefCell<BlockState>, point: BlockPoint) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -942,8 +1007,9 @@ unsafe fn extend_block_to_point(hwnd: HWND, block: &RefCell<BlockState>, point: 
         sel.extend_to(point);
         let after = *sel;
         drop(state);
-        // 描き直すのは新旧の矩形が掛かる行だけ。x が変わればその行は全部塗り直しになるが、
-        // 行の外（矩形に無関係な行）まで描き直す理由は無い。
+        // Redraw only the lines that the old and new rectangles cover. If x changes, that line is
+        // fully repainted, but there is no reason to redraw beyond them (lines unrelated to the
+        // rectangle).
         let (top0, bottom0) = before.rows();
         let (top1, bottom1) = after.rows();
         let dirty = RECT {
@@ -956,7 +1022,8 @@ unsafe fn extend_block_to_point(hwnd: HWND, block: &RefCell<BlockState>, point: 
     }
 }
 
-/// ドラッグ中のカーソル位置で矩形を伸ばし、書式矩形の外なら 1 行スクロールしてタイマーで続ける。
+/// Extends the rectangle at the cursor position during a drag, and if it is outside the formatting
+/// rectangle, scrolls one line and continues with a timer.
 unsafe fn drag_block_to(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -970,8 +1037,8 @@ unsafe fn drag_block_to(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32)
             None
         };
         if let Some(step) = outside {
-            // スクロールすると `first_visible` が変わるので、伸ばす先は**スクロール後**の
-            // 寸法で決める（`extend_block` が取り直す）。
+            // Scrolling changes `first_visible`, so the place to extend to is decided with the
+            // dimensions **after scrolling** (`extend_block` re-fetches them).
             SendMessageW(hwnd, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(step)));
             SetTimer(
                 Some(hwnd),
@@ -982,7 +1049,8 @@ unsafe fn drag_block_to(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32)
         } else {
             let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
         }
-        // 書式矩形の外の y は端の行へ畳む（`line_at` が `first_visible` 基準でクランプする）。
+        // A y outside the formatting rectangle is clamped to the edge line (`line_at` clamps based
+        // on `first_visible`).
         let y = y.clamp(
             metrics.fmt.top,
             (metrics.fmt.bottom - 1).max(metrics.fmt.top),
@@ -991,7 +1059,7 @@ unsafe fn drag_block_to(hwnd: HWND, block: &RefCell<BlockState>, x: i32, y: i32)
     }
 }
 
-/// ドラッグを終える。幅 0 の矩形は捨てる。
+/// Ends the drag. A rectangle of width 0 is discarded.
 unsafe fn end_drag(hwnd: HWND, block: &RefCell<BlockState>) {
     unsafe {
         let mut state = block.borrow_mut();
@@ -1011,7 +1079,7 @@ unsafe fn end_drag(hwnd: HWND, block: &RefCell<BlockState>) {
     }
 }
 
-/// 矩形を捨てる。あったときだけ塗り直す。
+/// Discards the rectangle. Repaints only if there was one.
 unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
     unsafe {
         let (had, was_dragging) = {
@@ -1021,11 +1089,12 @@ unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
                 std::mem::replace(&mut state.dragging, false),
             )
         };
-        // **ドラッグの途中で矩形が捨てられる経路がある**（ボタンを押したまま本文が差し替わる
-        // ——文字コードの指定し直しや監視由来の再読み込み）。矩形だけ捨てて捕捉と
-        // 自動スクロールのタイマーを残すと、ボタンを離すまでペインが勝手にスクロールし続ける。
-        // ここで一緒に畳む。`ReleaseCapture` の `WM_CAPTURECHANGED` は `dragging` が既に偽
-        // なので何もしない。
+        // **There is a route by which the rectangle is discarded in the middle of a drag** (the
+        // body is replaced while the button is held — re-specifying the character encoding, or a
+        // reload caused by file watching). If only the rectangle were discarded and the capture
+        // and the auto-scroll timer were left, the pane would keep scrolling on its own until the
+        // button is released. They are wound up together here. The `WM_CAPTURECHANGED` from
+        // `ReleaseCapture` does nothing because `dragging` is already false.
         if was_dragging {
             let _ = KillTimer(Some(hwnd), BLOCK_SCROLL_TIMER_ID);
             if GetCapture() == hwnd {
@@ -1038,21 +1107,25 @@ unsafe fn clear_block(hwnd: HWND, block: &RefCell<BlockState>) {
     }
 }
 
-/// 更新矩形 `rc_paint` を、EDIT の描画と矩形の塗りをメモリ DC で合成してから `hdc` へ 1 回で
-/// 転送する（`WM_PAINT` の本体。ちらつき対策）。
+/// Composes the EDIT's drawing and the rectangle's paint for the update rectangle `rc_paint` in a
+/// memory DC, then transfers it to `hdc` in one go (the body of `WM_PAINT`; a flicker
+/// countermeasure).
 ///
-/// EDIT には `WM_PRINTCLIENT` で描かせる。**地はこちらで塗ってから渡す**——EDIT は
-/// `WM_PRINTCLIENT` では文字の載る所しか塗らず（`PRF_ERASEBKGND` を付けても、EDIT の地は
-/// `WM_ERASEBKGND` でなく自前の `WM_PAINT` の中で塗られている。実 EDIT で実測）、メモリ DC の
-/// 初期内容（黒）が行末より右に残る。ブラシは EDIT 自身と同じく親の `WM_CTLCOLORSTATIC`
-/// から取る（読み取り専用の EDIT が送るのはこちら。モジュール doc 参照）。
+/// The EDIT is made to draw with `WM_PRINTCLIENT`. **Paint the background ourselves before passing
+/// it** — with `WM_PRINTCLIENT` the EDIT paints only where text goes (even with `PRF_ERASEBKGND`,
+/// the EDIT's background is painted inside its own `WM_PAINT`, not in `WM_ERASEBKGND`; measured on
+/// a real EDIT), and the initial content of the memory DC (black) remains to the right of the line
+/// end. The brush is taken from the parent's `WM_CTLCOLORSTATIC`, the same as the EDIT itself does
+/// (that is what a read-only EDIT sends; see the module doc).
 unsafe fn paint_buffered(hwnd: HWND, hdc: HDC, rc_paint: &RECT, selection: BlockSelection) {
     unsafe {
-        // **バッファは更新矩形の大きさだけ。** クライアント全体ぶんを毎回確保すると、
-        // 高 DPI の大画面ではドラッグ中の paint ごとに数十 MiB になり、確保に失敗しやすい。
-        // 原点を更新矩形の左上へずらしておけば、EDIT も矩形の塗りもクライアント座標のまま
-        // 描ける。バッファが作れなければ直描きへ落とす（ちらつくが欠けはしない。
-        // `BeginPaint` 済みなので何も描かずに帰ると更新領域だけが検証され、本文が消える）。
+        // **The buffer is only the size of the update rectangle.** Allocating the whole client
+        // area every time becomes tens of MiB per paint during a drag on a large high-DPI screen,
+        // and the allocation tends to fail. If the origin is shifted to the top left of the update
+        // rectangle, both the EDIT and the rectangle's paint can be drawn in client coordinates as
+        // they are. If the buffer cannot be created, fall to direct drawing (it flickers but
+        // nothing is missing. `BeginPaint` has already been called, so returning without drawing
+        // anything would validate only the update region and the body would vanish).
         let width = rc_paint.right - rc_paint.left;
         let height = rc_paint.bottom - rc_paint.top;
         if width <= 0 || height <= 0 {
@@ -1091,10 +1164,12 @@ unsafe fn paint_buffered(hwnd: HWND, hdc: HDC, rc_paint: &RECT, selection: Block
     }
 }
 
-/// `rc` の範囲を `hdc` へ描く（地 → EDIT の本文 → 矩形の塗り）。バッファにも画面にも使う。
+/// Draws the range `rc` into `hdc` (background → the EDIT's body → the rectangle's paint). Used for
+/// both the buffer and the screen.
 unsafe fn paint_direct(hwnd: HWND, hdc: HDC, selection: BlockSelection, rc: &RECT) {
     unsafe {
-        // 描く範囲を更新矩形へ絞る（EDIT は全行を描こうとするので、クリップで切る）。
+        // Restrict the drawn range to the update rectangle (the EDIT tries to draw all lines, so
+        // cut it with a clip).
         let _ = IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
         erase_background(hwnd, hdc, rc);
         let _ = DefSubclassProc(
@@ -1107,8 +1182,8 @@ unsafe fn paint_direct(hwnd: HWND, hdc: HDC, selection: BlockSelection, rc: &REC
     }
 }
 
-/// `rc` を EDIT の地色で塗る。ブラシは親の `WM_CTLCOLORSTATIC` が返すもの（親が無ければ
-/// システムの窓色）。
+/// Paints `rc` with the EDIT's background color. The brush is the one the parent's
+/// `WM_CTLCOLORSTATIC` returns (the system window color if there is no parent).
 unsafe fn erase_background(hwnd: HWND, hdc: HDC, rc: &RECT) {
     unsafe {
         let brush = GetParent(hwnd)
@@ -1129,11 +1204,12 @@ unsafe fn erase_background(hwnd: HWND, hdc: HDC, rc: &RECT) {
     }
 }
 
-/// 見えている範囲の矩形を塗り直す。`hdc` は更新領域へクリップ済み。
+/// Repaints the rectangle in the visible range. `hdc` is already clipped to the update region.
 ///
-/// EDIT 自身の選択と同じ系統色（`COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT`）で塗る。テーマの
-/// トークンではなくシステム色なのは、同じ窓で線形選択をしたときと見え方を揃えるため
-/// （EDIT の選択はテーマを介さずシステム色で描かれる）。
+/// It is painted with the same family of colors as the EDIT's own selection (`COLOR_HIGHLIGHT` /
+/// `COLOR_HIGHLIGHTTEXT`). The reason it is system colors rather than theme tokens is to match how
+/// it looks when a linear selection is made in the same window (the EDIT's selection is drawn with
+/// system colors, without going through the theme).
 unsafe fn paint_block(hwnd: HWND, hdc: HDC, selection: BlockSelection) {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -1172,8 +1248,9 @@ unsafe fn paint_block(hwnd: HWND, hdc: HDC, selection: BlockSelection) {
     }
 }
 
-/// 塗った矩形の上へ、その桁範囲の文字を反転色で描き直す。タブは描かない（EDIT も描かない。
-/// 文字として渡すとフォントの代替グリフが出る）ので、タブで区切った run ごとに置く。
+/// Redraws the characters of that column range in the inverted color on top of the painted
+/// rectangle. Tabs are not drawn (the EDIT does not draw them either; passing one as a character
+/// would show the font's substitute glyph), so they are placed per run separated by tabs.
 unsafe fn draw_highlighted_runs(
     hdc: HDC,
     chars: &[u16],
@@ -1209,7 +1286,7 @@ unsafe fn draw_highlighted_runs(
     }
 }
 
-/// 矩形の中身を行ごとに切り出して `\r\n` で連結する。
+/// Cuts out the contents of the rectangle per line and joins them with `\r\n`.
 unsafe fn block_text(hwnd: HWND, selection: BlockSelection) -> String {
     unsafe {
         let Some(metrics) = edit_metrics(hwnd) else {
@@ -1236,28 +1313,33 @@ unsafe fn block_text(hwnd: HWND, selection: BlockSelection) -> String {
     }
 }
 
-/// 本文を EDIT へ載せられる形へ直す。
+/// Converts the body into a form that can be put into the EDIT.
 ///
-/// 直すのは 2 点で、どちらも**そのままだと EDIT の中身が本文と別物になる**。
+/// It fixes two points, and for both, **left as it is the EDIT's contents would differ from the
+/// body**.
 ///
-/// 1. **改行を `\r\n` へ揃える。** EDIT は `\r\n` しか改行として扱わない。素の `\n`（LF のみ）を
-///    流し込むと改行されずに制御文字のグリフが並び、`\r` だけのファイル（古い Mac）も同様になる。
-/// 2. **`U+0000` を `U+FFFD` へ置き換える。** 本文は `SetWindowTextW` へ NUL 終端の文字列として
-///    渡すので、**中に NUL があるとそこから先が EDIT に載らない**。NUL 詰めのログや復号の残骸で
-///    実際に起きる。置き換えは 1 文字 → 1 文字（どちらも UTF-16 で 1 単位）なので、
-///    オフセットの対応は崩れない。
+/// 1. **Normalize line breaks to `\r\n`.** The EDIT treats only `\r\n` as a line break. Feeding it
+///    a plain `\n` (LF only) does not break the line and lines up control-character glyphs, and a
+///    file with only `\r` (old Mac) ends up the same.
+/// 2. **Replace `U+0000` with `U+FFFD`.** The body is passed to `SetWindowTextW` as a
+///    NUL-terminated string, so **if there is a NUL inside, nothing after it is loaded into the
+///    EDIT**. This actually happens with NUL-padded logs and leftovers of decoding. The
+///    replacement is 1 character → 1 character (both are 1 unit in UTF-16), so the offset
+///    correspondence does not break.
 ///
-/// この正規化は**検索の位置合わせの土台**でもある。返した文字列がそのまま EDIT の中身になるので、
-/// 検索は必ずこの戻り値に対して行う——元の本文で数えると、`\n` 1 個につき 1 単位ずつずれるか、
-/// NUL より後ろで「EDIT に存在しない場所」に一致を返す。
+/// This normalization is also **the foundation of aligning search positions**. The returned string
+/// becomes the EDIT's contents as is, so search must always be done on this return value —
+/// counting on the original body is off by one unit per `\n`, or after a NUL returns a match at "a
+/// place that does not exist in the EDIT".
 pub fn to_edit_text(body: &str) -> String {
-    // 増えるのは高々「改行の数」ぶんなので、素の長さから始めれば再確保はほぼ起きない。
+    // The growth is at most "the number of line breaks", so starting from the plain length
+    // almost never causes reallocation.
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\r' => {
-                // CRLF は 1 つの改行として畳む（`\r` を見た時点で続く `\n` を食べる）。
+                // Treat CRLF as a single line break (on seeing `\r`, eat the `\n` that follows).
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
@@ -1280,26 +1362,27 @@ mod tests {
         assert_eq!(to_edit_text("a\nb"), "a\r\nb");
     }
 
-    /// 既に CRLF の本文を二重に変換しない（`\r\n\n` になると空行が増える）。
+    /// A body that is already CRLF is not converted twice (it would add blank lines if it became
+    /// `\r\n\n`).
     #[test]
     fn existing_crlf_is_left_as_one_break() {
         assert_eq!(to_edit_text("a\r\nb"), "a\r\nb");
     }
 
-    /// `\r` だけの本文（古い Mac 由来）も改行として扱う。
+    /// A body with only `\r` (from old Mac) is also treated as line breaks.
     #[test]
     fn lone_carriage_returns_become_crlf() {
         assert_eq!(to_edit_text("a\rb"), "a\r\nb");
     }
 
-    /// 連続した改行は連続した改行のまま（空行が潰れない）。
+    /// Consecutive line breaks stay consecutive line breaks (blank lines do not collapse).
     #[test]
     fn consecutive_breaks_are_preserved() {
         assert_eq!(to_edit_text("a\n\nb"), "a\r\n\r\nb");
         assert_eq!(to_edit_text("a\r\n\r\nb"), "a\r\n\r\nb");
     }
 
-    /// 混在していても行数は変わらない。
+    /// The number of lines does not change even when they are mixed.
     #[test]
     fn mixed_endings_yield_the_same_number_of_lines() {
         let out = to_edit_text("a\rb\nc\r\nd");
@@ -1313,22 +1396,27 @@ mod tests {
         assert_eq!(to_edit_text(""), "");
     }
 
-    /// 末尾の改行も落とさない。
+    /// A trailing line break is not dropped either.
     #[test]
     fn a_trailing_break_survives() {
         assert_eq!(to_edit_text("a\n"), "a\r\n");
     }
 
-    /// **NUL は置き換える。** 素通しすると `SetWindowTextW` がそこで切り、EDIT に載らない領域へ
-    /// 検索が一致を返す（選択が別の場所に付く／どこにも付かない）。
+    /// **A NUL is replaced.** If passed through, `SetWindowTextW` cuts at that point, and search
+    /// returns matches in the area not loaded into the EDIT (the selection lands in a different
+    /// place / lands nowhere).
     #[test]
     fn an_embedded_nul_is_replaced_so_the_rest_still_loads() {
         let out = to_edit_text("a\0b");
         assert_eq!(out, "a\u{FFFD}b");
-        assert!(!out.contains('\0'), "NUL が残っていると本文が途中で切れる");
+        assert!(
+            !out.contains('\0'),
+            "if a NUL remains the body is cut off midway"
+        );
     }
 
-    /// 置き換えは 1 文字 → 1 文字で、UTF-16 の長さも変わらない（検索のオフセットが崩れない）。
+    /// The replacement is 1 character → 1 character, and the UTF-16 length does not change either
+    /// (the search offsets do not break).
     #[test]
     fn the_nul_replacement_keeps_the_utf16_length() {
         let src = "ab\0cd";
@@ -1336,16 +1424,18 @@ mod tests {
         assert_eq!(
             out.encode_utf16().count(),
             src.encode_utf16().count(),
-            "長さが変わるとオフセットの対応が崩れる"
+            "if the length changes the offset correspondence breaks"
         );
     }
 
-    // --- 矩形選択（#2003）。本物の EDIT を message-only な親の下に立てて測る ---
+    // --- Rectangular selection (#2003). A real EDIT is stood up under a message-only parent and
+    // measured ---
 
     use windows::Win32::UI::Controls::EM_POSFROMCHAR;
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
 
-    /// 等幅フォントを当て、折り返しが起きない幅で本文を載せた EDIT。
+    /// An EDIT with a monospaced font applied and the body loaded at a width where no wrapping
+    /// occurs.
     struct Fixture {
         parent: HWND,
         body: Option<TextBody>,
@@ -1370,9 +1460,9 @@ mod tests {
                     None,
                 )
             }
-            .expect("message-only な親ウィンドウ");
-            let body = TextBody::create(parent, 1).expect("本文の EDIT");
-            let font = super::super::create_mono_font(96).expect("等幅フォント");
+            .expect("message-only parent window");
+            let body = TextBody::create(parent, 1).expect("body EDIT");
+            let font = super::super::create_mono_font(96).expect("monospaced font");
             body.set_font(Some(font));
             body.set_bounds(&RECT {
                 left: 0,
@@ -1392,7 +1482,7 @@ mod tests {
             self.body.as_ref().unwrap()
         }
 
-        /// `EM_POSFROMCHAR` の x（EDIT 自身が置いた位置）。
+        /// The x of `EM_POSFROMCHAR` (the position the EDIT itself placed).
         fn pos_x(&self, index: usize) -> i32 {
             let pos = unsafe {
                 SendMessageW(
@@ -1418,9 +1508,10 @@ mod tests {
             .0 as usize
         }
 
-        /// 行 `line` の桁 `col` の境界の少し右（最寄りの境界が `col` になる x）と、行の中央の y。
+        /// A little right of the boundary of column `col` on line `line` (an x whose nearest
+        /// boundary is `col`), and the y of the middle of the line.
         fn point(&self, line: i32, col: usize) -> (i32, i32) {
-            let metrics = unsafe { edit_metrics(self.body().hwnd()) }.expect("寸法");
+            let metrics = unsafe { edit_metrics(self.body().hwnd()) }.expect("dimensions");
             let x = self.pos_x(self.line_index(line) + col) + 1;
             let y = metrics.line_top(line) + metrics.line_height / 2;
             (x, y)
@@ -1429,7 +1520,7 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            // EDIT（子）より先に `TextBody` を落としてサブクラスを外す。
+            // Drop `TextBody` before the EDIT (the child) to remove the subclass.
             self.body.take();
             unsafe {
                 let _ = DestroyWindow(self.parent);
@@ -1438,14 +1529,16 @@ mod tests {
         }
     }
 
-    /// **自前で測った桁の境界が、EDIT 自身の文字位置と一致する。** タブ（GDI は展開しない）と
-    /// 全角（幅が 2 倍）を含む行で、全桁を `EM_POSFROMCHAR` と突き合わせる。ここがずれると
-    /// 重ね描きの縁がグリフの途中に来て、コピーされる桁も見た目と食い違う。
+    /// **The column boundaries we measured ourselves agree with the EDIT's own character
+    /// positions.** On a line that contains a tab (which GDI does not expand) and full-width
+    /// characters (double width), every column is matched against `EM_POSFROMCHAR`. If this
+    /// drifts, the edges of the overlay land in the middle of a glyph, and the copied columns
+    /// also disagree with what is seen.
     #[test]
     fn boundaries_agree_with_the_edit_for_tabs_and_wide_chars() {
         let fx = Fixture::with("ab\tc日本語\tx");
         let hwnd = fx.body().hwnd();
-        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("dimensions");
         let chars = unsafe { line_text(hwnd, 0) };
         assert_eq!(String::from_utf16_lossy(&chars), "ab\tc日本語\tx");
         let hdc = unsafe { GetDC(Some(hwnd)) };
@@ -1460,17 +1553,18 @@ mod tests {
             assert_eq!(
                 b,
                 fx.pos_x(i),
-                "桁 {i} の x が EDIT と食い違う: {boundaries:?}"
+                "the x of column {i} disagrees with the EDIT: {boundaries:?}"
             );
         }
         assert!(
             boundaries[3] > boundaries[2] + metrics.tab_width / 2,
-            "タブが展開されていない: {boundaries:?}"
+            "the tab is not expanded: {boundaries:?}"
         );
     }
 
-    /// **矩形は各行の同じ桁範囲を切り出し、`\r\n` で繋ぐ。** マウスと同じ経路
-    /// （`begin_block_at` / `extend_block_to`）で行 0 桁 2 から行 2 桁 5 へ引く。
+    /// **The rectangle cuts out the same column range from every line and joins them with
+    /// `\r\n`.** It is drawn from line 0 column 2 to line 2 column 5 through the same route as the
+    /// mouse (`begin_block_at` / `extend_block_to`).
     #[test]
     fn block_text_takes_the_same_columns_from_every_visual_line() {
         let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
@@ -1485,16 +1579,18 @@ mod tests {
 
         assert!(body.has_block_selection());
         assert_eq!(body.block_text().as_deref(), Some("234\r\ncde\r\nMNO"));
-        // 不変条件: 矩形があるあいだ EDIT 自身の選択は空（キャレットのみ）。
+        // The invariant: while a rectangle exists, the EDIT's own selection is empty (just the
+        // caret).
         assert!(!body.has_linear_selection());
 
-        // 逆向き（右下から左上）でも同じ矩形。
+        // The same rectangle in the reverse direction (from the bottom right to the top left).
         body.begin_block_at(x1, y1);
         body.extend_block_to(x0, y0);
         assert_eq!(body.block_text().as_deref(), Some("234\r\ncde\r\nMNO"));
     }
 
-    /// 矩形が本文より短い行にかかると、その行は空（または届く所まで）になり、行数は保つ。
+    /// When the rectangle covers a line shorter than its columns, that row is empty (or as far as
+    /// it reaches), and the number of rows is kept.
     #[test]
     fn short_lines_inside_the_block_yield_empty_or_partial_rows() {
         let fx = Fixture::with("0123456789\nab\n\nKLMNOPQRST");
@@ -1506,8 +1602,9 @@ mod tests {
         assert_eq!(body.block_text().as_deref(), Some("456\r\n\r\n\r\nOPQ"));
     }
 
-    /// **EDIT の状態が変わる操作はどれも矩形を捨てる。** 呼び出し元ごとではなくサブクラス
-    /// 1 か所（`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` / `EM_SETSEL`）で捨てていることの実証。
+    /// **Every operation that changes the EDIT's state discards the rectangle.** This demonstrates
+    /// that it is discarded in one place in the subclass (`WM_SETTEXT` / `WM_SETFONT` / `WM_SIZE` /
+    /// `EM_SETSEL`), not per caller.
     #[test]
     fn the_block_is_dropped_when_the_text_or_layout_changes() {
         let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
@@ -1517,16 +1614,19 @@ mod tests {
             let (x1, y1) = fx.point(2, 5);
             body.begin_block_at(x0, y0);
             body.extend_block_to(x1, y1);
-            assert!(body.has_block_selection(), "前提: 矩形が立っている");
+            assert!(
+                body.has_block_selection(),
+                "precondition: a rectangle is up"
+            );
         };
 
         make();
         body.set_text(&to_edit_text("0123456789\nabcdefghij\nKLMNOPQRST"));
-        assert!(!body.has_block_selection(), "set_text（WM_SETTEXT）");
+        assert!(!body.has_block_selection(), "set_text (WM_SETTEXT)");
 
         make();
         body.set_font(Some(fx.font));
-        assert!(!body.has_block_selection(), "set_font（WM_SETFONT）");
+        assert!(!body.has_block_selection(), "set_font (WM_SETFONT)");
 
         make();
         body.set_bounds(&RECT {
@@ -1535,19 +1635,19 @@ mod tests {
             right: 500,
             bottom: 300,
         });
-        assert!(!body.has_block_selection(), "set_bounds（WM_SIZE）");
+        assert!(!body.has_block_selection(), "set_bounds (WM_SIZE)");
 
         make();
         body.select(1, 3);
         assert!(
             !body.has_block_selection(),
-            "select（EM_SETSEL・検索ジャンプ）"
+            "select (EM_SETSEL, search jump)"
         );
         assert!(body.has_linear_selection());
 
         make();
         body.select_all();
-        assert!(!body.has_block_selection(), "select_all（EM_SETSEL）");
+        assert!(!body.has_block_selection(), "select_all (EM_SETSEL)");
 
         make();
         body.clear_block_selection();
@@ -1555,11 +1655,12 @@ mod tests {
         assert_eq!(body.block_text(), None);
     }
 
-    // --- キーボードでの伸長（#2050）---
+    // --- Extension from the keyboard (#2050) ---
 
-    /// **キャレットを anchor に、キーボードだけで矩形を作れる。** 行 1 桁 2 にキャレットを置き、
-    /// `Down`×2・`Right`×3 で「各行の桁 2〜5」になる。EDIT の線形選択は空のまま（不変条件）で、
-    /// キャレットは anchor の位置から動かない（マウスの行頭畳みとは違う）。
+    /// **A rectangle can be built from the keyboard alone, with the caret as the anchor.** Put the
+    /// caret at line 1 column 2, and `Down`×2 and `Right`×3 give "columns 2 to 5 of each line". The
+    /// EDIT's linear selection stays empty (the invariant), and the caret does not move from the
+    /// anchor position (unlike the mouse's collapse to the line start).
     #[test]
     fn a_block_can_be_built_from_the_keyboard_alone() {
         let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST\nuvwxyz");
@@ -1569,27 +1670,32 @@ mod tests {
         assert!(!body.has_block_selection());
 
         body.extend_block_by(BlockStep::Down);
-        // 幅 0 の矩形はまだ「選択」ではない（`Ctrl+C` が空文字列を載せないため）。
-        assert!(!body.has_block_selection(), "Down だけでは幅 0");
+        // A rectangle of width 0 is not yet a "selection" (so that `Ctrl+C` does not put an empty
+        // string on the clipboard).
+        assert!(!body.has_block_selection(), "Down alone gives width 0");
         body.extend_block_by(BlockStep::Down);
         for _ in 0..3 {
             body.extend_block_by(BlockStep::Right);
         }
         assert!(body.has_block_selection());
         assert_eq!(body.block_text().as_deref(), Some("cde\r\nMNO\r\nwxy"));
-        assert!(!body.has_linear_selection(), "不変条件: EDIT の選択は空");
+        assert!(
+            !body.has_linear_selection(),
+            "invariant: the EDIT's selection is empty"
+        );
         assert_eq!(
             body.selection(),
             (caret as u32, caret as u32),
-            "キャレットは anchor の位置のまま"
+            "the caret stays at the anchor position"
         );
 
-        // anchor は固定で active だけが動く: Up で 2 行に戻り、Left で 1 桁縮む。
+        // The anchor is fixed and only active moves: Up goes back to 2 lines, and Left shrinks by
+        // 1 column.
         body.extend_block_by(BlockStep::Up);
         body.extend_block_by(BlockStep::Left);
         assert_eq!(body.block_text().as_deref(), Some("cd\r\nMN"));
 
-        // 上下の端で止まる（行 0 より上・最終行より下には行かない）。
+        // It stops at the top and bottom ends (it never goes above line 0 or below the last line).
         for _ in 0..10 {
             body.extend_block_by(BlockStep::Up);
         }
@@ -1600,8 +1706,8 @@ mod tests {
         assert_eq!(body.block_text().as_deref(), Some("cd\r\nMN\r\nwx"));
     }
 
-    /// `Home` / `End` は active の行の行頭 / 行末へ。行末は active の行のもので、anchor の行が
-    /// 長くてもそちらには合わせない。
+    /// `Home` / `End` go to the start / end of the active line. The line end is that of the active
+    /// line, and is not matched to the anchor's line even if that line is longer.
     #[test]
     fn home_and_end_stretch_the_active_edge_to_the_line_bounds() {
         let fx = Fixture::with("0123456789\nabcde");
@@ -1615,8 +1721,10 @@ mod tests {
         assert_eq!(body.block_text().as_deref(), Some("012\r\nabc"));
     }
 
-    /// **短い行（空行）へ降りても、右へ伸ばせる。** 行末で止まると、空行を跨いだ矩形を
-    /// 広げられない。等幅なので平均文字幅の 1 歩が隣の行の 1 桁に一致する。
+    /// **Even after going down to a short line (an empty line), it can be extended to the right.**
+    /// If it stopped at the line end, a rectangle spanning an empty line could not be widened. The
+    /// font is monospaced, so one step of the average character width matches one column of the
+    /// neighboring line.
     #[test]
     fn stepping_past_a_short_line_keeps_the_rectangle_width() {
         let fx = Fixture::with("0123456789\n\nKLMNOPQRST");
@@ -1630,7 +1738,8 @@ mod tests {
         }
         assert_eq!(body.block_text().as_deref(), Some("234\r\n\r\nMNO"));
 
-        // 空行が active のときも 1 歩ずつ広がる（行末で止まらない）。
+        // It also widens one step at a time when the empty line is active (it does not stop at the
+        // line end).
         body.extend_block_by(BlockStep::Up);
         body.extend_block_by(BlockStep::Right);
         assert_eq!(body.block_text().as_deref(), Some("2345\r\n"));
@@ -1638,13 +1747,15 @@ mod tests {
         assert_eq!(body.block_text().as_deref(), Some("2345\r\n\r\nMNOP"));
     }
 
-    /// **折り返し境界のキャレットは、表示されている行（前の見た目行の末尾）を anchor にする。**
+    /// **A caret on a wrap boundary makes the displayed line (the end of the previous visual line)
+    /// the anchor.**
     ///
-    /// 折り返し行で `End` を押すと `EM_GETSEL` は次の見た目行の先頭と同じオフセットになり、
-    /// `EM_LINEFROMCHAR` はその「文字を含む側」＝次の行を返す（前提として固定）。EDIT が
-    /// 描いているキャレットは前の行の右端なので、そこから `Alt+Shift+↓` を押せば矩形は
-    /// 前の行の末尾から始まらなければならない。キャレットは可視かつフォーカスのある窓にしか
-    /// 無いので、この fixture だけ画面外の可視ポップアップを親にする。
+    /// Pressing `End` on a wrapped line makes `EM_GETSEL` the same offset as the start of the next
+    /// visual line, and `EM_LINEFROMCHAR` returns "the side that contains the character" = the
+    /// next line (pinned down as a precondition). The caret the EDIT draws is at the right edge of
+    /// the previous line, so pressing `Alt+Shift+↓` from there must start the rectangle from the
+    /// end of the previous line. A caret exists only in a visible window that has focus, so only
+    /// this fixture uses an off-screen visible popup as the parent.
     #[test]
     fn a_caret_on_a_wrap_boundary_anchors_the_visible_line() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_END};
@@ -1666,15 +1777,16 @@ mod tests {
                 None,
             )
         }
-        .expect("画面外の可視ポップアップ");
+        .expect("off-screen visible popup");
         let mut fx = Fixture {
             parent,
-            body: Some(TextBody::create(parent, 1).expect("本文の EDIT")),
-            font: super::super::create_mono_font(96).expect("等幅フォント"),
+            body: Some(TextBody::create(parent, 1).expect("body EDIT")),
+            font: super::super::create_mono_font(96).expect("monospaced font"),
         };
         let body = fx.body.as_ref().unwrap();
         body.set_font(Some(fx.font));
-        // 幅 90px（書式矩形は約 58px）で "0123456789abcdefghij" が 3 つの見た目行に折り返す。
+        // At a width of 90px (the formatting rectangle is about 58px), "0123456789abcdefghij" wraps
+        // into 3 visual lines.
         body.set_bounds(&RECT {
             left: 0,
             top: 0,
@@ -1689,19 +1801,20 @@ mod tests {
         let n0 = line0.len();
         assert!(
             fx.line_index(1) == n0 && !line1.is_empty() && n0 >= 2,
-            "前提: 折り返している（line0={:?} line1={:?}）",
+            "precondition: it wraps (line0={:?} line1={:?})",
             String::from_utf16_lossy(&line0),
             String::from_utf16_lossy(&line1)
         );
 
         unsafe {
             let _ = SetFocus(Some(hwnd));
-            assert_eq!(GetFocus(), hwnd, "前提: EDIT にフォーカス");
-            // EDIT は `WM_KEYDOWN` の処理中に `GetKeyState(VK_CONTROL)` を読み、立っていれば `End` を
-            // `Ctrl+End`（本文の末尾）として扱う。机上から引き継いだ Ctrl を下ろしておく（#2688）。
+            assert_eq!(GetFocus(), hwnd, "precondition: the EDIT has focus");
+            // While handling `WM_KEYDOWN` the EDIT reads `GetKeyState(VK_CONTROL)`, and if it is
+            // set, treats `End` as `Ctrl+End` (the end of the body). Release a Ctrl inherited
+            // from the desktop's key state (#2688).
             crate::presentation::key_state_test_support::release_modifier_keys();
             body.select(0, 0);
-            // `End` で折り返し境界へ（EDIT が `WM_KEYDOWN` で自分で処理する）。
+            // Go to the wrap boundary with `End` (the EDIT handles it itself in `WM_KEYDOWN`).
             SendMessageW(
                 hwnd,
                 WM_KEYDOWN,
@@ -1713,11 +1826,11 @@ mod tests {
             assert_eq!(
                 body.selection(),
                 (n0 as u32, n0 as u32),
-                "前提: 境界のオフセット"
+                "precondition: the boundary offset"
             );
             assert_eq!(
                 line_from_char, 1,
-                "前提: EM_LINEFROMCHAR は境界を次の行に決める"
+                "precondition: EM_LINEFROMCHAR resolves the boundary to the next line"
             );
         }
 
@@ -1732,12 +1845,12 @@ mod tests {
         assert_eq!(
             body.block_text(),
             Some(expect),
-            "anchor が表示上の行（行 0 の末尾）でない"
+            "the anchor is not the displayed line (the end of line 0)"
         );
 
-        // フォーカスが無い（キャレットが無い）ときは `EM_LINEFROMCHAR` へ落ち、次の行の先頭が
-        // anchor になる（表示と食い違うが、フォーカスの無い EDIT にはそもそも表示上の
-        // キャレットが無い）。
+        // When there is no focus (no caret), it falls to `EM_LINEFROMCHAR`, and the start of the
+        // next line becomes the anchor (this disagrees with the display, but an EDIT without focus
+        // has no displayed caret to begin with).
         body.clear_block_selection();
         unsafe {
             let _ = SetFocus(Some(parent));
@@ -1755,15 +1868,16 @@ mod tests {
         assert_eq!(
             body.block_text(),
             Some(expect),
-            "フォールバックは次の行の先頭"
+            "the fallback is the start of the next line"
         );
 
         fx.body.take();
     }
 
-    /// **見えていない行へ伸ばすとスクロールで追随する。** 300px の窓に収まらない 60 行の本文で
-    /// `Down` を繰り返すと `EM_GETFIRSTVISIBLELINE` が進み、active の行がまるごと見える。
-    /// 戻るときも同じ（`Up` で先頭へ戻れば 0 に戻る）。
+    /// **Extending to a line that is not visible follows with scrolling.** With a 60-line body that
+    /// does not fit in a 300px window, repeating `Down` advances `EM_GETFIRSTVISIBLELINE`, and the
+    /// active line becomes entirely visible. Coming back is the same (going back to the top with
+    /// `Up` returns it to 0).
     #[test]
     fn stepping_outside_the_viewport_scrolls_the_edit() {
         let text: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
@@ -1780,37 +1894,37 @@ mod tests {
             .0 as i32
         };
         assert_eq!(first_visible(), 0);
-        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("dimensions");
         let rows = (metrics.fmt.bottom - metrics.fmt.top) / metrics.line_height;
-        assert!(rows < 60, "本文が窓に収まってしまう（rows={rows}）");
+        assert!(rows < 60, "the body fits in the window (rows={rows})");
 
         body.select(0, 0);
         body.extend_block_by(BlockStep::Right);
         for _ in 0..40 {
             body.extend_block_by(BlockStep::Down);
         }
-        let after = unsafe { edit_metrics(hwnd) }.expect("寸法");
-        assert!(first_visible() > 0, "追随スクロールしていない");
+        let after = unsafe { edit_metrics(hwnd) }.expect("dimensions");
+        assert!(first_visible() > 0, "it did not follow with scrolling");
         assert!(
             after.last_fully_visible() >= 40 && after.first_visible <= 40,
-            "行 40 がまるごと見えていない: first={} last_full={}",
+            "line 40 is not entirely visible: first={} last_full={}",
             after.first_visible,
             after.last_fully_visible()
         );
         assert_eq!(
             body.block_text().map(|t| t.lines().count()),
             Some(41),
-            "矩形は 41 行"
+            "the rectangle is 41 lines"
         );
 
         for _ in 0..40 {
             body.extend_block_by(BlockStep::Up);
         }
-        assert_eq!(first_visible(), 0, "先頭へ戻れば 0 へ戻る");
+        assert_eq!(first_visible(), 0, "going back to the top returns it to 0");
         assert_eq!(body.block_text().as_deref(), Some("l"));
     }
 
-    /// 幅 0 の矩形（Alt+クリックだけで動かさない）はドラッグを終えた時点で捨てる。
+    /// A rectangle of width 0 (just an Alt+click without moving) is discarded when the drag ends.
     #[test]
     fn a_click_without_a_drag_leaves_no_block() {
         let fx = Fixture::with("0123456789\nabcdefghij");
@@ -1818,16 +1932,18 @@ mod tests {
         let (x0, y0) = fx.point(0, 2);
         body.begin_block_at(x0, y0);
         body.extend_block_to(x0, y0 + 1);
-        // ドラッグ終了の経路（`WM_CAPTURECHANGED`）を通す。
+        // Go through the drag-end route (`WM_CAPTURECHANGED`).
         body.block.borrow_mut().dragging = true;
         unsafe { end_drag(body.hwnd(), &body.block) };
         assert!(!body.has_block_selection());
     }
 
-    /// **ダブルバッファの 1 回描きで、EDIT の本文と矩形の塗りが同じ絵に載る。** メモリ DC へ
-    /// `paint_buffered` を掛け、矩形の中で文字の無い所（短い行の続き）が `COLOR_HIGHLIGHT`、
-    /// 矩形の外が地色であることを画素で見る。`WM_PRINTCLIENT` が EDIT に効かなければ地が
-    /// 未定義のまま（多くは黒）になり、矩形の外の画素が地色にならない。
+    /// **With the one-pass double-buffered draw, the EDIT's body and the rectangle's paint land in
+    /// the same picture.** Apply `paint_buffered` to a memory DC, and check with pixels that inside
+    /// the rectangle the place with no text (the rest of a short line) is `COLOR_HIGHLIGHT` and
+    /// outside the rectangle is the background color. If `WM_PRINTCLIENT` did not work on the
+    /// EDIT, the background would stay undefined (mostly black), and the pixels outside the
+    /// rectangle would not be the background color.
     #[test]
     fn buffered_paint_renders_the_edit_and_the_block_in_one_pass() {
         use windows::Win32::Graphics::Gdi::GetPixel;
@@ -1839,8 +1955,8 @@ mod tests {
         let (x1, y1) = fx.point(2, 5);
         body.begin_block_at(x0, y0);
         body.extend_block_to(x1, y1);
-        let selection = body.block.borrow().selection.expect("矩形");
-        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let selection = body.block.borrow().selection.expect("rectangle");
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("dimensions");
 
         let client = RECT {
             left: 0,
@@ -1853,18 +1969,21 @@ mod tests {
             let memdc = CreateCompatibleDC(Some(screen));
             let bitmap = CreateCompatibleBitmap(screen, 600, 300);
             let old = SelectObject(memdc, HGDIOBJ(bitmap.0));
-            // 転送先を番兵色で埋め、描かれなかった所を区別できるようにする。
+            // Fill the destination with a sentinel color so that places that were not drawn can be
+            // told apart.
             let sentinel = CreateSolidBrush(COLORREF(0x00FF00FF));
             let _ = FillRect(memdc, &client, sentinel);
             let _ = DeleteObject(HGDIOBJ(sentinel.0));
             paint_buffered(hwnd, memdc, &client, selection);
-            // 行 1（"ab"）の桁 3〜4 の位置は矩形の中だが文字が無い。
+            // The position of columns 3 to 4 of line 1 ("ab") is inside the rectangle but has no
+            // text.
             let y_row1 = metrics.line_top(1) + metrics.line_height / 2;
             let x_in = (fx.pos_x(fx.line_index(0) + 3) + fx.pos_x(fx.line_index(0) + 4)) / 2;
             let x_out = fx.pos_x(fx.line_index(0) + 8);
             let inside = GetPixel(memdc, x_in, y_row1).0;
             let outside = GetPixel(memdc, x_out, y_row1).0;
-            // 矩形の外で、本文にも掛からない別の点（行 0 の行末より右）。地色の対照。
+            // Another point outside the rectangle that does not touch the body either (right of the
+            // end of line 0). The control for the background color.
             let corner = GetPixel(
                 memdc,
                 fx.pos_x(fx.line_index(0) + 10) + 40,
@@ -1877,20 +1996,28 @@ mod tests {
             ReleaseDC(Some(hwnd), screen);
             (GetSysColor(COLOR_HIGHLIGHT), inside, outside, corner)
         };
-        assert_eq!(inside, highlight, "矩形の中（文字の無い所）は選択色");
-        assert_ne!(outside, highlight, "矩形の外は選択色でない");
+        assert_eq!(
+            inside, highlight,
+            "inside the rectangle (where there is no text) is the selection color"
+        );
+        assert_ne!(
+            outside, highlight,
+            "outside the rectangle is not the selection color"
+        );
         assert_ne!(
             outside, 0x00FF00FF,
-            "矩形の外が描かれていない（番兵色のまま）"
+            "outside the rectangle was not drawn (still the sentinel color)"
         );
         assert_eq!(
             outside, corner,
-            "矩形の外は EDIT の地色（行末より右の点と同じ色）。違えば地が塗られていない"
+            "outside the rectangle is the EDIT's background color (the same color as the point \
+             right of the line end); if it differs, the background was not painted"
         );
     }
 
-    /// **Alt+クリックしただけ（幅 0）の矩形は「選択」として外へ見せない。** 見せると、
-    /// 最初にマウスが動くまでの一瞬に `Ctrl+C` が来たとき空文字列でクリップボードを上書きする。
+    /// **A rectangle that was only Alt+clicked (width 0) is not shown to the outside as a
+    /// "selection".** If it were, a `Ctrl+C` arriving in the instant before the mouse first moves
+    /// would overwrite the clipboard with an empty string.
     #[test]
     fn a_zero_width_block_is_not_reported_as_a_selection() {
         let fx = Fixture::with("0123456789\nabcdefghij");
@@ -1899,19 +2026,20 @@ mod tests {
         body.begin_block_at(x0, y0);
         assert!(
             body.block.borrow().selection.is_some(),
-            "前提: 内部には矩形が立っている"
+            "precondition: a rectangle is up internally"
         );
         assert!(!body.has_block_selection());
         assert_eq!(body.block_text(), None);
-        // 幅が付けば選択になる。
+        // Once it gets width it becomes a selection.
         let (x1, y1) = fx.point(1, 5);
         body.extend_block_to(x1, y1);
         assert!(body.has_block_selection());
     }
 
-    /// **ドラッグの途中で矩形が捨てられたら、ドラッグも終える。** 本文の差し替え（`set_text`）
-    /// はサブクラスの `WM_SETTEXT` で矩形を捨てるが、そこで `dragging` を残すと自動スクロールの
-    /// タイマーと捕捉が生き残り、ボタンを離すまでペインが勝手にスクロールし続ける。
+    /// **If the rectangle is discarded in the middle of a drag, the drag ends too.** Replacing the
+    /// body (`set_text`) discards the rectangle in the subclass's `WM_SETTEXT`, but if `dragging`
+    /// were left there, the auto-scroll timer and the capture would survive, and the pane would
+    /// keep scrolling on its own until the button is released.
     #[test]
     fn dropping_the_block_mid_drag_also_ends_the_drag() {
         let fx = Fixture::with("0123456789\nabcdefghij\nKLMNOPQRST");
@@ -1927,21 +2055,22 @@ mod tests {
         assert!(!body.has_block_selection());
         assert!(
             !body.block.borrow().dragging,
-            "矩形と一緒にドラッグ状態も畳まれていない"
+            "the drag state was not wound up together with the rectangle"
         );
     }
 
-    /// **絵文字（サロゲート対）の行でも境界は EDIT と一致し、矩形は対をまたいで切らない。**
-    /// 対の中間（境界 2）は候補にならず、対の途中まで矩形を引いても `block_text` は絵文字を
-    /// まるごと返す（片方だけなら U+FFFD になる）。
+    /// **Even on a line with an emoji (a surrogate pair), the boundaries agree with the EDIT, and
+    /// the rectangle does not cut across the pair.** The middle of the pair (boundary 2) is not a
+    /// candidate, and even if the rectangle is drawn into the middle of the pair, `block_text`
+    /// returns the emoji whole (with only one half it would be U+FFFD).
     #[test]
     fn a_surrogate_pair_is_copied_whole() {
         let fx = Fixture::with("a😀b");
         let body = fx.body();
         let hwnd = body.hwnd();
-        let metrics = unsafe { edit_metrics(hwnd) }.expect("寸法");
+        let metrics = unsafe { edit_metrics(hwnd) }.expect("dimensions");
         let chars = unsafe { line_text(hwnd, 0) };
-        assert_eq!(chars.len(), 4, "a + サロゲート対 + b");
+        assert_eq!(chars.len(), 4, "a + surrogate pair + b");
         let hdc = unsafe { GetDC(Some(hwnd)) };
         let old = unsafe { SelectObject(hdc, HGDIOBJ(metrics.font.0)) };
         let boundaries = unsafe { boundaries_on(hdc, &metrics, &chars) };
@@ -1949,22 +2078,23 @@ mod tests {
             SelectObject(hdc, old);
             ReleaseDC(Some(hwnd), hdc);
         }
-        // 有効な境界（0, 1, 3）は EDIT の文字位置と一致する。
+        // The valid boundaries (0, 1, 3) agree with the EDIT's character positions.
         for i in [0usize, 1, 3] {
-            assert_eq!(boundaries[i], fx.pos_x(i), "桁 {i}: {boundaries:?}");
+            assert_eq!(boundaries[i], fx.pos_x(i), "column {i}: {boundaries:?}");
         }
         assert!(
             boundaries[3] > boundaries[1],
-            "絵文字に幅が無い: {boundaries:?}"
+            "the emoji has no width: {boundaries:?}"
         );
 
-        // 絵文字の途中（左端から 1/4 と 3/4）まで引いても、切り出しは対をまたがない。
+        // Even when drawn into the middle of the emoji (1/4 and 3/4 from the left edge), the
+        // cut-out does not cross the pair.
         let quarter = (boundaries[3] - boundaries[1]) / 4;
         let y = metrics.line_top(0) + metrics.line_height / 2;
         body.begin_block_at(boundaries[1] + quarter, y);
         body.extend_block_to(boundaries[3] - quarter, y);
-        let text = body.block_text().expect("矩形");
-        assert!(!text.contains('\u{FFFD}'), "対が割れた: {text:?}");
+        let text = body.block_text().expect("rectangle");
+        assert!(!text.contains('\u{FFFD}'), "the pair was split: {text:?}");
         assert_eq!(text, "😀");
     }
 }

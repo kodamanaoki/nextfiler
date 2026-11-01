@@ -1,17 +1,20 @@
-//! 自前ポップアップメニューのモーダルループ（#853）。
+//! The modal loop of the custom popup menu (#853).
 //!
-//! `TrackPopupMenu` が OS の中で回していたループを持ち直す部分。開いているポップアップを
-//! 親から子へ積んだ [`Session::levels`] として持ち、入力を「どの階層のどの項目か」へ翻訳する。
+//! The part that takes back by itself the loop that `TrackPopupMenu` ran inside the OS. It holds
+//! the open popups as [`Session::levels`], stacked from parent to child, and translates input
+//! into "which item of which level".
 //!
-//! # なぜメッセージを配らずにここで処理するのか
+//! # Why messages are handled here instead of being dispatched
 //!
-//! ポップアップは `WS_EX_NOACTIVATE` でフォーカスを奪わない（標準メニューと同じ）。つまり
-//! キーボードメッセージの宛先は呼び出し元のビューのままで、素直に `DispatchMessage` すると
-//! ↑↓ が一覧のカーソル移動として食われ、アプリのキーフィルター（#838）やアクセラレータにも
-//! 横取りされる。**キーとマウスはループの中で直接解釈し、配らない**。
+//! The popup does not take the focus (`WS_EX_NOACTIVATE`; the same as the standard menu). That
+//! is, the destination of keyboard messages stays the caller's view, and a plain
+//! `DispatchMessage` would let ↑↓ be consumed as cursor movement in the list, and also be
+//! intercepted by the app's key filter (#838) and the accelerators. **Keys and mouse are
+//! interpreted directly inside the loop and are not dispatched.**
 //!
-//! マウスはルートのポップアップへ `SetCapture` して集める。捕捉が誰かに奪われたら（別ウィンドウの
-//! `SetCapture`・`WM_CANCELMODE` 相当）、メニューを閉じる方へ倒す。
+//! The mouse is gathered by `SetCapture` to the root popup. If the capture is taken by someone
+//! else (a `SetCapture` of another window, the equivalent of `WM_CANCELMODE`), it falls to the
+//! side of closing the menu.
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -35,55 +38,58 @@ use super::layout::{self, Hit};
 use super::window::{self, RenderItem};
 use super::{LazySubmenuSource, MenuPopupStyle, PopupItem, PopupItemKind};
 
-/// サブメニューを hover で開くまでの猶予（ミリ秒）。標準メニューと同じく、項目の上を
-/// 通り過ぎただけで開かないための間。
+/// The grace period (milliseconds) before a submenu opens on hover. As with the standard menu,
+/// the delay keeps it from opening merely because the pointer passed over the item.
 const SUBMENU_DELAY_MS: u32 = 300;
-/// スクロール矢印を hover しているときの送り間隔（ミリ秒）。
+/// The scroll interval (milliseconds) while hovering a scroll arrow.
 const SCROLL_INTERVAL_MS: u32 = 60;
 
 const TIMER_SUBMENU: usize = 1;
 const TIMER_SCROLL: usize = 2;
 
-/// 開いているポップアップ 1 枚。
+/// One open popup.
 ///
-/// 位置と大きさは `GetWindowRect` で都度読む（ウィンドウが唯一の真値。ここへ写しを置くと
-/// スクロールや再配置で食い違う）。
+/// The position and size are read with `GetWindowRect` each time (the window is the only source
+/// of truth; a copy kept here would drift apart on scrolling or repositioning).
 struct Level {
     hwnd: HWND,
-    /// ルートからこの階層に至る項目インデックスの列。ルートは空。
+    /// The sequence of item indexes leading from the root to this level. Empty for the root.
     path: Vec<usize>,
 }
 
-/// メニュー表示中の状態。
+/// The state while the menu is displayed.
 struct Session<'a> {
     root: &'a [PopupItem],
-    /// 遅延サブメニュー（#1359）の供給側。遅延項目を持たないメニューでは `None`。
+    /// The supplier of lazy submenus (#1359). `None` for a menu without lazy items.
     lazy: Option<&'a dyn LazySubmenuSource>,
-    /// 遅延サブメニューの、**開いたときに引いた中身**（key → 項目）。
+    /// The **content fetched when opened** of lazy submenus (key → items).
     ///
-    /// 階層の経路（[`Level::path`]）は表示順インデックスの列なので、遅延項目の下を辿るには
-    /// 中身の実体がどこかに要る。供給側の中身は取得の完了で変わるため、開くたびと完了の通知の
-    /// たびにここを引き直す——**開いている階層の窓と、ここの写しが常に同じ版**になるように。
+    /// The route of a level ([`Level::path`]) is a sequence of display-order indexes, so walking
+    /// below a lazy item needs the actual content somewhere. The supplier's content changes when
+    /// a fetch completes, so it is re-fetched here on every open and on every completion
+    /// notification — so that **the window of the open level and the copy here are always the same
+    /// version**.
     materialized: HashMap<usize, Vec<PopupItem>>,
     style: MenuPopupStyle,
     owner: HWND,
-    /// 親から子の順に積んだポップアップ。先頭がルートで、少なくとも 1 枚ある。
+    /// The popups stacked in order from parent to child. The head is the root, and there is at
+    /// least one.
     levels: Vec<Level>,
-    /// 選ばれたコマンド id。0 は「何も選ばれなかった」。
+    /// The chosen command id. 0 means "nothing was chosen".
     result: usize,
-    /// ループを抜けるか。
+    /// Whether to leave the loop.
     finished: bool,
-    /// スクロール矢印を hover 中の (階層, 1 回あたりの送り量)。
+    /// (level, scroll amount per step) while hovering a scroll arrow.
     scrolling: Option<(usize, i32)>,
 }
 
-/// ポップアップを出して、選ばれたコマンド id を返す。
+/// Shows the popup and returns the chosen command id.
 ///
-/// `exclude` は覆ってはいけない画面矩形（[`layout::place_root`] 参照、#2558）。
+/// `exclude` is a screen rectangle that must not be covered (see [`layout::place_root`], #2558).
 ///
 /// # Safety
 ///
-/// UI スレッドから、有効な `owner` を渡して呼ぶこと。
+/// Call it from the UI thread with a valid `owner`.
 pub(crate) unsafe fn run(
     items: &[PopupItem],
     style: MenuPopupStyle,
@@ -124,20 +130,20 @@ pub(crate) unsafe fn run(
 }
 
 impl Session<'_> {
-    /// ルートのポップアップ（捕捉とタイマーの宛先）。
+    /// The root popup (the destination of the capture and the timers).
     fn root_hwnd(&self) -> HWND {
         self.levels[0].hwnd
     }
 
-    /// 一番手前のポップアップの階層番号。
+    /// The level number of the frontmost popup.
     fn top(&self) -> usize {
         self.levels.len() - 1
     }
 
-    /// モーダルループ。
+    /// The modal loop.
     ///
     /// # Safety
-    /// UI スレッドから 1 回だけ呼ぶこと。
+    /// Call it exactly once from the UI thread.
     unsafe fn pump(&mut self) {
         let root = self.root_hwnd();
         unsafe {
@@ -146,7 +152,7 @@ impl Session<'_> {
             while !self.finished {
                 let got = GetMessageW(&mut msg, None, 0, 0);
                 if got.0 <= 0 {
-                    // WM_QUIT（0）または失敗（-1）。終了要求は握り潰さず投げ直す。
+                    // WM_QUIT (0) or failure (-1). A quit request is not swallowed but re-posted.
                     if got.0 == 0 {
                         PostQuitMessage(msg.wParam.0 as i32);
                     }
@@ -156,19 +162,21 @@ impl Session<'_> {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                // 捕捉を奪われた（別ウィンドウの SetCapture・ドラッグ開始など）ら閉じる。
-                // `WM_CAPTURECHANGED` は WndProc へ SendMessage されるためこのループには
-                // 現れない。毎回 1 回の API 呼び出しで見るほうが取りこぼしが無い。
+                // Close if the capture was taken (a SetCapture of another window, the start of a
+                // drag, and so on). `WM_CAPTURECHANGED` is sent to the WndProc with SendMessage,
+                // so it does not appear in this loop. Checking with one API call each time misses
+                // nothing.
                 if !self.finished && GetCapture() != root {
                     self.cancel();
                 }
             }
             let _ = KillTimer(Some(root), TIMER_SUBMENU);
             let _ = KillTimer(Some(root), TIMER_SCROLL);
-            // **自分が持っているときだけ**手放す。`ReleaseCapture` はスレッドの現在の捕捉を
-            // 解くので、上の「奪われたら閉じる」経路で無条件に呼ぶと、**奪った側**の捕捉まで
-            // 解いてしまう（始まったばかりのドラッグが捕捉なしで宙に浮く）。捕捉を失った側は
-            // 自分の状態を畳むだけでよい。
+            // Release **only when we hold it**. `ReleaseCapture` releases the thread's current
+            // capture, so calling it unconditionally in the "close if taken" route above would
+            // also release the capture of **the side that took it** (a drag that has just begun
+            // would be left hanging without a capture). The side that lost the capture only needs
+            // to tear down its own state.
             if GetCapture() == root {
                 let _ = ReleaseCapture();
             }
@@ -178,10 +186,10 @@ impl Session<'_> {
         }
     }
 
-    /// メッセージをメニューの操作として解釈する。消費したら `true`。
+    /// Interprets a message as a menu operation. Returns `true` if it was consumed.
     ///
     /// # Safety
-    /// [`pump`](Self::pump) の中からのみ呼ぶこと。
+    /// Call it only from inside [`pump`](Self::pump).
     unsafe fn handle(&mut self, msg: &MSG) -> bool {
         unsafe {
             match msg.message {
@@ -190,9 +198,10 @@ impl Session<'_> {
                     true
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                    // 外側の押下で閉じる。内側は離したときに実行する（標準メニューと同じ）。
-                    // 外側の**離し**では閉じない（`release_target`、#2556）。
-                    // 標準メニューと違い、閉じた押下は下のウィンドウへ通さない（消費する）。
+                    // Close on a press outside. Inside, execute on release (the same as the
+                    // standard menu). A **release** outside does not close (`release_target`,
+                    // #2556). Unlike the standard menu, the press that closed it is not passed to
+                    // the window below (it is consumed).
                     if self.level_at(msg.pt).is_none() {
                         self.cancel();
                     }
@@ -208,15 +217,18 @@ impl Session<'_> {
                     true
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    // **送りのキーでなければ `WM_CHAR` へ翻訳する**（#1410）。`WM_CHAR` を作るのは
-                    // `TranslateMessage` だけなので、ここを通さないと下の `WM_CHAR` アーム＝
-                    // アクセラレータ（`layout::find_by_mnemonic`）へ**一生届かない**。実際 #1410 の
-                    // 実機検証まで、自前ポップアップの文字キーは仕様に書いてあるのに 1 度も
-                    // 効いていなかった（↑↓ + Enter は `on_key` で完結するので露見しなかった）。
+                    // **Translate to `WM_CHAR` if it is not a stepping key** (#1410). Only
+                    // `TranslateMessage` produces `WM_CHAR`, so without passing through here, the
+                    // `WM_CHAR` arm below = the accelerator (`layout::find_by_mnemonic`) is
+                    // **never reached**. In fact, until the real-machine verification of #1410,
+                    // the character keys of the custom popup, though written in the spec, had
+                    // never worked even once (↑↓ + Enter complete in `on_key`, so this did not
+                    // surface).
                     //
-                    // 翻訳するのを「`on_key` が使わなかったキー」だけに絞るのは、Enter / Space が
-                    // 実行で階層を畳んだ後に `WM_CHAR` を**キューへ置き去る**のを避けるため
-                    // （置き去った分はループを抜けた後に下のビューへ配送される）。
+                    // Translating only "the keys `on_key` did not use" is to avoid **leaving a
+                    // `WM_CHAR` behind in the queue** after Enter / Space close the levels by
+                    // executing (what is left behind is delivered to the view below after the loop
+                    // exits).
                     if !self.on_key(msg.wParam.0 as u16) {
                         let _ = TranslateMessage(msg);
                     }
@@ -226,20 +238,22 @@ impl Session<'_> {
                     self.on_char(msg.wParam.0 as u32);
                     true
                 }
-                // 対になるメッセージも配らない（配ると下のビューへ半端な入力が漏れる）。
+                // The paired messages are not dispatched either (dispatching them would leak
+                // half-baked input to the view below).
                 WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_DEADCHAR => true,
                 WM_TIMER if msg.hwnd == self.root_hwnd() => {
                     self.on_timer(msg.wParam.0);
                     true
                 }
-                // 遅延サブメニュー（#1359）の中身が揃った。宛先はルートに限る（供給側へ渡した
-                // `notify`）。番号だけで受けると、他所から同じ番号が来たときに誤作動する。
+                // The content of a lazy submenu (#1359) is ready. The destination is limited to the
+                // root (the `notify` passed to the supplier). Accepting by number alone would
+                // misbehave when the same number arrives from elsewhere.
                 window::WM_POPUP_LAZY_READY if msg.hwnd == self.root_hwnd() => {
                     self.on_lazy_ready(msg.wParam.0);
                     true
                 }
-                // 支援技術からの既定アクション（`accessible::do_default_action`）。宛先の
-                // HWND がこのメニューの階層のときだけ受ける。
+                // The default action from assistive technology (`accessible::do_default_action`).
+                // It is accepted only when the destination HWND is a level of this menu.
                 window::WM_POPUP_INVOKE => {
                     if let Some(level) = self.levels.iter().position(|level| level.hwnd == msg.hwnd)
                     {
@@ -253,10 +267,10 @@ impl Session<'_> {
     }
 
     // ------------------------------------------------------------
-    // マウス
+    // Mouse
     // ------------------------------------------------------------
 
-    /// `pt`（スクリーン座標）がどの階層の上にあるか。手前の階層を優先する。
+    /// Which level `pt` (screen coordinates) is over. The front level takes precedence.
     fn level_at(&self, pt: POINT) -> Option<usize> {
         for (index, level) in self.levels.iter().enumerate().rev() {
             let mut rect = RECT::default();
@@ -269,7 +283,7 @@ impl Session<'_> {
         None
     }
 
-    /// `level` のクライアント座標に直したうえでヒットテストする。
+    /// Hit-tests after converting to the client coordinates of `level`.
     fn hit(&self, level: usize, pt: POINT) -> Hit {
         let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
             return Hit::None;
@@ -288,7 +302,8 @@ impl Session<'_> {
 
     unsafe fn on_mouse_move(&mut self, pt: POINT) {
         let Some(level) = self.level_at(pt) else {
-            // ポップアップの外。選択は保ったまま（標準メニューも外へ出ただけでは消さない）。
+            // Outside the popup. The selection is kept (the standard menu does not clear it merely
+            // because the pointer left).
             self.stop_scrolling();
             return;
         };
@@ -301,7 +316,7 @@ impl Session<'_> {
                     .is_some_and(|item| item.selectable());
                 self.select(level, selectable.then_some(index));
 
-                // この項目の下に開いている子は畳む（別の項目へ移ったとき）。
+                // Close the child open below this item (when moving to another item).
                 let child_is_mine = self
                     .levels
                     .get(level + 1)
@@ -356,8 +371,8 @@ impl Session<'_> {
         }
     }
 
-    /// ボタンを離した。項目の上なら実行し、それ以外（ポップアップの外を含む）は何もしない
-    /// （[`release_target`]）。
+    /// A button was released. If over an item, execute it; otherwise (including outside the
+    /// popup) do nothing ([`release_target`]).
     unsafe fn on_button_up(&mut self, pt: POINT) {
         let over = self.level_at(pt).map(|level| (level, self.hit(level, pt)));
         if let Some((level, index)) = release_target(over) {
@@ -375,21 +390,22 @@ impl Session<'_> {
         if !state.layout.scrollable {
             return;
         }
-        // 1 ノッチ（120）で 3 段送る。
+        // One notch (120) scrolls three rows.
         let step = -(delta as i32) / 120 * state.metrics.item_height * 3;
         self.scroll_by(level, step);
     }
 
     // ------------------------------------------------------------
-    // キーボード
+    // Keyboard
     // ------------------------------------------------------------
 
-    /// 送りのキーを処理する。**このメニューの操作として使ったら `true`**。
+    /// Handles a stepping key. **Returns `true` if it was used as a menu operation.**
     ///
-    /// 戻り値は「アクセラレータへ回してよいか」の判断に使う（[`handle`](Self::handle)）。
-    /// 使わなかったキーだけが `TranslateMessage` を通って `WM_CHAR` になる。
-    /// **実際に動いたかではなく、この帯のキーかどうかで返す**——サブメニューを持たない項目での
-    /// `→` は何も起こさないが、文字として読み直してよいキーではない。
+    /// The return value is used to decide "may it be passed on to the accelerator"
+    /// ([`handle`](Self::handle)). Only keys that were not used pass through `TranslateMessage`
+    /// and become `WM_CHAR`. **It returns by whether this is a key of this band, not by whether
+    /// anything actually moved** — `→` on an item without a submenu does nothing, but it is not a
+    /// key that may be re-read as a character.
     unsafe fn on_key(&mut self, vk: u16) -> bool {
         let level = self.top();
         match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
@@ -461,8 +477,9 @@ impl Session<'_> {
         else {
             return;
         };
-        // 候補が 1 つだけなら標準メニューと同じくその場で実行する。複数あるときは
-        // 選択を送るだけにして、続けて同じ文字を押せば次の候補へ回る。
+        // If there is only one candidate, execute it on the spot, the same as the standard menu.
+        // When there are several, only move the selection, and pressing the same character again
+        // moves on to the next candidate.
         let unique = layout::find_by_mnemonic(&labels, &flags, ch, Some(index)) == Some(index);
         if unique {
             unsafe { self.activate(level, index) };
@@ -472,7 +489,7 @@ impl Session<'_> {
     }
 
     // ------------------------------------------------------------
-    // タイマー
+    // Timers
     // ------------------------------------------------------------
 
     unsafe fn on_timer(&mut self, id: usize) {
@@ -510,27 +527,27 @@ impl Session<'_> {
     }
 
     // ------------------------------------------------------------
-    // 状態遷移
+    // State transitions
     // ------------------------------------------------------------
 
-    /// `level` の項目一覧。階層の経路が壊れていれば `None`。
+    /// The item list of `level`. `None` if the route of the level is broken.
     fn items_at(&self, level: usize) -> Option<&[PopupItem]> {
         items_of(self.root, &self.materialized, &self.levels[level].path)
     }
 
-    /// `level` の各項目が選べるかの並び。
+    /// The sequence of whether each item of `level` is selectable.
     fn selectable_flags(&self, level: usize) -> Vec<bool> {
         self.items_at(level)
             .map(|items| items.iter().map(|item| item.selectable()).collect())
             .unwrap_or_default()
     }
 
-    /// `level` の現在の選択。
+    /// The current selection of `level`.
     fn selected(&self, level: usize) -> Option<usize> {
         unsafe { window::state_of(self.levels[level].hwnd) }.and_then(|s| s.selected.get())
     }
 
-    /// `level` の選択を差し替えて再描画する。
+    /// Replaces the selection of `level` and redraws.
     fn select(&self, level: usize, index: Option<usize>) {
         let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
             return;
@@ -545,7 +562,8 @@ impl Session<'_> {
         super::accessible::notify_changes(self.levels[level].hwnd);
     }
 
-    /// キーボードで選択を移す。開いている子は畳み、必要ならスクロールして見える位置へ送る。
+    /// Moves the selection with the keyboard. The open child is closed, and if necessary it scrolls
+    /// to a visible position.
     fn select_by_keyboard(&mut self, level: usize, index: usize) {
         self.close_below(level);
         if let Some(state) = unsafe { window::state_of(self.levels[level].hwnd) } {
@@ -556,7 +574,7 @@ impl Session<'_> {
         self.select(level, Some(index));
     }
 
-    /// `level` を `amount` ぶんスクロールする。
+    /// Scrolls `level` by `amount`.
     fn scroll_by(&self, level: usize, amount: i32) {
         let Some(state) = (unsafe { window::state_of(self.levels[level].hwnd) }) else {
             return;
@@ -577,21 +595,21 @@ impl Session<'_> {
         }
     }
 
-    /// `level` より深い階層を閉じる。
+    /// Closes the levels deeper than `level`.
     fn close_below(&mut self, level: usize) {
         while self.levels.len() > level + 1 {
             let child = self
                 .levels
                 .pop()
-                .expect("level+1 以上あることは条件が保証する");
+                .expect("the condition guarantees at least level+1 exist");
             unsafe { window::destroy(child.hwnd) };
         }
     }
 
-    /// 項目を実行する。コマンドなら結果を確定し、サブメニューなら開く。
+    /// Executes an item. For a command, it fixes the result; for a submenu, it opens it.
     ///
     /// # Safety
-    /// モーダルループの中から呼ぶこと。
+    /// Call it from inside the modal loop.
     unsafe fn activate(&mut self, level: usize, index: usize) {
         let Some(item) = self.items_at(level).and_then(|items| items.get(index)) else {
             return;
@@ -614,13 +632,13 @@ impl Session<'_> {
         }
     }
 
-    /// `level` の `index` のサブメニューを開く。`focus_first` ならキーボード操作として
-    /// 先頭項目を選んだ状態で開く。
+    /// Opens the submenu at `index` of `level`. With `focus_first`, it opens with the first item
+    /// selected, as a keyboard operation.
     ///
     /// # Safety
-    /// モーダルループの中から呼ぶこと。
+    /// Call it from inside the modal loop.
     unsafe fn open_submenu(&mut self, level: usize, index: usize, focus_first: bool) {
-        // 既に開いているなら選択だけ整える。
+        // If it is already open, only adjust the selection.
         if self
             .levels
             .get(level + 1)
@@ -633,9 +651,10 @@ impl Session<'_> {
         }
         self.close_below(level);
 
-        // 遅延サブメニュー（#1359）なら、開くたびに供給側のいまの中身を引き直す（取得中なら
-        // 仮の姿のまま開き、揃ったら `on_lazy_ready` が描き直す）。下の階層は上で閉じたので、
-        // 写しを差し替えても開いている窓と食い違わない。
+        // For a lazy submenu (#1359), re-fetch the supplier's current content on every open (if the
+        // fetch is in progress, it opens in its provisional form, and `on_lazy_ready` redraws it
+        // when ready). The levels below were closed above, so replacing the copy does not drift
+        // from an open window.
         let lazy_key = self
             .items_at(level)
             .and_then(|items| items.get(index))
@@ -688,30 +707,32 @@ impl Session<'_> {
         }
     }
 
-    /// シェルが `HMENU` へ埋めたサブメニュー（#797）を標準メニューとして開く。
+    /// Opens a submenu that the shell filled into an `HMENU` (#797) as a standard menu.
     ///
-    /// オーナードロー項目と遅延生成のサブメニューはメニューモーダルループが配る
-    /// `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` に依存していて、自前ウィンドウでは
-    /// 供給できない。Windows 11 の「その他のオプションを表示」と同じ落とし方をする。
+    /// Owner-draw items and lazily created submenus depend on `WM_INITMENUPOPUP` /
+    /// `WM_DRAWITEM` / `WM_MEASUREITEM`, which the menu modal loop dispatches, and a custom
+    /// window cannot supply them. It falls back the same way as "Show more options" of Windows 11.
     ///
-    /// # これを開いたらメニュー全体が終わる
+    /// # Opening this ends the whole menu
     ///
-    /// `TrackPopupMenu` の戻り 0 は「Esc で親へ戻りたい」だけでなく、**外側クリック・オーナーの
-    /// 非アクティブ化・オーナーの破棄**でも返る。呼び出し側からは区別が付かないので、0 を
-    /// 「親へ戻る」と決め打つと、外側クリックで閉じたのに自前の親メニューが残って捕捉を
-    /// 取り直す（しかもオーナーが破棄されていれば死んだ HWND へ `SetCapture` する）。
-    /// **どの経路でもセッションごと閉じる**ほうが常に正しく、Windows 11 が「その他のオプション」で
-    /// モダンメニューを畳んでしまうのとも一致する。捕捉は標準メニュー側が持って返さないので、
-    /// ここで取り直さない（[`pump`](Self::pump) の後始末は自分が持つときだけ解放する）。
+    /// A return of 0 from `TrackPopupMenu` is returned not only for "wants to go back to the
+    /// parent with Esc" but also for **a click outside, deactivation of the owner and destruction
+    /// of the owner**. The caller cannot tell them apart, so if 0 were hard-wired to "go back to
+    /// the parent", the custom parent menu would remain after a click outside closed it and
+    /// re-acquire the capture (and if the owner was destroyed, `SetCapture` would go to a dead
+    /// HWND). **Closing the whole session on every route** is always correct, and it also matches
+    /// how Windows 11 dismisses the modern menu at "More options". The capture is held by the
+    /// standard menu and not returned, so it is not re-acquired here (the cleanup of
+    /// [`pump`](Self::pump) releases only when we hold it).
     ///
     /// # Safety
-    /// モーダルループの中から、生きている `HMENU` を渡して呼ぶこと。
+    /// Call it from inside the modal loop with a live `HMENU`.
     unsafe fn open_os_submenu(&mut self, level: usize, index: usize, hmenu: HMENU) {
         let Some((x, y)) = self.item_screen_right(level, index) else {
             return;
         };
         unsafe {
-            // 標準メニューは自分で捕捉を取る。先に手放しておく。
+            // The standard menu takes the capture itself. Release it first.
             if GetCapture() == self.root_hwnd() {
                 let _ = ReleaseCapture();
             }
@@ -732,7 +753,7 @@ impl Session<'_> {
         }
     }
 
-    /// `level` の先頭の選べる項目を選ぶ。
+    /// Selects the first selectable item of `level`.
     fn focus_first(&mut self, level: usize) {
         let flags = self.selectable_flags(level);
         if let Some(index) = layout::edge_selection(&flags, true) {
@@ -740,7 +761,8 @@ impl Session<'_> {
         }
     }
 
-    /// `level` の `index` の項目の左上（スクリーン座標）。帯の外にあるときは `None`。
+    /// The top-left (screen coordinates) of the item at `index` of `level`. `None` if it is outside
+    /// the band.
     fn item_screen_top(&self, level: usize, index: usize) -> Option<(i32, i32)> {
         let state = unsafe { window::state_of(self.levels[level].hwnd) }?;
         let mut rect = RECT::default();
@@ -752,7 +774,8 @@ impl Session<'_> {
         ))
     }
 
-    /// `level` の `index` の項目の右上（スクリーン座標）。標準メニューを開く位置に使う。
+    /// The top-right (screen coordinates) of the item at `index` of `level`. Used as the position
+    /// to open a standard menu.
     fn item_screen_right(&self, level: usize, index: usize) -> Option<(i32, i32)> {
         let (_, y) = self.item_screen_top(level, index)?;
         let mut rect = RECT::default();
@@ -760,14 +783,16 @@ impl Session<'_> {
         Some((rect.right, y))
     }
 
-    /// 遅延サブメニュー `key` の中身が揃った（#1359）。その階層が開いていれば、同じ場所へ
-    /// 開き直して新しい中身を見せる。開いていなければ何もしない（次に開くときに引く）。
+    /// The content of the lazy submenu `key` is ready (#1359). If that level is open, reopen it in
+    /// the same place to show the new content. If it is not open, do nothing (it is fetched the
+    /// next time it opens).
     ///
-    /// 開き直すのは窓の大きさ（項目数・幅）が変わるため。選択していた位置は保つ——
-    /// 「読み込み中」の間にキーボードで「このフォルダーへ」を選んでいた人の選択を飛ばさない。
+    /// It reopens because the size of the window (item count, width) changes. The selected
+    /// position is kept — the selection of someone who chose "This Folder" with the keyboard
+    /// during "Loading…" is not discarded.
     ///
     /// # Safety
-    /// モーダルループの中から呼ぶこと。
+    /// Call it from inside the modal loop.
     unsafe fn on_lazy_ready(&mut self, key: usize) {
         let Some(level) = (1..self.levels.len()).find(|&level| {
             let Some(&index) = self.levels[level].path.last() else {
@@ -784,7 +809,7 @@ impl Session<'_> {
         let index = *self.levels[level]
             .path
             .last()
-            .expect("見つけた階層は 1 段以上の経路を持つ");
+            .expect("a found level has a route of at least one step");
         let selected = self.selected(level);
         self.close_below(level - 1);
         unsafe { self.open_submenu(level - 1, index, false) };
@@ -796,20 +821,23 @@ impl Session<'_> {
         }
     }
 
-    /// 何も選ばずに閉じる。
+    /// Closes without choosing anything.
     fn cancel(&mut self) {
         self.result = 0;
         self.finished = true;
     }
 }
 
-/// ボタンを離した点 `over`（どの階層の上か・その階層でのヒット）から、実行する
-/// `(階層, 項目)` を決める。**項目の上でなければ `None`＝何もしない。閉じもしない。**
+/// From the point `over` where the button was released (which level it is over and the hit in
+/// that level), decides the `(level, item)` to execute. **If it is not over an item, `None` =
+/// do nothing, and do not close either.**
 ///
-/// ポップアップの外での離しで閉じないのは `TrackPopupMenu` と同じ（#2556。Wine `track_menu` は
-/// メニュー外の離しを `TPM_POPUPMENU` なら追跡継続とし、実機でも開いたままを確認）。閉じるのは
-/// 外側の**押下**だけ。押下で開く呼び出し元（ドライブバーのドロップダウン）では、開いた押下の
-/// 離しがポップアップの外（バーの上）で起きる——ここで閉じると開いた直後に消える。
+/// Not closing on a release outside the popup is the same as `TrackPopupMenu` (#2556. Wine's
+/// `track_menu` keeps tracking a release outside the menu if `TPM_POPUPMENU` is set, and we
+/// confirmed on a real machine that it stays open). Only a **press** outside closes. For a caller
+/// that opens on a press (the dropdown of the drive bar), the release of the opening press
+/// happens outside the popup (over the bar) — closing here would make it vanish right after
+/// opening.
 fn release_target(over: Option<(usize, Hit)>) -> Option<(usize, usize)> {
     match over {
         Some((level, Hit::Item(index))) => Some((level, index)),
@@ -817,8 +845,8 @@ fn release_target(over: Option<(usize, Hit)>) -> Option<(usize, usize)> {
     }
 }
 
-/// モデルの階層を `path` に沿って辿る。遅延サブメニュー（#1359）は `materialized` に
-/// 引いてある中身を辿る（まだ引いていなければ `None`）。
+/// Walks the levels of the model along `path`. A lazy submenu (#1359) is walked through the
+/// content already fetched into `materialized` (`None` if it has not been fetched yet).
 fn items_of<'a>(
     root: &'a [PopupItem],
     materialized: &'a HashMap<usize, Vec<PopupItem>>,
@@ -835,7 +863,7 @@ fn items_of<'a>(
     Some(current)
 }
 
-/// モデルから描画用の項目を写す。
+/// Copies the items for drawing from the model.
 fn render_items(items: &[PopupItem]) -> Vec<RenderItem> {
     items
         .iter()
@@ -850,7 +878,8 @@ fn render_items(items: &[PopupItem]) -> Vec<RenderItem> {
         .collect()
 }
 
-/// `anchor` のあるモニターの作業領域（スクリーン座標）。取得できないときは仮想画面全体扱い。
+/// The work area (screen coordinates) of the monitor containing `anchor`. If it cannot be
+/// obtained, the whole virtual screen is assumed.
 fn work_area(anchor: POINT) -> RECT {
     unsafe {
         let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
@@ -889,11 +918,12 @@ mod tests {
         items.map(|items| items.iter().map(|item| item.label.as_str()).collect())
     }
 
-    /// 遅延サブメニュー（#1359）の下の階層を、引いてある中身から辿れること。
+    /// The levels below a lazy submenu (#1359) can be walked from the content already fetched.
     ///
-    /// ここが辿れないと、遅延項目の下の階層は**開いた直後から**経路解決に失敗し、選択・実行・
-    /// さらに下の階層を開くことがすべて黙って何もしなくなる。まだ引いていない key は辿れない
-    /// （`None`）——開く前に `open_submenu` が引くことが前提。
+    /// If this cannot be walked, the level below a lazy item fails route resolution **right after
+    /// opening**, and selecting, executing and opening deeper levels all silently do nothing. A
+    /// key that has not been fetched yet cannot be walked (`None`) — it is a premise that
+    /// `open_submenu` fetches it before opening.
     #[test]
     fn items_of_follows_materialized_lazy_children() {
         let root = vec![
@@ -909,7 +939,7 @@ mod tests {
         assert_eq!(
             labels(items_of(&root, &materialized, &[1])),
             None,
-            "引く前の遅延項目は辿れない"
+            "a lazy item cannot be walked before it is fetched"
         );
 
         materialized.insert(
@@ -931,35 +961,38 @@ mod tests {
         assert_eq!(
             labels(items_of(&root, &materialized, &[1, 1])),
             Some(vec!["grandchild"]),
-            "遅延項目の下の遅延項目も辿れる"
+            "a lazy item below a lazy item can be walked too"
         );
         assert_eq!(
             labels(items_of(&root, &materialized, &[2])),
             Some(vec!["inner"]),
-            "従来のサブメニューは変わらず辿れる"
+            "an ordinary submenu can still be walked as before"
         );
         assert_eq!(
             labels(items_of(&root, &materialized, &[0])),
             None,
-            "コマンド項目の下は無い"
+            "there is nothing below a command item"
         );
     }
 
-    /// ルートの高さの上限と位置の両方へ除外矩形を通す（#2558）。
+    /// The exclusion rectangle is passed to both the upper limit of the root height and the
+    /// position (#2558).
     ///
-    /// 片方だけでも `None` に戻ると、layout のテストもドライブバーのテストも緑のまま重なりが
-    /// 戻る——`place_root` 側なら反転したポップアップが島に重なり、`root_max_height` 側なら
-    /// 高いメニューがクランプで島を覆う。配線は HWND 無しでは通せないので書き方の側で見る。
+    /// If either goes back to `None`, the overlap returns while both the layout tests and the
+    /// drive bar tests stay green — on the `place_root` side the flipped popup overlaps the
+    /// island, and on the `root_max_height` side a tall menu covers the island through the clamp.
+    /// The wiring cannot be exercised without an HWND, so it is checked on the side of how it is
+    /// written.
     #[test]
     fn run_passes_the_exclude_rect_to_both_height_and_position() {
         let src = crate::source_of!("session.rs");
         let body = src
             .split("pub(crate) unsafe fn run(")
             .nth(1)
-            .expect("`run` が見つからない。走査が壊れている");
+            .expect("`run` not found. The scan is broken");
         let end = body
             .find("\n}\n")
-            .expect("`run` の終わりが見つからない。走査が壊れている");
+            .expect("the end of `run` not found. The scan is broken");
         let code: String = body[..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -967,20 +1000,21 @@ mod tests {
         assert!(
             code.contains("layout::root_max_height(work, exclude)")
                 && code.contains("layout::place_root(anchor, (width, height), work, exclude)"),
-            "`run` が除外矩形を高さの上限と位置の両方へ渡していない（#2558）:\n{code}"
+            "`run` does not pass the exclusion rectangle to both the height limit and the position (#2558):\n{code}"
         );
     }
 
-    /// ポップアップの外での離しは閉じない（#2556）。
+    /// A release outside the popup does not close it (#2556).
     ///
-    /// ドライブバーは押下でドロップダウンを開くので、開いた押下の離しはポップアップの外（バーの
-    /// 上）で起きる。ここで `cancel` へ倒すと開いた直後に消える——実機の main で、離した 12ms 後に
-    /// 消えるのを測った。
+    /// The drive bar opens its dropdown on a press, so the release of the opening press happens
+    /// outside the popup (over the bar). If this fell to `cancel`, it would vanish right after
+    /// opening — we measured on the real machine's main that it vanished 12ms after the release.
     ///
-    /// `release_target(None)` の表明は型からほぼ自明で、退行を止めるのは後半の走査。判定
-    /// （`release_target`）だけでなく、離しの処理が**閉じる経路を持たないこと**を縛る。
-    /// モーダルループは HWND 無しでは回せないので、#1410 と同じく書き方の側で見る（コメントは
-    /// 落とす）。
+    /// The assertion on `release_target(None)` is almost self-evident from the type, and what
+    /// stops a regression is the scan in the second half. It pins not only the decision
+    /// (`release_target`) but that the release handling **has no route that closes**. The modal
+    /// loop cannot be run without an HWND, so, as in #1410, it is checked on the side of how it is
+    /// written (comments are dropped).
     #[test]
     fn release_outside_the_popup_does_nothing() {
         assert_eq!(release_target(None), None);
@@ -989,24 +1023,25 @@ mod tests {
         let body = src
             .split("unsafe fn on_button_up(")
             .nth(1)
-            .expect("`on_button_up` が見つからない。走査が壊れている");
+            .expect("`on_button_up` not found. The scan is broken");
         let end = body
             .find("\n    }\n")
-            .expect("`on_button_up` の終わりが見つからない。走査が壊れている");
+            .expect("the end of `on_button_up` not found. The scan is broken");
         let code: String = body[..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect();
         assert!(
             code.contains("release_target("),
-            "`on_button_up` が `release_target` を通していない（#2556）:\n{code}"
+            "`on_button_up` does not go through `release_target` (#2556):\n{code}"
         );
         assert!(
             !code.contains("cancel(") && !code.contains("finished"),
-            "`on_button_up` に閉じる経路がある。押下で開くドロップダウンが離した直後に閉じる（#2556）:\n{code}"
+            "`on_button_up` has a route that closes. A dropdown opened by a press closes right after the release (#2556):\n{code}"
         );
-        // 綴りの禁止だけだと、閉じる処理を別名のヘルパーへ包めば素通りする。呼んでよいのは
-        // 位置の判定と、項目の実行（`activate`。項目の上でしか呼ばれない）だけに限る。
+        // Forbidding only the spelling lets it slip through if the closing is wrapped in a helper
+        // under another name. The only calls allowed are the position decision and the execution
+        // of an item (`activate`; it is called only over an item).
         const ALLOWED: [&str; 3] = ["level_at", "hit", "activate"];
         for call in code.split("self.").skip(1) {
             let name: String = call
@@ -1015,14 +1050,15 @@ mod tests {
                 .collect();
             assert!(
                 ALLOWED.contains(&name.as_str()),
-                "`on_button_up` が `self.{name}` を呼んでいる。離しで閉じる経路になりうる（#2556）。\
-                 呼んでよいのは {ALLOWED:?} だけ:\n{code}"
+                "`on_button_up` calls `self.{name}`. It could become a route that closes on release \
+                 (#2556). Only {ALLOWED:?} may be called:\n{code}"
             );
         }
     }
 
-    /// 項目の上での離しはその項目を実行し（押したまま移って離すドラッグ選択もこれ）、項目で
-    /// ない場所（パディング・スクロール矢印）での離しは何もしない。
+    /// A release over an item executes that item (a drag selection that moves while pressed and
+    /// then releases is this too), and a release over a place that is not an item (padding, scroll
+    /// arrows) does nothing.
     #[test]
     fn release_activates_only_over_an_item() {
         assert_eq!(release_target(Some((1, Hit::Item(3)))), Some((1, 3)));
@@ -1031,17 +1067,19 @@ mod tests {
         assert_eq!(release_target(Some((0, Hit::ScrollDown))), None);
     }
 
-    /// `on_key` が使わなかったキーが `TranslateMessage` を通ること（#1410）。
+    /// Keys that `on_key` did not use pass through `TranslateMessage` (#1410).
     ///
-    /// **`WM_CHAR` を作るのは `TranslateMessage` だけ**なので、ここが抜けると下の `WM_CHAR`
-    /// アーム——アクセラレータ（[`on_char`] → [`layout::find_by_mnemonic`]）——は実行時に
-    /// 一度も呼ばれない。#1410 の実機検証で見つかるまで、[popup_menu.md] の入力表に載って
-    /// いるのに文字キーは 1 度も効いていなかった（↑↓ + Enter は `on_key` の中で完結するので
-    /// 露見しなかったし、`find_by_mnemonic` には単体テストが 3 本あった）。
+    /// **Only `TranslateMessage` produces `WM_CHAR`**, so if this is missing, the `WM_CHAR` arm
+    /// below — the accelerator ([`on_char`] → [`layout::find_by_mnemonic`]) — is never called at
+    /// run time. Until it was found in the real-machine verification of #1410, the character keys
+    /// had never worked even once, though they are listed in the input table of [popup_menu.md]
+    /// (↑↓ + Enter complete inside `on_key`, so this did not surface, and `find_by_mnemonic` had
+    /// three unit tests).
     ///
-    /// モーダルループは HWND 無しでは回せないので、**書き方の側で縛る**
-    /// （`tests/popup_state_borrow_test.rs` / `tests/dialog_tabstop_test.rs` と同じ形）。
-    /// コメントは落として見る——文言だけで通ると、実装を消しても緑のままになる。
+    /// The modal loop cannot be run without an HWND, so it is **pinned on the side of how it is
+    /// written** (the same form as `tests/popup_state_borrow_test.rs` /
+    /// `tests/dialog_tabstop_test.rs`). Comments are dropped when looking — if it passed on the
+    /// wording alone, it would stay green even with the implementation removed.
     ///
     /// [`on_char`]: Session::on_char
     /// [popup_menu.md]: ../../../../docs/dev/specs/ui/popup_menu.md
@@ -1052,10 +1090,10 @@ mod tests {
         let arm = src
             .split("WM_KEYDOWN | WM_SYSKEYDOWN =>")
             .nth(1)
-            .expect("`WM_KEYDOWN` のアームが見つからない。走査が壊れている");
+            .expect("the `WM_KEYDOWN` arm not found. The scan is broken");
         let end = arm
             .find("WM_CHAR =>")
-            .expect("`WM_CHAR` のアームが後ろに無い。走査が壊れている");
+            .expect("no `WM_CHAR` arm after it. The scan is broken");
         let code: String = arm[..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -1063,12 +1101,12 @@ mod tests {
 
         assert!(
             code.contains("if !self.on_key("),
-            "`WM_KEYDOWN` のアームが `on_key` の戻り値を見ていない（#1410）:
+            "the `WM_KEYDOWN` arm does not look at the return value of `on_key` (#1410):
 {code}"
         );
         assert!(
             code.contains("TranslateMessage("),
-            "`WM_KEYDOWN` のアームが `TranslateMessage` を呼んでいない。`WM_CHAR` が作られず、             ポップアップのアクセラレータ（文字キー）が一切効かなくなる（#1410）:
+            "the `WM_KEYDOWN` arm does not call `TranslateMessage`. `WM_CHAR` is not produced,             and the popup's accelerators (character keys) stop working entirely (#1410):
 {code}"
         );
     }

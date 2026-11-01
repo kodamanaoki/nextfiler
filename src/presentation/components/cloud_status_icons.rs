@@ -21,18 +21,20 @@ const RES_DROPBOX: u16 = 111;
 const RES_BOX: u16 = 112;
 const RES_PCLOUD: u16 = 118;
 
-/// 管理するクラウドサービス数（= ステータスバーに並ぶアイコン数）。
-/// 配列サイズ・描画ループ・必要幅算出の基準とする単一の真実。
+/// Number of cloud services managed (= number of icons lined up in the status bar).
+/// The single source of truth for the array sizes, the drawing loop and the required-width
+/// calculation.
 const ICON_COUNT: usize = 6;
 
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
 const ICON_MARGIN_RIGHT: i32 = 5;
-/// アイコン群の左側に確保する余白（隣接パートとの間隔）。
+/// Margin reserved on the left of the icon group (the gap to the adjacent part).
 const ICON_MARGIN_LEFT: i32 = 10;
 
-/// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
-/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox, [4]=Box, [5]=pCloud の順で管理する。
+/// Cloud service connection-state icons shown at the right end of the status bar.
+/// They are managed in the order [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox,
+/// [4]=Box, [5]=pCloud.
 pub struct CloudStatusIcons {
     status_bar: HWND,
     icons: [Option<HICON>; ICON_COUNT],
@@ -44,10 +46,11 @@ pub struct CloudStatusIcons {
 }
 
 impl CloudStatusIcons {
-    /// 接続アイコンを並べるのに必要な幅（px）。左余白を含む。
-    /// レイアウト側がステータスバー右端のアイコン領域を確保する際に参照する。
-    /// `update_state` の配置ロジック（アイコンサイズのみ DPI スケール、ギャップと
-    /// マージンは非スケール）と一致させ、アイコン数（`ICON_COUNT`）が変わっても追従する。
+    /// The width (px) needed to line up the connection icons, including the left margin.
+    /// The layout side refers to it when it reserves the icon area at the right end of the status
+    /// bar. It matches the placement logic of `update_state` (only the icon size is DPI-scaled;
+    /// the gap and the margins are not) and follows along when the number of icons
+    /// (`ICON_COUNT`) changes.
     pub fn required_width_px(dpi: u32) -> i32 {
         ICON_MARGIN_LEFT
             + ICON_COUNT as i32 * icon_size_px(dpi)
@@ -81,7 +84,8 @@ impl CloudStatusIcons {
         self.icons = load_icons(self.icon_size as u32);
     }
 
-    /// 接続状態に応じてアイコン位置・ツールチップを更新し再描画をトリガーする。
+    /// Updates the icon positions and tooltips according to the connection state and triggers a
+    /// redraw.
     pub fn update_state(&mut self, services: &WindowServices) {
         let connected = [
             is_connected(
@@ -113,8 +117,9 @@ impl CloudStatusIcons {
             return;
         }
 
-        // アイコン位置を右から左に計算（GD=右端, ODP=中, M365=左）
-        // SB_GETRECT はサイズグリップ幅を除いた right を返すのでそのまま使う。
+        // Compute the icon positions from right to left (GD = right end, ODP = middle,
+        // M365 = left).
+        // SB_GETRECT returns `right` without the size-grip width, so use it as is.
         let mut x = part_rect.right - ICON_MARGIN_RIGHT;
         let part_h = part_rect.bottom - part_rect.top;
         let y = part_rect.top + (part_h - self.icon_size).max(0) / 2;
@@ -142,7 +147,7 @@ impl CloudStatusIcons {
         }
     }
 
-    /// WM_DRAWITEM ハンドラーから呼ぶ。
+    /// Called from the WM_DRAWITEM handler.
     ///
     /// # Safety
     ///
@@ -278,7 +283,7 @@ unsafe fn create_tooltip(parent: HWND, target: HWND) -> Option<HWND> {
         .ok()?
     };
 
-    // ツール 4 個を事前登録（テキストは update_tooltips で更新）
+    // Pre-register 4 tools (the text is updated in update_tooltips)
     let empty: Vec<u16> = vec![0u16];
     for i in 0usize..ICON_COUNT {
         let ti = TTTOOLINFOW {
@@ -320,7 +325,8 @@ fn icon_size_px(dpi: u32) -> i32 {
 }
 
 fn load_icons(size: u32) -> [Option<HICON>; ICON_COUNT] {
-    // クラウドのブランドロゴは多色なので、恒久的に `None`（単色化しない, #1771）。
+    // Cloud brand logos are multicolor, so this is permanently `None` (no monochrome conversion,
+    // #1771).
     [
         ImageLoader::load_svg_as_hicon(RES_M365, size, size, None).ok(),
         ImageLoader::load_svg_as_hicon(RES_ODP, size, size, None).ok(),
@@ -359,7 +365,7 @@ fn build_tooltip_text(
     .unwrap_or_else(connected_anonymous)
 }
 
-// 未使用の型を抑制
+// Suppress the unused-type warning
 #[allow(dead_code)]
 const _: DI_FLAGS = DI_FLAGS(0);
 #[allow(dead_code)]
