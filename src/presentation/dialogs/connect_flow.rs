@@ -1,15 +1,18 @@
-//! 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile / MEGA）の接続確立フロー。
+//! The connection establishment flow of the connection file systems (SFTP / FTP / WebDAV / S3 /
+//! Seafile / MEGA).
 //!
-//! 「接続ダイアログを出す → TOFU を確認する → 資格情報を事前検証する → 永続化して FS を
-//! 生成する」までを担い、**ナビゲーションはしない**。接続先は [`ConnectOutcome`] として返し、
-//! どこを開くか（開くかどうか）は呼び出し側が決める。
+//! It covers "show the connection dialog → confirm TOFU → pre-verify the credentials → persist
+//! and create the FS", and **does not navigate**. The destination is returned as a
+//! [`ConnectOutcome`], and where to open it (or whether to open it at all) is up to the caller.
 //!
-//! 呼び出し側は 2 つある（#1329）:
+//! There are two callers (#1329):
 //!
-//! - メニュー／コマンド（`sftp-connect` 等）→ 返った [`VirtualPath`] へ移動する
-//! - 接続管理ダイアログの「新規」「編集」→ モーダルの中から呼ぶため `WindowState` を触れない
+//! - A menu / command (`sftp-connect`, …) → moves to the returned [`VirtualPath`]
+//! - "New" and "Edit" of the connection management dialog → they call it from inside a modal
+//!   loop, so they cannot touch `WindowState`
 //!
-//! そのため本モジュールは `WindowState` に依存せず、接続ホルダーと HWND / HFONT だけを取る。
+//! For that reason this module does not depend on `WindowState`; it takes only the connection
+//! holders and an HWND / HFONT.
 
 use std::sync::Arc;
 
@@ -38,28 +41,28 @@ use crate::presentation::dialogs::seafile_connect_dialog::{
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
 
-/// 接続確立フローが扱うプロトコル。
+/// The protocol handled by the connection establishment flow.
 ///
-/// スキーム文字列ではなく enum にするのは、`ftp` / `ftps` のように 1 つの接続ダイアログが
-/// 2 スキームを受け持つため（TLS の有無はダイアログ内のチェックボックス）。
+/// It is an enum rather than a scheme string because one connection dialog handles two schemes,
+/// as with `ftp` / `ftps` (whether TLS is used is a check box in the dialog).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionKind {
     Sftp,
-    /// `ftp://` と `ftps://` の両方。
+    /// Both `ftp://` and `ftps://`.
     Ftp,
-    /// `webdav://` と `davs://` の両方。
+    /// Both `webdav://` and `davs://`.
     WebDav,
-    /// `s3://` と `s3http://` の両方。
+    /// Both `s3://` and `s3http://`.
     S3,
-    /// `seafile://` と `seafilehttp://` の両方。
+    /// Both `seafile://` and `seafilehttp://`.
     Seafile,
-    /// `mega://`。
+    /// `mega://`.
     Mega,
 }
 
 impl ConnectionKind {
-    /// 保存済みプロファイルのスキームから、編集で開くべき接続ダイアログを決める。
-    /// 接続型 FS 以外のスキーム（`smb` など）は `None`。
+    /// Decides from the scheme of a saved profile which connection dialog to open for editing.
+    /// A scheme that is not a connection file system (such as `smb`) gives `None`.
     pub fn from_scheme(scheme: &str) -> Option<Self> {
         match scheme.to_ascii_lowercase().as_str() {
             "sftp" => Some(Self::Sftp),
@@ -73,23 +76,24 @@ impl ConnectionKind {
     }
 }
 
-/// 接続確立の結果。
+/// The result of establishing a connection.
 pub struct ConnectOutcome {
-    /// 接続先のルート（呼び出し側がここへ移動する）。
+    /// The root of the destination (the caller navigates here).
     pub vpath: VirtualPath,
-    /// 実際に永続化されたエンドポイントプロファイル。
+    /// The endpoint profile that was actually persisted.
     ///
-    /// 編集で接続先そのものが変わったかの判定
-    /// （[`ConnectionManagerService::forget_replaced`](crate::application::connection_manager_service::ConnectionManagerService::forget_replaced)）
-    /// に使う。identity の規則は各ホルダーの `endpoint_profile` が単一ソース。
+    /// Used to decide whether an edit changed the destination itself
+    /// ([`ConnectionManagerService::forget_replaced`](crate::application::connection_manager_service::ConnectionManagerService::forget_replaced)).
+    /// The rule for identity has a single source: the `endpoint_profile` of each holder.
     pub profile: ConnectionProfile,
 }
 
-/// 表示中のパスが指す接続のエンドポイントプロファイルを返す。接続型 FS 以外は `None`。
+/// Returns the endpoint profile of the connection that the displayed path points to. `None` for
+/// anything but a connection file system.
 ///
-/// 「このペインは削除された接続の上にいるか」を判定するために使う（#1329）。identity の
-/// 組み立ては各ホルダーの `endpoint_profile` に委ね、ここでは**規則を書き写さない**
-/// （書き写すと S3 のようにアクセスキー ID まで含む identity でずれる）。
+/// Used to decide "is this pane on a connection that was deleted" (#1329). Building the identity
+/// is left to the `endpoint_profile` of each holder, and the **rule is not copied here** (copying
+/// it drifts for an identity that includes even the access key ID, as in S3).
 pub fn endpoint_profile_of(vpath: &VirtualPath) -> Option<ConnectionProfile> {
     match vpath {
         VirtualPath::Sftp {
@@ -140,8 +144,9 @@ pub fn endpoint_profile_of(vpath: &VirtualPath) -> Option<ConnectionProfile> {
     }
 }
 
-/// 全プロトコルの接続ホルダー束。接続管理ダイアログが `Rc` の状態として保持できるよう
-/// `Arc` を持ち、`clone` は参照カウントの増加だけで済む。
+/// The bundle of connection holders for all protocols. It holds `Arc`s so that the connection
+/// management dialog can keep it as `Rc` state, and a `clone` costs only a reference count
+/// increment.
 #[derive(Clone)]
 pub struct ConnectionHolders {
     pub sftp: Arc<SftpConnections>,
@@ -152,16 +157,16 @@ pub struct ConnectionHolders {
     pub mega: Arc<MegaConnections>,
 }
 
-/// 保存済みプロファイルから接続ダイアログの初期値を取り出す。
+/// Extracts the initial values of a connection dialog from a saved profile.
 ///
-/// **プロファイルに保存されている項目しか埋められない。** 接続の identity に含めない値
-/// （WebDAV の開始パス、S3 の開始バケット）はそもそも保存されていないので、編集でも空のまま
-/// 各ダイアログの既定値になる。
+/// **Only the items stored in the profile can be filled in.** Values that are not part of the
+/// connection identity (the start path of WebDAV, the start bucket of S3) are not stored in the
+/// first place, so even when editing they stay empty and take the default of each dialog.
 struct Prefill<'a> {
     host: Option<&'a str>,
     port: Option<u16>,
     user: Option<&'a str>,
-    /// TLS を使うスキーム（`ftps` / `davs` / `s3`）なら `Some(true)`。
+    /// `Some(true)` for a scheme that uses TLS (`ftps` / `davs` / `s3`).
     secure: Option<bool>,
 }
 
@@ -192,10 +197,11 @@ impl<'a> Prefill<'a> {
 pub struct ConnectFlow;
 
 impl ConnectFlow {
-    /// プロトコルを指定して接続フローを実行する。
+    /// Runs the connection flow for the given protocol.
     ///
-    /// `previous` を渡すと編集（保存済みの値を初期値に入れる）、`None` なら新規接続。
-    /// 取り消し・失敗時は `None`（失敗はフローの中でメッセージボックスに出す）。
+    /// Passing `previous` means editing (the saved values go in as initial values); `None` means a
+    /// new connection. On cancel or failure it returns `None` (a failure is shown in a message box
+    /// inside the flow).
     pub fn connect(
         parent: HWND,
         h_font: HFONT,
@@ -258,7 +264,8 @@ impl ConnectFlow {
         }
     }
 
-    /// SFTP: 接続ダイアログ → ホスト鍵 TOFU → 資格情報の事前検証 → 永続化＋FS 生成。
+    /// SFTP: connection dialog → host key TOFU → pre-verify the credentials → persist + create
+    /// the FS.
     pub fn connect_sftp(
         parent: HWND,
         h_font: HFONT,
@@ -281,7 +288,8 @@ impl ConnectFlow {
             );
         };
 
-        // ホスト鍵 TOFU: 認証前に鍵を取得し、未知／不一致なら受理を確認する。
+        // Host key TOFU: obtain the key before authentication and, if it is unknown or does not
+        // match, ask whether to accept it.
         match connections.probe_host_key(&result.host, result.port) {
             Ok(captured) => {
                 let accept = match &captured.status {
@@ -317,8 +325,9 @@ impl ConnectFlow {
                         connections.trust_host_key(&result.host, result.port, &captured.fingerprint)
                 {
                     log::error!("Failed to record SFTP host key: {}", e);
-                    // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
-                    // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                    // Even if it cannot be saved, trust it for this session only and continue
+                    // connecting (#2876). Trust it before the notification's modal loop (so that
+                    // a reconnect in the meantime is not dropped by Strict).
                     connections.known_hosts().trust_for_session(
                         &result.host,
                         result.port,
@@ -339,9 +348,10 @@ impl ConnectFlow {
             }
         }
 
-        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤った資格情報のまま register すると、
-        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
-        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
+        // Pre-verify the credentials (actually go through connection and authentication). If wrong
+        // credentials were registered as they are, the lazily connecting FS would fail only in the
+        // first background listing, by which time they may already be saved with DPAPI and cached.
+        // Check first here and, on failure, show the error and avoid saving and caching.
         if let Err(e) =
             connections.probe_auth(&result.host, result.port, &result.user, &result.credential)
         {
@@ -349,7 +359,8 @@ impl ConnectFlow {
             return None;
         }
 
-        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
+        // Persist the credentials, then create and cache the FS (the real connection is deferred
+        // until the first listing).
         if let Err(e) = connections.register(
             &result.host,
             result.port,
@@ -376,8 +387,8 @@ impl ConnectFlow {
         })
     }
 
-    /// FTP / FTPS: 接続ダイアログ →（FTPS なら証明書 TOFU）→ 資格情報の事前検証
-    /// → 永続化＋FS 生成。
+    /// FTP / FTPS: connection dialog → (for FTPS, certificate TOFU) → pre-verify the credentials
+    /// → persist + create the FS.
     pub fn connect_ftp(
         parent: HWND,
         h_font: HFONT,
@@ -407,7 +418,8 @@ impl ConnectFlow {
             );
         };
 
-        // FTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        // Certificate TOFU for FTPS only: obtain the certificate before authentication and, if it
+        // is unknown or does not match, ask whether to accept it.
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
@@ -444,8 +456,9 @@ impl ConnectFlow {
                             connections.trust_cert(&result.host, result.port, &captured.fingerprint)
                     {
                         log::error!("Failed to record FTPS certificate: {}", e);
-                        // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
-                        // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                        // Even if it cannot be saved, trust it for this session only and continue
+                        // connecting (#2876). Trust it before the notification's modal loop (so
+                        // that a reconnect in the meantime is not dropped by Strict).
                         connections.trusted_certs().trust_for_session(
                             &result.host,
                             result.port,
@@ -467,7 +480,8 @@ impl ConnectFlow {
             }
         }
 
-        // 資格情報を事前検証する（SFTP と同じ判断。誤資格情報の保存・キャッシュを避ける）。
+        // Pre-verify the credentials (the same decision as SFTP: avoid saving and caching wrong
+        // credentials).
         if let Err(e) = connections.probe_auth(
             &result.host,
             result.port,
@@ -508,8 +522,8 @@ impl ConnectFlow {
         })
     }
 
-    /// WebDAV: 接続ダイアログ →（HTTPS なら証明書 TOFU）→ 資格情報と開始パスの事前検証
-    /// → 永続化＋FS 生成。
+    /// WebDAV: connection dialog → (for HTTPS, certificate TOFU) → pre-verify the credentials and
+    /// the start path → persist + create the FS.
     #[allow(clippy::too_many_arguments)]
     pub fn connect_webdav(
         parent: HWND,
@@ -542,7 +556,8 @@ impl ConnectFlow {
             );
         };
 
-        // HTTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        // Certificate TOFU for HTTPS only: obtain the certificate before authentication and, if it
+        // is unknown or does not match, ask whether to accept it.
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
@@ -579,8 +594,9 @@ impl ConnectFlow {
                             connections.trust_cert(&result.host, result.port, &captured.fingerprint)
                     {
                         log::error!("Failed to record WebDAV certificate: {}", e);
-                        // 保存できなくても、このセッションだけは信頼して接続を続ける（#2876）。
-                        // 通知のモーダルより先に信頼しておく（その間の再接続を Strict で落とさない）。
+                        // Even if it cannot be saved, trust it for this session only and continue
+                        // connecting (#2876). Trust it before the notification's modal loop (so
+                        // that a reconnect in the meantime is not dropped by Strict).
                         connections.trusted_certs().trust_for_session(
                             &result.host,
                             result.port,
@@ -602,7 +618,7 @@ impl ConnectFlow {
             }
         }
 
-        // 資格情報と開始パスを事前検証する（実際に PROPFIND まで通す）。
+        // Pre-verify the credentials and the start path (actually go through to PROPFIND).
         if let Err(e) = connections.probe_auth(
             &result.host,
             result.port,
@@ -643,14 +659,16 @@ impl ConnectFlow {
         })
     }
 
-    /// S3 / S3 互換: 接続ダイアログ → 資格情報の事前検証 → 永続化＋FS 生成。
+    /// S3 / S3-compatible: connection dialog → pre-verify the credentials → persist + create the
+    /// FS.
     ///
-    /// WebDAV との違いは 2 点:
+    /// There are two differences from WebDAV:
     ///
-    /// - **証明書 TOFU が無い。** 対象が公的 CA の証明書を持つサービス（AWS / Wasabi / R2）
-    ///   なので通常の検証に委ね、自己署名の開発サーバーは平文 `s3http://` を使う。
-    /// - **アクセスキー ID を [`VirtualPath`] に載せる。** 同じエンドポイントを複数アカウントで
-    ///   使い分けられるようにするため（接続の identity の一部）。
+    /// - **There is no certificate TOFU.** The targets are services whose certificates come from
+    ///   a public CA (AWS / Wasabi / R2), so verification is left to the normal check, and a
+    ///   self-signed development server uses plain `s3http://`.
+    /// - **The access key ID is carried in the [`VirtualPath`].** So that the same endpoint can
+    ///   be used with several accounts (part of the connection identity).
     #[allow(clippy::too_many_arguments)]
     pub fn connect_s3(
         parent: HWND,
@@ -683,9 +701,10 @@ impl ConnectFlow {
             );
         };
 
-        // 開始パスにバケットが含まれるならそれを渡す。**`ListBuckets` に固定すると
-        // `s3:ListAllMyBuckets` を持たない最小権限キー（特定バケットだけに権限を与えた
-        // 通常の構成）が登録すらできない** — あれは別のアクションだから。
+        // If the start path contains a bucket, pass it. **Pinning to `ListBuckets` would make it
+        // impossible even to register a least-privilege key without `s3:ListAllMyBuckets` (the
+        // ordinary configuration that grants permissions only on a specific bucket)** — because
+        // that is a different action.
         let probe_bucket = probe_bucket_from_path(&result.path);
         if let Err(e) = connections.probe_auth(
             &result.host,
@@ -698,9 +717,10 @@ impl ConnectFlow {
             return None;
         }
 
-        // S3 は identity にアクセスキー ID を含む。`register` は**資格情報から**それを取るので、
-        // 戻り値のプロファイルも同じ導出にする（ダイアログの `access_key_id` フィールドから
-        // 作ると、両者がずれたときに編集の後始末が別の接続を消しにいく）。
+        // The identity of S3 includes the access key ID. `register` takes it **from the
+        // credentials**, so the returned profile is derived the same way (if it were built from
+        // the dialog's `access_key_id` field, then when the two drift apart the cleanup after an
+        // edit would go and delete a different connection).
         let access_key_id = result.credential.username().unwrap_or_default().to_string();
 
         if let Err(e) = connections.register(
@@ -731,17 +751,21 @@ impl ConnectFlow {
         })
     }
 
-    /// Seafile: 接続ダイアログ → パスワードを API トークンへ引き換え → 永続化＋FS 生成。
+    /// Seafile: connection dialog → exchange the password for an API token → persist + create the
+    /// FS.
     ///
-    /// S3 との違い:
+    /// Differences from S3:
     ///
-    /// - **保存するのはトークンだけ。** パスワードは `login` に渡すだけで、`register` にも
-    ///   どこにも渡さない（2 段階認証ではパスワードを再利用できず、トークンで足りるため）。
-    /// - **ログインの拒否・2 段階認証コードの要求ではダイアログを開き直す。** 入力値（ホスト・
-    ///   ポート・ユーザー・HTTPS）は保つ。コード要求のときは**パスワードも戻して**コード欄から
-    ///   続けられるようにする。拒否のときはパスワードを空に戻す。キャンセルで抜ける。
-    ///   それ以外の失敗（接続不能など）はメッセージを出して `None`（S3 と同じ）。
-    /// - ログインが成功した時点でトークンの有効性は確かめられているので、`probe_auth` は呼ばない。
+    /// - **Only the token is saved.** The password is merely passed to `login` and is not passed
+    ///   to `register` or anywhere else (with two-factor authentication the password cannot be
+    ///   reused, and the token is enough).
+    /// - **A sign-in rejection or a request for a two-factor authentication code reopens the
+    ///   dialog.** The input values (host, port, user, HTTPS) are kept. On a code request the
+    ///   **password is also restored** so that the user can continue from the code field. On a
+    ///   rejection the password is cleared. Cancel leaves the flow. Any other failure (such as
+    ///   being unable to connect) shows a message and gives `None` (the same as S3).
+    /// - When the sign-in succeeds the token is already known to be valid, so `probe_auth` is not
+    ///   called.
     pub fn connect_seafile(
         parent: HWND,
         h_font: HFONT,
@@ -762,7 +786,7 @@ impl ConnectFlow {
             );
         };
 
-        // 開き直しのたびに更新する入力値。
+        // The input values, updated each time the dialog is reopened.
         let mut inputs = SeafileReopenInputs {
             host: initial_host.map(str::to_string),
             port: initial_port,
@@ -810,7 +834,8 @@ impl ConnectFlow {
             }
         };
 
-        // 識別子は `endpoint_profile` が単一ソース。パスワードはここから先へ持ち込まない。
+        // The identifier has a single source: `endpoint_profile`. The password is not carried
+        // past this point.
         let profile = crate::infrastructure::seafile_filesystem::endpoint_profile(
             &result.host,
             result.port,
@@ -841,11 +866,12 @@ impl ConnectFlow {
         })
     }
 
-    /// MEGA: 接続ダイアログ → パスワードをセッションへ引き換え → 永続化＋FS 生成。
+    /// MEGA: connection dialog → exchange the password for a session → persist + create the FS.
     ///
-    /// Seafile と同じ形（パスワードは `login` に渡すだけで保存しない・拒否と 2 段階認証コードの
-    /// 要求ではダイアログを開き直す・それ以外の失敗はメッセージを出して `None`）。接続先は
-    /// `mega.nz` 固定なのでサーバーの入力は無く、開く場所は常に Cloud Drive のルート（`/`）。
+    /// The same shape as Seafile (the password is merely passed to `login` and not saved; a
+    /// rejection or a request for a two-factor authentication code reopens the dialog; any other
+    /// failure shows a message and gives `None`). The destination is fixed to `mega.nz`, so there
+    /// is no server input, and the place to open is always the root of the Cloud Drive (`/`).
     pub fn connect_mega(
         parent: HWND,
         h_font: HFONT,
@@ -889,9 +915,10 @@ impl ConnectFlow {
                     );
                     inputs.password = Some(result.password);
                 }
-                // `MegaConnections::login` が `AuthenticationError` を返すのはサーバーがログインを
-                // 拒否したときだけ。中身は英語の固定文なので、翻訳した文言で知らせる（実機検証で
-                // 日本語の画面に英文がそのまま出ていた）。
+                // `MegaConnections::login` returns `AuthenticationError` only when the server
+                // rejects the sign-in. Its content is a fixed English sentence, so the user is told
+                // with the translated wording (in-app verification showed the English sentence as
+                // it was on the Japanese screen).
                 Err(AppError::AuthenticationError(_)) => {
                     DialogHelper::show_error_message(
                         parent,
@@ -906,7 +933,8 @@ impl ConnectFlow {
             }
         };
 
-        // 識別子は `endpoint_profile` が単一ソース。パスワードはここから先へ持ち込まない。
+        // The identifier has a single source: `endpoint_profile`. The password is not carried
+        // past this point.
         let profile = crate::infrastructure::mega_filesystem::endpoint_profile(&result.user);
         if let Err(e) = connections.register(&profile, credential, result.save_credentials) {
             show_error(&e);
@@ -923,17 +951,19 @@ impl ConnectFlow {
     }
 }
 
-/// MEGA 接続ダイアログを開き直すときに引き継ぐ入力値（[`SeafileReopenInputs`] と同じ規則）。
+/// The input values carried over when the MEGA connection dialog is reopened (the same rule as
+/// [`SeafileReopenInputs`]).
 struct MegaReopenInputs {
     user: Option<String>,
-    /// 2 段階認証コードの要求後だけ `Some`（呼び出し側が代入する）。
+    /// `Some` only after a request for a two-factor authentication code (the caller assigns it).
     password: Option<String>,
-    /// 「資格情報を保存する」。前回の選択を保つ。
+    /// "Save credentials". Keeps the previous choice.
     save: bool,
 }
 
 impl MegaReopenInputs {
-    /// ダイアログの結果を次の表示へ引き継ぐ。パスワードは既定で空へ戻す。
+    /// Carries the result of the dialog over to the next display. The password is cleared by
+    /// default.
     fn carry_over(&mut self, result: &MegaConnectResult) {
         self.user = Some(result.user.clone());
         self.save = result.save_credentials;
@@ -941,21 +971,22 @@ impl MegaReopenInputs {
     }
 }
 
-/// Seafile 接続ダイアログを開き直すときに引き継ぐ入力値。
+/// The input values carried over when the Seafile connection dialog is reopened.
 struct SeafileReopenInputs {
     host: Option<String>,
     port: Option<u16>,
     user: Option<String>,
     secure: Option<bool>,
-    /// 2 段階認証コードの要求後だけ `Some`（呼び出し側が代入する）。
+    /// `Some` only after a request for a two-factor authentication code (the caller assigns it).
     password: Option<String>,
-    /// 「資格情報を保存する」。前回の選択を保つ（既定の「オン」へ戻すと、外した利用者の意思が
-    /// 開き直しのたびに無視される）。
+    /// "Save credentials". Keeps the previous choice (returning it to the default "on" would
+    /// ignore the intent of a user who turned it off, every time the dialog is reopened).
     save: bool,
 }
 
 impl SeafileReopenInputs {
-    /// ダイアログの結果を次の表示へ引き継ぐ。パスワードは既定で空へ戻す。
+    /// Carries the result of the dialog over to the next display. The password is cleared by
+    /// default.
     fn carry_over(&mut self, result: &SeafileConnectResult) {
         self.host = Some(result.host.clone());
         self.port = Some(result.port);
@@ -966,12 +997,13 @@ impl SeafileReopenInputs {
     }
 }
 
-/// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
-/// 取り出す（#407）。ルート（`/`）を指定した場合は `None`。
+/// Extracts, from the start path of the S3 connection dialog (`/bucket/key`), the bucket name
+/// used to verify the credentials (#407). `None` when the root (`/`) is specified.
 ///
-/// バケットが分かるなら `ListBuckets`（別アクション `s3:ListAllMyBuckets` が要る）ではなく
-/// **そのバケットの列挙**で検証する。特定バケットにだけ権限を与えた最小権限キーを
-/// 「資格情報が不正」として弾かないため。
+/// If the bucket is known, verify by **listing that bucket** rather than `ListBuckets` (which
+/// needs the separate action `s3:ListAllMyBuckets`). This is so that a least-privilege key that
+/// grants permissions only on a specific bucket is not rejected as "the credentials are
+/// invalid".
 fn probe_bucket_from_path(path: &str) -> Option<String> {
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
@@ -980,11 +1012,13 @@ fn probe_bucket_from_path(path: &str) -> Option<String> {
     Some(trimmed.split('/').next().unwrap_or(trimmed).to_string())
 }
 
-/// 「未登録のホスト鍵／証明書」の確認文に、信頼記録を読めなかったことの注意を付け足す（#2875）。
+/// Appends to the confirmation text of an "unregistered host key / certificate" a notice that the
+/// trust records could not be read (#2875).
 ///
-/// 記録が読めないと全サーバーが `New` になり、鍵の変更（`Mismatch` の警告）が初回接続の確認に
-/// 化ける。利用者がそれを知らないまま受理すると TOFU の意味が無くなるので、受理を問うこの場で
-/// 伝える。問題が無ければ元の文のまま返す。
+/// If the records cannot be read, every server becomes `New`, and a key change (the `Mismatch`
+/// warning) turns into a first-connection confirmation. If the user accepts it without knowing,
+/// TOFU loses its meaning, so the user is told here, at the point of asking for acceptance. If
+/// there is no problem, the original text is returned as it is.
 fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) -> String {
     let notice = match problem {
         None => return message,
@@ -997,13 +1031,14 @@ fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) 
     format!("{message}\n\n{notice}")
 }
 
-/// 保存できなかった信頼記録の種類（通知の文言を選ぶ）。
+/// The kind of trust record that could not be saved (selects the wording of the notification).
 enum TrustTarget {
     HostKey,
     Certificate,
 }
 
-/// TOFU 受理後の記録が書けなかったことと、このセッションだけの信頼になることの文面（#2876）。
+/// The text saying that the record after accepting TOFU could not be written and that the trust
+/// holds for this session only (#2876).
 fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
     let message = crate::presentation::error_notification::ErrorPresenter::localize(e);
     match target {
@@ -1012,10 +1047,11 @@ fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
     }
 }
 
-/// 記録の保存失敗を利用者へ伝える。モーダルの間は何も保持しない。
+/// Tells the user that saving the record failed. Nothing is held during the modal loop.
 ///
-/// 信頼記録を読めず書き込みを拒否している（`NotWritable`）ときは、確認ダイアログの注意文
-/// （[`with_trust_store_notice`]）で「保存されない」と予告済みなので重ねて出さない。
+/// When the trust records could not be read and writing is refused (`NotWritable`), the notice of
+/// the confirmation dialog ([`with_trust_store_notice`]) has already warned that "it will not be
+/// saved", so this is not shown on top of it.
 fn notify_trust_not_saved(
     parent: HWND,
     title: &str,
@@ -1029,7 +1065,8 @@ fn notify_trust_not_saved(
     DialogHelper::show_error_message(parent, title, &trust_not_saved_message(target, e));
 }
 
-/// 保存失敗を通知するか。`NotWritable` は確認ダイアログで予告済みなので通知しない。
+/// Whether to notify of the save failure. `NotWritable` was already announced in the
+/// confirmation dialog, so it is not notified.
 fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
     !matches!(problem, Some(StoreLoadProblem::NotWritable))
 }
@@ -1038,7 +1075,8 @@ fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
 mod tests {
     use super::*;
 
-    /// 書き込み拒否（NotWritable）は確認ダイアログで予告済みなので、保存失敗の通知を重ねない（#2876）。
+    /// A write refusal (NotWritable) was already announced in the confirmation dialog, so the
+    /// save-failure notification is not shown on top of it (#2876).
     #[test]
     fn trust_not_saved_is_not_notified_again_when_store_is_not_writable() {
         assert!(should_notify_trust_not_saved(None));
@@ -1051,7 +1089,8 @@ mod tests {
         )));
     }
 
-    /// 保存失敗の通知に原因が差し込まれ、ホスト鍵と証明書で別の文言になる（#2876）。
+    /// The cause is inserted into the save-failure notification, and the host key and the
+    /// certificate get different wording (#2876).
     #[test]
     fn trust_not_saved_message_embeds_cause_per_target() {
         crate::tests::i18n::init_i18n();
@@ -1061,15 +1100,18 @@ mod tests {
         assert!(host.contains("disk full"), "{host}");
         assert!(cert.contains("disk full"), "{cert}");
         assert_ne!(host, cert);
-        // 空行を挟んだ 2 段落目（このセッションだけ信頼する旨）まで届いている。
+        // It reaches the second paragraph after the blank line (the note that it is trusted for
+        // this session only).
         assert!(host.contains("disk full\n\n"), "{host:?}");
         assert!(cert.contains("disk full\n\n"), "{cert:?}");
     }
 
-    /// 信頼記録に問題が無ければ確認文は変わらず、退避済みなら注意と保存先が付く（#2875）。
+    /// If there is no problem with the trust records the confirmation text is unchanged, and if
+    /// they were set aside, a notice and the save destination are added (#2875).
     #[test]
     fn trust_store_notice_is_appended_only_when_records_were_unreadable() {
-        // 保存先が文面へ差し込まれることまで見るため、実カタログを読み込む。
+        // Load the real catalog, because the test also checks that the save destination is
+        // inserted into the text.
         crate::tests::i18n::init_i18n();
         assert_eq!(with_trust_store_notice("base".to_string(), None), "base");
 
@@ -1091,7 +1133,8 @@ mod tests {
         assert_ne!(blocked, preserved);
     }
 
-    /// 開き直しで「資格情報を保存する」を外した選択が保たれ、パスワードは空へ戻る。
+    /// On reopening, the choice of unchecking "Save credentials" is kept and the password is
+    /// cleared.
     #[test]
     fn test_seafile_reopen_keeps_save_choice_and_clears_password() {
         let mut inputs = SeafileReopenInputs {
@@ -1112,7 +1155,10 @@ mod tests {
             save_credentials: false,
         };
         inputs.carry_over(&result);
-        assert!(!inputs.save, "外した保存チェックが既定のオンへ戻らない");
+        assert!(
+            !inputs.save,
+            "the unchecked save check does not return to the default on"
+        );
         assert_eq!(inputs.password, None);
         assert_eq!(inputs.host.as_deref(), Some("h.example.com"));
         assert_eq!(inputs.port, Some(8000));
@@ -1120,7 +1166,8 @@ mod tests {
         assert_eq!(inputs.secure, Some(false));
     }
 
-    /// MEGA も同じ規則（#2536）: 外した保存チェックを保ち、パスワードは空へ戻す。
+    /// MEGA follows the same rule (#2536): the unchecked save check is kept and the password is
+    /// cleared.
     #[test]
     fn test_mega_reopen_keeps_save_choice_and_clears_password() {
         let mut inputs = MegaReopenInputs {
@@ -1134,13 +1181,16 @@ mod tests {
             otp: Some("123456".to_string()),
             save_credentials: false,
         });
-        assert!(!inputs.save, "外した保存チェックが既定のオンへ戻らない");
+        assert!(
+            !inputs.save,
+            "the unchecked save check does not return to the default on"
+        );
         assert_eq!(inputs.password, None);
         assert_eq!(inputs.user.as_deref(), Some("a@example.com"));
     }
 
-    /// 保存済みの MEGA プロファイルは MEGA の接続ダイアログで編集する。表示中の `mega://` から
-    /// 引くプロファイルは `endpoint_profile` と同じ identity になる。
+    /// A saved MEGA profile is edited in the MEGA connection dialog. The profile looked up from
+    /// the displayed `mega://` has the same identity as `endpoint_profile`.
     #[test]
     fn test_mega_kind_and_endpoint_profile() {
         assert_eq!(
@@ -1171,7 +1221,7 @@ mod tests {
 
     #[test]
     fn test_kind_from_scheme_covers_every_connection_scheme() {
-        // 1 つの接続ダイアログが 2 スキームを受け持つ組は同じ種別へ落ちる。
+        // The pairs where one connection dialog handles two schemes map to the same kind.
         assert_eq!(
             ConnectionKind::from_scheme("sftp"),
             Some(ConnectionKind::Sftp)
@@ -1205,20 +1255,22 @@ mod tests {
             ConnectionKind::from_scheme("s3http"),
             Some(ConnectionKind::S3)
         );
-        // 大小は問わない。
+        // Case does not matter.
         assert_eq!(
             ConnectionKind::from_scheme("SFTP"),
             Some(ConnectionKind::Sftp)
         );
-        // 接続管理ダイアログの対象外（SMB は専用ダイアログ、クラウドは登録フォルダー）。
+        // Outside the connection management dialog (SMB has its own dialog, the cloud kinds use
+        // bookmarks).
         assert_eq!(ConnectionKind::from_scheme("smb"), None);
         assert_eq!(ConnectionKind::from_scheme("file"), None);
     }
 
     #[test]
     fn test_endpoint_profile_of_matches_the_holder_identity() {
-        // 表示中のパスから作る identity が、接続を登録したときのものと一致すること。
-        // ずれると「削除した接続の上にいるペイン」を見つけられない（または別のペインを巻き込む）。
+        // The identity built from the displayed path must match the one from when the connection
+        // was registered. If they drift apart, "a pane that is on a deleted connection" cannot be
+        // found (or another pane is dragged in).
         let sftp = endpoint_profile_of(&VirtualPath::Sftp {
             host: "h".into(),
             port: 2222,
@@ -1232,7 +1284,8 @@ mod tests {
             ))
         );
 
-        // S3 は identity にアクセスキー ID を含むので、別アカウントは別エンドポイント。
+        // The identity of S3 includes the access key ID, so a different account is a different
+        // endpoint.
         let s3 = endpoint_profile_of(&VirtualPath::S3 {
             host: "h".into(),
             port: 443,
@@ -1252,8 +1305,9 @@ mod tests {
             ))
         );
 
-        // Seafile は identity にログイン名を含む。別アカウント・別スキームは別エンドポイント。
-        // ここが `_ => None` に落ちると、切断後のタブ無効化が黙って効かなくなる。
+        // The identity of Seafile includes the sign-in name. A different account or a different
+        // scheme is a different endpoint. If this falls to `_ => None`, the invalidation of tabs
+        // after a disconnect silently stops working.
         let seafile = endpoint_profile_of(&VirtualPath::Seafile {
             host: "h".into(),
             port: 443,
@@ -1287,7 +1341,7 @@ mod tests {
             )
         ));
 
-        // ftp / ftps は別エンドポイント。
+        // ftp / ftps are different endpoints.
         let ftps = endpoint_profile_of(&VirtualPath::Ftp {
             host: "h".into(),
             port: 21,
@@ -1305,7 +1359,8 @@ mod tests {
 
     #[test]
     fn test_endpoint_profile_of_ignores_non_connection_paths() {
-        // ローカルや疑似ルートは接続ではないので、削除の巻き添えにしない。
+        // Local paths and pseudo roots are not connections, so they must not be swept up in a
+        // deletion.
         assert!(endpoint_profile_of(&VirtualPath::from_string("C:\\tmp")).is_none());
         assert!(endpoint_profile_of(&VirtualPath::from_string("home://")).is_none());
         assert!(endpoint_profile_of(&VirtualPath::from_string(r"\\server\share")).is_none());
@@ -1313,7 +1368,8 @@ mod tests {
 
     #[test]
     fn test_prefill_secure_follows_the_scheme() {
-        // TLS の有無はスキームで決まる。取り違えると編集で平文へ落ちる（FTPS → FTP）。
+        // Whether TLS is used is decided by the scheme. Mixing it up would drop to plain text on
+        // edit (FTPS → FTP).
         assert_eq!(
             Prefill::from_profile(&profile("ftps", "h", 990, None)).secure,
             Some(true)
@@ -1330,7 +1386,7 @@ mod tests {
             Prefill::from_profile(&profile("webdav", "h", 80, None)).secure,
             Some(false)
         );
-        // S3 は**短いほうが HTTPS**（FTP / WebDAV とは逆）。
+        // For S3 the **shorter one is HTTPS** (the opposite of FTP / WebDAV).
         assert_eq!(
             Prefill::from_profile(&profile("s3", "h", 443, None)).secure,
             Some(true)
@@ -1339,7 +1395,7 @@ mod tests {
             Prefill::from_profile(&profile("s3http", "h", 80, None)).secure,
             Some(false)
         );
-        // Seafile も短いほうが HTTPS。
+        // For Seafile too the shorter one is HTTPS.
         assert_eq!(
             Prefill::from_profile(&profile("seafile", "h", 443, None)).secure,
             Some(true)
@@ -1361,7 +1417,8 @@ mod tests {
 
     #[test]
     fn test_prefill_none_leaves_every_field_empty() {
-        // 新規接続では各ダイアログの既定値（既定ポート等）が効くよう、すべて None を渡す。
+        // For a new connection, pass None for everything so that the defaults of each dialog
+        // (the default port, and so on) take effect.
         let prefill = Prefill::none();
         assert!(prefill.host.is_none());
         assert!(prefill.port.is_none());
@@ -1371,7 +1428,8 @@ mod tests {
 
     #[test]
     fn root_has_no_bucket_to_probe() {
-        // ルートから始める接続はバケット一覧の権限が要るので `ListBuckets` で検証する。
+        // A connection that starts at the root needs the permission to list buckets, so it is
+        // verified with `ListBuckets`.
         assert_eq!(probe_bucket_from_path("/"), None);
         assert_eq!(probe_bucket_from_path(""), None);
     }
@@ -1385,7 +1443,7 @@ mod tests {
         assert_eq!(
             probe_bucket_from_path("/my-bucket/photos/2026"),
             Some("my-bucket".to_string()),
-            "キーがあってもバケットは先頭 1 セグメントだけ"
+            "even with a key, the bucket is only the first segment"
         );
     }
 }

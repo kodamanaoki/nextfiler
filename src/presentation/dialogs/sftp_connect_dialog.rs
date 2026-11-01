@@ -1,13 +1,14 @@
-//! SFTP 接続ダイアログ（#539 Phase 2d、#949）。
+//! The SFTP connection dialog (#539 Phase 2d, #949).
 //!
-//! host / port / user と認証方式（パスワード／秘密鍵ファイル／SSH エージェント）を収集する。
-//! `smb_connect_dialog` と同じ `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成。
-//! 認証方式はラジオボタン 3 個で切り替え、対応する入力欄を有効／無効化する（SMB の
-//! `set_cred_fields_enabled` パターンの拡張）。
+//! Collects host / port / user and the authentication method (password / private key file / SSH
+//! agent). It has the same structure as `smb_connect_dialog`: `ControlBuilder` + `DialogHandler`
+//! + `dialog_wnd_proc`. The authentication method is switched with three radio buttons, which
+//! enable / disable the corresponding input fields (an extension of the `set_cred_fields_enabled`
+//! pattern of SMB).
 //!
-//! 方式の選択に COMBOBOX を使わないのは、システム COMBOBOX がダークテーマへ自動追随せず
-//! サブクラス化とテーマ適用が要る（#833）のに対し、`BUTTON` クラスは既存の `WM_CTLCOLORBTN`
-//! 経路にそのまま乗るため。
+//! A COMBOBOX is not used to choose the method because the system COMBOBOX does not follow the
+//! dark theme automatically and needs subclassing and theme application (#833), whereas the
+//! `BUTTON` class rides the existing `WM_CTLCOLORBTN` route as it is.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -34,20 +35,20 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED: チェックされた状態。
+/// BST_CHECKED: the checked state.
 const BST_CHECKED: isize = 1;
-/// BST_UNCHECKED: チェックされていない状態。
+/// BST_UNCHECKED: the unchecked state.
 const BST_UNCHECKED: isize = 0;
 
-/// 認証方式ラジオを構築順（＝上から下の並び順）に並べたもの。生成・選択・読み取りで
-/// 同じ 1 つの表を使う。
+/// The authentication method radios in construction order (= top-to-bottom order). Creation,
+/// selection and reading use this same single table.
 const AUTH_METHODS: [AuthMethod; 3] = [
     AuthMethod::Password,
     AuthMethod::PrivateKey,
     AuthMethod::SshAgent,
 ];
 
-// コントロール ID
+// Control IDs
 const ID_HOST_LABEL: i32 = 101;
 const ID_HOST_EDIT: i32 = 102;
 const ID_PORT_LABEL: i32 = 103;
@@ -63,15 +64,15 @@ const ID_KEY_BROWSE: i32 = 112;
 const ID_PHRASE_LABEL: i32 = 113;
 const ID_PHRASE_EDIT: i32 = 114;
 const ID_SAVE_CREDS: i32 = 115;
-/// 認証方式ラジオ。並び順は [`AUTH_METHODS`] が持ち、選択は 3 個すべてへ `BM_SETCHECK` を
-/// 送って行うため、id の連番性には依存しない。
+/// The authentication method radios. The order is held by [`AUTH_METHODS`], and selection is done
+/// by sending `BM_SETCHECK` to all three, so it does not depend on the ids being consecutive.
 const ID_AUTH_PASSWORD: i32 = 116;
 const ID_AUTH_KEY: i32 = 117;
 const ID_AUTH_AGENT: i32 = 118;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
 const LABEL_WIDTH: i32 = 100;
 const EDIT_X: i32 = 130;
@@ -118,18 +119,19 @@ const ALL_CONTROL_IDS: [i32; 20] = [
     ID_CANCEL_BTN,
 ];
 
-/// SFTP 接続ダイアログの結果。presentation の接続フローがこれを受けて TOFU プローブ・
-/// 資格情報の永続化・FS 解決を行う。
+/// The result of the SFTP connection dialog. The connection flow in the presentation layer
+/// receives it and performs the TOFU probe, the persistence of the credentials and the resolution
+/// of the FS.
 pub struct SftpConnectResult {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// パスワード（`UsernamePassword`）／秘密鍵（`PrivateKey`）／SSH エージェント（`SshAgent`）。
+    /// Password (`UsernamePassword`) / private key (`PrivateKey`) / SSH agent (`SshAgent`).
     pub credential: Credential,
     pub save_credentials: bool,
 }
 
-/// 認証方式（ラジオボタンの選択）。
+/// The authentication method (the radio button selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthMethod {
     Password,
@@ -138,7 +140,7 @@ enum AuthMethod {
 }
 
 impl AuthMethod {
-    /// 対応するラジオボタンのコントロール ID。
+    /// The control ID of the corresponding radio button.
     fn control_id(self) -> i32 {
         match self {
             AuthMethod::Password => ID_AUTH_PASSWORD,
@@ -160,13 +162,14 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // 秘密鍵パスやパスフレーズは表示幅より長くなりうるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because a private key path or a passphrase
+        // can be longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let pass_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
 
-        // host / port / user 行
+        // The host / port / user rows
         let text_edit = |y: i32, label_id: i32, edit_id: i32, label: &str| -> anyhow::Result<()> {
             ControlBuilder::new(window, dpi)
                 .text(label)
@@ -201,8 +204,9 @@ impl DialogState {
             &crate::fl!("sftp-connect-dialog-user"),
         )?;
 
-        // 認証方式のラジオ 3 個。2 個目以降だけが群の続きを宣言し、群は直後に作る
-        // パスワードラベル（STATIC）で閉じる（`ControlBuilder` の既定。#1697）。
+        // The three authentication method radios. Only the second and later ones declare the
+        // continuation of the group, and the group is closed by the password label (STATIC)
+        // created right after (the default of `ControlBuilder`; #1697).
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sftp-connect-dialog-auth-method"))
             .rect(MARGIN_LEFT, AUTH_PASSWORD_Y + 2, LABEL_WIDTH, 20)
@@ -234,7 +238,7 @@ impl DialogState {
                 .text(&text)
                 .rect(EDIT_X, y, EDIT_WIDTH, EDIT_HEIGHT)
                 .id(ctrl_id);
-            // Tab で止まるのは群の先頭だけ。中は矢印キーで移る。
+            // Tab stops only at the head of the group. Within it, arrow keys move.
             let builder = if i == 0 {
                 builder.style(radio_style)
             } else {
@@ -243,7 +247,7 @@ impl DialogState {
             builder.build()?;
         }
 
-        // パスワード行（パスワード認証時に有効）
+        // The password row (enabled with password authentication)
         ControlBuilder::new(window, dpi)
             .style(WS_CHILD | WS_VISIBLE)
             .text(&crate::fl!("sftp-connect-dialog-password"))
@@ -258,7 +262,7 @@ impl DialogState {
             .id(ID_PASS_EDIT)
             .build()?;
 
-        // 秘密鍵ファイル行（label + edit + 参照ボタン）
+        // The private key file row (label + edit + browse button)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sftp-connect-dialog-key-file"))
             .rect(MARGIN_LEFT, KEY_Y + 2, LABEL_WIDTH, 20)
@@ -284,7 +288,7 @@ impl DialogState {
             .id(ID_KEY_BROWSE)
             .build()?;
 
-        // パスフレーズ行（秘密鍵認証時に有効。任意）
+        // The passphrase row (enabled with private key authentication; optional)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sftp-connect-dialog-passphrase"))
             .rect(MARGIN_LEFT, PHRASE_Y + 2, LABEL_WIDTH, 20)
@@ -298,7 +302,7 @@ impl DialogState {
             .id(ID_PHRASE_EDIT)
             .build()?;
 
-        // 「資格情報を保存する」チェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("sftp-connect-dialog-save-credentials"))
@@ -307,7 +311,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続 / キャンセルボタン
+        // The Connect / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -319,7 +323,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -327,16 +332,17 @@ impl DialogState {
             .build()?;
 
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
-        // 初期はパスワード認証。
+        // Initially password authentication.
         Self::select_auth_method(window, AuthMethod::Password);
         Ok(())
     }
 
-    /// 認証方式を選択状態にし、入力欄の有効／無効を追随させる。
+    /// Puts the authentication method in the selected state and makes the enabled / disabled
+    /// state of the input fields follow.
     ///
-    /// `BS_AUTORADIOBUTTON` 自身の排他制御に頼らず、3 個すべてへ `BM_SETCHECK` を送って
-    /// 明示的に 1 つだけを選ぶ（初期選択にも同じ経路を使い、選択状態と表示が食い違わない
-    /// ようにする）。
+    /// Without relying on the exclusion control of `BS_AUTORADIOBUTTON` itself, it sends
+    /// `BM_SETCHECK` to all three and explicitly selects just one (the same route is used for the
+    /// initial selection, so that the selection state and the display do not disagree).
     fn select_auth_method(window: HWND, method: AuthMethod) {
         for candidate in AUTH_METHODS {
             let checked = if candidate == method {
@@ -353,8 +359,9 @@ impl DialogState {
         Self::set_auth_fields_enabled(window, method);
     }
 
-    /// 認証方式に応じて入力欄を有効／無効化する。SSH エージェントは追加入力を持たないため
-    /// パスワード欄・秘密鍵欄の双方が無効になる。
+    /// Enables / disables the input fields according to the authentication method. The SSH agent
+    /// has no additional input, so both the password fields and the private key fields are
+    /// disabled.
     fn set_auth_fields_enabled(window: HWND, method: AuthMethod) {
         let set = |ctrl_id: i32, enabled: bool| unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -372,7 +379,8 @@ impl DialogState {
         set(ID_PHRASE_EDIT, use_key);
     }
 
-    /// 現在選択されている認証方式を読む。どれも選択されていなければパスワード認証とみなす。
+    /// Reads the currently selected authentication method. If none is selected, it is treated as
+    /// password authentication.
     fn current_auth_method(window: HWND) -> AuthMethod {
         if Self::is_checked(window, ID_AUTH_KEY) {
             AuthMethod::PrivateKey
@@ -468,7 +476,7 @@ impl DialogState {
     }
 }
 
-/// ダイアログの各欄の生の入力。
+/// The raw input of each field of the dialog.
 struct SftpConnectInput {
     host: String,
     port: String,
@@ -480,7 +488,7 @@ struct SftpConnectInput {
     save_creds: bool,
 }
 
-/// 入力が足りない・不正な欄（判定の順に並べる）。
+/// A field whose input is missing or invalid (listed in the order of the checks).
 #[derive(Debug, PartialEq, Eq)]
 enum SftpConnectField {
     Host,
@@ -490,22 +498,26 @@ enum SftpConnectField {
     Password,
 }
 
-/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+/// Validates the input and builds the connection result. If a field is empty or invalid, that
+/// field is returned.
 ///
-/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
-/// 残すとホスト鍵 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
-/// 同じ接続先が別エントリになる。鍵ファイルのパスも前後の空白を落とす。参照ボタンが入れる
-/// 通常の絶対パスなら、先頭はドライブ名か `\\` で空白は入らず、末尾の空白は Win32 の正規化で
-/// 落ちるため同じファイルを指す。相対パスの先頭の空白と `\\?\` パスの末尾の空白は名前の一部に
-/// なりうるが、鍵ファイルにその名前を付ける運用は想定しない。
-/// password / passphrase は空白も文字の一部なので落とさない。
+/// host / user take the value with leading and trailing whitespace (including tabs and full-width
+/// spaces) removed (#2510; aligned with SMB in #2506). If it were kept, the whitespace would flow
+/// as it is into the host key TOFU record, the saved credentials, the profile and the
+/// VirtualPath, and the same destination would become a different entry. The path of the key
+/// file also has its leading and trailing whitespace removed. For an ordinary absolute path that
+/// the browse button enters, the start is a drive name or `\\` so no whitespace appears there,
+/// and trailing whitespace is dropped by the Win32 normalization, so it points to the same file.
+/// Leading whitespace of a relative path and trailing whitespace of a `\\?\` path can be part of
+/// a name, but naming a key file that way is not an expected use.
+/// password / passphrase keep their whitespace, because whitespace is part of the characters.
 fn collect_result(input: SftpConnectInput) -> Result<SftpConnectResult, SftpConnectField> {
     let host = input.host.trim();
     if host.is_empty() {
         return Err(SftpConnectField::Host);
     }
 
-    // ポート: 空なら既定 22、非空は u16 として妥当であること。
+    // Port: 22 by default if empty; if not empty it must be valid as a u16.
     let port_raw = input.port.trim();
     let port = if port_raw.is_empty() {
         22
@@ -533,7 +545,8 @@ fn collect_result(input: SftpConnectInput) -> Result<SftpConnectResult, SftpConn
                 passphrase: (!input.passphrase.is_empty()).then_some(input.passphrase),
             }
         }
-        // エージェント認証は鍵も署名もエージェントが持つため追加入力は無い（#949）。
+        // With agent authentication the agent holds both the key and the signing, so there is no
+        // additional input (#949).
         AuthMethod::SshAgent => Credential::SshAgent {
             username: user.to_string(),
         },
@@ -558,7 +571,8 @@ fn collect_result(input: SftpConnectInput) -> Result<SftpConnectResult, SftpConn
     })
 }
 
-/// 秘密鍵ファイルを選ぶファイルオープンダイアログ。選択したパスを返す（キャンセルは `None`）。
+/// A file open dialog for choosing a private key file. Returns the chosen path (`None` on
+/// cancel).
 fn browse_key_file(parent: HWND) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -754,9 +768,9 @@ impl DialogHandler for DialogState {
 pub struct SftpConnectDialog;
 
 impl SftpConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
-    /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー `sftp://user@host:port` から
-    /// フォールバックで開く場合など）。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
+    /// Specifying `initial_*` makes them the initial values of the fields (for example when it is
+    /// opened as a fallback from the address bar `sftp://user@host:port`).
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -826,7 +840,8 @@ mod tests {
         }
     }
 
-    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    /// collect_result(): drops the leading and trailing whitespace (including tabs and full-width
+    /// spaces) of host / user (#2510)
     #[test]
     fn collect_result_trims_host_and_user() {
         let got = collect_result(SftpConnectInput {
@@ -849,7 +864,8 @@ mod tests {
         assert!(got.save_credentials);
     }
 
-    /// collect_result(): password / passphrase の空白は文字の一部なので落とさない
+    /// collect_result(): the whitespace of password / passphrase is part of the characters, so it
+    /// is not dropped
     #[test]
     fn collect_result_keeps_password_whitespace() {
         let got = collect_result(SftpConnectInput {
@@ -874,7 +890,8 @@ mod tests {
         assert_eq!(passphrase.as_deref(), Some(" ph rase "));
     }
 
-    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空白だけの鍵パス / 空の password は、その欄を返す
+    /// collect_result(): a whitespace-only host / an invalid port / a whitespace-only user / a
+    /// whitespace-only key path / an empty password returns that field
     #[test]
     fn collect_result_rejects_blank_fields_in_order() {
         let err = |i: SftpConnectInput| collect_result(i).err();
@@ -925,7 +942,8 @@ mod tests {
         );
     }
 
-    /// collect_result(): 鍵パスの前後の空白を落とし、passphrase が空なら None
+    /// collect_result(): drops the leading and trailing whitespace of the key path, and gives None
+    /// if the passphrase is empty
     #[test]
     fn collect_result_trims_key_path() {
         let got = collect_result(SftpConnectInput {
@@ -944,7 +962,8 @@ mod tests {
         );
     }
 
-    /// collect_result(): SSH エージェントは password / 鍵パスが空でも通り、username は trim 後
+    /// collect_result(): the SSH agent passes even if password / key path are empty, and the
+    /// username is the one after trimming
     #[test]
     fn collect_result_agent_needs_no_secret() {
         let got = collect_result(SftpConnectInput {
@@ -963,7 +982,7 @@ mod tests {
         );
     }
 
-    /// collect_result(): port 欄が空白だけなら既定の 22
+    /// collect_result(): if the port field is whitespace only, the default 22
     #[test]
     fn collect_result_default_port() {
         let got = collect_result(SftpConnectInput {

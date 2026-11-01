@@ -5,17 +5,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-/// 進捗ダイアログ。**UI スレッド専用で、`Send` / `Sync` を要求しない**（#2036）。
+/// The progress dialog. **UI thread only; it does not require `Send` / `Sync`** (#2036).
 ///
-/// 実装は窓と `Rc<RefCell<…>>` の持ち分を分け合う（`file_progress_dialog`）。`Rc` の参照
-/// カウントも `RefCell` の借用状態も**非アトミック**なので、別スレッドから触れば競合になる。
-/// ここに `Send + Sync` を足すと、実装側が `unsafe impl` でその嘘を裏書きすることになり、
-/// **`Box<dyn ProgressDialog>` を別スレッドへ move して drop するだけの safe なコードで
-/// 未定義動作へ到達できる**——`Drop` もクローンも `unsafe` ブロックを通らない。
+/// The implementation shares ownership of the window and an `Rc<RefCell<…>>`
+/// (`file_progress_dialog`). Both the `Rc` reference count and the `RefCell` borrow state are
+/// **non-atomic**, so touching them from another thread is a data race. Adding `Send + Sync` here
+/// would make the implementation back that lie with an `unsafe impl`, and **safe code that merely
+/// moves a `Box<dyn ProgressDialog>` to another thread and drops it could reach undefined
+/// behavior** — neither `Drop` nor a clone passes through an `unsafe` block.
 ///
-/// 境界が要らないことは実測で確かめてある。`DialogService` のほうは `Arc<dyn DialogService>`
-/// で共有されるので `Send + Sync` が要るが、こちらは `WindowState.ui` に `Box<dyn>` で
-/// 置かれるだけ。**足し直したくなったら、まず誰がスレッドを跨がせたいのかを見ること。**
+/// That the bound is not needed has been confirmed by measurement. `DialogService` is shared as an
+/// `Arc<dyn DialogService>`, so it needs `Send + Sync`, but this one is merely placed in
+/// `WindowState.ui` as a `Box<dyn>`. **If you are tempted to add it back, first find out who wants
+/// to carry it across threads.**
 pub trait ProgressDialog {
     fn show(
         &mut self,
@@ -24,34 +26,38 @@ pub trait ProgressDialog {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> anyhow::Result<()>;
     fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo);
-    /// 操作ラベル（タイトル行）のテキストを更新する。
-    /// Exclusive キューの残り件数が変化したときに呼ぶ。
+    /// Updates the text of the operation label (the title line).
+    /// Called when the remaining count of the Exclusive queue changes.
     fn set_operation_label(&self, text: &str);
-    /// 転送速度・残り時間の行を更新する（#904）。まだ推定できない・バイト進捗を持たない
-    /// 転送では空文字が渡り、行を空のまま保つ。
+    /// Updates the transfer rate / remaining time line (#904). For a transfer that cannot be
+    /// estimated yet or has no byte progress, an empty string is passed and the line stays empty.
     fn set_rate(&self, text: &str);
-    /// ダイアログを実際に表示する（最初の進捗が届いたときに呼ぶ）
+    /// Actually shows the dialog (called when the first progress arrives).
     fn reveal(&self);
     fn close(&mut self);
 }
 
 pub trait DialogService: Send + Sync {
-    /// エラーメッセージダイアログを表示する
+    /// Shows an error message dialog.
     fn show_error_message(&self, parent: Option<HWND>, title: &str, message: &str);
 
-    /// 確認ダイアログ (Yes/No) を表示し、Yesなら true を返す
+    /// Shows a confirmation dialog (Yes/No) and returns true on Yes.
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool;
 
-    /// **他のアプリが前面にいる最中に**出す確認ダイアログ (Yes/No)。Yes なら true（#1458）。
+    /// A confirmation dialog (Yes/No) shown **while another app is in the foreground**. Returns
+    /// true on Yes (#1458).
     ///
-    /// 外部エディターで保存した直後に出すリモート編集の書き戻しの確認がこれに当たる。利用者が
-    /// 触っているのはエディターで、NextFiler は背面にいる——普通に出すと Windows の前面化の
-    /// 制限で前に出られず、**エディターの後ろに隠れて「何も出ない」に見える**（実機で確認:
-    /// メモ帳で保存しても確認がメモ帳の下に開いていた）。最前面（`MB_TOPMOST`）で出して
-    /// 他のアプリの上に見えるようにし、前面化も求める（`MB_SETFOREGROUND`。許されなければ
-    /// タスクバーの点滅になる）。
+    /// The write-back confirmation of a remote edit, shown right after saving in an external
+    /// editor, is such a case. What the user is working in is the editor, and NextFiler is in the
+    /// background — shown normally, it cannot come to the front because of Windows' restrictions on
+    /// bringing a window to the foreground, and **it hides behind the editor, so it looks as if
+    /// "nothing appears"** (confirmed on a real machine: after saving in Notepad, the confirmation
+    /// opened under Notepad). It is shown topmost (`MB_TOPMOST`) so that it is visible above the
+    /// other apps, and it also asks for the foreground (`MB_SETFOREGROUND`; if that is not allowed,
+    /// the taskbar button flashes instead).
     ///
-    /// 既定は [`show_confirm_dialog`](Self::show_confirm_dialog) と同じ（モックが答えを返す）。
+    /// The default is the same as [`show_confirm_dialog`](Self::show_confirm_dialog) (a mock
+    /// returns the answer).
     fn show_confirm_dialog_over_other_apps(
         &self,
         parent: Option<HWND>,
@@ -61,7 +67,7 @@ pub trait DialogService: Send + Sync {
         self.show_confirm_dialog(parent, title, message)
     }
 
-    /// 入力ダイアログを表示する
+    /// Shows an input dialog.
     #[allow(clippy::too_many_arguments)]
     fn show_input_dialog(
         &self,
@@ -76,16 +82,20 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
-    /// フォルダーの場所を打たせる入力ダイアログ（部分展開の展開先など）。[`show_input_dialog`]
-    /// と同じダイアログに、サブフォルダーの補完（#2317）を付けて開く。
+    /// An input dialog for typing the location of a folder (the destination of a partial
+    /// extraction, and so on). Opens the same dialog as [`show_input_dialog`], with subfolder
+    /// completion (#2317) attached.
     ///
-    /// 補完はフォルダーエイリアスの親も展開する（#2706）。**確定の値も
-    /// `dest_location_or_warn`（エイリアス展開）に通す呼び出し元だけが使うこと**——通さずに
-    /// 使うと、候補に出た場所と確定で書く場所が食い違う（#1461）。
+    /// The completion also expands the parent of a folder alias (#2706). **Only a caller that also
+    /// passes the confirmed value through `dest_location_or_warn` (alias expansion) may use it** —
+    /// otherwise the location shown as a candidate and the location written on confirmation
+    /// disagree (#1461).
     ///
-    /// 名前を打たせる用途（リネーム・複製名・タブ名）と入口を分けるのは、補完を場所の入力にだけ
-    /// 載せるため。既定の実装は補完の無い [`show_input_dialog`] へ委ねる（テスト用の実装は
-    /// 補完を持たないので、記録も同じ入口に集まる）。
+    /// The entry point is separate from the uses that type a name (rename, duplicate name, tab
+    /// name) so that the completion is attached only to the input of a location. The default
+    /// implementation delegates to [`show_input_dialog`], which has no completion (an
+    /// implementation for tests has no completion, so the records also gather at the same entry
+    /// point).
     ///
     /// [`show_input_dialog`]: Self::show_input_dialog
     #[allow(clippy::too_many_arguments)]
@@ -112,12 +122,14 @@ pub trait DialogService: Send + Sync {
         )
     }
 
-    /// 単一項目の複製の名前入力（#2677）。[`show_input_dialog`] と同じダイアログに複製数の欄を
-    /// 1 行足して開き、`(名前, 複製数欄の文字列)` を返す。数の解釈は呼び出し側
-    /// （`parse_duplicate_count`）。
+    /// Name input for duplicating a single item (#2677). Opens the same dialog as
+    /// [`show_input_dialog`] with one more row for the number of copies, and returns
+    /// `(name, the string of the copies field)`. Interpreting the number is up to the caller
+    /// (`parse_duplicate_count`).
     ///
-    /// 既定の実装は欄の無い [`show_input_dialog`] へ委ね、複製数は `"1"` を返す（テスト用の実装が
-    /// 個別に持たなくても従来の 1 個の複製として振る舞う）。
+    /// The default implementation delegates to [`show_input_dialog`], which has no such field, and
+    /// returns `"1"` as the number of copies (so an implementation for tests behaves as the
+    /// conventional single copy even if it has none of its own).
     ///
     /// [`show_input_dialog`]: Self::show_input_dialog
     #[allow(clippy::too_many_arguments)]
@@ -146,18 +158,22 @@ pub trait DialogService: Send + Sync {
             .map(|name| (name, "1".to_string())))
     }
 
-    /// 新規フォルダー作成ダイアログを表示する（#1412 / #1483）。
+    /// Shows the new-folder creation dialog (#1412 / #1483).
     ///
-    /// `show_input_dialog` と別の入口にしてあるのは、「選択項目をこのフォルダーへ移動する」
-    /// チェックボックスと Shift+Enter を**新規フォルダー作成にだけ**載せるため。共通の入力
-    /// ダイアログへ足すと、リネームや展開先の Enter が修飾キーで別物へ化ける余地ができる。
+    /// It is a separate entry point from `show_input_dialog` so that the
+    /// "Move the selected items into it" check box and Shift+Enter are attached **only to
+    /// new-folder creation**. Adding them to the shared input dialog would leave room for the
+    /// Enter of a rename or of an extraction destination to turn into something else through a
+    /// modifier key.
     ///
-    /// `offer_move` が偽なら移動のチェックボックスは出ず、戻り値の 2 つめは常に偽。
-    /// `move_initially_checked` は専用コマンドから開いたときに真。
+    /// If `offer_move` is false the move check box is not shown, and the second element of the
+    /// return value is always false. `move_initially_checked` is true when the dialog was opened
+    /// from the dedicated command.
     ///
-    /// 「作成後にこのフォルダーを開く」（#1483）の行は**常に出る**。
-    /// `enter_initially_checked` は前回の選択（設定 `last_create_dir_enter_created`）で、
-    /// 戻り値の 3 つめが確定時のチェック状態。
+    /// The "Open the new folder after creating it" row (#1483) is **always shown**.
+    /// `enter_initially_checked` is the previous choice (the setting
+    /// `last_create_dir_enter_created`), and the third element of the return value is the check
+    /// state at confirmation.
     #[allow(clippy::too_many_arguments)]
     fn show_create_dir_dialog(
         &self,
@@ -174,12 +190,14 @@ pub trait DialogService: Send + Sync {
         enter_initially_checked: bool,
     ) -> anyhow::Result<Option<(String, bool, bool)>>;
 
-    /// 圧縮ダイアログを表示する（#866 / #1650 / #1454）。アーカイブ名の入力欄に加えて、
-    /// 形式選択コンボ・圧縮レベルコンボ・パスワード欄を持つ。
+    /// Shows the compress dialog (#866 / #1650 / #1454). Besides the input field for the archive
+    /// name, it has a format combo, a compression level combo and a password field.
     ///
-    /// 戻り値（[`CompressChoice`](crate::presentation::dialogs::file_operation_dialog::CompressChoice)）
-    /// はどれも**画面に出ていた値**。手入力の拡張子とコンボが食い違う場合の調停は呼び出し側
-    /// （[`ArchiveFormat::resolve_for_name`]）が行う。**パスワードは履歴へ渡らない。**
+    /// Every field of the return value
+    /// ([`CompressChoice`](crate::presentation::dialogs::file_operation_dialog::CompressChoice))
+    /// is a **value that was on screen**. Reconciling a hand-typed extension with a disagreeing
+    /// combo is done by the caller ([`ArchiveFormat::resolve_for_name`]). **The password never
+    /// reaches the history.**
     #[allow(clippy::too_many_arguments)]
     fn show_compress_dialog(
         &self,
@@ -196,12 +214,14 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CompressChoice>>;
 
-    /// 展開先ダイアログを表示する（#1364）。展開先の入力欄に「書庫の中身が単一のフォルダー
-    /// だけなら、その階層を作らない」チェックボックスを 1 行足したもの。
+    /// Shows the extraction destination dialog (#1364). It is the input field for the destination
+    /// with one more row: the "Skip the top folder if the archive contains only one" check box
+    /// (do not create that level if the archive holds nothing but a single folder).
     ///
-    /// `show_input_dialog` と別の入口にしてあるのは `show_create_dir_dialog` と同じ理由で、
-    /// チェックボックスを**この用途にだけ**載せるため。`initially_checked` は前回の選択
-    /// （設定 `last_extract_skip_single_root`）。戻り値の 2 つめは確定時のチェック状態。
+    /// It is a separate entry point from `show_input_dialog` for the same reason as
+    /// `show_create_dir_dialog`: the check box is attached **only to this use**.
+    /// `initially_checked` is the previous choice (the setting `last_extract_skip_single_root`).
+    /// The second element of the return value is the check state at confirmation.
     #[allow(clippy::too_many_arguments)]
     fn show_extract_dialog(
         &self,
@@ -217,16 +237,19 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<(String, bool)>>;
 
-    /// コピー / 移動の宛先入力ダイアログを表示する（#2017）。宛先の入力欄に「衝突時」コンボ
-    /// （その転送 1 回だけの同名衝突の方針）を 1 行足したもの。
+    /// Shows the destination input dialog for copy / move (#2017). It is the input field for the
+    /// destination with one more row: a "Conflict" combo (the policy for a same-name conflict, for
+    /// that one transfer only).
     ///
-    /// `show_input_dialog` と別の入口にしてあるのは `show_extract_dialog` と同じ理由で、コンボを
-    /// **この用途にだけ**載せるため。`initial_policy` は設定 `[file_operations] unattended` の
-    /// 現在値。戻り値の 2 つめは確定時に選ばれていた方針（`None`＝確認する）。
+    /// It is a separate entry point from `show_input_dialog` for the same reason as
+    /// `show_extract_dialog`: the combo is attached **only to this use**. `initial_policy` is the
+    /// current value of the setting `[file_operations] unattended`. The second element of the
+    /// return value is the policy that was selected at confirmation (`None` = ask).
     ///
-    /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）がコンボの上に並び、
-    /// 初期値はその出所名。戻り値の `new_name` は確定時の名前欄の文字列で、行が無ければ `None`
-    /// （空や出所と同じ名前の扱いは呼び出し側の規則）。
+    /// If `rename_from` is given, a "Name" row (#1473 copy / move under another name) is placed
+    /// above the combo, and its initial value is that source name. `new_name` in the return value
+    /// is the string of the name field at confirmation, or `None` if there is no such row (how an
+    /// empty name or a name equal to the source is treated is the caller's rule).
     #[allow(clippy::too_many_arguments)]
     fn show_transfer_dest_dialog(
         &self,
@@ -248,8 +271,8 @@ pub trait DialogService: Send + Sync {
         Option<crate::presentation::dialogs::file_operation_dialog::TransferDestChoice>,
     >;
 
-    /// リンク作成の宛先入力（#1342）。「種類」コンボと「相対パスで作成」チェックを添える。
-    /// `None` はキャンセル。
+    /// Destination input for link creation (#1342). It comes with a "Type" combo and a "Store the
+    /// target as a relative path (symbolic links only)" check. `None` is cancel.
     #[allow(clippy::too_many_arguments)]
     fn show_create_link_dialog(
         &self,
@@ -265,11 +288,13 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CreateLinkChoice>>;
 
-    /// 暗号化書庫のパスワードを尋ねる（#1397 / #2177）。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the password of an encrypted archive (#1397 / #2177). `None` is abort (cancel or
+    /// close).
     ///
-    /// `archive_name` は書庫のファイル名（パスではない）。`prompt` で文言を出し分ける
-    /// （[`ArchivePasswordPrompt`](crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt)）。
-    /// **入力は履歴へ残さない**ので、`show_input_dialog` とは別の入口にする。
+    /// `archive_name` is the file name of the archive (not a path). `prompt` selects the wording
+    /// ([`ArchivePasswordPrompt`](crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt)).
+    /// **The input is not kept in the history**, so this is a separate entry point from
+    /// `show_input_dialog`.
     fn show_archive_password_dialog(
         &self,
         parent: HWND,
@@ -278,11 +303,12 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String>;
 
-    /// 除外してコピー / 移動の除外パターンを尋ねる（#1406）。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the exclude patterns of copy / move with exclusion (#1406). `None` is abort (cancel
+    /// or close).
     ///
-    /// エディット部は編集可能な COMBOBOX——`history` を上から並べ、`initial` を初期値にする。
-    /// 戻り値はエディット部の文字列そのもの（trim しない）。解析（[`ExcludePatterns::parse`]）
-    /// と履歴への保存は呼び出し側が行う。
+    /// The edit part is an editable COMBOBOX — `history` is listed from the top and `initial` is
+    /// the initial value. The return value is the string of the edit part as it is (not trimmed).
+    /// Parsing ([`ExcludePatterns::parse`]) and saving to the history are done by the caller.
     ///
     /// [`ExcludePatterns::parse`]: crate::domain::exclude_patterns::ExcludePatterns::parse
     fn show_exclude_pattern_dialog(
@@ -294,10 +320,11 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String>;
 
-    /// 一覧エクスポート（#1366）の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the settings of the list export (#1366). `None` is abort (cancel or close).
     ///
-    /// `request` は押した時点で確定した対象の素性（件数・フォルダーの有無・再帰の可否）で、
-    /// `initial` を初期状態にする。
+    /// `request` is the description of the target fixed at the moment of the press (the count,
+    /// whether there are folders, whether recursion is possible), and `initial` is the initial
+    /// state.
     fn show_export_list_dialog(
         &self,
         parent: HWND,
@@ -306,23 +333,25 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::list_export::ExportOptions>;
 
-    /// 一覧エクスポート（#1366）の書き出し先を選ばせる（`IFileSaveDialog`）。`None` は中断。
-    /// 既存ファイルの上書き確認はこの中で済む。
+    /// Lets the user choose the output destination of the list export (#1366)
+    /// (`IFileSaveDialog`). `None` is abort. The overwrite confirmation for an existing file is
+    /// done inside it.
     fn choose_export_list_path(
         &self,
         parent: HWND,
         format: crate::application::list_export::ExportFormat,
     ) -> Option<std::path::PathBuf>;
 
-    /// 分割ダイアログを表示する（#868）。パートの基底名の入力欄に加えて分割サイズの
-    /// **編集可能な**コンボを持つ。
+    /// Shows the split dialog (#868). Besides the input field for the base name of the parts, it
+    /// has an **editable** combo for the split size.
     ///
-    /// `size_choices` はドロップダウンに並べるプリセットの表示文字列で、注記の訳文を
-    /// 解決済みの状態で渡す（domain はここで i18n へ依存しない）。
+    /// `size_choices` are the display strings of the presets listed in the drop-down, passed with
+    /// the translations of the notes already resolved (the domain does not depend on i18n here).
     ///
-    /// 戻り値は「入力された基底名」と「サイズ欄の文字列」の組。文字列のまま返すのは、
-    /// プリセットを選んでも手で打っても同じ 1 本のパーサーで解釈するため。読めない綴りの
-    /// 扱いは呼び出し側が決める。
+    /// The return value is a pair of "the entered base name" and "the string of the size field".
+    /// It is returned as a string so that a preset that was selected and one that was typed by
+    /// hand are interpreted by the same single parser. How a spelling that cannot be read is
+    /// treated is up to the caller.
     #[allow(clippy::too_many_arguments)]
     fn show_split_dialog(
         &self,
@@ -339,13 +368,14 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<(String, String)>>;
 
-    /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）。
+    /// Creates a progress dialog (returns the single-file dialog when total_items == 1).
     ///
-    /// `job_id` はキャンセルボタン押下時に対象ジョブを特定するために使う。
+    /// `job_id` is used to identify the target job when the Cancel button is pressed.
     ///
-    /// `slot` はカスケード表示の段（#2021）。進捗ダイアログはジョブごとに 1 枚出るので、
-    /// 同時に開く 2 枚目以降は親の中央から右下へ段の数だけずらす（0 が中央）。段を決めるのは
-    /// 呼び出し側——開いている窓の集合を知っているのは `FileOperationController` だけ。
+    /// `slot` is the step of the cascade display (#2021). One progress dialog appears per job, so
+    /// the second and later ones opened at the same time are shifted from the center of the parent
+    /// toward the lower right by the number of steps (0 is the center). The caller decides the
+    /// step — only `FileOperationController` knows the set of windows that are open.
     fn create_progress_dialog(
         &self,
         parent: HWND,
@@ -354,7 +384,7 @@ pub trait DialogService: Send + Sync {
         slot: usize,
     ) -> Box<dyn ProgressDialog>;
 
-    /// リネームダイアログを表示する
+    /// Shows the rename dialog.
     fn show_rename_dialog(
         &self,
         parent: HWND,
@@ -367,13 +397,14 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
-    /// 一括リネームダイアログを表示する（#935）。実行が選ばれたら算出済みの
-    /// [`RenamePlan`](crate::application::batch_rename::RenamePlan) を、名前付きプリセット
-    /// （#1452）を保存・削除したならその新しい一覧を返す（両者は独立）。
+    /// Shows the batch rename dialog (#935). If Execute is chosen, it returns the computed
+    /// [`RenamePlan`](crate::application::batch_rename::RenamePlan); if a named preset (#1452) was
+    /// saved or deleted, it returns the new list of them (the two are independent).
     ///
-    /// `items` は `(パス, 表示名)` の列、`fs` は既存ファイル衝突の判定に使う。
-    /// `presets` は設定から読んだプリセットの一覧。`metadata_resolver` はメタデータトークン
-    /// （#2573）の値を読むための読み取り口で、ダイアログ自前のワーカーが使う。
+    /// `items` is a sequence of `(path, display name)`, and `fs` is used to detect conflicts with
+    /// existing files. `presets` is the list of presets read from the settings.
+    /// `metadata_resolver` is the reader for the values of the metadata tokens (#2573), used by the
+    /// dialog's own worker.
     fn show_batch_rename_dialog(
         &self,
         parent: HWND,
@@ -386,10 +417,11 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome;
 
-    /// フォルダー比較マークの条件選択ダイアログを表示する（#861）。
+    /// Shows the dialog for choosing the criteria of the folder comparison mark (#861).
     ///
-    /// `other_path` は比較相手（逆ペイン）の表示用パス、`initial` はチェックボックスの初期値。
-    /// OK なら選ばれた条件、キャンセルなら `None`。
+    /// `other_path` is the display path of the comparison partner (the opposite pane), and
+    /// `initial` is the initial value of the check boxes. On OK it returns the chosen criteria; on
+    /// cancel, `None`.
     fn show_folder_compare_dialog(
         &self,
         parent: HWND,
@@ -398,10 +430,11 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::folder_compare::CompareCriteria>;
 
-    /// 重複ファイル検索の走査前オプション（探し方と絞り込み）を尋ねる（#1466）。
+    /// Asks for the pre-scan options of the duplicate file search (how to search, and the
+    /// filtering) (#1466).
     ///
-    /// OK なら選ばれた [`DuplicateOptions`](crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions)、
-    /// キャンセルなら `None`。
+    /// On OK it returns the chosen [`DuplicateOptions`](crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions);
+    /// on cancel, `None`.
     fn show_duplicate_options_dialog(
         &self,
         parent: HWND,
@@ -409,13 +442,13 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>;
 
-    /// フォルダー同期の実行前プレビューを表示する（#940 / #1383）。
+    /// Shows the pre-execution preview of the folder sync (#940 / #1383).
     ///
-    /// `request.scan` は走査済みの差分（モード非依存）。実行が選ばれたらそのとき表示していた
-    /// [`SyncPlan`](crate::application::folder_sync::SyncPlan) をそのまま `Execute` で返す。
-    /// 返ったプランがそのまま実行されることで「プレビュー＝実行内容」が保たれる。
-    /// 「内容も比較」が切り替えられたら `Rescan`、閉じられたら `Cancel`（表示に失敗したときも
-    /// `Cancel`）。
+    /// `request.scan` is the scanned difference (independent of the mode). If Execute is chosen,
+    /// the [`SyncPlan`](crate::application::folder_sync::SyncPlan) being shown at that moment is
+    /// returned as it is in `Execute`. Because the returned plan is executed as it is, "preview =
+    /// what is executed" is preserved. If "Compare content (rescans)" is toggled it returns
+    /// `Rescan`, and if the dialog is closed, `Cancel` (also `Cancel` when showing it fails).
     fn show_sync_preview_dialog(
         &self,
         parent: HWND,
@@ -423,10 +456,11 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome;
 
-    /// ファイル検証（#643）の結果を表示する。
+    /// Shows the result of the file verification (#643).
     ///
-    /// `entries` は `FileHashJob` が計算済みの結果で、ダイアログは表示と照合しかしない
-    /// （中で計算しないので固まらない）。閉じるだけなので戻り値は持たない。
+    /// `entries` are the results already computed by `FileHashJob`, and the dialog only displays
+    /// and checks them (it computes nothing inside, so it does not freeze). It only closes, so it
+    /// has no return value.
     fn show_file_verify_dialog(
         &self,
         parent: HWND,
@@ -435,7 +469,8 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
-    /// ファイル一括作成（#2678）の内容を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the contents of the batch file creation (#2678). `None` is abort (cancel or
+    /// close).
     fn show_bulk_create_dialog(
         &self,
         parent: HWND,
@@ -443,7 +478,8 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice>;
 
-    /// チェックサムファイルの作成（#1391）の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the settings of the checksum file creation (#1391). `None` is abort (cancel or
+    /// close).
     fn show_checksum_create_dialog(
         &self,
         parent: HWND,
@@ -451,8 +487,9 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice>;
 
-    /// チェックサムファイルで検証（#1391）の結果を表示する。`outcome` は `VerifyChecksumJob` が
-    /// 確定済みの結果で、ダイアログは表示しかしない。閉じるだけなので戻り値は持たない。
+    /// Shows the result of the verification against a checksum file (#1391). `outcome` is the
+    /// result already fixed by `VerifyChecksumJob`, and the dialog only displays it. It only
+    /// closes, so it has no return value.
     fn show_checksum_verify_dialog(
         &self,
         parent: HWND,
@@ -460,8 +497,9 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
-    /// テキストの文字コード・改行コード変換（#1369）の設定を尋ねる。`request` は
-    /// `AnalyzeTextJob` の判定結果で、ダイアログは読み書きしない。`None` は中断。
+    /// Asks for the settings of the text character encoding / line ending conversion (#1369).
+    /// `request` is the detection result of `AnalyzeTextJob`, and the dialog neither reads nor
+    /// writes. `None` is abort.
     fn show_text_convert_dialog(
         &self,
         parent: HWND,
@@ -469,8 +507,8 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>;
 
-    /// 似た名前のフォルダーへの自動仕分け（#1368）のプレビューを出し、確定した仕分けを返す。
-    /// ダイアログは転送しない。`None` は中断。
+    /// Shows the preview of the automatic sorting into folders with similar names (#1368) and
+    /// returns the confirmed sorting. The dialog does not transfer. `None` is abort.
     fn show_similar_sort_dialog(
         &self,
         parent: HWND,
@@ -478,11 +516,13 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice>;
 
-    /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
+    /// Shows the result of the duplicate file search (#879) and, if deletion is chosen, returns
+    /// the targets as `(path, display name)`.
     ///
-    /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
-    /// （中で読み込みも削除もしないので固まらない）。削除の実行は呼び出し側が既存の削除経路へ
-    /// 渡す——確認ダイアログ・ごみ箱・Undo をここで作り直さないため。
+    /// `scan` is the result already determined by `DuplicateScanJob`, and the dialog only displays
+    /// and selects (it neither reads nor deletes inside, so it does not freeze). Executing the
+    /// deletion is handed by the caller to the existing delete route — so that the confirmation
+    /// dialog, the Recycle Bin and Undo are not rebuilt here.
     fn show_duplicate_dialog(
         &self,
         parent: HWND,
@@ -491,11 +531,13 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<Vec<DeleteTarget>>;
 
-    /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
+    /// Shows the delete confirmation dialog (a simple message for one item, a custom dialog for
+    /// several).
     ///
-    /// `permanent` はごみ箱を経由しない恒久削除か（#862）。取り消せない操作であることを
-    /// 伝えるため、通常削除とは別の文言を出す。`summary` は条件付き削除（#2240）の見出し。
-    /// `Some` なら既定の見出しの代わりに出す。
+    /// `permanent` is whether this is a permanent deletion that bypasses the Recycle Bin (#862).
+    /// To convey that the operation cannot be undone, a different wording from normal deletion is
+    /// shown. `summary` is the heading of a conditional deletion (#2240). If it is `Some`, it is
+    /// shown instead of the default heading.
     fn show_delete_confirm_dialog(
         &self,
         parent: HWND,
@@ -505,10 +547,11 @@ pub trait DialogService: Send + Sync {
         summary: Option<&str>,
     ) -> bool;
 
-    /// 登録フォルダー一覧ダイアログを表示する。
-    /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
-    /// 戻り値: (選ばれたもの or None, 変更があったか)。`action_label` が `Some`（転送先として
-    /// 開く）のときだけ［階層から選ぶ…］（`RegisteredFolderPick::Cascade`, #1359）が返りうる。
+    /// Shows the bookmark list dialog.
+    /// action_label: the label of the execute button (if None, the default "Go")
+    /// Return value: (the chosen item or None, whether there was a change). Only when
+    /// `action_label` is `Some` (opened as a transfer destination) can [Browse Tree…]
+    /// (`RegisteredFolderPick::Cascade`, #1359) be returned.
     fn show_registered_folder_dialog(
         &self,
         parent: HWND,
@@ -522,10 +565,10 @@ pub trait DialogService: Send + Sync {
         bool,
     );
 
-    /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）。
+    /// Shows the overwrite confirmation dialog (for cross-FS copy / move).
     ///
-    /// `conflict` はコピー元・コピー先の比較材料（#801）。取得できなかったフィールドは
-    /// `None` のまま渡され、ダイアログがその行を省く。
+    /// `conflict` is the material for comparing the copy source and the copy destination (#801).
+    /// A field that could not be obtained is passed as `None`, and the dialog omits that row.
     fn show_overwrite_confirm_dialog(
         &self,
         parent: HWND,
@@ -537,7 +580,7 @@ pub trait DialogService: Send + Sync {
 
 pub struct WindowsDialogService;
 
-/// `MessageBoxW` の Yes/No を出し、Yes なら true。
+/// Shows a Yes/No `MessageBoxW` and returns true on Yes.
 fn confirm_yes_no(
     parent: Option<HWND>,
     title: &str,
@@ -549,7 +592,7 @@ fn confirm_yes_no(
     let title_w = to_pcwstr(title);
     let message_w = to_pcwstr(message);
 
-    // SAFETY: 2 つのワイド文字列は NUL 終端で、呼び出しの間は生存している。
+    // SAFETY: The two wide strings are NUL-terminated and live for the duration of the call.
     unsafe {
         MessageBoxW(
             parent,
@@ -625,7 +668,8 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         )
         .with_path_completion(parent)
-        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        // This is a destination dialog that also expands aliases on confirmation, so the
+        // completion is aligned too (#2706).
         .with_location_aliases();
         dialog.show(title, initial_value, history, h_font)
     }
@@ -728,7 +772,8 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         )
         .with_path_completion(parent)
-        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        // This is a destination dialog that also expands aliases on confirmation, so the
+        // completion is aligned too (#2706).
         .with_location_aliases();
         dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
@@ -758,7 +803,8 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         )
         .with_path_completion(parent)
-        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        // This is a destination dialog that also expands aliases on confirmation, so the
+        // completion is aligned too (#2706).
         .with_location_aliases();
         dialog.show_transfer_dest(
             title,
@@ -791,7 +837,8 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         )
         .with_path_completion(parent)
-        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        // This is a destination dialog that also expands aliases on confirmation, so the
+        // completion is aligned too (#2706).
         .with_location_aliases();
         dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
@@ -901,8 +948,9 @@ impl DialogService for WindowsDialogService {
         >,
     ) -> anyhow::Result<Option<String>> {
         let title = crate::fl!("toolbar-rename");
-        // 汎用の入力ダイアログ（`show_input_dialog`）ではなくリネーム専用の入口を通す——補助
-        // ボタンと `Alt+F/W/E`（#2676）を、複製名・タブ名などの入力へは出さないため。
+        // Go through the rename-only entry point rather than the generic input dialog
+        // (`show_input_dialog`) — so that the Assist button and `Alt+F/W/E` (#2676) are not shown
+        // for inputs such as a duplicate name or a tab name.
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
@@ -943,7 +991,7 @@ impl DialogService for WindowsDialogService {
             crate::presentation::dialogs::folder_compare_dialog::FolderCompareDialog::new(parent);
         dialog
             .show(other_path, initial, h_font)
-            .inspect_err(|e| log::error!("フォルダー比較ダイアログの表示に失敗: {e}"))
+            .inspect_err(|e| log::error!("Failed to show the folder compare dialog: {e}"))
             .ok()
             .flatten()
     }
@@ -956,7 +1004,7 @@ impl DialogService for WindowsDialogService {
     ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions> {
         crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsDialog::new(parent)
             .show(request, h_font)
-            .inspect_err(|e| log::error!("重複検索オプションダイアログの表示に失敗: {e}"))
+            .inspect_err(|e| log::error!("Failed to show the duplicate search options dialog: {e}"))
             .ok()
             .flatten()
     }
@@ -969,7 +1017,7 @@ impl DialogService for WindowsDialogService {
     ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome {
         crate::presentation::dialogs::sync_preview_dialog::SyncPreviewDialog::new(parent)
             .show(request, h_font)
-            .inspect_err(|e| log::error!("同期プレビューダイアログの表示に失敗: {e}"))
+            .inspect_err(|e| log::error!("Failed to show the sync preview dialog: {e}"))
             .unwrap_or_default()
     }
 
@@ -985,7 +1033,7 @@ impl DialogService for WindowsDialogService {
         )
         .show(entries, signature_checked, h_font)
         {
-            log::error!("ファイル検証ダイアログの表示に失敗: {e}");
+            log::error!("Failed to show the file verification dialog: {e}");
         }
     }
 
@@ -1039,7 +1087,7 @@ impl DialogService for WindowsDialogService {
             crate::presentation::dialogs::checksum_verify_dialog::ChecksumVerifyDialog::new(parent)
                 .show(outcome, h_font)
         {
-            log::error!("チェックサム検証ダイアログの表示に失敗: {e}");
+            log::error!("Failed to show the checksum verification dialog: {e}");
         }
     }
 
@@ -1052,7 +1100,7 @@ impl DialogService for WindowsDialogService {
     ) -> Option<Vec<DeleteTarget>> {
         crate::presentation::dialogs::duplicate_dialog::DuplicateDialog::new(parent)
             .show(scan, root_label, h_font)
-            .inspect_err(|e| log::error!("重複ファイルダイアログの表示に失敗: {e}"))
+            .inspect_err(|e| log::error!("Failed to show the duplicate files dialog: {e}"))
             .ok()
             .flatten()
     }

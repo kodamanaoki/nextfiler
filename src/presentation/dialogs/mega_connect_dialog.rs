@@ -1,14 +1,16 @@
-//! MEGA 接続ダイアログ（#2536）。
+//! The MEGA connection dialog (#2536).
 //!
-//! メールアドレス・パスワード・2 段階認証コード（任意）と「資格情報を保存する」を収集する。
-//! `seafile_connect_dialog` と同じ `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成で、
-//! 接続先は `mega.nz` 固定なので**サーバー・ポート・HTTPS の欄が無い**。
+//! Collects the email address, the password, the two-factor authentication code (optional) and
+//! "Save credentials". It has the same structure as `seafile_connect_dialog`:
+//! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`, and since the destination is fixed to
+//! `mega.nz`, **there are no fields for the server, the port or HTTPS**.
 //!
-//! - **パスワードは接続フローがセッションへ引き換えるためだけに使う。** ダイアログの結果には
-//!   載るが、保存されるのはセッションだけ（`Credential::MegaSession`）。
-//! - **2 段階認証コード欄がある。** 空なら送らない。サーバーが要求したら接続フローが
-//!   このダイアログを入力値を保ったまま開き直す（`initial_password` を渡した再表示では
-//!   コード欄にフォーカスを置く）。
+//! - **The password is used only for the connection flow to exchange it for a session.** It is
+//!   carried in the result of the dialog, but only the session is saved
+//!   (`Credential::MegaSession`).
+//! - **There is a two-factor authentication code field.** It is not sent when empty. When the
+//!   server asks for it, the connection flow reopens this dialog keeping the input values (on a
+//!   redisplay with `initial_password`, the focus is put on the code field).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,11 +35,11 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED / BST_UNCHECKED。
+/// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 
-// コントロール ID
+// Control IDs
 const ID_USER_LABEL: i32 = 101;
 const ID_USER_EDIT: i32 = 102;
 const ID_PASS_LABEL: i32 = 103;
@@ -48,8 +50,9 @@ const ID_SAVE_CREDS: i32 = 107;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）。ラベル列は Seafile 版と同じ 165 / 195（最長の
-// 「2 段階認証コード (任意):」が 150% DPI・日本語で見切れない幅として実績がある）。
+// Layout constants (based on 96 DPI). The label column is 165 / 195, the same as the Seafile
+// version (the longest, the Japanese `2 段階認証コード (任意):`, has a track record of fitting
+// without being cut off on 150% DPI in Japanese).
 const MARGIN_LEFT: i32 = 20;
 const LABEL_WIDTH: i32 = 165;
 const EDIT_X: i32 = 195;
@@ -77,14 +80,14 @@ const ALL_CONTROL_IDS: [i32; 9] = [
     ID_CANCEL_BTN,
 ];
 
-/// MEGA 接続ダイアログの結果。接続フローがこれを受けてログイン（セッションへの引き換え）・
-/// 永続化・FS 解決を行う。
+/// The result of the MEGA connection dialog. The connection flow receives it and performs the
+/// sign-in (the exchange for a session), the persistence and the resolution of the FS.
 pub struct MegaConnectResult {
-    /// ログイン名（メールアドレス。`VirtualPath::Mega` の `user` になる）。
+    /// The sign-in name (an email address; becomes the `user` of `VirtualPath::Mega`).
     pub user: String,
-    /// パスワード。**セッションへの引き換えにだけ使い、保存しない。**
+    /// The password. **Used only for the exchange for a session, and not saved.**
     pub password: String,
-    /// 2 段階認証コード。空欄なら `None`。
+    /// The two-factor authentication code. `None` if the field is blank.
     pub otp: Option<String>,
     pub save_credentials: bool,
 }
@@ -95,15 +98,17 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     initial_user: String,
-    /// 再表示（2 段階認証コードの要求後）のときだけ `Some`。
+    /// `Some` only on a redisplay (after a request for a two-factor authentication code).
     initial_password: Option<String>,
-    /// 「資格情報を保存する」の初期状態。開き直しでは前回の選択を保つ。
+    /// The initial state of "Save credentials". On reopening, the previous choice
+    /// is kept.
     initial_save: bool,
 }
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端で入力を捨てる（#985）。
+        // Without ES_AUTOHSCROLL a single-line EDIT discards input at the right edge of the
+        // visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let secret_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
@@ -169,7 +174,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -245,7 +251,7 @@ impl DialogState {
             );
             return None;
         }
-        // パスワードは前後の空白も有効な文字になりうるので trim しない。
+        // Leading and trailing whitespace can be valid characters of a password, so do not trim.
         let password = Self::get_edit_text(window, ID_PASS_EDIT);
         if password.is_empty() {
             Self::error(
@@ -281,8 +287,8 @@ impl DialogHandler for DialogState {
             Self::set_edit_text(window, ID_USER_EDIT, &self.initial_user);
         }
         Self::set_checked(window, ID_SAVE_CREDS, self.initial_save);
-        // 2 段階認証コードの要求で開き直したときは、入力済みのパスワードを戻してコード欄から
-        // 続けられるようにする。
+        // When reopened because of a request for a two-factor authentication code, restore the
+        // password that was already entered so that the user can continue from the code field.
         if let Some(password) = &self.initial_password {
             Self::set_edit_text(window, ID_PASS_EDIT, password);
             Self::focus(window, ID_OTP_EDIT);
@@ -405,12 +411,14 @@ impl DialogHandler for DialogState {
 pub struct MegaConnectDialog;
 
 impl MegaConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
     ///
-    /// `initial_user` はメール欄の初期値（アドレスバー `mega://alice@example.com` からの
-    /// フォールバックや編集で開く場合）。`initial_password` を渡すと入力済みのパスワードを戻して
-    /// コード欄にフォーカスを置く（2 段階認証コードの要求後の再表示用）。`initial_save` は
-    /// 「資格情報を保存する」の初期状態（初回は `true`、開き直しでは前回の選択を渡す）。
+    /// `initial_user` is the initial value of the email field (when opened as a fallback from the
+    /// address bar `mega://alice@example.com`, or for editing). Passing `initial_password`
+    /// restores the password that was already entered and puts the focus on the code field (for
+    /// the redisplay after a request for a two-factor authentication code). `initial_save` is the
+    /// initial state of "Save credentials" (`true` the first time; on reopening,
+    /// the previous choice is passed).
     pub fn show(
         parent: HWND,
         h_font: HFONT,

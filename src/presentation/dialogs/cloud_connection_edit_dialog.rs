@@ -28,12 +28,12 @@ const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 const MARGIN: i32 = 20;
-/// ラベル・エディット共通の x 座標と幅
+/// The x coordinate and width shared by the labels and the edits
 const FIELD_X: i32 = MARGIN;
 const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 const EDIT_H: i32 = 22;
 const LABEL_H: i32 = 18;
-/// ラベルとエディットの縦方向ギャップ
+/// The vertical gap between a label and an edit
 const LABEL_EDIT_GAP: i32 = 4;
 
 const URL_LABEL_Y: i32 = 12;
@@ -64,17 +64,18 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // URL 欄は表示幅より長い文字列を受け付ける必要があるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because the URL field must accept a string
+        // longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
 
-        // URL ラベル（フィールド上）
+        // The URL label (above the field)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("cloud-connection-edit-label-url"))
             .rect(FIELD_X, URL_LABEL_Y, FIELD_W, LABEL_H)
             .id(ID_URL_LABEL)
             .build()?;
-        // URL エディット
+        // The URL edit
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
@@ -83,13 +84,13 @@ impl DialogState {
             .id(ID_URL_EDIT)
             .build()?;
 
-        // 表示名ラベル（フィールド上）
+        // The display name label (above the field)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("cloud-connection-edit-label-name"))
             .rect(FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H)
             .id(ID_NAME_LABEL)
             .build()?;
-        // 表示名エディット
+        // The display name edit
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
@@ -111,7 +112,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -324,9 +326,10 @@ impl DialogHandler for DialogState {
 pub struct CloudConnectionEditDialog;
 
 impl CloudConnectionEditDialog {
-    /// 接続先を追加・編集するモーダルダイアログを表示する。
-    /// `initial_url`/`initial_label` が Some の場合は編集モード（フォームに初期値を設定）。
-    /// OK で `Some((url, label))` を返す（label は未入力なら None）。キャンセルは `None`。
+    /// Shows the modal dialog for adding or editing a destination.
+    /// If `initial_url`/`initial_label` are Some, it is in edit mode (the initial values are set in
+    /// the form). With OK it returns `Some((url, label))` (label is None if left blank). Cancel
+    /// gives `None`.
     pub fn show(
         parent: HWND,
         h_font: HFONT,

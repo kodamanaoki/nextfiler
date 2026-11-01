@@ -1,18 +1,22 @@
-//! 接続の管理ダイアログ（#1329）。
+//! The connection management dialog (#1329).
 //!
-//! SFTP / FTP / WebDAV / S3 / Seafile / MEGA の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
-//! SMB は OS の接続（WNet）を張るため別ダイアログ（[`SmbConnectionsDialog`]）、クラウドは
-//! データモデルが登録フォルダーで別系統のため [`CloudConnectionsDialog`] が担当する。
+//! Lists the **saved connections** of SFTP / FTP / WebDAV / S3 / Seafile / MEGA and performs New,
+//! Edit, Disconnect and Delete. SMB establishes an OS connection (WNet), so it has a separate
+//! dialog ([`SmbConnectionsDialog`]); the cloud kinds have a different data model (bookmarks), so
+//! [`CloudConnectionsDialog`] handles them.
 //!
-//! # 切断と削除
+//! # Disconnect and delete
 //!
-//! - **切断**: セッションを閉じてキャッシュから外すだけ。保存済み接続は残るので、次にその
-//!   パスへ移動すると保存済み資格情報で自動的に再接続する。
-//! - **削除**: 切断したうえで、接続設定・保存された資格情報・ホスト鍵／サーバー証明書の
-//!   信頼記録まで消す。以後の移動は接続ダイアログへ誘導される。
+//! - **Disconnect**: only closes the session and removes it from the cache. The saved connection
+//!   remains, so the next navigation to that path reconnects automatically with the saved
+//!   credentials.
+//! - **Delete**: after disconnecting, also erases the connection settings, the saved credentials
+//!   and the trust records of the host key / server certificate. Later navigation is guided to the
+//!   connection dialog.
 //!
-//! 「再接続」ボタンは**意図的に置かない**。接続型 FS はいずれも遅延接続で、押しても実際に
-//! 繋がらず状態表示も変わらない（SMB の Reconnect は WNet が OS の接続を張るので実体がある）。
+//! A "Reconnect" button is **deliberately not provided**. Every connection file system connects
+//! lazily, so pressing it would not actually connect and would not change the status display
+//! (SMB's Reconnect has a real entity behind it, because WNet establishes the OS connection).
 //!
 //! [`SmbConnectionsDialog`]: crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog
 //! [`CloudConnectionsDialog`]: crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog
@@ -61,8 +65,8 @@ const ID_BTN_DISCONNECT: i32 = 104;
 const ID_BTN_FORGET: i32 = 105;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
-/// 「新規」のポップアップメニューの項目 id。`TrackPopupMenu` は 0 を「選択なし」に使うため
-/// 1 から採番する。
+/// The item ids of the "New" popup menu. `TrackPopupMenu` uses 0 for "no selection", so they are
+/// numbered from 1.
 const MENU_NEW_SFTP: usize = 1;
 const MENU_NEW_FTP: usize = 2;
 const MENU_NEW_WEBDAV: usize = 3;
@@ -79,15 +83,15 @@ const LISTVIEW_HEIGHT: i32 = 220;
 const LISTVIEW_COL_WIDTHS: [i32; 3] = [90, 300, 130];
 const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
-/// ボタン下マージン。
+/// The margin below the buttons.
 const BUTTON_BOTTOM: i32 = 12;
-/// ボタン上のセパレータ〜ボタン間マージン。
+/// The margin between the separator above the buttons and the buttons.
 const BUTTON_TOP_MARGIN: i32 = 12;
-/// 初期ダイアログ高さ。
+/// The initial dialog height.
 const DIALOG_CLIENT_HEIGHT: i32 =
     LISTVIEW_Y + LISTVIEW_HEIGHT + BUTTON_TOP_MARGIN + BUTTON_TOP_MARGIN + BUTTON_H + BUTTON_BOTTOM;
 
-/// ボタンは右揃えで 5 個並ぶ（新規／編集／切断／削除／閉じる）。
+/// Five buttons are lined up right-aligned (New / Edit / Disconnect / Delete / Close).
 const BUTTON_IDS: [i32; 5] = [
     ID_BTN_NEW,
     ID_BTN_EDIT,
@@ -96,7 +100,8 @@ const BUTTON_IDS: [i32; 5] = [
     ID_BTN_CLOSE,
 ];
 
-/// `calc_right_aligned_buttons` へ渡す個数（表と 1 か所でずれないよう [`BUTTON_IDS`] から導く）。
+/// The count passed to `calc_right_aligned_buttons` (derived from [`BUTTON_IDS`] so that it cannot
+/// drift from the table in a second place).
 const BUTTON_COUNT: i32 = BUTTON_IDS.len() as i32;
 
 const ALL_CONTROL_IDS: [i32; 6] = [
@@ -108,10 +113,10 @@ const ALL_CONTROL_IDS: [i32; 6] = [
     ID_BTN_CLOSE,
 ];
 
-/// 一覧の 1 行に出す 3 列を組み立てる。
+/// Builds the three columns shown in one row of the list.
 ///
-/// 状態列は「アプリがこのエンドポイントの FS を保持しているか」であって、ソケットが今この
-/// 瞬間張られているかではない（[`ConnectionRow::mounted`] の定義）。
+/// The status column is "whether the app holds the FS of this endpoint", not whether a socket is
+/// open at this very moment (the definition of [`ConnectionRow::mounted`]).
 fn row_columns(row: &ConnectionRow) -> [String; 3] {
     let status = if row.mounted {
         crate::fl!("connections-status-connected")
@@ -125,15 +130,17 @@ fn row_columns(row: &ConnectionRow) -> [String; 3] {
     ]
 }
 
-/// 一覧の再構築後に選び直す行を決める。
+/// Decides which row to select again after the list is rebuilt.
 ///
-/// **行番号より接続の identity を優先する。** [`ConnectionManagerService::rows`] は
-/// プロトコル・ホスト・ポート・ユーザー名で並べ直すので、編集でそれらを変えると対象行の位置が
-/// 動く。旧 index をそのまま選ぶと**別の接続がハイライトされ、続けて切断・削除すると意図しない
-/// 接続を操作する**。
+/// **The identity of the connection takes priority over the row number.**
+/// [`ConnectionManagerService::rows`] re-sorts by protocol, host, port and user name, so when an
+/// edit changes them the position of the target row moves. Selecting the old index as it is
+/// **highlights a different connection, and a following disconnect or delete would operate on an
+/// unintended connection**.
 ///
-/// `preferred_key` が一覧に見つからない場合（削除した／編集で消えた）だけ行番号へ落ち、
-/// 詰まってきた次の行（末尾なら最後の行）を選ぶ。
+/// Only when `preferred_key` is not found in the list (it was deleted, or disappeared in an edit)
+/// does it fall back to the row number and select the next row that moved up (the last row if it
+/// was at the end).
 fn restored_selection(
     previous_index: Option<usize>,
     preferred_key: Option<&str>,
@@ -155,16 +162,19 @@ fn restored_selection(
 
 struct DialogState {
     holders: ConnectionHolders,
-    /// 一覧に表示している行。ListView の行番号はこの並びを指す。
+    /// The rows shown in the list. The row numbers of the ListView refer to this order.
     rows: Vec<ConnectionRow>,
-    /// 次の再描画で選び直したい接続（`credential_key`）。編集で並び順が変わっても同じ接続を
-    /// 選び続けるために、操作した側が「どれを選び直すか」を identity で置いていく。
+    /// The connection to select again at the next redraw (`credential_key`). So that the same
+    /// connection stays selected even when an edit changes the order, the side that performed the
+    /// operation leaves "which one to select again" here as an identity.
     pending_selection: Option<String>,
-    /// 新規接続が成功したときの接続先。`Some` になったらダイアログを閉じて呼び出し側が開く。
+    /// The destination when a new connection succeeded. Once it is `Some`, the dialog closes and
+    /// the caller opens it.
     outcome: Option<ConnectOutcome>,
-    /// 削除して**もう使えなくなった**エンドポイント（[`ConnectionsDialogResult::invalidated`]）。
+    /// Endpoints that were deleted and are **no longer usable**
+    /// ([`ConnectionsDialogResult::invalidated`]).
     invalidated: Vec<ConnectionProfile>,
-    /// 接続し直したエンドポイント（[`ConnectionsDialogResult::reconnected`]）。
+    /// Endpoints that were connected again ([`ConnectionsDialogResult::reconnected`]).
     reconnected: Vec<ConnectionProfile>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -174,36 +184,42 @@ struct DialogState {
 }
 
 impl DialogState {
-    /// 手放したエンドポイントを控える。同じダイアログで先に接続し直していた分は取り下げる。
+    /// Notes an endpoint that was released. Any entry for the same endpoint that was connected
+    /// again earlier in the same dialog is withdrawn.
     ///
-    /// 同じ接続への操作は**後のものが最終状態**。「編集 → 切断」で付け替えを残すと、付け替えが
-    /// 保存済み設定から黙って繋ぎ直して切断を取り消す（#2877）。
+    /// For operations on the same connection, **the later one is the final state**. If "Edit →
+    /// Disconnect" left the re-pointing in place, the re-pointing would silently reconnect from
+    /// the saved settings and undo the disconnect (#2877).
     fn note_invalidated(&mut self, profile: ConnectionProfile) {
         self.reconnected.retain(|p| !p.same_endpoint(&profile));
         self.invalidated.push(profile);
     }
 
-    /// 接続し直したエンドポイントを控える。同じダイアログで先に手放していた分は取り下げる
-    /// （「切断 → 編集」の最終状態は接続済み。タブはホームへ退避させず新しい接続へ付け替える）。
+    /// Notes an endpoint that was connected again. Any entry for the same endpoint that was
+    /// released earlier in the same dialog is withdrawn (the final state of "Disconnect → Edit" is
+    /// connected; tabs are not set aside to Home but re-pointed to the new connection).
     ///
-    /// 先に接続し直していた同じ接続の控えも置き換える。タブの表示ユーザーは控えのユーザーへ
-    /// 書き換わる（#2886）ので、「alice → bob → carol」と 2 回編集して bob が残ると、実体は
-    /// carol で動くのに bob と表示される。
+    /// The note of the same connection that was connected again earlier is also replaced. The
+    /// displayed user of a tab is rewritten to the user in the note (#2886), so if the connection
+    /// is edited twice as "alice → bob → carol" and bob remains, the tab shows bob while the real
+    /// entity runs as carol.
     fn note_reconnected(&mut self, profile: ConnectionProfile) {
         self.withdraw_invalidated(&profile);
         self.reconnected.retain(|p| !p.same_endpoint(&profile));
         self.reconnected.push(profile);
     }
 
-    /// 同じダイアログで先に手放していたエンドポイントを取り下げる（後の接続が最終状態）。
+    /// Withdraws an endpoint that was released earlier in the same dialog (the later connection
+    /// is the final state).
     fn withdraw_invalidated(&mut self, profile: &ConnectionProfile) {
         self.invalidated.retain(|p| !p.same_endpoint(profile));
     }
 
-    /// レジストリを束ねたユースケースを組み立てて処理を行う。
+    /// Builds the use case that bundles the registries and performs the processing.
     ///
-    /// レジストリは `&dyn` の借用なので、サービスは操作のたびに作って捨てる（保持すると
-    /// `DialogState` に自己参照のライフタイムが要る）。組み立ては `Vec` 1 本で済む。
+    /// The registries are `&dyn` borrows, so the service is created and discarded on every
+    /// operation (holding it would need a self-referential lifetime in `DialogState`). Building it
+    /// takes only one `Vec`.
     fn with_service<R>(&self, f: impl FnOnce(&ConnectionManagerService<'_>) -> R) -> R {
         let service = ConnectionManagerService::new(vec![
             self.holders.sftp.as_ref(),
@@ -307,7 +323,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one of the band on, place them in the same group so that arrow keys
+            // move to the neighbor (#1697).
             if index == 0 {
                 builder.build()?
             } else {
@@ -319,7 +336,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// ウィンドウサイズ変更時にコントロールを再配置する。
+    /// Rearranges the controls when the window size changes.
     fn resize_controls(&self, window: HWND) {
         let dpi = self.dpi;
         let (client_w, client_h) = (self.client_w, self.client_h);
@@ -360,14 +377,16 @@ impl DialogState {
         }
     }
 
-    /// 保存済み接続を読み直して ListView を描き直す。
+    /// Reloads the saved connections and redraws the ListView.
     ///
-    /// 一覧の再構築のたびに `rows` を作り直すので、行番号は常に表示と一致する。
+    /// `rows` is rebuilt every time the list is rebuilt, so the row numbers always match what is
+    /// displayed.
     ///
-    /// `LVM_DELETEALLITEMS` は選択も落とすため、**再構築の前後で選択行を持ち越す**。
-    /// 持ち越さないと 1 操作するたびに選択が消えて編集／切断／削除が無効になり、そのつど
-    /// 選び直さないと次の操作ができない（実機で確認）。削除で行が減った場合は、詰まって
-    /// きた次の行（末尾なら最後の行）を選ぶ。
+    /// `LVM_DELETEALLITEMS` also drops the selection, so **the selected row is carried over across
+    /// the rebuild**. Without that, the selection disappears after every single operation, Edit /
+    /// Disconnect / Delete become disabled, and the next operation is impossible unless the row is
+    /// selected again each time (confirmed on a real machine). When a deletion reduces the rows,
+    /// the next row that moved up (the last row if it was at the end) is selected.
     fn refresh_list(&mut self, window: HWND) {
         let previous_index = Self::selected_row(window);
         let preferred_key = self.pending_selection.take();
@@ -435,7 +454,8 @@ impl DialogState {
         }
     }
 
-    /// 選択行が要るボタン（編集／切断／削除）を選択有無で有効・無効にする。
+    /// Enables or disables the buttons that need a selected row (Edit / Disconnect / Delete)
+    /// depending on whether there is a selection.
     fn update_button_states(window: HWND) {
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -463,21 +483,23 @@ impl DialogState {
         }
     }
 
-    /// 「新規」: プロトコルを選ばせてから、そのプロトコルの接続フローを実行する。
+    /// "New": lets the user choose a protocol and then runs the connection flow of that protocol.
     ///
-    /// 接続に成功したら [`Self::outcome`] へ接続先を控えてダイアログを閉じる（呼び出し側が
-    /// そこへ移動する）。プロトコルごとに接続ダイアログの入力項目が違うため、1 枚の汎用
-    /// フォームにはせず既存の各接続ダイアログをそのまま使う。
+    /// When the connection succeeds, the destination is noted in [`Self::outcome`] and the dialog
+    /// closes (the caller navigates there). The input items of the connection dialog differ per
+    /// protocol, so instead of one generic form the existing connection dialogs are used as they
+    /// are.
     fn handle_new(&mut self, window: HWND) {
         let Some(kind) = Self::pick_protocol(window) else {
             return;
         };
         let outcome = ConnectFlow::connect(window, self.h_font, &self.holders, kind, None);
         if let Some(outcome) = outcome {
-            // 既存のエンドポイントへ登録内容を変えて新規で繋いだ場合も、ホルダーは旧インスタンスを
-            // 置き換える。付け替えは `outcome` を受け取った呼び出し側（`navigate_after_connect`）が
-            // 行うので、ここでは控えず、先に控えていた分（手放した・編集で繋ぎ直した）も取り下げる
-            // ——2 回付け替えると検索結果のタブが検索をやり直す（#2877）。
+            // Even when an existing endpoint is newly connected with changed registration contents,
+            // the holder replaces the old instance. The re-pointing is done by the caller that
+            // receives `outcome` (`navigate_after_connect`), so it is not noted here, and what was
+            // noted earlier (released, or reconnected by an edit) is also withdrawn — re-pointing
+            // twice would make a search-result tab redo the search (#2877).
             self.withdraw_invalidated(&outcome.profile);
             self.reconnected
                 .retain(|p| !p.same_endpoint(&outcome.profile));
@@ -486,7 +508,7 @@ impl DialogState {
         }
     }
 
-    /// 「新規」ボタンの直下にプロトコル選択のポップアップメニューを出す。
+    /// Shows the protocol-selection popup menu right below the "New" button.
     fn pick_protocol(window: HWND) -> Option<ConnectionKind> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -508,7 +530,8 @@ impl DialogState {
                 );
             }
 
-            // 「新規」ボタンの左下に出す（画面座標）。ボタンが取れない場合はダイアログの左下。
+            // Show it at the lower left of the "New" button (screen coordinates). If the button
+            // cannot be obtained, at the lower left of the dialog.
             let mut origin = POINT::default();
             let anchor = GetDlgItem(Some(window), ID_BTN_NEW).unwrap_or(window);
             let mut rect = RECT::default();
@@ -535,17 +558,18 @@ impl DialogState {
                 MENU_NEW_S3 => Some(ConnectionKind::S3),
                 MENU_NEW_SEAFILE => Some(ConnectionKind::Seafile),
                 MENU_NEW_MEGA => Some(ConnectionKind::Mega),
-                // 0 は「何も選ばずに閉じた」。
+                // 0 means "closed without choosing anything".
                 _ => None,
             }
         }
     }
 
-    /// 「編集」: 保存済みの値を初期値に接続ダイアログを開き、確立できたら保存し直す。
+    /// "Edit": opens the connection dialog with the saved values as initial values and, once the
+    /// connection can be established, saves it again.
     ///
-    /// 接続先そのもの（scheme / host / port / アクセスキー ID）を変えた場合は
-    /// [`ConnectionManagerService::forget_replaced`] が古いエントリを後始末する——
-    /// 保存し直しただけでは古いプロファイルと DPAPI ファイルが孤児として残るため。
+    /// When the destination itself (scheme / host / port / access key ID) is changed,
+    /// [`ConnectionManagerService::forget_replaced`] cleans up the old entry — because merely
+    /// saving again would leave the old profile and the DPAPI file behind as orphans.
     fn handle_edit(&mut self, window: HWND) {
         let Some(index) = Self::selected_row(window) else {
             return;
@@ -554,7 +578,8 @@ impl DialogState {
             return;
         };
         let Some(kind) = ConnectionKind::from_scheme(&row.profile.scheme) else {
-            // 一覧に載るのは接続型 FS だけなので通常は起こらない（将来スキームを足したときの保険）。
+            // Only connection file systems appear in the list, so this normally does not happen (a
+            // safeguard for when a scheme is added in the future).
             log::warn!(
                 "ConnectionsDialog: no connect dialog for scheme {}",
                 row.profile.scheme
@@ -565,27 +590,31 @@ impl DialogState {
         let Some(outcome) =
             ConnectFlow::connect(window, self.h_font, &self.holders, kind, Some(&row.profile))
         else {
-            // 取り消したら選択はそのまま（identity は変わっていない）。
+            // If canceled, the selection stays as it is (the identity has not changed).
             self.pending_selection = Some(row.profile.credential_key());
             return;
         };
 
-        // 接続先を変えた場合、再描画後の行番号は別の接続を指す。選び直す先を identity で控える。
+        // If the destination was changed, the row number after the redraw points to a different
+        // connection. Note which one to select again as an identity.
         self.pending_selection = Some(outcome.profile.credential_key());
 
-        // 置き換えで消える側は、開いているペインから見ると「削除された接続」と同じ。
+        // The side that disappears through replacement is, to an open pane, the same as a
+        // "deleted connection".
         if !row.profile.same_endpoint(&outcome.profile) {
             self.note_invalidated(row.profile.clone());
         }
-        // 接続先を変えずに登録内容を変えた編集では、ホルダーが旧インスタンスを retire して
-        // 置き換える。そのエンドポイントを開いているタブを新しいインスタンスへ付け替えさせる
-        // （#2877。登録内容が同じなら置き換わっておらず、付け替えは何もしない）。
+        // In an edit that changes the registration contents without changing the destination, the
+        // holder retires the old instance and replaces it. Have the tabs that have that endpoint
+        // open re-pointed to the new instance (#2877. If the registration contents are the same,
+        // nothing was replaced and the re-pointing does nothing).
         self.note_reconnected(outcome.profile.clone());
 
         if let Err(e) = self.with_service(|service| service.forget_replaced(&row, &outcome.profile))
         {
-            // 新しい接続は保存できているので、残ったのは古いエントリの後始末だけ。
-            // 一覧に古い行が残るのを見せてしまうため、黙らせずに提示する。
+            // The new connection has been saved, so all that is left is the cleanup of the old
+            // entry. The old row would be left visible in the list, so show the error instead of
+            // keeping quiet.
             DialogHelper::show_error_message(
                 window,
                 &crate::fl!("connections-dialog-title"),
@@ -597,7 +626,8 @@ impl DialogState {
         }
     }
 
-    /// 「切断」: セッションを閉じてキャッシュから外す。保存済み接続は残す。
+    /// "Disconnect": closes the session and removes it from the cache. The saved connection
+    /// remains.
     fn handle_disconnect(&mut self, window: HWND) {
         let Some(index) = Self::selected_row(window) else {
             return;
@@ -605,17 +635,20 @@ impl DialogState {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
-        // 切断は identity を変えないが、行番号ではなく identity で選び直しておけば
-        // 別セッションが一覧を書き換えていても同じ接続に留まる。
+        // A disconnect does not change the identity, but if the row is selected again by identity
+        // rather than by row number, the selection stays on the same connection even if another
+        // session has rewritten the list.
         self.pending_selection = Some(row.profile.credential_key());
         self.with_service(|service| service.disconnect(&row));
-        // 切断もペインへ反映させる。キャッシュから外すだけでは、その接続を開いているペインが
-        // 掴んだままの FS を使い続ける——WebDAV / S3 は HTTP クライアントごと保持しているので、
-        // 一覧は「未接続」なのに実際には繋がったまま操作できてしまう。
+        // Reflect the disconnect in the panes too. Merely removing it from the cache leaves the
+        // pane that has the connection open using the FS it still holds — WebDAV / S3 keep the
+        // HTTP client as well, so although the list says "Not connected", the pane can still
+        // operate while actually connected.
         self.note_invalidated(row.profile.clone());
     }
 
-    /// 「削除」: 何を消すかを確認したうえで、接続設定・資格情報・TOFU 記録まで消す。
+    /// "Delete": after confirming what will be erased, erases the connection settings, the
+    /// credentials and the TOFU records.
     fn handle_forget(&mut self, window: HWND) {
         let Some(index) = Self::selected_row(window) else {
             return;
@@ -624,7 +657,7 @@ impl DialogState {
             return;
         };
 
-        // 元に戻せない操作なので、消す対象を並べて確認する。
+        // This operation cannot be undone, so list what will be erased and confirm.
         let confirmed = DialogHelper::confirm_yes_no(
             window,
             &crate::fl!("connections-forget-confirm-title"),
@@ -695,7 +728,8 @@ impl DialogHandler for DialogState {
         match id {
             ID_BTN_NEW => {
                 self.handle_new(window);
-                // 新規接続が成立していればウィンドウは閉じている（再描画しない）。
+                // If a new connection was established, the window is already closed (do not
+                // redraw).
                 if self.outcome.is_none() {
                     self.refresh_list(window);
                 }
@@ -742,7 +776,7 @@ impl DialogHandler for DialogState {
                 suggested_rect.bottom - suggested_rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            // コントロールの再配置は WM_SIZE が行うので、ここは列幅だけ更新する。
+            // WM_SIZE rearranges the controls, so only the column widths are updated here.
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 for (i, &width) in LISTVIEW_COL_WIDTHS.iter().enumerate() {
                     SendMessageW(
@@ -795,33 +829,38 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 接続の管理ダイアログの結果。
+/// The result of the connection management dialog.
 #[derive(Default)]
 pub struct ConnectionsDialogResult {
-    /// 新規接続が成立した場合の接続先（呼び出し側がそこへ移動する）。
+    /// The destination when a new connection was established (the caller navigates there).
     pub outcome: Option<ConnectOutcome>,
-    /// このダイアログで**手放した**エンドポイント（切断・削除・編集で置き換えられた旧接続）。
+    /// Endpoints **released** in this dialog (old connections that were disconnected, deleted, or
+    /// replaced by an edit).
     ///
-    /// ホルダーのキャッシュから外しても、**ペインが既に掴んでいる `Arc<dyn FileSystem>` までは
-    /// 無効化できない**。特に WebDAV / S3 は HTTP クライアントが資格情報ごと生きているため、
-    /// 切断後も「未接続」表示のまま操作でき、削除後も消したはずの資格情報で通信できてしまう。
-    /// 呼び出し側はこの一覧を見て、該当するペインをその場から離脱させる。
+    /// Removing them from the holder's cache **cannot invalidate the `Arc<dyn FileSystem>` that a
+    /// pane already holds**. In particular, WebDAV / S3 keep the HTTP client alive along with the
+    /// credentials, so after a disconnect the pane can still operate while showing "Not
+    /// connected", and after a delete it can still communicate with the credentials that were
+    /// supposed to be erased. The caller looks at this list and moves the corresponding panes away
+    /// from that location on the spot.
     pub invalidated: Vec<ConnectionProfile>,
-    /// このダイアログの「編集」で**接続し直した**エンドポイント（#2877）。「新規」の接続先は
-    /// [`outcome`](Self::outcome) を受け取る側が付け替えるのでここには載せない。
+    /// Endpoints **connected again** by "Edit" in this dialog (#2877). The destination of "New" is
+    /// not listed here, because the side that receives [`outcome`](Self::outcome) re-points it.
     ///
-    /// 同じエンドポイントへ登録内容（ユーザー名・資格情報）を変えて繋ぎ直すと、ホルダーが旧
-    /// インスタンスを retire して新しいものに置き換える（同じ内容なら置き換えず、付け替えは
-    /// 何もしない）。そこを開いているペインは旧 `Arc` を掴んだままなので、呼び出し側はこの一覧を
-    /// 見て、該当するタブを同じ場所のまま新しいインスタンスへ付け替える。
-    /// [`invalidated`](Self::invalidated) とは重ならない（同じ接続は後の操作だけが残る）。
+    /// When the same endpoint is connected again with changed registration contents (user name,
+    /// credentials), the holder retires the old instance and replaces it with a new one (if the
+    /// contents are the same it does not replace, and the re-pointing does nothing). A pane that
+    /// has it open still holds the old `Arc`, so the caller looks at this list and re-points the
+    /// corresponding tabs to the new instance, keeping the same location.
+    /// It does not overlap with [`invalidated`](Self::invalidated) (for the same connection only
+    /// the later operation remains).
     pub reconnected: Vec<ConnectionProfile>,
 }
 
 pub struct ConnectionsDialog;
 
 impl ConnectionsDialog {
-    /// 接続の管理ダイアログをモーダルで表示する。
+    /// Shows the connection management dialog modally.
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -862,7 +901,8 @@ impl ConnectionsDialog {
         match handle {
             Ok(hwnd) => {
                 DialogHelper::run_modal_loop(parent, hwnd);
-                // `Rc::into_raw` で渡した所有権をここで回収する（wndproc は借用しかしていない）。
+                // Take back here the ownership handed over with `Rc::into_raw` (the wndproc only
+                // borrows).
                 let state = unsafe { Rc::from_raw(state_ptr) };
                 let mut state = state.borrow_mut();
                 ConnectionsDialogResult {
@@ -889,7 +929,7 @@ mod tests {
     use crate::domain::connection_registry::ConnectionRegistry;
     use crate::domain::error::AppError;
 
-    /// 一覧の行を組み立てるだけのレジストリ（`row_columns` を実データ無しで確かめる）。
+    /// A registry that only builds the list rows (checks `row_columns` without real data).
     struct StubRegistry {
         profiles: Vec<ConnectionProfile>,
         mounted: bool,
@@ -942,12 +982,13 @@ mod tests {
     #[test]
     fn test_row_columns_status_follows_mounted() {
         crate::tests::i18n::init_i18n();
-        // 状態列は「アプリが FS を保持しているか」。取り違えると切断済みを接続中と見せる。
+        // The status column is "whether the app holds the FS". Mixing it up would show a
+        // disconnected one as connected.
         let connected = columns_for("sftp", true);
         let disconnected = columns_for("sftp", false);
         assert_ne!(
             connected[2], disconnected[2],
-            "接続中と未接続で別の文言が出ること"
+            "different wording must appear for connected and not connected"
         );
         assert_eq!(
             disconnected[2],
@@ -957,11 +998,12 @@ mod tests {
 
     #[test]
     fn test_button_layout_covers_every_button() {
-        // 生成・再配置・フォント適用が同じ表を読むこと（追加時の付け忘れを構造的に防ぐ）。
+        // Creation, rearrangement and font application read the same table (structurally
+        // preventing a forgotten entry when a button is added).
         for id in BUTTON_IDS {
             assert!(
                 ALL_CONTROL_IDS.contains(&id),
-                "ボタン {id} が ALL_CONTROL_IDS に無い（DPI 変更でフォントが取り残される）"
+                "button {id} is missing from ALL_CONTROL_IDS (a DPI change leaves its font behind)"
             );
         }
         assert!(ALL_CONTROL_IDS.contains(&ID_LISTVIEW));
@@ -970,34 +1012,36 @@ mod tests {
 
     #[test]
     fn test_listview_fits_above_the_button_bar() {
-        // 初期高さの内訳が破綻していないこと（ボタン帯とリストが重ならない）。
+        // The breakdown of the initial height must not be broken (the button band and the list do
+        // not overlap).
         let button_bar_top = DIALOG_CLIENT_HEIGHT - (BUTTON_H + BUTTON_BOTTOM + BUTTON_TOP_MARGIN);
         assert!(
             LISTVIEW_Y + LISTVIEW_HEIGHT <= button_bar_top,
-            "リストの下端 {} がボタン帯の上端 {} を越えている",
+            "the bottom of the list {} is past the top of the button band {}",
             LISTVIEW_Y + LISTVIEW_HEIGHT,
             button_bar_top
         );
         let total_col_width: i32 = LISTVIEW_COL_WIDTHS.iter().sum();
         assert!(
             total_col_width <= LISTVIEW_WIDTH,
-            "列幅の合計 {total_col_width} がリスト幅 {LISTVIEW_WIDTH} を越えている"
+            "the total column width {total_col_width} exceeds the list width {LISTVIEW_WIDTH}"
         );
     }
 
     #[test]
     fn test_buttons_fit_in_the_initial_width() {
-        // ボタンは 5 個ある（既存ダイアログより 1 個多い）。右揃えの左端が負にならないこと。
+        // There are five buttons (one more than in the existing dialogs). The left edge of the
+        // right-aligned row must not become negative.
         let xs = DialogHelper::calc_right_aligned_buttons(DIALOG_CLIENT_WIDTH, BUTTON_COUNT, 96);
         assert_eq!(xs.len(), BUTTON_IDS.len());
         assert!(
             xs[0] >= MARGIN_H,
-            "左端のボタンが左マージン {MARGIN_H} からはみ出す: x={}",
+            "the leftmost button sticks out of the left margin {MARGIN_H}: x={}",
             xs[0]
         );
     }
 
-    /// `rows()` と同じ並び（プロトコル → ホスト）で 3 行を作る。
+    /// Builds three rows in the same order as `rows()` (protocol → host).
     fn sample_rows() -> Vec<ConnectionRow> {
         let registry = StubRegistry {
             profiles: vec![
@@ -1012,7 +1056,8 @@ mod tests {
 
     #[test]
     fn test_restored_selection_keeps_the_row_across_a_refresh() {
-        // 操作のたびに選択が消えると、編集／切断／削除がそのつど無効になる（実機で踏んだ）。
+        // If the selection disappears after every operation, Edit / Disconnect / Delete become
+        // disabled each time (hit on a real machine).
         let rows = sample_rows();
         assert_eq!(restored_selection(Some(1), None, &rows), Some(1));
         assert_eq!(restored_selection(Some(0), None, &rows), Some(0));
@@ -1020,30 +1065,33 @@ mod tests {
 
     #[test]
     fn test_restored_selection_clamps_after_a_delete() {
-        // 末尾を削除したら、消えた行番号ではなく最後の行を選ぶ。
+        // After deleting the last row, select the last row rather than the row number that is gone.
         let rows = sample_rows();
         assert_eq!(restored_selection(Some(3), None, &rows), Some(2));
-        // 選択が無ければ選び直さない。空になったら選べない。
+        // With no selection, nothing is selected again. Once the list is empty, nothing can be
+        // selected.
         assert_eq!(restored_selection(None, None, &rows), None);
         assert_eq!(restored_selection(Some(0), None, &[]), None);
     }
 
     #[test]
     fn test_restored_selection_follows_the_identity_when_the_row_moved() {
-        // 編集でホストを変えると並び順が動く。行番号のままだと**別の接続**を選んでしまい、
-        // 続けて切断・削除すると意図しない接続を操作する。
+        // Changing the host in an edit moves the sort order. Keeping the row number would select a
+        // **different connection**, and a following disconnect or delete would operate on an
+        // unintended connection.
         let rows = sample_rows();
-        let moved = rows[2].profile.credential_key(); // c.example（元は行 0 を編集したつもり）
+        let moved = rows[2].profile.credential_key(); // c.example (row 0 was supposedly edited)
         assert_eq!(
             restored_selection(Some(0), Some(&moved), &rows),
             Some(2),
-            "identity が行番号より優先されること"
+            "the identity must take priority over the row number"
         );
     }
 
     #[test]
     fn test_restored_selection_falls_back_when_the_identity_is_gone() {
-        // 指定した接続が一覧から消えている（削除された・別セッションが消した）場合は行番号へ落ちる。
+        // If the specified connection has disappeared from the list (it was deleted, or another
+        // session removed it), fall back to the row number.
         let rows = sample_rows();
         assert_eq!(
             restored_selection(Some(1), Some("sftp_gone_example_p22"), &rows),
@@ -1052,13 +1100,14 @@ mod tests {
         assert_eq!(
             restored_selection(Some(9), Some("sftp_gone_example_p22"), &rows),
             Some(2),
-            "行番号へ落ちたうえで末尾へ寄せる"
+            "fall back to the row number, then clamp to the end"
         );
     }
 
     #[test]
     fn test_popup_menu_ids_are_distinct_and_nonzero() {
-        // `TrackPopupMenu` は 0 を「選択なし」に使う。0 を割り当てると取り消しと区別が付かない。
+        // `TrackPopupMenu` uses 0 for "no selection". Assigning 0 could not be told apart from a
+        // cancel.
         let ids = [
             MENU_NEW_SFTP,
             MENU_NEW_FTP,
@@ -1095,11 +1144,12 @@ mod tests {
         }
     }
 
-    /// **同じ接続への操作は後のものだけが残る**（#2877）。
+    /// **For operations on the same connection, only the later one remains** (#2877).
     ///
-    /// 「編集 → 切断」で付け替えが残ると、呼び出し側の付け替えが保存済み設定から黙って
-    /// 繋ぎ直して切断を取り消す。「切断 → 編集」で退避が残ると、繋ぎ直したのにタブがホームへ
-    /// 飛ばされる。別の接続は互いに取り下げない。
+    /// If the re-pointing remained after "Edit → Disconnect", the caller's re-pointing would
+    /// silently reconnect from the saved settings and undo the disconnect. If the set-aside entry
+    /// remained after "Disconnect → Edit", the tab would be sent to Home even though the
+    /// connection was made again. Different connections do not withdraw each other.
     #[test]
     fn the_later_operation_on_the_same_endpoint_wins() {
         let nas = profile("sftp", "nas.local", 22, "alice");
@@ -1124,8 +1174,9 @@ mod tests {
         assert_eq!(disconnected_then_edited.reconnected, vec![nas_as_bob]);
     }
 
-    /// **同じ接続を 2 回編集したら、後の控えだけが残る**（#2886）。タブの表示ユーザーは控えの
-    /// ユーザーへ書き換わるので、先の控えが残ると実体と違うユーザーを表示する。
+    /// **If the same connection is edited twice, only the later note remains** (#2886). The
+    /// displayed user of a tab is rewritten to the user in the note, so if the earlier note
+    /// remained, a user different from the real entity would be displayed.
     #[test]
     fn editing_the_same_endpoint_twice_keeps_only_the_later_user() {
         let nas_as_bob = profile("sftp", "nas.local", 22, "bob");

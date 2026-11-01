@@ -1,9 +1,10 @@
-//! FTP / FTPS 接続ダイアログ（#871）。
+//! The FTP / FTPS connection dialog (#871).
 //!
-//! host / port / user / password と「FTPS (TLS) を使う」「匿名接続」「資格情報を保存する」を
-//! 収集する。`sftp_connect_dialog` と同じ `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`
-//! 構成。FTPS チェックは既定オン（暗号化推奨）で、オフ（平文 FTP）にすると警告ラベルを表示する。
-//! 匿名チェックで user/password 欄を無効化し、`anonymous` ログインを使う。
+//! Collects host / port / user / password and "Use FTPS (TLS) (recommended)", "Anonymous
+//! connection" and "Save credentials". It has the same structure as `sftp_connect_dialog`:
+//! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`. The FTPS check is on by default
+//! (encryption recommended), and turning it off (plain FTP) shows a warning label. The anonymous
+//! check disables the user/password fields and uses the `anonymous` sign-in.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,15 +31,15 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED / BST_UNCHECKED。
+/// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 
-/// 匿名接続時に使うユーザー名／パスワード（メールアドレス風）。
+/// The user name / password used for an anonymous connection (email-address-like).
 const ANON_USER: &str = "anonymous";
 const ANON_PASS: &str = "anonymous@nextfiler";
 
-// コントロール ID
+// Control IDs
 const ID_HOST_LABEL: i32 = 101;
 const ID_HOST_EDIT: i32 = 102;
 const ID_PORT_LABEL: i32 = 103;
@@ -54,7 +55,7 @@ const ID_SAVE_CREDS: i32 = 112;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
 const LABEL_WIDTH: i32 = 100;
 const EDIT_X: i32 = 130;
@@ -91,15 +92,16 @@ const ALL_CONTROL_IDS: [i32; 14] = [
     ID_CANCEL_BTN,
 ];
 
-/// FTP 接続ダイアログの結果。presentation の接続フローがこれを受けて証明書 TOFU・
-/// 資格情報の永続化・FS 解決を行う。
+/// The result of the FTP connection dialog. The connection flow in the presentation layer
+/// receives it and performs the certificate TOFU, the persistence of the credentials and the
+/// resolution of the FS.
 pub struct FtpConnectResult {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// FTPS（Explicit TLS）を使うか。
+    /// Whether to use FTPS (Explicit TLS).
     pub secure: bool,
-    /// ユーザー名／パスワード（匿名なら `anonymous` / メールアドレス風）。
+    /// User name / password (for anonymous, `anonymous` / email-address-like).
     pub credential: Credential,
     pub save_credentials: bool,
 }
@@ -117,8 +119,9 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // ホスト名やユーザー名、パスワードは表示幅より長くなりうるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because a host name, a user name or a
+        // password can be longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let pass_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
@@ -157,7 +160,7 @@ impl DialogState {
             &crate::fl!("ftp-connect-dialog-user"),
         )?;
 
-        // パスワード行
+        // The password row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("ftp-connect-dialog-password"))
             .rect(MARGIN_LEFT, PASS_Y + 2, LABEL_WIDTH, 20)
@@ -171,7 +174,7 @@ impl DialogState {
             .id(ID_PASS_EDIT)
             .build()?;
 
-        // 匿名接続チェックボックス
+        // The "Anonymous connection" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("ftp-connect-dialog-anonymous"))
@@ -180,7 +183,7 @@ impl DialogState {
             .id(ID_ANON)
             .build()?;
 
-        // FTPS（TLS）チェックボックス
+        // The FTPS (TLS) check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("ftp-connect-dialog-use-tls"))
@@ -189,14 +192,14 @@ impl DialogState {
             .id(ID_SECURE)
             .build()?;
 
-        // 平文警告ラベル（FTPS オフ時のみ表示）
+        // The plain-text warning label (shown only when FTPS is off)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("ftp-connect-dialog-plain-warning"))
             .rect(MARGIN_LEFT, WARN_Y, CHECKBOX_WIDTH, 20)
             .id(ID_WARN)
             .build()?;
 
-        // 資格情報を保存するチェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("ftp-connect-dialog-save-credentials"))
@@ -205,7 +208,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続 / キャンセルボタン
+        // The Connect / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -217,7 +220,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -228,7 +232,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// 匿名チェックに応じて user/password 欄を有効／無効化する。
+    /// Enables / disables the user/password fields depending on the anonymous check.
     fn set_anon_fields_enabled(window: HWND, anon: bool) {
         let set = |ctrl_id: i32, enabled: bool| unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -241,7 +245,7 @@ impl DialogState {
         set(ID_PASS_EDIT, !anon);
     }
 
-    /// FTPS チェックに応じて平文警告ラベルの表示／非表示を切り替える。
+    /// Shows or hides the plain-text warning label depending on the FTPS check.
     fn update_plain_warning(window: HWND, secure: bool) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_WARN) {
@@ -339,7 +343,7 @@ impl DialogState {
     }
 }
 
-/// ダイアログの各欄の生の入力。
+/// The raw input of each field of the dialog.
 struct FtpConnectInput {
     host: String,
     port: String,
@@ -350,7 +354,7 @@ struct FtpConnectInput {
     save_creds: bool,
 }
 
-/// 入力が足りない・不正な欄（判定の順に並べる）。
+/// A field whose input is missing or invalid (listed in the order of the checks).
 #[derive(Debug, PartialEq, Eq)]
 enum FtpConnectField {
     Host,
@@ -359,19 +363,23 @@ enum FtpConnectField {
     Password,
 }
 
-/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+/// Validates the input and builds the connection result. If a field is empty or invalid, that
+/// field is returned.
 ///
-/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
-/// 残すと証明書 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
-/// 同じ接続先が別エントリになる。password は空白も文字の一部なので落とさない。
-/// 匿名接続は `ANON_USER` / `ANON_PASS` の固定値を使い、user / password 欄は見ない。
+/// host / user take the value with leading and trailing whitespace (including tabs and full-width
+/// spaces) removed (#2510; aligned with SMB in #2506). If it were kept, the whitespace would flow
+/// as it is into the certificate TOFU record, the saved credentials, the profile and the
+/// VirtualPath, and the same destination would become a different entry. password keeps its
+/// whitespace, because whitespace is part of the characters.
+/// An anonymous connection uses the fixed values `ANON_USER` / `ANON_PASS` and does not look at
+/// the user / password fields.
 fn collect_result(input: FtpConnectInput) -> Result<FtpConnectResult, FtpConnectField> {
     let host = input.host.trim();
     if host.is_empty() {
         return Err(FtpConnectField::Host);
     }
 
-    // ポート: 空なら既定 21、非空は u16 として妥当であること。
+    // Port: 21 by default if empty; if not empty it must be valid as a u16.
     let port_raw = input.port.trim();
     let port = if port_raw.is_empty() {
         21
@@ -437,7 +445,7 @@ impl DialogHandler for DialogState {
         if !self.initial_user.is_empty() {
             Self::set_edit_text(window, ID_USER_EDIT, &self.initial_user);
         }
-        // FTPS 既定オン。警告ラベルは初期状態に合わせて表示制御。
+        // FTPS is on by default. The warning label is shown or hidden to match the initial state.
         Self::set_checked(window, ID_SECURE, self.initial_secure);
         Self::set_checked(window, ID_SAVE_CREDS, true);
         Self::set_anon_fields_enabled(window, false);
@@ -577,9 +585,9 @@ impl DialogHandler for DialogState {
 pub struct FtpConnectDialog;
 
 impl FtpConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
-    /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー `ftp://user@host:port` から
-    /// フォールバックで開く場合など）。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
+    /// Specifying `initial_*` makes them the initial values of the fields (for example when it is
+    /// opened as a fallback from the address bar `ftp://user@host:port`).
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -599,7 +607,8 @@ impl FtpConnectDialog {
             initial_host: initial_host.unwrap_or("").to_string(),
             initial_port: initial_port.unwrap_or(21),
             initial_user: initial_user.unwrap_or("").to_string(),
-            // 既定は FTPS 推奨（オン）。アドレスバー ftp:// で開いた場合のみ平文既定。
+            // The default is FTPS, recommended (on). Plain text is the default only when opened
+            // from the address bar with ftp://.
             initial_secure: initial_secure.unwrap_or(true),
         }));
 
@@ -661,7 +670,8 @@ mod tests {
         (username, password)
     }
 
-    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    /// collect_result(): drops the leading and trailing whitespace (including tabs and full-width
+    /// spaces) of host / user (#2510)
     #[test]
     fn collect_result_trims_host_and_user() {
         let got = collect_result(FtpConnectInput {
@@ -678,7 +688,8 @@ mod tests {
         assert!(got.save_credentials);
     }
 
-    /// collect_result(): password の空白は文字の一部なので落とさない
+    /// collect_result(): the whitespace of password is part of the characters, so it is not
+    /// dropped
     #[test]
     fn collect_result_keeps_password_whitespace() {
         let got = collect_result(FtpConnectInput {
@@ -689,7 +700,8 @@ mod tests {
         assert_eq!(username_password(&got).1, " p w ");
     }
 
-    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空の password は、その欄を返す（上の欄から順に判定）
+    /// collect_result(): a whitespace-only host / an invalid port / a whitespace-only user / an
+    /// empty password returns that field (checked in order from the top field)
     #[test]
     fn collect_result_rejects_blank_fields_in_order() {
         let err = |i: FtpConnectInput| collect_result(i).err();
@@ -732,7 +744,8 @@ mod tests {
         );
     }
 
-    /// collect_result(): 匿名接続は user / password 欄を見ず固定値を使う
+    /// collect_result(): an anonymous connection does not look at the user / password fields and
+    /// uses fixed values
     #[test]
     fn collect_result_anonymous_ignores_user_fields() {
         let got = collect_result(FtpConnectInput {
@@ -746,7 +759,7 @@ mod tests {
         assert_eq!(username_password(&got), (ANON_USER, ANON_PASS));
     }
 
-    /// collect_result(): port 欄が空白だけなら既定の 21
+    /// collect_result(): if the port field is whitespace only, the default 21
     #[test]
     fn collect_result_default_port() {
         let got = collect_result(FtpConnectInput {

@@ -1,16 +1,18 @@
-//! S3 接続ダイアログ（#407）。
+//! The S3 connection dialog (#407).
 //!
-//! エンドポイント（host / port）・リージョン・アクセスキー ID・シークレットアクセスキーと、
-//! 「HTTPS を使う」「資格情報を保存する」を収集する。`webdav_connect_dialog` と同じ
-//! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成。
+//! Collects the endpoint (host / port), the region, the access key ID, the secret access key, and
+//! "Use HTTPS (recommended)" and "Save credentials". It has the same structure as
+//! `webdav_connect_dialog`: `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`.
 //!
-//! WebDAV 版との違い:
+//! Differences from the WebDAV version:
 //!
-//! - **匿名接続が無い。** S3 は署名の無い要求を（公開バケットの GET を除き）受け付けず、
-//!   バケット一覧すら取れないため、アクセスキーは必須。
-//! - **リージョン欄がある。** 署名の資格情報スコープに入るので、間違うと
-//!   `SignatureDoesNotMatch` / `AuthorizationHeaderMalformed` で全操作が失敗する。
-//! - **HTTPS 既定オンで、平文は `s3http://`。** 短いスキーム（`s3://`）が HTTPS 側。
+//! - **There is no anonymous connection.** S3 accepts no unsigned request (except a GET on a
+//!   public bucket) and cannot even list buckets, so an access key is required.
+//! - **There is a region field.** It goes into the credential scope of the signature, so a wrong
+//!   one makes every operation fail with `SignatureDoesNotMatch` /
+//!   `AuthorizationHeaderMalformed`.
+//! - **HTTPS is on by default, and plain text is `s3http://`.** The short scheme (`s3://`) is the
+//!   HTTPS side.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,14 +39,15 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED / BST_UNCHECKED。
+/// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 
-/// リージョン未入力時の既定。AWS 以外（MinIO 等）でも広く受け入れられる値。
+/// The default when no region is entered. A value that is widely accepted outside AWS too (MinIO
+/// and others).
 const DEFAULT_REGION: &str = "us-east-1";
 
-// コントロール ID
+// Control IDs
 const ID_HOST_LABEL: i32 = 101;
 const ID_HOST_EDIT: i32 = 102;
 const ID_PORT_LABEL: i32 = 103;
@@ -63,10 +66,11 @@ const ID_SAVE_CREDS: i32 = 115;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
-/// ラベル列の幅。**最長ラベルは「シークレットアクセスキー:」**で、WebDAV 版の 100 はもちろん
-/// 130 でも実機（150% DPI・日本語）で末尾が見切れた（実測して調整）。
+/// The width of the label column. **The longest label is "Secret access key:"**, and neither the
+/// 100 of the WebDAV version nor even 130 was enough: the end was cut off on a real machine (150%
+/// DPI, Japanese) (adjusted by measurement).
 const LABEL_WIDTH: i32 = 165;
 const EDIT_X: i32 = 195;
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
@@ -106,26 +110,27 @@ const ALL_CONTROL_IDS: [i32; 17] = [
     ID_CANCEL_BTN,
 ];
 
-/// S3 接続ダイアログの結果。presentation の接続フローがこれを受けて資格情報の
-/// 永続化・FS 解決を行う。
+/// The result of the S3 connection dialog. The connection flow in the presentation layer receives
+/// it and performs the persistence of the credentials and the resolution of the FS.
 pub struct S3ConnectResult {
     pub host: String,
     pub port: u16,
-    /// 接続後に開くパス（`/バケット/キー`。既定 `/` ＝ バケット一覧）。
+    /// The path to open after connecting (`/bucket/key`; the default `/` = the bucket list).
     pub path: String,
-    /// アクセスキー ID（`VirtualPath::S3` の `user` になる）。
+    /// The access key ID (becomes the `user` of `VirtualPath::S3`).
     pub access_key_id: String,
-    /// HTTPS（`s3://`）を使うか。偽なら平文 HTTP（`s3http://`）。
+    /// Whether to use HTTPS (`s3://`). If false, plain HTTP (`s3http://`).
     pub secure: bool,
     pub credential: Credential,
     pub save_credentials: bool,
 }
 
-/// 入力されたエンドポイントからホスト名だけを取り出す。
+/// Extracts only the host name from the entered endpoint.
 ///
-/// AWS のコンソールから `https://s3.ap-northeast-1.amazonaws.com` のような URL を丸ごと
-/// 貼っても通るよう、スキームと末尾のパスを落とす。ポートが付いていても host 側では捨てる
-/// （ポート欄が別にあるため。取り込みは [`extract_port`]）。
+/// So that a URL such as `https://s3.ap-northeast-1.amazonaws.com` pasted whole from the AWS
+/// console is accepted, the scheme and the trailing path are dropped. Even if a port is attached,
+/// it is discarded on the host side (because there is a separate port field; it is picked up by
+/// [`extract_port`]).
 fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
     let without_scheme = match trimmed.find("://") {
@@ -133,7 +138,8 @@ fn normalize_host(raw: &str) -> String {
         None => trimmed,
     };
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    // `host:port` の port 側を落とす。IPv6 の角括弧表記は非対応（クライアント側も同様）。
+    // Drop the port side of `host:port`. The bracketed IPv6 notation is not supported (the same
+    // on the client side).
     match authority.rsplit_once(':') {
         Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
             host.to_string()
@@ -142,9 +148,9 @@ fn normalize_host(raw: &str) -> String {
     }
 }
 
-/// 入力されたエンドポイントにポートが含まれていれば取り出す。
+/// Extracts the port if the entered endpoint contains one.
 ///
-/// `localhost:9000` を貼ったときにポート欄へ移せるようにするためのもの。
+/// It exists so that, when `localhost:9000` is pasted, the port can be moved to the port field.
 fn extract_port(raw: &str) -> Option<u16> {
     let trimmed = raw.trim();
     let without_scheme = match trimmed.find("://") {
@@ -156,10 +162,11 @@ fn extract_port(raw: &str) -> Option<u16> {
     port.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
-/// 入力された開始パスを `/バケット/キー` へ正規化する。
+/// Normalizes the entered start path to `/bucket/key`.
 ///
-/// 空なら `/`（バケット一覧）。先頭 `/` を補い、末尾 `/` は落とす（ルートを除く）。
-/// `s3://bucket/key` のような URL を貼られてもパス部だけを採る。
+/// If empty, `/` (the bucket list). A leading `/` is supplied and a trailing `/` is dropped
+/// (except for the root). Even if a URL such as `s3://bucket/key` is pasted, only the path part
+/// is taken.
 fn normalize_start_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -188,7 +195,7 @@ fn normalize_start_path(raw: &str) -> String {
     }
 }
 
-/// 入力されたリージョンを正規化する。空なら [`DEFAULT_REGION`]。
+/// Normalizes the entered region. [`DEFAULT_REGION`] if empty.
 fn normalize_region(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -212,8 +219,9 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端で入力を捨てる（#985）。
-        // シークレットアクセスキー（40 文字）もエンドポイント URL も表示幅を超えるため必須。
+        // Without ES_AUTOHSCROLL a single-line EDIT discards input at the right edge of the
+        // visible width (#985). Required because both the secret access key (40 characters) and
+        // the endpoint URL exceed the visible width.
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let secret_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
@@ -264,7 +272,7 @@ impl DialogState {
             &crate::fl!("s3-connect-dialog-access-key"),
         )?;
 
-        // シークレットアクセスキー行（伏せ字）
+        // The secret access key row (masked)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("s3-connect-dialog-secret-key"))
             .rect(MARGIN_LEFT, SECRET_Y + 2, LABEL_WIDTH, 20)
@@ -278,7 +286,7 @@ impl DialogState {
             .id(ID_SECRET_EDIT)
             .build()?;
 
-        // HTTPS チェックボックス
+        // The HTTPS check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("s3-connect-dialog-use-tls"))
@@ -287,14 +295,14 @@ impl DialogState {
             .id(ID_SECURE)
             .build()?;
 
-        // 平文警告ラベル（HTTPS オフ時のみ表示）
+        // The plain-text warning label (shown only when HTTPS is off)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("s3-connect-dialog-plain-warning"))
             .rect(MARGIN_LEFT, WARN_Y, CHECKBOX_WIDTH, 20)
             .id(ID_WARN)
             .build()?;
 
-        // 資格情報を保存するチェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("s3-connect-dialog-save-credentials"))
@@ -303,7 +311,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続 / キャンセルボタン
+        // The Connect / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -315,7 +323,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -326,7 +335,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// HTTPS チェックに応じて平文警告ラベルの表示／非表示を切り替える。
+    /// Shows or hides the plain-text warning label depending on the HTTPS check.
     fn update_plain_warning(window: HWND, secure: bool) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_WARN) {
@@ -335,8 +344,8 @@ impl DialogState {
         }
     }
 
-    /// HTTPS チェックの切り替えに追随してポート欄の既定値を入れ替える。
-    /// ユーザーが明示的に別のポートを入れている場合は触らない。
+    /// Swaps the default value of the port field following a toggle of the HTTPS check.
+    /// If the user has explicitly entered a different port, it is left alone.
     fn sync_default_port(window: HWND, secure: bool) {
         let current = Self::get_edit_text(window, ID_PORT_EDIT);
         let previous_default = default_port(!secure).to_string();
@@ -410,12 +419,13 @@ impl DialogState {
 
         let secure = Self::is_checked(window, ID_SECURE);
 
-        // ポートの決め方:
+        // How the port is decided:
         //
-        // 1. ポート欄が空、または**スキームの既定値のまま**なら、エンドポイント欄に書かれた
-        //    ポートを優先する。ポート欄には起動時に既定値を入れてあるので、「空のときだけ」に
-        //    するとこの経路が死に、`localhost:9000` を貼っても 443 のままになる（実機で発見）。
-        // 2. ユーザーが既定と違う値を打っていればそれを尊重する。
+        // 1. If the port field is empty, or **still at the default of the scheme**, the port
+        //    written in the endpoint field takes priority. The port field is filled with the
+        //    default at startup, so if this applied "only when empty", this route would be dead
+        //    and pasting `localhost:9000` would still give 443 (found on a real machine).
+        // 2. If the user typed a value different from the default, it is respected.
         let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
         let port_is_untouched =
             port_raw.trim().is_empty() || port_raw.trim() == default_port(secure).to_string();
@@ -447,7 +457,7 @@ impl DialogState {
             );
             return None;
         }
-        // シークレットは前後の空白も有効な文字になりうるので trim しない。
+        // Leading and trailing whitespace can be valid characters of a secret, so do not trim.
         let secret_access_key = Self::get_edit_text(window, ID_SECRET_EDIT);
         if secret_access_key.is_empty() {
             Self::error(
@@ -633,9 +643,9 @@ impl DialogHandler for DialogState {
 pub struct S3ConnectDialog;
 
 impl S3ConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
-    /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー
-    /// `s3://KEY@host:port/bucket` からフォールバックで開く場合など）。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
+    /// Specifying `initial_*` makes them the initial values of the fields (for example when it is
+    /// opened as a fallback from the address bar `s3://KEY@host:port/bucket`).
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -648,7 +658,8 @@ impl S3ConnectDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
-        // 既定は HTTPS（オン）。アドレスバー `s3http://` で開いた場合のみ平文既定。
+        // The default is HTTPS (on). Plain text is the default only when opened from the address
+        // bar with `s3http://`.
         let secure = initial_secure.unwrap_or(true);
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
@@ -700,7 +711,7 @@ mod tests {
 
     #[test]
     fn test_normalize_host_strips_scheme_and_path() {
-        // AWS コンソールからエンドポイント URL を丸ごと貼っても通る。
+        // An endpoint URL pasted whole from the AWS console is accepted.
         assert_eq!(
             normalize_host("https://s3.ap-northeast-1.amazonaws.com"),
             "s3.ap-northeast-1.amazonaws.com"
@@ -712,13 +723,14 @@ mod tests {
         assert_eq!(normalize_host("  s3.example.com  "), "s3.example.com");
     }
 
-    /// ポートは host から落とす（ポート欄が別にあるため）。落とさないと
-    /// `localhost:9000` がホスト名として署名に入り `SignatureDoesNotMatch` になる。
+    /// The port is dropped from the host (because there is a separate port field). Otherwise
+    /// `localhost:9000` would enter the signature as the host name and give
+    /// `SignatureDoesNotMatch`.
     #[test]
     fn test_normalize_host_drops_the_port() {
         assert_eq!(normalize_host("localhost:9000"), "localhost");
         assert_eq!(normalize_host("http://localhost:9000"), "localhost");
-        // 数字でない部分はポートではない（ホスト名の一部として残す）。
+        // A part that is not digits is not a port (it remains as part of the host name).
         assert_eq!(normalize_host("host:notaport"), "host:notaport");
     }
 
@@ -731,11 +743,13 @@ mod tests {
         assert_eq!(extract_port("host:99999"), None);
     }
 
-    /// ポート欄が**既定値のまま**なら、エンドポイント欄に書かれたポートを優先すること。
+    /// If the port field is **still at the default**, the port written in the endpoint field must
+    /// take priority.
     ///
-    /// ポート欄には起動時に既定値が入るので、「空のときだけ」取り込む規則だと
-    /// [`extract_port`] が事実上死に、`localhost:9000` を貼っても 443 のまま繋ぎに行く。
-    /// `validate_and_collect` はウィンドウを要するため、判定式そのものをここで固定する。
+    /// The port field is filled with the default at startup, so with a rule that picks it up
+    /// "only when empty", [`extract_port`] is effectively dead and pasting `localhost:9000` still
+    /// connects with 443. `validate_and_collect` needs a window, so the decision expression itself
+    /// is pinned here.
     fn resolve_port(host_raw: &str, port_field: &str, secure: bool) -> u16 {
         let untouched =
             port_field.trim().is_empty() || port_field.trim() == default_port(secure).to_string();
@@ -748,14 +762,14 @@ mod tests {
 
     #[test]
     fn test_pasted_endpoint_port_wins_over_the_untouched_default() {
-        // 既定値のまま → 貼られたポートを採る。
+        // Still at the default → take the pasted port.
         assert_eq!(resolve_port("localhost:9000", "443", true), 9000);
         assert_eq!(resolve_port("localhost:9000", "80", false), 9000);
-        // 空欄でも同じ。
+        // The same when the field is empty.
         assert_eq!(resolve_port("localhost:9000", "", true), 9000);
-        // ユーザーが既定と違う値を打っていればそちらを尊重する。
+        // If the user typed a value different from the default, that is respected.
         assert_eq!(resolve_port("localhost:9000", "9443", true), 9443);
-        // エンドポイントにポートが無ければスキームの既定。
+        // If the endpoint has no port, the default of the scheme.
         assert_eq!(resolve_port("s3.example.com", "443", true), 443);
         assert_eq!(resolve_port("s3.example.com", "", false), 80);
     }
@@ -786,8 +800,8 @@ mod tests {
         assert_eq!(normalize_start_path("s3://s3.example.com"), "/");
     }
 
-    /// リージョン未入力は `us-east-1`（MinIO の既定でもある）。空のまま署名すると
-    /// 資格情報スコープが壊れて全操作が失敗する。
+    /// An empty region becomes `us-east-1` (also the default of MinIO). Signing with it left
+    /// empty breaks the credential scope and makes every operation fail.
     #[test]
     fn test_normalize_region_defaults() {
         assert_eq!(normalize_region(""), "us-east-1");

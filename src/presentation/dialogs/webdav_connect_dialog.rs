@@ -1,15 +1,16 @@
-//! WebDAV 接続ダイアログ（#870）。
+//! The WebDAV connection dialog (#870).
 //!
-//! host / port / 開始パス / user / password と「HTTPS を使う」「認証なしで接続」
-//! 「資格情報を保存する」を収集する。`ftp_connect_dialog` と同じ `ControlBuilder` +
-//! `DialogHandler` + `dialog_wnd_proc` 構成。
+//! Collects host / port / start path / user / password and "Use HTTPS (recommended)", "Connect
+//! without credentials" and "Save credentials". It has the same structure as
+//! `ftp_connect_dialog`: `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`.
 //!
-//! FTP 版との違いは 2 点:
+//! There are two differences from the FTP version:
 //!
-//! - **開始パス欄**: Nextcloud/ownCloud はベース URL が `/remote.php/dav/files/USER` と深いため、
-//!   接続時にそのパスを指定できるようにする（サーバールート `/` が既定）。
-//! - **匿名の意味**: FTP の `anonymous` ログインと異なり、WebDAV では `Authorization`
-//!   ヘッダーを送らない（認証なし）ことを指す。
+//! - **The start path field**: the base URL of Nextcloud/ownCloud is as deep as
+//!   `/remote.php/dav/files/USER`, so the path can be specified at connection time (the server
+//!   root `/` is the default).
+//! - **The meaning of anonymous**: unlike the `anonymous` sign-in of FTP, in WebDAV it means that
+//!   no `Authorization` header is sent (no authentication).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,11 +40,11 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED / BST_UNCHECKED。
+/// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 
-// コントロール ID
+// Control IDs
 const ID_HOST_LABEL: i32 = 101;
 const ID_HOST_EDIT: i32 = 102;
 const ID_PORT_LABEL: i32 = 103;
@@ -61,7 +62,7 @@ const ID_SAVE_CREDS: i32 = 114;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
 const LABEL_WIDTH: i32 = 100;
 const EDIT_X: i32 = 130;
@@ -101,32 +102,33 @@ const ALL_CONTROL_IDS: [i32; 16] = [
     ID_CANCEL_BTN,
 ];
 
-/// WebDAV 接続ダイアログの結果。presentation の接続フローがこれを受けて証明書 TOFU・
-/// 資格情報の永続化・FS 解決を行う。
+/// The result of the WebDAV connection dialog. The connection flow in the presentation layer
+/// receives it and performs the certificate TOFU, the persistence of the credentials and the
+/// resolution of the FS.
 pub struct WebDavConnectResult {
     pub host: String,
     pub port: u16,
-    /// 接続後に開くサーバー上の絶対パス（既定 `/`）。
+    /// The absolute path on the server to open after connecting (default `/`).
     pub path: String,
     pub user: String,
-    /// HTTPS（`davs://`）を使うか。偽なら平文 HTTP（`webdav://`）。
+    /// Whether to use HTTPS (`davs://`). If false, plain HTTP (`webdav://`).
     pub secure: bool,
-    /// ユーザー名／パスワード。認証なしで接続する場合は `None`。
+    /// User name / password. `None` when connecting without credentials.
     pub credential: Option<Credential>,
     pub save_credentials: bool,
 }
 
-/// 入力されたパスをサーバー上の絶対パスへ正規化する。
+/// Normalizes the entered path to an absolute path on the server.
 ///
-/// 空なら `/`。先頭 `/` を補い、末尾 `/` は落とす（ルートを除く）。ユーザーがベース URL を
-/// 丸ごと貼った場合（`https://host/remote.php/dav`）にも耐えるよう、スキーム＋オーソリティが
-/// 付いていれば取り除く。
+/// `/` if empty. A leading `/` is supplied and a trailing `/` is dropped (except for the root).
+/// To survive a user pasting the whole base URL (`https://host/remote.php/dav`), the scheme plus
+/// authority is removed if present.
 fn normalize_start_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "/".to_string();
     }
-    // 絶対 URL を貼られた場合はパス部だけを採る。
+    // If an absolute URL is pasted, take only the path part.
     let path_part = match trimmed.find("://") {
         Some(scheme_end) => {
             let after = &trimmed[scheme_end + 3..];
@@ -150,7 +152,7 @@ fn normalize_start_path(raw: &str) -> String {
     }
 }
 
-/// `secure` に応じた既定ポート。
+/// The default port according to `secure`.
 fn default_port(secure: bool) -> u16 {
     if secure {
         WEBDAV_DEFAULT_PORT_HTTPS
@@ -173,8 +175,9 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // ベースパス（`/remote.php/dav/files/<user>/` 等）は表示幅より長くなりうるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because the base path
+        // (`/remote.php/dav/files/<user>/` and so on) can be longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let pass_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
@@ -219,7 +222,7 @@ impl DialogState {
             &crate::fl!("webdav-connect-dialog-user"),
         )?;
 
-        // パスワード行
+        // The password row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("webdav-connect-dialog-password"))
             .rect(MARGIN_LEFT, PASS_Y + 2, LABEL_WIDTH, 20)
@@ -233,7 +236,7 @@ impl DialogState {
             .id(ID_PASS_EDIT)
             .build()?;
 
-        // 認証なしチェックボックス
+        // The "Connect without credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("webdav-connect-dialog-anonymous"))
@@ -242,7 +245,7 @@ impl DialogState {
             .id(ID_ANON)
             .build()?;
 
-        // HTTPS チェックボックス
+        // The HTTPS check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("webdav-connect-dialog-use-tls"))
@@ -251,14 +254,14 @@ impl DialogState {
             .id(ID_SECURE)
             .build()?;
 
-        // 平文警告ラベル（HTTPS オフ時のみ表示）
+        // The plain-text warning label (shown only when HTTPS is off)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("webdav-connect-dialog-plain-warning"))
             .rect(MARGIN_LEFT, WARN_Y, CHECKBOX_WIDTH, 20)
             .id(ID_WARN)
             .build()?;
 
-        // 資格情報を保存するチェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("webdav-connect-dialog-save-credentials"))
@@ -267,7 +270,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続 / キャンセルボタン
+        // The Connect / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -279,7 +282,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -290,7 +294,8 @@ impl DialogState {
         Ok(())
     }
 
-    /// 認証なしチェックに応じて user/password 欄を有効／無効化する。
+    /// Enables / disables the user/password fields depending on the "Connect without credentials"
+    /// check.
     fn set_anon_fields_enabled(window: HWND, anon: bool) {
         let set = |ctrl_id: i32, enabled: bool| unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -303,7 +308,7 @@ impl DialogState {
         set(ID_PASS_EDIT, !anon);
     }
 
-    /// HTTPS チェックに応じて平文警告ラベルの表示／非表示を切り替える。
+    /// Shows or hides the plain-text warning label depending on the HTTPS check.
     fn update_plain_warning(window: HWND, secure: bool) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_WARN) {
@@ -312,9 +317,10 @@ impl DialogState {
         }
     }
 
-    /// HTTPS チェックの切り替えに追随してポート欄の既定値を入れ替える。
+    /// Swaps the default value of the port field following a toggle of the HTTPS check.
     ///
-    /// ユーザーが明示的に別のポートを入れている場合は触らない（既定値のままのときだけ移す）。
+    /// If the user has explicitly entered a different port, it is left alone (it is moved only
+    /// while it is still the default value).
     fn sync_default_port(window: HWND, secure: bool) {
         let current = Self::get_edit_text(window, ID_PORT_EDIT);
         let previous_default = default_port(!secure).to_string();
@@ -413,7 +419,7 @@ impl DialogState {
     }
 }
 
-/// ダイアログの各欄の生の入力。
+/// The raw input of each field of the dialog.
 struct WebDavConnectInput {
     host: String,
     port: String,
@@ -425,7 +431,7 @@ struct WebDavConnectInput {
     save_creds: bool,
 }
 
-/// 入力が足りない・不正な欄（判定の順に並べる）。
+/// A field whose input is missing or invalid (listed in the order of the checks).
 #[derive(Debug, PartialEq, Eq)]
 enum WebDavConnectField {
     Host,
@@ -434,19 +440,23 @@ enum WebDavConnectField {
     Password,
 }
 
-/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+/// Validates the input and builds the connection result. If a field is empty or invalid, that
+/// field is returned.
 ///
-/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
-/// 残すと証明書 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
-/// 同じ接続先が別エントリになる。password は空白も文字の一部なので落とさない。
-/// 認証なし（anon）は user / password 欄を見ない。
+/// host / user take the value with leading and trailing whitespace (including tabs and full-width
+/// spaces) removed (#2510; aligned with SMB in #2506). If it were kept, the whitespace would flow
+/// as it is into the certificate TOFU record, the saved credentials, the profile and the
+/// VirtualPath, and the same destination would become a different entry. password keeps its
+/// whitespace, because whitespace is part of the characters.
+/// Without authentication (anon) the user / password fields are not looked at.
 fn collect_result(input: WebDavConnectInput) -> Result<WebDavConnectResult, WebDavConnectField> {
     let host = input.host.trim();
     if host.is_empty() {
         return Err(WebDavConnectField::Host);
     }
 
-    // ポート: 空ならスキームの既定（HTTPS 443 / HTTP 80）、非空は u16 として妥当であること。
+    // Port: the default of the scheme if empty (HTTPS 443 / HTTP 80); if not empty it must be
+    // valid as a u16.
     let port_raw = input.port.trim();
     let port = if port_raw.is_empty() {
         default_port(input.secure)
@@ -460,7 +470,7 @@ fn collect_result(input: WebDavConnectInput) -> Result<WebDavConnectResult, WebD
     let path = normalize_start_path(&input.path);
 
     let (user, credential) = if input.anon {
-        // WebDAV の「認証なし」は Authorization ヘッダーを送らないこと。
+        // WebDAV's "no authentication" means not sending the Authorization header.
         (String::new(), None)
     } else {
         let user = input.user.trim();
@@ -510,7 +520,7 @@ impl DialogHandler for DialogState {
         if !self.initial_user.is_empty() {
             Self::set_edit_text(window, ID_USER_EDIT, &self.initial_user);
         }
-        // HTTPS 既定オン。警告ラベルは初期状態に合わせて表示制御。
+        // HTTPS is on by default. The warning label is shown or hidden to match the initial state.
         Self::set_checked(window, ID_SECURE, self.initial_secure);
         Self::set_checked(window, ID_SAVE_CREDS, true);
         Self::set_anon_fields_enabled(window, false);
@@ -653,9 +663,9 @@ impl DialogHandler for DialogState {
 pub struct WebDavConnectDialog;
 
 impl WebDavConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
-    /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー
-    /// `davs://user@host:port/path` からフォールバックで開く場合など）。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
+    /// Specifying `initial_*` makes them the initial values of the fields (for example when it is
+    /// opened as a fallback from the address bar `davs://user@host:port/path`).
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -668,7 +678,8 @@ impl WebDavConnectDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
-        // 既定は HTTPS 推奨（オン）。アドレスバー webdav:// で開いた場合のみ平文既定。
+        // The default is HTTPS, recommended (on). Plain text is the default only when opened from
+        // the address bar with webdav://.
         let secure = initial_secure.unwrap_or(true);
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
@@ -734,7 +745,8 @@ mod tests {
 
     #[test]
     fn test_normalize_start_path_accepts_pasted_full_url() {
-        // Nextcloud の設定画面からベース URL を丸ごと貼っても動くようにする。
+        // Make it work even when the whole base URL is pasted from the settings screen of
+        // Nextcloud.
         assert_eq!(
             normalize_start_path("https://cloud.example.com/remote.php/dav/files/alice"),
             "/remote.php/dav/files/alice"
@@ -743,7 +755,7 @@ mod tests {
             normalize_start_path("https://cloud.example.com/remote.php/dav/files/alice/"),
             "/remote.php/dav/files/alice"
         );
-        // パスのない URL はルート扱い。
+        // A URL without a path is treated as the root.
         assert_eq!(normalize_start_path("https://cloud.example.com"), "/");
     }
 
@@ -766,7 +778,8 @@ mod tests {
         }
     }
 
-    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    /// collect_result(): drops the leading and trailing whitespace (including tabs and full-width
+    /// spaces) of host / user (#2510)
     #[test]
     fn collect_result_trims_host_and_user() {
         let got = collect_result(WebDavConnectInput {
@@ -791,7 +804,8 @@ mod tests {
         assert!(got.save_credentials);
     }
 
-    /// collect_result(): password の空白は文字の一部なので落とさない
+    /// collect_result(): the whitespace of password is part of the characters, so it is not
+    /// dropped
     #[test]
     fn collect_result_keeps_password_whitespace() {
         let got = collect_result(WebDavConnectInput {
@@ -805,7 +819,8 @@ mod tests {
         assert_eq!(password, " p w ");
     }
 
-    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空の password は、その欄を返す（上の欄から順に判定）
+    /// collect_result(): a whitespace-only host / an invalid port / a whitespace-only user / an
+    /// empty password returns that field (checked in order from the top field)
     #[test]
     fn collect_result_rejects_blank_fields_in_order() {
         let err = |i: WebDavConnectInput| collect_result(i).err();
@@ -848,7 +863,8 @@ mod tests {
         );
     }
 
-    /// collect_result(): 認証なしは user / password 欄を見ず、credential は None
+    /// collect_result(): without authentication the user / password fields are not looked at, and
+    /// the credential is None
     #[test]
     fn collect_result_anonymous_ignores_user_fields() {
         let got = collect_result(WebDavConnectInput {
@@ -862,7 +878,8 @@ mod tests {
         assert_eq!(got.credential, None);
     }
 
-    /// collect_result(): port 欄が空白だけならスキームの既定（HTTPS 443 / HTTP 80）
+    /// collect_result(): if the port field is whitespace only, the default of the scheme (HTTPS
+    /// 443 / HTTP 80)
     #[test]
     fn collect_result_default_port() {
         for (secure, expected) in [(true, 443), (false, 80)] {
