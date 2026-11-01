@@ -1,7 +1,7 @@
 //! The "View > Auto Update" panel (#1375). It tunes how directory watching takes effect.
 //!
 //! What it handles is only the **4 that are saved**; pausing Auto Update is a session-only state,
-//! so it is not shown here (it is switched from "Auto Update" on the View menu). If one
+//! so it is not shown here (it is switched from "Pause Auto Update" on the View menu). If one
 //! could restart with it left paused, the list would keep silently staying stale, so it is not
 //! saved.
 //!
