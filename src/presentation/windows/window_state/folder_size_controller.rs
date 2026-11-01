@@ -58,7 +58,7 @@ pub struct FolderSizeState {
     /// Whether it is still scanning. The status bar uses it to tell "Folder size calculating..."
     /// from the result.
     pub running: bool,
-    /// If it was measured with the mask of the held filter (#1347, #2229), its matching term.
+    /// If it was measured with the mask of the held filter (#1347, #2229), its matching word.
     /// If `Some`, [`FolderSizeController::apply_to_size_column`] does not write to the size column
     /// (the reason is in the documentation of that method).
     pub mask: Option<String>,
@@ -186,7 +186,7 @@ impl FolderSizeController {
         super::StatusUiController::update_status_info(state);
     }
 
-    /// Decides whether the matching term of the held filter (#1347) is also applied to the
+    /// Decides whether the matching word of the held filter (#1347) is also applied to the
     /// expansion of the items under the target in the folder size calculation (#2229).
     ///
     /// It delegates as it is to [`OmnibarController::held_scope_mask`]. `collect_targets` always
@@ -386,7 +386,7 @@ impl FolderSizeController {
     /// recorded even if the tab was switched).
     ///
     /// A calculation with a `mask` is not recorded (it is a value that presupposes the held
-    /// filter's matching term, so saving it as a plain total would make the next check disagree
+    /// filter's matching word, so saving it as a plain total would make the next check disagree
     /// with the display without the mask). File targets, targets without a `cache_key`
     /// (`collect_targets` puts `None` for files) and targets that could not be read pass through.
     /// A partial result (with unreadable branches or skipped links) is rejected by
@@ -754,7 +754,7 @@ mod tests {
     }
 
     /// The same as [`state_with_measurement`], but set up as a calculation with a mask (narrowed by
-    /// the held filter's matching term).
+    /// the held filter's matching word).
     fn state_with_masked_measurement(
         items: Vec<FileItem>,
         entries: Vec<FolderSizeEntry>,
@@ -801,7 +801,7 @@ mod tests {
         );
     }
 
-    /// A result with a mask (narrowed by the held filter's matching term) is not written to the
+    /// A result with a mask (narrowed by the held filter's matching word) is not written to the
     /// size column (#2229). Because even after the hold is released, the value narrowed by the mask
     /// would remain as the folder's "size".
     #[test]

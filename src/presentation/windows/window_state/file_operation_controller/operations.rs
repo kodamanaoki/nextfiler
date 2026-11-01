@@ -128,7 +128,7 @@ enum SourceScope<'a> {
     /// No narrowing (entry points other than copy / move: delete, link, clipboard, etc.).
     Unscoped,
     /// If the setting makes the held filter (#1347) apply to the operation, narrows the folders of
-    /// the listing route by its matching term (#2229).
+    /// the listing route by its matching word (#2229).
     Held,
     /// Narrows by the condition of a saved filter the user chose on the spot (conditional copy /
     /// move, #1451).
@@ -4301,8 +4301,8 @@ impl FileOperationController {
         Self::selection_sources_inner(state, placement, true, SourceScope::Unscoped)
     }
 
-    /// Same as [`Self::selection_transfer_sources_with_tag_keys`], but attaches the check term of
-    /// the held filter (#1347) to the folder items (#2229).
+    /// Same as [`Self::selection_transfer_sources_with_tag_keys`], but attaches the matching word
+    /// of the held filter (#1347) to the folder items (#2229).
     ///
     /// **Only the real entries of copy / move may go through this entry.** Which to call is
     /// summarized in the doc of [`Self::selection_sources_inner`].
@@ -4382,9 +4382,9 @@ impl FileOperationController {
     /// - **Lift** (`Descend::Lift`) is not an operation that enumerates what lies below a folder,
     ///   and `mask` is ignored even when combined with `Descend::Lift` (the doc of
     ///   [`TransferSource::subtree`]).
-    /// - **The clipboard** cannot carry the origin tab's attributes (the held filter's check term)
-    ///   across the OS clipboard boundary — even if the tab at the moment of copying is closed
-    ///   later, there is no guarantee that the string can be looked up at paste time.
+    /// - **The clipboard** cannot carry the origin tab's attributes (the held filter's matching
+    ///   word) across the OS clipboard boundary — even if the tab at the moment of copying is
+    ///   closed later, there is no guarantee that the string can be looked up at paste time.
     ///
     /// [`OmnibarController::held_scope_mask`]: crate::presentation::windows::window_state::OmnibarController::held_scope_mask
     fn selection_sources_inner(
@@ -5188,7 +5188,7 @@ impl FileOperationController {
         sources.iter().any(|s| s.descend == Some(Descend::Lift))
     }
 
-    /// If even one item carries the held filter's mask (#2229), returns its check term.
+    /// If even one item carries the held filter's mask (#2229), returns its matching word.
     ///
     /// The masks never disagree across multiple items — the only thing that attaches them is
     /// [`Self::selection_sources_inner`] handing the same value to all items in a single call, so
