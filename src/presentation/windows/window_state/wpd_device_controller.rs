@@ -1,25 +1,31 @@
-//! WPD デバイス（MTP/PTP）の抜き差しの自動反映（#2758）。
+//! Automatic reflection of plugging and unplugging WPD devices (MTP/PTP) (#2758).
 //!
-//! ボリュームの増減と違い、WPD のデバイスインターフェースの到着と取り外しはトップレベル窓へ
-//! 自動では配られない。窓ごとに `RegisterDeviceNotificationW` で `GUID_DEVINTERFACE_WPD` を
-//! 登録し（[`WpdDeviceController::register`]）、届いた `WM_DEVICECHANGE` を
-//! [`is_wpd_interface_event`] で選り分けて [`WpdDeviceController::refresh`] へ流す。
+//! Unlike the arrival and removal of volumes, the arrival and removal of a WPD device interface
+//! is not delivered to the top-level window automatically. Each window registers
+//! `GUID_DEVINTERFACE_WPD` with `RegisterDeviceNotificationW`
+//! ([`WpdDeviceController::register`]), sorts the `WM_DEVICECHANGE` messages that arrive with
+//! [`is_wpd_interface_event`], and feeds them to [`WpdDeviceController::refresh`].
 //!
-//! # PnP ID で突き合わせる
+//! # Matching by PnP ID
 //!
-//! `wpd://` のホスト部は端末のフレンドリ名で、同名の端末が加わる・外れると既存の端末の名前に
-//! ` (2)` が付く・外れる（`assign_names`）。名前で突き合わせると、名前の同じ別の端末を
-//! 「変化なし」と読む。そこで前回の列挙（[`WpdDeviceWatch::seen`]）と今回の列挙を PnP ID で
-//! 比べ（`diff_device_snapshots`）、その差をツリーとタブへ当てる:
+//! The host part of `wpd://` is the friendly name of the device. When a device with the same name
+//! is added or removed, the name of the existing device gets ` (2)` appended or removed
+//! (`assign_names`). Matching by name would read a different device with the same name as
+//! "unchanged". So the previous enumeration ([`WpdDeviceWatch::seen`]) and the current one are
+//! compared by PnP ID (`diff_device_snapshots`), and the difference is applied to the tree and
+//! the tabs:
 //!
-//! - ツリーの「デバイス」の子: 差分で付け外す（[`TreeController::refresh_devices_section`]）。
-//! - タブ: [`tab_action`] の表のとおり。**名前がずれた端末を開いているタブは端末に追従する**
-//!   ——URL を新しい名前へ書き換え、同じ端末を映し続ける。タブがどの端末を映しているかも名前
-//!   ではなく、掴んでいる FS の PnP ID で決める（`WpdDevices::device_id_of`）。抜いた端末の
-//!   タブは URL を変えずに残り、その間に同じ名前を別の端末が引き継ぎうるため。
+//! - The children of the tree's "Devices": added and removed by the difference
+//!   ([`TreeController::refresh_devices_section`]).
+//! - Tabs: as in the table of [`tab_action`]. **A tab that has a device open whose name shifted
+//!   follows the device** — the URL is rewritten to the new name, so the tab keeps showing the
+//!   same device. Which device a tab shows is also decided not by the name but by the PnP ID of
+//!   the FS it holds (`WpdDevices::device_id_of`). This is because the tab of a device that was
+//!   unplugged stays with its URL unchanged, and in the meantime another device can take over the
+//!   same name.
 //!
-//! 履歴（戻る／進む）の URL は書き換えない。名前がずれた後に履歴で戻ると、その名前を今
-//! 持っている端末へ行く（URL は名前で解決される）。
+//! The URLs of the history (back / forward) are not rewritten. Going back in the history after
+//! the name shifted goes to the device that now holds that name (the URL is resolved by name).
 //!
 //! [`TreeController::refresh_devices_section`]: super::TreeController::refresh_devices_section
 
@@ -37,54 +43,56 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnregisterDeviceNotification,
 };
 
-/// 窓ごとの抜き差しの監視状態。
+/// Per-window state for watching plugging and unplugging.
 #[derive(Default)]
 pub struct WpdDeviceWatch {
-    /// 前回の列挙（PnP ID 順）。ツリーの「デバイス」の子はこれと一致している
-    /// （`build_tree_roots` が置き、[`WpdDeviceController::refresh`] が置き換える）。
+    /// The previous enumeration (in PnP ID order). The children of the tree's "Devices" match it
+    /// (`build_tree_roots` sets it and [`WpdDeviceController::refresh`] replaces it).
     pub seen: Vec<WpdDeviceEntry>,
-    /// 列挙の最中に抜き差しが届き、読み直しを控えたタブ（`Tab::view_id`）。
-    /// [`WpdDeviceController::resume_deferred`] が列挙の完了ごとに流す。
+    /// Tabs (`Tab::view_id`) whose re-read was deferred because a plug or unplug arrived in the
+    /// middle of an enumeration. [`WpdDeviceController::resume_deferred`] flushes them each time
+    /// an enumeration completes.
     pub deferred_refresh: Vec<ViewId>,
-    /// 登録した通知のハンドル（`HDEVNOTIFY` の値）。未登録は 0。
+    /// The handle of the registered notification (the value of `HDEVNOTIFY`). 0 when not
+    /// registered.
     notify: isize,
 }
 
-/// 抜き差しを受けたタブへの処置（[`tab_action`]）。
+/// What to do with a tab that received a plug or unplug ([`tab_action`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TabAction {
     Keep,
-    /// 読み直す。抜いた端末のタブは、掴んでいる FS の接続プールが開き直しに失敗して
-    /// `AppError::DeviceNotConnected` になる（F5 と同じ扱い）。
+    /// Re-read. For the tab of an unplugged device, the connection pool of the FS it holds fails
+    /// to reopen and gets `AppError::DeviceNotConnected` (handled the same as F5).
     Refresh,
-    /// 端末の名前がずれたので、同じ端末の新しい URL へ移る。
+    /// The name of the device shifted, so move to the new URL of the same device.
     Relocate(VirtualPath),
 }
 
-/// 抜き差しの前後の列挙（[`tab_action`] の材料）。
+/// The enumerations before and after a plug or unplug (the material for [`tab_action`]).
 pub(crate) struct DeviceSnapshots<'a> {
     pub before: &'a [WpdDeviceEntry],
     pub now: &'a [WpdDeviceEntry],
     pub changes: &'a DeviceChanges,
 }
 
-/// タブの現在地 `path` に、抜き差しをどう当てるか（#2758）。
+/// How to apply a plug or unplug to a tab whose current location is `path` (#2758).
 ///
-/// `held` はタブが掴んでいる FS の端末（PnP ID、`WpdDevices::device_id_of`）。分からない
-/// （起動時の復元で解決できなかった埋め草など）ときは、前回の列挙でその名前を持っていた端末と
-/// みなす。
+/// `held` is the device of the FS the tab holds (PnP ID, `WpdDevices::device_id_of`). When it is
+/// unknown (a stand-in that could not be resolved when restoring at startup, for example), the
+/// device that had that name in the previous enumeration is assumed.
 ///
-/// | 現在地 | 処置 |
+/// | Current location | Action |
 /// | --- | --- |
-/// | `devices://` | 顔ぶれが変わったら読み直す |
-/// | 端末が残り、名前がずれた | 新しい名前の同じ場所へ移る（端末に追従） |
-/// | 端末が今回抜けた | 読み直す（未接続のエラーになる） |
-/// | 端末が今回戻った（前回は居なかった） | 読み直す（戻った端末の中身が出る） |
-/// | 端末が前回も今回も居ない | 何もしない（同じ名前の別の端末が来ても、それはこのタブの端末ではない） |
-/// | 端末が分からず、その名前の端末が今回つながった | 読み直す |
-/// | それ以外 | 何もしない |
+/// | `devices://` | Re-read when the set of devices changed |
+/// | The device remains and its name shifted | Move to the same place under the new name (follow the device) |
+/// | The device was unplugged this time | Re-read (it becomes a not-connected error) |
+/// | The device came back this time (it was absent last time) | Re-read (the contents of the returned device appear) |
+/// | The device is absent both last time and this time | Do nothing (even if another device with the same name arrives, it is not this tab's device) |
+/// | The device is unknown and a device with that name connected this time | Re-read |
+/// | Otherwise | Do nothing |
 ///
-/// 名前の照合は `WpdDevices::resolve` と同じく ASCII の大文字小文字を畳む。
+/// The name comparison folds ASCII case, the same as `WpdDevices::resolve`.
 pub(crate) fn tab_action(
     path: &VirtualPath,
     held: Option<&str>,
@@ -132,19 +140,20 @@ pub(crate) fn tab_action(
     }
 }
 
-/// `WM_DEVICECHANGE` の `lparam` が WPD のデバイスインターフェースの通知か。
+/// Whether the `lparam` of `WM_DEVICECHANGE` is a notification for a WPD device interface.
 ///
 /// # Safety
 ///
-/// `lparam` は null か、`DEV_BROADCAST_HDR` で始まる通知の構造体を指していること
-/// （`DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE` の `lparam` はこれを満たす）。
+/// `lparam` must be null or point to a notification structure that starts with
+/// `DEV_BROADCAST_HDR` (the `lparam` of `DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE`
+/// satisfies this).
 pub(crate) unsafe fn is_wpd_interface_event(lparam: LPARAM) -> bool {
     let hdr = lparam.0 as *const DEV_BROADCAST_HDR;
     if hdr.is_null() {
         return false;
     }
-    // SAFETY: 呼び出し側の約束（null でなければヘッダーを指す）。種別が DEVICEINTERFACE なら
-    // 構造体全体が `DEV_BROADCAST_DEVICEINTERFACE_W`。
+    // SAFETY: the caller's promise (if not null, it points to the header). If the type is
+    // DEVICEINTERFACE, the whole structure is a `DEV_BROADCAST_DEVICEINTERFACE_W`.
     unsafe {
         if (*hdr).dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE {
             return false;
@@ -156,8 +165,9 @@ pub(crate) unsafe fn is_wpd_interface_event(lparam: LPARAM) -> bool {
 pub struct WpdDeviceController;
 
 impl WpdDeviceController {
-    /// `hwnd` へ WPD の到着と取り外しの通知を届けるよう登録する（`WM_CREATE`）。
-    /// 失敗しても起動は止めない（抜き差しが自動で反映されないだけ）。
+    /// Registers to deliver WPD arrival and removal notifications to `hwnd` (`WM_CREATE`).
+    /// A failure does not stop startup (plugging and unplugging is just not reflected
+    /// automatically).
     pub fn register(state: &mut WindowState, hwnd: HWND) {
         let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
             dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -166,7 +176,7 @@ impl WpdDeviceController {
             dbcc_classguid: GUID_DEVINTERFACE_WPD,
             dbcc_name: [0],
         };
-        // SAFETY: `filter` は呼び出しの間生きている。`hwnd` はこのスレッドの窓。
+        // SAFETY: `filter` lives for the duration of the call. `hwnd` is a window of this thread.
         match unsafe {
             RegisterDeviceNotificationW(
                 HANDLE(hwnd.0),
@@ -182,26 +192,31 @@ impl WpdDeviceController {
         }
     }
 
-    /// 登録を外す（`WM_DESTROY`）。
+    /// Removes the registration (`WM_DESTROY`).
     pub fn unregister(state: &mut WindowState) {
         let raw = std::mem::take(&mut state.ui.wpd_device_watch.notify);
         if raw != 0 {
-            // SAFETY: `register` が受け取ったハンドルで、外すのはここ 1 回だけ（値は取り出し済み）。
+            // SAFETY: the handle `register` received, and it is removed only once, here (the
+            // value has already been taken out).
             let _ = unsafe { UnregisterDeviceNotification(HDEVNOTIFY(raw as *mut _)) };
         }
     }
 
-    /// ツリーを組んだときの列挙を差分の起点として覚える（`build_tree_roots`）。
+    /// Remembers the enumeration from when the tree was built as the origin of the difference
+    /// (`build_tree_roots`).
     pub fn remember(state: &mut WindowState, devices: Vec<WpdDeviceEntry>) {
         state.ui.wpd_device_watch.seen = devices;
     }
 
-    /// WPD の到着・取り外しを受けて、列挙し直した結果をツリーとタブへ当てる。
+    /// On a WPD arrival or removal, applies the re-enumerated result to the tree and the tabs.
     ///
-    /// 列挙は OS の PnP 一覧を読むだけで端末とは通信しない（UI スレッドで呼んでよい）。
+    /// The enumeration only reads the OS's PnP list and does not talk to the devices (it may be
+    /// called on the UI thread).
     ///
-    /// **列挙に失敗したら何もしない**（前回の列挙も据え置く）。失敗を 0 台と読むと全台を
-    /// 「抜けた」と扱い、ツリーの子を畳み、次の通知で名前のずれを追えなくなる。
+    /// **If the enumeration fails, do nothing** (the previous enumeration is also left as it is).
+    /// Reading a failure as 0 devices would treat every device as "unplugged", collapse the
+    /// children of the tree, and make it impossible to track name shifts on the next
+    /// notification.
     pub fn refresh(state: &mut WindowState, hwnd: HWND) {
         match try_connected_devices() {
             Ok(devices) => Self::apply(state, hwnd, devices),
@@ -209,8 +224,9 @@ impl WpdDeviceController {
         }
     }
 
-    /// [`refresh`](Self::refresh) の本体。列挙を外から渡せるようにしてあるのは、端末を
-    /// つながずにタブとツリーへの当て方を確かめるため。
+    /// The body of [`refresh`](Self::refresh). The enumeration can be passed in from outside so
+    /// that how it is applied to the tabs and the tree can be checked without connecting a
+    /// device.
     pub(crate) fn apply(state: &mut WindowState, hwnd: HWND, devices: Vec<WpdDeviceEntry>) {
         let changes = diff_device_snapshots(&state.ui.wpd_device_watch.seen, &devices);
         if changes.is_empty() {
@@ -230,14 +246,15 @@ impl WpdDeviceController {
         );
     }
 
-    /// アクティブタブを読み直す。列挙の最中なら控えて、完了後に読み直す
-    /// （[`resume_deferred`](Self::resume_deferred)）。
+    /// Re-reads the active tab. In the middle of an enumeration, it is deferred and re-read after
+    /// completion ([`resume_deferred`](Self::resume_deferred)).
     ///
-    /// `navigate_refresh` は列挙の最中なら要求を捨てる。抜いた通知で始めた列挙が終わる前に
-    /// 挿し直すと、戻ったことによる読み直しが捨てられ、先の列挙が切断エラーで終わった後も
-    /// `seen` は既に「接続済み」なので以後の通知は差分なしになり、タブは F5 まで戻らない
-    /// （PR#2771 レビュー P2）。進行中の列挙を差し替えないのは、それが利用者の移動のことも
-    /// あるため。
+    /// `navigate_refresh` discards the request in the middle of an enumeration. If the device is
+    /// plugged back in before the enumeration started by the unplug notification finishes, the
+    /// re-read caused by the return is discarded, and even after the earlier enumeration ends
+    /// with a disconnection error, `seen` already says "connected", so later notifications have
+    /// no difference and the tab does not recover until F5 (PR#2771 review P2). The enumeration
+    /// in progress is not replaced because it may also be the user's navigation.
     fn refresh_active_tab(state: &mut WindowState, pane_index: usize) {
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
         if tab.in_flight_listing.is_none() {
@@ -251,12 +268,14 @@ impl WpdDeviceController {
         }
     }
 
-    /// 控えた読み直し（[`refresh_active_tab`](Self::refresh_active_tab)）を流す。
-    /// 一覧の列挙が終わるたびに呼ぶ（`AppMessage::ListDirComplete`、成否を問わない）。
+    /// Flushes the deferred re-reads ([`refresh_active_tab`](Self::refresh_active_tab)).
+    /// Called each time a listing enumeration finishes (`AppMessage::ListDirComplete`, whether it
+    /// succeeded or not).
     ///
-    /// - タブがまだ列挙中なら控えたまま（次の完了を待つ）。
-    /// - アクティブなら読み直す。
-    /// - 背面へ回った・閉じたなら捨てる（背面タブは切り替えたときに列挙し直される）。
+    /// - If the tab is still enumerating, it stays deferred (waiting for the next completion).
+    /// - If it is active, re-read it.
+    /// - If it moved to the background or was closed, discard it (a background tab is
+    ///   re-enumerated when it is switched to).
     pub fn resume_deferred(state: &mut WindowState) {
         let deferred = std::mem::take(&mut state.ui.wpd_device_watch.deferred_refresh);
         for view in deferred {
@@ -286,12 +305,13 @@ impl WpdDeviceController {
         }
     }
 
-    /// 全ペイン × 全タブへ [`tab_action`] を当てる。
+    /// Applies [`tab_action`] to every tab of every pane.
     ///
-    /// 背面タブは移すときだけ触る（列挙せずに据え直す、`relocate_background_tab`）。読み直しは
-    /// 要らない——背面タブは切り替えたときに必ず列挙し直される（`activate_tab`）。
-    /// 背面タブを先に、アクティブタブを後に動かすのは `FsInvalidationController::invalidate` と
-    /// 同じ理由。
+    /// A background tab is touched only when it is moved (reset without enumerating,
+    /// `relocate_background_tab`). A re-read is not needed — a background tab is always
+    /// re-enumerated when it is switched to (`activate_tab`). Moving the background tabs first
+    /// and the active tab last is for the same reason as in
+    /// `FsInvalidationController::invalidate`.
     fn apply_to_tabs(state: &mut WindowState, hwnd: HWND, snapshots: &DeviceSnapshots<'_>) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let pane = &state.ui.pane_manager.panes[pane_index];
@@ -361,7 +381,8 @@ mod tests {
         }
     }
 
-    /// `before` → `now` の抜き差しで、`held`（タブが掴む端末）付きのタブ `path` への処置。
+    /// The action for the tab `path`, with `held` (the device the tab holds), on the plug or
+    /// unplug from `before` to `now`.
     fn act(
         path: &VirtualPath,
         held: Option<&str>,
@@ -380,7 +401,8 @@ mod tests {
         )
     }
 
-    /// 顔ぶれが変われば `devices://` の一覧は読み直す。変わらなければ何もしない。
+    /// When the set of devices changes, the `devices://` listing is re-read. When it does not
+    /// change, nothing is done.
     #[test]
     fn devices_section_is_refreshed_on_any_change() {
         let section = VirtualPath::Physical(PathBuf::from(DEVICES_URL_PREFIX));
@@ -392,7 +414,8 @@ mod tests {
         assert_eq!(act(&section, None, &same, &same), TabAction::Keep);
     }
 
-    /// 抜いた端末のタブは読み直す（未接続のエラーになる）。名前の大文字小文字は畳む。
+    /// The tab of an unplugged device is re-read (it becomes a not-connected error). The case of
+    /// the name is folded.
     #[test]
     fn tab_on_gone_device_is_refreshed() {
         assert_eq!(
@@ -401,8 +424,9 @@ mod tests {
         );
     }
 
-    /// 名前がずれた端末のタブは、同じ場所のまま新しい名前へ移る。同名の新しい端末が前回の名前を
-    /// 引き継いでも、タブは前の端末に追従する。
+    /// The tab of a device whose name shifted moves to the new name, keeping the same place. Even
+    /// if a new device with the same name takes over the previous name, the tab follows the
+    /// previous device.
     #[test]
     fn tab_follows_its_device_when_the_name_shifts() {
         assert_eq!(
@@ -416,7 +440,8 @@ mod tests {
         );
     }
 
-    /// 抜いた端末が戻ったら、そのタブは読み直す（戻った端末の中身が出る）。
+    /// When an unplugged device comes back, its tab is re-read (the contents of the returned
+    /// device appear).
     #[test]
     fn tab_on_returned_device_is_refreshed() {
         assert_eq!(
@@ -425,11 +450,13 @@ mod tests {
         );
     }
 
-    /// タブの端末は URL の名前でなく掴んでいる FS で決まる（セルフレビュー指摘）。
+    /// The device of a tab is decided by the FS it holds, not by the name in the URL (a
+    /// self-review finding).
     ///
-    /// usb#1「Pixel」を開いたまま抜き、別の usb#2 が「Pixel」としてつながった後で usb#1 が
-    /// 戻ると、usb#2 は「Pixel (2)」へずれる。名前で追うとタブは usb#2 の「Pixel (2)」へ移るが、
-    /// タブが映していたのは usb#1 で、それは今「Pixel」——移らずに読み直す。
+    /// If usb#1 "Pixel" is unplugged while open, another usb#2 connects as "Pixel", and then usb#1
+    /// comes back, usb#2 shifts to "Pixel (2)". Following by name would move the tab to usb#2's
+    /// "Pixel (2)", but what the tab was showing is usb#1, which is now "Pixel" — so it is
+    /// re-read without moving.
     #[test]
     fn tab_is_matched_by_the_device_it_holds_not_by_its_name() {
         assert_eq!(
@@ -441,7 +468,8 @@ mod tests {
             ),
             TabAction::Refresh
         );
-        // 抜けている間に別の端末が同じ名前でつながっても、このタブの端末ではないので触らない。
+        // Even if another device connects with the same name while it is unplugged, it is not this
+        // tab's device, so leave it alone.
         assert_eq!(
             act(
                 &wpd("Pixel", "/"),
@@ -453,8 +481,8 @@ mod tests {
         );
     }
 
-    /// 掴んでいる端末が分からない（起動時に解決できなかった）タブは、その名前の端末が
-    /// つながったら読み直す。
+    /// A tab whose held device is unknown (it could not be resolved at startup) is re-read when a
+    /// device with that name connects.
     #[test]
     fn unknown_tab_is_refreshed_when_its_name_arrives() {
         assert_eq!(
@@ -463,7 +491,7 @@ mod tests {
         );
     }
 
-    /// 関係しない端末・通常のパスは触らない。
+    /// Unrelated devices and ordinary paths are left alone.
     #[test]
     fn unrelated_tabs_are_kept() {
         let before = [dev("c", "Cam"), dev("a", "A"), dev("p", "Pixel")];
@@ -488,9 +516,10 @@ mod tests {
         );
     }
 
-    /// 全ペイン × 全タブへの当て方（セルフレビュー指摘）: 名前がずれた端末を開いている背面タブは
-    /// 列挙せずに新しい名前へ据え直され、関係しないアクティブタブは動かない。背面タブの端末は
-    /// URL の名前でなく掴んでいる FS から引く。
+    /// How it is applied to every tab of every pane (a self-review finding): a background tab that
+    /// has a device open whose name shifted is reset to the new name without enumerating, and an
+    /// unrelated active tab does not move. The device of a background tab is looked up from the FS
+    /// it holds, not from the name in the URL.
     #[test]
     fn apply_relocates_background_tab_holding_the_shifted_device() {
         use crate::domain::FileSystem;
@@ -519,7 +548,8 @@ mod tests {
             state.ui.pane_manager.panes[0].active_tab_index(),
             background
         );
-        // 前回の列挙ではタブの名前「Pixel」は usb#2。掴んでいる FS からも usb#2 と引ける。
+        // In the previous enumeration, the tab's name "Pixel" is usb#2. It also resolves to usb#2
+        // from the FS it holds.
         WpdDeviceController::remember(&mut state, vec![dev("usb#2", "Pixel")]);
 
         WpdDeviceController::apply(
@@ -543,8 +573,9 @@ mod tests {
         );
     }
 
-    /// 列挙の最中に届いた読み直しは捨てずに控え、その列挙が終わってから流す（PR#2771 レビュー
-    /// P2）。進行中の列挙は差し替えない。
+    /// A re-read that arrives in the middle of an enumeration is deferred rather than discarded,
+    /// and flushed after that enumeration finishes (PR#2771 review P2). The enumeration in
+    /// progress is not replaced.
     #[test]
     fn refresh_during_listing_is_deferred_until_it_completes() {
         use crate::application::job_manager::{JobId, JobManager};
@@ -566,7 +597,7 @@ mod tests {
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
             state.services.archive_password.clone(),
         ));
-        // 新しい JobManager の採番（1 から）と重ならない値。
+        // A value that does not overlap the numbering (from 1) of the new JobManager.
         let busy = JobId::from_raw(9_999);
         let view = {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
@@ -585,14 +616,19 @@ mod tests {
 
         WpdDeviceController::apply(&mut state, HWND::default(), vec![dev("a", "Pixel")]);
         assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
-        assert_eq!(in_flight(&state), Some(busy), "進行中の列挙は差し替えない");
+        assert_eq!(
+            in_flight(&state),
+            Some(busy),
+            "the enumeration in progress is not replaced"
+        );
 
-        // 別の列挙の完了で呼ばれても、このタブがまだ列挙中なら控えたまま。
+        // Even when called on the completion of another enumeration, it stays deferred if this
+        // tab is still enumerating.
         WpdDeviceController::resume_deferred(&mut state);
         assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
         assert_eq!(in_flight(&state), Some(busy));
 
-        // 先の列挙が（成否を問わず）終わったら読み直す。
+        // When the earlier enumeration finishes (whether it succeeded or not), re-read.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .in_flight_listing = None;
@@ -600,7 +636,7 @@ mod tests {
         assert!(state.ui.wpd_device_watch.deferred_refresh.is_empty());
         assert!(
             matches!(in_flight(&state), Some(job) if job != busy),
-            "控えた読み直しが投入される: {:?}",
+            "the deferred re-read is submitted: {:?}",
             in_flight(&state)
         );
     }
@@ -615,7 +651,8 @@ mod tests {
         }
     }
 
-    /// WPD のインターフェース通知だけを拾う。別のインターフェース・ボリューム・null は拾わない。
+    /// Only WPD interface notifications are picked up. Other interfaces, volumes, and null are
+    /// not.
     #[test]
     fn only_wpd_interface_events_are_picked() {
         let lp = |p: *const core::ffi::c_void| LPARAM(p as isize);
