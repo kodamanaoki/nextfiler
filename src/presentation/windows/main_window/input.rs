@@ -11,13 +11,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE,
 };
 
-/// `WM_APPCOMMAND` の `lparam` から履歴移動コマンドの id を取り出す（#900）。該当しない
-/// アプリケーションコマンド（音量・メディア等）は `None` を返して `DefWindowProc` へ通す。
+/// Extracts the id of a history-navigation command from the `lparam` of `WM_APPCOMMAND` (#900).
+/// Application commands that do not match (volume, media, …) return `None` and are passed on to
+/// `DefWindowProc`.
 ///
-/// `GET_APPCOMMAND_LPARAM` は C マクロで `windows` クレートには無いため、同じ計算
-/// （`HIWORD` から発生源ビット [`FAPPCOMMAND_MASK`] を落とす）をここで行う。発生源
-/// （マウス / キーボード / OEM）は区別しない。マウスのサイドボタンだけでなく、キーボードの
-/// ブラウザーキーからも同じコマンドが届くため。
+/// `GET_APPCOMMAND_LPARAM` is a C macro and does not exist in the `windows` crate, so the same
+/// computation (dropping the source bits [`FAPPCOMMAND_MASK`] from the `HIWORD`) is done here. The
+/// source (mouse / keyboard / OEM) is not distinguished: the same command arrives not only from
+/// the side buttons of the mouse but also from the browser keys of the keyboard.
 fn history_command_from_appcommand(lparam: LPARAM) -> Option<usize> {
     let cmd = ((lparam.0 >> 16) as u32) & 0xFFFF & !FAPPCOMMAND_MASK;
     if cmd == APPCOMMAND_BROWSER_BACKWARD.0 {
@@ -43,10 +44,10 @@ pub unsafe fn handle(
         return None;
     }
 
-    // 借用は**アームごとに**作る（#1725）。ここで 1 つ作ってから分配すると、ポップアップの
-    // モーダルループを回すアーム（`WM_CONTEXTMENU`）でも借用が生きたままになり、再入した
-    // `wnd_proc` が同じポインタから作る `&mut WindowState` と重なる。`app_messages.rs` の
-    // `TreeExpandComplete` と同じ形にしてある。
+    // The borrow is made **per arm** (#1725). If one were made here and handed out, the arm that
+    // runs the popup's modal loop (`WM_CONTEXTMENU`) would keep it alive too, and it would overlap
+    // the `&mut WindowState` that the re-entered `wnd_proc` makes from the same pointer. It has
+    // the same form as `TreeExpandComplete` in `app_messages.rs`.
     match msg {
         WM_LBUTTONDOWN => {
             let state = unsafe { &mut *state_ptr };
@@ -79,22 +80,25 @@ pub unsafe fn handle(
         WM_MBUTTONUP => {
             Some(unsafe { MainWindowActions::handle_wm_mbutton_up(&mut *state_ptr, hwnd, lparam) })
         }
-        // ポップアップのモーダルループを回すので `state` を作らない（#1725）。ハンドラーが
-        // `GWLP_USERDATA` から取り直して、借用を「開く前 / メニュー中 / 閉じた後」へ割る。
+        // This runs the popup's modal loop, so no `state` is made (#1725). The handler fetches it
+        // again from `GWLP_USERDATA` and splits the borrow into "before opening / while the menu
+        // is open / after it closes".
         WM_CONTEXTMENU => {
             Some(unsafe { MainWindowActions::handle_wm_context_menu(hwnd, wparam, lparam) })
         }
-        // マウスの戻る / 進むボタン（XBUTTON1 / XBUTTON2）で履歴移動（#900）。
+        // History navigation with the mouse back / forward buttons (XBUTTON1 / XBUTTON2) (#900).
         //
-        // `WM_XBUTTONUP` は受けない。押下時にフォーカスがある子（リスト / ツリー / Omnibar）が
-        // 先に受け取るためで、代わりに子の `DefWindowProc` が生成する `WM_APPCOMMAND` を待つ。
-        // `WM_APPCOMMAND` は `DefWindowProc` が親へ送り上げるので、フォーカスがどこにあっても
-        // ここへ届く。両方を処理すると、メインウィンドウ上で押したときだけ二重に動く。
+        // `WM_XBUTTONUP` is not handled. The child that has focus at the press (list / tree /
+        // Omnibar) receives it first, so this waits instead for the `WM_APPCOMMAND` that the
+        // child's `DefWindowProc` generates. `DefWindowProc` sends `WM_APPCOMMAND` up to the
+        // parent, so it arrives here wherever the focus is. Handling both would act twice, but
+        // only when the button is pressed over the main window.
         //
-        // 2 ペイン時の対象は**カーソル下のペインではなくアクティブペイン**。`wparam` には発生元の
-        // ウィンドウが入るので逆ペインを狙うこともできるが、同じコマンドをパレット（#42）や
-        // キーボード（#1037）から実行したときは対象がアクティブペインしかなく、入口ごとに
-        // 対象が変わる方が分かりにくい。パンくずとタブの強調もアクティブペインを指している。
+        // With two panes, the target is **the active pane, not the pane under the cursor**.
+        // `wparam` holds the originating window, so the opposite pane could be targeted, but when
+        // the same command is run from the palette (#42) or the keyboard (#1037) the only target
+        // is the active pane, and a target that changes with the entry point is harder to
+        // understand. The breadcrumbs and the tab highlight also point at the active pane.
         WM_APPCOMMAND => history_command_from_appcommand(lparam).map(|id| {
             unsafe {
                 crate::presentation::command_handler::CommandHandler::handle(
@@ -104,7 +108,8 @@ pub unsafe fn handle(
                     LPARAM(0),
                 )
             };
-            // 処理したので TRUE を返す（`DefWindowProc` へ渡してシェルへ再送させない）。
+            // Handled, so return TRUE (do not pass it to `DefWindowProc`, which would resend it
+            // to the shell).
             LRESULT(1)
         }),
         _ => None,
@@ -115,7 +120,7 @@ pub unsafe fn handle(
 mod tests {
     use super::*;
 
-    /// `WM_APPCOMMAND` の `lparam` を組み立てる。上位ワードに発生源ビットとコマンドが入る。
+    /// Builds the `lparam` of `WM_APPCOMMAND`. The high word holds the source bits and the command.
     fn appcommand_lparam(cmd: u32, device: u32) -> LPARAM {
         LPARAM((((cmd | device) as isize) << 16) | 0x1234)
     }
@@ -139,7 +144,8 @@ mod tests {
         );
     }
 
-    /// 発生源は区別しない。キーボードのブラウザーキー（`FAPPCOMMAND_KEY`）でも同じ id になる。
+    /// The source is not distinguished. A browser key of the keyboard (`FAPPCOMMAND_KEY`) gives
+    /// the same id.
     #[test]
     fn keyboard_browser_keys_map_to_the_same_commands() {
         use windows::Win32::UI::WindowsAndMessaging::FAPPCOMMAND_KEY;
@@ -152,7 +158,8 @@ mod tests {
         );
     }
 
-    /// 音量・メディア等の無関係なアプリケーションコマンドは飲み込まない（`DefWindowProc` へ通す）。
+    /// Unrelated application commands such as volume and media are not swallowed (they are
+    /// passed on to `DefWindowProc`).
     #[test]
     fn unrelated_appcommands_are_not_consumed() {
         use windows::Win32::System::SystemServices::{
@@ -167,7 +174,7 @@ mod tests {
         }
     }
 
-    /// 下位ワード（キー状態 / 座標）は判定に混ざらない。
+    /// The low word (key state / coordinates) does not mix into the decision.
     #[test]
     fn low_word_is_ignored() {
         use windows::Win32::UI::WindowsAndMessaging::FAPPCOMMAND_MOUSE;
