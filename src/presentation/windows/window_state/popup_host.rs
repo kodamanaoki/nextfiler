@@ -1,41 +1,43 @@
-//! ポップアップメニューを開く唯一の合流点（#1725）。
+//! The only merge point that opens a popup menu (#1725).
 //!
-//! # なぜ 1 か所に寄せるのか
+//! # Why it is gathered in one place
 //!
-//! ポップアップは**モーダルループ**で、閉じるまで戻らない。自前ポップアップ（#853）の
-//! [`pump`] は自分が消費しないメッセージを `DispatchMessageW` し、標準メニューへ落ちたとき
-//! （`with_style` が無い／窓を作れなかった）は `TrackPopupMenu` が OS の中で同じことをする。
-//! どちらの経路でも、メニュー表示中に `ListDirComplete` のような通常の `AppMessage` が main の
-//! `wnd_proc` へ**再入**する。
+//! A popup is a **modal loop** and does not return until it is closed. The own popup's (#853)
+//! [`pump`] calls `DispatchMessageW` on the messages it does not consume, and when it falls back
+//! to the standard menu (there is no `with_style`, or the window could not be created)
+//! `TrackPopupMenu` does the same inside the OS. On either route, while the menu is shown an
+//! ordinary `AppMessage` such as `ListDirComplete` **re-enters** main's `wnd_proc`.
 //!
-//! 再入先は `GWLP_USERDATA` から別の `&mut WindowState` を作る。つまり**ポップアップを回して
-//! いる間、`WindowState` の排他参照を 1 つも生かしておけない**——呼び出し元が握ったままだと
-//! 排他参照が重なり、Rust 上は未定義動作になる。実害は「メニュー表示中に届いた列挙結果が、
-//! メニューを閉じた後に使う `state` と食い違う」形で出うる。
+//! The re-entry target builds another `&mut WindowState` from `GWLP_USERDATA`. That is, **while a
+//! popup is running, not a single exclusive reference to `WindowState` can be kept alive** — if
+//! the caller keeps holding one, the exclusive references overlap, which is undefined behavior in
+//! Rust. The actual harm can appear in the form "a listing result that arrived while the menu was
+//! shown disagrees with the `state` used after the menu is closed".
 //!
-//! 再入は `wnd_proc` の入口からも起きる。シェルのコンテキストメニュー（#797）を装着した状態で
-//! ポップアップを開くと、`main_window.rs` の先頭が `(*state_ptr).ui.active_shell_menu` を読んで
-//! メニューメッセージを転送する——外側が `&mut` を握っていれば、そこで既に重なっている。
+//! Re-entry also happens from the entrance of `wnd_proc`. If a popup is opened with the shell
+//! context menu (#797) attached, the head of `main_window.rs` reads
+//! `(*state_ptr).ui.active_shell_menu` and forwards the menu messages — if the outer side holds
+//! a `&mut`, the references already overlap there.
 //!
-//! # 借用を 3 つの区間へ割る（PR#1724 レビュー P2 で採った形）
+//! # Dividing the borrow into 3 sections (the form adopted in the PR#1724 review P2)
 //!
-//! 1. **開く前**——[`with_state`] の `build` が `&mut WindowState` を受け取り、メニューと
-//!    持ち越したい値を**値で**返す。返り値の型は呼び出し側が先に決めるので、`WindowState` を
-//!    借りたものは入れられない（借用はここで閉じる）。
-//! 2. **メニュー中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
-//! 3. **閉じた後**——`GWLP_USERDATA` から**取り直して** `act` を呼ぶ。引数のポインタを使い
-//!    回さないのは、ループ中に窓が壊れていれば userdata が null になっており、そこで止まれる
-//!    ため。
+//! 1. **Before opening** — the `build` of [`with_state`] receives `&mut WindowState` and returns
+//!    the menu and the values to carry over **by value**. The caller decides the return type
+//!    first, so nothing that borrows `WindowState` can be put in (the borrow closes here).
+//! 2. **During the menu** — zero borrows. A re-entered `AppMessage` may be processed normally.
+//! 3. **After closing** — **re-take** from `GWLP_USERDATA` and call `act`. The pointer from the
+//!    argument is not reused because, if the window was destroyed during the loop, userdata has
+//!    become null and it can stop there.
 //!
-//! # 門番
+//! # Gatekeeper
 //!
-//! `MenuBuilder::show_popup` を呼んでよいのはこのモジュールだけで、**開く関数**（[`open`] /
-//! [`with_state`]）は `WindowState` を引数に取らない。どちらも
-//! `tests/popup_state_borrow_test.rs` が走査して縛っている（場所を名指ししないので、次に足す
-//! メニューにもそのまま効く）。
+//! This module alone may call `MenuBuilder::show_popup`, and the **functions that open**
+//! ([`open`] / [`with_state`]) do not take `WindowState` as an argument. Both are scanned and
+//! bound by `tests/popup_state_borrow_test.rs` (it does not name locations, so it applies as it
+//! is to the next menu that is added).
 //!
-//! 開く前の支度（[`active_list_anchor`]）だけは `WindowState` を借りる。これは `build` の中
-//! ——上の区間 1——で呼ぶもので、モーダルループを跨がない。
+//! Only the preparation before opening ([`active_list_anchor`]) borrows `WindowState`. It is
+//! called inside `build` — section 1 above — and does not span the modal loop.
 //!
 //! [`pump`]: crate::presentation::components::popup_menu
 
@@ -47,23 +49,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::presentation::components::menu_builder::MenuBuilder;
 use crate::presentation::windows::window_state::WindowState;
 
-/// 開くメニュー一式と、閉じた後まで持ち越す値。
+/// The set of the menu to open and the value carried over until after closing.
 ///
-/// `data` に入れられるのは `WindowState` を借りていない値だけ——[`with_state`] の `build` は
-/// 引数の寿命が呼び出しごとに閉じる形（HRTB）で受け取るので、借りたものを載せると型が付かない。
+/// Only values that do not borrow `WindowState` can be put in `data` — the `build` of
+/// [`with_state`] receives its argument in a form whose lifetime closes at each call (HRTB), so
+/// putting something borrowed on it does not type-check.
 pub struct PopupRequest<T> {
-    /// 組み上がったメニュー。`HMENU` の破棄はホストが引き受ける。
+    /// The assembled menu. The host takes on destroying the `HMENU`.
     pub menu: MenuBuilder,
-    /// メニューのオーナーウィンドウ。
+    /// The menu's owner window.
     pub owner: HWND,
-    /// 開く位置（スクリーン座標）。
+    /// The position to open at (screen coordinates).
     pub at: (i32, i32),
-    /// 閉じた後の処理へ渡す値。
+    /// The value passed to the processing after closing.
     pub data: T,
 }
 
 impl PopupRequest<()> {
-    /// 持ち越す値が無いときの組み立て。
+    /// Assembly for when there is no value to carry over.
     pub fn new(menu: MenuBuilder, owner: HWND, at: (i32, i32)) -> Self {
         Self {
             menu,
@@ -75,7 +78,7 @@ impl PopupRequest<()> {
 }
 
 impl<T> PopupRequest<T> {
-    /// 閉じた後まで持ち越す値を添える。
+    /// Attaches the value to carry over until after closing.
     pub fn with_data<U>(self, data: U) -> PopupRequest<U> {
         PopupRequest {
             menu: self.menu,
@@ -86,49 +89,52 @@ impl<T> PopupRequest<T> {
     }
 }
 
-/// メニューを開き、選ばれたコマンド id を返す（0 = 未選択）。`HMENU` はここで破棄する。
+/// Opens the menu and returns the chosen command id (0 = nothing selected). The `HMENU` is
+/// destroyed here.
 ///
-/// `WindowState` を一切持たない経路（ドライブバーのドロップダウン・右ドラッグのドロップ
-/// メニュー）はこちらを直に使う。`WindowState` を触る経路は [`with_state`] を使うこと
-/// ——このモジュールの外で借用を跨がせないため。
+/// Routes that hold no `WindowState` at all (the drive bar's dropdown, the drop menu of a
+/// right-drag) use this directly. Routes that touch `WindowState` must use [`with_state`] — so
+/// that the borrow is never spanned outside this module.
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`owner` は有効なウィンドウであること。
+/// Call it from the UI thread. `owner` must be a valid window.
 pub unsafe fn open(menu: MenuBuilder, owner: HWND, at: (i32, i32)) -> usize {
     let cmd = unsafe { menu.show_popup(owner, at.0, at.1) };
-    // `CreatePopupMenu` で作った `HMENU` は自分で破棄する（サブメニューは親にぶら下がって
-    // いるので一緒に落ちる）。アイコンの `HBITMAP` は `MenuBuilder` の `Drop` が解放する。
+    // The `HMENU` made by `CreatePopupMenu` is destroyed by ourselves (submenus hang off the
+    // parent, so they go with it). The icons' `HBITMAP`s are released by `MenuBuilder`'s `Drop`.
     unsafe {
         let _ = DestroyMenu(menu.build());
     }
     cmd
 }
 
-/// `WindowState` を触る経路のポップアップを、借用を跨がせずに開く。
+/// Opens a popup for a route that touches `WindowState`, without spanning the borrow.
 ///
-/// `build` が `None` を返せば開かない。`act` は**選ばれなくても呼ぶ**（0 が渡る）——メニューを
-/// 出した側には、閉じたときに畳む後始末があることが多い（シェルメニューの解除など）。
+/// If `build` returns `None`, it is not opened. `act` is **called even when nothing was chosen**
+/// (0 is passed) — the side that showed the menu often has cleanup to fold away on closing
+/// (releasing a shell menu, etc.).
 ///
-/// # `act` が「後でやること」を返すのはなぜか
+/// # Why `act` returns "what to do later"
 ///
-/// `WM_COMMAND` の送出やシェル項目の実行は、**それ自体がまた `wnd_proc` へ再入する**
-/// （`SendMessageW` は同期・`IContextMenu::InvokeCommand` はダイアログを出しうる）。`act` の中で
-/// 呼ぶと、今度は `act` が持っている借用と重なる——ポップアップで直したのと同じ形が 1 つ後ろへ
-/// ずれるだけになる。そこで `act` は**やることを閉じた値で返し**、ホストが借用を閉じてから
-/// 実行する。返り値の型は呼び出し側が先に決めるので、ここにも `WindowState` を借りたものは
-/// 入れられない。何もしないときは `|| {}` を返す。
+/// Sending `WM_COMMAND` or executing a shell item **itself re-enters `wnd_proc` again**
+/// (`SendMessageW` is synchronous, and `IContextMenu::InvokeCommand` may show a dialog). If it is
+/// called inside `act`, it then overlaps the borrow that `act` holds — the same shape that was
+/// fixed for the popup just shifts back by one. So `act` **returns what to do as a closed value**,
+/// and the host executes it after closing the borrow. The caller decides the return type first,
+/// so nothing that borrows `WindowState` can be put in here either. When nothing is to be done,
+/// return `|| {}`.
 ///
 /// # Safety
 ///
-/// `window` はメインウィンドウで、`GWLP_USERDATA` に有効な `WindowState`（または null）が
-/// 載っていること。UI スレッドから呼ぶこと。
+/// `window` is the main window, and `GWLP_USERDATA` must hold a valid `WindowState` (or null).
+/// Call it from the UI thread.
 pub unsafe fn with_state<T, A: FnOnce()>(
     window: HWND,
     build: impl FnOnce(&mut WindowState) -> Option<PopupRequest<T>>,
     act: impl FnOnce(&mut WindowState, usize, T) -> A,
 ) {
-    // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+    // --- 1. Before opening: take out the needed values and close the borrow ---
     let Some(request) = (unsafe { state_of(window) }).and_then(build) else {
         return;
     };
@@ -139,27 +145,30 @@ pub unsafe fn with_state<T, A: FnOnce()>(
         data,
     } = request;
 
-    // --- 2. メニュー中: WindowState の借用はゼロ ---
+    // --- 2. During the menu: zero borrows of WindowState ---
     let cmd = unsafe { open(menu, owner, at) };
 
-    // --- 3. 閉じた後: 取り直してから実行する ---
+    // --- 3. After closing: re-take, then execute ---
     let Some(state) = (unsafe { state_of(window) }) else {
         return;
     };
     let after = act(state, cmd, data);
 
-    // --- 4. 借用を閉じてから、再入しうるものを実行する ---
+    // --- 4. After closing the borrow, execute what may re-enter ---
     after();
 }
 
-/// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。
+/// The screen coordinates at which to show a popup (a little inside the top-left of the active
+/// pane's file list).
 ///
-/// **カーソル位置には出さない。** これを使うのはキーボード / コマンドパレットからも開ける
-/// ポップアップ（ユーザーコマンドのランチャー #867・タグのクイック付与 #1410）で、マウス
-/// カーソルの位置に出すと「別モニターのどこか」に開きうる。一覧の角なら常に画面内で、
-/// 操作対象の近くになる。
+/// **It is not shown at the cursor position.** This is used for popups that can also be opened
+/// from the keyboard / the command palette (the user-command launcher #867, the tag quick
+/// assignment #1410), and showing them at the mouse cursor's position could open them "somewhere
+/// on another monitor". A corner of the file list is always on screen and near the operation
+/// target.
 ///
-/// 一覧がまだ無い（起動直後・ヘッドレス）ときはウィンドウの左上へ落とす。
+/// When there is no file list yet (right after startup, headless), it falls to the top-left of the
+/// window.
 pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -175,7 +184,7 @@ pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
         .unwrap_or(window);
 
     let mut rect = RECT::default();
-    // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
+    // SAFETY: A valid window handle and a RECT to write into are passed.
     if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
         return (0, 0);
     }
@@ -183,27 +192,29 @@ pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
     (rect.left + offset, rect.top + offset)
 }
 
-/// メインウィンドウの `GWLP_USERDATA` から `WindowState` を借りる。
+/// Borrows `WindowState` from the main window's `GWLP_USERDATA`.
 ///
-/// モーダルループを跨ぐ処理が、借用を細切れにして持ち直すための入口。**引数で受け取った
-/// 生ポインタを使い回さずここで取り直す**ことで、ループ中に窓が壊れた場合は `None` になる。
+/// The entrance for processing that spans a modal loop to cut the borrow into pieces and take it
+/// up again. By **re-taking here instead of reusing the raw pointer received as an argument**, it
+/// becomes `None` if the window was destroyed during the loop.
 ///
-/// ポップアップ専用ではない。モーダルダイアログを開く側（#1940、
-/// `AppMessage::ShowModalDialog` の各ハンドラー）も、区間 1 と区間 3 の借用をここから作る
-/// ——縛る規約が同じ（`tests/modal_dialog_borrow_test.rs`）なので、取り直し口も 1 つにする。
+/// It is not popup-only. The side that opens a modal dialog (#1940, each handler of
+/// `AppMessage::ShowModalDialog`) also makes the borrows of section 1 and section 3 from here —
+/// the convention that binds them is the same (`tests/modal_dialog_borrow_test.rs`), so the
+/// re-take entrance is also one.
 ///
 /// # Safety
 ///
-/// 返した参照が生きている間、同じ窓の `WindowState` へ他から可変参照を作らないこと
-/// （＝この参照を握ったままメッセージループを回さないこと）。
+/// While the returned reference is alive, do not create another mutable reference to the same
+/// window's `WindowState` (i.e. do not run the message loop while holding this reference).
 pub unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
-    // テストは `HWND(null)` で回るので、載せてある `WindowState` を先に見る（#1942、
-    // `crate::tests::modal_pump` のモジュールコメント）。載っていなければ製品の経路そのまま
-    // ——既定は null なので、製品が負うのは thread-local を 1 回読むことだけ。
+    // Tests run with `HWND(null)`, so the installed `WindowState` is looked at first (#1942, the
+    // module comment of `crate::tests::modal_pump`). If none is installed, the product's route as
+    // it is — the default is null, so all the product bears is one thread-local read.
     //
-    // **載っている間は `window` を見ない。** 足場が扱えるのは 1 つの `WindowState` だけで、
-    // 複数の窓を跨ぐテストを書くならこの取り直し口ごと作り直すことになる（`with_modal_pump`
-    // が入れ子を禁じているのと同じ理由）。
+    // **While one is installed, `window` is not looked at.** The foothold can handle only one
+    // `WindowState`, and writing a test that spans several windows would mean rebuilding this
+    // re-take entrance too (the same reason `with_modal_pump` forbids nesting).
     if let Some(ptr) = crate::tests::modal_pump::installed_state() {
         return Some(unsafe { &mut *ptr });
     }
@@ -211,14 +222,15 @@ pub unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
     (!ptr.is_null()).then(|| unsafe { &mut *ptr })
 }
 
-/// 選ばれた項目を `WM_COMMAND` としてメインウィンドウへ回す。
+/// Routes the chosen item to the main window as `WM_COMMAND`.
 ///
-/// `TPM_RETURNCMD` は選択を戻り値で返すだけで `WM_COMMAND` を自動送出しないため、メニューバー・
-/// コマンドパレットと同じディスパッチへ合流させたい経路はこれを通す。0（未選択）は送らない。
+/// `TPM_RETURNCMD` only returns the selection as the return value and does not send `WM_COMMAND`
+/// automatically, so routes that want to merge into the same dispatch as the menu bar and the
+/// command palette pass through this. 0 (nothing selected) is not sent.
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+/// Call it from the UI thread. `window` must be the main window.
 pub unsafe fn forward_as_command(window: HWND, cmd: usize) {
     if cmd == 0 {
         return;

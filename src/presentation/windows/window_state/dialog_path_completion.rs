@@ -1,18 +1,20 @@
-//! 移動先・宛先ダイアログのサブフォルダー補完（#2317）の主窓側。
+//! The main-window side of the subfolder completion (#2317) of the move-to / destination dialogs.
 //!
-//! 補完の状態（打鍵・候補・キー）はダイアログが
-//! [`PathCompletionSession`](crate::presentation::components::path_completion_session::PathCompletionSession)
-//! で持つ。ここが受け持つのは、ダイアログから持てない 2 つ——**FS の解決と列挙の投入**
-//! （アクティブペインの `Navigator` と `JobManager` は主窓の状態にある）と、**列挙の完了の受け取り**
-//! （`TreeExpansionJob` の完了は `AppMessage::TreeExpandComplete` で主窓へ届く）——だけである。
+//! The completion state (keystrokes, candidates, keys) is held by the dialog in a
+//! [`PathCompletionSession`](crate::presentation::components::path_completion_session::PathCompletionSession).
+//! What this side is responsible for is only the two things the dialog cannot hold — **resolving
+//! the FS and submitting the listing** (the active pane's `Navigator` and the `JobManager` are in
+//! the main window's state) and **receiving the completion of the listing** (the completion of a
+//! `TreeExpansionJob` reaches the main window as `AppMessage::TreeExpandComplete`).
 //!
-//! - 要求は [`AppMessage::DialogPathCompletion`] で届く。ダイアログを開く側は借用ゼロの区間
-//!   （#1940）にいるので、ここで `&mut WindowState` を作ってよい。
-//! - 投入はアドレスバーの補完（#1377）と同じ [`request_completion_listing`] で、宛先だけを
-//!   [`ExpansionTarget::DialogPathCompletion`] にする。
-//! - 完了は [`on_ready`](DialogPathCompletionController::on_ready) で控えと照合し、転送先と
-//!   載せ物を**値で**返す。転送（[`forward`](DialogPathCompletionController::forward)）は呼び出し側が
-//!   借用を閉じてから行う。
+//! - A request arrives as [`AppMessage::DialogPathCompletion`]. The side that opens the dialog is
+//!   in the zero-borrow section (#1940), so `&mut WindowState` may be built here.
+//! - Submission is the same [`request_completion_listing`] as the address bar's completion
+//!   (#1377), with only the destination set to [`ExpansionTarget::DialogPathCompletion`].
+//! - On completion, [`on_ready`](DialogPathCompletionController::on_ready) checks against the note
+//!   and returns the forwarding destination and the payload **by value**. The forwarding
+//!   ([`forward`](DialogPathCompletionController::forward)) is done by the caller after closing
+//!   the borrow.
 //!
 //! [`AppMessage::DialogPathCompletion`]: crate::presentation::windows::main_window::app_message::AppMessage::DialogPathCompletion
 //! [`request_completion_listing`]: super::omnibar_path_completion::request_completion_listing
@@ -33,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
 pub struct DialogPathCompletionController;
 
 impl DialogPathCompletionController {
-    /// ダイアログからの要求（[`DialogPathCompletionRequest`]）。
+    /// A request from the dialog ([`DialogPathCompletionRequest`]).
     pub fn on_request(state: &mut WindowState, request: DialogPathCompletionRequest) {
         match request {
             DialogPathCompletionRequest::Start {
@@ -42,8 +44,10 @@ impl DialogPathCompletionController {
                 location_aliases,
             } => {
                 Self::cancel_slot(state);
-                // 解決できない親（未ログインのクラウド・未接続の接続先）は黙って補完しない。
-                // ダイアログ側はその親を取得中のまま持ち、同じ親への打鍵で要求し直さない。
+                // A parent that cannot be resolved (a cloud that is not logged in, a connection
+                // target that is not connected) is silently not completed. The dialog side keeps
+                // that parent as being fetched and does not request again on keystrokes for the
+                // same parent.
                 let Some(job_id) = request_completion_listing(
                     state,
                     &parent_text,
@@ -72,8 +76,10 @@ impl DialogPathCompletionController {
         }
     }
 
-    /// 列挙の完了（[`ExpansionTarget::DialogPathCompletion`] 宛）。控えの要求なら控えを空にして、
-    /// 転送先と載せ物を返す。古い要求（取り消し済み・次の親へ移った）の完了なら `None`。
+    /// The completion of a listing (addressed to [`ExpansionTarget::DialogPathCompletion`]). If it
+    /// is the noted request, it empties the note and returns the forwarding destination and the
+    /// payload. `None` for the completion of an old request (canceled, or moved on to the next
+    /// parent).
     pub fn on_ready(
         state: &mut WindowState,
         job_id: JobId,
@@ -93,17 +99,20 @@ impl DialogPathCompletionController {
         ))
     }
 
-    /// 列挙結果をダイアログへ送る（同期）。**`WindowState` の借用を持たずに呼ぶこと**——受け側の
-    /// ダイアログは主窓の状態に触れないが、送信中にダイアログが次の要求を送り返しても重ならない
-    /// ように、借用の外で送る規約にしておく。
+    /// Sends the listing result to the dialog (synchronous). **Call it without holding a borrow of
+    /// `WindowState`** — the receiving dialog does not touch the main window's state, but the
+    /// convention is to send outside the borrow so that nothing overlaps even if the dialog sends
+    /// the next request back during the send.
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`listing` は送信が戻るまで生きている（同期送信なので自明）。
+    /// Call it from the UI thread. `listing` stays alive until the send returns (self-evident, as
+    /// the send is synchronous).
     pub unsafe fn forward(dialog: HWND, listing: &DialogPathListing) {
-        // ダイアログは閉じるときに取得中の列挙を取り消すので、閉じた後に届く完了は控えと
-        // 合わず、ここまで来ない。それでも万一の取りこぼしで、破棄済み（値が再利用された）窓へ
-        // 意味の違う `WM_APP` 帯を送らないよう確かめる。
+        // The dialog cancels the listing being fetched when it closes, so a completion that
+        // arrives after closing does not match the note and never gets here. Check anyway, so that
+        // a miss does not send a `WM_APP` band of a different meaning to a destroyed window (whose
+        // value was reused).
         if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
             return;
         }
@@ -146,8 +155,8 @@ mod tests {
 
     fn test_state() -> WindowState {
         let mut state = create_test_state();
-        // 列挙ジョブの投入先。完了通知は既定の no-op へ行くので、テストは `on_ready` を自分で
-        // 呼んで到着を模す。
+        // The submission target of listing jobs. The completion notification goes to the default
+        // no-op, so the test imitates the arrival by calling `on_ready` itself.
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -178,30 +187,32 @@ mod tests {
             .map(|slot| slot.job_id)
     }
 
-    /// 要求で列挙を投げて控え、完了はその控えのダイアログ・親の綴りとして返す（1 回きり）。
+    /// A request throws a listing and notes it, and the completion is returned as that note's
+    /// dialog and parent spelling (only once).
     #[test]
     fn a_request_is_listed_and_forwarded_to_its_dialog_once() {
         let mut state = test_state();
         start(&mut state, hwnd(7), r"C:\");
-        let job = slot_job(&state).expect("C:\\ を列挙するはず");
+        let job = slot_job(&state).expect("C:\\ should be listed");
 
         let (dialog, listing) = DialogPathCompletionController::on_ready(
             &mut state,
             job,
             Ok(vec![dir(".."), dir("Windows")]),
         )
-        .expect("控えの要求の完了");
+        .expect("the completion of the noted request");
         assert_eq!(dialog, hwnd(7));
         assert_eq!(listing.parent_text, r"C:\");
         assert_eq!(listing.names, vec!["Windows".to_string()]);
-        assert!(slot_job(&state).is_none(), "控えは使い切る");
+        assert!(slot_job(&state).is_none(), "the note is used up");
         assert!(
             DialogPathCompletionController::on_ready(&mut state, job, Ok(vec![])).is_none(),
-            "同じ完了を 2 度転送しない"
+            "the same completion is not forwarded twice"
         );
     }
 
-    /// 次の要求は前の列挙を置き換え、前の完了は転送しない。
+    /// The next request replaces the previous listing, and the previous completion is not
+    /// forwarded.
     #[test]
     fn a_new_request_supersedes_the_previous_one() {
         let mut state = test_state();
@@ -214,10 +225,10 @@ mod tests {
         assert!(
             DialogPathCompletionController::on_ready(&mut state, old, Ok(vec![dir("x")])).is_none()
         );
-        assert_eq!(slot_job(&state), Some(new), "新しい要求は生きている");
+        assert_eq!(slot_job(&state), Some(new), "the new request is alive");
     }
 
-    /// 取り消しは同じダイアログの控えだけに効く。
+    /// A cancellation affects only the note of the same dialog.
     #[test]
     fn cancel_only_touches_its_own_dialog() {
         let mut state = test_state();
@@ -226,7 +237,10 @@ mod tests {
             &mut state,
             DialogPathCompletionRequest::Cancel { dialog: hwnd(8) },
         );
-        assert!(slot_job(&state).is_some(), "別のダイアログの取り消しは無視");
+        assert!(
+            slot_job(&state).is_some(),
+            "a cancellation from another dialog is ignored"
+        );
 
         DialogPathCompletionController::on_request(
             &mut state,
@@ -235,7 +249,8 @@ mod tests {
         assert!(slot_job(&state).is_none());
     }
 
-    /// 補完しない親は列挙を投げず、控えも作らない（前の控えは取り消される）。
+    /// A parent that is not completed throws no listing and makes no note (the previous note is
+    /// canceled).
     #[test]
     fn uncompletable_parents_are_not_listed() {
         let mut state = test_state();

@@ -1,21 +1,25 @@
-//! クリップボード履歴の一覧ポップアップ（#1433）。
+//! The clipboard history list popup (#1433).
 //!
-//! コマンド `clipboard-paste-history`（編集メニュー・余白の右クリックメニュー・コマンドパレット）
-//! から開き、[`ClipboardHistory`](crate::presentation::itemviews::clipboard::history::ClipboardHistory)
-//! を新しい順に並べる。選ぶと、その世代をクリップボードへ載せ直してアクティブペインのカレントへ
-//! 貼り付ける（[`FileOperationController::paste_from_history`]）。
+//! Opened from the command `clipboard-paste-history` (the Edit menu, the margin menu, the command
+//! palette), it lines up the
+//! [`ClipboardHistory`](crate::presentation::itemviews::clipboard::history::ClipboardHistory)
+//! newest first. Choosing one puts that generation back on the clipboard and pastes it into the
+//! active pane's current folder ([`FileOperationController::paste_from_history`]).
 //!
-//! 行は上から 0 始まりで番号を振る（[`numbered_label`] が先頭 9 件にだけ数字キーのアクセラレータを
-//! 付ける）。履歴が空なら無効項目で「ありません」と出す——コマンドは履歴が空なら淡色になるが、
-//! `[keybindings]` のキーはその判定を通らない。
+//! The rows are numbered from the top, starting at 0 ([`numbered_label`] attaches a digit key
+//! accelerator only to the first 9). If the history is empty, a disabled item says "No clipboard
+//! history" — the command is grayed out when the history is empty, but the `[keybindings]` keys do
+//! not pass through that judgment.
 //!
-//! # 借用の区間割りと照合（#1725）
+//! # Division of the borrow into sections, and the check (#1725)
 //!
-//! 開き方は [`history_popup`](super::history_popup) と同じで、[`popup_host::with_state`] が
-//! メニューのモーダルループを跨いで借用を 3 区間へ割る。メニューを開いている間に履歴が動きうる
-//! （切り取りの貼り付けが完了して世代が消費される・別の入口から載せて古い世代が追い出される）ので、
-//! 行には**世代の id**（[`HistoryEntry::id`]）を持たせ、閉じた後に id で引き直す。
-//! 見つからなければ何もしない——表示した行と別の世代を貼るより、取りやめるほうが正しい。
+//! It is opened the same way as [`history_popup`](super::history_popup), and
+//! [`popup_host::with_state`] divides the borrow across the menu's modal loop into 3 sections. The
+//! history may move while the menu is open (the paste of a cut completes and the generation is
+//! consumed; an entry put in from another entrance pushes out an old generation), so each row
+//! carries the **generation's id** ([`HistoryEntry::id`]), which is looked up again by id after
+//! closing. If it is not found, nothing is done — giving up is more correct than pasting a
+//! generation different from the row that was shown.
 //!
 //! [`HistoryEntry::id`]: crate::presentation::itemviews::clipboard::history::HistoryEntry::id
 //! [`numbered_label`]: crate::presentation::components::menu_builder::numbered_label
@@ -25,16 +29,17 @@ use super::{FileOperationController, WindowState};
 use crate::presentation::itemviews::clipboard::history::{HistoryEntry, time_label};
 use windows::Win32::Foundation::HWND;
 
-/// 開いた時点で並べた世代の id（並び順。メニューのコマンド値は index + 1）。
+/// The ids of the generations lined up at the time of opening (in display order. The menu's command
+/// value is index + 1).
 struct Shown {
     ids: Vec<u64>,
 }
 
-/// クリップボード履歴の一覧ポップアップを開く（#1433）。
+/// Opens the clipboard history list popup (#1433).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+/// Call it from the UI thread. `window` must be the main window.
 pub unsafe fn open(window: HWND) {
     unsafe {
         popup_host::with_state(
@@ -52,7 +57,7 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
-/// 行の文言（時刻・名前・種別）。
+/// The wording of a row (time, name, kind).
 fn row_text(entry: &HistoryEntry, now: &chrono::DateTime<chrono::Local>) -> String {
     let (name, others) = entry.payload.display_names();
     let items = crate::fl!("clipboard-history-items", name = name, others = others);
@@ -69,7 +74,7 @@ fn row_text(entry: &HistoryEntry, now: &chrono::DateTime<chrono::Local>) -> Stri
     )
 }
 
-/// メニューを組む（区間 1。#1725）。
+/// Builds the menu (section 1; #1725).
 fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
     use crate::presentation::components::menu_builder::{
         MenuBuilder, MenuIconStyle, numbered_label,
@@ -84,7 +89,8 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
         .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
         .with_style(MenuPopupStyle::from_theme(theme));
 
-    // 設定で世代数を減らしていれば、ここで詰める（記録の側は次に載せるまで詰めない）。
+    // If the number of generations was reduced in the settings, trim here (the recording side does
+    // not trim until the next time something is put in).
     let limit = super::file_operation_controller::clipboard_history_size(state);
     state.ui.clipboard.history_mut().truncate(limit);
     let entries = state.ui.clipboard.history().entries();

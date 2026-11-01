@@ -1,48 +1,54 @@
-//! 即時フィルターのプリセットを選ぶポップアップ（#1356）。
+//! A popup for choosing a preset of the instant filter (#1356).
 //!
-//! 「今日」「今週」「今月」「1 MB 以上」のような**組み込みの固定条件**を
-//! 一覧から選ぶと、対応するトークン（`after:2026-09-22 before:2026-09-23` / `size:>=1MB`）が
-//! 絞り込みの入力欄へ足される（As/R の日付・サイズのプリセットメニューに相当。調査 #1332）。
-//! 打鍵で書ける文法のショートカットにすぎないので、選んだ後の入力欄には**打ったのと同じ
-//! 文字列**が残り、続けて手で足したり削ったりできる。
+//! Choosing a **built-in fixed condition** such as "Modified today", "Modified this week (from
+//! Monday)", "Modified this month" or "1 MB or larger" from the list appends the corresponding
+//! token (`after:2026-09-22 before:2026-09-23` / `size:>=1MB`) to the filter input box (it
+//! corresponds to As/R's date and size preset menus; survey #1332). It is only a shortcut for a
+//! grammar that can be typed by keystrokes, so after choosing, the input box keeps **the same
+//! string as if it had been typed**, and one can go on adding or deleting by hand.
 //!
-//! # なぜ Omnibar のドロップダウンではないのか
+//! # Why it is not an Omnibar dropdown
 //!
-//! [`mark_preset_menu`](super::mark_preset_menu) と同じ 2 つの理由——フィルターモードのキー
-//! 処理は `F4` / `↑` / `↓` を握り潰す（#644）のでキーボードで選べず、COMBOBOX は選んだ行の
-//! 文字列を編集欄へ自分で写すので「今日」という見出しが照合語に化ける。ポップアップには
-//! どちらの制約も無い。
+//! The same two reasons as [`mark_preset_menu`](super::mark_preset_menu) — the key handling of
+//! filter mode swallows `F4` / `↑` / `↓` (#644), so it cannot be chosen from the keyboard, and
+//! the COMBOBOX copies the text of the chosen row into the edit box by itself, so a heading such
+//! as "Modified today" turns into a match term. The popup has neither constraint.
 //!
-//! # 日付は開いた時点で解決する
+//! # Dates are resolved at the time of opening
 //!
-//! 「今日」は**絶対日付**（`after:YYYY-MM-DD before:YYYY-MM-DD`）として足す。相対日付のトークン（`after:7d`
-//! 等）は検索の URL・タブ名・保存条件（#1451 / #1455）の意味論を先に決める必要があり、この
-//! ポップアップの都合で文法を増やさない。その場限りの絞り込みなら、選んだ瞬間の日付で足りる。
-//! 「今週」は**月曜起算**（ISO 週）。
+//! "Modified today" is appended as an **absolute date** (`after:YYYY-MM-DD before:YYYY-MM-DD`). A
+//! relative-date token (`after:7d` etc.) would first need the semantics for the search URL, the
+//! tab name and the saved condition (#1451 / #1455) to be decided, and the grammar is not
+//! extended for the convenience of this popup. For a one-off narrowing, the date of the moment of
+//! choosing is enough. "Modified this week (from Monday)" **starts on Monday** (the ISO week).
 //!
-//! # `attr:hidden` のプリセットは置かない
+//! # No `attr:hidden` preset
 //!
-//! 隠し項目は「隠しファイルを表示」（#835）が OFF だと**一覧に載る前に**落ちる
-//! （`StreamingSink` の `VisibilityFilter`）。既定は OFF なので、プリセットで `attr:hidden` を
-//! 足しても既定状態では常に 0 件になり、「隠しファイルが無い」と誤読させる。トグルを裏で
-//! ON にするのはフォルダー単位の設定（`ViewProperties.show_hidden`）を書き換える副作用で、
-//! 絞り込みの操作が持つには重い。`attr:hidden` 自体は打てる（表示を ON にしていれば効く）。
+//! Hidden items are dropped **before they are listed** when "Show Hidden Files" (#835) is OFF
+//! (`VisibilityFilter` of `StreamingSink`). The default is OFF, so appending `attr:hidden` from a
+//! preset would always give 0 results in the default state and make users misread it as "there
+//! are no hidden files". Turning the toggle ON behind the scenes has the side effect of rewriting
+//! the per-folder setting (`ViewProperties.show_hidden`), which is too heavy for a narrowing
+//! operation to carry. `attr:hidden` itself can be typed (it works if the display is ON).
 //!
-//! # 保存したフィルター（#1451）は同じポップアップの下段
+//! # Saved filters (#1451) are the lower section of the same popup
 //!
-//! 固定表の下に、`[[saved_filters]]` に登録した利用者定義の条件を「名前 — 条件」の見出しで
-//! 続けて並べる（[`mark_preset_menu`] のラベル流儀に揃えてある）。帯（[`menu::FILTER_PRESET_CMD_FIRST`]）
-//! は固定表・保存段を通しで振り、選択の解決は [`PresetChoice`] が担う。呼び出しは
-//! [`OmnibarController::replace_filter_query`] で、[`OmnibarController::append_filter_token`]
-//! と違って**入力欄を置き換える**——保存したフィルターの名前は条件全体を指すので、残っている
-//! 照合語へ単純に足すと名前と中身が食い違う。
+//! Below the fixed table, the user-defined conditions registered in `[[saved_filters]]` follow,
+//! under headings of "name — condition" (aligned with the label style of [`mark_preset_menu`]).
+//! The band ([`menu::FILTER_PRESET_CMD_FIRST`]) is assigned straight through the fixed table and
+//! the saved section, and [`PresetChoice`] resolves the choice. The call is
+//! [`OmnibarController::replace_filter_query`], which, unlike
+//! [`OmnibarController::append_filter_token`], **replaces the input box** — the name of a saved
+//! filter refers to the whole condition, so simply appending it to the remaining match terms
+//! would make the name and the content disagree.
 //!
-//! # 借用の区間割り（#1725）
+//! # Division of the borrow into sections (#1725)
 //!
-//! 開くのはコマンドの投函先（[`AppMessage::ShowPopupMenu`]）で、[`popup_host::with_state`] が
-//! メニューのモーダルループを跨いで借用を「開く前 / メニュー中 / 閉じた後」に割る。固定表は
-//! 値で運ぶものが無いが、保存したフィルターは件数・中身が設定次第なので
-//! [`OmnibarController::resolve_saved_filters`] で読んだ結果を値で運ぶ（`PopupRequest::with_data`）。
+//! It is opened by the command's posting target ([`AppMessage::ShowPopupMenu`]), and
+//! [`popup_host::with_state`] divides the borrow across the menu's modal loop into "before
+//! opening / during the menu / after closing". The fixed table has nothing to carry by value, but
+//! the number and content of saved filters depend on the settings, so the result read by
+//! [`OmnibarController::resolve_saved_filters`] is carried by value (`PopupRequest::with_data`).
 //!
 //! [`AppMessage::ShowPopupMenu`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu
 //! [`OmnibarController::replace_filter_query`]: super::OmnibarController::replace_filter_query
@@ -59,26 +65,26 @@ use crate::presentation::components::popup_menu::MenuPopupStyle;
 use chrono::{Datelike, NaiveDate};
 use windows::Win32::Foundation::HWND;
 
-/// 組み込みのプリセット。**この並びがポップアップの並び**で、帯
-/// （[`menu::FILTER_PRESET_CMD_FIRST`]）の index もこの順。
+/// The built-in presets. **This order is the popup's order**, and the index in the band
+/// ([`menu::FILTER_PRESET_CMD_FIRST`]) follows this order too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPreset {
-    /// 今日更新されたもの（`after:<今日> before:<翌日>`）。
+    /// Items modified today (`after:<today> before:<tomorrow>`).
     Today,
-    /// 今週（月曜起算）更新されたもの（`after:<今週の月曜> before:<次の月曜>`）。
+    /// Items modified this week, starting Monday (`after:<this Monday> before:<next Monday>`).
     ThisWeek,
-    /// 今月更新されたもの（`after:<今月 1 日> before:<翌月 1 日>`）。
+    /// Items modified this month (`after:<1st of this month> before:<1st of next month>`).
     ThisMonth,
-    /// 1 MB 以上（`size:>=1MB`）。
+    /// 1 MB or larger (`size:>=1MB`).
     AtLeast1Mb,
-    /// 10 MB 以上（`size:>=10MB`）。
+    /// 10 MB or larger (`size:>=10MB`).
     AtLeast10Mb,
-    /// 100 MB 以上（`size:>=100MB`）。
+    /// 100 MB or larger (`size:>=100MB`).
     AtLeast100Mb,
 }
 
 impl FilterPreset {
-    /// 表示順の全件。
+    /// All of them, in display order.
     pub const ALL: [FilterPreset; 6] = [
         Self::Today,
         Self::ThisWeek,
@@ -88,7 +94,7 @@ impl FilterPreset {
         Self::AtLeast100Mb,
     ];
 
-    /// ポップアップの行ラベルの i18n キー。
+    /// The i18n key of the popup's row label.
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Today => "filter-preset-today",
@@ -100,12 +106,15 @@ impl FilterPreset {
         }
     }
 
-    /// 入力欄へ足すトークン。日付系は `today` を基準に絶対日付へ解決する。
+    /// The token appended to the input box. The date kinds are resolved to absolute dates relative
+    /// to `today`.
     ///
-    /// 日付は **`after:` と `before:` の対**（半開区間 `[開始, 終端)`）で足す。開始だけだと
-    /// 「今日」に未来の更新日時（時計のずれ・書庫から展開した項目）まで一致し、ラベルと
-    /// 食い違う（PR#2215 レビュー）。終端は「今日」なら翌日、「今週」なら次の月曜、
-    /// 「今月」なら翌月 1 日で、`before:` がその日の 00:00 より前を取るので端はちょうど収まる。
+    /// A date is appended as **a pair of `after:` and `before:`** (the half-open interval
+    /// `[start, end)`). With the start alone, "Modified today" would also match future
+    /// modification times (clock skew, items extracted from an archive), which disagrees with the
+    /// label (PR#2215 review). The end is the next day for "Modified today", the next Monday for
+    /// "Modified this week", and the 1st of the next month for "Modified this month"; `before:`
+    /// takes what is earlier than 00:00 of that day, so the edge fits exactly.
     pub fn token(self, today: NaiveDate) -> String {
         use crate::domain::virtual_path::format_date;
         let range = |start: NaiveDate, end: NaiveDate| {
@@ -119,7 +128,8 @@ impl FilterPreset {
                 range(monday, monday + chrono::Days::new(7))
             }
             Self::ThisMonth => {
-                // 1 日は必ず存在するので `with_day(1)` は失敗しない。翌月 1 日は 12 月だけ年を繰り上げる。
+                // The 1st always exists, so `with_day(1)` does not fail. The 1st of the next month
+                // carries the year only for December.
                 let first = today.with_day(1).unwrap_or(today);
                 let next_first = if first.month() == 12 {
                     first
@@ -137,42 +147,45 @@ impl FilterPreset {
         }
     }
 
-    /// 帯の中でのコマンド id。
+    /// The command id within the band.
     fn cmd_id(self) -> usize {
         let index = Self::ALL
             .iter()
             .position(|p| *p == self)
-            .expect("ALL に載っている");
+            .expect("it is listed in ALL");
         menu::FILTER_PRESET_CMD_FIRST + index
     }
 
-    /// 選ばれたコマンド id をプリセットへ引き直す。帯の外（0 = 未選択・他のコマンド）と
-    /// 帯の中でも表に無い位置は `None`。
+    /// Looks the chosen command id back up as a preset. Outside the band (0 = nothing selected /
+    /// another command), and a position inside the band that is not in the table, give `None`.
     pub fn from_cmd(cmd: usize) -> Option<Self> {
         let index = menu::filter_preset_cmd_index(cmd)?;
         Self::ALL.get(index).copied()
     }
 }
 
-/// 選ばれたコマンド id の解決結果。固定表（[`FilterPreset`]）か、保存したフィルターの段
-/// （`saved` 配列の index）かを区別する。
+/// The resolution result of the chosen command id. It distinguishes the fixed table
+/// ([`FilterPreset`]) from the saved-filter section (an index into the `saved` array).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PresetChoice {
-    /// 組み込みの固定プリセット。
+    /// A built-in fixed preset.
     Builtin(FilterPreset),
-    /// 保存したフィルター段の index（`resolve_choice` を呼んだときの一覧の中でだけ意味を持つ）。
+    /// The index of the saved-filter section (meaningful only within the list at the time
+    /// `resolve_choice` was called).
     Saved(usize),
 }
 
-/// 帯の総容量（固定表 + 保存段）。
+/// The total capacity of the band (fixed table + saved section).
 const CMD_CAPACITY: usize = menu::FILTER_PRESET_CMD_LAST - menu::FILTER_PRESET_CMD_FIRST + 1;
 
-/// 保存したフィルター段に載せられる最大件数（固定表の分を引いた残り）。
+/// The maximum number that can be placed in the saved-filter section (what remains after the
+/// fixed table's share).
 const SAVED_SLOT_CAPACITY: usize = CMD_CAPACITY - FilterPreset::ALL.len();
 
-/// 選ばれたコマンド id を [`PresetChoice`] へ解決する。`saved_len` は開いた時点で読んだ
-/// 保存したフィルターの件数——帯に収まらない index（`saved_len` 以上）は `None`。
-/// 帯の外（0 = 未選択・他のコマンド）も `None`。
+/// Resolves the chosen command id into a [`PresetChoice`]. `saved_len` is the number of saved
+/// filters read at the time of opening — an index that does not fit in the band (`saved_len` or
+/// more) gives `None`. Outside the band (0 = nothing selected / another command) also gives
+/// `None`.
 fn resolve_choice(cmd: usize, saved_len: usize) -> Option<PresetChoice> {
     let index = menu::filter_preset_cmd_index(cmd)?;
     if let Some(preset) = FilterPreset::ALL.get(index) {
@@ -183,12 +196,12 @@ fn resolve_choice(cmd: usize, saved_len: usize) -> Option<PresetChoice> {
     (saved_index < shown).then_some(PresetChoice::Saved(saved_index))
 }
 
-/// プリセットのポップアップを開き、選ばれたトークンを絞り込みの入力欄へ足す（#1356 / #1451）。
+/// Opens the preset popup and appends the chosen token to the filter input box (#1356 / #1451).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND) {
     unsafe {
         popup_host::with_state(
@@ -197,7 +210,7 @@ pub unsafe fn open(window: HWND) {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let saved = super::OmnibarController::resolve_saved_filters(state);
                 let Some(builder) = build_menu(state, &saved) else {
-                    log::warn!("即時フィルターのプリセットのポップアップを作れなかった");
+                    log::warn!("could not build the instant filter preset popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor).with_data(saved))
@@ -219,17 +232,18 @@ pub unsafe fn open(window: HWND) {
                     }
                     None => {}
                 }
-                // `activate` の `SetFocus` が同期で `CBN_SETFOCUS` を返す再入は `/` キーの
-                // 経路と同じで、そのハンドラーはモードを読むだけ。絞り込みの適用自体は
-                // モデルの再構築と再描画で、後回しにするものは無い。
+                // The re-entry where the `SetFocus` of `activate` synchronously returns
+                // `CBN_SETFOCUS` is the same as in the `/` key's route, and that handler only
+                // reads the mode. Applying the narrowing itself is a model rebuild and a redraw,
+                // and nothing is left to defer.
                 || {}
             },
         );
     }
 }
 
-/// 候補をポップアップへ積む。固定表の後に、1 件以上あれば区切りを入れて保存したフィルターを
-/// 続ける。
+/// Adds the candidates to the popup. After the fixed table, if there is at least one, a separator
+/// is put in and the saved filters follow.
 fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
@@ -237,7 +251,7 @@ fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBu
         .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
         .with_style(MenuPopupStyle::from_theme(theme));
     for (index, preset) in FilterPreset::ALL.iter().enumerate() {
-        // 日付とサイズの間に区切りを入れる（種類ごとの帯）。
+        // Put a separator between the dates and the sizes (a band per kind).
         if matches!(preset, FilterPreset::AtLeast1Mb) {
             builder = builder.add_separator();
         }
@@ -255,14 +269,16 @@ fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBu
     if dropped > 0 {
         builder = builder
             .add_separator()
-            // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（`mark_preset_menu` と同型）。
+            // The id of a disabled item is 0, the same as "nothing was chosen" (the same shape as
+            // `mark_preset_menu`).
             .add_disabled_item(0, &crate::fl!("mark-preset-truncated", count = dropped));
     }
     Some(builder)
 }
 
-/// 保存したフィルターから (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
-/// 番号付けは固定表から通しで続ける（`FilterPreset::ALL.len()` から始まる）。
+/// Builds from the saved filters a sequence of (command id, label) and **the number dropped
+/// because they did not fit in the band**. The numbering continues straight on from the fixed
+/// table (it starts at `FilterPreset::ALL.len()`).
 fn saved_menu_items(saved: &[SavedFilterConfig]) -> (Vec<(usize, String)>, usize) {
     let shown = saved.len().min(SAVED_SLOT_CAPACITY);
     let items = saved[..shown]
@@ -287,11 +303,12 @@ mod tests {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("test date")
     }
 
-    /// 「今日」はその日から翌日、「今週」は月曜起算で次の月曜まで、「今月」は 1 日から翌月 1 日まで
-    /// （いずれも `before:` は含まない半開区間。未来の更新日時は一致しない）。
+    /// "Modified today" runs from that day to the next day, "Modified this week" from Monday to the
+    /// next Monday, and "Modified this month" from the 1st to the 1st of the next month (all are
+    /// half-open intervals that exclude `before:`; a future modification time does not match).
     #[test]
     fn date_presets_resolve_against_the_given_day() {
-        // 2026-09-22 は火曜日。
+        // 2026-09-22 is a Tuesday.
         let today = date("2026-09-22");
         assert_eq!(
             FilterPreset::Today.token(today),
@@ -305,17 +322,18 @@ mod tests {
             FilterPreset::ThisMonth.token(today),
             "after:2026-09-01 before:2026-10-01"
         );
-        // 月曜日なら「今週」は今日から。
+        // On a Monday, "Modified this week" starts today.
         assert_eq!(
             FilterPreset::ThisWeek.token(date("2026-09-21")),
             "after:2026-09-21 before:2026-09-28"
         );
-        // 日曜日は前の月曜まで戻る（週をまたぐ・月をまたぐ）。終端は翌日。
+        // On a Sunday it goes back to the previous Monday (across the week, across the month). The
+        // end is the next day.
         assert_eq!(
             FilterPreset::ThisWeek.token(date("2026-11-01")),
             "after:2026-10-26 before:2026-11-02"
         );
-        // 年末: 「今日」「今月」の終端は年を繰り上げる。
+        // Year end: the end of "Modified today" and "Modified this month" carries the year.
         assert_eq!(
             FilterPreset::Today.token(date("2026-12-31")),
             "after:2026-12-31 before:2027-01-01"
@@ -326,7 +344,7 @@ mod tests {
         );
     }
 
-    /// 日付プリセットは未来の更新日時を通さない（`before:` が効く）。
+    /// A date preset does not let a future modification time through (`before:` takes effect).
     #[test]
     fn date_presets_exclude_future_timestamps() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -356,12 +374,12 @@ mod tests {
         assert!(matcher.matches(&item("2026-09-22")));
         assert!(
             !matcher.matches(&item("2026-09-23")),
-            "翌日は「今日」ではない"
+            "the next day is not \"Modified today\""
         );
         assert!(!matcher.matches(&item("2026-09-21")));
     }
 
-    /// サイズのプリセットは日付に依らない固定トークン。
+    /// A size preset is a fixed token that does not depend on the date.
     #[test]
     fn size_presets_are_fixed_tokens() {
         let today = date("2026-09-22");
@@ -370,8 +388,8 @@ mod tests {
         assert_eq!(FilterPreset::AtLeast100Mb.token(today), "size:>=100MB");
     }
 
-    /// `attr:hidden` のプリセットは置かない（既定の「隠しファイルを表示 OFF」では列挙時点で
-    /// 落ちていて常に 0 件になる）。
+    /// There is no `attr:hidden` preset (with the default "Show Hidden Files" OFF they are already
+    /// dropped at listing time and the result is always 0).
     #[test]
     fn no_preset_emits_attr_hidden() {
         let today = date("2026-09-22");
@@ -379,11 +397,12 @@ mod tests {
             FilterPreset::ALL
                 .iter()
                 .all(|p| !p.token(today).starts_with("attr:")),
-            "attr: のプリセットは表示トグルの副作用が要るので置かない"
+            "no attr: preset, since it needs the side effect of the display toggle"
         );
     }
 
-    /// 全プリセットのトークンは検索の文法として読めて、条件として残る（黙って落ちない）。
+    /// The token of every preset can be read as search grammar and remains as a condition (it is
+    /// not silently dropped).
     #[test]
     fn every_preset_token_parses_into_a_condition() {
         use crate::domain::virtual_path::SearchQuery;
@@ -391,11 +410,15 @@ mod tests {
         for preset in FilterPreset::ALL {
             let query = SearchQuery::parse_omnibar_text(&preset.token(today));
             assert!(!query.is_empty(), "{preset:?}");
-            assert!(query.term.is_empty(), "{preset:?} が検索語へ落ちている");
+            assert!(
+                query.term.is_empty(),
+                "{preset:?} fell into the search term"
+            );
         }
     }
 
-    /// 帯の id は表の並びと 1:1 で往復し、帯の外は何も返さない。
+    /// The ids of the band round-trip 1:1 with the table's order, and outside the band nothing is
+    /// returned.
     #[test]
     fn cmd_ids_round_trip_through_the_band() {
         for (index, preset) in FilterPreset::ALL.iter().enumerate() {
@@ -421,8 +444,9 @@ mod tests {
         }
     }
 
-    /// 固定表の index は `Builtin`、それ以降は `Saved(i)` に解決する。`saved_len` を超える
-    /// index・帯の外は `None`（落ちる＝固定表と保存段の境界ずれ）。
+    /// An index in the fixed table resolves to `Builtin`, and the ones after it to `Saved(i)`. An
+    /// index beyond `saved_len`, or outside the band, is `None` (it fails when the boundary
+    /// between the fixed table and the saved section is off).
     #[test]
     fn resolve_choice_splits_builtin_and_saved() {
         assert_eq!(
@@ -439,15 +463,16 @@ mod tests {
             resolve_choice(saved_first + 1, 2),
             Some(PresetChoice::Saved(1))
         );
-        // saved_len を超える index は帯の中でも None。
+        // An index beyond saved_len is None even inside the band.
         assert_eq!(resolve_choice(saved_first + 2, 2), None);
-        // 帯の外・未選択。
+        // Outside the band / nothing selected.
         assert_eq!(resolve_choice(0, 2), None);
         assert_eq!(resolve_choice(menu::MARK_PRESET_CMD_FIRST, 2), None);
         assert_eq!(resolve_choice(menu::FILTER_PRESET_CMD_LAST + 1, 2), None);
     }
 
-    /// 保存したフィルターは固定表から通し番号で続き、帯の容量を超えた分は落とす。
+    /// Saved filters continue the numbering straight on from the fixed table, and those beyond the
+    /// band's capacity are dropped.
     #[test]
     fn saved_menu_items_continue_numbering_and_drop_overflow() {
         let (items, dropped) = saved_menu_items(&[saved("大きい画像", "*.jpg size:>=1MB")]);
@@ -467,6 +492,9 @@ mod tests {
         let (items, dropped) = saved_menu_items(&many);
         assert_eq!(items.len(), SAVED_SLOT_CAPACITY);
         assert_eq!(dropped, 3);
-        assert_eq!(items.last().expect("末尾").0, menu::FILTER_PRESET_CMD_LAST);
+        assert_eq!(
+            items.last().expect("the last").0,
+            menu::FILTER_PRESET_CMD_LAST
+        );
     }
 }

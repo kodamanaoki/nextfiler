@@ -1,24 +1,26 @@
-//! 同じ名前に複数の「開くアプリ」を割り当てたときの選択メニュー（#1919）。
+//! The selection menu for when several "apps to open with" are assigned to the same name (#1919).
 //!
-//! `[[open_rules]]`（`X` / Enter / ダブルクリック / 右クリック「開く」）と `[[viewer.rules]]`
-//! （`V`）は 1 行に複数の前置きを持てる（[`LaunchRuleConfig::commands`]）。一致した行が 2 件
-//! 以上を持っていたとき、どれで開くかをその場のポップアップで選ばせるのがこのモジュール。
+//! `[[open_rules]]` (`X` / Enter / double-click / right-click "Open") and `[[viewer.rules]]` (`V`)
+//! can hold several prefixes in one row ([`LaunchRuleConfig::commands`]). When a matched row holds
+//! two or more, this module lets the user choose which one to open with, in a popup on the spot.
 //!
-//! # 候補は「活性化した瞬間」に確定させて運ぶ
+//! # The candidates are fixed "at the moment of activation" and carried
 //!
-//! [`OpenWithRequest`] は候補の並びと対象パスを**値で**持つ。ポップアップを開く側が設定を
-//! 読み直さないのが要点で、id だけを `WM_COMMAND` で投げて受信側に引き直させると、開いて
-//! いる隙に設定が変わったときに**選んだのと違う外部プロセスが起動する**（#1440 / #1358 で
-//! 2 度踏んだ形）。帯（[`menu::OPEN_WITH_CMD_FIRST`]）の index が意味を持つのは、この
-//! `OpenWithRequest` の並びの中だけである。
+//! [`OpenWithRequest`] holds the sequence of candidates and the target path **by value**. The
+//! point is that the side that opens the popup does not re-read the settings; if only an id were
+//! thrown with `WM_COMMAND` and the receiving side looked it up again, then when the settings
+//! changed in the gap while it was open, **an external process different from the chosen one would
+//! be launched** (a form stepped on twice, in #1440 / #1358). The index in the band
+//! ([`menu::OPEN_WITH_CMD_FIRST`]) is meaningful only within this `OpenWithRequest`'s sequence.
 //!
-//! # なぜ投函（`PostMessageW`）を挟むのか
+//! # Why a post (`PostMessageW`) is interposed
 //!
-//! 開き先を決める合流点（`FileExecuteController::open_directly` / `handle_view_file`）は
-//! `&mut WindowState` を握ったまま呼ばれる。ポップアップはモーダルループで、回している間に
-//! 別の `AppMessage` が同じ窓から `&mut WindowState` を作って再入するため、借用を握ったまま
-//! 開くことはできない（#1725）。そこで [`AppMessage::ShowOpenWithMenu`] として投函し、
-//! `state_ptr` を渡さないアームから [`open`] を呼ぶ。借用の区間割りは [`popup_host`] が持つ。
+//! The merge points that decide what to open with (`FileExecuteController::open_directly` /
+//! `handle_view_file`) are called while holding `&mut WindowState`. A popup is a modal loop, and
+//! while it runs another `AppMessage` re-enters by building `&mut WindowState` from the same
+//! window, so it cannot be opened while holding the borrow (#1725). So it is posted as
+//! [`AppMessage::ShowOpenWithMenu`], and [`open`] is called from the arm that is not given
+//! `state_ptr`. The division of the borrow into sections belongs to [`popup_host`].
 //!
 //! [`LaunchRuleConfig::commands`]: crate::domain::config::LaunchRuleConfig::commands
 
@@ -34,66 +36,73 @@ use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::file_execute_controller::FileExecuteController;
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 
-/// この選択メニューを出したコマンド（#1919）。
+/// The command that showed this selection menu (#1919).
 ///
-/// 起動そのものは同じだが、**断るときの文言が違う**——`V` は「ビューアー」、`X` / Enter は
-/// 「開くアプリ」と言う。理由ごとに別の文言にする規約（#1384 / #1490）をここでも守るため、
-/// どちらから来たかを候補と一緒に運ぶ。
+/// The launch itself is the same, but **the wording when refusing differs** — `V` says "viewer",
+/// and `X` / Enter says "the app to open with". To keep the convention of a separate wording per
+/// reason (#1384 / #1490) here too, which one it came from is carried along with the candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenWithOrigin {
-    /// `X` / Enter / ダブルクリック / 右クリック「開く」（`[[open_rules]]`）。
+    /// `X` / Enter / double-click / right-click "Open" (`[[open_rules]]`).
     Open,
-    /// `V`（`[[viewer.rules]]`）。
+    /// `V` (`[[viewer.rules]]`).
     View,
 }
 
-/// 選択メニューを出すのに必要なものすべて（#1919）。
+/// Everything needed to show the selection menu (#1919).
 ///
-/// `WindowState` を一切参照しないので、投函（`PostMessageW`）を跨いでも意味が変わらない。
+/// It references `WindowState` not at all, so its meaning does not change even across a post
+/// (`PostMessageW`).
 pub struct OpenWithRequest {
-    /// 開く対象。外部プロセスへ渡せる OS のパス（呼び出し側が既に確認済み）。
+    /// The target to open. An OS path that can be handed to an external process (already checked
+    /// by the caller).
     pub path: PathBuf,
-    /// 候補の前置きの並び。**登録順そのまま**で、これがメニューの並びになる。
+    /// The sequence of candidate prefixes. **As registered, unchanged**, and this becomes the
+    /// menu's order.
     pub candidates: Vec<String>,
-    /// どのコマンドから来たか。
+    /// Which command it came from.
     pub origin: OpenWithOrigin,
 }
 
-/// メニューで選ばれたものに対して次に何をするか（#1919）。
+/// What to do next for what was chosen in the menu (#1919).
 ///
-/// プロセスを起こさずに表として検証できるよう、判定を副作用から切り離してある
-/// （`FileExecuteController` の `OpenRuleAction` / `ViewerAction` と同じ方針）。
+/// The decision is separated from side effects so that it can be verified as a table without
+/// starting a process (the same policy as `OpenRuleAction` / `ViewerAction` of
+/// `FileExecuteController`).
 #[derive(Debug, PartialEq, Eq)]
 enum OpenWithChoice {
-    /// この前置きで起動する。
+    /// Launch with this prefix.
     Launch(String),
-    /// 組み立てたコマンドラインが `CreateProcessW` の上限を超える。
+    /// The assembled command line exceeds the limit of `CreateProcessW`.
     ///
-    /// **候補を並べる時点では落とさない。** 長さは対象パスと組み合わせて初めて決まるので、
-    /// 一覧から消すと「登録したはずのアプリがメニューに出ない」という、原因が読み取れない
-    /// 消え方になる。選んだあとに理由を言う方が直しに行ける。
+    /// **It is not dropped at the time the candidates are lined up.** The length is decided only
+    /// in combination with the target path, so removing it from the list would make it vanish in a
+    /// way whose cause cannot be read — "the app I registered does not appear in the menu". Saying
+    /// the reason after choosing lets the user go and fix it.
     TooLong,
-    /// 何も選ばれなかった（`Esc` / メニュー外クリック）、または帯の外の id。
+    /// Nothing was chosen (`Esc` / a click outside the menu), or an id outside the band.
     Nothing,
 }
 
-/// ラベルに載せる前置きの最大文字数（#1919）。
+/// The maximum number of characters of a prefix put on a label (#1919).
 ///
-/// 前置きは「実行ファイルのパス + 引数」の自由記述なので、そのまま並べるとメニューが画面幅を
-/// 超えて広がる。**中間を省略する**のは、区別に要る情報が両端に寄っているため——先頭は実行
-/// ファイルのパス、末尾は `-readonly` のような引数で、同じアプリの引数違いを並べたときは
-/// **末尾だけが違う**。末尾省略にすると、その組み合わせが見分けられなくなる。
+/// A prefix is free-form "executable path + arguments", so lining it up as it is would spread the
+/// menu beyond the screen width. **The middle is elided** because the information needed to tell
+/// them apart sits at both ends — the head is the executable's path, and the tail is an argument
+/// like `-readonly`; when the same app with different arguments is lined up, **only the tail
+/// differs**. With tail elision, such combinations could no longer be told apart.
 const MAX_LABEL_CHARS: usize = 64;
 
-/// 選択メニューを開き、選ばれた前置きで起動する（#1919）。
+/// Opens the selection menu and launches with the chosen prefix (#1919).
 ///
-/// `build` が `None` を返す（メニューを作れない）ときは何も起動しない。無反応になるので
-/// 記録だけは残す——ここに落ちるのはメニューハンドルを作れないときだけで、実運用では起きない。
+/// When `build` returns `None` (the menu cannot be made), nothing is launched. It would be
+/// unresponsive, so only a record is left — falling here happens only when the menu handle cannot
+/// be created, which does not occur in actual operation.
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND, request: OpenWithRequest) {
     unsafe {
         popup_host::with_state(
@@ -101,7 +110,7 @@ pub unsafe fn open(window: HWND, request: OpenWithRequest) {
             move |state| {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let Some(builder) = build_menu(state, &request) else {
-                    log::warn!("開くアプリの選択メニューを作れなかった");
+                    log::warn!("could not build the selection menu of apps to open with");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor).with_data(request))
@@ -125,22 +134,23 @@ pub unsafe fn open(window: HWND, request: OpenWithRequest) {
                     }
                     OpenWithChoice::Nothing => {}
                 }
-                // ここで済ませてよいのは、どの枝も `wnd_proc` へ再入しないから
-                // ——起動は `CreateProcessW` 1 回、断りはトースト（自前の重ね描き）。
-                // 失敗の通知だけは `ErrorPresenter` がトーストマネージャーを持たないときに
-                // モーダルへ落ちるが、それが無いのは起動直後とヘッドレスだけで、この
-                // ポップアップはそこからは開けない。ツリーの右クリックがユーザーコマンドを
-                // 起こすのと同じ扱い。
+                // It is fine to finish here because no branch re-enters `wnd_proc` — the launch is
+                // one `CreateProcessW`, and a refusal is a toast (our own overlay). Only the
+                // failure notification falls to a modal when `ErrorPresenter` has no toast
+                // manager, but that is absent only right after startup and when headless, and this
+                // popup cannot be opened from there. The same handling as the tree's right-click
+                // launching a user command.
                 || {}
             },
         );
     }
 }
 
-/// 選ばれた id に対する判定（#1919）。プロセスは起こさない。
+/// The decision for the chosen id (#1919). It starts no process.
 ///
-/// **index は `request.candidates` の中だけで意味を持つ。** 帯の外の id（0 = 未選択、
-/// 省略件数の無効項目）はここで `Nothing` に落ち、無関係なコマンドに化けない。
+/// **The index is meaningful only within `request.candidates`.** An id outside the band (0 =
+/// nothing selected, the disabled item with the omitted count) falls to `Nothing` here and does not
+/// turn into an unrelated command.
 fn choice(request: &OpenWithRequest, cmd: usize) -> OpenWithChoice {
     let Some(index) = menu::open_with_cmd_index(cmd) else {
         return OpenWithChoice::Nothing;
@@ -157,7 +167,7 @@ fn choice(request: &OpenWithRequest, cmd: usize) -> OpenWithChoice {
     OpenWithChoice::Launch(command.clone())
 }
 
-/// 長さ超過を知らせる文言。出したコマンドごとに変える（#1919）。
+/// The wording that reports the length overrun. It changes per command that showed it (#1919).
 fn too_long_message(origin: OpenWithOrigin) -> String {
     match origin {
         OpenWithOrigin::Open => crate::fl!("toast-open-rule-command-too-long"),
@@ -165,7 +175,7 @@ fn too_long_message(origin: OpenWithOrigin) -> String {
     }
 }
 
-/// 候補をポップアップへ積む。
+/// Adds the candidates to the popup.
 fn build_menu(state: &WindowState, request: &OpenWithRequest) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
@@ -180,16 +190,18 @@ fn build_menu(state: &WindowState, request: &OpenWithRequest) -> Option<MenuBuil
     if dropped > 0 {
         builder = builder
             .add_separator()
-            // 無効項目の id は「何も選ばれなかった」と同じ 0 にする。
+            // The id of a disabled item is 0, the same as "nothing was chosen".
             .add_disabled_item(0, &crate::fl!("open-with-truncated", count = dropped));
     }
     Some(builder)
 }
 
-/// 候補から (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
+/// Builds from the candidates a sequence of (command id, label) and **the number dropped because
+/// they did not fit in the band**.
 ///
-/// id は帯の先頭からの通し番号で、[`choice`] が同じ並びを引く。落とした件数を返すのは、
-/// 黙って切ると「全部出ている」と誤読されるため（ユーザーコマンドのランチャーと同じ規約）。
+/// The id is a running number from the head of the band, and [`choice`] looks up the same
+/// sequence. The dropped number is returned because cutting silently would be misread as "all are
+/// shown" (the same convention as the user-command launcher).
 fn menu_items(candidates: &[String]) -> (Vec<(usize, String)>, usize) {
     let shown = candidates.len().min(menu::OPEN_WITH_CMD_CAPACITY);
     let items = candidates[..shown]
@@ -205,10 +217,10 @@ fn menu_items(candidates: &[String]) -> (Vec<(usize, String)>, usize) {
     (items, candidates.len() - shown)
 }
 
-/// 前置きをラベルに載る長さへ詰める（[`MAX_LABEL_CHARS`]）。
+/// Compresses a prefix to a length that fits on a label ([`MAX_LABEL_CHARS`]).
 ///
-/// 数えるのは**文字**（`char`）で、バイトではない。バイトで切ると日本語を含むパスが
-/// 途中で割れてパニックする。
+/// What is counted is **characters** (`char`), not bytes. Cutting by bytes would split a path that
+/// contains Japanese in the middle and panic.
 fn display_label(command: &str) -> String {
     let chars: Vec<char> = command.chars().collect();
     if chars.len() <= MAX_LABEL_CHARS {
@@ -234,7 +246,8 @@ mod tests {
         }
     }
 
-    /// id は帯の先頭からの通し番号で、ラベルは先頭 9 件が番号付き（#1919）。
+    /// The id is a running number from the head of the band, and the first 9 labels are numbered
+    /// (#1919).
     #[test]
     fn candidates_are_numbered_from_the_start_of_the_band() {
         let (items, dropped) = menu_items(&[
@@ -254,7 +267,8 @@ mod tests {
         );
     }
 
-    /// 帯に載りきらない分は落とし、**落とした件数を返す**（黙って切らない）。
+    /// What does not fit in the band is dropped, and **the dropped number is returned** (no silent
+    /// cutting).
     #[test]
     fn candidates_beyond_the_band_are_reported_as_dropped() {
         let many: Vec<String> = (0..menu::OPEN_WITH_CMD_CAPACITY + 3)
@@ -268,11 +282,11 @@ mod tests {
         assert_eq!(
             items.last().map(|(id, _)| *id),
             Some(menu::OPEN_WITH_CMD_LAST),
-            "最後の項目でも帯の中に収まる"
+            "even the last item fits within the band"
         );
     }
 
-    /// 選んだ index の前置きがそのまま起動対象になる（#1919）。
+    /// The prefix at the chosen index becomes the launch target as it is (#1919).
     #[test]
     fn the_selected_index_picks_the_command_at_that_position() {
         let request = request(&["a.exe", "b.exe", "c.exe"]);
@@ -283,10 +297,11 @@ mod tests {
         );
     }
 
-    /// 未選択（0）・帯の外・候補より後ろの index は何も起こさない（#1919）。
+    /// Nothing selected (0), outside the band, and an index past the candidates cause nothing
+    /// (#1919).
     ///
-    /// **`0` を index 0 と読まないこと**が要点。`TrackPopupMenu` は「選ばれなかった」を 0 で
-    /// 返すので、読み違えると `Esc` で 1 つ目のアプリが起動する。
+    /// The point is **not to read `0` as index 0**. `TrackPopupMenu` returns "nothing was chosen"
+    /// as 0, so misreading it would launch the first app on `Esc`.
     #[test]
     fn nothing_launches_for_a_non_candidate_command_id() {
         let request = request(&["a.exe"]);
@@ -295,7 +310,7 @@ mod tests {
         assert_eq!(
             choice(&request, menu::OPEN_WITH_CMD_FIRST + 1),
             OpenWithChoice::Nothing,
-            "帯の中でも候補が無い位置は起動しない"
+            "a position inside the band with no candidate does not launch"
         );
         assert_eq!(
             choice(&request, menu::USER_CMD_FIRST),
@@ -303,7 +318,8 @@ mod tests {
         );
     }
 
-    /// 長すぎる組み合わせは選んでから断る（候補一覧からは消さない、#1919）。
+    /// An overlong combination is refused after choosing (it is not removed from the candidate
+    /// list, #1919).
     #[test]
     fn an_overlong_command_line_is_refused_after_the_choice() {
         let request = OpenWithRequest {
@@ -313,14 +329,19 @@ mod tests {
         };
 
         let (items, _) = menu_items(&request.candidates);
-        assert_eq!(items.len(), 2, "長すぎる候補もメニューには並ぶ");
+        assert_eq!(
+            items.len(),
+            2,
+            "an overlong candidate is also listed in the menu"
+        );
         assert_eq!(
             choice(&request, menu::OPEN_WITH_CMD_FIRST + 1),
             OpenWithChoice::TooLong
         );
     }
 
-    /// 長い前置きは**中間**を省略する。両端が残るので引数違いを見分けられる（#1919）。
+    /// A long prefix is elided in the **middle**. Both ends remain, so differing arguments can be
+    /// told apart (#1919).
     #[test]
     fn a_long_prefix_is_elided_in_the_middle() {
         let command = format!(r#""C:\{}\viewer.exe" -readonly"#, "d".repeat(80));
@@ -333,11 +354,12 @@ mod tests {
         assert!(label.ends_with("-readonly"), "{label}");
     }
 
-    /// 断りの文言は**出したコマンドで変わる**（#1919）。
+    /// The wording of the refusal **changes with the command that showed it** (#1919).
     ///
-    /// [`OpenWithOrigin`] が存在する理由はこの 1 点だけなので、対応が入れ替わっても他の
-    /// テストは緑のまま——`X` を押したのに「ビューアーを起動できません」と言われる、という
-    /// 見え方でしか気付けない。
+    /// This single point is the only reason [`OpenWithOrigin`] exists, so even if the
+    /// correspondence were swapped the other tests would stay green — it could only be noticed by
+    /// how it looks: pressing `X` and being told "The command line is too long to launch the
+    /// viewer".
     #[test]
     fn the_refusal_names_the_command_the_menu_came_from() {
         use crate::presentation::dialogs::layout_constants::ftl_message;
@@ -346,7 +368,7 @@ mod tests {
         for locale in ["ja", "en"] {
             let open = ftl_message(locale, "toast-open-rule-command-too-long");
             let view = ftl_message(locale, "toast-viewer-command-too-long");
-            assert_ne!(open, view, "{locale}: 2 つの文言は別物であること");
+            assert_ne!(open, view, "{locale}: the two wordings must differ");
         }
 
         assert_eq!(
@@ -359,7 +381,7 @@ mod tests {
         );
     }
 
-    /// 上限ちょうどまでは省略しない（境界）。
+    /// Up to exactly the limit is not elided (the boundary).
     #[test]
     fn a_prefix_within_the_budget_is_kept_as_written() {
         let command = "a".repeat(MAX_LABEL_CHARS);
@@ -367,7 +389,7 @@ mod tests {
         assert_eq!(display_label(&command), command);
     }
 
-    /// マルチバイトの前置きでも**文字境界**で切る（バイトで切るとパニックする）。
+    /// Even a multibyte prefix is cut at **character boundaries** (cutting by bytes panics).
     #[test]
     fn a_multibyte_prefix_is_elided_at_character_boundaries() {
         let command = format!("{}.exe", "あ".repeat(100));

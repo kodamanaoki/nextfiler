@@ -1,24 +1,26 @@
-//! 差分ツールで比較（#1382、`IDM_TOOLS_EXTERNAL_DIFF`）のコマンド本体。
+//! The command body of Compare with Diff Tool (#1382, `IDM_TOOLS_EXTERNAL_DIFF`).
 //!
-//! 「何をするか」の判定（[`DiffController::plan`]）と実行（[`DiffController::run`]）を分ける。
-//! 判定はプロセスを起動せず、副作用も持たないので単体テストで直接見られる（`viewer_action`
-//! と同じ形）。
+//! The decision of "what to do" ([`DiffController::plan`]) is separated from the execution
+//! ([`DiffController::run`]). The decision starts no process and has no side effects, so it can be
+//! examined directly in unit tests (the same shape as `viewer_action`).
 //!
-//! # 順序
+//! # Order
 //!
-//! 設定の解決 → 対象の選定 → 行の FS 解決 → 起動。`V` と同じく**未設定を最初に**言う
-//! （対象が揃っていても、次に取るべき行動が設定を開くことなら先に案内する）。
+//! Resolve the settings → choose the targets → resolve the FS of the rows → launch. As with `V`,
+//! **"not configured" is reported first** (even when the targets are in place, if the next action
+//! to take is opening the settings, the guidance comes first).
 //!
-//! # 左右
+//! # Left and right
 //!
-//! 左 = ペイン index 0（画面上の左）。アクティブが右ペインなら、逆ペインの項目が左に来る
-//! （選定は [`select_pair`] が持つ）。
+//! Left = pane index 0 (the left on screen). If the active pane is the right pane, the item of
+//! the opposite pane comes to the left (the choosing is owned by [`select_pair`]).
 //!
-//! # ローカルとリモート
+//! # Local and remote
 //!
-//! 外部プロセスへ渡せるのは OS のパスだけ。各項目は [`FileExecuteController::open_target`]
-//! （横断集約一覧の行も本来の FS へ引き直す合流点）で (FS, パス) を得て、
-//! [`is_same_shell_backend`] でローカル実体かを見る。ローカルでなければ [`DiffSide::Remote`]。
+//! Only an OS path can be handed to an external process. Each item gets (FS, path) from
+//! [`FileExecuteController::open_target`] (the merge point that also pulls the rows of a
+//! cross-source aggregated list back to their real FS), and [`is_same_shell_backend`] tells
+//! whether it is a local real entity. If it is not local, it is [`DiffSide::Remote`].
 
 use super::{FileExecuteController, NavigationController, WindowState};
 use super::{FileOperationController, OpLabel};
@@ -33,17 +35,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
-/// 比較の片側。ローカル実体ならそのまま渡せるパス、そうでなければ取得が要る項目。
+/// One side of a comparison. A local real entity is a path that can be passed as it is; otherwise
+/// it is an item that needs fetching.
 pub(crate) enum DiffSide {
     Local(PathBuf),
-    /// 一時ファイルへ取得してから渡す（[`DiffController::request_remote`]）。
+    /// Fetch it into a temporary file and then pass it ([`DiffController::request_remote`]).
     Remote {
         fs: Arc<dyn FileSystem>,
-        /// `fs` が受け取る形のパス（`open_target` の戻り値）。
+        /// The path in the form `fs` accepts (the return value of `open_target`).
         path: PathBuf,
-        /// 一時ファイル名の元にする表示名。
+        /// The display name used as the basis of the temporary file name.
         name: String,
-        /// 一覧が持つサイズ（取得の進捗の総量）。
+        /// The size the file list holds (the total for the fetch progress).
         size: u64,
         is_dir: bool,
     },
@@ -55,7 +58,8 @@ impl DiffSide {
     }
 }
 
-/// 起動せずに断る理由。理由ごとに別のトーストにする（直しに行く先が違う）。
+/// The reasons for refusing without launching. Each reason gets its own toast (where to go to fix
+/// it differs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiffBlocked {
     NotConfigured,
@@ -63,15 +67,18 @@ pub(crate) enum DiffBlocked {
     OtherTooManyMarked,
     NeedsTwo,
     KindMismatch,
-    /// フォルダー比較はローカル同士だけ（取得して渡す対象はファイルのみ）。
+    /// Folder comparison is only between locals (only files can be fetched and passed).
     RemoteFolder,
     TooLong,
-    /// ごみ箱の中の項目（#1672）。`E` / `X` と同じ理由・同じ文言で断る。
+    /// An item in the Recycle Bin (#1672). Refused for the same reason and with the same wording
+    /// as `E` / `X`.
     InRecycleBin,
-    /// 横断集約一覧の行から出所 FS を解決できなかった（サインアウト等）。`E` と同じ扱い。
+    /// The source FS could not be resolved from a row of a cross-source aggregated list (signed
+    /// out, etc.). Handled the same as `E`.
     Unresolvable,
-    /// シェル名前空間（ライブラリ等）の項目。OS のパスを持つとは限らず、`open_read` も
-    /// 実装していないので、取得に回すと原因の分からない読み取りエラーで終わる。
+    /// An item of the shell namespace (libraries, etc.). It does not necessarily have an OS path,
+    /// and `open_read` is not implemented either, so sending it to the fetch ends in a read error
+    /// whose cause is unclear.
     NotFetchable,
 }
 
@@ -86,16 +93,16 @@ impl From<DiffPairError> for DiffBlocked {
     }
 }
 
-/// [`DiffController::plan`] の結果。
+/// The result of [`DiffController::plan`].
 pub(crate) enum DiffPlan {
     Warn(DiffBlocked),
-    /// 両方ローカル実体。そのまま差分ツールへ渡す。
+    /// Both are local real entities. Passed to the diff tool as they are.
     Local {
         command: String,
         left: PathBuf,
         right: PathBuf,
     },
-    /// どちらかがリモートのファイル。
+    /// One of them is a remote file.
     Remote {
         command: String,
         left: DiffSide,
@@ -103,27 +110,29 @@ pub(crate) enum DiffPlan {
     },
 }
 
-/// 取得ジョブの完了を待つ間の控え（`pending_diff_fetch`）。完了通知は起動に要る材料を
-/// 運ばないので、投入時にここへ残す。
+/// The note kept while waiting for the fetch job to complete (`pending_diff_fetch`). The
+/// completion notification does not carry the material needed for launching, so it is left here at
+/// submission.
 pub struct PendingDiffFetch {
     command: String,
     left: PathBuf,
     right: PathBuf,
-    /// このセッションの一時ディレクトリ（失敗・キャンセル時に消す）。
+    /// The temporary directory of this session (removed on failure or cancellation).
     session: PathBuf,
 }
 
 pub struct DiffController;
 
 impl DiffController {
-    /// `IDM_TOOLS_EXTERNAL_DIFF` の本体。
+    /// The body of `IDM_TOOLS_EXTERNAL_DIFF`.
     ///
-    /// `window` は起動失敗を他の外部起動と同じ体裁で出すために要る
-    /// （[`FileExecuteController::notify_error`]）。
+    /// `window` is needed to show a launch failure in the same form as other external launches
+    /// ([`FileExecuteController::notify_error`]).
     pub fn run(state: &mut WindowState, window: HWND) {
         match Self::plan(state, diff_tool::detect_winmerge) {
-            // ごみ箱と解決できない行は `E` / `X` と同じ通知にする（同じ項目に別の操作をして
-            // 別のことを言われる状態を作らない）。
+            // The Recycle Bin and unresolvable rows get the same notification as `E` / `X` (so we
+            // do not create a state where a different operation on the same item says something
+            // different).
             DiffPlan::Warn(DiffBlocked::InRecycleBin) => FileExecuteController::notify_error(
                 window,
                 &crate::domain::error::AppError::RecycleBinItemNotOpenable,
@@ -138,7 +147,8 @@ impl DiffController {
                 left,
                 right,
             } => {
-                // 失敗の通知は `launch` が済ませる。ローカル同士は後始末するものが無い。
+                // `launch` finishes the failure notification. Between locals there is nothing to
+                // clean up.
                 Self::launch(window, &command, &left, &right);
             }
             DiffPlan::Remote {
@@ -149,13 +159,13 @@ impl DiffController {
         }
     }
 
-    /// 判定本体。プロセスは起動せず、何をすべきかだけを返す。`detect` は WinMerge の検出
-    /// （テストで差し替える）。
+    /// The body of the decision. It starts no process and only returns what should be done.
+    /// `detect` is the WinMerge detection (replaced in tests).
     pub(crate) fn plan(
         state: &mut WindowState,
         detect: impl FnOnce() -> Option<PathBuf>,
     ) -> DiffPlan {
-        // 設定の読みは 1 回（`ConfigRepository::load` はキャッシュを持たない）。
+        // Read the settings once (`ConfigRepository::load` has no cache).
         let config = state
             .services
             .config_repository
@@ -176,9 +186,10 @@ impl DiffController {
                 Ok(pair) => pair,
                 Err(error) => return DiffPlan::Warn(error.into()),
             };
-        // 各項目は**出所のペイン**で解決する（左右の FS が違うことがある）。出所は選定が返す
-        // ——ここで規則から再導出すると、規則を変えたときにクラウドの項目をローカルのペインで
-        // 解いてしまう。反対側から来た項目があるなら `other` は必ず `Some`。
+        // Each item is resolved by **its source pane** (the FS can differ between left and right).
+        // The choosing returns the source — re-deriving it from the rule here would, when the rule
+        // changes, resolve a cloud item with the local pane. If there is an item that came from the
+        // opposite side, `other` is always `Some`.
         let pane_of = |picked: &Picked<FileItem>| {
             if picked.from_active {
                 active
@@ -188,8 +199,9 @@ impl DiffController {
         };
         let (left_pane, right_pane) = (pane_of(&left), pane_of(&right));
 
-        // ごみ箱の項目は開かない（#1672）。行のパスは実在するローカルパスなので、塞がないと
-        // 削除済みファイルが差分ツールで開く。`E` / `X` と同じ述語。
+        // Items in the Recycle Bin are not opened (#1672). The row's path is an existing local
+        // path, so unless this is blocked a deleted file would open in the diff tool. The same
+        // predicate as `E` / `X`.
         if [&left.item, &right.item]
             .iter()
             .any(|item| crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path))
@@ -230,7 +242,8 @@ impl DiffController {
         }
     }
 
-    /// 1 ペイン分の選択状態。カーソルの `..` は除く（[`select_pair`] は `..` を知らない）。
+    /// The selection state of one pane. The cursor's `..` is excluded ([`select_pair`] does not
+    /// know `..`).
     fn pane_selection(state: &WindowState, pane_index: usize) -> PaneSelection<FileItem> {
         PaneSelection {
             marked: state
@@ -245,13 +258,13 @@ impl DiffController {
         }
     }
 
-    /// 行を比較の片側へ解決する。
+    /// Resolves a row into one side of the comparison.
     ///
-    /// - ローカル実体の FS → そのまま渡す。
-    /// - OS シェルの名前空間（ローカル実体とは別の `as_shell_actionable` を持つ FS）→ 断る。
-    ///   取得に使う `open_read` を実装していない。
-    /// - それ以外（クラウド・接続型・書庫）→ 取得して渡す。
-    /// - FS を引けなかった（ログは `open_target` が出す）→ 断る。
+    /// - An FS that is a local real entity → pass it as it is.
+    /// - The OS shell namespace (an FS that has `as_shell_actionable`, distinct from a local real
+    ///   entity) → refuse. It does not implement the `open_read` used for fetching.
+    /// - Anything else (cloud, connection, archive) → fetch and pass.
+    /// - The FS could not be looked up (the log is written by `open_target`) → refuse.
     fn resolve_side(
         state: &mut WindowState,
         pane_index: usize,
@@ -274,8 +287,8 @@ impl DiffController {
         }
     }
 
-    /// 差分ツールを起動する（ローカル同士の唯一の起動点）。長さの検査は [`plan`](Self::plan) 済み。
-    /// 起動できたら真。失敗はここで通知する。
+    /// Launches the diff tool (the only launch point between locals). The length check is already
+    /// done by [`plan`](Self::plan). True if it could be launched. A failure is notified here.
     fn launch(window: HWND, command: &str, left: &Path, right: &Path) -> bool {
         match diff_tool::launch_diff(command, left, right) {
             Ok(()) => true,
@@ -286,16 +299,19 @@ impl DiffController {
         }
     }
 
-    /// リモート側を含む比較。リモートの側を一時ファイルへ取得するジョブを投入し、完了通知
-    /// （`op_type = FETCH_FOR_DIFF`）で [`on_fetch_complete`](Self::on_fetch_complete) が起動する。
+    /// A comparison that includes a remote side. Submits a job that fetches the remote side into a
+    /// temporary file, and on the completion notification (`op_type = FETCH_FOR_DIFF`)
+    /// [`on_fetch_complete`](Self::on_fetch_complete) launches.
     ///
-    /// 置き場所は 1 回の比較ごとに新しいセッション（[`diff_temp`]）。ローカル実体の側は
-    /// そのまま渡し、取得しない。コマンドラインの長さは一時パスが決まった時点で測る——
-    /// 取得してから「長すぎる」と断ると、待たせた分が無駄になる。
+    /// The location is a new session for each comparison ([`diff_temp`]). A local real-entity side
+    /// is passed as it is and not fetched. The length of the command line is measured once the
+    /// temporary paths are decided — refusing with "too long" after fetching would waste the time
+    /// the user waited.
     fn request_remote(state: &mut WindowState, command: String, left: DiffSide, right: DiffSide) {
-        // 古いセッションの掃除は起動時だけでは足りない。常駐運用（#1441）では窓を閉じても
-        // プロセスが残り、何日も「次の起動」が来ない。取得のたびにも掃除する（消すのは
-        // 24 時間より古いものだけなので、これから作るセッションや開いている比較には触れない）。
+        // Cleaning old sessions only at startup is not enough. In resident operation (#1441) the
+        // process remains even after the window is closed, and the "next startup" does not come for
+        // days. It is cleaned at every fetch too (only what is older than 24 hours is deleted, so
+        // the session about to be created and the comparisons that are open are untouched).
         std::thread::spawn(|| {
             diff_temp::sweep_stale(
                 &diff_temp::root(),
@@ -315,8 +331,9 @@ impl DiffController {
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
             "progress-operation-fetch-for-diff"
         )));
-        // 採番された JobId に待ち情報を紐付けるため、投入したものをクロージャの外へ持ち出す
-        // （ファイル検証と同じ）。Undo 文脈は登録しない（表示中の実体は何も変えない）。
+        // To tie the wait information to the numbered JobId, carry what was submitted out of the
+        // closure (the same as file verification). No Undo context is registered (the displayed
+        // entity is not changed in any way).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_diff_fetch(targets);
@@ -336,7 +353,8 @@ impl DiffController {
         }
     }
 
-    /// 片側を差分ツールへ渡すパスにする。リモートなら取得の対象へ積み、一時パスを返す。
+    /// Turns one side into the path passed to the diff tool. If it is remote, it is added to the
+    /// fetch targets and the temporary path is returned.
     fn local_path_for(
         side: DiffSide,
         session: &Path,
@@ -366,17 +384,19 @@ impl DiffController {
         }
     }
 
-    /// 取得ジョブの完了。成功なら差分ツールを起動し、それ以外（失敗・キャンセル）なら
-    /// 一時ディレクトリを消す（差分ツールへは渡っていないので、残す理由が無い）。
+    /// The completion of the fetch job. On success it launches the diff tool; otherwise (failure
+    /// or cancellation) it deletes the temporary directory (it was not handed to the diff tool, so
+    /// there is no reason to keep it).
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じた後に呼ぶ。失敗の
-    /// 通知は汎用経路が済ませているので、ここでは出さない。
+    /// The caller (`FileOperationController`) calls it after closing the progress dialog. The
+    /// failure notification is already done by the generic route, so it is not issued here.
     pub fn on_fetch_complete(
         window: HWND,
         pending: PendingDiffFetch,
         result: &Result<(), crate::domain::error::AppError>,
     ) {
-        // 起動に失敗した（`[diff] command` の誤り等）ときも、差分ツールへは渡っていないので消す。
+        // Also delete it when the launch failed (a mistake in `[diff] command`, etc.), since it was
+        // not handed to the diff tool.
         let launched =
             result.is_ok() && Self::launch(window, &pending.command, &pending.left, &pending.right);
         if !launched
@@ -384,7 +404,7 @@ impl DiffController {
             && pending.session.exists()
         {
             log::warn!(
-                "差分ツール用の一時ディレクトリを消せない（24 時間後の掃除で消える）: {:?}: {e}",
+                "cannot delete the diff tool's temporary directory (the cleanup after 24 hours will): {:?}: {e}",
                 pending.session
             );
         }
@@ -400,15 +420,15 @@ impl DiffController {
             DiffBlocked::RemoteFolder => crate::fl!("toast-diff-remote-folder"),
             DiffBlocked::TooLong => crate::fl!("toast-diff-too-long"),
             DiffBlocked::NotFetchable => crate::fl!("toast-diff-not-fetchable"),
-            // `run` がエラー通知へ振り分けるので、ここへは来ない（来ても案内として成り立つ
-            // 文言を返す）。
+            // `run` dispatches these to the error notification, so they never get here (even if
+            // they did, a wording that works as guidance is returned).
             DiffBlocked::InRecycleBin | DiffBlocked::Unresolvable => {
                 crate::fl!("toast-diff-not-fetchable")
             }
         }
     }
 
-    /// 警告トーストを出す（トーストマネージャーが無いヘッドレス経路では何もしない）。
+    /// Shows a warning toast (does nothing on a headless route with no toast manager).
     fn show_warning(state: &mut WindowState, message: String) {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));
@@ -455,7 +475,8 @@ mod tests {
         state
     }
 
-    /// 1 ペイン表示ではカーソル 1 件だけでは比較できない。起動せず「2 件要る」と断る。
+    /// In single-pane display one cursor item alone cannot be compared. It refuses with "pick two
+    /// items" without launching.
     #[test]
     fn single_pane_with_one_cursor_item_needs_two() {
         let mut state = state_with_cursor(Some(r#""C:\tools\diff.exe""#));
@@ -466,8 +487,8 @@ mod tests {
         ));
     }
 
-    /// 未設定かつ WinMerge も見つからなければ、対象の過不足より先に設定の案内を出す
-    /// （`V` と同じ「未設定を最初に」）。
+    /// If it is not configured and WinMerge is not found either, the guidance to the settings comes
+    /// before any excess or shortage of targets (the same "not configured first" as `V`).
     #[test]
     fn not_configured_is_reported_before_the_selection() {
         let mut state = state_with_cursor(None);
@@ -477,7 +498,8 @@ mod tests {
         ));
     }
 
-    /// 未設定でも WinMerge が検出できれば設定の案内ではなく選定へ進む。
+    /// Even when not configured, if WinMerge can be detected it proceeds to the choosing instead
+    /// of the guidance to the settings.
     #[test]
     fn detected_winmerge_stands_in_for_the_setting() {
         let mut state = state_with_cursor(None);
@@ -489,7 +511,8 @@ mod tests {
         ));
     }
 
-    /// 取得が失敗・キャンセルで終わったら一時ディレクトリを消す（差分ツールへは渡っていない）。
+    /// When the fetch ends in failure or cancellation, the temporary directory is deleted (it was
+    /// not handed to the diff tool).
     #[test]
     fn failed_fetch_removes_the_session() {
         let temp = tempfile::tempdir().unwrap();
@@ -511,11 +534,11 @@ mod tests {
         );
         assert!(
             !session.exists(),
-            "キャンセルした取得の一時ディレクトリが残っている"
+            "the temporary directory of the canceled fetch remains"
         );
     }
 
-    // ---- 2 ペイン（#1382 の再レビュー指摘: `plan` の 2 ペイン経路を固める） ----
+    // ---- Two panes (#1382 re-review finding: pin down the two-pane route of `plan`) ----
 
     fn file(name: &str) -> FileItem {
         mk_item(name)
@@ -532,7 +555,7 @@ mod tests {
         )
     }
 
-    /// カーソルだけを持つ一覧（マーク 0 件）をペインへ据える。
+    /// Sets a file list that has only a cursor (0 marks) into the pane.
     fn put_cursor(state: &mut WindowState, pane_index: usize, item: FileItem) {
         let mock = MockListView::new();
         mock.model_items.lock().unwrap().push(item);
@@ -543,7 +566,8 @@ mod tests {
             .list_view = Some(Box::new(mock));
     }
 
-    /// ペインのカレントの FS を差し替える（ローカル以外の場所を開いた状態）。
+    /// Replaces the FS of the pane's current location (a state where a non-local location is
+    /// open).
     fn open_fs(state: &mut WindowState, pane_index: usize, fs: Arc<dyn FileSystem>) {
         use crate::application::navigator::{NavCommit, NavKind};
         state.ui.pane_manager.panes[pane_index]
@@ -559,7 +583,8 @@ mod tests {
             });
     }
 
-    /// 左右にカーソル項目を置いた 2 ペイン。両ペインともローカル実体 FS、アクティブは右。
+    /// Two panes with a cursor item on each of the left and right. Both panes have a local
+    /// real-entity FS, and the active one is the right.
     fn dual(left: FileItem, right: FileItem) -> WindowState {
         let mut state = state_with_cursor(Some(r#""C:\tools\diff.exe""#));
         push_second_pane(&mut state);
@@ -577,14 +602,14 @@ mod tests {
     fn local_pair_in_two_panes_is_planned_as_local_left_pane_first() {
         let mut state = dual(file("a.txt"), file("b.txt"));
         let DiffPlan::Local { left, right, .. } = plan(&mut state) else {
-            panic!("ローカル同士はそのまま渡すはず");
+            panic!("locals should be passed as they are");
         };
         assert_eq!(left, std::path::PathBuf::from("C:\\a.txt"));
         assert_eq!(right, std::path::PathBuf::from("C:\\b.txt"));
     }
 
-    /// アクティブが右のとき、左の項目は**左ペインの FS** で解く。取り違えるとクラウドの
-    /// 項目をローカルとして渡す（または逆）。
+    /// When the active pane is the right, the left item is resolved with **the left pane's FS**.
+    /// If they are mixed up, a cloud item is passed as a local one (or the reverse).
     #[test]
     fn right_active_resolves_the_left_item_on_the_left_pane_fs() {
         let mut state = dual(file("remote.txt"), file("b.txt"));
@@ -592,10 +617,10 @@ mod tests {
         open_fs(&mut state, 0, remote.clone());
 
         let DiffPlan::Remote { left, right, .. } = plan(&mut state) else {
-            panic!("左がリモートなら取得に回すはず");
+            panic!("a remote left should go to the fetch");
         };
         let DiffSide::Remote { fs, name, .. } = left else {
-            panic!("左はリモート側として解かれるはず");
+            panic!("the left should be resolved as the remote side");
         };
         assert_eq!(name, "remote.txt");
         assert!(
@@ -603,7 +628,7 @@ mod tests {
                 Arc::as_ptr(&fs) as *const (),
                 Arc::as_ptr(&remote) as *const ()
             ),
-            "左の項目は左ペインの FS で解くこと"
+            "the left item must be resolved with the left pane's FS"
         );
         assert!(matches!(right, DiffSide::Local(ref p) if p == std::path::Path::new("C:\\b.txt")));
     }
@@ -618,7 +643,8 @@ mod tests {
         ));
     }
 
-    /// ごみ箱の項目は、削除済みファイルを開かないよう事前に断る（`E` / `X` と同じ, #1672）。
+    /// An item in the Recycle Bin is refused beforehand so that a deleted file is not opened (the
+    /// same as `E` / `X`, #1672).
     #[test]
     fn recycle_bin_item_is_refused() {
         let mut recycled = file("x.txt");
@@ -630,8 +656,8 @@ mod tests {
         ));
     }
 
-    /// ローカル実体とは別のシェル名前空間は取得に回さない（`open_read` が無く、進捗の後に
-    /// 原因の分からない読み取りエラーになる）。
+    /// A shell namespace distinct from a local real entity is not sent to the fetch (there is no
+    /// `open_read`, and after the progress it would end in a read error whose cause is unclear).
     #[test]
     fn shell_namespace_item_is_not_fetched() {
         let mut state = dual(file("lib.txt"), file("b.txt"));

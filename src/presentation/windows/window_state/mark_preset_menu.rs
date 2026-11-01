@@ -1,32 +1,35 @@
-//! パターンマークの名前付きプリセットを選ぶポップアップ（#1487）。
+//! A popup for choosing a named preset of pattern marks (#1487).
 //!
-//! `[[mark_pattern_presets]]` に登録したパターンを、`名前 — パターン` の一覧から選んでその場で
-//! 適用する（あふw の「登録マスクをメニューから呼び出す」に相当）。登録は設定ダイアログの
-//! 「マーク > プリセット」で行う。
+//! The patterns registered in `[[mark_pattern_presets]]` are chosen from a list of
+//! `name — pattern` and applied on the spot (it corresponds to AFxW's "call a registered mask from
+//! the menu"). Registration is done in "Marks > Presets" of the settings dialog.
 //!
-//! # なぜ Omnibar のドロップダウンではないのか
+//! # Why it is not an Omnibar dropdown
 //!
-//! `G`（[`OmnibarController::activate_mark`]）の COMBOBOX へ候補を並べる形は 2 つの理由で
-//! 採れない。
+//! The form of lining the candidates up in the COMBOBOX of `G`
+//! ([`OmnibarController::activate_mark`]) cannot be adopted, for two reasons.
 //!
-//! 1. **キーボードで選べない。** マークモードのキーは
-//!    [`FilterInputKeyHandler`](crate::presentation::keyboard::handlers::filter_input) が捌いて
-//!    おり、`F4` / `↑` / `↓` は COMBOBOX へ渡す前に握り潰される（#644。パス履歴の走査が
-//!    照合語の入力と衝突するため）。ここを開けるとフィルター・検索モードの規約まで変わる。
-//! 2. **編集欄の中身を奪い合う。** COMBOBOX は選んだ**行の文字列**を自分で編集欄へ写す。
-//!    行を `名前 — パターン` にすると、こちらが書いたパターンを見出しで上書きされうる
-//!    （`batch_rename_dialog` が「ドロップダウンが開いている最中に編集欄へ書かない」と
-//!    結論している面と同じ）。行をパターンだけにすれば衝突は消えるが、それでは**名前で
-//!    呼び出す**という機能そのものが無くなる。
+//! 1. **It cannot be chosen from the keyboard.** The keys of mark mode are handled by
+//!    [`FilterInputKeyHandler`](crate::presentation::keyboard::handlers::filter_input), and `F4` /
+//!    `↑` / `↓` are swallowed before being passed to the COMBOBOX (#644; because scanning the path
+//!    history collides with typing match terms). Opening this up would change the conventions of
+//!    filter and search modes too.
+//! 2. **They fight over the contents of the edit box.** The COMBOBOX copies the chosen **row's
+//!    string** into the edit box by itself. If the row is `name — pattern`, the pattern one wrote
+//!    can be overwritten with the heading (the same aspect as `batch_rename_dialog` concluding
+//!    "do not write to the edit box while the dropdown is open"). Making the row the pattern alone
+//!    would remove the collision, but then the very feature of **calling by name** would be gone.
 //!
-//! ポップアップにはどちらの制約も無い。
+//! The popup has neither constraint.
 //!
-//! # 候補は「活性化した瞬間」に確定させて運ぶ
+//! # The candidates are fixed "at the moment of activation" and carried
 //!
-//! [`MarkPresetRequest`] は候補を**値で**持つ。id だけを `WM_COMMAND` で投げて受信側に設定を
-//! 引き直させると、開いている隙に設定が変わったときに**選んだのと違うパターンでマークが走る**
-//! （#1440 / #1358 で 2 度踏んだ形）。帯（[`menu::MARK_PRESET_CMD_FIRST`]）の index が意味を
-//! 持つのは、この `MarkPresetRequest` の並びの中だけである。
+//! [`MarkPresetRequest`] holds the candidates **by value**. If only an id were thrown with
+//! `WM_COMMAND` and the receiving side looked the settings up again, then when the settings changed
+//! in the gap while it was open, **marking would run with a pattern different from the chosen one**
+//! (a form stepped on twice, in #1440 / #1358). The index in the band
+//! ([`menu::MARK_PRESET_CMD_FIRST`]) is meaningful only within this `MarkPresetRequest`'s
+//! sequence.
 //!
 //! [`OmnibarController::activate_mark`]: super::OmnibarController::activate_mark
 
@@ -39,31 +42,34 @@ use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
 
-/// ポップアップを出すのに必要なものすべて（#1487）。
+/// Everything needed to show the popup (#1487).
 ///
-/// `WindowState` を一切参照しないので、投函（`PostMessageW`）を跨いでも意味が変わらない。
+/// It references `WindowState` not at all, so its meaning does not change even across a post
+/// (`PostMessageW`).
 pub struct MarkPresetRequest {
-    /// 候補の並び。**登録順そのまま**で、これがポップアップの並びになる。
-    /// 名前の無い登録は呼び出し側が落としてある（`named_presets::sanitize`）。
+    /// The sequence of candidates. **As registered, unchanged**, and this becomes the popup's
+    /// order. Registrations with no name have been dropped by the caller
+    /// (`named_presets::sanitize`).
     pub presets: Vec<MarkPatternPresetConfig>,
 }
 
-/// ラベルに載せる 1 件ぶんの最大文字数（#1487）。
+/// The maximum number of characters for one entry put on a label (#1487).
 ///
-/// 名前もパターンも自由記述なので、そのまま並べるとポップアップが画面幅を超えて広がる。
-/// **末尾を省略する**のは、[`open_with_menu`] の前置きと違って**区別に要る情報が先頭に寄って
-/// いる**ため——利用者が付けた名前が先頭に来る書式（`名前 — パターン`）なので、頭から読めれば
-/// どの登録かは決まる。
+/// Both the name and the pattern are free-form, so lining them up as they are would spread the
+/// popup beyond the screen width. **The tail is elided** because, unlike the prefix of
+/// [`open_with_menu`], **the information needed to tell them apart sits at the head** — the format
+/// puts the name the user gave first (`name — pattern`), so reading from the head decides which
+/// registration it is.
 ///
 /// [`open_with_menu`]: super::open_with_menu
 const MAX_LABEL_CHARS: usize = 64;
 
-/// プリセットのポップアップを開き、選ばれたパターンでマークする（#1487）。
+/// Opens the preset popup and marks with the chosen pattern (#1487).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND, request: MarkPresetRequest) {
     unsafe {
         popup_host::with_state(
@@ -71,33 +77,34 @@ pub unsafe fn open(window: HWND, request: MarkPresetRequest) {
             move |state| {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let Some(builder) = build_menu(state, &request) else {
-                    log::warn!("パターンマークのプリセットのポップアップを作れなかった");
+                    log::warn!("could not build the pattern mark preset popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor).with_data(request))
             },
             |state, cmd, request| {
-                // 帯の外の id（0 = 未選択、省略件数の無効項目）はここで落ちる。
+                // An id outside the band (0 = nothing selected, the disabled item with the omitted
+                // count) falls out here.
                 if let Some(pattern) = chosen_pattern(&request, cmd) {
                     super::OmnibarController::apply_mark_pattern(state, &pattern);
                 }
-                // どの枝も `wnd_proc` へ再入しない（マークは選択状態の更新と再描画、
-                // 書式の誤りはトースト＝自前の重ね描き）。
+                // No branch re-enters `wnd_proc` (marking is an update of the selection state and
+                // a redraw, and a format error is a toast = our own overlay).
                 || {}
             },
         );
     }
 }
 
-/// 選ばれた id に対応するパターン（#1487）。マークはしない。
+/// The pattern corresponding to the chosen id (#1487). It does not mark.
 ///
-/// **index は `request.presets` の中だけで意味を持つ。**
+/// **The index is meaningful only within `request.presets`.**
 fn chosen_pattern(request: &MarkPresetRequest, cmd: usize) -> Option<String> {
     let index = menu::mark_preset_cmd_index(cmd)?;
     Some(request.presets.get(index)?.pattern().to_string())
 }
 
-/// 候補をポップアップへ積む。
+/// Adds the candidates to the popup.
 fn build_menu(state: &WindowState, request: &MarkPresetRequest) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
@@ -112,16 +119,17 @@ fn build_menu(state: &WindowState, request: &MarkPresetRequest) -> Option<MenuBu
     if dropped > 0 {
         builder = builder
             .add_separator()
-            // 無効項目の id は「何も選ばれなかった」と同じ 0 にする。
+            // The id of a disabled item is 0, the same as "nothing was chosen".
             .add_disabled_item(0, &crate::fl!("mark-preset-truncated", count = dropped));
     }
     Some(builder)
 }
 
-/// 候補から (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
+/// Builds from the candidates a sequence of (command id, label) and **the number dropped because
+/// they did not fit in the band**.
 ///
-/// 落とした件数を返すのは、黙って切ると「全部出ている」と誤読されるため（ユーザーコマンドの
-/// ランチャー・開くアプリの選択と同じ規約）。
+/// The dropped number is returned because cutting silently would be misread as "all are shown"
+/// (the same convention as the user-command launcher and the choice of the app to open with).
 fn menu_items(presets: &[MarkPatternPresetConfig]) -> (Vec<(usize, String)>, usize) {
     let shown = presets.len().min(menu::MARK_PRESET_CMD_CAPACITY);
     let items = presets[..shown]
@@ -137,10 +145,11 @@ fn menu_items(presets: &[MarkPatternPresetConfig]) -> (Vec<(usize, String)>, usi
     (items, presets.len() - shown)
 }
 
-/// 1 件ぶんのラベル（`名前 — パターン`）を、載る長さへ詰める（[`MAX_LABEL_CHARS`]）。
+/// Compresses the label of one entry (`name — pattern`) to a length that fits
+/// ([`MAX_LABEL_CHARS`]).
 ///
-/// 数えるのは**文字**（`char`）で、バイトではない。バイトで切ると日本語の名前が途中で
-/// 割れてパニックする。
+/// What is counted is **characters** (`char`), not bytes. Cutting by bytes would split a Japanese
+/// name in the middle and panic.
 fn display_label(preset: &MarkPatternPresetConfig) -> String {
     let label = format!("{} — {}", preset.preset_name(), preset.pattern());
     let chars: Vec<char> = label.chars().collect();
@@ -166,7 +175,8 @@ mod tests {
         MarkPresetRequest { presets }
     }
 
-    /// id は帯の先頭からの通し番号で、ラベルは `名前 — パターン`（先頭 9 件は番号付き）。
+    /// The id is a running number from the head of the band, and the label is `name — pattern`
+    /// (the first 9 are numbered).
     #[test]
     fn presets_are_numbered_from_the_start_of_the_band() {
         let (items, dropped) =
@@ -188,7 +198,8 @@ mod tests {
         );
     }
 
-    /// 帯に載りきらない分は落とし、**落とした件数を返す**（黙って切らない）。
+    /// What does not fit in the band is dropped, and **the dropped number is returned** (no silent
+    /// cutting).
     #[test]
     fn presets_beyond_the_band_are_reported_as_dropped() {
         let many: Vec<MarkPatternPresetConfig> = (0..menu::MARK_PRESET_CMD_CAPACITY + 3)
@@ -199,10 +210,14 @@ mod tests {
 
         assert_eq!(items.len(), menu::MARK_PRESET_CMD_CAPACITY);
         assert_eq!(dropped, 3);
-        assert_eq!(items.last().expect("末尾").0, menu::MARK_PRESET_CMD_LAST);
+        assert_eq!(
+            items.last().expect("the last").0,
+            menu::MARK_PRESET_CMD_LAST
+        );
     }
 
-    /// 選ばれた id は**この一覧の中でだけ** index として意味を持ち、帯の外は何も返さない。
+    /// The chosen id is meaningful as an index **only within this list**, and outside the band
+    /// nothing is returned.
     #[test]
     fn only_ids_inside_the_band_resolve_to_a_pattern() {
         let req = request(vec![preset("a", "*.txt"), preset("b", "-D *")]);
@@ -215,15 +230,17 @@ mod tests {
             chosen_pattern(&req, menu::MARK_PRESET_CMD_FIRST + 1).as_deref(),
             Some("-D *")
         );
-        // 登録が無い位置（帯の中だが範囲外）。
+        // A position with no registration (inside the band but out of range).
         assert_eq!(chosen_pattern(&req, menu::MARK_PRESET_CMD_FIRST + 2), None);
-        // 帯の外（0 = 未選択、省略件数の無効項目、他のコマンド）。
+        // Outside the band (0 = nothing selected, the disabled item with the omitted count,
+        // another command).
         assert_eq!(chosen_pattern(&req, 0), None);
         assert_eq!(chosen_pattern(&req, menu::MARK_PRESET_CMD_LAST + 1), None);
         assert_eq!(chosen_pattern(&req, menu::OPEN_WITH_CMD_FIRST), None);
     }
 
-    /// 長いラベルは末尾を省略する。**文字単位で切る**（バイトで切ると日本語が割れる）。
+    /// A long label is elided at the tail. **It is cut by characters** (cutting by bytes would
+    /// split Japanese).
     #[test]
     fn a_long_label_is_truncated_at_a_character_boundary() {
         let long = preset(&"名".repeat(40), &"*".repeat(40));
@@ -232,16 +249,20 @@ mod tests {
 
         assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
         assert!(label.ends_with('…'));
-        assert!(label.starts_with('名'), "先頭＝名前は読める形で残す");
+        assert!(
+            label.starts_with('名'),
+            "the head = the name is left in a readable form"
+        );
     }
 
-    /// 収まるラベルは詰めない。
+    /// A label that fits is not compressed.
     #[test]
     fn a_short_label_is_left_alone() {
         assert_eq!(display_label(&preset("a", "*.txt")), "a — *.txt");
     }
 
-    /// パターンを書いていない登録も、名前だけの行として出す（選ぶと何も該当しないだけ）。
+    /// A registration with no pattern also appears, as a row of the name alone (choosing it just
+    /// matches nothing).
     #[test]
     fn a_preset_without_a_pattern_still_gets_a_row() {
         let nameless_pattern = MarkPatternPresetConfig {

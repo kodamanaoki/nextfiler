@@ -1,17 +1,20 @@
-//! テキストの文字コード・改行コード一括変換（#1369）のコマンド本体。
+//! The command body of batch conversion of text character encoding and line endings (#1369).
 //!
-//! 流れ（条件付き削除 #2240 と同じ「走査 → ダイアログ → 本ジョブ」）:
+//! The flow (the same "scan → dialog → main job" as conditional deletion #2240):
 //!
-//! 1. [`start`](TextConvertController::start) — 押した時点の対象（選択ファイル）と場所を確かめ、
-//!    判定ジョブ（`AnalyzeTextJob`）を投げる。
-//! 2. [`on_analyze_complete`](TextConvertController::on_analyze_complete) — 判定が済んだら
-//!    [`ModalDialogKind::TextConvert`] を投函する（呼び出し元は `&mut WindowState` を握っており、
-//!    モーダルループがその借用と重なるので、ここでは開かない。#1942）。
-//! 3. [`open`](TextConvertController::open)（配送先）— ダイアログ → 変換ジョブの投入。
-//! 4. [`on_convert_complete`](TextConvertController::on_convert_complete) — 件数をトーストに出す。
+//! 1. [`start`](TextConvertController::start) — checks the target (the selected files) and the
+//!    location as of the moment of the press, and throws the analysis job (`AnalyzeTextJob`).
+//! 2. [`on_analyze_complete`](TextConvertController::on_analyze_complete) — once the analysis is
+//!    done, posts [`ModalDialogKind::TextConvert`] (the caller holds `&mut WindowState` and the
+//!    modal loop would overlap that borrow, so it is not opened here; #1942).
+//! 3. [`open`](TextConvertController::open) (the delivery target) — dialog → submitting the
+//!    conversion job.
+//! 4. [`on_convert_complete`](TextConvertController::on_convert_complete) — shows the count in a
+//!    toast.
 //!
-//! 判定・変換はジョブ（`text_convert_jobs`）と純関数（`text_convert`）が持つ。ここは
-//! 「何を対象にするか」「どの場所なら受け付けるか」「ダイアログをどう挟むか」だけを担う。
+//! The analysis and the conversion belong to the job (`text_convert_jobs`) and the pure functions
+//! (`text_convert`). This side is responsible only for "what to take as the target", "which
+//! locations to accept" and "how to interpose the dialog".
 
 use super::{FileOperationController, FileVerifyController, OpLabel, WindowState, popup_host};
 use crate::application::file_hash::HashTarget;
@@ -31,14 +34,16 @@ use crate::presentation::windows::window_state::op_label::summarize_targets;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 実行中の判定ジョブの結果の受け皿。完了通知（`op_type = ANALYZE_TEXT`）で引き、
-/// ダイアログへ連れていく。FS は変換ジョブへそのまま引き継ぐ（押した時点の FS で書く）。
+/// The receiver for the result of the running analysis job. Looked up on the completion
+/// notification (`op_type = ANALYZE_TEXT`) and taken to the dialog. The FS is handed over as it is
+/// to the conversion job (it writes with the FS at the moment of the press).
 pub struct PendingAnalyzeText {
     pub outcome: Arc<Mutex<Vec<AnalyzedText>>>,
     pub fs: Arc<dyn FileSystem>,
 }
 
-/// 実行中の変換ジョブの結果の受け皿。完了通知（`op_type = CONVERT_TEXT`）で引く。
+/// The receiver for the result of the running conversion job. Looked up on the completion
+/// notification (`op_type = CONVERT_TEXT`).
 pub struct PendingConvertText {
     pub outcome: Arc<Mutex<ConvertTextOutcome>>,
 }
@@ -46,12 +51,14 @@ pub struct PendingConvertText {
 pub struct TextConvertController;
 
 impl TextConvertController {
-    /// `IDM_TOOLS_CONVERT_TEXT` の本体。
+    /// The body of `IDM_TOOLS_CONVERT_TEXT`.
     ///
-    /// **書けない場所なら判定を始める前に断る。** 実フォルダー（ローカル・SMB）で、`.bak` を
-    /// 排他的に作れる FS に限る。クラウドは ID ベースで「同じ項目の中身を置き換える」保証が無く、
-    /// 書庫内・検索結果などは書き戻す先が定まらない。メニューの淡色は `needs_target` 止まりで、
-    /// `[keybindings]` のキーはそこを通らない（チェックサムの作成と同じ関係）。
+    /// **If the location cannot be written to, refuse before starting the analysis.** Limited to
+    /// real folders (local, SMB) on an FS that can create `.bak` exclusively. The cloud is
+    /// ID-based and has no guarantee of "replacing the contents of the same item", and inside an
+    /// archive, in search results and the like the write-back destination is not settled. The
+    /// menu's graying out stops at `needs_target`, and the `[keybindings]` keys do not pass through
+    /// it (the same relationship as creating a checksum).
     pub fn start(state: &mut WindowState, pane_index: usize) {
         match Self::analyze_targets(state, pane_index) {
             Ok((fs, items)) => {
@@ -61,7 +68,7 @@ impl TextConvertController {
         }
     }
 
-    /// 判定する対象と FS。断るときは理由の文言。
+    /// The targets to analyze and the FS. When refusing, the wording of the reason.
     pub(crate) fn analyze_targets(
         state: &WindowState,
         pane_index: usize,
@@ -72,9 +79,10 @@ impl TextConvertController {
         if items.is_empty() {
             return Err(crate::fl!("toast-text-convert-no-files"));
         }
-        // ファイルのリンクは断る。上書き口はリンク先の中身を書き換え、`.bak` はリンクの側の
-        // フォルダーへ作られる——戻し先がリンク先と食い違う。黙って外すと「全部変換したつもり」に
-        // なるので、全体を名前つきで断る（チェックサムの作成と同じ判断）。
+        // A file link is refused. The overwrite writer rewrites the link target's contents, and the
+        // `.bak` is created in the link's own folder — the restore destination disagrees with the
+        // link target. Excluding it silently would make users think "everything was converted", so
+        // the whole is refused with the name (the same judgment as creating a checksum).
         if let Some(link) = state.ui.pane_manager.panes[pane_index]
             .get_selected_file_items()
             .into_iter()
@@ -90,8 +98,9 @@ impl TextConvertController {
         let exclusive = fs
             .as_writable()
             .is_some_and(|w| w.supports_exclusive_create());
-        // 実ローカルパス（絶対パス）であること。`is_physical` は疑似 Physical のルート
-        // （`onedrive-root://` 等）でも真になるので、署名検証（`supports_signature_check`）と同じ形で見る。
+        // It must be a real local path (an absolute path). `is_physical` is true even for the root
+        // of a pseudo-Physical (`onedrive-root://`, etc.), so look at it in the same form as
+        // signature verification (`supports_signature_check`).
         let local = current.as_physical_path().is_some_and(|p| p.is_absolute());
         if !exclusive || !local || current.is_synthetic_view() {
             return Err(crate::fl!("toast-text-convert-unsupported"));
@@ -99,7 +108,7 @@ impl TextConvertController {
         Ok((fs, items))
     }
 
-    /// 判定ジョブを投げ、完了で引く受け皿を控える。
+    /// Throws the analysis job and notes the receiver looked up on completion.
     pub(crate) fn submit_analyze(
         state: &mut WindowState,
         fs: Arc<dyn FileSystem>,
@@ -130,7 +139,8 @@ impl TextConvertController {
         job_id
     }
 
-    /// 判定ジョブの完了を受け、ダイアログを投函する。呼び出し側が進捗ダイアログを閉じたあとに呼ぶ。
+    /// Receives the completion of the analysis job and posts the dialog. The caller calls it after
+    /// closing the progress dialog.
     pub fn on_analyze_complete(window: HWND, pending: PendingAnalyzeText) {
         post_app_message(
             window,
@@ -140,8 +150,9 @@ impl TextConvertController {
         );
     }
 
-    /// 判定結果からダイアログへ渡す行を組む。読めなかった行の理由はここで今のロケールへ解決する
-    /// （ダイアログはモーダルで、開いている間に言語は変わらない）。
+    /// Builds the rows passed to the dialog from the analysis result. The reason for a row that
+    /// could not be read is resolved here into the current locale (the dialog is modal, and the
+    /// language does not change while it is open).
     pub(crate) fn request_of(analyzed: &[AnalyzedText]) -> TextConvertRequest {
         TextConvertRequest {
             rows: analyzed
@@ -156,17 +167,17 @@ impl TextConvertController {
         }
     }
 
-    /// ダイアログを出し、確定したら変換ジョブを投入する
-    /// （[`ModalDialogKind::TextConvert`] の配送先）。
+    /// Shows the dialog and, once confirmed, submits the conversion job (the delivery target of
+    /// [`ModalDialogKind::TextConvert`]).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントとサービスを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して投入する。
+    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the font and the services **by value**.
+    /// 2. **During the modal** — zero borrows.
+    /// 3. **After closing** — re-take and submit.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn open(window: HWND, pending: PendingAnalyzeText) {
         let analyzed =
             std::mem::take(&mut *pending.outcome.lock().unwrap_or_else(|e| e.into_inner()));
@@ -175,17 +186,17 @@ impl TextConvertController {
         }
         let request = Self::request_of(&analyzed);
 
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. During the modal: zero borrows of `WindowState` ---
         let choice = dialog_service.show_text_convert_dialog(window, &request, h_font);
 
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -195,10 +206,11 @@ impl TextConvertController {
         LayoutController::restore_focus(state);
     }
 
-    /// 変換ジョブを投入し、完了で引く受け皿を控える。
+    /// Submits the conversion job and notes the receiver looked up on completion.
     ///
-    /// 履歴の文脈は登録しない——逆操作は持たず（戻すのは `.bak`）、完了時に
-    /// `is_recordable_mutation` が「記録だけ」の項目として積む（チェックサムの作成と同じ）。
+    /// No history context is registered — it has no inverse operation (what restores is the
+    /// `.bak`), and on completion `is_recordable_mutation` adds it as a "record only" entry (the
+    /// same as creating a checksum).
     pub(crate) fn submit_convert(
         state: &mut WindowState,
         analyzed: &[AnalyzedText],
@@ -244,10 +256,12 @@ impl TextConvertController {
         job_id
     }
 
-    /// 変換ジョブの完了で件数を知らせる。失敗そのものはエラー通知（汎用経路）が出す。
+    /// Reports the count on completion of the conversion job. The failure itself is shown by the
+    /// error notification (the generic route).
     ///
-    /// 書き込みの途中で失敗して `.bak` を残したときは、成否にかかわらずその名前を知らせる——
-    /// 元が壊れているかもしれず、戻す手段がその `.bak` だけだから。
+    /// When it failed midway through writing and left a `.bak`, that name is reported regardless of
+    /// success or failure — the original may be broken, and that `.bak` is the only means of
+    /// restoring.
     pub fn on_convert_complete(
         state: &mut WindowState,
         pending: PendingConvertText,
@@ -277,11 +291,14 @@ impl TextConvertController {
     }
 }
 
-/// 変換の完了で出すトースト（`(警告か, 文言)` を出す順に）。
+/// The toasts shown on completion of the conversion (`(is it a warning, wording)` in the order to
+/// show).
 ///
-/// - 書き込み途中の失敗で残した `.bak` は**成否にかかわらず**先頭の名前と残りの件数を出す
-///   （`keep_backup` を外していた利用者は `.bak` があること自体を知らない）。
-/// - 件数は成功のときだけ。失敗はエラー通知（汎用経路）が項目名つきで出す。
+/// - For a `.bak` left by a failure midway through writing, the first name and the remaining count
+///   are shown **regardless of success or failure** (a user who had turned off `keep_backup` does
+///   not even know that a `.bak` exists).
+/// - The count is shown only on success. A failure is shown by the error notification (the
+///   generic route) with the item name.
 pub(crate) fn completion_toasts(
     outcome: &ConvertTextOutcome,
     succeeded: bool,
@@ -323,8 +340,9 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: 書き込み途中の失敗で残した `.bak` を、ジョブが失敗で終わったときに知らせない
-    /// （件数のトーストの後ろ＝`succeeded` の条件の内側へ移す退行）／2 件目以降の件数を落とす。
+    /// Fails when: a `.bak` left by a failure midway through writing is not reported when the job
+    /// ended in failure (a regression that moves it behind the count toast = inside the
+    /// `succeeded` condition) / the count of the second and later ones is dropped.
     #[test]
     fn preserved_backups_are_reported_even_on_failure_with_their_count() {
         crate::tests::i18n::init_i18n();
@@ -332,9 +350,9 @@ mod tests {
         assert_eq!(
             toasts.len(),
             1,
-            "失敗では件数のトーストは出さない: {toasts:?}"
+            "the count toast is not shown on failure: {toasts:?}"
         );
-        assert!(toasts[0].0, "警告として出す");
+        assert!(toasts[0].0, "shown as a warning");
         assert_eq!(
             toasts[0].1,
             crate::fl!(
@@ -346,7 +364,7 @@ mod tests {
         assert!(toasts[0].1.contains("a.txt.bak"));
         assert!(
             toasts[0].1.contains('1'),
-            "残りの件数を出す: {}",
+            "the remaining count is shown: {}",
             toasts[0].1
         );
     }

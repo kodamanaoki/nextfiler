@@ -1,17 +1,20 @@
-//! 一覧の CSV/TSV エクスポート（#1366）のコマンド本体。
+//! The command body of the file list's CSV/TSV export (#1366).
 //!
-//! 流れ:
+//! The flow:
 //!
-//! 1. [`start`](ListExportController::start)（`export-list` の腕）— 押した時点の対象を確定し、
-//!    [`ModalDialogKind::ExportList`] を投函する。
-//! 2. [`open`](ListExportController::open)（配送先）— オプションダイアログ → 保存先の選択。
-//! 3. [`submit`](ListExportController::submit) — `ExportListJob`（Concurrent レーン）を投入する。
-//!    走査も書き出しも裏で行う（書き出し先が NAS だと UI スレッドを止めるため、再帰の有無に
-//!    かかわらずジョブへ出す）。
-//! 4. [`on_complete`](ListExportController::on_complete) — 完了通知で件数をトーストに出す。
+//! 1. [`start`](ListExportController::start) (the arm of `export-list`) — fixes the target as of
+//!    the moment of the press and posts [`ModalDialogKind::ExportList`].
+//! 2. [`open`](ListExportController::open) (the delivery target) — the options dialog → choosing
+//!    the save destination.
+//! 3. [`submit`](ListExportController::submit) — submits an `ExportListJob` (Concurrent lane).
+//!    Both the scan and the writing are done in the background (if the write destination is a NAS
+//!    it would stall the UI thread, so it goes to a job regardless of whether there is recursion).
+//! 4. [`on_complete`](ListExportController::on_complete) — shows the count in a toast on the
+//!    completion notification.
 //!
-//! 行の整形は [`list_export`](crate::application::list_export)、走査と書き出しは
-//! `ExportListJob` が持つ。ここは「何を対象にするか」「ダイアログをどう挟むか」だけを担う。
+//! The formatting of rows belongs to [`list_export`](crate::application::list_export), and the
+//! scan and the writing belong to `ExportListJob`. This side is responsible only for "what to
+//! take as the target" and "how to interpose the dialog".
 
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::job_manager::{ExportOutcome, ExportTarget, JobId};
@@ -30,17 +33,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 押した時点で確定した対象（[`ModalDialogKind::ExportList`] が運ぶ）。
+/// The target fixed at the moment of the press (carried by [`ModalDialogKind::ExportList`]).
 pub struct ExportRequest {
-    /// 書き出す行（表示順）。フォルダーの `source` は再帰で降りる手段で、降りられないときは
-    /// 全行 `None`（その場合 `dialog.recursion` がその理由）。
+    /// The rows to write (in display order). A folder's `source` is the means of descending by
+    /// recursion, and when it cannot descend it is `None` for every row (in that case
+    /// `dialog.recursion` is the reason).
     pub targets: Vec<ExportTarget>,
-    /// ダイアログに出す対象の素性。
+    /// The details of the target shown in the dialog.
     pub dialog: ExportDialogRequest,
 }
 
-/// 実行中の書き出しジョブの結果の受け皿と書き出し先。完了通知でこのエントリを引いて
-/// トーストに出す。
+/// The receiver for the result of the running export job, and the write destination. On the
+/// completion notification this entry is looked up and shown in a toast.
 pub struct PendingExportList {
     pub outcome: Arc<Mutex<ExportOutcome>>,
     pub dest: PathBuf,
@@ -49,11 +53,13 @@ pub struct PendingExportList {
 pub struct ListExportController;
 
 impl ListExportController {
-    /// `IDM_TOOLS_EXPORT_LIST` の本体。書き出すものが 1 件も無ければ開かずトーストで返す
-    /// （空のファイルを作るだけの操作になるため。#1467 と同じ判断）。
+    /// The body of `IDM_TOOLS_EXPORT_LIST`. If there is not a single thing to write, it is not
+    /// opened and the answer is a toast (the operation would just create an empty file; the same
+    /// judgment as #1467).
     ///
-    /// **対象はここで確定させる。** 配送先で数え直すと、投函から配送までの間に挟まった列挙の
-    /// 完了で**別の一覧**を書き出しうる（#1467 と同じ理由）。
+    /// **The target is fixed here.** If it were counted again at the delivery target, a listing
+    /// completion that came in between the post and the delivery could make it write **another
+    /// list** (the same reason as #1467).
     pub(crate) fn start(state: &mut WindowState, window: HWND, pane_index: usize) {
         match Self::export_modal(state, pane_index) {
             Some(kind) => {
@@ -67,11 +73,12 @@ impl ListExportController {
         }
     }
 
-    /// 投函する材料を組む。書き出すものが無ければ `None`。
+    /// Builds the material to post. `None` if there is nothing to write.
     ///
-    /// 配送先は `DialogService` 越しにしか開かないので足場から回せるが、対象の決め方（チェック
-    /// か全行か・`..` を落とす）はここで閉じているので、入口のテストはここを叩く。降りる手段の
-    /// 決め方は [`build_targets`] が持つ。
+    /// The delivery target is opened only through `DialogService`, so it can be driven from the
+    /// foothold, but how the target is decided (checked rows or all rows, dropping `..`) is closed
+    /// in here, so the entrance test hits this. How the means of descent is decided belongs to
+    /// [`build_targets`].
     pub(crate) fn export_modal(
         state: &mut WindowState,
         pane_index: usize,
@@ -98,26 +105,27 @@ impl ListExportController {
         })
     }
 
-    /// オプションダイアログと保存先の選択を出し、確定したらジョブを投入する
-    /// （[`ModalDialogKind::ExportList`] の配送先）。
+    /// Shows the options dialog and the save-destination choice, and submits the job once
+    /// confirmed (the delivery target of [`ModalDialogKind::ExportList`]).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントとサービスを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ（オプションダイアログと `IFileDialog::Show` の 2 つ）。
-    /// 3. **閉じた後**——取り直して投入する。
+    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the font and the services **by value**.
+    /// 2. **During the modal** — zero borrows (the two of the options dialog and
+    ///    `IFileDialog::Show`).
+    /// 3. **After closing** — re-take and submit.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn open(window: HWND, request: ExportRequest) {
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. During the modal: zero borrows of `WindowState` ---
         let chosen = dialog_service
             .show_export_list_dialog(window, &request.dialog, &ExportOptions::default(), h_font)
             .and_then(|options| {
@@ -126,7 +134,7 @@ impl ListExportController {
                     .map(|dest| (options, dest))
             });
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: re-take, then continue ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -136,7 +144,7 @@ impl ListExportController {
         LayoutController::restore_focus(state);
     }
 
-    /// 書き出しジョブを投入し、完了で引く受け皿を控える。
+    /// Submits the export job and notes the receiver looked up on completion.
     pub(crate) fn submit(
         state: &mut WindowState,
         request: ExportRequest,
@@ -153,7 +161,8 @@ impl ListExportController {
             OpLabel::new(crate::fl!("progress-operation-export-list")).with_target(target_label),
         );
         let dest_for_job = dest.clone();
-        // Undo 文脈は登録しない（既存の実体は変えず、書き出したファイルは利用者が選んだ成果物）。
+        // No Undo context is registered (existing entities are not changed, and the written file
+        // is an output the user chose).
         let job_id = FileOperationController::with_job_manager_history(state, None, |jm| {
             Some(jm.request_export_list(
                 request.targets,
@@ -172,11 +181,13 @@ impl ListExportController {
         job_id
     }
 
-    /// 書き出しジョブの完了で件数を知らせる。
+    /// Reports the count on completion of the export job.
     ///
-    /// 成功のときだけ出す——失敗はエラー通知（汎用経路）が、キャンセルは利用者の意思が
-    /// 表している。読めなかったフォルダーがあれば、その数を添えた警告にする（書き出した
-    /// ファイルは読めた分だけの**不完全な一覧**で、それを黙って成功と言ってはいけない）。
+    /// It is shown only on success — a failure is covered by the error notification (the generic
+    /// route), and a cancellation is expressed by the user's own intent. If there were folders
+    /// that could not be read, it becomes a warning with that number attached (the written file
+    /// is an **incomplete list** of only what could be read, and that must not be silently called
+    /// a success).
     pub fn on_complete(
         state: &mut WindowState,
         pending: PendingExportList,
@@ -190,7 +201,8 @@ impl ListExportController {
     }
 }
 
-/// 完了の知らせ（[`ListExportController::on_complete`] の判断部分）。出さないなら `None`。
+/// The completion notice (the judgment part of [`ListExportController::on_complete`]). `None` if
+/// nothing is to be shown.
 pub(crate) fn completion_toast(
     pending: &PendingExportList,
     result: &Result<(), AppError>,
@@ -224,14 +236,17 @@ pub(crate) fn completion_toast(
     })
 }
 
-/// 「パス」列の文字列。クリップボードへのパスのコピー（`path_text`）と同じ規則で、
-/// ローカルは実パス、アーカイブ内・クラウド・接続型 FS は正規 URL / webUrl になる。
+/// The string of the "Path" column. The same rule as copying a path to the clipboard
+/// (`path_text`): a local item gets the real path, and an item inside an archive, in the cloud, or
+/// on a connection file system gets the canonical URL / webUrl.
 ///
-/// `location` は**その行の所在**（ジョブが組む。[`DisplayPathFn`](crate::application::list_export::DisplayPathFn)）。
-/// 項目の `path` は FS 境界のパスで、SFTP などではスキームが落ちているので、ここでは読まない。
+/// `location` is **that row's location** (built by the job;
+/// [`DisplayPathFn`](crate::application::list_export::DisplayPathFn)). The item's `path` is a
+/// path at the FS boundary, and for SFTP and the like the scheme has been dropped, so it is not
+/// read here.
 ///
-/// ジョブのスレッドから呼ばれる（配下の行もこれで作る）。`path_text` は `VirtualPath` を
-/// 文字列にするだけで UI の状態に触れない。
+/// It is called from the job's thread (the rows below are built with it too). `path_text` only
+/// turns a `VirtualPath` into a string and does not touch UI state.
 pub(crate) fn display_path(location: &VirtualPath, item: &FileItem) -> String {
     crate::presentation::itemviews::clipboard::path_text::path_text(
         location,
@@ -240,15 +255,16 @@ pub(crate) fn display_path(location: &VirtualPath, item: &FileItem) -> String {
     )
 }
 
-/// フォルダーの配下へ降りる手段の決め方（一覧の種類で決まる）。
+/// How the means of descending below a folder is decided (decided by the kind of list).
 pub(crate) enum DescentMode {
-    /// 通常の一覧。ペインの現在 FS で、項目のパスのまま降りる。
+    /// An ordinary list. It descends with the pane's current FS, keeping the item's path.
     PaneFs(Arc<dyn FileSystem>),
-    /// 項目ごとに FS を引く一覧——横断集約一覧（`pinned://` / `tag://{id}`）とセクション
-    /// 見出しの一覧（`drives://` / `cloud://` / `wsl://` 等）。後者のペイン FS は自分の
-    /// ルート以外を列挙しない（#660 の無限再帰よけ）ので、ペイン FS では必ず失敗する。
+    /// A list that looks up the FS per item — a cross-source aggregated list (`pinned://` /
+    /// `tag://{id}`) and a list of section headings (`drives://` / `cloud://` / `wsl://`, etc.).
+    /// The pane FS of the latter does not list anything but its own root (to avoid the infinite
+    /// recursion of #660), so it always fails with the pane FS.
     PerItem,
-    /// 検索結果。降りない（[`Recursion::SearchResults`]）。
+    /// Search results. They do not descend ([`Recursion::SearchResults`]).
     Search,
 }
 
@@ -267,15 +283,18 @@ impl DescentMode {
     }
 }
 
-/// 対象の行に、フォルダーなら配下へ降りる手段（FS とその FS 上のパス）を付ける。
+/// Attaches to the target rows, for a folder, the means of descending below it (the FS and the
+/// path on that FS).
 ///
-/// **項目ごとに引く一覧で 1 件でも引けなければ、再帰そのものを無効にする**（全行の手段を
-/// 外す）——引けた分だけ降りると、利用者が選んだうちの一部のフォルダーだけが黙って中身抜きに
-/// なる。`resolve` は `Navigator::resolve_fs`（テストでは差し替える）。
+/// **If even one cannot be looked up in a list that looks up per item, recursion itself is
+/// disabled** (the means of every row is removed) — descending only for those that could be
+/// looked up would silently leave only some of the folders the user chose without their contents.
+/// `resolve` is `Navigator::resolve_fs` (replaced in tests).
 ///
-/// 各行の所在（[`ExportTarget::location`]）もここで確定する。`PerItem` の行は正規 URL を
-/// 持つのでそれを読み、それ以外は `current`（検索なら基点）から組む——行の `path` は FS 境界の
-/// パスで、接続型 FS・アーカイブでは `from_string` で読むとスキームが落ちる（#2434）。
+/// The location of each row ([`ExportTarget::location`]) is also fixed here. A `PerItem` row has
+/// a canonical URL, so that is read; otherwise it is built from `current` (the origin for a
+/// search) — the row's `path` is a path at the FS boundary, and for a connection file system or
+/// an archive reading it with `from_string` drops the scheme (#2434).
 pub(crate) fn build_targets(
     items: Vec<FileItem>,
     mode: DescentMode,
@@ -302,7 +321,7 @@ pub(crate) fn build_targets(
                 Ok(fs) => Some((fs, location.fs_boundary_path())),
                 Err(e) => {
                     log::warn!(
-                        "一覧エクスポート: 項目 {} の FS を解決できない: {e}",
+                        "list export: cannot resolve the FS of item {}: {e}",
                         item.name
                     );
                     recursion = Recursion::Unresolvable;
@@ -343,7 +362,8 @@ mod tests {
         Arc::new(MockFileSystem::new(vec![]))
     }
 
-    /// 項目ごとに引く一覧で 1 件でも引けなければ、引けた行の手段も外して再帰を無効にする。
+    /// If even one cannot be looked up in a list that looks up per item, the means of the rows
+    /// that could be looked up is removed too and recursion is disabled.
     #[test]
     fn one_unresolvable_folder_disables_recursion_for_every_row() {
         let (targets, recursion) = build_targets(
@@ -364,11 +384,12 @@ mod tests {
         assert_eq!(recursion, Recursion::Unresolvable);
         assert!(
             targets.iter().all(|t| t.source.is_none()),
-            "引けた行だけ降りると一部のフォルダーが黙って中身抜きになる"
+            "descending only the rows that could be looked up silently empties some folders"
         );
     }
 
-    /// 項目ごとに引く一覧で全部引ければ、フォルダーにだけ手段が付く。ファイルは引かない。
+    /// If all can be looked up in a list that looks up per item, only folders get the means.
+    /// Files are not looked up.
     #[test]
     fn per_item_listing_resolves_only_folders() {
         let mut asked = Vec::new();
@@ -385,27 +406,31 @@ mod tests {
             },
         );
         assert_eq!(recursion, Recursion::Available);
-        assert_eq!(asked.len(), 1, "ファイルの FS は引かない: {asked:?}");
+        assert_eq!(
+            asked.len(),
+            1,
+            "the FS of a file is not looked up: {asked:?}"
+        );
         assert!(targets[0].source.is_some());
         assert!(targets[1].source.is_none());
     }
 
-    /// 検索結果では降りない（ヒットした配下の行と重複するため）。
+    /// Search results do not descend (they would duplicate the rows below that were hit).
     #[test]
     fn search_results_never_descend() {
         let (targets, recursion) = build_targets(
             vec![item(r"C:\dir", FileType::Directory)],
             DescentMode::Search,
             &local_current(),
-            |_| panic!("検索結果で FS を引いてはならない"),
+            |_| panic!("the FS must not be looked up for search results"),
         );
         assert_eq!(recursion, Recursion::SearchResults);
         assert!(targets[0].source.is_none());
     }
 
-    /// セクション見出しの一覧（`drives://`）は項目ごとに引く側へ入る。ペイン FS
-    /// （`SectionRootFileSystem`）は自分のルート以外を列挙しないので、そのまま降りると
-    /// 全行が「読めなかった」になる。
+    /// A list of section headings (`drives://`) goes to the side that looks up per item. The pane
+    /// FS (`SectionRootFileSystem`) does not list anything but its own root, so descending with it
+    /// as it is would make every row "could not be read".
     #[test]
     fn section_listing_resolves_per_item() {
         let drives = VirtualPath::from_string("drives://");
@@ -424,15 +449,16 @@ mod tests {
         VirtualPath::from_string("sftp://alice@host:22/home/alice")
     }
 
-    /// 通常の一覧（SFTP）: 行の `path` は境界パスだが、所在はカレントから組まれて Sftp になる
-    /// （`from_string` で読むと Physical に化けてスキームが落ちる、#2434）。
+    /// An ordinary list (SFTP): the row's `path` is a boundary path, but the location is built from
+    /// the current one and becomes Sftp (reading it with `from_string` would turn it into Physical
+    /// and drop the scheme, #2434).
     #[test]
     fn pane_fs_row_location_is_built_from_the_current_location() {
         let (targets, _) = build_targets(
             vec![item("/home/alice/dir", FileType::Directory)],
             DescentMode::PaneFs(mock_fs()),
             &sftp_current(),
-            |_| panic!("PaneFs では FS を引かない"),
+            |_| panic!("the FS is not looked up for PaneFs"),
         );
         assert_eq!(
             targets[0].location,
@@ -441,7 +467,7 @@ mod tests {
         assert!(matches!(targets[0].location, VirtualPath::Sftp { .. }));
     }
 
-    /// 検索結果（基点が SFTP）: 所在は基点から組まれる。
+    /// Search results (the origin is SFTP): the location is built from the origin.
     #[test]
     fn search_row_location_is_built_from_the_search_base() {
         let current = VirtualPath::Search {
@@ -452,7 +478,7 @@ mod tests {
             vec![item("/home/alice/dir/a.txt", FileType::File)],
             DescentMode::Search,
             &current,
-            |_| panic!("検索結果で FS を引いてはならない"),
+            |_| panic!("the FS must not be looked up for search results"),
         );
         assert_eq!(
             targets[0].location,
@@ -460,7 +486,8 @@ mod tests {
         );
     }
 
-    /// 項目ごとに引く一覧: 行の `path` は正規 URL なので、そのまま所在になる。
+    /// A list that looks up per item: the row's `path` is a canonical URL, so it becomes the
+    /// location as it is.
     #[test]
     fn per_item_row_location_is_the_row_url() {
         let url = "sftp://alice@host:22/home/alice/dir";
@@ -474,7 +501,8 @@ mod tests {
         assert!(matches!(targets[0].location, VirtualPath::Sftp { .. }));
     }
 
-    /// 完了の知らせ: 成功は info、読めない枝があれば warning、失敗・キャンセルは出さない。
+    /// The completion notice: success is info, a warning if there were branches that could not be
+    /// read, and nothing is shown for a failure or a cancellation.
     #[test]
     fn completion_toast_reflects_the_outcome() {
         use crate::presentation::components::toast_notification::ToastKind;
@@ -483,12 +511,13 @@ mod tests {
             outcome: Arc::new(Mutex::new(ExportOutcome { rows, unreadable })),
             dest: PathBuf::from(r"C:\out\list.csv"),
         };
-        let ok = completion_toast(&pending(3, 0), &Ok(())).expect("成功は知らせる");
+        let ok = completion_toast(&pending(3, 0), &Ok(())).expect("success is reported");
         assert!(matches!(ok.kind, ToastKind::Info));
-        let partial = completion_toast(&pending(3, 2), &Ok(())).expect("部分成功も知らせる");
+        let partial =
+            completion_toast(&pending(3, 2), &Ok(())).expect("partial success is reported");
         assert!(
             matches!(partial.kind, ToastKind::Warning),
-            "読めなかったフォルダーがあるのに成功と言ってはならない"
+            "it must not be called a success when there were folders that could not be read"
         );
         assert!(completion_toast(&pending(3, 0), &Err(AppError::OperationCancelled)).is_none());
     }

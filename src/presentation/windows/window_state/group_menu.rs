@@ -1,21 +1,24 @@
-//! グループ表示の基準を選ぶポップアップ（#2570）。
+//! A popup for choosing the criterion of the group display (#2570).
 //!
-//! 表示メニューの「グループ化」（`IDM_VIEW_GROUP_MENU`）とコマンドパレットの `group-menu` から開く。
-//! 「グループ化しない」・名前・種類・更新日時・作成日時・サイズ・メタデータ 6 件（撮影日時・画像サイズ・
-//! タイトル・アーティスト・アルバム・ページ数）の 12 項目を、今の基準にチェックを付けて並べる。
-//! 12 項目をメニューバーへ平置きすると表示メニューが伸びてアクセスキーも尽きるので、並べ替え
-//! （`sort_menu`）と同じく選ぶと開くポップアップへ載せてある。
+//! Opened from "Group By" in the View menu (`IDM_VIEW_GROUP_MENU`) and from `group-menu` in the
+//! command palette. It lines up the 12 items — "No Grouping", name, type, modified time, created
+//! time, size, and the 6 metadata items (date taken, image dimensions, title, artist, album, page
+//! count) — with a check on the current criterion. Laying the 12 items flat on the menu bar would
+//! stretch the View menu and use up the access keys, so, like sorting (`sort_menu`), they are put
+//! in a popup that opens on choosing.
 //!
-//! # 選んだ項目は既存のディスパッチへ合流する
+//! # The chosen item merges into the existing dispatch
 //!
-//! ここではグループ化を適用しない。選ばれたコマンド id は [`popup_host::forward_as_command`] で
-//! `WM_COMMAND` として投函し、メニュー・パレット・`[keybindings]` と同じ `command_handler/view.rs` の
-//! `IDM_VIEW_GROUP_*` の腕（→ `ViewSettingsController::set_group_role`）へ流す。
+//! Grouping is not applied here. The chosen command id is posted as `WM_COMMAND` through
+//! [`popup_host::forward_as_command`] and flows into the `IDM_VIEW_GROUP_*` arm of
+//! `command_handler/view.rs` (→ `ViewSettingsController::set_group_role`), the same as the menu,
+//! the palette and `[keybindings]`.
 //!
-//! # 借用の区間割り（#1725）
+//! # Division of the borrow into sections (#1725)
 //!
-//! `sort_menu` と同じ。開くのは `AppMessage::ShowPopupMenu` の投函先で、メニューの組み立ては開く前の
-//! 区間で現在の基準を値で読んで行い、閉じた後の区間は投函だけをする。
+//! The same as `sort_menu`. It is opened by the posting target of `AppMessage::ShowPopupMenu`; the
+//! menu is assembled in the before-opening section by reading the current criterion by value, and
+//! the after-closing section only posts.
 
 use super::popup_host::{self, PopupRequest};
 use super::{ViewSettingsController, WindowState};
@@ -26,23 +29,24 @@ use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use windows::Win32::Foundation::HWND;
 
-/// ポップアップの 1 行。
+/// One row of the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
-    /// 選べる項目。
+    /// A selectable item.
     Item {
-        /// 投函するコマンド id（`IDM_VIEW_GROUP_*`）。
+        /// The command id to post (`IDM_VIEW_GROUP_*`).
         id: usize,
-        /// ラベルの i18n キー（コマンドレジストリの `name_key`）。
+        /// The i18n key of the label (the command registry's `name_key`).
         label_key: &'static str,
-        /// 今の基準がこの項目か。
+        /// Whether the current criterion is this item.
         checked: bool,
     },
-    /// 区切り線。
+    /// A separator line.
     Separator,
 }
 
-/// 並びの順（解除 → 区切り → ファイル属性の 5 基準 → 区切り → メタデータ 6 件）。区切りは `None`。
+/// The layout order (clear → separator → the 5 file-attribute criteria → separator → the 6
+/// metadata items). A separator is `None`.
 const LAYOUT: [Option<usize>; 14] = [
     Some(menu::IDM_VIEW_GROUP_NONE),
     None,
@@ -60,10 +64,12 @@ const LAYOUT: [Option<usize>; 14] = [
     Some(menu::IDM_VIEW_GROUP_PAGES),
 ];
 
-/// 今の基準（`None` はグループ化なし／ビュー未初期化）からポップアップの行を組む。
+/// Builds the popup's rows from the current criterion (`None` is no grouping / an uninitialized
+/// view).
 ///
-/// チェックは、メニュー / パレットの表示と食い違わないよう、コマンドレジストリの `checked`
-/// 述語をそのまま呼んで決める（比較規則を 2 か所に持たない）。
+/// The checks are decided by calling the command registry's `checked` predicate as it is, so that
+/// they do not disagree with the menu / palette display (the comparison rule is not held in two
+/// places).
 fn entries(group_role: Option<SortRole>) -> Vec<Entry> {
     let ctx = CommandContext {
         group_role,
@@ -85,7 +91,7 @@ fn entries(group_role: Option<SortRole>) -> Vec<Entry> {
         .collect()
 }
 
-/// `rows` を `builder` へ積む。番号は区切りを除いた通し番号。
+/// Adds `rows` to `builder`. The numbers are running numbers excluding separators.
 fn append_entries(mut builder: MenuBuilder, rows: Vec<Entry>) -> MenuBuilder {
     let mut number = 0;
     for entry in rows {
@@ -105,12 +111,12 @@ fn append_entries(mut builder: MenuBuilder, rows: Vec<Entry>) -> MenuBuilder {
     builder
 }
 
-/// グループ化のポップアップを開く。選ばれた項目は `WM_COMMAND` として投函する。
+/// Opens the grouping popup. The chosen item is posted as `WM_COMMAND`.
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND) {
     unsafe {
         popup_host::with_state(
@@ -119,7 +125,7 @@ pub unsafe fn open(window: HWND) {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let group_role = ViewSettingsController::current_group_role(state);
                 let Some(builder) = build_menu(state, group_role) else {
-                    log::warn!("グループ化のポップアップを作れなかった");
+                    log::warn!("could not build the grouping popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor))
@@ -160,10 +166,12 @@ mod tests {
             .collect()
     }
 
-    /// 現在の基準の項目だけにチェックが付き、`None` なら「グループ化しない」だけに付く。
+    /// Only the item of the current criterion gets a check, and with `None` only "No Grouping"
+    /// does.
     ///
-    /// 落ちる条件: 述語を通さず別の比較で決めた（メニュー / パレットと食い違う）／`None` を
-    /// 「基準なし＝どれも付かない」と扱った。
+    /// Fails when: it was decided by a separate comparison without going through the predicate
+    /// (disagreeing with the menu / palette) / `None` was treated as "no criterion = none gets a
+    /// check".
     #[test]
     fn entries_check_the_current_group_role() {
         assert_eq!(
@@ -177,8 +185,9 @@ mod tests {
         assert_eq!(checked_ids(None), vec![menu::IDM_VIEW_GROUP_NONE]);
     }
 
-    /// ロール → グループ化コマンド id。**`match` が網羅なので、`SortRole` やメタデータの
-    /// フィールドを足すとここがコンパイルエラーになる**（ポップアップへの載せ忘れ防止）。
+    /// Role → grouping command id. **The `match` is exhaustive, so adding a `SortRole` or a
+    /// metadata field makes this a compile error** (to prevent forgetting to put it in the
+    /// popup).
     fn group_command_for(role: SortRole) -> usize {
         match role {
             SortRole::Name => menu::IDM_VIEW_GROUP_NAME,
@@ -195,10 +204,10 @@ mod tests {
         }
     }
 
-    /// 全 `SortRole`（メタデータ 6 件を含む）と「グループ化しない」が、ポップアップにちょうど
-    /// 1 回ずつ載っていること。
+    /// Every `SortRole` (the 6 metadata items included) and "No Grouping" must be in the popup
+    /// exactly once each.
     ///
-    /// 落ちる条件: ロールを足したのに `LAYOUT` へ載せ忘れた／同じ項目を二重に載せた。
+    /// Fails when: a role was added but forgotten in `LAYOUT` / the same item was listed twice.
     #[test]
     fn every_sort_role_has_an_entry_in_the_group_popup() {
         let listed: Vec<usize> = items(&entries(None))
@@ -219,13 +228,13 @@ mod tests {
             let id = group_command_for(role);
             assert!(
                 listed.contains(&id),
-                "{role:?} がグループ化のポップアップに無い"
+                "{role:?} is not in the grouping popup"
             );
             expected.push(id);
         }
         let mut sorted_listed = listed.clone();
         sorted_listed.sort_unstable();
         expected.sort_unstable();
-        assert_eq!(sorted_listed, expected, "各項目がちょうど 1 回ずつ並ぶ");
+        assert_eq!(sorted_listed, expected, "each item is listed exactly once");
     }
 }
