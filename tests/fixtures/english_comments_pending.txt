@@ -6,56 +6,6 @@
 # file, which goes under the same unit. See docs/dev/development/english_policy.md sections 5 and 6.3.
 
 
-## D4-10 #2868 src/presentation/itemviews
-src/presentation/itemviews.rs
-src/presentation/itemviews/clipboard.rs
-src/presentation/itemviews/clipboard/file_group.rs
-src/presentation/itemviews/clipboard/history.rs
-src/presentation/itemviews/clipboard/path_text.rs
-src/presentation/itemviews/columns.rs
-src/presentation/itemviews/controller.rs
-src/presentation/itemviews/drag_source.rs
-src/presentation/itemviews/drop_description.rs
-src/presentation/itemviews/external_drop_target.rs
-src/presentation/itemviews/file_colors.rs
-src/presentation/itemviews/item_list_view.rs
-src/presentation/itemviews/item_list_view/accessible.rs
-src/presentation/itemviews/item_list_view/auto_hide.rs
-src/presentation/itemviews/item_list_view/autofit.rs
-src/presentation/itemviews/item_list_view/dnd.rs
-src/presentation/itemviews/item_list_view/gesture.rs
-src/presentation/itemviews/item_list_view/group_focus.rs
-src/presentation/itemviews/item_list_view/inline_edit.rs
-src/presentation/itemviews/item_list_view/input.rs
-src/presentation/itemviews/item_list_view/label_layout.rs
-src/presentation/itemviews/item_list_view/node_ops.rs
-src/presentation/itemviews/item_list_view/placeholder.rs
-src/presentation/itemviews/item_list_view/ports.rs
-src/presentation/itemviews/item_list_view/renderer.rs
-src/presentation/itemviews/item_list_view/rubber_band.rs
-src/presentation/itemviews/item_list_view/scroll_markers.rs
-src/presentation/itemviews/item_list_view/search_highlight.rs
-src/presentation/itemviews/item_list_view/selection_ops.rs
-src/presentation/itemviews/item_list_view/uia.rs
-src/presentation/itemviews/item_list_view/uia/cell.rs
-src/presentation/itemviews/item_list_view/uia/group.rs
-src/presentation/itemviews/item_list_view/uia/header.rs
-src/presentation/itemviews/item_list_view/uia/model.rs
-src/presentation/itemviews/item_list_view/uia/root.rs
-src/presentation/itemviews/item_list_view/uia/row.rs
-src/presentation/itemviews/item_list_view/view_ops.rs
-src/presentation/itemviews/layouter.rs
-src/presentation/itemviews/layouter/grid_groups.rs
-src/presentation/itemviews/overlay_badges.rs
-src/presentation/itemviews/selection_manager.rs
-src/presentation/itemviews/shell_binding.rs
-src/presentation/itemviews/shell_context_menu.rs
-src/presentation/itemviews/tag_badges.rs
-src/presentation/itemviews/thumbnail_cache.rs
-src/presentation/itemviews/virtual_data_object.rs
-src/presentation/itemviews/virtual_data_object/collect.rs
-src/presentation/itemviews/virtual_data_object/collect_reparse_tests.rs
-
 ## D4-11 #2869 src/presentation/components
 src/presentation/components/address_bar.rs
 src/presentation/components/breadcrumb_bar.rs
