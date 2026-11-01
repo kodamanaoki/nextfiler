@@ -300,7 +300,7 @@ impl NavigationController {
 
     /// Toggles the continuous path sync (#1432).
     ///
-    /// Turning it on records the locations of both panes at that moment as the base point
+    /// Turning it on records the locations of both panes at that moment as the reference point
     /// ([`NavSyncBase`]). The following itself (the navigation of the opposite pane on listing
     /// completion) is not done here. In single-pane display there is no counterpart, so it is not
     /// turned on and a warning toast is shown. **Turning it off is allowed regardless of the
@@ -361,7 +361,7 @@ impl NavigationController {
     /// submitted (`Tab::nav_sync_job`) is not made an origin — if the completion of the followed
     /// side were made an origin, a late-arriving completion would pull the original pane back
     /// when moves are stacked quickly. On the completion of an inter-pane command, the actual
-    /// locations of both panes become the new base point instead.
+    /// locations of both panes become the new reference point instead.
     ///
     /// A system-originated set-aside (the ancestor of a vanished folder, home on FS invalidation,
     /// etc.) also arrives as a Push and becomes an origin of following. This is because the
@@ -483,8 +483,8 @@ impl NavigationController {
         }
     }
 
-    /// Re-takes the base point of the continuous path sync (#1432) from the **current locations**
-    /// of both panes. Does nothing when it is off.
+    /// Re-takes the reference point of the continuous path sync (#1432) from the **current
+    /// locations** of both panes. Does nothing when it is off.
     ///
     /// Sync, swap, and "Open in the other pane" are operations where the user explicitly rebuilds
     /// the correspondence between the two panes, so their result becomes the base from then on
@@ -586,7 +586,7 @@ impl NavigationController {
 
     /// The navigation of an inter-pane command (sync, swap, open in the other pane). While the
     /// continuous path sync (#1432) is on, its completion is not made an origin of following, and
-    /// a mark is set so that the base point is re-taken on completion.
+    /// a mark is set so that the reference point is re-taken on completion.
     fn navigate_pane_marked(
         state: &mut WindowState,
         window: HWND,
@@ -3452,8 +3452,8 @@ mod tests {
     }
 
     /// The following of the continuous path sync (#1432): `follow_nav_sync`, called by the merge
-    /// point of completion (`handle_list_dir_complete`), and the re-taking of the base point by
-    /// inter-pane commands.
+    /// point of completion (`handle_list_dir_complete`), and the re-taking of the reference point
+    /// by inter-pane commands.
     mod nav_sync_follow {
         use super::*;
         use crate::application::nav_sync::NavSyncBase;
@@ -3700,7 +3700,7 @@ mod tests {
             assert_eq!(
                 base_pair(&state),
                 (p("C:\\a"), p("C:\\b")),
-                "the sync and the base point should be kept even if following is impossible"
+                "the sync and the reference point should be kept even if following is impossible"
             );
             assert_eq!(
                 state.ui.pane_manager.panes[1].get_current_path(),

@@ -193,4 +193,13 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 反対ペイン / 逆ペイン | opposite pane | | The pane that is not the active one in a dual-pane view. UI labels say *other pane* (*Move Tab to Other Pane*). |
 | 預ける | deposit | `ArchivePassword` | Handing the key of an encrypted archive to the custodian for the rest of the session. |
 | 基準点 | reference point | | In navigation sync, the pair of locations that later moves are replayed relative to. |
-| 逃がす | divert | | Opening a navigation in another tab because the current tab is locked. |
+| 逃がす / 迂回 | divert / diversion | `PreparedDispatch` | Opening a navigation in another tab because the current tab is locked. |
+| 現在地 | current location | `navigator.get_current_path()` | The folder (or pseudo place) a pane's active tab is showing. |
+| 追随 / 追従 | following / follow | `sync_tree_with_current_path` | One view tracking another without being asked: the tree selecting the current location, a tab picking up a reconnected user. Not *tag following*, which moves tag assignments. |
+| 実階層 | real hierarchy | | The tree's ordinary drive → folder nodes, as opposed to the same folder appearing under a section (Pinned, Synced Folders). |
+| セクション見出し | section heading | `drives://`, `cloud://`, `pinned://` | A top-level tree node that groups other nodes and is not itself a folder. |
+| 預かり | custody | `ArchivePassword` | The keys the custodian currently holds. |
+| 区間 | stage | | One of the phases of the window-state borrow around a modal dialog: before opening, during the modal loop (no borrow), after closing. |
+| 後続 | follower | | A request queued behind the one currently prompting for the same archive key. |
+| 武装 | arming / arm | `arm_pinned_drag` | Readying a drag of a pinned item so that a drop inside the section reorders instead of moving the real folder. |
+| 天井 | ceiling | `is_archive_root` | The top of a file system's own jurisdiction, such as an archive root: above it is another file system, so a walk up for an existing ancestor stops there. |

@@ -150,7 +150,7 @@ impl TreeController {
     }
 
     /// Opens the tree until the current folder is visible (#1752. The "Expand to Current Folder"
-    /// item of the blank-area menu and the `tree-reveal-current` command).
+    /// item of the margin menu and the `tree-reveal-current` command).
     ///
     /// The only difference from [`Self::sync_tree_with_current_path`] is that it **expands the
     /// section headings**. The following side does not touch the sections so that "navigation does
@@ -834,7 +834,7 @@ impl TreeController {
         }
     }
 
-    /// Collapses all nodes of the tree (#1752. The "Collapse All" item of the blank-area menu and
+    /// Collapses all nodes of the tree (#1752. The "Collapse All" item of the margin menu and
     /// the `tree-collapse-all` command).
     ///
     /// It **calls the cleanup after collapsing by itself** (stopping the watching and the role
@@ -855,7 +855,7 @@ impl TreeController {
     }
 
     /// Collapses the branches **other than** the one leading to the current folder (#1468. The
-    /// "Collapse All But Current Folder" item of the blank-area menu and the `tree-collapse-others`
+    /// "Collapse All But Current Folder" item of the margin menu and the `tree-collapse-others`
     /// command).
     ///
     /// In substance it is "collapse everything, then reopen down to the current location" — the

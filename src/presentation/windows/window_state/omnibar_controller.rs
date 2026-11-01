@@ -27,7 +27,7 @@
 //! - `Escape` calls the various `deactivate*` (back to breadcrumb mode).
 //!
 //! During filter / command / search mode the background refresh of the current path is suppressed,
-//! so that the matching term is not overwritten (the
+//! so that the matching word is not overwritten (the
 //! [`OmnibarMode::allows_path_refresh`] guard of
 //! [`refresh_address_drive_bar`](super::StatusUiController::refresh_address_drive_bar); a
 //! recurrence prevention of the same kind as [#531]).
@@ -610,7 +610,7 @@ impl OmnibarController {
     ///
     /// If `/` is pressed after moving to another pane while still in filter mode, it **rebinds** —
     /// clears the filter on the origin side, then re-enters with an empty input with the current
-    /// active pane as the origin (#2216). Carrying over the opposite side's matching term would
+    /// active pane as the origin (#2216). Carrying over the opposite side's matching word would
     /// make keystrokes keep filtering the opposite side's list.
     pub fn activate(state: &mut WindowState, window: HWND) {
         // When coming directly from another mode, do not skip the previous mode's cleanup (the same
@@ -646,7 +646,7 @@ impl OmnibarController {
         ab.select_all();
     }
 
-    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching term to the
+    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching word to the
     /// **origin's list** and updates the status bar. An empty string clears it (shows all items).
     pub fn on_query_changed(state: &mut WindowState) {
         let query = state
@@ -680,7 +680,7 @@ impl OmnibarController {
     /// the filter input field and applies it on the spot.
     ///
     /// Enters filter mode if not already in it (`activate` dismisses the other input modes). If
-    /// there is already an entered matching term, it **appends to the end, separated by a
+    /// there is already an entered matching word, it **appends to the end, separated by a
     /// space** — the search token grammar is AND over whitespace-separated terms, so adding
     /// "this month" to `*.jpg` gives "jpg files of this month". The meaning when the same key is
     /// repeated (last wins / `attr:` is AND) is decided by the grammar side
@@ -690,7 +690,7 @@ impl OmnibarController {
     /// focus, so as it stands a single character typed next would erase the appended part along
     /// with the rest.
     pub fn append_filter_token(state: &mut WindowState, window: HWND, token: &str) {
-        // Filter itself is not dismissed (appending to the entered matching term is this
+        // Filter itself is not dismissed (appending to the entered matching word is this
         // function's job).
         Self::activate(state, window);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
@@ -708,12 +708,12 @@ impl OmnibarController {
         Self::on_query_changed(state);
     }
 
-    /// **Replaces** the input field with the matching term of a saved filter (#1451).
+    /// **Replaces** the input field with the matching word of a saved filter (#1451).
     ///
     /// Unlike [`append_filter_token`](Self::append_filter_token), it replaces rather than appends,
     /// because the name of a saved filter refers to the **whole** condition. Simply appending to
-    /// the matching term that remains would make the chosen name (e.g. `大きい画像`) disagree with
-    /// the condition actually in effect (the original matching term AND the saved condition).
+    /// the matching word that remains would make the chosen name (e.g. `大きい画像`) disagree with
+    /// the condition actually in effect (the original matching word AND the saved condition).
     pub fn replace_filter_query(state: &mut WindowState, window: HWND, query: &str) {
         // Filter itself is not dismissed (the same as `append_filter_token`).
         Self::activate(state, window);
@@ -739,7 +739,7 @@ impl OmnibarController {
     /// focus to the list as part of clearing would take it away from where the user pressed.
     ///
     /// The decision is made not by the Omnibar's mode but by **whether the model is hiding rows**
-    /// (`filter_active`). Merely pressing `/` (an empty matching term) leaves the mode at `Filter`,
+    /// (`filter_active`). Merely pressing `/` (an empty matching word) leaves the mode at `Filter`,
     /// so deciding by mode would swallow one "Up" with nothing changing on screen.
     ///
     /// The filter is applied only to the origin's list, so when "Up" is pressed on the opposite
@@ -772,7 +772,7 @@ impl OmnibarController {
         true
     }
 
-    /// Sets the current matching term as the origin tab's held filter (#1347,
+    /// Sets the current matching word as the origin tab's held filter (#1347,
     /// [`Tab::held_filter`](super::tab::Tab::held_filter)) and returns only the mode to the
     /// breadcrumb without clearing the filter (`Shift+Enter`).
     ///
@@ -849,10 +849,10 @@ impl OmnibarController {
     /// Sets / releases the held filter (#1347) (the command `toggle-held-filter`).
     ///
     /// The order of the decision is "typing → held → anything else". In Filter mode with the origin
-    /// being the active displayed tab, **moves the current matching term into the hold**
+    /// being the active displayed tab, **moves the current matching word into the hold**
     /// regardless of whether there is a hold (clears it if empty) — if, while retyping over the
     /// held term, it looked only at the hold and released it, the list would return to all items
-    /// with the matching term still in the input field. If not typing but held, release. If
+    /// with the matching word still in the input field. If not typing but held, release. If
     /// neither, enter filter mode (the same as `/`; then hold with `Shift+Enter`).
     pub fn toggle_held_filter(state: &mut WindowState, window: HWND) {
         if Self::is_active(state) && Self::origin_is_displayed(state) {
@@ -874,7 +874,7 @@ impl OmnibarController {
         pane.active_tab().held_filter.as_deref()
     }
 
-    /// Extracts the matching term of the held filter (#1347) as a mask that also applies to copy /
+    /// Extracts the matching word of the held filter (#1347) as a mask that also applies to copy /
     /// move with folders selected and to the under-folder computation of folder sizes (#2229).
     ///
     /// Returns `Some` only when the setting `[filter] held_scopes_operations` (off by default) is
@@ -1163,7 +1163,7 @@ impl OmnibarController {
 
     /// Enters tree filter mode. Empties the Omnibar, shows the cue banner and focuses it. If it is
     /// already in tree filter mode, it only returns the focus to the input field and selects all
-    /// (the matching term is kept).
+    /// (the matching word is kept).
     ///
     /// Unlike Filter, it does not record an origin ([`OmnibarOrigin`]) — the target is the one
     /// shared tree in the window and is not bound to a list's pane or tab
@@ -1188,7 +1188,7 @@ impl OmnibarController {
         ab.select_all();
     }
 
-    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching term to the tree
+    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching word to the tree
     /// and updates icon resolution and the status bar. Whitespace only clears it (shows all
     /// nodes).
     pub fn on_tree_query_changed(state: &mut WindowState) {
@@ -1211,7 +1211,7 @@ impl OmnibarController {
     }
 
     /// Call after the model has been rebuilt by the tree's root rebuild (`rebuild_tree_roots`);
-    /// if a tree filter is active, re-applies the input field's matching term to the new model.
+    /// if a tree filter is active, re-applies the input field's matching word to the new model.
     /// Does nothing if the mode differs.
     pub fn reapply_tree_filter(state: &mut WindowState) {
         if Self::is_tree_filter_active(state) {
@@ -1300,7 +1300,7 @@ impl OmnibarController {
     }
 
     /// Call when the input changes in command mode (`CBN_EDITCHANGE`). Fuzzy-filters by the
-    /// matching term and updates the candidate dropdown.
+    /// matching word and updates the candidate dropdown.
     pub fn on_command_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -2363,7 +2363,7 @@ impl OmnibarController {
     /// Call right after the model of the displayed tab of the pane `pane_index` has been rebuilt
     /// (#644). While in filter / search / mark mode, if the rebuild is "a refresh of the same
     /// directory of the origin's list (file operation completion, file watching)", it keeps the
-    /// input (for Filter, re-applying the matching term to the new model; for search, the search
+    /// input (for Filter, re-applying the matching word to the new model; for search, the search
     /// term being typed; for mark, the pattern being typed), and if it is "navigation of the
     /// origin's list to a different directory", it dismisses the mode (the transient nature of
     /// #642).
@@ -2371,19 +2371,19 @@ impl OmnibarController {
     /// The decision is made against the **origin** ([`OmnibarOrigin`]; #2216). If decided against
     /// the active pane, when the opposite pane is re-listed after moving there during the mode, a
     /// different directory would dismiss the mode and leave the origin side's filter stranded, and
-    /// the same directory would re-apply the origin's matching term to the opposite pane's new
+    /// the same directory would re-apply the origin's matching word to the opposite pane's new
     /// model. Concretely:
     ///
     /// - The origin's tab no longer exists (the tab or pane was closed) → dismiss.
     /// - The pane rebuilt is not the origin's → do nothing (the origin's list has not changed).
     /// - It is the origin's pane but the displayed tab is not the origin's tab (the tab was
-    ///   switched) → dismiss. Even if the same folder is open, the matching term is not carried
+    ///   switched) → dismiss. Even if the same folder is open, the matching word is not carried
     ///   over to another tab's new model.
     /// - The origin's tab with a different directory → dismiss. The same directory → keep (Filter
     ///   re-applies).
     ///
     /// When it does not dismiss, refresh's path-overwrite guard keeps working as before (the
-    /// address bar keeps the matching term, and when the origin side moves to another place the
+    /// address bar keeps the matching word, and when the origin side moves to another place the
     /// mode is dismissed and it returns to the current path).
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND, pane_index: usize) {
         // The held filter (#1347) works independently of the Omnibar's mode — before the decision
@@ -2414,7 +2414,7 @@ impl OmnibarController {
         // focus is not taken from there.
         let focus_list = pane_index == state.ui.pane_manager.active_pane_index();
         match (mode, keep) {
-            // Same directory: re-apply the matching term to the new model, which was rebuilt
+            // Same directory: re-apply the matching word to the new model, which was rebuilt
             // unfiltered.
             (OmnibarMode::Filter, true) => Self::on_query_changed(state),
             (OmnibarMode::Search, true) | (OmnibarMode::Mark, true) => {}
@@ -2763,7 +2763,7 @@ mod tests {
         );
     }
 
-    /// If there is an already entered matching term, **append to the end, separated by a space**
+    /// If there is an already entered matching word, **append to the end, separated by a space**
     /// (they combine with AND).
     #[test]
     fn append_filter_token_appends_with_a_space() {
@@ -2804,7 +2804,7 @@ mod tests {
         assert_eq!(
             ab.path(),
             "size:>=1MB",
-            "the matching term that was there does not remain"
+            "the matching word that was there does not remain"
         );
         let end = "size:>=1MB".encode_utf16().count();
         assert_eq!(
@@ -3108,7 +3108,7 @@ mod tests {
 
         assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
         assert!(ab.dropdown_open(), "the candidate dropdown should be open");
-        assert_eq!(ab.path(), "", "the matching term starts empty");
+        assert_eq!(ab.path(), "", "the matching word starts empty");
         let items = ab.items();
         assert_eq!(items.len(), 2, "the displayed tab is not listed: {items:?}");
         assert_eq!(
@@ -3324,7 +3324,7 @@ mod tests {
         }
     }
 
-    /// Enters filter mode in the active pane (0) and applies the matching term `a`.
+    /// Enters filter mode in the active pane (0) and applies the matching word `a`.
     fn begin_filter(state: &mut WindowState, ab: &MockAddressBar) {
         OmnibarController::activate(state, HWND::default());
         ab.set_path("a");
@@ -3382,7 +3382,7 @@ mod tests {
     }
 
     /// A rebuild of a pane that is not the origin is unrelated to the mode — whether a different
-    /// folder or the same folder, the mode is not dismissed and the matching term is not sent to
+    /// folder or the same folder, the mode is not dismissed and the matching word is not sent to
     /// either list (symptom 2 of the Issue).
     #[test]
     fn a_rebuild_of_the_other_pane_leaves_the_mode_alone() {
@@ -3405,7 +3405,7 @@ mod tests {
             calls[1].lock().unwrap()
         );
 
-        // Even if the same folder is open, the matching term is not re-applied to the opposite
+        // Even if the same folder is open, the matching word is not re-applied to the opposite
         // side's new model.
         state.ui.pane_manager.panes[1]
             .active_tab_mut()
@@ -3415,13 +3415,13 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
         assert!(
             !received(&calls[1], FILTER_A),
-            "the matching term must not flow to the opposite side: {:?}",
+            "the matching word must not flow to the opposite side: {:?}",
             calls[1].lock().unwrap()
         );
     }
 
     /// If the origin pane is re-listed with the same folder while it is in the background
-    /// (watching, `F5`), the matching term is re-applied to the origin's new model.
+    /// (watching, `F5`), the matching word is re-applied to the origin's new model.
     #[test]
     fn a_same_folder_rebuild_of_the_origin_pane_reapplies_the_query_while_inactive() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3438,10 +3438,10 @@ mod tests {
             calls[0].lock().unwrap()
         );
         // It is fine for the status bar update to read the active side's (1) count. Only the
-        // matching term must not flow.
+        // matching word must not flow.
         assert!(
             !received(&calls[1], FILTER_A),
-            "the matching term must not flow to pane 1, which is merely active: {:?}",
+            "the matching word must not flow to pane 1, which is merely active: {:?}",
             calls[1].lock().unwrap()
         );
     }
@@ -3466,7 +3466,7 @@ mod tests {
     }
 
     /// If the tab is switched in the origin pane, the mode is dismissed even if the same folder is
-    /// open — the matching term is not carried over to another tab's new model. The clear reaches
+    /// open — the matching word is not carried over to another tab's new model. The clear reaches
     /// the list of the origin's tab (the hidden side).
     #[test]
     fn switching_tabs_in_the_origin_pane_folds_the_filter_even_for_the_same_folder() {
@@ -3509,10 +3509,10 @@ mod tests {
         assert!(state.ui.ui_components.omnibar_origin.is_none());
         // The origin cannot be looked up, so the clear falls to the active side (the remaining
         // pane 0). It is a `set_filter(None)` on a list that has no filter, so harmless. We only
-        // check that the matching term does not flow.
+        // check that the matching word does not flow.
         assert!(
             !received(&calls[0], FILTER_A),
-            "the matching term must not flow to the remaining pane 0: {:?}",
+            "the matching word must not flow to the remaining pane 0: {:?}",
             calls[0].lock().unwrap()
         );
     }
@@ -4155,7 +4155,7 @@ mod tests {
     // ===== Held filter (#1347) =====
 
     /// When `Shift+Enter` (on the controller side, [`hold_current_query`]) moves the current
-    /// matching term into a hold, it is set on the tab, the filter is not cleared, and only the
+    /// matching word into a hold, it is set on the tab, the filter is not cleared, and only the
     /// mode is dismissed back to the breadcrumb.
     #[test]
     fn holding_pins_the_query_and_folds_without_unfiltering() {
@@ -4342,8 +4342,8 @@ mod tests {
     }
 
     /// A toggle while retyping over the held term is not a "release" but "hold again with the
-    /// current matching term". If it looked only at whether it is held and released, the list
-    /// would return to all items with the matching term still in the input field.
+    /// current matching word". If it looked only at whether it is held and released, the list
+    /// would return to all items with the matching word still in the input field.
     #[test]
     fn toggling_while_retyping_over_a_held_filter_reholds_the_new_query() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4547,7 +4547,7 @@ mod tests {
             .is_some_and(|lv| lv.filter_active())
     }
 
-    /// Enters the tree filter with the focus on the tree and types the matching term `a`.
+    /// Enters the tree filter with the focus on the tree and types the matching word `a`.
     fn begin_tree_filter(state: &mut WindowState, ab: &MockAddressBar) {
         OmnibarController::activate_tree_filter(state, HWND::default());
         ab.set_path("a");
@@ -4575,7 +4575,7 @@ mod tests {
 
         assert!(
             tree_filtered(&state),
-            "the tree is filtered by the matching term"
+            "the tree is filtered by the matching word"
         );
         assert!(!list_filtered(&state), "the list is not filtered");
         for calls in &list_calls {
@@ -4585,7 +4585,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|c| c.starts_with("set_filter")),
-                "the matching term must not flow to the list: {:?}",
+                "the matching word must not flow to the list: {:?}",
                 calls.lock().unwrap()
             );
         }
@@ -4812,7 +4812,7 @@ mod tests {
         );
     }
 
-    /// `/` again on a tree that is already in TreeFilter: the input field's matching term is kept,
+    /// `/` again on a tree that is already in TreeFilter: the input field's matching word is kept,
     /// and the filter is maintained too.
     #[test]
     fn slash_again_in_tree_filter_keeps_the_query() {
@@ -4860,7 +4860,7 @@ mod tests {
     }
 
     /// Even if the model is rebuilt by a root rebuild and loses the filter, `reapply_tree_filter`
-    /// applies it again with the input field's matching term. It does nothing unless a tree filter
+    /// applies it again with the input field's matching word. It does nothing unless a tree filter
     /// is active.
     #[test]
     fn reapply_tree_filter_restores_the_query_after_roots_rebuild() {
