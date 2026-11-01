@@ -1,19 +1,24 @@
-//! チェックサムファイルの作成と一括検証（#1391）のコマンド本体。
+//! The command bodies for creating checksum files and verifying them in bulk (#1391).
 //!
-//! 流れ（作成）:
+//! Flow (create):
 //!
-//! 1. [`start_create`](ChecksumController::start_create) — 押した時点の対象（選択ファイル）と
-//!    書き出し先を確定し、[`ModalDialogKind::ChecksumCreate`] を投函する。
-//! 2. [`open_create`](ChecksumController::open_create)（配送先）— オプションダイアログ → 投入。
-//! 3. [`on_create_complete`](ChecksumController::on_create_complete) — 作った件数をトーストに出す。
+//! 1. [`start_create`](ChecksumController::start_create) — fixes the target at the moment of the
+//!    press (the selected files) and the output destination, and posts
+//!    [`ModalDialogKind::ChecksumCreate`].
+//! 2. [`open_create`](ChecksumController::open_create) (the delivery target) — the options dialog
+//!    → submit the job.
+//! 3. [`on_create_complete`](ChecksumController::on_create_complete) — shows the number of files
+//!    created in a toast.
 //!
-//! 流れ（検証）: [`start_verify`](ChecksumController::start_verify) がジョブを投げ、完了通知で
-//! [`on_verify_complete`](ChecksumController::on_verify_complete) が結果ダイアログを投函する
-//! （ファイルの検証 #643 と同じ「投げて戻る → 完了で続き」）。
+//! Flow (verify): [`start_verify`](ChecksumController::start_verify) submits the job, and on the
+//! completion notification [`on_verify_complete`](ChecksumController::on_verify_complete) posts the
+//! result dialog (the same "submit and return → continue on completion" as file verification
+//! #643).
 //!
-//! 書式・解析は [`checksum_file`](crate::application::checksum_file)、計算・書き出し・名前の
-//! 解決はジョブ（`CreateChecksumJob` / `VerifyChecksumJob`）が持つ。ここは「何を対象にするか」
-//! 「どの場所なら受け付けるか」「ダイアログをどう挟むか」だけを担う。
+//! The format and parsing live in [`checksum_file`](crate::application::checksum_file); the
+//! computation, the writing and the name resolution belong to the jobs (`CreateChecksumJob` /
+//! `VerifyChecksumJob`). This module is only responsible for "what is the target", "in which
+//! locations is the command accepted" and "how the dialogs are interposed".
 
 use super::{FileOperationController, FileVerifyController, OpLabel, WindowState, popup_host};
 use crate::application::checksum_file::{ChecksumCreateOutcome, ChecksumVerifyOutcome};
@@ -35,25 +40,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 押した時点で確定した作成の材料（[`ModalDialogKind::ChecksumCreate`] が運ぶ）。
+/// The material of a create, fixed at the moment of the press (carried by
+/// [`ModalDialogKind::ChecksumCreate`]).
 ///
-/// **対象と書き出し先はここで確定させて値で運ぶ**（一覧エクスポート #1366 と同じ作法）。
-/// 配送までに列挙の完了が挟まって選択が揺れても、計算するのは押したときのファイル。
+/// **The target and the output destination are fixed here and carried by value** (the same
+/// practice as the list export #1366). Even if an enumeration completes before the delivery and
+/// the selection shifts, what is computed is the files at the moment of the press.
 pub struct ChecksumCreateModal {
     pub dialog: ChecksumCreateRequest,
     pub items: Vec<HashTarget>,
     pub fs: Arc<dyn FileSystem>,
-    /// 書き出し先（ペインの現在地の FS 境界パス）。
+    /// The output destination (the FS boundary path of the pane's current location).
     pub dest_dir: PathBuf,
 }
 
-/// 実行中の作成ジョブの結果の受け皿。完了通知（`op_type = CREATE_CHECKSUM`）で引く。
+/// The receiver for the result of a running create job. It is looked up on the completion
+/// notification (`op_type = CREATE_CHECKSUM`).
 pub struct PendingCreateChecksum {
     pub outcome: Arc<Mutex<Option<ChecksumCreateOutcome>>>,
 }
 
-/// 実行中の検証ジョブの結果の受け皿。完了通知（`op_type = VERIFY_CHECKSUMS`）で引き、
-/// 結果ダイアログへ連れていく。
+/// The receiver for the result of a running verify job. It is looked up on the completion
+/// notification (`op_type = VERIFY_CHECKSUMS`) and carried to the result dialog.
 pub struct PendingVerifyChecksum {
     pub outcome: Arc<Mutex<ChecksumVerifyOutcome>>,
 }
@@ -61,13 +69,14 @@ pub struct PendingVerifyChecksum {
 pub struct ChecksumController;
 
 impl ChecksumController {
-    /// `IDM_TOOLS_CREATE_CHECKSUM` の本体。
+    /// The body of `IDM_TOOLS_CREATE_CHECKSUM`.
     ///
-    /// **書けない場所ならダイアログを出す前に断る**（`can_write_to_current` の条件に加えて、
-    /// 排他的な新規作成を保証できる FS——ローカル——に限る）。
-    /// メニューの淡色は `needs_target` 止まりで、`[keybindings]` のキーはそこを通らない
-    /// （分割・結合と同じ関係）。書庫内でダイアログまで進めてからジョブが `Unsupported` で
-    /// 落ちると、何を直せばよいのかが伝わらない。
+    /// **If the location is not writable, refuse before showing the dialog** (on top of the
+    /// condition of `can_write_to_current`, it is limited to file systems that can guarantee an
+    /// exclusive new creation — the local one). The menu dimming stops at `needs_target`, and the
+    /// keys of `[keybindings]` do not pass through it (the same relation as split and merge). If
+    /// the flow went on to the dialog inside an archive and the job then failed with
+    /// `Unsupported`, it would not tell what to fix.
     pub fn start_create(state: &mut WindowState, window: HWND, pane_index: usize) {
         match Self::create_modal(state, pane_index) {
             Ok(kind) => {
@@ -77,7 +86,7 @@ impl ChecksumController {
         }
     }
 
-    /// 投函する材料を組む。断るときは理由の文言。
+    /// Builds the material to post. When it refuses, the error is the text of the reason.
     pub(crate) fn create_modal(
         state: &WindowState,
         pane_index: usize,
@@ -88,11 +97,12 @@ impl ChecksumController {
         if items.is_empty() {
             return Err(crate::fl!("toast-checksum-no-files"));
         }
-        // ファイルのリンク（シンボリックリンク・SFTP / FTP のリンク・opaque な reparse）は断る。
-        // 検証はリンクを辿らない（#2634）ので、リンク先をハッシュした行を書くと、自分で作った
-        // チェックサムが自分で検証できず「場所を解決できません」になる。黙って落とすと
-        // 「全部確かめたつもりで一部しか見ていない」成果物になるので、全体を名前つきで断る。
-        // フォルダーのリンク（ジャンクション等）は `collect_targets` がフォルダーとして落とす。
+        // Refuse file links (symbolic links, SFTP / FTP links, opaque reparse points).
+        // Verification does not follow links (#2634), so writing a line that hashed the link target
+        // would make the checksum file we created unverifiable by ourselves, ending in "Cannot
+        // resolve location". Silently dropping them would produce an artifact that looks as if
+        // everything was checked while only part was, so the whole request is refused with the
+        // name. Folder links (junctions, etc.) are dropped as folders by `collect_targets`.
         if let Some(link) = state.ui.pane_manager.panes[pane_index]
             .get_selected_file_items()
             .into_iter()
@@ -107,9 +117,10 @@ impl ChecksumController {
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
-        // 作れるのは `create_file` が既存を変えないと保証できる FS だけ
-        // （`WritableFileSystem::supports_exclusive_create`。FTP や書庫内などは不可）。
-        // 保証が無い FS の `create_file` は既存を空にしうるので、計算中に現れた同名のファイルを壊す。
+        // Only a file system whose `create_file` is guaranteed not to change an existing file can
+        // create it (`WritableFileSystem::supports_exclusive_create`; FTP and archives are out).
+        // On a file system without that guarantee, `create_file` may empty an existing file, which
+        // would destroy a same-named file that appeared during the computation.
         let exclusive = fs
             .as_writable()
             .is_some_and(|w| w.supports_exclusive_create());
@@ -131,36 +142,38 @@ impl ChecksumController {
         })
     }
 
-    /// オプションダイアログを出し、確定したらジョブを投入する
-    /// （[`ModalDialogKind::ChecksumCreate`] の配送先）。
+    /// Shows the options dialog and, once confirmed, submits the job (the delivery target of
+    /// [`ModalDialogKind::ChecksumCreate`]).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントとサービスを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して投入する。
+    /// The borrow has 3 stages (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the font and the service **by value**.
+    /// 2. **While modal** — zero borrows.
+    /// 3. **After closing** — re-acquire and submit.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` must be the main window, and this must be called from the UI thread.
     pub unsafe fn open_create(window: HWND, modal: ChecksumCreateModal) {
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. While modal: zero borrows of `WindowState` ---
         let choice = dialog_service.show_checksum_create_dialog(window, &modal.dialog, h_font);
 
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         if let Some(choice) = choice {
-            // 選んだ形式で書けない名前（全形式の `/`・SFV の `;` 始まり・`\` か改行・末尾の空白）は、ジョブを
-            // 投げる前に理由を添えて断る。ジョブの `InvalidFileName` は「無効なファイル名です」と
-            // しか言えず、同じ名前が SHA-256 なら書けることが伝わらない（実機で確認）。
+            // A name that cannot be written in the chosen format (`/` in every format, a leading
+            // `;` in SFV, `\` or a line break, a trailing space) is refused with its reason before
+            // the job is submitted. The job's `InvalidFileName` can only say "Invalid file name",
+            // which does not convey that the same name could be written in SHA-256 (confirmed on a
+            // real machine).
             if let Some((_, reason)) = crate::application::checksum_file::unrepresentable_name(
                 choice.format,
                 modal.items.iter().map(|i| i.name.as_str()),
@@ -168,9 +181,10 @@ impl ChecksumController {
                 Self::toast_warn(state, unrepresentable_toast(reason));
                 return;
             }
-            // 出力名が出力先直下の名前にならない（ファイルごとで入力名が `:` か `\` を含む・
-            // まとめるで付けた名前が `/` `\` `:` を含む等）ものも、ジョブの理由なしの
-            // `InvalidFileName` の前に理由を添えて断る（#2664）。
+            // An output name that does not become a name directly under the output destination (one
+            // file per file where the input name contains `:` or `\`; a name given for one combined
+            // file that contains `/`, `\` or `:`, etc.) is also refused with its reason, ahead of
+            // the job's reasonless `InvalidFileName` (#2664).
             if let Some(unplaceable) = crate::application::checksum_file::unplaceable_output(
                 choice.format,
                 &choice.mode,
@@ -184,10 +198,11 @@ impl ChecksumController {
         LayoutController::restore_focus(state);
     }
 
-    /// 作成ジョブを投入し、完了で引く受け皿を控える。
+    /// Submits the create job and notes the receiver to look up on completion.
     ///
-    /// 履歴の文脈は登録しない——作ったファイルを消す逆操作は持たず、完了時に
-    /// `is_recordable_mutation` が「記録だけ」の項目として積む（分割・結合と同じ）。
+    /// No history context is registered — there is no reverse operation that deletes the created
+    /// files, and on completion `is_recordable_mutation` pushes an entry that is "record only"
+    /// (the same as split and merge).
     pub(crate) fn submit_create(
         state: &mut WindowState,
         modal: ChecksumCreateModal,
@@ -219,8 +234,9 @@ impl ChecksumController {
         job_id
     }
 
-    /// 作成ジョブの完了で件数を知らせる。成功のときだけ——失敗はエラー通知（汎用経路）が、
-    /// キャンセルは利用者の意思が表している。
+    /// Reports the count when the create job completes. Only on success — a failure is reported by
+    /// the error notification (the generic route), and a cancel is already expressed by the user's
+    /// own intent.
     pub fn on_create_complete(
         state: &mut WindowState,
         pending: PendingCreateChecksum,
@@ -243,12 +259,15 @@ impl ChecksumController {
         }
     }
 
-    /// `IDM_TOOLS_VERIFY_CHECKSUM` の本体。選んだチェックサムファイルで検証するジョブを投入する。
+    /// The body of `IDM_TOOLS_VERIFY_CHECKSUM`. Submits a job that verifies against the chosen
+    /// checksum files.
     ///
-    /// 名前の基準は**ペインの現在地**。選んだファイルはどれも現在地の直下にあるので、書かれた
-    /// 相対パスをそこから解決する。現在地が実フォルダーでない一覧（検索結果・タグ・横断集約・
-    /// セクション見出し）は断る——行が別々のフォルダーから来ていて基準が定まらず、しかも
-    /// 疑似 FS の一覧を取り直すと検索のやり直しなどに化ける（#660 の無限再帰と同じ穴）。
+    /// The base of the names is **the pane's current location**. Every chosen file sits directly
+    /// under the current location, so the relative paths written in them are resolved from there.
+    /// A listing whose current location is not a real folder (search results, tags, cross-FS
+    /// aggregation, section headings) is refused — its rows come from different folders so no base
+    /// is defined, and re-fetching the listing of a pseudo file system turns into things like
+    /// redoing the search (the same hole as the infinite recursion of #660).
     pub fn start_verify(state: &mut WindowState, pane_index: usize) {
         let Some((fs, sources)) = FileVerifyController::collect_targets(state, pane_index) else {
             return;
@@ -288,9 +307,9 @@ impl ChecksumController {
         }
     }
 
-    /// 検証ジョブの完了を受け、結果ダイアログを投函する。呼び出し側が進捗ダイアログを閉じた
-    /// あとに呼ぶ。**ここでは開かず投函する**（#1942。呼び出し元は `&mut WindowState` を
-    /// 握っており、モーダルループがその借用と重なる）。
+    /// On the completion of the verify job, posts the result dialog. The caller invokes it after
+    /// closing the progress dialog. **It posts here instead of opening** (#1942; the caller holds
+    /// `&mut WindowState`, and the modal loop would overlap that borrow).
     pub fn on_verify_complete(window: HWND, pending: PendingVerifyChecksum) {
         post_app_message(
             window,
@@ -300,23 +319,24 @@ impl ChecksumController {
         );
     }
 
-    /// 検証結果を出す（[`ModalDialogKind::ChecksumVerify`] の配送先）。借用の 3 区間は
-    /// [`open_create`](Self::open_create) と同じ。
+    /// Shows the verification result (the delivery target of [`ModalDialogKind::ChecksumVerify`]).
+    /// The 3 borrow stages are the same as [`open_create`](Self::open_create).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` must be the main window, and this must be called from the UI thread.
     pub unsafe fn open_verify_result(window: HWND, pending: PendingVerifyChecksum) {
         let outcome = pending
             .outcome
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // 1 件も集まらなかった（投入直後に止められた等）ときは空の一覧になるので出さない。
+        // If nothing was collected (stopped right after submission, etc.) the list would be empty,
+        // so do not show it.
         if outcome.rows.is_empty() && outcome.sources.is_empty() {
             return;
         }
-        // 区間 1。
+        // Stage 1.
         let Some((h_font, dialog_service)) =
             (unsafe { popup_host::state_of(window) }).map(|state| {
                 (
@@ -327,9 +347,9 @@ impl ChecksumController {
         else {
             return;
         };
-        // 区間 2。
+        // Stage 2.
         dialog_service.show_checksum_verify_dialog(window, outcome, h_font);
-        // 区間 3。
+        // Stage 3.
         if let Some(state) = unsafe { popup_host::state_of(window) } {
             LayoutController::restore_focus(state);
         }
@@ -343,8 +363,9 @@ impl ChecksumController {
     }
 }
 
-/// 書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは折り返すが読み切れる
-/// 長さに保つので、ほかの形式の案内は仕様書に置く。#2772 より前は約 27 文字で切れた）。
+/// The toast for each reason a name cannot be written. It names which form cannot be written (the
+/// toast wraps but is kept short enough to read through, so the guidance on the other formats goes
+/// in the specification. Before #2772 it was cut off at about 27 characters).
 fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresentable) -> String {
     use crate::application::checksum_file::Unrepresentable;
     match reason {
@@ -357,8 +378,10 @@ fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresenta
     }
 }
 
-/// 出力名が置けない理由ごとのトースト（#2664）。名前そのものは載せない（#2772 より前は約 27 文字で切れた。今は折り返すが、読み切れる長さに保つ）。
-/// ファイルごとのときに「まとめれば作れる」ことは仕様書に置く。
+/// The toast for each reason an output name cannot be placed (#2664). The name itself is not
+/// included (before #2772 it was cut off at about 27 characters; it now wraps, but is kept short
+/// enough to read through). That "it can be created if combined" in the one-file-per-file case
+/// goes in the specification.
 fn unplaceable_toast(reason: crate::application::checksum_file::UnplaceableOutput) -> String {
     use crate::application::checksum_file::UnplaceableOutput;
     match reason {
@@ -367,13 +390,14 @@ fn unplaceable_toast(reason: crate::application::checksum_file::UnplaceableOutpu
     }
 }
 
-/// 複数件のときの既定のファイル名に使うフォルダー名。
+/// The folder name used for the default file name when there are several files.
 ///
-/// **場所のパス（`VirtualPath`）だけから**取る。表示名を FS に問い合わせると、クラウドでは
-/// UI スレッドがネットワークを待つ。名前を持たない場所——ドライブ直下・クラウドのルート・
-/// サーバールート・Seafile のライブラリ直下（区間が repo_id）・名前を持たない id 区間——では
-/// `None` で、`checksums` に落ちる（[`default_output_name`]）。#2627 で作成がローカル以外にも
-/// 広がったので、リモートのフォルダーも名前で既定名を作る。
+/// It is taken **only from the location's path (`VirtualPath`)**. Asking the file system for a
+/// display name would make the UI thread wait on the network on a cloud. For locations that have
+/// no name — directly under a drive, a cloud root, a server root, directly under a Seafile
+/// library (the segment is the repo_id), an id segment without a name — it is `None`, and the
+/// name falls back to `checksums` ([`default_output_name`]). Since #2627 extended creation beyond
+/// the local file system, a remote folder also builds its default name from its name.
 ///
 /// [`default_output_name`]: crate::application::checksum_file::default_output_name
 fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
@@ -382,7 +406,8 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
         VirtualPath::Physical(p) if p.is_absolute() => {
             p.file_name().map(|n| n.to_string_lossy().into_owned())
         }
-        // id 区間は名前を伴うときだけ（伴わなければ `file_name` が id か固定のサービス名を返す）。
+        // An id segment counts only when it comes with a name (without one, `file_name` returns the
+        // id or a fixed service name).
         VirtualPath::GoogleDrive { segments }
         | VirtualPath::Box { segments }
         | VirtualPath::PCloud { segments } => {
@@ -400,7 +425,7 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
             .rsplit('/')
             .next()
             .and_then(non_empty),
-        // 先頭の区間は repo_id（ライブラリ名ではない）なので、その下の階層だけ。
+        // The first segment is the repo_id (not the library name), so only the levels below it.
         VirtualPath::Seafile { path, .. } => {
             let trimmed = path.trim_matches('/');
             match trimmed.split_once('/') {
@@ -408,8 +433,9 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
                 None => None,
             }
         }
-        // MEGA の区間はノードハンドルで名前ではない（全階層、#2536）。表示名は FS に問い合わせる
-        // ことになり UI スレッドがネットワークを待つので、既定名は `checksums` に落とす。
+        // A MEGA segment is a node handle, not a name (at every level, #2536). A display name would
+        // have to be asked of the file system and the UI thread would wait on the network, so the
+        // default name falls back to `checksums`.
         VirtualPath::Mega { .. } => None,
         VirtualPath::OneDrive { .. }
         | VirtualPath::SharePoint { .. }
@@ -424,7 +450,8 @@ fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
     }
 }
 
-/// 現在地が、チェックサムに書かれた相対パスの基準にできる実フォルダーか。
+/// Whether the current location is a real folder that can serve as the base of the relative paths
+/// written in a checksum file.
 fn supports_verify_base(current: &VirtualPath) -> bool {
     if current.is_synthetic_view() || crate::application::navigator::is_cross_fs_listing(current) {
         return false;
@@ -438,7 +465,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// 置けない理由ごとに、その形を名指しするトーストを選ぶ（#2664）。
+    /// For each reason a name cannot be placed, the toast that names that form is chosen (#2664).
     #[test]
     fn unplaceable_toast_names_the_reason() {
         use crate::application::checksum_file::UnplaceableOutput::*;
@@ -457,8 +484,8 @@ mod tests {
         );
     }
 
-    /// 理由ごとに、その形を名指しするトーストを選ぶ（腕の取り違えは入口のテストでは見えない——
-    /// テストのハーネスにはトーストが無い）。
+    /// For each reason, the toast that names that form is chosen (mixing up the match arms is not
+    /// visible to the entry-point tests — the test harness has no toast).
     #[test]
     fn unrepresentable_toast_names_the_reason() {
         use crate::application::checksum_file::Unrepresentable::*;
@@ -487,15 +514,16 @@ mod tests {
             folder_name_for_default(&VirtualPath::from_physical(PathBuf::from(r"C:\work\dist"))),
             Some("dist".to_string())
         );
-        // ドライブルートは名前を持たない → 既定名へ落ちる。
+        // A drive root has no name → falls back to the default name.
         assert_eq!(
             folder_name_for_default(&VirtualPath::from_physical(PathBuf::from(r"C:\"))),
             None
         );
     }
 
-    /// #2627: リモートのフォルダーも名前で既定名を作る。名前を持たない場所（ルート・id だけの
-    /// 区間・Seafile のライブラリ直下）は `None` で、id やサービス名を名前にしない。
+    /// #2627: a remote folder also builds its default name from its name. A location that has no
+    /// name (a root, a segment that is only an id, directly under a Seafile library) is `None`, and
+    /// an id or a service name is not used as the name.
     #[test]
     fn folder_name_for_remote_paths_uses_the_folder_name_only_when_it_has_one() {
         let name = |s: &str| folder_name_for_default(&VirtualPath::from_string(s));
@@ -529,8 +557,8 @@ mod tests {
             name("https://onedrive.live.com/Documents/folder"),
             Some("folder".into())
         );
-        // ドライブルート（`parent()` が無い）は名前にしない。個人用のドライブルートは 0 段で、
-        // `Documents` はその直下のフォルダー（#2790）。
+        // A drive root (no `parent()`) is not used as a name. The personal drive root has 0 levels,
+        // and `Documents` is the folder directly under it (#2790).
         assert_eq!(name("https://onedrive.live.com"), None);
         assert_eq!(
             name("https://onedrive.live.com/Documents"),
@@ -545,8 +573,8 @@ mod tests {
         assert_eq!(name("box://0"), None);
     }
 
-    /// 実フォルダー（ローカル・書庫内・接続型）は基準にでき、検索結果・横断集約・セクション
-    /// 見出しは基準にできない。
+    /// A real folder (local, inside an archive, connection file system) can serve as the base, but
+    /// search results, cross-FS aggregation and section headings cannot.
     #[test]
     fn verify_base_rejects_listings_without_a_single_folder() {
         assert!(supports_verify_base(&VirtualPath::from_physical(

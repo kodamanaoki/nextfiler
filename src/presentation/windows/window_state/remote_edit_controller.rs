@@ -1,34 +1,39 @@
-//! リモートファイルの編集（#1458、`E` の非ローカル分岐）。
+//! Editing a remote file (#1458, the non-local branch of `E`).
 //!
-//! # 流れ
+//! # Flow
 //!
-//! 1. **取得** — 対象を `%TEMP%\nextfiler-edit\<session>\<名前>` へ取得するジョブを投入する
-//!    （[`request_edit_fetch`]）。取得と同時に内容の SHA-256 を取り、これが基準値になる。
-//! 2. **起動** — 取得が済んだら、外部エディターを**プロセスのハンドル付きで**起動する
-//!    （`[editor] command` があればそれ、無ければ `edit` 動詞）。
-//! 3. **保存の検知** — セッションのフォルダーを [`DirectoryWatcher`] で見張り、変化のたびに
-//!    監視スレッドでハッシュを取って [`AppMessage::RemoteEditSaved`] を投函する。変わっていれば
-//!    書き戻すかを尋ね（[`ModalDialogKind::RemoteEditUpload`]）、［はい］で上書きの転送を投入する。
-//! 4. **終了** — プロセスの終了は [`ProcessExitWaiter`] が待ち、終了時点のハッシュを添えて
-//!    [`AppMessage::RemoteEditProcessExited`] を投函する。単一インスタンス型のエディター
-//!    （起動したプロセスが既存の窓へ引き渡してすぐ終わる）は、判定（[`RemoteEditSession`]）が
-//!    「短時間で・内容を変えずに終わった」ことから見分けて監視を続ける。
+//! 1. **Fetch** — submit a job that fetches the target to
+//!    `%TEMP%\nextfiler-edit\<session>\<name>` ([`request_edit_fetch`]). The SHA-256 of the
+//!    content is taken together with the fetch, and it becomes the baseline value.
+//! 2. **Launch** — once the fetch is done, launch the external editor **with a process handle**
+//!    (`[editor] command` if there is one, otherwise the `edit` verb).
+//! 3. **Detecting a save** — watch the session folder with a [`DirectoryWatcher`], take a hash on
+//!    the watcher thread at every change and post [`AppMessage::RemoteEditSaved`]. If it has
+//!    changed, ask whether to write it back ([`ModalDialogKind::RemoteEditUpload`]), and on
+//!    [Yes] submit an overwriting transfer.
+//! 4. **End** — [`ProcessExitWaiter`] waits for the process to end and posts
+//!    [`AppMessage::RemoteEditProcessExited`] with the hash at the time of exit. A single-instance
+//!    editor (the launched process hands over to an existing window and ends right away) is
+//!    recognized by the decision ([`RemoteEditSession`]) from the fact that it "ended in a short
+//!    time without changing the content", and the watching continues.
 //!
-//! **保存の検知を主にしている**のは、プロセスの終了だけでは単一インスタンス型のエディター
-//! （VS Code・Notepad++・Windows 11 のメモ帳など）で編集を一切拾えないため。終了は
-//! セッションを締める合図にだけ使い、追えない（ハンドルが返らない・引き渡し）ときは窓を
-//! 閉じるまで監視を続ける。
+//! **Detecting a save is the main mechanism** because the end of the process alone cannot pick up
+//! any edit with a single-instance editor (VS Code, Notepad++, the Windows 11 Notepad, etc.). The
+//! end is used only as the signal to close the session, and when it cannot be followed (no handle
+//! is returned, or a hand-over), the watching continues until the window is closed.
 //!
-//! # 判断と副作用の分離
+//! # Separating the decision from the side effects
 //!
-//! 「尋ねるか・書き戻すか・締めるか」は [`RemoteEditSession`]（application 層の純粋な判定）が
-//! 決め、ここはその結果どおりに投函・投入・後始末するだけにしてある。
+//! "Whether to ask, whether to write back, whether to close" is decided by [`RemoteEditSession`]
+//! (a pure decision in the application layer), and this code only posts, submits and cleans up
+//! according to that result.
 //!
-//! # 一時コピーの後始末
+//! # Cleanup of the temporary copy
 //!
-//! [`ActiveRemoteEdit`] の `Drop` が 1 か所で受け持つ。書き戻していない変更が無ければ消し、
-//! 残っていれば**消さない**（利用者の編集が一時コピーにしか無い）。残したものは起動時の掃除
-//! （[`diff_temp::EDIT_STALE_AFTER`]）が消す。窓を閉じたときも同じ `Drop` を通る。
+//! The `Drop` of [`ActiveRemoteEdit`] handles it in one place. If there is no change that has not
+//! been written back, it deletes the copy; if there is, it **does not delete** it (the user's
+//! edit exists only in the temporary copy). What is left is deleted by the cleanup at startup
+//! ([`diff_temp::EDIT_STALE_AFTER`]). Closing the window goes through the same `Drop`.
 //!
 //! [`request_edit_fetch`]: crate::application::job_manager::JobManager::request_edit_fetch
 //! [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
@@ -59,34 +64,37 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
-/// 1 つの編集セッションの識別子（窓ごとに採番）。
+/// The identifier of one editing session (numbered per window).
 pub type RemoteEditId = u64;
 
-/// 保存の通知をまとめる窓。エディターの保存は「一時ファイルへ書いて改名」など複数の変更として
-/// 届くので、まとめてから 1 回だけハッシュを取る。
+/// The window in which save notifications are gathered. An editor's save arrives as multiple
+/// changes, such as "write to a temporary file and rename", so the notifications are gathered and
+/// the hash is taken only once.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// `E` の判定（`edit_action`）が決めた、リモート編集 1 件の材料。
+/// The material for one remote edit, decided by the judgment of `E` (`edit_action`).
 pub(crate) struct RemoteEditRequest {
-    /// 対象の置き場所の FS（`open_target` で行ごとに解決済み）。
+    /// The FS where the target lives (already resolved per row by `open_target`).
     pub fs: Arc<dyn FileSystem>,
-    /// `fs` が受け取る形のパス。取得にも書き戻しにも**これをそのまま使う**——ID 方式の FS
-    /// （`gdrive://{id}`）ではその実体を指し、名前で引き直さないので同名の別ファイルへ
-    /// 書かない（PR#2568 レビュー P1）。
+    /// The path in the form `fs` accepts. Both the fetch and the write-back **use this as it
+    /// is** — for an ID-based FS (`gdrive://{id}`) it points at the real entity and is not looked
+    /// up again by name, so it never writes to a different file with the same name (PR#2568
+    /// review P1).
     pub path: PathBuf,
-    /// 表示名（一時ファイル名の元・確認の文言）。
+    /// The display name (the source of the temporary file name and the confirmation wording).
     pub name: String,
-    /// 一覧が持つサイズ（取得の進捗の総量）。
+    /// The size the list holds (the total for the fetch's progress).
     pub size: u64,
-    /// 確認の文言に出す置き場所（項目の親フォルダー）。**表示にだけ使う**——書き戻し先は
-    /// [`path`](Self::path)。分からない行（親を運ばない検索結果）では `None` で、場所を伏せた
-    /// 文言にする。
+    /// The location shown in the confirmation wording (the item's parent folder). **Used for
+    /// display only** — the write-back destination is [`path`](Self::path). For a row where it is
+    /// unknown (a search result that does not carry its parent) it is `None`, and the wording
+    /// hides the location.
     pub location: Option<VirtualPath>,
-    /// `[editor] command`。`None` は `edit` 動詞。
+    /// `[editor] command`. `None` means the `edit` verb.
     pub command: Option<String>,
 }
 
-/// 取得ジョブの完了を待つ間の控え（[`RemoteEditState::pending_fetch`]）。
+/// The note held while waiting for the fetch job to complete ([`RemoteEditState::pending_fetch`]).
 pub struct PendingEditFetch {
     request: RemoteEditRequest,
     session_dir: PathBuf,
@@ -94,37 +102,42 @@ pub struct PendingEditFetch {
     digest: Arc<OnceLock<ContentHash>>,
 }
 
-/// 動いている編集セッション 1 件。
+/// One running editing session.
 pub struct ActiveRemoteEdit {
     session: RemoteEditSession,
     fs: Arc<dyn FileSystem>,
-    /// 書き戻し先（取得に使った項目のパス）。
+    /// The write-back destination (the path of the item used for the fetch).
     path: PathBuf,
     location: Option<VirtualPath>,
     name: String,
     local: PathBuf,
     session_dir: PathBuf,
     started: Instant,
-    /// 監視と終了待ちは `Drop` で**フォルダーを消す前に**止める（監視ハンドルが残っていると
-    /// フォルダーを消せない）ので `Option` で持ち、先に `take` する。
+    /// The watcher and the exit waiter are stopped in `Drop` **before the folder is deleted** (the
+    /// folder cannot be deleted while the watch handle remains), so they are held as an `Option`
+    /// and `take`n first.
     watcher: Option<DirectoryWatcher>,
     waiter: Option<ProcessExitWaiter>,
 }
 
 impl ActiveRemoteEdit {
-    /// 一時コピーを読み直して、判定へ最新の内容を渡す（読めなければ観測済みのまま）。
+    /// Re-reads the temporary copy and gives the latest content to the decision (if it cannot be
+    /// read, what was already observed stays).
     fn observe_current_content(&mut self) {
         if let Some(hash) = hash_file(&self.local) {
             self.session.observe(hash);
         }
     }
 
-    /// 書き戻しの転送元となる写しを作り、その内容が**確認した内容（`asked`）と一致するときだけ**
-    /// 写しのパスを返す。一致しなければ `Ok(None)`（送らない）。
+    /// Makes the snapshot that becomes the source of the write-back, and returns the snapshot's
+    /// path **only when its content matches the confirmed content (`asked`)**. If it does not
+    /// match, `Ok(None)` (it is not sent).
     ///
-    /// 写しを 2 回読んで一致しても、保存の途中（切り詰めた直後の空など）で止まっていれば両方が
-    /// 同じ途中の内容を読む——完成した保存だと保証できるのは、監視がまとめ待ちを経て観測し、
-    /// 利用者が確認した内容との照合だけ（PR#2568 レビュー P2）。
+    /// Even if reading the snapshot twice gives matching results, if the save is stopped midway
+    /// (e.g. empty right after truncation), both reads see the same midway content — the only
+    /// thing that can guarantee a completed save is that the watcher observed it after the
+    /// debounce wait and that it was checked against the content the user confirmed (PR#2568
+    /// review P2).
     fn take_snapshot(&self, asked: ContentHash) -> Result<Option<PathBuf>, AppError> {
         let snapshot = self.upload_snapshot_path();
         if let Some(parent) = snapshot.parent() {
@@ -139,9 +152,10 @@ impl ActiveRemoteEdit {
         Ok((actual == asked).then_some(snapshot))
     }
 
-    /// 書き戻しの転送元（一時コピーの写し）。一時コピーそのものを送ると、転送中の保存
-    /// （切り詰めてから書くエディター）で途中の内容を読みうる。監視は非再帰なので、
-    /// サブフォルダーの中の写しは保存として通知されない。
+    /// The source of the write-back (the snapshot of the temporary copy). If the temporary copy
+    /// itself were sent, a save during the transfer (an editor that truncates and then writes)
+    /// could make it read midway content. The watcher is non-recursive, so a snapshot inside a
+    /// subfolder is not notified as a save.
     fn upload_snapshot_path(&self) -> PathBuf {
         let name = self.local.file_name().unwrap_or_default();
         self.session_dir.join("upload").join(name)
@@ -150,12 +164,14 @@ impl ActiveRemoteEdit {
 
 impl Drop for ActiveRemoteEdit {
     fn drop(&mut self) {
-        // 終了待ちの `Drop` は停止イベントで待ちを抜けさせて join する（`on_exit` は呼ばない）。
+        // The `Drop` of the exit waiter lets the wait out with a stop event and joins (it does not
+        // call `on_exit`).
         self.waiter.take();
         self.watcher.take();
-        // 通知で観測した内容だけで決めない。保存の通知はまとめ待ち（`SAVE_DEBOUNCE`）の分だけ
-        // 遅れ、監視が止まっていれば届かない——保存の直後に窓を閉じると、未反映の編集を
-        // 「一致」と見て消してしまう。
+        // Do not decide only from the content observed through notifications. A save notification
+        // is delayed by the debounce wait (`SAVE_DEBOUNCE`) and does not arrive if the watcher
+        // has stopped — closing the window right after a save would see an unreflected edit as
+        // "matching" and delete it.
         self.observe_current_content();
         match self.session.end_outcome() {
             EndOutcome::DeleteTemp => {
@@ -163,37 +179,38 @@ impl Drop for ActiveRemoteEdit {
                     && self.session_dir.exists()
                 {
                     log::warn!(
-                        "リモート編集の一時フォルダーを消せない（起動時の掃除で消える）: {:?}: {e}",
+                        "cannot delete the remote-edit temp folder (the startup cleanup will): {:?}: {e}",
                         self.session_dir
                     );
                 }
             }
             EndOutcome::KeepTemp => log::info!(
-                "書き戻していない変更があるので一時コピーを残す: {:?}",
+                "keeping the temporary copy because there are changes not written back: {:?}",
                 self.local
             ),
         }
     }
 }
 
-/// 窓ごとのリモート編集の状態（`state.ui.remote_edits`）。
+/// The remote-edit state per window (`state.ui.remote_edits`).
 #[derive(Default)]
 pub struct RemoteEditState {
     next_id: RemoteEditId,
     active: HashMap<RemoteEditId, ActiveRemoteEdit>,
-    /// 実行中の取得ジョブ（`op_type = FETCH_FOR_EDIT`）。
+    /// Running fetch jobs (`op_type = FETCH_FOR_EDIT`).
     pending_fetch: HashMap<JobId, PendingEditFetch>,
-    /// 実行中の書き戻しジョブ。完了で [`RemoteEditSession::on_upload_done`] へ渡す。
+    /// Running write-back jobs. On completion they are passed to
+    /// [`RemoteEditSession::on_upload_done`].
     pending_upload: HashMap<JobId, RemoteEditId>,
 }
 
 impl RemoteEditState {
-    /// 取得ジョブの控えを取り出す（どの結末でも取り除く）。
+    /// Takes out the note of a fetch job (removed whatever the outcome).
     pub(crate) fn take_fetch(&mut self, job_id: JobId) -> Option<PendingEditFetch> {
         self.pending_fetch.remove(&job_id)
     }
 
-    /// 書き戻しジョブの控えを取り出す（どの結末でも取り除く）。
+    /// Takes out the note of a write-back job (removed whatever the outcome).
     pub(crate) fn take_upload(&mut self, job_id: JobId) -> Option<RemoteEditId> {
         self.pending_upload.remove(&job_id)
     }
@@ -202,7 +219,7 @@ impl RemoteEditState {
 pub struct RemoteEditController;
 
 impl RemoteEditController {
-    /// 取得ジョブを投入する（`E` の判定がリモート編集を返したとき）。
+    /// Submits the fetch job (when the judgment of `E` returned a remote edit).
     pub(crate) fn start(state: &mut WindowState, request: RemoteEditRequest) {
         let session_dir = diff_temp::new_session_dir(&diff_temp::edit_root());
         let local = session_dir.join(diff_temp::sanitize_file_name(&request.name));
@@ -219,8 +236,9 @@ impl RemoteEditController {
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
             "progress-operation-fetch-for-edit"
         )));
-        // 採番された JobId に控えを紐付けるため、投入したものをクロージャの外へ持ち出す
-        // （差分ツールの取得と同じ）。Undo 文脈は登録しない（取得は何も変えない）。
+        // To tie the note to the numbered JobId, carry what was submitted out of the closure (the
+        // same as the diff tool's fetch). No Undo context is registered (a fetch changes
+        // nothing).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_edit_fetch(target);
@@ -245,10 +263,11 @@ impl RemoteEditController {
         }
     }
 
-    /// 取得ジョブの完了。成功ならエディターを起動して監視を始める。失敗・キャンセルなら一時
-    /// フォルダーを消す（失敗の通知は汎用経路が済ませている）。
+    /// Completion of the fetch job. On success, launches the editor and starts watching. On
+    /// failure or cancellation, deletes the temporary folder (the generic route has already
+    /// reported the failure).
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じた後に呼ぶ。
+    /// The caller (`FileOperationController`) calls it after closing the progress dialog.
     pub(crate) fn on_fetch_complete(
         state: &mut WindowState,
         window: HWND,
@@ -272,18 +291,20 @@ impl RemoteEditController {
         let edits = &mut state.ui.remote_edits;
         let id = edits.next_id;
         edits.next_id += 1;
-        // `HWND` は `Send` でないので、監視・待機スレッドへは整数で渡す。
+        // `HWND` is not `Send`, so it is passed to the watcher and waiter threads as an integer.
         let hwnd_raw = window.0 as isize;
 
-        // 監視は**エディターを起動する前に**張る。張れないまま起動すると、利用者は編集して
-        // 保存できるのに書き戻されない（しかも締めるまで気付けない）。
+        // The watch is set up **before the editor is launched**. If the editor were launched
+        // without it being set up, the user could edit and save but nothing would be written back
+        // (and it would go unnoticed until the session is closed).
         let watcher = {
             let local = local.clone();
             DirectoryWatcher::new(
                 &session_dir,
                 Box::new(move || {
-                    // 改名で保存するエディターでは、通知の瞬間にファイルが無いことがある。
-                    // 読めなければ次の通知に任せる（保存が済めば必ずもう一度届く）。
+                    // With an editor that saves by renaming, the file may be missing at the moment
+                    // of the notification. If it cannot be read, leave it to the next
+                    // notification (once the save is done another one always arrives).
                     if let Some(hash) = hash_file(&local) {
                         post_app_message(
                             HWND(hwnd_raw as *mut _),
@@ -299,7 +320,7 @@ impl RemoteEditController {
         let watcher = match watcher {
             Ok(watcher) => watcher,
             Err(e) => {
-                log::warn!("リモート編集の監視を始められない: {session_dir:?}: {e}");
+                log::warn!("cannot start watching the remote edit: {session_dir:?}: {e}");
                 let _ = diff_temp::remove_session(&session_dir);
                 FileExecuteController::notify_error(
                     window,
@@ -324,7 +345,7 @@ impl RemoteEditController {
         let process = match launched {
             Ok(process) => process,
             Err(error) => {
-                // 監視を先に止める（ハンドルが残っているとフォルダーを消せない）。
+                // Stop the watch first (the folder cannot be deleted while the handle remains).
                 drop(watcher);
                 let _ = diff_temp::remove_session(&session_dir);
                 FileExecuteController::notify_error(window, &error);
@@ -337,8 +358,9 @@ impl RemoteEditController {
             ProcessExitWaiter::new(
                 process,
                 Box::new(move || {
-                    // 終了の直前の保存は、監視の通知（まとめ待ちの分だけ遅れる）より先に終了が
-                    // 届きうる。終了時点の内容を添えて、最後の保存を取りこぼさない。
+                    // For a save right before the exit, the exit can arrive before the watcher's
+                    // notification (which is delayed by the debounce wait). Attach the content at
+                    // the time of exit so the last save is not missed.
                     post_app_message(
                         HWND(hwnd_raw as *mut _),
                         AppMessage::RemoteEditProcessExited {
@@ -348,7 +370,7 @@ impl RemoteEditController {
                     );
                 }),
             )
-            .map_err(|e| log::warn!("エディターの終了を待てない（窓を閉じるまで監視）: {e}"))
+            .map_err(|e| log::warn!("cannot wait for editor exit (watching until close): {e}"))
             .ok()
         });
 
@@ -376,7 +398,7 @@ impl RemoteEditController {
         );
     }
 
-    /// 一時コピーが保存された（監視スレッドからの投函）。
+    /// The temporary copy was saved (posted from the watcher thread).
     pub(crate) fn on_saved(
         state: &mut WindowState,
         window: HWND,
@@ -392,7 +414,7 @@ impl RemoteEditController {
         }
     }
 
-    /// エディターのプロセスが終わった（待機スレッドからの投函）。
+    /// The editor's process ended (posted from the waiter thread).
     pub(crate) fn on_process_exit(
         state: &mut WindowState,
         window: HWND,
@@ -402,9 +424,10 @@ impl RemoteEditController {
         let Some(edit) = state.ui.remote_edits.active.get_mut(&id) else {
             return;
         };
-        // 待機スレッドは役目を終えている（join は即座に返る）。
+        // The waiter thread has done its job (the join returns immediately).
         edit.waiter.take();
-        // 終了時点の内容を読めなかった（消された・ロック中）ときは、最後に観測した内容で判断する。
+        // When the content at the time of exit could not be read (deleted, locked), decide from
+        // the content observed last.
         let hash = hash.unwrap_or_else(|| edit.session.latest());
         match edit.session.on_process_exit(edit.started.elapsed(), hash) {
             ExitDecision::KeepWatching | ExitDecision::Wait => {}
@@ -413,17 +436,18 @@ impl RemoteEditController {
         }
     }
 
-    /// 書き戻すかを尋ねて、答えに従う（[`ModalDialogKind::RemoteEditUpload`] の配送先）。
+    /// Asks whether to write back and follows the answer (the delivery target of
+    /// [`ModalDialogKind::RemoteEditUpload`]).
     ///
-    /// 借用は 3 区間（`confirm_apply_view_props` と同じ形, #1957）。
+    /// The borrow has 3 stages (the same shape as `confirm_apply_view_props`, #1957).
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Must be called from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn confirm_upload(window: HWND, id: RemoteEditId, hash: ContentHash) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some((dialog_service, name, location)) = (unsafe { popup_host::state_of(window) })
             .and_then(|state| {
                 let edit = state.ui.remote_edits.active.get(&id)?;
@@ -436,7 +460,7 @@ impl RemoteEditController {
         else {
             return;
         };
-        // --- 2. モーダル中: 借用ゼロ ---
+        // --- 2. During the modal: zero borrows ---
         let title = crate::fl!("confirm-remote-edit-upload-title");
         let message = match &location {
             Some(location) => crate::fl!(
@@ -444,18 +468,20 @@ impl RemoteEditController {
                 name = name.as_str(),
                 location = location.as_str()
             ),
-            // 親を運ばない行（クラウドの検索結果の一部）。書き戻し先は項目そのものなので
-            // 場所が分からなくても書けるが、知らない場所を名乗らない。
+            // A row that does not carry its parent (some cloud search results). The write-back
+            // destination is the item itself, so it can be written even if the location is
+            // unknown, but a location that is not known is not claimed.
             None => crate::fl!(
                 "confirm-remote-edit-upload-message-here",
                 name = name.as_str()
             ),
         };
-        // 利用者はエディターの前にいるので、他のアプリの上に見える形で出す（後ろに隠れると
-        // 「保存しても何も出ない」に見える）。
+        // The user is in front of the editor, so show it in a form that is visible above other
+        // applications (if it were hidden behind them, it would look like "nothing appears when I
+        // save").
         let upload =
             dialog_service.show_confirm_dialog_over_other_apps(Some(window), &title, &message);
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -464,7 +490,7 @@ impl RemoteEditController {
         };
         debug_assert!(
             edit.session.is_asking(hash),
-            "尋ねた内容と判定が待つ内容が一致する"
+            "the content that was asked about matches the content the decision awaits"
         );
         match edit.session.on_answer(upload) {
             AnswerDecision::Upload(asked) => Self::upload(state, window, id, asked),
@@ -474,7 +500,7 @@ impl RemoteEditController {
         }
     }
 
-    /// 書き戻しジョブの完了。
+    /// Completion of the write-back job.
     pub(crate) fn on_upload_complete(
         state: &mut WindowState,
         window: HWND,
@@ -491,22 +517,28 @@ impl RemoteEditController {
         }
     }
 
-    /// 書き戻しのジョブを投入する。投入できなければ失敗として判定へ返す。
+    /// Submits the write-back job. If it cannot be submitted, it is returned to the decision as a
+    /// failure.
     ///
-    /// 送るのは一時コピーそのものでなく、**この時点の写し**（[`ActiveRemoteEdit::upload_snapshot_path`]）。
-    /// ジョブは他のジョブの後ろで待つことがあり、その間や転送中にも保存は起きる——一時コピーを
-    /// 直に読むと、切り詰めてから書くエディターの保存の途中を送り、しかもその内容を
-    /// 「書き戻し済み」と記録しうる。写しは UI スレッドで作る——エディターで扱う規模のファイルを
-    /// 想定しており、写しをジョブへ回すと「写した内容」を判定へ返す経路がもう 1 本要る。
+    /// What is sent is not the temporary copy itself but **the snapshot taken at this point**
+    /// ([`ActiveRemoteEdit::upload_snapshot_path`]). A job may wait behind other jobs, and saves
+    /// happen during that time and during the transfer too — reading the temporary copy directly
+    /// could send the midway state of a save by an editor that truncates and then writes, and
+    /// could even record that content as "written back". The snapshot is made on the UI thread —
+    /// files of the size handled in an editor are assumed, and handing the snapshot to the job
+    /// would need one more route to return "the content that was copied" to the decision.
     ///
-    /// **写しそのものも保存と重なりうる**（確認の表示中も保存はできる。PR#2568 レビュー P2）。
-    /// 写しの内容が**確認した内容（`asked`）と一致するときだけ**送る。食い違えば送らずに
-    /// 取りやめ、新しい保存が既に観測されていればその内容で、まだなら保存の通知を待って
-    /// 尋ね直す（[`RemoteEditSession::on_upload_aborted`]）。
+    /// **The snapshot itself can also overlap with a save** (a save is possible while the
+    /// confirmation is displayed. PR#2568 review P2). It is sent **only when the snapshot's
+    /// content matches the confirmed content (`asked`)**. If they differ, it is called off
+    /// without sending, and the user is asked again — with the content of a newer save if one has
+    /// already been observed, otherwise after waiting for the save notification
+    /// ([`RemoteEditSession::on_upload_aborted`]).
     ///
-    /// 書き込み先は取得に使った**項目のパスそのもの**（[`ActiveRemoteEdit::path`]）。転送
-    /// （コピー）へ回すと宛先を名前で引き直し、Google Drive の同名ファイルで別の実体を壊す
-    /// （PR#2568 レビュー P1、理由の全文は `EditWriteBackJob`）。
+    /// The write destination is **the path of the item itself** that was used for the fetch
+    /// ([`ActiveRemoteEdit::path`]). Routing it through a transfer (copy) would look the
+    /// destination up again by name and destroy a different entity with the same name on Google
+    /// Drive (PR#2568 review P1; the full reason is in `EditWriteBackJob`).
     ///
     /// [`ActiveRemoteEdit::path`]: ActiveRemoteEdit
     fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId, asked: ContentHash) {
@@ -516,14 +548,14 @@ impl RemoteEditController {
         let snapshot = match edit.take_snapshot(asked) {
             Ok(Some(snapshot)) => snapshot,
             Err(error) => {
-                log::warn!("書き戻しの写しを作れない: {:?}: {error}", edit.local);
+                log::warn!("write-back copy failed: {:?}: {error}", edit.local);
                 FileExecuteController::notify_error(window, &error);
                 Self::on_upload_complete(state, window, id, &Err(error));
                 return;
             }
             Ok(None) => {
                 log::info!(
-                    "書き戻しの写しが確認した内容と違う（確認後に保存が始まった）。送らずに尋ね直す"
+                    "the write-back snapshot differs from the confirmed content (a save started after the confirmation); asking again without sending"
                 );
                 match edit.session.on_upload_aborted() {
                     UploadFollowUp::End => Self::end(state, id),
@@ -538,8 +570,9 @@ impl RemoteEditController {
         let fs = edit.fs.clone();
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-write-back")));
-        // 採番された JobId に控えを紐付けるため、投入したものをクロージャの外へ持ち出す
-        // （取得と同じ）。Undo 文脈は登録しない（元の内容が手元に無く、取り消しは成立しない）。
+        // To tie the note to the numbered JobId, carry what was submitted out of the closure (the
+        // same as the fetch). No Undo context is registered (the original content is not at hand,
+        // so an undo would not hold).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let job = jm.request_edit_write_back(snapshot, fs, path, name);
@@ -554,12 +587,14 @@ impl RemoteEditController {
         }
     }
 
-    /// セッションを締める。一時コピーの後始末は `Drop` が受け持つ。残す場合だけ知らせる。
+    /// Closes the session. The cleanup of the temporary copy is handled by `Drop`. The user is
+    /// notified only when the copy is kept.
     fn end(state: &mut WindowState, id: RemoteEditId) {
         let Some(mut edit) = state.ui.remote_edits.active.remove(&id) else {
             return;
         };
-        // 知らせるかの判断も `Drop` と同じく実ファイルの内容で（通知の届いていない保存を拾う）。
+        // The decision whether to notify is also made from the content of the real file, as in
+        // `Drop` (to pick up a save whose notification has not arrived).
         edit.observe_current_content();
         if edit.session.end_outcome() == EndOutcome::KeepTemp {
             let path = edit.local.display().to_string();
@@ -571,7 +606,8 @@ impl RemoteEditController {
         drop(edit);
     }
 
-    /// 確認は投函してから出す（#1957。ここは `&mut WindowState` を握った文脈）。
+    /// The confirmation is posted and shown afterward (#1957. This is a context holding
+    /// `&mut WindowState`).
     fn post_ask(window: HWND, id: RemoteEditId, hash: ContentHash) {
         post_app_message(
             window,
@@ -586,7 +622,7 @@ impl RemoteEditController {
     }
 }
 
-/// ファイル内容の SHA-256。読めなければ `None`（保存の途中・ロック中）。
+/// The SHA-256 of the file content. `None` if it cannot be read (midway through a save, locked).
 fn hash_file(path: &Path) -> Option<ContentHash> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
@@ -609,7 +645,7 @@ mod tests {
     use super::*;
     use crate::tests::mocks::MockFileSystem;
 
-    /// 一時フォルダーに `content` を置いたセッションを組む（監視・終了待ちなし）。
+    /// Builds a session with `content` placed in a temporary folder (no watcher, no exit waiter).
     fn session_with(dir: &Path, content: &[u8]) -> ActiveRemoteEdit {
         let session_dir = dir.join("session");
         std::fs::create_dir_all(&session_dir).unwrap();
@@ -629,8 +665,8 @@ mod tests {
         }
     }
 
-    /// `hash_file` は内容の SHA-256（空・複数チャンクも含め、`sha2` で直に取った値と一致）。
-    /// 読めないファイルは `None`。
+    /// `hash_file` is the SHA-256 of the content (including empty and multi-chunk content, it
+    /// matches the value taken directly with `sha2`). A file that cannot be read gives `None`.
     #[test]
     fn hash_file_matches_sha256_and_tolerates_missing_files() {
         use sha2::{Digest as _, Sha256};
@@ -645,18 +681,20 @@ mod tests {
         assert_eq!(hash_file(&dir.path().join("missing")), None);
     }
 
-    /// リモートと一致したまま締めたら一時フォルダーを消す（残すと temp に積み上がる）。
+    /// Closing while still matching the remote deletes the temporary folder (if left, they would
+    /// pile up in temp).
     #[test]
     fn dropping_a_synced_session_deletes_the_temp_folder() {
         let dir = tempfile::tempdir().unwrap();
         let edit = session_with(dir.path(), b"same");
         let session_dir = edit.session_dir.clone();
         drop(edit);
-        assert!(!session_dir.exists(), "一致しているなら消すべき");
+        assert!(!session_dir.exists(), "it should be deleted if it matches");
     }
 
-    /// 保存の通知が届く前（まとめ待ちの間・監視が止まった後）に締めても、未反映の編集は
-    /// 消さない。通知で観測した内容だけで決めると、ここで利用者の編集を消す。
+    /// Even when closing before the save notification arrives (during the debounce wait, or after
+    /// the watcher has stopped), an unreflected edit is not deleted. Deciding only from the content
+    /// observed through notifications would delete the user's edit here.
     #[test]
     fn dropping_keeps_an_edit_whose_save_was_never_notified() {
         let dir = tempfile::tempdir().unwrap();
@@ -667,14 +705,15 @@ mod tests {
         assert_eq!(
             std::fs::read(&local).unwrap(),
             b"after",
-            "未反映の編集は残すべき"
+            "an unreflected edit should be kept"
         );
     }
 
-    /// 写しは**確認した内容と一致するときだけ**送る。保存が切り詰めた直後で止まっていると、
-    /// 写しも読み直しも同じ空の内容を読む——2 回読んで一致したことを根拠に送ると、ここで
-    /// リモートを空にする（PR#2568 レビュー P2）。確認した内容のままなら写しを返し、中身も
-    /// その内容であること。
+    /// The snapshot is sent **only when it matches the confirmed content**. If a save is stopped
+    /// right after truncation, both the snapshot and the re-read see the same empty content —
+    /// sending on the grounds that two reads matched would empty the remote here (PR#2568 review
+    /// P2). If the content is still the confirmed one, the snapshot is returned, and its body must
+    /// be that content.
     #[test]
     fn snapshot_is_sent_only_when_it_matches_the_confirmed_content() {
         let dir = tempfile::tempdir().unwrap();
@@ -685,20 +724,20 @@ mod tests {
         let snapshot = edit
             .take_snapshot(confirmed)
             .unwrap()
-            .expect("一致すれば送る");
+            .expect("sent if it matches");
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"confirmed");
 
-        // 再保存が切り詰めた直後（空）で止まっている。
+        // A re-save is stopped right after truncation (empty).
         std::fs::write(&edit.local, b"").unwrap();
         assert_eq!(
             edit.take_snapshot(confirmed).unwrap(),
             None,
-            "確認した内容でない写しは送らない"
+            "a snapshot that is not the confirmed content is not sent"
         );
     }
 
-    /// 書き戻しの写しは監視対象（セッションのフォルダー直下）の外に置く。直下に置くと、
-    /// 写しを作るたびに保存として通知される。
+    /// The write-back snapshot is placed outside the watched target (directly under the session
+    /// folder). If it were placed there, every snapshot made would be notified as a save.
     #[test]
     fn upload_snapshot_lives_outside_the_watched_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -707,7 +746,7 @@ mod tests {
         assert_ne!(snapshot.parent(), Some(edit.session_dir.as_path()));
         assert!(
             snapshot.starts_with(&edit.session_dir),
-            "後始末で一緒に消える場所"
+            "a place that is deleted together during cleanup"
         );
         assert_eq!(snapshot.file_name(), edit.local.file_name());
     }

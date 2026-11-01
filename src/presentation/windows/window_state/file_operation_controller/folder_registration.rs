@@ -5,8 +5,8 @@ use crate::presentation::windows::window_state::state::WindowState;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
-    /// `Q` キー: アクティブペインのカレントフォルダーを登録フォルダーにトグル追加/削除する。
-    /// Shell パスは登録不可のため何もしない。
+    /// `Q` key: toggles the active pane's current folder in the bookmarks (adds or removes it).
+    /// Shell paths cannot be registered, so nothing happens for them.
     pub fn handle_toggle_registered_folder(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
@@ -38,20 +38,21 @@ impl FileOperationController {
                 toast.show(ToastOptions::success(crate::fl!("toast-folder-registered")));
             }
         }
-        // フォルダーバー（#1431）を全窓で張り替える。
+        // Rebuild the folder bar (#1431) in every window.
         crate::presentation::windows::window_state::FolderBarController::notify_changed();
 
         LayoutController::restore_focus(state);
     }
 
-    /// 右クリック: リストビューで選択中のフォルダーアイテムを登録フォルダーにトグル追加/削除する。
-    /// 選択アイテムがディレクトリでない場合、またはShellパスの場合は何もしない。
+    /// Right click: toggles the folder item selected in the list view in the bookmarks (adds or
+    /// removes it). Nothing happens if the selected item is not a directory or is a Shell path.
     pub fn handle_toggle_registered_folder_item(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
 
-        // フォーカス項目の正規 URL（#657 レビュー）。pinned:// 一覧では疑似ルートとの join が
-        // ゴミパスを登録してしまうため、メニューラベル判定（main_window_actions）と同一の
-        // 導出ヘルパーに合流して実体パスを取る（GD/Box 一覧の ID 対応も同時に得る）。
+        // Canonical URL of the focused item (#657 review). In a pinned:// listing, joining with the
+        // pseudo root would register a garbage path, so this goes through the same derivation
+        // helper as the menu-label check (main_window_actions) to get the real path (which also
+        // gives the ID mapping of GD/Box listings).
         let Some(item_path) = NavigationController::focused_dir_canonical_url(state, active_idx)
         else {
             return;

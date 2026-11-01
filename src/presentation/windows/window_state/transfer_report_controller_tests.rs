@@ -1,6 +1,7 @@
-//! 一覧の行組み立てと再試行の材料づくり（#1904）の単体テスト。
+//! Unit tests for building the list rows and for making the material for a retry (#1904).
 //!
-//! どちらも Win32 のコントロールもジョブも組まずに測れる純粋関数として切ってある。
+//! Both are split out as pure functions that can be measured without building Win32 controls or
+//! jobs.
 
 use super::*;
 use crate::domain::file_system::SubtreeFilter;
@@ -36,13 +37,14 @@ fn labels() -> ReportLabels<'static> {
     }
 }
 
-/// 解決器を通ったことを表す印。**メッセージキーを期待値に使わない**——`fl!` はローダー
-/// 未初期化のときだけキーを返すので、キーを直書きした期待値は同じバイナリ内で
-/// `i18n::init` を呼ぶテストが先に走ると落ちる（`i18n_key_expectation_test` が禁じている）。
+/// A mark showing that it went through the resolver. **Do not use a message key as an expected
+/// value** — `fl!` returns the key only when the loader is uninitialized, so an expectation that
+/// hard-codes the key fails if a test that calls `i18n::init` runs first in the same binary
+/// (`i18n_key_expectation_test` forbids it).
 const RESOLVED: &str = "<解決器を通った>";
 
-/// テスト用の詳細の解決。訳文そのものは見ない——見たいのは
-/// 「`Localized` が解決器へ渡るか、それとも文字列化されるか」だけ。
+/// Resolution of the detail for tests. The translated text itself is not looked at — all that is
+/// wanted is "whether `Localized` is handed to the resolver or turned into a string".
 fn detail_of(detail: &FailureDetail) -> String {
     match detail {
         FailureDetail::Raw(text) => text.clone(),
@@ -67,10 +69,12 @@ fn failed(path: &str, detail: &str) -> UnfinishedItem {
     )
 }
 
-/// 検証の 3 種別はどれも「検証の行」で、見出しを切り替える根拠になる。取りこぼし系
-/// （`Skipped` / `Failed` / `Unknown`）だけなら従来の見出しのまま。
+/// Each of the 3 verification kinds is a "verification row", and is the ground for switching the
+/// heading. With only the miss kinds (`Skipped` / `Failed` / `Unknown`), the heading stays the
+/// conventional one.
 ///
-/// 落ちる条件: 3 種別のどれかを数え落とす、または取りこぼし系を検証の行と数える。
+/// Fails when: one of the 3 kinds is left uncounted, or a miss kind is counted as a verification
+/// row.
 #[test]
 fn has_verify_rows_is_true_for_each_verify_kind_only() {
     let item = |kind| UnfinishedItem::from_path(PathBuf::from("C:\\a.txt"), kind);
@@ -91,10 +95,11 @@ fn has_verify_rows_is_true_for_each_verify_kind_only() {
     assert!(!has_verify_rows(&[]));
 }
 
-// ─── 行の組み立て ────────────────────────────────────────────────────────
+// ─── Building the rows ───────────────────────────────────────────────────
 
-/// 名前と**出所の親フォルダー**が別々の列に出る。名前だけだと、同名の葉が複数並んだときに
-/// どれのことか決まらない（`a\readme.txt` と `b\readme.txt` は同じ行に見える）。
+/// The name and **the source's parent folder** appear in separate columns. With the name alone,
+/// when several leaves with the same name line up, it does not settle which one is meant
+/// (`a\readme.txt` and `b\readme.txt` look like the same row).
 #[test]
 fn rows_carry_the_parent_folder_so_same_named_leaves_stay_distinct() {
     let rows = rows_of(&[
@@ -106,13 +111,14 @@ fn rows_carry_the_parent_folder_so_same_named_leaves_stay_distinct() {
     assert_eq!(rows[1].name, "readme.txt");
     assert_ne!(
         rows[0].location, rows[1].location,
-        "同名の葉は出所で見分けが付くこと"
+        "leaves with the same name can be told apart by the source"
     );
     assert_eq!(rows[0].location, r"C:\src\a");
 }
 
-/// **表示名は `UnfinishedItem::name` から取る。** フラット id 系（`gdrive://{id}`）では
-/// `file_name()` が id を返すので、パスから導くと一覧の名前欄に id が並ぶ。
+/// **The display name is taken from `UnfinishedItem::name`.** With flat-id kinds
+/// (`gdrive://{id}`) `file_name()` returns the id, so deriving it from the path would line up ids
+/// in the list's name column.
 #[test]
 fn the_name_comes_from_the_item_not_from_the_path() {
     let item = UnfinishedItem {
@@ -126,12 +132,13 @@ fn the_name_comes_from_the_item_not_from_the_path() {
     let rows = rows_of(&[item]);
     assert_eq!(
         rows[0].name, "見積書.xlsx",
-        "id ではなく列挙が返した名前を出すこと"
+        "show the name the enumeration returned, not the id"
     );
 }
 
-/// **フラット id 系の「出所」は空にする。** 親も id なので、出しても `gdrive:/` という
-/// 読めない断片になるだけで、同名の項目を見分ける役に立たない。
+/// **The "Location" of a flat-id kind is left empty.** The parent is also an id, so showing it
+/// would only give an unreadable fragment like `gdrive:/`, which does not help tell items with
+/// the same name apart.
 #[test]
 fn a_flat_id_source_has_no_meaningful_location() {
     let item = UnfinishedItem {
@@ -145,21 +152,22 @@ fn a_flat_id_source_has_no_meaningful_location() {
     let rows = rows_of(&[item]);
     assert_eq!(
         rows[0].location, "",
-        "スキームの残骸を出所として出さないこと: {:?}",
+        "do not show the remnant of the scheme as the location: {:?}",
         rows[0].location
     );
 }
 
-/// **ドライブ直下は「出所」を残す。** `C:\` は「どこに在ったか」をちゃんと語るので、
-/// フラット id 系と同じ扱いで空にしてはいけない。
+/// **A drive root keeps its "Location".** `C:\` properly says "where it was", so it must not be
+/// left empty as a flat-id kind is.
 #[test]
 fn a_drive_root_keeps_its_location() {
     let rows = rows_of(&[skipped(r"C:\stray.txt")]);
     assert_eq!(rows[0].location, r"C:\");
 }
 
-/// **スキップと失敗を同じ文言に畳まない。** 畳むと、利用者が選んだとおりの結果（スキップ）と
-/// 直すべき問題（失敗）が一覧の上で区別できなくなる。
+/// **Skipped and failed do not share one wording.** If they were folded together, a result that
+/// is just what the user chose (skipped) and a problem that should be fixed (failed) could no
+/// longer be told apart in the list.
 #[test]
 fn skipped_and_failed_do_not_share_a_label() {
     let rows = rows_of(&[
@@ -171,8 +179,8 @@ fn skipped_and_failed_do_not_share_a_label() {
     assert_ne!(rows[0].reason, rows[1].reason);
 }
 
-/// 失敗の詳細は行に残る。**スキップには詳細を付けない**——理由は方針そのもので、
-/// OS のエラー文言のような追加の説明は無い。
+/// The detail of a failure stays on the row. **A skip gets no detail** — its reason is the policy
+/// itself, and there is no additional explanation like an OS error message.
 #[test]
 fn only_failures_carry_a_detail() {
     let rows = rows_of(&[
@@ -183,8 +191,9 @@ fn only_failures_carry_a_detail() {
     assert_eq!(rows[1].detail, "プロセスが使用中です");
 }
 
-/// **訳せる理由は解決器を通る。** ここが `to_string()` で潰されていると、`AppError` の
-/// `Display`（英語固定の開発者向け文字列）が ja の画面へそのまま出る（#1652）。
+/// **A reason that can be translated goes through the resolver.** If it were collapsed with
+/// `to_string()` here, the `Display` of `AppError` (a developer-facing string fixed in English)
+/// would appear as it is on the ja screen (#1652).
 #[test]
 fn a_localizable_reason_goes_through_the_resolver() {
     let error = crate::domain::error::AppError::OperationCancelled;
@@ -195,27 +204,32 @@ fn a_localizable_reason_goes_through_the_resolver() {
         },
     );
     let rows = rows_of(&[item]);
-    assert_eq!(rows[0].detail, RESOLVED, "解決器へ渡さずに文字列化している");
+    assert_eq!(
+        rows[0].detail, RESOLVED,
+        "it was turned into a string without being handed to the resolver"
+    );
     assert_ne!(
         rows[0].detail,
         error.to_string(),
-        "`Display`（英語固定）をそのまま出している"
+        "`Display` (fixed in English) is shown as it is"
     );
 }
 
-/// [`FailureDetail::of`] が運ぶキーは `AppError` の写像そのもの。**写像を再列挙しない**
-/// ことの確認で、期待値はキーの直書きではなく `message_key()` から採る。
+/// The key that [`FailureDetail::of`] carries is `AppError`'s own mapping. This confirms that
+/// **the mapping is not enumerated again**, and the expected value is taken from `message_key()`
+/// rather than hard-coding the key.
 #[test]
 fn a_failure_detail_carries_the_errors_own_key() {
     let error = crate::domain::error::AppError::OperationCancelled;
     match FailureDetail::of(&error) {
         FailureDetail::Localized { key, .. } => assert_eq!(key, error.message_key()),
-        other => panic!("`AppError` からは訳せる理由が組まれること: {other:?}"),
+        other => panic!("a translatable reason must be built from `AppError`: {other:?}"),
     }
 }
 
-/// 「不明」は独立した見出しを持つ。**スキップへ畳まない**——運ばれていないと言い切れる
-/// スキップと違い、こちらは運ばれたかどうかが分かっていない（在ること≠届くこと）。
+/// "Unknown" has its own heading. **It is not folded into skipped** — unlike a skip, which can be
+/// said for sure not to have been carried, here it is not known whether it was carried
+/// (existing != arriving).
 #[test]
 fn unknown_is_not_folded_into_skipped() {
     let rows = rows_of(&[UnfinishedItem::from_path(
@@ -225,8 +239,9 @@ fn unknown_is_not_folded_into_skipped() {
     assert_eq!(rows[0].reason, "不明");
 }
 
-/// 「未試行」（#2632）は独立した見出しを持つ。「失敗」へ畳むとこの項目自体に問題があるように
-/// 見え、「不明」へ畳むと運ばれていないことが確かなのに断定できないように見える。
+/// "Not attempted" (#2632) has its own heading. Folding it into "Failed" would make it look as if
+/// this item itself had a problem, and folding it into "Unknown" would make it look as if it
+/// could not be asserted although it is certain that it was not carried.
 #[test]
 fn not_attempted_has_its_own_label() {
     let rows = rows_of(&[UnfinishedItem::from_path(
@@ -237,7 +252,8 @@ fn not_attempted_has_its_own_label() {
     assert_eq!(rows[0].detail, "");
 }
 
-/// 並びは受け取った順のまま。並べ替えると、転送のどこで何が起きたのかを追えなくなる。
+/// The order stays as received. If it were sorted, it would become impossible to follow what
+/// happened where in the transfer.
 #[test]
 fn rows_keep_the_order_they_arrived_in() {
     let rows = rows_of(&[
@@ -249,11 +265,12 @@ fn rows_keep_the_order_they_arrived_in() {
     assert_eq!(names, vec!["z.txt", "a.txt", "m.txt"]);
 }
 
-// ─── 再試行の材料 ────────────────────────────────────────────────────────
+// ─── Material for a retry ────────────────────────────────────────────────
 
-/// 本番と同じく**出所 FS の分かる行**として再試行を組む。行の FS は、パスの一致する owner の
-/// FS（owner が見つからない行は無関係な FS）——引き当ての `Some` 側を全テストが通るように。
-/// FS 不明（`None`）の側は `retry_without_fs` と曖昧さのテストが受け持つ。
+/// As in production, builds the retry as rows **whose source FS is known**. The row's FS is the
+/// FS of the owner whose path matches (for a row whose owner is not found, an unrelated FS) — so
+/// that every test goes through the `Some` side of the lookup. The FS-unknown (`None`) side is
+/// covered by `retry_without_fs` and the ambiguity test.
 fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<TransferSource> {
     let stranger = fs();
     let rows: Vec<ChosenRow<'_>> = selected
@@ -271,7 +288,7 @@ fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<Trans
     retry_sources(submitted, &rows)
 }
 
-/// 出所 FS を持たない行（FS 不明。報告の列が食い違ったとき）として再試行を組む。
+/// Builds the retry as rows with no source FS (FS unknown; when the report's columns disagreed).
 fn retry_without_fs(
     submitted: &[TransferSource],
     selected: &[UnfinishedItem],
@@ -283,7 +300,8 @@ fn retry_without_fs(
     retry_sources(submitted, &rows)
 }
 
-/// 配下の葉 1 行。**関係（owner と置き場所）は行が持って来る**ので、テストでも明示する。
+/// One leaf row below. **The relation (the owner and the placement) is brought by the row**, so
+/// the test states it explicitly too.
 fn descendant(top_src: &str, rel: &[&str], src: &str) -> UnfinishedItem {
     let src = PathBuf::from(src);
     UnfinishedItem {
@@ -300,7 +318,8 @@ fn descendant(top_src: &str, rel: &[&str], src: &str) -> UnfinishedItem {
     }
 }
 
-/// トップレベル項目そのものを選んだら、元の転送と同じ形（相対階層は空）で戻る。
+/// If the top-level item itself is chosen, it comes back in the same form as the original
+/// transfer (the relative hierarchy is empty).
 #[test]
 fn a_top_level_item_retries_with_no_relative_dir() {
     let submitted = vec![top(r"C:\src\file.txt")];
@@ -310,16 +329,18 @@ fn a_top_level_item_retries_with_no_relative_dir() {
     assert_eq!(out[0].name, "file.txt");
     assert!(
         out[0].rel_dir.is_empty(),
-        "トップレベルは宛先直下（rel_dir 空）へ戻ること: {:?}",
+        "a top-level item goes back directly under the destination (rel_dir empty): {:?}",
         out[0].rel_dir
     );
 }
 
-/// 検証で問題になった行（#1387）の再試行は、宛先で実際に名乗っている名前へ向ける。
+/// The retry of a row that had a verification problem (#1387) is aimed at the name it actually
+/// goes by at the destination.
 ///
-/// 「両方残す」で `a~1.txt` に着地したファイルを元の名前 `a.txt` で再投入すると、残した既存の
-/// `a.txt` を上書きする。`landed_name` を無視する変異で落ちる。`None` の行は従来どおり
-/// 名前を指定しない（`a_top_level_item_retries_with_no_relative_dir` ほかが守る）。
+/// Resubmitting a file that landed as `a~1.txt` through "Keep both" under the original name
+/// `a.txt` overwrites the existing `a.txt` that was kept. It fails under a mutation that ignores
+/// `landed_name`. A row with `None` specifies no name as before
+/// (`a_top_level_item_retries_with_no_relative_dir` and others guard that).
 #[test]
 fn retry_targets_the_landed_name_of_a_verify_row() {
     let submitted = vec![top(r"C:\src\a.txt")];
@@ -340,8 +361,8 @@ fn retry_targets_the_landed_name_of_a_verify_row() {
     assert_eq!(out[1].dest_name, None);
 }
 
-/// **再試行の名前も一覧の行から取る。** パスから導くと、フラット id 系で宛先に
-/// `1A2b3C…` という名前のファイルができる。
+/// **The retry's name is also taken from the list's row.** Deriving it from the path would create
+/// a file named `1A2b3C…` at the destination with flat-id kinds.
 #[test]
 fn the_retry_name_comes_from_the_item_not_from_the_path() {
     let mut submitted_top = top(r"C:\src\file.txt");
@@ -359,8 +380,8 @@ fn the_retry_name_comes_from_the_item_not_from_the_path() {
     assert_eq!(out[0].name, "見積書.xlsx");
 }
 
-/// 配下の葉は、**行が持って来た `rel_dir`** で元の階層へ戻る。`box` を運んで
-/// `box\inner\b.txt` が残ったなら、着地点は `dest\box\inner\b.txt`。
+/// A leaf below goes back to its original hierarchy by **the `rel_dir` that the row brought**. If
+/// `box` was carried and `box\inner\b.txt` remains, the landing is `dest\box\inner\b.txt`.
 #[test]
 fn a_descendant_leaf_retries_into_its_own_subtree() {
     let submitted = vec![top(r"C:\src\box")];
@@ -371,12 +392,15 @@ fn a_descendant_leaf_retries_into_its_own_subtree() {
     assert_eq!(out[0].rel_dir, vec!["box".to_string(), "inner".to_string()]);
 }
 
-/// FS 跨ぎの転送で**配下のフォルダーが失敗した行**（#2632）も、葉として元の階層へ戻る。
+/// In a cross-FS transfer, **a row where a folder below failed** (#2632) also goes back to its
+/// original hierarchy as a leaf.
 ///
-/// 器 `box` を集中複写で `2024_box` として置いた転送で `box\inner` が列挙できなかったなら、
-/// 行は `rel_dir = ["2024_box"]`（器が宛先で名乗る名前）で来る。再試行はそのフォルダーを
-/// 配下ごと `dest\2024_box\inner` へ運ぶ——器の畳み名を `dest_name` にも付けると
-/// `dest\2024_box\2024_box` 相当の二重付けになり、`rel_dir` を捨てると宛先直下へ落ちる。
+/// If `box\inner` could not be enumerated in a transfer that placed the container `box` as
+/// `2024_box` by a flatten copy, the row comes with `rel_dir = ["2024_box"]` (the name the
+/// container goes by at the destination). The retry carries that folder with everything below it
+/// to `dest\2024_box\inner` — attaching the container's folded name to `dest_name` as well would
+/// double it up like `dest\2024_box\2024_box`, and dropping `rel_dir` would land it directly under
+/// the destination.
 #[test]
 fn a_failed_descendant_folder_retries_under_the_placed_container() {
     let mut owner = top(r"C:\src\box");
@@ -395,10 +419,12 @@ fn a_failed_descendant_folder_retries_under_the_placed_container() {
     assert_eq!(out[0].dest_name, None);
 }
 
-/// **フラット id 系の配下も再試行できる**（PR#1915 レビューの P2 の回帰）。
+/// **Items below a flat-id kind can be retried too** (the regression of P2 of the PR#1915
+/// review).
 ///
-/// `gdrive://PARENT` の子は `gdrive://CHILD` で、パスの包含関係が無い。owner をパスの
-/// 前方一致で探していたときは 1 件も見つからず、**「再試行」が何も起きないボタンだった**。
+/// The child of `gdrive://PARENT` is `gdrive://CHILD`, and there is no path containment. When the
+/// owner was searched for by path prefix match, none was found, and **"Retry" was a button that
+/// did nothing**.
 #[test]
 fn a_flat_id_descendant_still_finds_its_owner() {
     let mut submitted_top = top(r"C:\src\box");
@@ -406,7 +432,7 @@ fn a_flat_id_descendant_still_finds_its_owner() {
     let item = UnfinishedItem {
         src: PathBuf::from("gdrive://CHILD"),
         name: "見積書.xlsx".to_string(),
-        // **`src` とは何の包含関係も無い**——ここが要点。
+        // **There is no containment relation with `src` at all** — that is the point.
         top_src: PathBuf::from("gdrive://PARENT"),
         rel_dir: vec!["box".to_string()],
         kind: UnfinishedKind::Skipped,
@@ -416,15 +442,15 @@ fn a_flat_id_descendant_still_finds_its_owner() {
     assert_eq!(
         out.len(),
         1,
-        "パスの包含が無い FS で owner を見失っている（再試行が無反応になる）"
+        "the owner is lost on an FS with no path containment (the retry does nothing)"
     );
     assert_eq!(out[0].path, PathBuf::from("gdrive://CHILD"));
     assert_eq!(out[0].name, "見積書.xlsx");
     assert_eq!(out[0].rel_dir, vec!["box".to_string()]);
 }
 
-/// 投入時の `rel_dir`（階層再現コピー #1645）は**引き継ぐ**。落とすと、再試行だけが
-/// 別の階層へ着地する。
+/// The submitted `rel_dir` (hierarchy-preserving copy, #1645) is **carried over**. If it were
+/// dropped, only the retry would land in a different hierarchy.
 #[test]
 fn the_submitted_relative_dir_is_carried_over() {
     let mut src = top(r"C:\src\box");
@@ -434,10 +460,11 @@ fn the_submitted_relative_dir_is_carried_over() {
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
 }
 
-/// 保持フィルター（#2229）のマスクは、器の配下で失敗した行を再試行するときも引き継ぐ。
-/// 落とすと、再試行だけがマスクの無い展開になり、除外していたファイルまで運ばれる。
+/// The mask of the held filter (#2229) is carried over when retrying a row that failed below a
+/// container. If it were dropped, only the retry would be an expansion with no mask, and even
+/// the files that had been excluded would be carried.
 ///
-/// 落ちる条件: `retry_sources` のデフォルト分岐が `mask: None` を組む。
+/// Fails when: the default branch of `retry_sources` builds `mask: None`.
 #[test]
 fn retry_keeps_the_mask() {
     let mut src = top(r"C:\src\box");
@@ -448,14 +475,15 @@ fn retry_keeps_the_mask() {
     assert_eq!(
         out[0].include_mask(),
         Some("*.jpg"),
-        "器のマスクを再試行の行へ引き継ぐこと"
+        "the container's mask must be carried over to the retry's row"
     );
 }
 
-/// 除外パターン（#1406）付きの器から出た行（列挙に失敗した枝）を再試行しても、除外は残る。
+/// Even when a row that came out of a container with an exclude pattern (#1406) (a branch whose
+/// enumeration failed) is retried, the exclusion remains.
 ///
-/// 落ちる条件: 再試行が包含マスクだけを引き継ぎ、除外を落とす（読めなかった枝の再試行で
-/// `node_modules` ごと運ぶ）。
+/// Fails when: the retry carries over only the include mask and drops the exclusion (retrying a
+/// branch that could not be read carries `node_modules` along too).
 #[test]
 fn retry_inherits_exclude() {
     let patterns = crate::domain::exclude_patterns::ExcludePatterns::parse("node_modules/")
@@ -468,16 +496,18 @@ fn retry_inherits_exclude() {
     assert_eq!(out.len(), 1);
     match &out[0].subtree {
         Some(SubtreeFilter::Exclude(p)) => assert_eq!(p, &patterns),
-        other => panic!("除外を再試行の行へ引き継ぐこと: {other:?}"),
+        other => panic!("the exclusion must be carried over to the retry's row: {other:?}"),
     }
 }
 
-/// マスク付き最上位フォルダー**自身**の列挙失敗（`rel_dir` 空・`src == top_src`）を再試行
-/// すると、着地先は投入時と同じ器の下（`rel_dir` は `owner.rel_dir` のまま）。
+/// When the enumeration failure of the masked top-level folder **itself** (`rel_dir` empty,
+/// `src == top_src`) is retried, the landing is under the same container as at submission time
+/// (`rel_dir` stays `owner.rel_dir`).
 ///
-/// 落ちる条件: 起点自身の失敗行の再試行が器の名前を接頭辞として積み、`expand_masked` の
-/// 再展開と合わせて宛先階層に器の名前が二重に現れる
-/// （`flatten_descend::masked_root_listing_failure_is_recorded_without_a_prefix` と対）。
+/// Fails when: the retry of the origin's own failure row stacks the container's name as a prefix,
+/// and together with the re-expansion of `expand_masked` the container's name appears twice in the
+/// destination hierarchy (paired with
+/// `flatten_descend::masked_root_listing_failure_is_recorded_without_a_prefix`).
 #[test]
 fn retrying_a_masked_top_folder_does_not_double_its_name() {
     let mut src = top(r"C:\src\A");
@@ -495,19 +525,19 @@ fn retrying_a_masked_top_folder_does_not_double_its_name() {
     assert_eq!(out[0].path, PathBuf::from(r"C:\src\A"));
     assert!(
         out[0].rel_dir.is_empty(),
-        "起点自身の再試行は器の名前を接頭辞に積まないこと: {:?}",
+        "the retry of the origin itself must not stack the container's name as a prefix: {:?}",
         out[0].rel_dir
     );
     assert_eq!(
         out[0].include_mask(),
         Some("*.jpg"),
-        "器のマスクを引き継ぐこと"
+        "the container's mask must be carried over"
     );
 }
 
-// ─── 降下集約（#1984）の再試行 ──────────────────────────────────────────
+// ─── Retry of a descent aggregation (#1984) ──────────────────────────────
 
-/// 降下の指示が付いたフォルダー 1 件（`apply_placement` が `Flatten` で組む形）。
+/// One folder carrying a descent instruction (the shape `apply_placement` builds with `Flatten`).
 fn marked_folder(path: &str, dest_name: Option<&str>) -> TransferSource {
     let mut src = top(path);
     src.dest_name = dest_name.map(str::to_string);
@@ -515,15 +545,17 @@ fn marked_folder(path: &str, dest_name: Option<&str>) -> TransferSource {
     src
 }
 
-/// 降りられなかった**起点そのもの**を再試行すると、降下の指示ごと戻る。
+/// Retrying **the origin itself** that could not be descended into comes back with the descent
+/// instruction.
 ///
-/// 起点の行の `rel_dir` は空（`get_item` 失敗でも列挙失敗でも。生成側の対は
-/// `flatten_descend_tests::flatten_root_listing_failure_is_recorded_without_a_prefix`）。
-/// `[img]` を持って来ると自分の名前と畳んで `img_img` になる（#2233）。
+/// The origin row's `rel_dir` is empty (whether `get_item` or the enumeration failed; the
+/// producer-side counterpart is
+/// `flatten_descend_tests::flatten_root_listing_failure_is_recorded_without_a_prefix`). If it
+/// brought `[img]`, it would be folded with its own name into `img_img` (#2233).
 ///
-/// 落ちる条件: `descend` を落とす——再試行でだけフォルダーが階層付きで運ばれる。
-/// 利用者が頼んだのは平坦化なので、これは「今回避けた不正動作が再試行に残る」形になる
-/// （PR#2027 の再レビュー）。
+/// Fails when: `descend` is dropped — only the retry carries the folder with its hierarchy. The
+/// user asked for flattening, so this takes the form "the wrong behavior that was just avoided
+/// remains in the retry" (the re-review of PR#2027).
 #[test]
 fn a_descending_origin_retries_with_the_descent_intact() {
     let submitted = vec![marked_folder(r"C:\src\img", None)];
@@ -532,17 +564,21 @@ fn a_descending_origin_retries_with_the_descent_intact() {
     assert_eq!(
         out[0].descend,
         Some(Descend::Flatten { separator: '_' }),
-        "降下の指示ごと戻ること"
+        "it must come back with the descent instruction"
     );
     assert!(
         out[0].rel_dir.is_empty(),
-        "集中複写はサブフォルダーを切らない: {:?}",
+        "a flatten copy does not cut subfolders: {:?}",
         out[0].rel_dir
     );
-    assert_eq!(out[0].dest_name, None, "起点の宛先名は投入時のまま");
+    assert_eq!(
+        out[0].dest_name, None,
+        "the origin's destination name stays as at submission time"
+    );
 }
 
-/// 一覧が所在を載せていた（検索結果からの）起点なら、畳んだ器の名前も戻る。
+/// For an origin whose list carried the location (from search results), the folded container's
+/// name comes back too.
 #[test]
 fn a_descending_origin_keeps_the_folded_container_name() {
     let submitted = vec![marked_folder(r"C:\src\img", Some("proj_img"))];
@@ -551,13 +587,14 @@ fn a_descending_origin_keeps_the_folded_container_name() {
     assert_eq!(out[0].descend, Some(Descend::Flatten { separator: '_' }));
 }
 
-/// **降りた先の枝は、その地点までの畳み済み接頭辞を保つ。**
+/// **A branch that was descended into keeps the folded prefix up to that point.**
 ///
-/// `img/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの衝突を
-/// この機能が防げない。`rel_dir` は畳み済み接頭辞の列（`folded_prefix`）なので、
-/// サブフォルダーとしてではなく**名前の頭へ畳んで**読む。
+/// If retrying `img/broken` gave `broken_x.png`, this feature could not prevent a collision with
+/// a same-named file from another folder. `rel_dir` is a sequence of the folded prefix
+/// (`folded_prefix`), so it is read not as subfolders but **folded into the head of the name**.
 ///
-/// 落ちる条件: `rel_dir` をサブフォルダーとして読む（宛先に `img/` を作る）／接頭辞を捨てる。
+/// Fails when: `rel_dir` is read as subfolders (creating `img/` at the destination) / the prefix
+/// is dropped.
 #[test]
 fn a_descended_branch_keeps_its_folded_prefix() {
     let submitted = vec![marked_folder(r"C:\src\img", None)];
@@ -566,65 +603,68 @@ fn a_descended_branch_keeps_its_folded_prefix() {
     assert_eq!(
         out[0].dest_name.as_deref(),
         Some("img_a_broken"),
-        "接頭辞（器の名前 → 途中の所在）を名前の頭へ畳むこと"
+        "fold the prefix (container name -> locations on the way) into the name head"
     );
     assert!(
         out[0].rel_dir.is_empty(),
-        "宛先にフォルダーを作らないこと: {:?}",
+        "no folder may be created at the destination: {:?}",
         out[0].rel_dir
     );
     assert_eq!(
         out[0].descend,
         Some(Descend::Flatten { separator: '_' }),
-        "枝の中もさらに降りる"
+        "it descends further inside the branch"
     );
 }
 
-/// 展開後のファイルの行は、**展開後の項目**を owner として引き当てる（#1984）。
+/// The row of a file after expansion is looked up with **the after-expansion item** as the owner
+/// (#1984).
 ///
-/// 降下集約はジョブの入口でフォルダーを配下のファイルへ展開するので、衝突でスキップされた
-/// 配下ファイルの `top_src` は投入時の項目列に**存在しない**。展開後の列を渡さないと
-/// `retry_sources` がその行を落とし、一覧に出ているのに「再試行」が何も起きないボタンになる
-/// （PR#1915 の P2 と同じ壊れ方）。
+/// A descent aggregation expands a folder into the files below it at the job's entry, so the
+/// `top_src` of a file below that was skipped because of a conflict **does not exist** in the
+/// submitted item sequence. Unless the after-expansion sequence is passed, `retry_sources` drops
+/// that row, and although it is shown in the list, "Retry" becomes a button that does nothing
+/// (broken in the same way as P2 of PR#1915).
 #[test]
 fn an_expanded_file_row_retries_through_the_post_expansion_owner() {
-    // ジョブが実際にトップレベルとして扱った項目（`expand_descended` の出力）。
+    // The item the job actually treated as top level (the output of `expand_descended`).
     let mut expanded = top(r"C:\src\img\a\x.png");
     expanded.dest_name = Some("img_a_x.png".to_string());
-    // 投入時の項目はマークしたフォルダーだけ——この行はこちらには結び付かない。
+    // The submitted items are only the marked folder — this row is not tied to that one.
     let submitted = vec![expanded, marked_folder(r"C:\src\img", None)];
 
     let out = retry(&submitted, &[skipped(r"C:\src\img\a\x.png")]);
-    assert_eq!(out.len(), 1, "行が落ちていないこと");
+    assert_eq!(out.len(), 1, "the row must not be dropped");
     assert_eq!(out[0].path, PathBuf::from(r"C:\src\img\a\x.png"));
     assert_eq!(
         out[0].dest_name.as_deref(),
         Some("img_a_x.png"),
-        "畳んだ名前のまま再投入すること"
+        "it must be resubmitted with the folded name as it is"
     );
     assert_eq!(
         out[0].descend, None,
-        "展開後の項目はファイル——二度目の降下は起きない"
+        "the after-expansion item is a file — no second descent happens"
     );
 }
 
-// ─── 引き上げ（#1439）の再試行 ──────────────────────────────────────────
+// ─── Retry of a lift (#1439) ─────────────────────────────────────────────
 
-/// 引き上げの指示が付いたフォルダー 1 件（`apply_placement` に相当する形）。
+/// One folder carrying a lift instruction (the shape equivalent to `apply_placement`).
 fn marked_lift(path: &str) -> TransferSource {
     let mut src = top(path);
     src.descend = Some(Descend::Lift);
     src
 }
 
-/// 器そのもの（`item.src == item.top_src`）が読めなかった行は、`descend` に
-/// [`Descend::Lift`] を引き継いで再投入する——器はまだフォルダーのはずなので、もう一度
-/// 直下の子を展開させる。器の下の子が個別に読めなかった行（`item.src != item.top_src`）は
-/// そのファイル / フォルダー自身をそのまま運べばよいだけなので、従来（`None`）と同じ経路へ
-/// 落ちる。
+/// A row where the container itself (`item.src == item.top_src`) could not be read is resubmitted
+/// carrying [`Descend::Lift`] over to `descend` — the container should still be a folder, so its
+/// direct children are expanded once more. A row where a child under the container could not be
+/// read individually (`item.src != item.top_src`) should simply carry that file / folder itself
+/// as it is, so it falls to the same route as before (`None`).
 ///
-/// 落ちる条件: 器の行にも `descend` を付けない（再試行が階層付きで運ばれる）／子の行にまで
-/// `descend` を引き継いでしまう（自己転送を試みる）。
+/// Fails when: `descend` is not attached to the container's row either (the retry is carried
+/// with its hierarchy) / `descend` is carried over even to the child's row (a self-transfer is
+/// attempted).
 #[test]
 fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
     let submitted = vec![marked_lift(r"C:\src\sub")];
@@ -640,11 +680,11 @@ fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
     let container = out
         .iter()
         .find(|s| s.path == Path::new(r"C:\src\sub"))
-        .expect("器そのものの行が戻ること");
+        .expect("the container's own row must come back");
     assert_eq!(
         container.descend,
         Some(Descend::Lift),
-        "器は再び展開されること"
+        "the container must be expanded again"
     );
     assert!(container.rel_dir.is_empty());
     assert_eq!(container.dest_name, None);
@@ -652,17 +692,18 @@ fn a_lift_container_that_could_not_be_read_is_retried_with_the_lift() {
     let child = out
         .iter()
         .find(|s| s.path == Path::new(r"C:\src\sub\x.txt"))
-        .expect("子の行が戻ること");
+        .expect("the child's row must come back");
     assert_eq!(
         child.descend, None,
-        "子はそのまま運べばよいので二度目の展開は起きない"
+        "the child can simply be carried as it is, so no second expansion happens"
     );
     assert!(child.rel_dir.is_empty());
     assert_eq!(child.dest_name, None);
 }
 
-/// **投入時のどのトップレベルにも結び付かない行は落とす。** 宛先での置き場所が決まらない
-/// ものを宛先直下へ推測で置くと、利用者が選んでいない場所に物ができる。
+/// **A row that is not tied to any top level of the submission is dropped.** Placing something
+/// whose place at the destination is not settled directly under the destination by guessing would
+/// create something in a place the user did not choose.
 #[test]
 fn a_row_without_a_submitted_owner_is_dropped() {
     let submitted = vec![top(r"C:\src\box")];
@@ -670,14 +711,14 @@ fn a_row_without_a_submitted_owner_is_dropped() {
     let out = retry(&submitted, &[item]);
     assert!(
         out.is_empty(),
-        "推測して宛先直下へ置かないこと: {:?}",
+        "do not guess and place it directly under the destination: {:?}",
         out.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
 }
 
-// ─── 出所 FS ごとの引き当て（#2648） ──────────────────────────────────────
+// ─── Lookup per source FS (#2648) ────────────────────────────────────────
 
-/// `fs` を出所に持つ、`path` のトップレベル項目。
+/// A top-level item of `path` that has `fs` as its source.
 fn top_on(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     TransferSource {
         fs: fs.clone(),
@@ -685,8 +726,9 @@ fn top_on(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     }
 }
 
-/// 同じパス・別 FS の 2 行と出所 FS を持つ報告（横断集約一覧で別の SFTP 接続の
-/// `/home/u/a.txt` を 2 つ運んだ形）。
+/// A report with two rows of the same path and different FSs, and their source FSs (the shape
+/// where `/home/u/a.txt` of two different SFTP connections was carried in a cross-FS aggregated
+/// listing).
 fn same_path_report(fs_a: &Arc<dyn FileSystem>, fs_b: &Arc<dyn FileSystem>) -> TransferReport {
     TransferReport {
         unfinished: vec![skipped("/home/u/a.txt"), skipped("/home/u/a.txt")],
@@ -699,11 +741,11 @@ fn same_path_report(fs_a: &Arc<dyn FileSystem>, fs_b: &Arc<dyn FileSystem>) -> T
     }
 }
 
-/// **owner は行の出所 FS ごと引き当てる。** 同じパスの owner が 2 つ（別 FS）あるとき、各行の
-/// 再試行はその行の FS で組まれる。
+/// **The owner is looked up per the row's source FS.** When there are two owners with the same
+/// path (different FSs), each row's retry is built with that row's FS.
 ///
-/// 落ちる条件: パスだけで owner を引く（2 行とも先頭の owner の FS で組まれ、別の接続の
-/// ファイルを運び直す）。
+/// Fails when: the owner is looked up by the path alone (both rows are built with the first
+/// owner's FS, and a file of a different connection is carried again).
 #[test]
 fn retry_uses_the_owner_on_the_rows_own_fs() {
     let (fs_a, fs_b) = (fs(), fs());
@@ -713,24 +755,27 @@ fn retry_uses_the_owner_on_the_rows_own_fs() {
     ];
     let report = same_path_report(&fs_a, &fs_b);
 
-    // 2 行目だけ・1 行目だけ、の両方で確かめる（先頭を採る実装は 2 行目だけで落ちる）。
+    // Check both with only the 2nd row and with only the 1st row (an implementation that takes the
+    // first fails with only the 2nd row).
     let second = retry_sources(&submitted, &chosen_rows(&report, &[1]));
     assert_eq!(second.len(), 1);
     assert!(
         Arc::ptr_eq(&second[0].fs, &fs_b),
-        "2 行目は自分の FS で再試行すること"
+        "the 2nd row must be retried with its own FS"
     );
     let first = retry_sources(&submitted, &chosen_rows(&report, &[0]));
     assert_eq!(first.len(), 1);
     assert!(
         Arc::ptr_eq(&first[0].fs, &fs_a),
-        "1 行目は自分の FS で再試行すること"
+        "the 1st row must be retried with its own FS"
     );
 }
 
-/// **出所 FS が分からない行は、同じパスで FS の違う owner があれば落とす。**
+/// **A row whose source FS is unknown is dropped if there are owners with the same path and
+/// different FSs.**
 ///
-/// 落ちる条件: FS 不明の行で先頭の owner を採る（別の接続のファイルを運びうる）。
+/// Fails when: the first owner is taken for a row with an unknown FS (it could carry a file of a
+/// different connection).
 #[test]
 fn an_ambiguous_owner_without_a_known_fs_is_dropped() {
     let (fs_a, fs_b) = (fs(), fs());
@@ -739,13 +784,15 @@ fn an_ambiguous_owner_without_a_known_fs_is_dropped() {
         top_on("/home/u/a.txt", &fs_b),
     ];
     let out = retry_without_fs(&submitted, &[skipped("/home/u/a.txt")]);
-    assert!(out.is_empty(), "推測で片方の接続を選ばないこと");
+    assert!(out.is_empty(), "do not guess one of the connections");
 }
 
-/// FS 不明の行でも、同じパスの owner が**同じ FS** に重なるだけ（展開後と投入時の列の両方に
-/// 居る項目）なら引き当てる。
+/// Even for a row with an unknown FS, if the owners with the same path merely overlap on **the
+/// same FS** (an item that is in both the after-expansion sequence and the submitted one), it is
+/// looked up.
 ///
-/// 落ちる条件: 曖昧さの判定が FS ではなく件数で断る（従来の再試行が落ちる）。
+/// Fails when: the ambiguity check refuses by count rather than by FS (the conventional retry
+/// fails).
 #[test]
 fn an_owner_repeated_on_the_same_fs_is_not_ambiguous() {
     let fs_a = fs();
@@ -757,9 +804,10 @@ fn an_owner_repeated_on_the_same_fs_is_not_ambiguous() {
     assert_eq!(out.len(), 1);
 }
 
-/// **選ばれた行は index で引き戻す。** 同じパスの 2 行のうち 1 行だけ選べば 1 行だけが返る。
+/// **The chosen rows are mapped back by index.** If only one of two rows with the same path is
+/// chosen, only that one row is returned.
 ///
-/// 落ちる条件: 行をパスで引き戻す（片方のチェックで同じパスの両方が選ばれる）。
+/// Fails when: rows are mapped back by path (checking one selects both with the same path).
 #[test]
 fn chosen_rows_picks_by_index_not_by_path() {
     let (fs_a, fs_b) = (fs(), fs());
@@ -774,13 +822,14 @@ fn chosen_rows_picks_by_index_not_by_path() {
     );
     assert!(
         chosen_rows(&report, &[5]).is_empty(),
-        "範囲外の index は捨てる"
+        "an out-of-range index is discarded"
     );
 }
 
-/// 行と FS の列の長さが合わない報告（積み込みの不具合）では、行の FS を推測しない。
+/// For a report whose rows and FS column differ in length (a bug in how it was loaded), the row's
+/// FS is not guessed.
 ///
-/// 落ちる条件: 位置ずれのまま FS を対にする（別の行の FS で再試行が組まれる）。
+/// Fails when: FSs are paired despite the misalignment (a retry is built with another row's FS).
 #[test]
 fn chosen_rows_without_a_matching_fs_column_has_no_fs() {
     let (fs_a, fs_b) = (fs(), fs());

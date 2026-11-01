@@ -1,17 +1,21 @@
-//! 専用経路（`CompletionRoute::Dedicated`）のジョブが panic したときの、UI 側の待ちの解除（#2646）。
+//! Releasing the UI-side wait when a job on the dedicated route (`CompletionRoute::Dedicated`)
+//! panics (#2646).
 //!
-//! `run_job` はジョブ本体の panic を受け止めて `notify_complete` に `Err`（`is_job_panic`）で
-//! 載せるが、`Dedicated` のジョブは結果を**専用の通知器 → 専用の `AppMessage`** で運ぶ。panic した
-//! ジョブはその専用メッセージを出さないので、`handle_file_op_complete` が `FileOpComplete` を
-//! 捨てると、`in_flight_listing` などの「待っている」印が誰にも外されないまま残る。
+//! `run_job` catches a panic in the job body and puts it into `notify_complete` as an `Err`
+//! (`is_job_panic`), but a `Dedicated` job carries its result through a **dedicated notifier → a
+//! dedicated `AppMessage`**. A job that panicked does not emit that dedicated message, so when
+//! `handle_file_op_complete` discards the `FileOpComplete`, the "waiting" marks such as
+//! `in_flight_listing` are left in place with nobody to clear them.
 //!
-//! ここは**その専用メッセージの失敗版を UI 側で組み立てる**。組んだものは呼び出し側が投函する
-//! （受け手の借用規約——ツリー展開のパンくずは `&mut WindowState` を握ったまま呼べない #1725、
-//! ダイアログ補完は借用を閉じてから転送する——を、通常の完了と同じ `app_messages` の
-//! ディスパッチにそのまま通すため。ハンドラーは直接呼ばない）。
+//! This file **builds the failure version of that dedicated message on the UI side**. The caller
+//! posts what is built (so that the receivers' borrowing conventions — the tree-expansion
+//! breadcrumb cannot be called while holding `&mut WindowState` (#1725), and the dialog completion
+//! forwards after closing its borrow — go through the same `app_messages` dispatch as a normal
+//! completion. The handlers are not called directly).
 //!
-//! 汎用の完了経路（`refresh_ui_after_op`・processing カウント・進捗ダイアログ）には載せない。
-//! 載せると「完了 → 全ペイン再列挙 → ジョブ投入 → 完了」のループになる（#477 / #1098）。
+//! It is not put on the generic completion route (`refresh_ui_after_op`, the processing count,
+//! the progress dialog). Doing so would make a loop of "completion → re-enumerate all panes →
+//! submit jobs → completion" (#477 / #1098).
 
 use super::FileOperationController;
 use crate::application::job_manager::{
@@ -25,11 +29,12 @@ use crate::presentation::windows::main_window::app_message::AppMessage;
 use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::ui_components::PathListing;
 
-/// 待ちを解いた結果、呼び出し側がすること。
+/// What the caller does as a result of releasing the wait.
 pub(super) struct DedicatedRelease {
-    /// 投函する専用メッセージ（失敗版）。待ちの持ち主が見つからなければ `None`。
+    /// The dedicated message (failure version) to post. `None` if no owner of the wait is found.
     pub post: Option<AppMessage>,
-    /// 受け手が失敗を利用者へ見せない種別のために、完了側でエラー通知を出すか。
+    /// Whether the completion side shows an error notification, for the kinds whose receiver does
+    /// not show the failure to the user.
     pub notify: bool,
 }
 
@@ -49,38 +54,43 @@ impl DedicatedRelease {
     }
 }
 
-/// panic の `Err` を、専用メッセージに載せるために複製する。`AppError` は `Clone` でないので、
-/// `is_job_panic` を満たす（＝`ErrorDetail` を運ぶだけの）形に限って作り直す。
+/// Copies the panic's `Err` so that it can be put into the dedicated message. `AppError` is not
+/// `Clone`, so it is rebuilt only for the form that satisfies `is_job_panic` (i.e. one that merely
+/// carries an `ErrorDetail`).
 fn panic_error_copy(err: &AppError) -> AppError {
     match err {
         AppError::InternalError(detail) => AppError::InternalError(detail.clone()),
-        // 呼び出し側は `is_job_panic` を通したものしか渡さない。万一ほかが来ても待ちを解く
-        // ことが目的なので、文言の分かる形へ落とす。
+        // The caller passes only what went through `is_job_panic`. Even if something else comes in
+        // by chance, the purpose is to release the wait, so it falls to a form whose wording is
+        // readable.
         other => AppError::InternalError(crate::domain::error::ErrorDetail::Raw(other.to_string())),
     }
 }
 
 impl FileOperationController {
-    /// panic したジョブの待ちを解く専用メッセージ（失敗版）を組む。
+    /// Builds the dedicated message (failure version) that releases the wait of the job that
+    /// panicked.
     ///
-    /// `job_id` を待っている持ち主が UI の状態に無ければ（既にキャンセル・移動で外れている）
-    /// `post` は `None`。種別ごとに「何を待っているか」の持ち主が違うので、探す場所もそれぞれ。
+    /// If the UI state has no owner waiting for `job_id` (it was already removed by a cancel or a
+    /// navigation), `post` is `None`. The owner of "what is being waited for" differs per kind, so
+    /// the place to look differs too.
     pub(super) fn release_dedicated_wait(
         state: &mut WindowState,
         job_id: JobId,
         op_type: usize,
         err: &AppError,
     ) -> Option<DedicatedRelease> {
-        // `None` は「この種別の panic の扱いを決めていない」。Dedicated の全種別が `Some` を返す
-        // ことは `every_dedicated_op_has_a_panic_release` が表明する。
+        // `None` means "the handling of a panic for this kind has not been decided". That every
+        // Dedicated kind returns `Some` is asserted by `every_dedicated_op_has_a_panic_release`.
         match op_type {
             file_op::LIST_DIR => Some(Self::release_list_dir(state, job_id, err)),
             file_op::TREE_EXPAND => Some(Self::release_tree_expand(state, job_id, err)),
             file_op::PREVIEW => Some(Self::release_preview(state, job_id)),
             file_op::INFO_METADATA => Some(Self::release_info_metadata(state, job_id)),
             file_op::FOLDER_SIZE => Some(Self::release_folder_size(state, job_id)),
-            // 以下の4種は投入時の材料（並び順・リンクのパス・対象項目）が UI 側に残らず、専用
-            // メッセージを作り直せない。待ちのフィールドを `job_id` 一致のときだけ直接外す。
+            // For the following 4 kinds, the material from submission (sort order, link path,
+            // target items) does not remain on the UI side, so the dedicated message cannot be
+            // rebuilt. The wait field is cleared directly, only when it matches `job_id`.
             file_op::SORT => Some(Self::release_sort(state, job_id)),
             file_op::RESOLVE_SHORTCUT => Some(Self::release_pending_pair(
                 &mut state.ui.in_flight_shortcut,
@@ -91,17 +101,19 @@ impl FileOperationController {
                 job_id,
             )),
             file_op::METADATA_SCAN => Some(Self::release_metadata_scan(state, job_id, err)),
-            // ROLE_RESOLVE は**恒久的に何もしない**。resolve が `Err` で終わったときにも
-            // in_flight が残る既存の扱いと揃えてある。ここで外すと、可視範囲の同期のたびに
-            // 同じ範囲を再投入し → また panic → 外れる、のループになりうる。
+            // ROLE_RESOLVE **permanently does nothing**. This matches the existing handling where
+            // in_flight also remains when a resolve ends with `Err`. If it were cleared here, it
+            // could loop: every sync of the visible range resubmits the same range → panics again
+            // → is cleared.
             file_op::ROLE_RESOLVE => Some(DedicatedRelease::nothing()),
             _ => None,
         }
     }
 
-    /// 背景ソートの待ち。`apply_sort_sync` 等の同期再ソートへは**落とさない**（同じ比較で
-    /// UI スレッドが panic しうる）。要求の記憶も含めた後始末は `forget_discarded_sort` と同じ。
-    /// ヘッダー表示が元へ戻るだけなので通知しない。
+    /// The wait of a background sort. It does **not fall back** to a synchronous re-sort such as
+    /// `apply_sort_sync` (the same comparison could panic the UI thread). The cleanup, including
+    /// the memory of the request, is the same as `forget_discarded_sort`. The header display just
+    /// returns to what it was, so no notification is shown.
     fn release_sort(state: &mut WindowState, job_id: JobId) -> DedicatedRelease {
         let view_id = state
             .ui
@@ -119,8 +131,9 @@ impl FileOperationController {
         DedicatedRelease::nothing()
     }
 
-    /// `(添字, JobId)` の形の待ち（ショートカット解決・複製の一意名解決）を、`job_id` 一致のとき
-    /// だけ外す。利用者が起こした操作が無言で消えるので通知する。
+    /// Clears a wait of the form `(index, JobId)` (shortcut resolution, unique-name resolution for
+    /// a duplicate) only when it matches `job_id`. The operation the user started would vanish
+    /// silently, so a notification is shown.
     fn release_pending_pair(slot: &mut Option<(usize, JobId)>, job_id: JobId) -> DedicatedRelease {
         if slot.is_some_and(|(_, id)| id == job_id) {
             *slot = None;
@@ -132,17 +145,19 @@ impl FileOperationController {
         DedicatedRelease::nothing()
     }
 
-    /// メタデータ全件走査の待ちを外す。**再投入（`ensure_metadata_scan`）も、待ちマークを今ある
-    /// 値で当てること（`apply_pending_mark`）もしない**——決まって panic する入力だと
-    /// panic → 再投入のループになり、未走査のまま当てると誤マークになる。この走査を待っていた
-    /// マークは捨てる（残すと後の `ensure_metadata_scan` が未走査の値で当ててしまう）。
+    /// Clears the wait of the whole-metadata scan. **It neither resubmits (`ensure_metadata_scan`)
+    /// nor applies the pending mark with the values available now (`apply_pending_mark`)** — for
+    /// an input that always panics, resubmitting would loop panic → resubmit, and applying while
+    /// still unscanned would produce a wrong mark. The mark that was waiting for this scan is
+    /// discarded (if left, a later `ensure_metadata_scan` would apply it with unscanned values).
     ///
-    /// メタデータ条件の即時フィルター（#2572）が掛かっているなら、一覧のプレースホルダーを
-    /// 失敗へ切り替えて通知する。「読み込み中」の表示はジョブの有無でなくキーに `Unscanned` が
-    /// 残るかで決まる（`filter_awaits_metadata`）ので、待ちを外しただけでは可視 0 件の一覧が
-    /// 完了しない「メタデータを読み込み中」のまま残る（PR#2654 レビュー P2）。未取得の値を
-    /// 走査済みとして書き込む（成功扱いにする）ことはしない。プレースホルダーは 1 件でも行が
-    /// あれば描かれないので、件数を見ずに立ててよい。
+    /// If an instant filter on a metadata condition (#2572) is active, the list's placeholder is
+    /// switched to a failure and a notification is shown. The "loading" display is decided not by
+    /// the presence of a job but by whether `Unscanned` remains in the key
+    /// (`filter_awaits_metadata`), so merely clearing the wait would leave a list with 0 visible
+    /// rows stuck at "Reading metadata…" that never finishes (PR#2654 review P2). Values that were
+    /// not obtained are not written as scanned (not treated as success). The placeholder is not
+    /// drawn if there is even one row, so it can be set without looking at the row count.
     fn release_metadata_scan(
         state: &mut WindowState,
         job_id: JobId,
@@ -180,8 +195,9 @@ impl FileOperationController {
         DedicatedRelease::nothing()
     }
 
-    /// `Tab.in_flight_listing == Some(job_id)` のタブを探し、`ListDirComplete(Err)` を組む。
-    /// 受け手（`handle_list_dir_complete`）が in_flight を外し、エラーを表示する。
+    /// Finds the tab with `Tab.in_flight_listing == Some(job_id)` and builds
+    /// `ListDirComplete(Err)`. The receiver (`handle_list_dir_complete`) clears in_flight and
+    /// shows the error.
     fn release_list_dir(state: &WindowState, job_id: JobId, err: &AppError) -> DedicatedRelease {
         for (pane_index, pane) in state.ui.pane_manager.panes.iter().enumerate() {
             if let Some(tab) = pane
@@ -189,8 +205,9 @@ impl FileOperationController {
                 .iter()
                 .find(|t| t.in_flight_listing == Some(job_id))
             {
-                // 受け手は「現在地 == 要求パス」で失敗の表示先を決めるので、要求パスを控えから
-                // 取る。控えが無い（または別ジョブの）ときだけ現在地で代用する。
+                // The receiver decides where to show the failure by "current location == requested
+                // path", so the requested path is taken from the note. Only when there is no note
+                // (or it belongs to another job) is the current location used as a substitute.
                 let path = match &tab.in_flight_listing_path {
                     Some((id, requested)) if *id == job_id => requested.clone(),
                     _ => tab.navigator.get_current_path().clone(),
@@ -206,9 +223,9 @@ impl FileOperationController {
         DedicatedRelease::nothing()
     }
 
-    /// 6 つの待ち（ツリーのノード・パンくずのフライアウト・アドレスバー補完・ダイアログ補完・
-    /// カスケード宛先メニュー・プレビューの送り）から `job_id` の持ち主を探し、その
-    /// `ExpansionTarget` 宛ての `TreeExpandComplete(Err)` を組む。
+    /// Looks for the owner of `job_id` among 6 waits (tree node, breadcrumb flyout, address bar
+    /// completion, dialog completion, cascade destination menu, preview advance) and builds the
+    /// `TreeExpandComplete(Err)` addressed to its `ExpansionTarget`.
     fn release_tree_expand(state: &WindowState, job_id: JobId, err: &AppError) -> DedicatedRelease {
         let ui = &state.ui;
         let target = if let Some((&node, _)) = ui
@@ -268,8 +285,9 @@ impl FileOperationController {
         }
     }
 
-    /// `preview_in_flight == Some(job_id)` のとき、読めなかったときと同じメタ表示
-    /// （`DecodeFailed`）を結果として組む。世代は今の世代——受け手の照合に通る値。
+    /// When `preview_in_flight == Some(job_id)`, builds the same meta display as for an unreadable
+    /// file (`DecodeFailed`) as the result. The generation is the current one — a value that
+    /// passes the receiver's check.
     fn release_preview(state: &WindowState, job_id: JobId) -> DedicatedRelease {
         let layout = &state.ui.layout_state;
         if layout.preview_in_flight != Some(job_id) {
@@ -277,8 +295,8 @@ impl FileOperationController {
         }
         let meta = match layout.preview_request.as_ref() {
             Some(request) => PreviewMeta::from_request(request, MetaReason::DecodeFailed),
-            // 要求は `submit_preview` が in_flight より先に控えるので通常は在る。無くても
-            // 待ちは解く（空のメタ表示になる）。
+            // `submit_preview` notes the request before in_flight, so it normally exists. Even
+            // without it the wait is released (the result is an empty meta display).
             None => PreviewMeta {
                 path: std::path::PathBuf::new(),
                 display_name: String::new(),
@@ -295,7 +313,8 @@ impl FileOperationController {
         }))
     }
 
-    /// `info_in_flight == Some(job_id)` のとき、「値なし」（`None`）を読み終えた結果として組む。
+    /// When `info_in_flight == Some(job_id)`, builds "no value" (`None`) as the result of having
+    /// finished reading.
     fn release_info_metadata(state: &WindowState, job_id: JobId) -> DedicatedRelease {
         let layout = &state.ui.layout_state;
         if layout.info_in_flight != Some(job_id) {
@@ -308,8 +327,9 @@ impl FileOperationController {
         }))
     }
 
-    /// 計算中の表示が `job_id` のものなら、中断（`Cancelled`）として畳ませる。受け手は
-    /// 表示ごと消すだけで利用者へは何も見せないので、失敗の通知は完了側で出す（`notify`）。
+    /// If the in-progress display belongs to `job_id`, makes it fold as an abort (`Cancelled`). The
+    /// receiver only removes the whole display and shows nothing to the user, so the failure
+    /// notification is shown on the completion side (`notify`).
     fn release_folder_size(state: &WindowState, job_id: JobId) -> DedicatedRelease {
         let Some(current) = state
             .ui
@@ -385,7 +405,7 @@ mod tests {
         ))));
     }
 
-    /// 早期 return のままだと `in_flight_listing` が残る。
+    /// With a plain early return, `in_flight_listing` would remain.
     #[test]
     fn panic_releases_list_dir() {
         let (mut state, _d, _fs) = setup_test_state();
@@ -400,19 +420,20 @@ mod tests {
             file_op::LIST_DIR,
             &panic_err(),
         )
-        .expect("腕がある");
+        .expect("the arm exists");
         let Some(AppMessage::ListDirComplete(completion)) = release.post else {
-            panic!("ListDirComplete を組むはず");
+            panic!("expected ListDirComplete to be built");
         };
         assert_eq!(completion.job_id, id);
         assert_eq!(completion.pane_index, 0);
         assert!(matches!(&completion.result, Err(e) if is_job_panic(e)));
 
         DirectoryListingController::handle_list_dir_complete(&mut state, window(), completion);
-        assert_eq!(in_flight(&state), None, "受け手が待ちを外す");
+        assert_eq!(in_flight(&state), None, "the receiver clears the wait");
     }
 
-    /// プレビューの待ち（`preview_in_flight`）が、受け手の世代照合を通って外れる。
+    /// The preview's wait (`preview_in_flight`) passes the receiver's generation check and is
+    /// cleared.
     #[test]
     fn panic_releases_preview() {
         use crate::presentation::windows::window_state::PreviewController;
@@ -436,15 +457,15 @@ mod tests {
             file_op::PREVIEW,
             &panic_err(),
         )
-        .expect("腕がある");
+        .expect("the arm exists");
         assert!(!release.notify);
         let Some(AppMessage::PreviewReady(payload)) = release.post else {
-            panic!("PreviewReady を組むはず");
+            panic!("expected PreviewReady to be built");
         };
         assert_eq!(payload.job_id, id);
         assert_eq!(payload.target, PreviewTarget(5));
         let PreviewResult::Meta(meta) = &payload.result else {
-            panic!("Meta で返すはず");
+            panic!("expected it to be returned as Meta");
         };
         assert_eq!(meta.display_name, "a.bin");
         assert_eq!(meta.size, 42);
@@ -468,9 +489,9 @@ mod tests {
             file_op::INFO_METADATA,
             &panic_err(),
         )
-        .expect("腕がある");
+        .expect("the arm exists");
         let Some(AppMessage::InfoMetadataReady(payload)) = release.post else {
-            panic!("InfoMetadataReady を組むはず");
+            panic!("expected InfoMetadataReady to be built");
         };
         assert_eq!(payload.job_id, id);
         assert_eq!(payload.target, PreviewTarget(7));
@@ -503,10 +524,13 @@ mod tests {
             file_op::FOLDER_SIZE,
             &panic_err(),
         )
-        .expect("腕がある");
-        assert!(release.notify, "受け手は何も見せないので完了側で通知する");
+        .expect("the arm exists");
+        assert!(
+            release.notify,
+            "the receiver shows nothing, so the completion side notifies"
+        );
         let Some(AppMessage::FolderSizeUpdate(update)) = release.post else {
-            panic!("FolderSizeUpdate を組むはず");
+            panic!("expected FolderSizeUpdate to be built");
         };
         assert_eq!(update.job_id, id);
         assert_eq!(update.phase, FolderSizePhase::Cancelled);
@@ -515,8 +539,9 @@ mod tests {
         assert!(state.ui.folder_size.is_none());
     }
 
-    /// 宛先ごとに持ち主を見つけて正しい `ExpansionTarget` を組む。プレビューの送りは
-    /// 手動起点では解除経路が無い永続の詰まりなので、受け手へ渡して外れるところまで見る。
+    /// For each target it finds the owner and builds the right `ExpansionTarget`. A preview advance
+    /// is a permanent stall with no release route when it is manually initiated, so this goes as
+    /// far as handing it to the receiver and seeing it cleared.
     #[test]
     fn tree_expand_panic_targets_the_owner() {
         use crate::presentation::windows::window_state::layout_state::PendingAdvance;
@@ -532,39 +557,39 @@ mod tests {
                 file_op::TREE_EXPAND,
                 &panic_err(),
             )
-            .expect("腕がある");
+            .expect("the arm exists");
             match release.post {
                 Some(AppMessage::TreeExpandComplete(c)) => {
                     assert_eq!(c.job_id, id);
                     assert!(matches!(&c.result, Err(e) if is_job_panic(e)));
                     Some(c)
                 }
-                Some(_) => panic!("TreeExpandComplete 以外を組んだ"),
+                Some(_) => panic!("built something other than TreeExpandComplete"),
                 None => None,
             }
         };
 
         let (mut state, _d, _fs) = setup_test_state();
 
-        // TreeNode: in_flight_expansions を値で逆引きする。
+        // TreeNode: reverse-look up in_flight_expansions by value.
         state
             .ui
             .tree_view_state
             .in_flight_expansions
             .insert(77, job(21));
-        let c = target_of(&mut state, job(21)).expect("TreeNode の持ち主");
+        let c = target_of(&mut state, job(21)).expect("owner of TreeNode");
         assert_eq!(c.target, ExpansionTarget::TreeNode(77));
 
-        // PathCompletion。
+        // PathCompletion.
         state.ui.ui_components.path_completion = Some(PathCompletionState {
             parent_text: "C:\\".to_string(),
             listing: PathListing::Pending(job(22)),
             shown: Vec::new(),
         });
-        let c = target_of(&mut state, job(22)).expect("PathCompletion の持ち主");
+        let c = target_of(&mut state, job(22)).expect("owner of PathCompletion");
         assert_eq!(c.target, ExpansionTarget::PathCompletion);
 
-        // BreadcrumbFlyout。
+        // BreadcrumbFlyout.
         let view_id0 = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.ui_components.breadcrumb_flyout = Some(
             crate::presentation::windows::window_state::ui_components::BreadcrumbFlyoutPending {
@@ -577,10 +602,10 @@ mod tests {
                 anchor: (0, 0),
             },
         );
-        let c = target_of(&mut state, job(24)).expect("BreadcrumbFlyout の持ち主");
+        let c = target_of(&mut state, job(24)).expect("owner of BreadcrumbFlyout");
         assert_eq!(c.target, ExpansionTarget::BreadcrumbFlyout);
 
-        // DialogPathCompletion。
+        // DialogPathCompletion.
         state.ui.ui_components.dialog_path_completion = Some(
             crate::presentation::windows::window_state::ui_components::DialogPathCompletionSlot {
                 dialog: window(),
@@ -588,10 +613,10 @@ mod tests {
                 job_id: job(25),
             },
         );
-        let c = target_of(&mut state, job(25)).expect("DialogPathCompletion の持ち主");
+        let c = target_of(&mut state, job(25)).expect("owner of DialogPathCompletion");
         assert_eq!(c.target, ExpansionTarget::DialogPathCompletion);
 
-        // CascadeDestMenu: 別の job が先に積まれていても、目的の job を探し当てる。
+        // CascadeDestMenu: finds the target job even if another job was queued before it.
         state.ui.ui_components.cascade_dest = Some(
             crate::presentation::windows::window_state::cascade_dest_menu::CascadeDestSlot {
                 inbox: std::rc::Rc::new(
@@ -603,10 +628,10 @@ mod tests {
                 pending: vec![(job(300), 1), (job(26), 2)],
             },
         );
-        let c = target_of(&mut state, job(26)).expect("CascadeDestMenu の持ち主");
+        let c = target_of(&mut state, job(26)).expect("owner of CascadeDestMenu");
         assert_eq!(c.target, ExpansionTarget::CascadeDestMenu);
 
-        // PreviewSibling: 受け手へ渡すと preview_advance が外れる。
+        // PreviewSibling: handing it to the receiver clears preview_advance.
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.layout_state.preview_advance = Some(PendingAdvance {
             job_id: job(23),
@@ -619,21 +644,21 @@ mod tests {
             from_folder_name: "sub".to_string(),
             generation: state.ui.layout_state.preview_generation,
         });
-        let c = target_of(&mut state, job(23)).expect("PreviewSibling の持ち主");
+        let c = target_of(&mut state, job(23)).expect("owner of PreviewSibling");
         assert_eq!(c.target, ExpansionTarget::PreviewSibling);
         PreviewAdvanceController::on_siblings_ready(&mut state, window(), c.job_id, c.result);
         assert!(
             state.ui.layout_state.preview_advance.is_none(),
-            "受け手が送りの待ちを外す"
+            "the receiver clears the advance wait"
         );
 
-        // 持ち主なし。
+        // No owner.
         assert!(target_of(&mut state, job(99)).is_none());
     }
 
     fn release(state: &mut WindowState, id: JobId, op: usize) -> DedicatedRelease {
         FileOperationController::release_dedicated_wait(state, id, op, &panic_err())
-            .expect("腕がある")
+            .expect("the arm exists")
     }
 
     #[test]
@@ -648,7 +673,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab().in_flight_sort,
             Some(id),
-            "job_id 不一致なら触らない"
+            "left untouched when job_id differs"
         );
         let r = release(&mut state, id, file_op::SORT);
         assert!(r.post.is_none() && !r.notify);
@@ -682,8 +707,9 @@ mod tests {
         assert!(state.ui.in_flight_duplicate_name.is_none());
     }
 
-    /// 待ちマークを当てずに捨て、走査を再投入しない。残すと後の `ensure_metadata_scan` の
-    /// idle_with_pending が未走査の値でマークを当てる。
+    /// The pending mark is discarded without being applied, and the scan is not resubmitted. If
+    /// left, idle_with_pending of a later `ensure_metadata_scan` would apply the mark with
+    /// unscanned values.
     #[test]
     fn metadata_scan_panic_does_not_resubmit_or_mark() {
         use crate::presentation::windows::window_state::tab::PendingMetadataMark;
@@ -705,12 +731,15 @@ mod tests {
         }
         let r = release(&mut state, id, file_op::METADATA_SCAN);
         assert!(r.post.is_none());
-        assert!(r.notify, "待ちマークがあったので通知する");
+        assert!(r.notify, "there was a pending mark, so it notifies");
         let tab = state.ui.pane_manager.panes[0].active_tab();
-        assert!(tab.metadata_scan.is_none(), "再投入していない");
-        assert!(tab.pending_metadata_mark.is_none(), "当てずに捨てる");
+        assert!(tab.metadata_scan.is_none(), "not resubmitted");
+        assert!(
+            tab.pending_metadata_mark.is_none(),
+            "discarded without being applied"
+        );
 
-        // 待ちマークが無ければ通知しない。
+        // Without a pending mark it does not notify.
         let id2 = job(82);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -724,7 +753,7 @@ mod tests {
                 .is_none()
         );
 
-        // 別の走査を待つマークは捨てない。
+        // A mark waiting for another scan is not discarded.
         let id3 = job(83);
         {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
@@ -770,18 +799,22 @@ mod tests {
             .navigator
             .get_current_path()
             .clone();
-        assert_ne!(current, requested, "前提: 現在地と要求パスは別");
+        assert_ne!(
+            current, requested,
+            "precondition: the current location and the requested path differ"
+        );
 
         let Some(AppMessage::ListDirComplete(completion)) =
             release(&mut state, id, file_op::LIST_DIR).post
         else {
-            panic!("ListDirComplete を組むはず");
+            panic!("expected ListDirComplete to be built");
         };
         assert_eq!(completion.path, requested);
         DirectoryListingController::handle_list_dir_complete(&mut state, window(), completion);
         assert_eq!(in_flight(&state), None);
 
-        // 控えの job_id が違えば現在地へ落ちる（古い値を別ジョブへ誤用しない）。
+        // If the noted job_id differs, it falls to the current location (a stale value is not
+        // misused for another job).
         {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
             tab.in_flight_listing = Some(id);
@@ -790,12 +823,13 @@ mod tests {
         let Some(AppMessage::ListDirComplete(completion)) =
             release(&mut state, id, file_op::LIST_DIR).post
         else {
-            panic!("ListDirComplete を組むはず");
+            panic!("expected ListDirComplete to be built");
         };
         assert_eq!(completion.path, current);
     }
 
-    /// Dedicated の全種別が panic の扱いを持つ。新しい Dedicated を足して腕を忘れると落ちる。
+    /// Every Dedicated kind has a panic handling. Fails when a new Dedicated kind is added and its
+    /// arm is forgotten.
     #[test]
     fn every_dedicated_op_has_a_panic_release() {
         use crate::application::job_manager::file_op::CompletionRoute;
@@ -814,16 +848,17 @@ mod tests {
                     &panic_err()
                 )
                 .is_some(),
-                "Dedicated の op_type {op} に panic の腕が無い（release_dedicated_wait に足す）"
+                "Dedicated op_type {op} has no panic arm (add it to release_dedicated_wait)"
             );
         }
         assert_eq!(
             count, 10,
-            "Dedicated の件数が変わった。新しい種別の腕を足したうえでこの数を更新する"
+            "The number of Dedicated kinds changed. Add the arm for the new kind, then update this number"
         );
     }
 
-    /// 計算が終わって結果を出している表示は、同じ job_id の panic 完了で消さない。
+    /// A display that has finished calculating and is showing a result is not cleared by a panic
+    /// completion with the same job_id.
     #[test]
     fn panic_does_not_clear_a_finished_folder_size() {
         use crate::presentation::windows::window_state::FolderSizeState;
@@ -865,14 +900,14 @@ mod tests {
                 op,
                 &panic_err(),
             )
-            .expect("腕がある");
+            .expect("the arm exists");
             assert!(release.post.is_none(), "op_type {op}");
             assert!(!release.notify, "op_type {op}");
         }
     }
 
-    /// panic 以外の `Err` は従来どおり何もしない（広げると、キャンセルのたびに待ちを解いて
-    /// 古い結果を受け手へ流すことになる）。
+    /// An `Err` other than a panic still does nothing, as before (widening this would release the
+    /// wait on every cancel and flow a stale result to the receiver).
     #[test]
     fn dedicated_non_panic_err_is_still_ignored() {
         let (mut state, _d, _fs) = setup_test_state();
@@ -894,7 +929,8 @@ mod tests {
         }
     }
 
-    /// panic の完了でも汎用経路（processing カウント・全ペイン再列挙）へは載せない（#477）。
+    /// Even a panic completion is not put on the generic route (the processing count,
+    /// re-enumerating all panes) (#477).
     #[test]
     fn dedicated_panic_does_not_take_generic_path() {
         let (mut state, _d, _fs) = setup_test_state();
@@ -914,8 +950,8 @@ mod tests {
         );
 
         assert_eq!(state.ui.processing_tasks_count, 2);
-        // 待ちの解除は投函するメッセージが担う。ここで直接外したり、再列挙で別ジョブを
-        // 立てたりしない。
+        // Releasing the wait is the job of the posted message. Nothing here clears it directly or
+        // starts another job by re-enumerating.
         assert_eq!(in_flight(&state), Some(id));
     }
 }

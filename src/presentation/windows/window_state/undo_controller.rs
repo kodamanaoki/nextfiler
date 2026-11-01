@@ -1,15 +1,18 @@
-//! Undo/Redo コマンドスタック基盤（Issue #541 / T5-1）。
+//! Foundation of the Undo/Redo command stack (Issue #541 / T5-1).
 //!
-//! 設計方針: **すべてのファイル操作を統一履歴 (`undo_stack`) に記録**し、そのうち
-//! **逆操作が定義済みのエントリだけ Undo 可能**とする。これにより、今後 reverse 実装を
-//! 増やすだけで Undo 可能範囲を拡張でき、スタック構造を作り直す必要がない。
+//! Design policy: **record every file operation in one unified history (`undo_stack`)**, and
+//! make **only the entries whose reverse operation is defined undoable**. This way the undoable
+//! range grows just by adding more reverse implementations, with no need to rebuild the stack
+//! structure.
 //!
-//! Phase 1 では Rename / Create(dir/file/duplicate) / Delete のみ reverse を実装する。
-//! Copy/Move/Compress/Extract/属性/timestamp は記録のみ（`OperationRecord::Opaque`）で
-//! `undo_action()` が `None` を返すため、現状は Undo 対象にならない（データを壊さない）。
+//! Phase 1 implements the reverse only for Rename / Create (dir/file/duplicate) / Delete.
+//! Copy/Move/Compress/Extract/attributes/timestamp are only recorded
+//! (`OperationRecord::Opaque`) and `undo_action()` returns `None` for them, so they are
+//! currently not Undo targets (no data is damaged).
 //!
-//! クラウド FS は本 Issue ではスコープ外のため、可逆性をごみ箱能力
-//! (`ShellActionFileSystem`) の有無で判定し、ローカル FS のみ Undo 可能にする。
+//! Cloud file systems are out of scope for this Issue, so reversibility is decided by whether the
+//! file system has the Recycle Bin capability (`ShellActionFileSystem`), and only local file
+//! systems are undoable.
 
 use super::OpLabel;
 use super::WindowState;
@@ -30,61 +33,67 @@ use windows::Win32::Foundation::HWND;
 
 pub mod selective;
 
-/// `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo（再適用）に使う。
-/// Undo（取り消し）はいずれも `created` の削除（ごみ箱送り）で共通。
+/// Holds which forward operation a `Create` record was created by, and is used for Redo
+/// (re-application). Every Undo is the same: delete `created` (send it to the Recycle Bin).
 #[derive(Clone)]
 pub enum CreateKind {
-    /// `create_dir(parent, name)` で再生成。
+    /// Recreate with `create_dir(parent, name)`.
     ///
-    /// **親を控えるのは [`File`](Self::File) と同じ理由**（#1855）。`created.parent()` で
-    /// 割り戻す形だと、名前に区切りを持てる FS（Google Drive は `/` と `\` を許す）で親が
-    /// 実在しない場所になる。
+    /// **The parent is noted for the same reason as [`File`](Self::File)** (#1855). Deriving it
+    /// back with `created.parent()` points to a place that does not exist, on a file system whose
+    /// names can contain separators (Google Drive allows `/` and `\`).
     Dir { parent: PathBuf },
-    /// `create_file(parent, name)` で再生成。
+    /// Recreate with `create_file(parent, name)`.
     File { parent: PathBuf },
-    /// シェルの「新規作成」テンプレート（#884）から再生成。
+    /// Recreate from a shell "New" template (#884).
     ///
-    /// [`File`](Self::File) と分けるのは **Redo のため**。あちらの再生成は空ファイルの作成なので、
-    /// 混ぜると `.zip`（`Data`）や Office のひな形（`FileName`）が Undo → Redo で 0 バイトに
-    /// 化ける。テンプレートは値（レジストリ由来のバイト列かひな形パス）なので記録に持てる。
+    /// It is separate from [`File`](Self::File) **for Redo**. That one recreates by creating an
+    /// empty file, so mixing them would turn a `.zip` (`Data`) or an Office template (`FileName`)
+    /// into 0 bytes on Undo → Redo. A template is a value (bytes from the registry or a template
+    /// path), so the record can hold it.
     FromTemplate {
         parent: PathBuf,
         template: crate::domain::shell_new::ShellNewTemplate,
     },
 }
 
-/// 複製 1 件の実績（#1427）。Undo は `created` を消し、Redo は `item` を再投入する。
+/// The results of one duplicate (#1427). Undo deletes `created`, and Redo resubmits `item`.
 ///
-/// `created` を再合成せずジョブの報告（`TransferUndoInfo`）から持つのは、**実際に作れた分だけ**
-/// を記録するため。複数選択の複製は 1 件ずつ独立に成否が決まるので、投入した一覧をそのまま
-/// 積むと、失敗した項目の生成物を Undo が消しに行く（#1079 / #935 と同じ「実績で確定する」型）。
+/// `created` is taken from the job's report (`TransferUndoInfo`) instead of being resynthesized,
+/// so that **only what was actually created** is recorded. In a multi-selection duplicate each
+/// item succeeds or fails independently, so stacking the submitted list as it is would make Undo
+/// go and delete the created items of the items that failed (the same "settle by results" type as
+/// #1079 / #935).
 #[derive(Clone)]
 pub struct DuplicateRecordItem {
-    /// 何をどんな名前で複製したか。Redo はこれをそのまま前向きジョブへ戻す。
+    /// What was duplicated and under what name. Redo hands this back to the forward job as it is.
     pub item: crate::application::job_manager::DuplicateItem,
-    /// 生成物（FS 境界形）。Undo が消しに行く対象。
+    /// The created item (FS boundary form). What Undo goes to delete.
     pub created: PathBuf,
 }
 
-/// リンク作成 1 件の実績（#1342 / #2369）。Undo は `link` を消し、Redo は `target` への
-/// リンクを `link` の名前で作り直す。
+/// The results of one link creation (#1342 / #2369). Undo deletes `link`, and Redo recreates the
+/// link to `target` under the name `link`.
 ///
-/// `identity` は作成直後に控えた同一性。Undo のジョブ（`UndoLinksJob`）が消す前に今の項目と
-/// 照合し、別の項目に入れ替わっていたもの・照会できないものを消さない。巻き戻しで残ったか
-/// 確かめられなかったリンク（#2369）も控えがあれば記録に載るので、Undo 時の照合が唯一の
-/// 安全弁になる。`None`（作成直後の照会が失敗した通常のリンク）は従来どおり照合せずに消す。
+/// `identity` is the identity noted right after creation. Before deleting, the Undo job
+/// (`UndoLinksJob`) checks it against the current item and does not delete one that was replaced
+/// by a different item or one that cannot be queried. A link that remained after a rollback or
+/// whose state could not be confirmed (#2369) also goes into the record if a note exists, so the
+/// check at Undo time is the only safety valve. `None` (an ordinary link whose query right after
+/// creation failed) is deleted without a check, as before.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkRecordItem {
-    /// リンク先（出所）。
+    /// The link target (source).
     pub target: PathBuf,
-    /// 作ったリンク（FS 境界形）。
+    /// The link that was created (FS boundary form).
     pub link: PathBuf,
     pub identity: Option<crate::domain::link::LinkIdentity>,
 }
 
-/// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。ジョブへは
-/// `old ^ new`（この操作が変えたビット）を mask として渡し、そのビットだけ戻す／付け直す
-/// （#1464）。mask の外は適用時点の実際の属性が残る。
+/// One item of a batch attribute change (#939). The old value is used for Undo and the new value
+/// for Redo. The job is given `old ^ new` (the bits this operation changed) as a mask, and only
+/// those bits are restored / reapplied (#1464). Outside the mask, the actual attributes at the
+/// time of application remain.
 #[derive(Clone)]
 pub struct AttrChangeItem {
     pub path: PathBuf,
@@ -93,7 +102,8 @@ pub struct AttrChangeItem {
 }
 
 impl AttrChangeItem {
-    /// Undo 用のジョブ entry `(パス, 値, mask)`: 変えたビットだけ旧値へ戻す。
+    /// The job entry `(path, value, mask)` for Undo: restores only the changed bits to the old
+    /// value.
     pub fn undo_entry(&self) -> (PathBuf, u32, u32) {
         (
             self.path.clone(),
@@ -102,7 +112,8 @@ impl AttrChangeItem {
         )
     }
 
-    /// Redo 用のジョブ entry `(パス, 値, mask)`: 変えたビットだけ新値へ付け直す。
+    /// The job entry `(path, value, mask)` for Redo: reapplies only the changed bits to the new
+    /// value.
     pub fn redo_entry(&self) -> (PathBuf, u32, u32) {
         (
             self.path.clone(),
@@ -112,32 +123,37 @@ impl AttrChangeItem {
     }
 }
 
-/// タイムスタンプ一括変更（#939）の 1 項目。`new` は変更する種別のみ `Some`、`old` は同じ種別の
-/// 変更前の値を `Some` で保持する。変更しなかった種別は両者とも `None`（ジョブが据え置く）。
+/// One item of a batch timestamp change (#939). `new` is `Some` only for the kinds being
+/// changed, and `old` holds the pre-change value of the same kinds as `Some`. A kind that was not
+/// changed is `None` in both (the job leaves it as it is).
 #[derive(Clone)]
 pub struct TimestampChangeItem {
     pub path: PathBuf,
-    /// 表示名（#2672）。失敗通知の項目名に使う。クラウドのフラット ID パスでは `file_name` が ID。
+    /// Display name (#2672). Used as the item name in the failure notification. On a cloud
+    /// flat-ID path, `file_name` is the ID.
     pub name: String,
     pub old: FileTimestamps,
     pub new: FileTimestamps,
 }
 
 impl TimestampChangeItem {
-    /// **変更した種別すべてに旧値があるか**（#1621）。無ければこの項目は元へ戻せない。
+    /// **Whether every kind that was changed has an old value** (#1621). If not, this item cannot
+    /// be restored.
     ///
-    /// Undo は `old` を絶対値で書き戻すので、`new` が `Some` の種別に `old` が無いと、その種別は
-    /// 「据え置き」になる。3 種とも欠ければ `update_timestamps(None, None, None)` ＝**成功扱いの
-    /// no-op**（ローカルは `SetFileTime` に NULL を 3 つ、Google Drive は `if let Some(mtime)` に
-    /// 入らず `Ok(())`）。エラーも失敗も出ないまま履歴だけが 1 段進み、利用者からは「取り消した」
-    /// ように見えて値は戻らない。
+    /// Undo writes `old` back as an absolute value, so if a kind whose `new` is `Some` has no
+    /// `old`, that kind is "left as it is". If all three are missing, it is
+    /// `update_timestamps(None, None, None)` = a **no-op treated as success** (locally,
+    /// `SetFileTime` gets three NULLs; on Google Drive it does not enter `if let Some(mtime)` and
+    /// returns `Ok(())`). No error or failure is raised and only the history advances one step, so
+    /// to the user it looks "undone" while the values do not come back.
     ///
-    /// 旧値が欠ける経路は実在する。`read_timestamps` を実装しているのはローカル FS だけなので、
-    /// `TimestampSupport::ModifiedOnly` の Google Drive では `capture_old_timestamps` の
-    /// フォールバック `item.last_modified` が唯一の供給元で、`modifiedTime` を返さない項目
-    /// （`DriveFile` の同フィールドは `serde(default)` の `Option`）では `None` のまま記録される。
-    /// ローカルでも `read_timestamps` は「取得できない種別のみ `None`」を返す契約なので、
-    /// 作成/アクセス日時で同じ形になりうる。
+    /// A route on which the old value is missing really exists. Only the local file system
+    /// implements `read_timestamps`, so on Google Drive (`TimestampSupport::ModifiedOnly`) the
+    /// fallback `item.last_modified` of `capture_old_timestamps` is the only supplier, and an item
+    /// that does not return `modifiedTime` (the same field of `DriveFile` is an `Option` with
+    /// `serde(default)`) is recorded as `None`. Locally too, `read_timestamps` is contracted to
+    /// return `None` only for the kinds it cannot obtain, so the same shape can occur for the
+    /// created / accessed times.
     pub fn old_covers_changes(&self) -> bool {
         [
             (self.new.created, self.old.created),
@@ -149,32 +165,38 @@ impl TimestampChangeItem {
     }
 }
 
-/// 削除で仮想ごみ箱（#1434）へ退避した分の記録。
+/// The record of what a delete set aside into the Virtual Trash (#1434).
 #[derive(Clone)]
 pub struct VirtualTrashRecord {
-    /// 退避先（ローカル）の FS。取り消す時点の設定からは引かない（切ったあとでも戻せるように）。
+    /// The (local) file system of the set-aside destination. It is not looked up from the settings
+    /// at the time of undo (so that the items can be restored even after the setting is turned
+    /// off).
     pub local_fs: Arc<dyn FileSystem>,
-    /// `(元パス, 退避先のローカルパス)`。元パスは投入した綴りのまま（`paths` と突き合う）。
+    /// `(original path, local path of the set-aside destination)`. The original path keeps the
+    /// spelling as submitted (it matches against `paths`).
     pub items: Vec<(PathBuf, PathBuf)>,
 }
 
-/// 前向きの移動の後始末（#2029）で消えた出所フォルダー。`path` は消える前の境界パス、
-/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`——Undo の戻し転送が
-/// `ensure_dest_subdir` で作り直すときの相対セグメント列と同じ形。読み手は移動の Undo の
-/// タグ付け替え（#2784）。
+/// A source folder removed by the cleanup of a forward move (#2029). `path` is the boundary path
+/// before it was removed, and `rel_dir` is the hierarchy `[top_name] + sub_dirs` from
+/// `src_parent` — the same shape as the relative segment list the return transfer of Undo uses
+/// when it recreates the folder with `ensure_dest_subdir`. Its reader is the tag re-pointing of
+/// the Undo of a move (#2784).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedDir {
     pub path: PathBuf,
     pub rel_dir: Vec<String>,
 }
 
-/// すべてのファイル操作を記録する統一履歴レコード。
+/// The unified history record that records every file operation.
 ///
-/// `undo_action`/`redo_action` 相当の逆操作・再適用は [`UndoController`] が種別ごとに
-/// JobManager へ投入する。`is_undoable` が `false` のレコードは記録されるだけで Undo されない。
+/// The reverse operation and re-application equivalent to `undo_action` / `redo_action` are
+/// submitted to the JobManager by [`UndoController`] for each kind. A record whose `is_undoable`
+/// is `false` is only recorded and never undone.
 #[derive(Clone)]
 pub enum OperationRecord {
-    /// リネーム。Undo = `new_path` を `old_name` へ戻す。Redo = `old_path` を `new_name` へ。
+    /// Rename. Undo = rename `new_path` back to `old_name`. Redo = rename `old_path` to
+    /// `new_name`.
     Rename {
         fs: Arc<dyn FileSystem>,
         old_path: PathBuf,
@@ -182,23 +204,26 @@ pub enum OperationRecord {
         new_path: PathBuf,
         new_name: String,
     },
-    /// 生成（create_dir / create_file / duplicate）。Undo = `created` を削除（ごみ箱）。
-    /// Redo = `kind` に応じて元の前向き操作を再実行する。
+    /// Create (create_dir / create_file / duplicate). Undo = delete `created` (to the Recycle
+    /// Bin). Redo = rerun the original forward operation according to `kind`.
     Create {
         fs: Arc<dyn FileSystem>,
         created: PathBuf,
         name: String,
         kind: CreateKind,
     },
-    /// 削除（ごみ箱送り）。Undo = `trash_paths`（ごみ箱内パス）へ `restore_items` で復元。
-    /// シェルを持たなくてもサーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）は
-    /// `restore_trashed` で戻す（[`restores_deleted_items`]）。
-    /// Redo = 元 `paths` を再度ごみ箱送り。`trash_paths` は削除時に捕捉したごみ箱内シェルパスで、
-    /// 空（捕捉漏れ／恒久削除／戻せないクラウド）のときは Undo 不可（記録のみ。#563）。
+    /// Delete (send to the Recycle Bin). Undo = restore into `trash_paths` (paths inside the
+    /// Recycle Bin) with `restore_items`. A file system that can bring back the server-side bin
+    /// by ID even without a shell (Google Drive, #2712) restores with `restore_trashed`
+    /// ([`restores_deleted_items`]).
+    /// Redo = send the original `paths` to the Recycle Bin again. `trash_paths` are the shell paths
+    /// inside the Recycle Bin captured at delete time, and when empty (missed capture / permanent
+    /// deletion / a cloud that cannot restore) the record cannot be undone (record only. #563).
     ///
-    /// 仮想ごみ箱（#1434）へ退避した項目は `virtual_trash` が持つ。Undo は退避先から戻す
-    /// （`trash_paths` が同時にあれば同じジョブでシェルの復元もする）。`paths` / `names` は両方の
-    /// 材料を合わせた「実際に消えた分」。
+    /// Items set aside into the Virtual Trash (#1434) are held by `virtual_trash`. Undo restores
+    /// them from the set-aside destination (if `trash_paths` is also present, the same job also
+    /// restores through the shell). `paths` / `names` are "what actually disappeared", combining
+    /// the material of both.
     Delete {
         fs: Arc<dyn FileSystem>,
         paths: Vec<PathBuf>,
@@ -206,255 +231,308 @@ pub enum OperationRecord {
         trash_paths: Vec<PathBuf>,
         virtual_trash: Option<VirtualTrashRecord>,
     },
-    /// 同一 FS・上書きなしのコピー（#560）。`items` はトップレベルの `(src, dest)` 対。
-    /// Undo = 生成した `dest` 群をごみ箱送り。Redo = `src` 群を `dest_dir` へ再コピー。
+    /// A copy within the same file system without overwriting (#560). `items` are the top-level
+    /// `(src, dest)` pairs. Undo = send the created `dest`s to the Recycle Bin. Redo = copy the
+    /// `src`s to `dest_dir` again.
     Copy {
         src_fs: Arc<dyn FileSystem>,
         dest_fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
-        /// 項目ごとの配置（#1645 / #1479）。規約は [`PendingTransfer::placements`] と同じ
-        /// （キーは出所パス）。
+        /// Per-item placement (#1645 / #1479). The convention is the same as
+        /// [`PendingTransfer::placements`] (the key is the source path).
         placements: ItemPlacements,
-        /// 前回の前向き／やり直しで配下が着地した場所（#2781 / 旧 #2779）。キーはトップレベル
-        /// 項目の出所 `src`（`TransferUndoInfo::descendant_items` と同じ規約）。MEGA へ作り直した
-        /// 配下のタグを Redo で付け替える材料。ストリーミング転送でしか埋まらない。
+        /// Where the descendants landed in the previous forward run / redo (#2781 / formerly
+        /// #2779). The key is the source `src` of the top-level item (the same convention as
+        /// `TransferUndoInfo::descendant_items`). Material for re-pointing, on Redo, the tags of
+        /// the descendants that were recreated in MEGA. It is filled only by streaming transfers.
         descendant_landings:
             HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
-        /// 出所での表示名（#2789）。規約は [`PendingTransfer::src_names`] と同じ（キーは出所パス）。
+        /// The display name at the source (#2789). The convention is the same as
+        /// [`PendingTransfer::src_names`] (the key is the source path).
         src_names: HashMap<PathBuf, String>,
     },
-    /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
-    /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
-    /// 降下集約（#1984）を含む move では、戻し先の階層と名前まで `undo_placements` が持つ（#2030）。
-    /// 同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向／別アカウント間, #542）の双方を
-    /// 表す。`request_move_items` が `is_same_filesystem` でネイティブ／戻し転送を自動選択する。
+    /// A move without overwriting. `src_parent` is the source directory (the destination of the
+    /// Undo restore, captured at submission).
+    /// Undo = move the `dest`s to `src_parent` (back to the original place). Redo = move the
+    /// `src`s to `dest_dir`.
+    /// In a move that includes descent aggregation (#1984), `undo_placements` holds down to the
+    /// hierarchy and name of the restore destination (#2030).
+    /// It represents both the same file system (local, #560) and across file systems (local <->
+    /// cloud in both directions / between different accounts, #542). `request_move_items`
+    /// automatically chooses the native route or the return transfer with `is_same_filesystem`.
     Move {
         src_fs: Arc<dyn FileSystem>,
         dest_fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
         src_parent: PathBuf,
-        /// 項目ごとの**前向きの**配置（#1645 / #1479）。規約は [`PendingTransfer::placements`]
-        /// と同じ（キーは出所パス）。Redo が使う。
+        /// Per-item **forward** placement (#1645 / #1479). The convention is the same as
+        /// [`PendingTransfer::placements`] (the key is the source path). Redo uses it.
         placements: ItemPlacements,
-        /// 項目ごとの**戻し先**の配置（#2030）。**キーは宛先パス**で、値は「`src_parent` から
-        /// 元の親までのセグメント列」と「元の名前」。空 ＝ 従来の戻し方（`src_parent` の直下へ
-        /// 宛先で名乗っていた名前のまま）。
+        /// Per-item placement of the **restore destination** (#2030). **The key is the destination
+        /// path**, and the value is "the segment list from `src_parent` to the original parent" and
+        /// "the original name". Empty = the conventional way of restoring (directly under
+        /// `src_parent`, with the name the item had at the destination).
         ///
-        /// [`placements`](Self::Move::placements) で兼ねられない——あちらは**前向きの**配置を
-        /// 出所パスで引く別物で、降下集約（#1984）では「宛先に着いた畳んだ名前」しか語らない。
-        /// 埋まるのは降下した move だけで、そのときは
-        /// [`build_transfer_record`] が両向きを `items` から導き、**導けなければ非可逆**へ倒す。
+        /// It cannot be covered by [`placements`](Self::Move::placements) — that is a different
+        /// thing that looks up the **forward** placement by source path, and under descent
+        /// aggregation (#1984) it only tells "the folded name that arrived at the destination".
+        /// It is filled only by a move that descended, and in that case
+        /// [`build_transfer_record`] derives both directions from `items`, and **falls to the
+        /// irreversible side if it cannot derive them**.
         undo_placements: ItemPlacements,
-        /// 転送時にアクセス権を調整した項目の、**調整前**のアクセス権（#1583）。設定が既定
-        /// （現行挙動）なら空。
+        /// The access rights **before the adjustment** of the items whose access rights were
+        /// adjusted during the transfer (#1583). Empty if the setting is the default (the current
+        /// behavior).
         ///
-        /// 移動は同じオブジェクトの付け替えなので、**戻し転送だけでは権限が戻らない**——
-        /// 取り消したはずの操作が「私的フォルダーの遮断が外れたまま」を残す。Undo はこれを
-        /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore) として戻し転送の
-        /// ジョブへ渡し、着地した項目へ書き戻す。[`Copy`](Self::Copy) が同じものを持たないのは、
-        /// あちらの Undo が宛先ごとごみ箱へ送るから（調整も一緒に消える）。
+        /// A move re-links the same object, so **the return transfer alone does not bring the
+        /// permissions back** — an operation that was supposed to be undone leaves "the private
+        /// folder's block still removed". Undo passes this to the job of the return transfer as
+        /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore) and writes it back to the
+        /// landed item. [`Copy`](Self::Copy) does not hold the same thing because its Undo sends
+        /// the destination itself to the Recycle Bin (the adjustment disappears with it).
         acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
-        /// 元の移動が出所を消す前に照合したか（#2621）。**Redo はこれに従う**——設定から
-        /// 解き直すと、宛先入力ダイアログでその 1 回だけ付けた検証が外れ、同じ移動のやり直しが
-        /// 照合なしで出所を消す（PR#2623 レビュー P2）。Undo の戻し転送は常に照合しない。
+        /// Whether the original move checked before deleting the source (#2621). **Redo follows
+        /// this** — if it were re-resolved from the settings, the verification applied only that
+        /// one time in the destination input dialog would be lost, and redoing the same move would
+        /// delete the source without a check (PR#2623 review P2). The return transfer of Undo never
+        /// checks.
         verify: bool,
-        /// 出所での表示名（#2789）。規約は [`PendingTransfer::src_names`] と同じ（キーは出所パス）。
+        /// The display name at the source (#2789). The convention is the same as
+        /// [`PendingTransfer::src_names`] (the key is the source path).
         src_names: HashMap<PathBuf, String>,
-        /// 前向きの移動の後始末（#2029）で消えた出所フォルダー（#2784）。前向きの記録だけが
-        /// 埋め、Undo/Redo で作り直す記録・分割はそのまま引き継ぐ。読み手は移動の Undo の
-        /// タグ付け替え。
+        /// The source folders removed by the cleanup of the forward move (#2029) (#2784). Only the
+        /// forward record fills it, and the record / split recreated by Undo/Redo carry it over
+        /// as it is. Its reader is the tag re-pointing of the Undo of a move.
         removed_dirs: Vec<RemovedDir>,
     },
-    /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
-    /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
+    /// Duplicate (#1087 / #1427). **One duplicate operation = one record**, and for a
+    /// multi-selection it holds everything that was actually created. Undo = send the created
+    /// items to the Recycle Bin. Redo = recreate `items` under the same names.
     ///
-    /// [`Create`](Self::Create) と分けるのは、生成物が複数になりうるから。`Create` は生成物を
-    /// 1 つしか持てず、単一複製の頃はそれで足りていた（`CreateKind::Duplicate`）。件数ぶんの
-    /// `Create` を積む形にはしない——1 回の操作が `Z` を N 回要求するのは、一括リネーム
-    /// （[`BatchRename`](Self::BatchRename)）や一括属性変更が「1 バッチ = 1 操作」を選んだのと
-    /// 同じ理由で不誠実になる。
+    /// It is separate from [`Create`](Self::Create) because there can be several created items.
+    /// `Create` can hold only one created item, which was enough in the days of a single
+    /// duplicate (`CreateKind::Duplicate`). We do not stack as many `Create`s as there are items —
+    /// one operation demanding `Z` N times would be unfair, for the same reason that batch rename
+    /// ([`BatchRename`](Self::BatchRename)) and batch attribute change chose "one batch = one
+    /// operation".
     Duplicate {
         fs: Arc<dyn FileSystem>,
-        /// 複製先フォルダーは `items` の各 `item.dest_dir` が項目ごとに持つ（#2261）。Redo の
-        /// 投入先もそこから引く。
+        /// The destination folder of the duplicate is held per item by each `item.dest_dir` of
+        /// `items` (#2261). The submission target of Redo is looked up from there too.
         items: Vec<DuplicateRecordItem>,
     },
-    /// 一括フォルダー作成（#1365）。**1 回の一括作成 = 1 レコード**。Undo = `created_roots`
-    /// （各項目で最初に新規になった段）だけをごみ箱へ送る——既存だった中間・葉は消さない。
-    /// Redo = `entries` を同じ `parent` へ `request_create_dirs` で投げ直す（既存の段は
-    /// スキップされる）。
+    /// Batch folder creation (#1365). **One batch creation = one record**. Undo = send only
+    /// `created_roots` (the level that first became new in each item) to the Recycle Bin — the
+    /// intermediate levels and leaves that already existed are not deleted.
+    /// Redo = throw `entries` at the same `parent` again with `request_create_dirs` (levels that
+    /// already exist are skipped).
     CreateDirs {
         fs: Arc<dyn FileSystem>,
-        /// 作成先の親（FS 境界形）。Redo の投入先。
+        /// The parent of the creation destination (FS boundary form). The submission target of
+        /// Redo.
         parent: PathBuf,
-        /// 投入した項目（親からのセグメント列）。Redo で再投入する。
+        /// The submitted items (segment lists from the parent). Resubmitted on Redo.
         entries: Vec<Vec<String>>,
-        /// 実際に新規に作った根のパス。Undo の対象。
+        /// The paths of the roots that were actually newly created. The target of Undo.
         created_roots: Vec<PathBuf>,
-        /// `entries` と同順・同数。各項目が属する根（`created_roots` のどれか）。何も作らな
-        /// かった項目は `None`。Undo の部分失敗で項目を送れた根／残った根へ振り分けるのに使う
-        /// （#2492）。根はシェルの実パスで、昇格の作り直し（#2344）で入力の綴りと別名になりうる
-        /// ので、入力から引き直さずジョブが辿った根との対応をそのまま持つ。
+        /// Same order and count as `entries`. The root each item belongs to (one of
+        /// `created_roots`). `None` for an item that created nothing. Used to sort the items into
+        /// the roots that could be sent / the roots that remained on a partial failure of Undo
+        /// (#2492). A root is a real shell path and, through the recreation by elevation (#2344),
+        /// can have a different spelling from the input, so the correspondence with the roots the
+        /// job walked is held as it is instead of being looked up again from the input.
         entry_roots: Vec<Option<PathBuf>>,
     },
-    /// ファイル一括作成（#2678）。**1 回の一括作成 = 1 レコード**で、`created` は実際に作れた
-    /// ファイルだけ（ジョブの実績から確定する）。Undo = `created` をごみ箱へ送る。Redo = 同じ
-    /// 名前（`created` の末尾名）で同じ `parent` へ `template` から作り直す。
+    /// Batch file creation (#2678). **One batch creation = one record**, and `created` is only the
+    /// files that were actually created (settled from the job's results). Undo = send `created`
+    /// to the Recycle Bin. Redo = recreate from `template` in the same `parent` under the same
+    /// names (the last component of `created`).
     ///
-    /// [`Create`](Self::Create) の `FromTemplate` を件数ぶん積まないのは、[`Duplicate`](Self::Duplicate)
-    /// と同じ理由（1 回の操作が `Z` を N 回要求するのは不誠実）。名前は呼び出し側が確定させて
-    /// 渡し、ジョブは採番し直さない（既存と重なった項目は失敗になる）ので、記録の名前がそのまま
-    /// やり直しの名前になる。ローカル宛先限定。
+    /// The reason `FromTemplate` of [`Create`](Self::Create) is not stacked as many times as there
+    /// are items is the same as for [`Duplicate`](Self::Duplicate) (one operation demanding `Z` N
+    /// times is unfair). The names are fixed and passed by the caller, and the job does not
+    /// renumber (an item that collides with an existing one fails), so the names in the record
+    /// become the names of the redo as they are. Local destinations only.
     CreateFiles {
         fs: Arc<dyn FileSystem>,
-        /// 作成先のフォルダー。Redo の投入先。
+        /// The destination folder. The submission target of Redo.
         parent: PathBuf,
-        /// 作った中身（空ファイルは `NullFile` のテンプレート）。Redo が同じ中身で作り直す。
+        /// What was created (an empty file is the `NullFile` template). Redo recreates with the
+        /// same content.
         template: crate::domain::shell_new::ShellNewTemplate,
-        /// 実際に作ったファイル。Undo の対象。
+        /// The files that were actually created. The target of Undo.
         created: Vec<PathBuf>,
     },
-    /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
-    /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
+    /// Shortcut (`.lnk`) creation (#590). `items` are pairs of `(link target, created .lnk)`.
+    /// Undo = send the created `.lnk`s to the Recycle Bin. Redo = recreate from `items`. Local
+    /// destinations only.
     Shortcut {
         fs: Arc<dyn FileSystem>,
         items: Vec<(PathBuf, PathBuf)>,
     },
-    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。
+    /// Link (symbolic link / hard link / junction) creation (#1342).
     ///
-    /// Undo = 生成したリンク群を、控えと照合してからごみ箱送り（#2369。reparse point の
-    /// ごみ箱送りはリンク自体だけを消す——`reparse_point_tests`）。照会できなかった項目は
-    /// 消さずにこの記録へ残る（`split_history_outcome`）。Redo = `items` の名前で同じ
-    /// `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。ローカル宛先限定。
+    /// Undo = send the created links to the Recycle Bin after checking them against the note
+    /// (#2369. Sending a reparse point to the Recycle Bin deletes only the link itself —
+    /// `reparse_point_tests`). An item that could not be queried is not deleted and stays in this
+    /// record (`split_history_outcome`). Redo = recreate in the same `dest_dir` under the names of
+    /// `items` (put the recorded name in `dest_name`). Local destinations only.
     Link {
         fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         mode: crate::domain::link::LinkMode,
         items: Vec<LinkRecordItem>,
-        /// 同じ操作で既存の項目を上書きして作ったリンクの名前（#2380）。上書きは元に戻せない
-        /// ので Undo では消さず（`items` に入れない）、件数を Undo 時にトーストで知らせる。
-        /// Redo は `items` だけを作り直し、この名前は新しい記録へ引き継ぐ。
+        /// The names of links created by overwriting existing items in the same operation (#2380).
+        /// An overwrite cannot be undone, so Undo does not delete them (they are not put in
+        /// `items`) and notifies the count by a toast at Undo time. Redo recreates only `items`
+        /// and carries this name over to the new record.
         overwritten: Vec<String>,
     },
-    /// 一括リネーム（#935, 親 #43）。**1 バッチ = 1 操作**として、実行した全リネームを
-    /// `undo` に保持する。Undo = 各項目を `new_path → old_name` へ逆順で戻す。
-    /// Redo = `old_path → new_name` を前向き順で再適用する。いずれも
-    /// [`BatchRenameUndo::to_undo_plan`] / [`to_redo_plan`] でプラン化し、前向きと同じ
-    /// `request_batch_rename` へ投入する（専用ジョブを増やさない）。
+    /// Batch rename (#935, parent #43). As **one batch = one operation**, it holds all the
+    /// renames that were executed in `undo`. Undo = revert each item from `new_path → old_name` in
+    /// reverse order.
+    /// Redo = reapply `old_path → new_name` in forward order. Both are turned into a plan with
+    /// [`BatchRenameUndo::to_undo_plan`] / [`to_redo_plan`] and submitted to the same
+    /// `request_batch_rename` as the forward direction (no dedicated job is added).
     ///
     /// [`to_redo_plan`]: BatchRenameUndo::to_redo_plan
     BatchRename {
         fs: Arc<dyn FileSystem>,
         undo: BatchRenameUndo,
     },
-    /// 属性一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old_attributes` へ、
-    /// Redo = `new_attributes` へ絶対値設定する。属性ビットを持つのはローカル FS のみ。逆適用は
-    /// 削除を伴わない絶対値設定なので、部分失敗しても未変更項目への再設定は無害（冪等的）。
+    /// Batch attribute change (#939). **One dialog application = one operation**. Undo = set each
+    /// item to `old_attributes`, Redo = to `new_attributes`, as absolute values. Only the local
+    /// file system has attribute bits. The reverse application is an absolute-value setting with
+    /// no deletion, so even on a partial failure, setting an unchanged item again is harmless
+    /// (idempotent).
     SetAttributes {
         fs: Arc<dyn FileSystem>,
         items: Vec<AttrChangeItem>,
     },
-    /// タイムスタンプ一括変更（#939）。**1 ダイアログ適用 = 1 操作**。Undo = 各項目を `old`
-    /// （変更した種別の旧値）へ、Redo = `new` へ設定する。変更しなかった種別は据え置く。
+    /// Batch timestamp change (#939). **One dialog application = one operation**. Undo = set each
+    /// item to `old` (the old values of the kinds that were changed), Redo = to `new`. The kinds
+    /// that were not changed are left as they are.
     UpdateTimestamps {
         fs: Arc<dyn FileSystem>,
         items: Vec<TimestampChangeItem>,
     },
-    /// 画像ファイルの回転（#2016）。**1 回の回転操作 = 1 操作**で、`items` は実際に無劣化で回せた
-    /// ファイルだけ（ジョブの実績から確定する）。Undo = 同じ項目を `turn` の逆向きへ回す。
-    /// Redo = `turn` の向きへ回し直す。どちらも無劣化だけで回す——無劣化の回転の逆は無劣化
-    /// （右回転は高さ、左回転は幅が MCU の倍数という条件が、回した後の寸法でちょうど入れ替わる）
-    /// なので、元の画素へ戻る。再エンコードで回した分は画質が戻らないので、ここには載せない
-    /// （`Opaque` として記録だけ積む）。
+    /// Rotation of image files (#2016). **One rotate operation = one operation**, and `items` are
+    /// only the files that were actually rotated losslessly (settled from the job's results).
+    /// Undo = rotate the same items in the opposite direction of `turn`.
+    /// Redo = rotate again in the direction of `turn`. Both rotate losslessly only — the inverse of
+    /// a lossless rotation is lossless (the condition that the height for a right rotation, or the
+    /// width for a left rotation, is a multiple of the MCU swaps exactly with the dimensions after
+    /// the rotation), so the original pixels come back. What was rotated by re-encoding cannot get
+    /// its quality back, so it is not put here (only a record is stacked as `Opaque`).
     RotateImages {
         fs: Arc<dyn FileSystem>,
         items: Vec<PathBuf>,
         turn: crate::application::image_rotate::QuarterTurn,
     },
-    /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
+    /// Record only (currently not undoable). The kind is held in `op_type` and extended by future
+    /// reverse implementations.
     Opaque { op_type: usize },
 }
 
 impl OperationRecord {
-    /// このレコードが現在 Undo 可能か。
+    /// Whether this record is currently undoable.
     ///
-    /// Phase 1 では安全側に倒し、操作対象 FS がごみ箱（`ShellActionFileSystem`）を
-    /// 持つ＝ローカル FS の場合のみ可逆とする。これにより Undo の削除（create/duplicate の
-    /// 逆操作）が常にごみ箱送りになり、クラウド FS の永続削除を Undo 経由で引き起こさない。
+    /// Phase 1 falls to the safe side and treats it as reversible only when the target file system
+    /// has a Recycle Bin (`ShellActionFileSystem`), i.e. a local file system. This makes the
+    /// deletion of Undo (the reverse of create/duplicate) always a send to the Recycle Bin, and
+    /// never causes permanent deletion on a cloud file system through Undo.
     pub fn is_undoable(&self) -> bool {
         match self {
-            // 改名は元の名前を `String` で戻すので、`String` で表せない名前（未対サロゲート,
-            // #1563）は正確に戻せない。一覧の表示名は U+FFFD に落ちていて、そのまま戻すと
-            // 別の名前を黙って作る（#2376）。[`restorable_name`] 参照。
+            // A rename restores the original name as a `String`, so a name that a `String` cannot
+            // represent (a lone surrogate, #1563) cannot be restored exactly. The display name in
+            // the list has collapsed to U+FFFD, and restoring it as it is would silently create
+            // a different name (#2376). See [`restorable_name`].
             OperationRecord::Rename { fs, old_path, .. } => {
                 fs.as_shell_actionable().is_some() && restorable_name(old_path)
             }
             OperationRecord::Create { fs, .. }
             | OperationRecord::Shortcut { fs, .. }
             | OperationRecord::Link { fs, .. } => fs.as_shell_actionable().is_some(),
-            // 一括リネーム（#935）は単一 Rename と同じ可逆条件（ローカル FS 限定・元の名前を
-            // 正確に戻せる）。1 バッチ = 1 操作なので、1 件でも戻せない名前があれば全体を不可とする
-            // ——一部だけ戻すと、利用者が見た「1 回の操作」が半端に残る。加えて、戻す対象が
-            // 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
+            // Batch rename (#935) has the same reversibility condition as a single Rename (local
+            // file systems only, and the original name can be restored exactly). One batch = one
+            // operation, so if even one name cannot be restored the whole is not undoable — undoing
+            // only part would leave the "one operation" the user saw half done. In addition, if
+            // there is nothing to restore (all failed, etc., so the results are empty), Undo is
+            // meaningless, so it is not undoable.
             OperationRecord::BatchRename { fs, undo } => {
                 !undo.is_empty()
                     && fs.as_shell_actionable().is_some()
                     && undo.entries.iter().all(|e| restorable_name(&e.old_path))
             }
-            // 複製（#1427）は `Create` と同じ可逆条件（生成物のごみ箱送りなのでローカル FS 限定）。
-            // 加えて実績が空なら消す対象が無いので不可（一括リネームと同じ扱い）。
+            // Duplicate (#1427) has the same reversibility condition as `Create` (it sends the
+            // created items to the Recycle Bin, so local file systems only). In addition, if the
+            // results are empty there is nothing to delete, so it is not undoable (the same
+            // treatment as batch rename).
             OperationRecord::Duplicate { fs, items, .. } => {
                 !items.is_empty() && fs.as_shell_actionable().is_some()
             }
-            // 一括フォルダー作成（#1365）は `Duplicate` と同じ可逆条件（根のごみ箱送りなので
-            // ローカル FS 限定・実績が空なら不可）。
+            // Batch folder creation (#1365) has the same reversibility condition as `Duplicate`
+            // (it sends the roots to the Recycle Bin, so local file systems only, and not
+            // undoable if the results are empty).
             OperationRecord::CreateDirs {
                 fs, created_roots, ..
             } => !created_roots.is_empty() && fs.as_shell_actionable().is_some(),
-            // ファイル一括作成（#2678）も同じ（生成物のごみ箱送り・実績が空なら不可）。
+            // Batch file creation (#2678) is the same (it sends the created items to the Recycle
+            // Bin, and is not undoable if the results are empty).
             OperationRecord::CreateFiles { fs, created, .. } => {
                 !created.is_empty() && fs.as_shell_actionable().is_some()
             }
-            // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
-            // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
-            // 成功した）かつ復元能力を持つ FS（ローカル、またはサーバー側ごみ箱を戻せる Google Drive。
-            // #2712）のときのみ可逆。捕捉漏れ／恒久削除／サーバー側ごみ箱を戻せる FS を除くクラウドは
-            // `trash_paths` が空になり Undo 不可（記録のみ・厳密逆順は維持）。
+            // The Undo of a Delete (restoring from the Recycle Bin) runs `restore_items` (the
+            // undelete verb) on the paths inside the Recycle Bin (`trash_paths`) captured at delete
+            // time (#563). It is reversible only when the capture succeeded (= the send to the
+            // Recycle Bin succeeded) and the file system has the restore capability (local, or
+            // Google Drive, which can bring back the server-side bin. #2712). On a missed capture /
+            // permanent deletion / a cloud other than a file system that can bring back the
+            // server-side bin, `trash_paths` is empty and Undo is impossible (record only; the
+            // strict reverse order is kept).
             //
-            // 仮想ごみ箱（#1434）へ退避した分があれば、それだけで可逆（戻しは退避先からの転送で、
-            // 元の FS にごみ箱能力は要らない）。
+            // If something was set aside into the Virtual Trash (#1434), that alone makes it
+            // reversible (the restore is a transfer from the set-aside destination, so the original
+            // file system does not need the Recycle Bin capability).
             OperationRecord::Delete {
                 fs,
                 trash_paths,
                 virtual_trash,
                 ..
             } => virtual_trash.is_some() || (!trash_paths.is_empty() && restores_deleted_items(fs)),
-            // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
+            // Copy/Move are built only when the reversibility condition is met, so they are always
+            // undoable (#560).
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
-            // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
-            // （ごみ箱能力は不要）。
+            // Batch attribute / timestamp changes (#939) only write the old values back as absolute
+            // values and involve no deletion (the Recycle Bin capability is not needed).
             //
-            // 属性は**旧値が必ず実測値**なので、対象が 1 件でもあれば可逆（#1621）。ダイアログへ
-            // 到達できるのは `supports_attribute_change()` が真＝ローカル FS（とローカル基底の
-            // 検索 FS）だけで、`old_attributes` の供給元は `FindFirstFileW` の `dwFileAttributes`。
-            // 全属性を落としても `FILE_ATTRIBUTE_NORMAL`（0x80）が立ち 0 にはならない
-            // （`local_filesystem::tests::enumerated_attributes_are_never_zero` で固定）。仮に 0 でも
-            // `SetFileAttributes(0)` は「全属性クリア」という実変更で、タイムスタンプ側のような
-            // 黙った no-op にはならない。ビット集合に「空」を表す値が無いのは、逆に言えば
-            // 欠測を書き戻す形が作れないということ。
+            // For attributes, **the old value is always a measured value**, so it is reversible if
+            // there is even one target (#1621). Only a file system where
+            // `supports_attribute_change()` is true = the local file system (and the search file
+            // system on a local base) can reach the dialog, and the supplier of `old_attributes` is
+            // `dwFileAttributes` of `FindFirstFileW`. Even if all attributes are cleared,
+            // `FILE_ATTRIBUTE_NORMAL` (0x80) is set and the value never becomes 0 (pinned by
+            // `local_filesystem::tests::enumerated_attributes_are_never_zero`). Even if it were 0,
+            // `SetFileAttributes(0)` is the real change "clear all attributes" and is not a silent
+            // no-op like on the timestamp side. That the bit set has no value that means "empty"
+            // means, conversely, that no form that writes back a missing measurement can be built.
             OperationRecord::SetAttributes { items, .. } => !items.is_empty(),
-            // 画像の回転（#2016）は回し直すだけで削除を伴わないが、書き戻しは実ファイルへの
-            // `ReplaceFileW` なのでローカル FS 限定（前向きと同じ）。実績が空なら不可。
+            // Image rotation (#2016) only rotates again and involves no deletion, but the
+            // write-back is a `ReplaceFileW` onto the real file, so local file systems only (the
+            // same as forward). Not undoable if the results are empty.
             OperationRecord::RotateImages { fs, items, .. } => {
                 !items.is_empty() && fs.as_shell_actionable().is_some()
             }
-            // タイムスタンプは旧値が欠けうる（[`TimestampChangeItem::old_covers_changes`]）ので、
-            // **全項目**が変更した種別の旧値を持つときだけ可逆とする（#1621）。1 件でも欠けたら
-            // 操作ごと Undo 不可＝`Z` は「取り消せません」と返す。欠けた項目だけ落として部分的に
-            // 戻すと、黙って一部を残す点で no-op と同じ不誠実になる（#541 の「統一履歴に全記録・
-            // 可逆なものだけ Undo」に倣い、記録は残したまま可逆性だけ落とす）。
+            // A timestamp's old value can be missing ([`TimestampChangeItem::old_covers_changes`]),
+            // so it is reversible only when **every item** has the old value of the kinds it
+            // changed (#1621). If even one is missing, the whole operation is not undoable = `Z`
+            // answers "The last operation cannot be undone". Dropping only the items with a gap and
+            // undoing partially would
+            // be as unfair as a no-op in that it silently leaves part behind (following #541's
+            // "record everything in the unified history, undo only what is reversible", the record
+            // is kept and only the reversibility is dropped).
             OperationRecord::UpdateTimestamps { items, .. } => {
                 !items.is_empty() && items.iter().all(TimestampChangeItem::old_covers_changes)
             }
@@ -463,46 +541,54 @@ impl OperationRecord {
     }
 }
 
-/// 改名前の名前 `old_path` の末尾を、改名の Undo で**正確に**戻せるか（#2376）。
+/// Whether the last component of the pre-rename name `old_path` can be restored **exactly** by
+/// the Undo of a rename (#2376).
 ///
-/// 改名 API（`request_rename` / `rename_batch`）は名前を `String` で受けるので、`String` で
-/// 表せない名前——未対サロゲートを含む NTFS の名前（#1563）——は戻せない。記録の `old_name` は
-/// 一覧の表示名で、そこでは U+FFFD に落ちている。それを `RestoreName`（構文の検証だけ, #2366）で
-/// 戻すと、元の名前ではなく `a\u{FFFD}b.txt` という**別の名前を黙って作る**。
+/// The rename API (`request_rename` / `rename_batch`) takes a name as a `String`, so a name that
+/// a `String` cannot represent — an NTFS name that contains a lone surrogate (#1563) — cannot be
+/// restored. The `old_name` of the record is the display name of the list, where it has collapsed
+/// to U+FFFD. Restoring that with `RestoreName` (only a syntax check, #2366) **silently creates a
+/// different name**, `a\u{FFFD}b.txt`, instead of the original name.
 ///
-/// 判定は `old_name` ではなく `old_path` で行う。パスは列挙の UTF-16 から組まれていて実名を
-/// 失っていない（`old_name` を見ても U+FFFD が元から名前にあったのかと区別できない）。末尾を
-/// 持たないパスは対象外として真——ローカルの改名対象には無く、他の FS は元から Undo できない。
+/// The decision is made on `old_path`, not `old_name`. The path is built from the enumeration's
+/// UTF-16 and has not lost the real name (looking at `old_name` cannot tell whether the U+FFFD
+/// was in the name from the start). A path with no last component is out of scope and true — it
+/// does not occur among local rename targets, and other file systems cannot be undone to begin
+/// with.
 fn restorable_name(old_path: &Path) -> bool {
     old_path
         .file_name()
         .is_none_or(|name| name.to_str().is_some())
 }
 
-/// copy/move 投入時に保持し、完了通知の `TransferUndoInfo`（実宛先）と突き合わせて
-/// Copy/Move レコードを確定するための文脈（#560）。
-/// 項目ごとの**置き場所と名前**（#1645 / #1479 / #2030）。空 ＝ 従来の転送（宛先直下・出所の
-/// 名前のまま）で、片方だけ埋まることもある（集中複写は名前だけ畳み、サブフォルダーを切らない）。
+/// The context held at copy/move submission, to settle the Copy/Move record by matching it with
+/// the `TransferUndoInfo` of the completion notification (the actual destination) (#560).
+/// The **placement and name** of each item (#1645 / #1479 / #2030). Empty = the conventional
+/// transfer (directly under the destination, under the source's name), and only one of them may be
+/// filled (a flatten copy only folds the name and does not cut subfolders).
 ///
-/// **どちらの向きで引くかは持ち主が決める。** 前向きの配置
-/// （[`PendingTransfer::placements`] / [`OperationRecord::Move::placements`]）は**出所パス**で、
-/// 戻し先の配置（[`OperationRecord::Move::undo_placements`]）は**宛先パス**で引く。同じ形を
-/// 2 つの向きに使うので、キーが何かは必ず持ち主の側に書く。
+/// **Which direction it is looked up in is decided by the owner.** The forward placement
+/// ([`PendingTransfer::placements`] / [`OperationRecord::Move::placements`]) is looked up by the
+/// **source path**, and the placement of the restore destination
+/// ([`OperationRecord::Move::undo_placements`]) by the **destination path**. The same shape is
+/// used in two directions, so what the key is must always be written on the owner's side.
 ///
 /// [`OperationRecord::Move::placements`]: OperationRecord::Move
 /// [`OperationRecord::Move::undo_placements`]: OperationRecord::Move
 #[derive(Clone, Default)]
 pub struct ItemPlacements {
-    /// 宛先の下に切るサブフォルダーのセグメント列（[`TransferSource::rel_dir`]）。宛先直下へ
-    /// 置く項目は載せない。
+    /// The segment list of the subfolders cut under the destination
+    /// ([`TransferSource::rel_dir`]). Items placed directly under the destination are not listed.
     pub rel_dirs: HashMap<PathBuf, Vec<String>>,
-    /// 宛先で名乗る名前（[`TransferSource::dest_name`]）。出所の名前のまま置く項目は載せない。
+    /// The name used at the destination ([`TransferSource::dest_name`]). Items placed under the
+    /// source's name are not listed.
     pub dest_names: HashMap<PathBuf, String>,
 }
 
 impl ItemPlacements {
-    /// `keys` に載る項目の配置だけを残す（移動の記録を分けるとき, #2496）。キーの向きは持ち主
-    /// が決める（前向きなら出所、戻し先なら宛先）。
+    /// Keeps only the placements of the items listed in `keys` (when splitting the record of a
+    /// move, #2496). The direction of the key is decided by the owner (the source for forward,
+    /// the destination for the restore destination).
     fn only(&self, keys: &std::collections::HashSet<&Path>) -> Self {
         Self {
             rel_dirs: self
@@ -520,7 +606,7 @@ impl ItemPlacements {
         }
     }
 
-    /// 転送へ渡す項目列から前向きの配置を写す（#1645 / #1479）。
+    /// Maps the forward placement from the item list handed to the transfer (#1645 / #1479).
     fn of_sources(sources: &[TransferSource]) -> Self {
         Self {
             rel_dirs: sources
@@ -535,7 +621,7 @@ impl ItemPlacements {
         }
     }
 
-    /// 1 件も配置を持たないか（＝従来の平坦な転送）。
+    /// Whether no item has a placement (= the conventional flat transfer).
     pub fn is_empty(&self) -> bool {
         self.rel_dirs.is_empty() && self.dest_names.is_empty()
     }
@@ -543,55 +629,68 @@ impl ItemPlacements {
 
 pub struct PendingTransfer {
     pub is_move: bool,
-    /// 出所 FS。`None` は出所が**複数の FS にまたがる**（合成一覧からの転送, #1644）ことを
-    /// 表し、その転送は非可逆（`Opaque`）として記録される。代表 1 つを載せると、逆操作が
-    /// 別 FS のパスをその FS へ投げることになる（#1545 の事故形）ので、材料そのものを持たせない。
+    /// The source file system. `None` means the sources **span several file systems** (a transfer
+    /// from a synthetic listing, #1644), and that transfer is recorded as irreversible (`Opaque`).
+    /// Putting one representative here would make the reverse operation throw the path of another
+    /// file system at that file system (the accident shape of #1545), so the material itself is
+    /// not held.
     pub src_fs: Option<Arc<dyn FileSystem>>,
     pub dest_fs: Arc<dyn FileSystem>,
     pub dest_dir: PathBuf,
-    /// コピー元ディレクトリ（FS 境界形）。move の Undo の戻し先に使う（#542）。投入時の
-    /// アクティブペインの現在パスを捕捉したもの。`src.parent()` 由来だと ID ベース FS（GD,
-    /// `gdrive://{id}`）で親フォルダーを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
-    /// `None` は戻し先を一意に定められない（外部ドロップ #588 で CF_HDROP が複数の親を含む）こと
-    /// を表し、その move は非可逆（`Opaque`）として記録される。
+    /// The copy source directory (FS boundary form). Used as the restore destination of the Undo
+    /// of a move (#542). It captures the current path of the active pane at submission. If it
+    /// were derived from `src.parent()`, the parent folder could not be derived on an ID-based
+    /// file system (GD, `gdrive://{id}`) and the cloud→local restore would break, so the real
+    /// directory is held. `None` means the restore destination cannot be determined uniquely (in
+    /// an external drop #588, CF_HDROP contains several parents), and that move is recorded as
+    /// irreversible (`Opaque`).
     pub src_dir: Option<PathBuf>,
-    /// 項目ごとの配置（#1645 / #1479）。**キーは出所パス**。
+    /// Per-item placement (#1645 / #1479). **The key is the source path**.
     ///
-    /// Redo は記録から前向き転送を組み直すので、ここが無いと `dest_dir` だけが渡り、
-    /// **Redo だけが黙って平坦化する**（別フォルダーの同名ファイルが 1 つの宛先で衝突する
-    /// ＝この機能が防ぐはずのもの）。
+    /// Redo reassembles the forward transfer from the record, so without this only `dest_dir`
+    /// would be passed, and **only Redo would silently flatten** (files of the same name from
+    /// different folders collide in one destination = what this feature is supposed to prevent).
     pub placements: ItemPlacements,
-    /// 降下集約（#1984）の指示を含む転送か。引き上げ（#1439）も含む。**保持フィルターの
-    /// マスク（#2229）も同じ扱い**——展開すると項目が `src_dir` の直下ではなく階層の奥に
-    /// 居るようになる点は降下集約と同じなので、`descend` の有無だけでなく `mask` の有無も見る。
+    /// Whether the transfer includes an instruction of descent aggregation (#1984). Lift (#1439)
+    /// is included. **A held filter's mask (#2229) is treated the same** — expanding makes an item
+    /// sit deep in the hierarchy rather than directly under `src_dir`, the same as descent
+    /// aggregation, so not only the presence of `descend` but also the presence of `mask` is
+    /// checked.
     ///
-    /// move の Undo は**項目ごとの戻し先**を要する（#2030）——降下した転送の項目は
-    /// `src_dir` の直下ではなく階層の奥に居て、宛先では畳んだ名前を名乗っているため。印を
-    /// 投入時から持ち回るのは、記録側（[`build_transfer_record`]）が「戻し先を導けなければ
-    /// 非可逆」を**降下した転送にだけ**課すため。全 move に課すと、パスの包含関係を持たない
-    /// フラット id のクラウド（`gdrive://{id}`）では**普通の** move まで非可逆へ落ちる。
+    /// The Undo of a move needs a **restore destination per item** (#2030) — an item of a
+    /// transfer that descended sits deep in the hierarchy rather than directly under `src_dir`,
+    /// and goes by the folded name at the destination. The mark is carried from submission
+    /// because the record side ([`build_transfer_record`]) imposes "irreversible if the restore
+    /// destination cannot be derived" **only on a transfer that descended**. If it were imposed on
+    /// every move, even an **ordinary** move would fall to irreversible on a flat-id cloud
+    /// (`gdrive://{id}`), which has no path containment.
     pub descended: bool,
-    /// この転送が実際に使った照合の有無（#2621）。移動の記録へ写し、Redo がそれに従う
-    /// （[`OperationRecord::Move`] の `verify`）。設定ではなく**この 1 回の実効値**——宛先入力
-    /// ダイアログでその回だけ付けた検証を、やり直しで落とさないため。
+    /// Whether this transfer actually used a check (#2621). It is mapped into the record of the
+    /// move and Redo follows it (`verify` of [`OperationRecord::Move`]). It is **this one time's
+    /// effective value**, not the setting — so that a verification applied only that time in the
+    /// destination input dialog is not dropped by a redo.
     pub verify: bool,
-    /// 項目ごとの**出所での表示名**（#2789。[`TransferSource::name`]）。**キーは出所パス**。
+    /// The **display name at the source** of each item (#2789. [`TransferSource::name`]). **The
+    /// key is the source path**.
     ///
-    /// Undo / Redo の進捗と取り消し履歴の対象に出す名前の材料。境界パスの末尾が ID になる FS
-    /// （Google Drive / Box のフラット ID、MEGA のハンドル）では、記録した `(出所, 宛先)` から
-    /// 名前を導けない。[`Delete`](OperationRecord::Delete) の `names` と同じく投入時の名前を残す。
-    /// ローカルの項目も載るが、表示はパスの末尾を優先する（[`path_name`]）ので使われない——FS で
-    /// 分けずに一律に写している。
+    /// Material for the name shown in the progress of Undo / Redo and in the target of the Undo
+    /// history. On a file system where the last component of the boundary path is an ID (the flat
+    /// IDs of Google Drive / Box, MEGA handles), the name cannot be derived from the recorded
+    /// `(source, destination)`. As with `names` of [`Delete`](OperationRecord::Delete), the name at
+    /// submission is kept. Local items are included too, but the display prefers the last
+    /// component of the path ([`path_name`]), so it is not used — it is mapped uniformly without
+    /// branching by file system.
     pub src_names: HashMap<PathBuf, String>,
 }
 
 impl PendingTransfer {
-    /// ジョブへ渡すのと**同じ項目列**から文脈を組む。
+    /// Builds the context from **the same item list** that is handed to the job.
     ///
-    /// 出所 FS（`src_fs`）・配置（`placements`）・降下の印（`descended`）はいずれも項目列から
-    /// 導かれる値なので、呼び出し側に組み立てさせない——**同じ材料から 2 度導く形にすると、
-    /// 片方だけ更新し忘れる**。実際、配置を投入側で組む形にしていた間は、そこを空にしても全
-    /// テストが緑のままだった（#1645）。
+    /// The source file system (`src_fs`), the placement (`placements`) and the descent mark
+    /// (`descended`) are all values derived from the item list, so the caller is not made to
+    /// assemble them — **deriving them twice from the same material makes it easy to update only
+    /// one of them**. In fact, while the placement was built on the submission side, all tests
+    /// stayed green even when it was emptied (#1645).
     pub fn from_sources(
         is_move: bool,
         sources: &[TransferSource],
@@ -618,18 +717,21 @@ impl PendingTransfer {
         }
     }
 
-    /// この転送が実際に使う照合の有無を載せる（#2621。[`verify`](Self::verify)）。
+    /// Sets whether this transfer actually uses a check (#2621. [`verify`](Self::verify)).
     pub fn with_verify(mut self, verify: bool) -> Self {
         self.verify = verify;
         self
     }
 }
 
-/// 全項目が同一 FS のときだけその FS を返す（#1644 / #1757）。空・複数 FS では `None`。
+/// Returns the file system only when all items are on the same file system (#1644 / #1757).
+/// `None` for empty or several file systems.
 ///
-/// move の Undo は「戻し先 FS へ戻し転送する」形なので、出所が割れている転送には
-/// 逆操作の材料が無い。代表 1 つを選ぶと別 FS のパスをその FS へ投げることになるため、
-/// **選ばない**ことを型で表す。削除の Undo（`restore_items`）/ Redo（再削除）も同じ。
+/// The Undo of a move is a return transfer to the restore-destination file system, so a transfer
+/// whose sources are split has no material for the reverse operation. Choosing one representative
+/// would throw the path of another file system at that file system, so the type expresses that it
+/// **does not choose**. The same goes for the Undo (`restore_items`) / Redo (delete again) of a
+/// delete.
 fn single_source_fs(sources: &[TransferSource]) -> Option<Arc<dyn FileSystem>> {
     let first = sources.first()?;
     sources
@@ -638,26 +740,32 @@ fn single_source_fs(sources: &[TransferSource]) -> Option<Arc<dyn FileSystem>> {
         .then(|| first.fs.clone())
 }
 
-/// delete 投入時に保持し、完了通知の `TransferUndoInfo`（捕捉したごみ箱内パス）と突き合わせて
-/// Delete レコードを確定するための文脈（#563）。元 `paths`/`names` は Redo の再削除・進捗表示に使う。
+/// The context held at delete submission, to settle the Delete record by matching it with the
+/// `TransferUndoInfo` of the completion notification (the captured paths inside the Recycle Bin)
+/// (#563). The original `paths`/`names` are used for the re-delete of Redo and for progress
+/// display.
 pub struct PendingDelete {
-    /// 対象 FS。`None` は削除が**複数の FS にまたがる**（横断集約一覧からの削除, #1757）ことを
-    /// 表し、その削除は非可逆（`Opaque`）として記録される。
+    /// The target file system. `None` means the delete **spans several file systems** (a delete
+    /// from a cross-FS aggregated listing, #1757), and that delete is recorded as irreversible
+    /// (`Opaque`).
     ///
-    /// 代表 1 つを載せると、Redo（再削除）が別 FS のパスをその FS へ投げることになる
-    /// （#1545 の事故形）。Undo（`restore_items`）も同じで、戻し先 FS は 1 つに定まらない。
-    /// [`PendingTransfer::src_fs`] と同型——**逆操作の材料そのものを持たせない**。
+    /// Putting one representative here would make Redo (delete again) throw the path of another
+    /// file system at that file system (the accident shape of #1545). The same goes for Undo
+    /// (`restore_items`): the restore-destination file system is not fixed to one. The same type
+    /// as [`PendingTransfer::src_fs`] — **the material of the reverse operation itself is not
+    /// held**.
     pub fs: Option<Arc<dyn FileSystem>>,
     pub paths: Vec<PathBuf>,
     pub names: Vec<String>,
 }
 
 impl PendingDelete {
-    /// ジョブへ渡すのと**同じ項目列**から文脈を組む（#1757）。
+    /// Builds the context from **the same item list** that is handed to the job (#1757).
     ///
-    /// 対象 FS も paths/names も項目列から導かれる値なので、呼び出し側に組み立てさせない
-    /// ——**同じ材料から 2 度導く形にすると、片方だけ更新し忘れる**（#1645 の
-    /// [`PendingTransfer::from_sources`] と同じ理由）。
+    /// The target file system and paths/names are all values derived from the item list, so the
+    /// caller is not made to assemble them — **deriving them twice from the same material makes it
+    /// easy to update only one of them** (the same reason as [`PendingTransfer::from_sources`] of
+    /// #1645).
     pub fn from_sources(sources: &[TransferSource]) -> Self {
         Self {
             fs: single_source_fs(sources),
@@ -667,45 +775,51 @@ impl PendingDelete {
     }
 }
 
-/// 新規ファイル作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作られたパス）と
-/// 突き合わせて `Create` レコードを確定するための文脈（#1079）。
+/// The context held at new-file creation submission, to settle the `Create` record by matching
+/// it with the `TransferUndoInfo` of the completion notification (the paths actually created)
+/// (#1079).
 ///
-/// 一意名の解決がワーカースレッドへ移ったため、投入時点では生成パスも名前も分からない。
-/// #541 の要件「Undo が生成物を特定できる」は、**FS が返した実パス**を完了時に受け取ることで
-/// 満たす（合成した `dir.join(name)` より正確で、id 系クラウドでも有効なパスになる）。
+/// Resolution of a unique name moved to the worker thread, so neither the created path nor the
+/// name is known at submission. The requirement of #541, "Undo can identify the created item", is
+/// met by receiving **the real path the file system returned** at completion (more accurate than
+/// a synthesized `dir.join(name)`, and a valid path even on id-based clouds).
 pub struct PendingCreateFile {
     pub fs: Arc<dyn FileSystem>,
-    /// 生成先ディレクトリ（FS 境界形）。Redo の再作成に使う。
+    /// The destination directory (FS boundary form). Used to recreate on Redo.
     pub parent: PathBuf,
-    /// 投入時に渡した基底名（`New File`）。実パスから表示名を導けないとき（id 系クラウド）の
-    /// フォールバックに使う。
+    /// The base name passed at submission (`New File`). Used as a fallback when the display name
+    /// cannot be derived from the real path (id-based clouds).
     pub base_name: String,
 }
 
-/// 複製の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(複製元, 生成物)` の対）と
-/// 突き合わせて `Duplicate` レコードを確定するための文脈（#1427）。
+/// The context held at duplicate submission, to settle the `Duplicate` record by matching it with
+/// the `TransferUndoInfo` of the completion notification (the pairs of `(duplicate source,
+/// created item)` that were actually created) (#1427).
 ///
-/// 投入した一覧をそのまま記録にしないのは、複数選択の複製が**1 件ずつ独立に成否を持つ**から。
-/// 異常名の項目が 1 つ混ざっていても他は作られるので、投入時に確定させると Undo が存在しない
-/// パスを消しに行き、`Z` は「対象がありません」で 1 段だけ進む。
+/// The submitted list is not recorded as it is because in a multi-selection duplicate **each
+/// item succeeds or fails independently**. Even if one abnormal-name item is mixed in, the others
+/// are created, so settling at submission would make Undo go and delete a path that does not
+/// exist, and `Z` would advance exactly one step with "Target not found".
 pub struct PendingDuplicate {
     pub fs: Arc<dyn FileSystem>,
-    /// 投入した項目。実績と `source` で突き合わせる。複製先は各項目の `dest_dir` が持つ
-    /// （#2261）。
+    /// The submitted items. Matched against the results by `source`. The duplicate destination is
+    /// held by each item's `dest_dir` (#2261).
     pub items: Vec<crate::application::job_manager::DuplicateItem>,
 }
 
-/// 一括フォルダー作成の投入時に保持し、完了時の実績（`TransferUndoInfo.items` の
-/// `(親, 作った根)` の対）と突き合わせて `CreateDirs` レコードを確定するための文脈（#1365）。
+/// The context held at batch folder creation submission, to settle the `CreateDirs` record by
+/// matching it with the results at completion (the `(parent, created root)` pairs of
+/// `TransferUndoInfo.items`) (#1365).
 pub struct PendingCreateDirs {
     pub fs: Arc<dyn FileSystem>,
     pub parent: PathBuf,
     pub entries: Vec<Vec<String>>,
 }
 
-/// `PendingCreateDirs` と実績から `CreateDirs` レコードを確定する（#1365）。実績が空
-/// （1 つも新規に作っていない）なら `None`——空のレコードを積むと `Z` が「取り消せません」で
-/// 1 段消費し、その手前の操作へ届かなくなる。
+/// Settles the `CreateDirs` record from `PendingCreateDirs` and the results (#1365). If the
+/// results are empty (nothing was newly created) it is `None` — stacking an empty record would
+/// make `Z` consume one step with "The last operation cannot be undone" and never reach the
+/// operation before it.
 fn build_create_dirs_record(
     pc: PendingCreateDirs,
     undo_info: Option<TransferUndoInfo>,
@@ -724,10 +838,11 @@ fn build_create_dirs_record(
     })
 }
 
-/// 一括作成の実績（`items` = `(項目のキー, その項目が属する根)`）から、`(created_roots,
-/// entry_roots)` を作る（#2492）。`created_roots` は実績の根を出現順に重複除去したもの、
-/// `entry_roots` は `entries` の各項目をキー（`create_dirs_entry_key`）で実績から引いたもの
-/// （実績に無い＝何も作らなかった項目は `None`）。
+/// Builds `(created_roots, entry_roots)` from the results of a batch creation (`items` =
+/// `(key of the item, the root that item belongs to)`) (#2492). `created_roots` is the roots of
+/// the results deduplicated in order of appearance, and `entry_roots` is each item of `entries`
+/// looked up in the results by key (`create_dirs_entry_key`) (not in the results = an item that
+/// created nothing is `None`).
 fn create_dirs_facts(
     parent: &Path,
     entries: &[Vec<String>],
@@ -753,8 +868,9 @@ fn create_dirs_facts(
     (created_roots, entry_roots)
 }
 
-/// 失敗したテンプレートからの作成（`Create` の `FromTemplate`。#884）が、作りかけの生成物を残したか。
-/// ジョブは後始末の削除まで失敗したときだけ、その宛先を実績へ載せる（`CreateFromTemplateJob`）。
+/// Whether a failed creation from a template (`FromTemplate` of `Create`. #884) left a
+/// half-created item behind. Only when even the cleanup deletion failed does the job put that
+/// destination in the results (`CreateFromTemplateJob`).
 fn left_template_behind(record: &OperationRecord, info: Option<&TransferUndoInfo>) -> bool {
     let OperationRecord::Create {
         created,
@@ -767,22 +883,24 @@ fn left_template_behind(record: &OperationRecord, info: Option<&TransferUndoInfo
     info.is_some_and(|i| i.items.iter().any(|(_, c)| c == created))
 }
 
-/// ファイル一括作成（#2678）の投入時に保持し、完了時の実績（`TransferUndoInfo.items` の
-/// `(作ったパス, 作ったパス)`）から `CreateFiles` レコードを確定するための文脈。
+/// The context held at batch file creation (#2678) submission, to settle the `CreateFiles` record
+/// from the results at completion (the `(created path, created path)` of
+/// `TransferUndoInfo.items`).
 pub struct PendingCreateFiles {
     pub fs: Arc<dyn FileSystem>,
     pub parent: PathBuf,
     pub template: crate::domain::shell_new::ShellNewTemplate,
 }
 
-/// 実績から作ったファイルを取り出す（出現順）。
+/// Takes the created files out of the results (in order of appearance).
 fn created_files(info: Option<&TransferUndoInfo>) -> Vec<PathBuf> {
     info.map(|i| i.items.iter().map(|(_, c)| c.clone()).collect())
         .unwrap_or_default()
 }
 
-/// `PendingCreateFiles` と実績から `CreateFiles` レコードを確定する（#2678）。1 件も作れて
-/// いなければ `None`——空のレコードを積むと `Z` が「取り消せません」で 1 段消費する。
+/// Settles the `CreateFiles` record from `PendingCreateFiles` and the results (#2678). If nothing
+/// was created it is `None` — stacking an empty record would make `Z` consume one step with
+/// "The last operation cannot be undone".
 fn build_create_files_record(
     pc: PendingCreateFiles,
     undo_info: Option<&TransferUndoInfo>,
@@ -799,11 +917,13 @@ fn build_create_files_record(
     })
 }
 
-/// ファイル一括作成の Undo / Redo が失敗で終わったときの記録の分け方（#2678）。`is_done` は
-/// その生成物が今回済んだか（Undo ならごみ箱へ送れた、Redo なら作り直せた）。理由は
-/// [`split_duplicate`] と同じ——全体を元のスタックへ戻すと、Undo では次の `Z` の投入前チェックが
-/// 送り済みの項目で成り立たず記録ごと破棄され、Redo では作り直した分がどの記録にも載らない。
-/// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
+/// How to split the record when the Undo / Redo of a batch file creation ends in failure (#2678).
+/// `is_done` tells whether that created item was done this time (sent to the Recycle Bin for Undo,
+/// recreated for Redo). The reason is the same as [`split_duplicate`] — if the whole were put back
+/// on the original stack, then for Undo the pre-submission check of the next `Z` would not hold
+/// for the items already sent and the whole record would be discarded, and for Redo the items
+/// that were recreated would be in no record. A batch creation does not move tags, so
+/// `tag_changes` goes to the side that remains (`rest`).
 fn split_create_files(entry: &HistoryEntry, is_done: impl Fn(&Path) -> bool) -> HistoryOutcome {
     let OperationRecord::CreateFiles {
         fs,
@@ -839,13 +959,17 @@ fn split_create_files(entry: &HistoryEntry, is_done: impl Fn(&Path) -> bool) -> 
     }
 }
 
-/// `PendingDuplicate` と完了時の `TransferUndoInfo` から `Duplicate` レコードを確定する（#1427）。
+/// Settles the `Duplicate` record from `PendingDuplicate` and the `TransferUndoInfo` at completion
+/// (#1427).
 ///
-/// 実績（`undo_info.items`）は `(複製元, 生成物)` の対。**投入した項目のうち実績に現れたものだけ**
-/// を記録する。1 件も作れていなければ実変更が無いので `None`（記録自体を積まない）——空の
-/// レコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。
+/// The results (`undo_info.items`) are pairs of `(duplicate source, created item)`. **Only the
+/// submitted items that appear in the results** are recorded. If nothing was created there is no
+/// real change, so `None` (no record is stacked) — stacking an empty record would make `Z`
+/// consume one step with "The last operation cannot be undone" and never reach the operation
+/// before it.
 ///
-/// 突き合わせは [`duplicate_actuals`]（`source` の出現順）。WindowState を介さない純粋ロジック。
+/// The matching is [`duplicate_actuals`] (in order of appearance of `source`). Pure logic that
+/// does not go through WindowState.
 fn build_duplicate_record(
     pd: PendingDuplicate,
     undo_info: Option<TransferUndoInfo>,
@@ -869,15 +993,19 @@ fn build_duplicate_record(
     Some(OperationRecord::Duplicate { fs: pd.fs, items })
 }
 
-/// 複製の項目ごとに、実績（`(複製元, 生成物)` の対）のどれが当たるかを返す（項目と同順・同数。
-/// 実績に現れない項目は `None`）。
+/// For each item of a duplicate, returns which of the results (pairs of `(duplicate source,
+/// created item)`) matches it (same order and count as the items. An item that does not appear in
+/// the results is `None`).
 ///
-/// キーを `source` にするのは、生成物のパスが FS 境界形の合成である一方、複製元は投入した値が
-/// そのまま返ってくるため。**同じ `source` が複数回現れる**（複製数を指定した連番, #2677）ので、
-/// `find` で最初の 1 件を引くと全部が 1 個目の生成物に結び付く——実績は 1 度使ったら消費し、
-/// 同じ `source` の項目と実績を**出現順に**対にする。これが正しいのは、`DuplicateJob` が連番の
-/// 1 つが失敗した時点でその `source` の残りを試さず、実績が項目列の先頭からの連続になるから。
-/// 前向きの確定・やり直しの分割・やり直しの着地の付け替えの 3 か所がこれを引く。
+/// The key is `source` because the path of the created item is a synthesis in FS boundary form,
+/// whereas the duplicate source comes back exactly as the submitted value. **The same `source`
+/// appears several times** (a numbered series with a specified duplicate count, #2677), so
+/// looking up the first one with `find` would tie all of them to the first created item — a
+/// result is consumed once used, and the items and results with the same `source` are paired
+/// **in order of appearance**. This is correct because when one of the series fails, `DuplicateJob`
+/// does not try the rest of that `source`, so the results are contiguous from the head of the
+/// item list. Three places look it up: the settlement of the forward run, the split of a redo, and
+/// the re-pointing of the landings of a redo.
 fn duplicate_actuals<'a, 'i>(
     items: impl IntoIterator<Item = &'i crate::application::job_manager::DuplicateItem>,
     created: &'a [(PathBuf, PathBuf)],
@@ -896,29 +1024,34 @@ fn duplicate_actuals<'a, 'i>(
         .collect()
 }
 
-/// リンク作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(出所, 生成した
-/// リンク)` の対）と突き合わせて `Link` レコードを確定するための文脈（#1342）。
+/// The context held at link creation submission, to settle the `Link` record by matching it with
+/// the `TransferUndoInfo` of the completion notification (the pairs of `(source, created link)`
+/// that were actually created) (#1342).
 pub struct PendingLink {
     pub fs: Arc<dyn FileSystem>,
-    /// リンクの置き場所（FS 境界形）。Redo の投入先。
+    /// Where the links are placed (FS boundary form). The submission target of Redo.
     pub dest_dir: PathBuf,
     pub mode: crate::domain::link::LinkMode,
 }
 
-/// `PendingLink` と完了時の `TransferUndoInfo` から `Link` レコードを確定する（#1342）。
+/// Settles the `Link` record from `PendingLink` and the `TransferUndoInfo` at completion (#1342).
 ///
-/// **成否に関わらず**完了通知の実績（`undo_info.items`）と突き合わせ、作れた分だけの `Link` を
-/// 積む。`undo_info` が無い、または実績が空なら記録しない（実変更が無いので履歴に載せる理由が
-/// ない）。上書きは戻せないので、置き換えて作ったリンク（`links.overwritten`）は `items` から
-/// 外して名前だけを `overwritten` に持つ（#2380）。残り（新規に作った分・巻き戻しで残った分）は
-/// 消せば戻るので `Link` に載せる。残りが空なら `Opaque`。判定は `overwrote` ではなく
-/// `links.overwritten` だけで行う——このジョブ自身の作ったリンクを同名の後の項目が置き換えた
-/// ときは `overwrote` が立つが、失ったのは自分のリンクだけで戻せる（`CreateLinksJob` はそれを
-/// `overwritten` に積まない）。同じパスが 2 回載ったら後の出所と控えで 1 項目に畳む。
+/// **Whether the job succeeded or not**, it is matched with the results of the completion
+/// notification (`undo_info.items`) and stacks a `Link` of only what was created. If there is no
+/// `undo_info` or the results are empty, nothing is recorded (no real change, so no reason to put
+/// it in the history). An overwrite cannot be undone, so the links created by replacing
+/// (`links.overwritten`) are taken out of `items` and only their names are held in `overwritten`
+/// (#2380). The rest (newly created ones, and ones that remained after a rollback) are restored by
+/// deleting them, so they go into `Link`. If the rest is empty it is `Opaque`. The decision is
+/// made only by `links.overwritten`, not by `overwrote` — when a later item of the same name
+/// replaces a link this job itself created, `overwrote` is set, but only its own link was lost
+/// and that can be restored (`CreateLinksJob` does not put it in `overwritten`). If the same path
+/// appears twice, it is folded into one item with the later source and note.
 ///
-/// 各項目には作成直後の控え（`links.identities`。#2369）を添える。Redo の完了もここで作り
-/// 直す（`rebuild_redo_record`）——作り直したリンクは別の項目なので、古い控えのままだと次の
-/// Undo の照合が必ず外れ、リンクを消せなくなる。
+/// Each item gets the note taken right after creation (`links.identities`. #2369). The
+/// completion of a Redo also rebuilds it here (`rebuild_redo_record`) — a recreated link is a
+/// different item, so with the old note the check at the next Undo would always miss and the link
+/// could not be deleted.
 fn build_link_record(
     pl: PendingLink,
     undo_info: Option<TransferUndoInfo>,
@@ -939,8 +1072,9 @@ fn build_link_record(
     let mut overwritten = Vec::new();
     for (target, link) in undo_info.items {
         if overwritten_paths.contains(&link) {
-            // 同じ名前を同じジョブで 2 度置き換えると（同名の出所を 2 つ選んだ）実績に同じ
-            // パスが 2 回載る。残っているリンクは 1 つなので、件数は名前で 1 つに数える。
+            // Replacing the same name twice in the same job (two sources of the same name were
+            // chosen) puts the same path in the results twice. Only one link remains, so the count
+            // is by name, as one.
             let name = link
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -949,12 +1083,14 @@ fn build_link_record(
                 overwritten.push(name);
             }
         } else {
-            // 同じパスが 2 回載るのは、このジョブ自身の作ったリンクを後の同名の項目が置き換えた
-            // ときと、巻き戻しで残したとき。そこにあるのは後のリンクなので、1 項目に畳んで後の
-            // 出所を残す（Redo が作り直すのも今あるリンク）。控えは `identities` だけから取る
-            // ——ジョブは後のリンクの控え（取れなければ無し）で上書きしているので、先の項目の
-            // 控えを引き継ぐと、今あるリンクと照合が外れて Undo が消さない（PR#2400 P2）。
-            // 先の項目が取り出した控えは今あるリンクのものなので、それは引き継ぐ。
+            // The same path appears twice when a later item of the same name replaced a link this
+            // job itself created, and when it was left behind by a rollback. What is there is the
+            // later link, so fold it into one item and keep the later source (the link that Redo
+            // recreates is also the one that exists now). The note is taken only from `identities`
+            // — the job overwrote it with the note of the later link (none if it could not be
+            // taken), so inheriting the note of the earlier item would miss the check against the
+            // link that exists now and Undo would not delete it (PR#2400 P2). The note that the
+            // earlier item took out belongs to the link that exists now, so that one is inherited.
             let identity = identities.remove(&link).or_else(|| {
                 items
                     .iter()
@@ -981,16 +1117,19 @@ fn build_link_record(
     })
 }
 
-/// `PendingCreateFile` と完了時の `TransferUndoInfo` から `Create` レコードを確定する（#1079）。
+/// Settles the `Create` record from `PendingCreateFile` and the `TransferUndoInfo` at completion
+/// (#1079).
 ///
-/// `undo_info.items` はジョブが載せた `(親ディレクトリ, 生成物の実パス)` の 1 対。実績が
-/// 取れなければ（ジョブが古い実装／通知が欠けた等）生成物を特定できないので、`Opaque` として
-/// 記録するにとどめる——**記録自体は落とさない**。落とすと履歴に穴が空き、次の `Z` が 1 つ前の
-/// 操作を取り消してしまう（厳密逆順の破れ）。
+/// `undo_info.items` is one pair the job put there: `(parent directory, real path of the created
+/// item)`. If the results cannot be obtained (the job is an old implementation / the notification
+/// is missing, etc.) the created item cannot be identified, so it is only recorded as `Opaque` —
+/// **the record itself is not dropped**. Dropping it would leave a hole in the history, and the
+/// next `Z` would undo the operation one before (a break of the strict reverse order).
 ///
-/// `name` は Redo（`request_create_file`）でしか読まれず、Redo は `is_undoable()` を通った
-/// ローカル FS でしか起きない。そこでは実パスの `file_name()` が正確なので、それを第一候補に
-/// し、取れないときだけ基底名へ落とす。WindowState を介さない純粋ロジック。
+/// `name` is read only by Redo (`request_create_file`), and Redo happens only on a local file
+/// system that passed `is_undoable()`. There the `file_name()` of the real path is accurate, so
+/// it is the first choice, and only when it cannot be obtained does it fall back to the base name.
+/// Pure logic that does not go through WindowState.
 fn build_create_file_record(
     pc: PendingCreateFile,
     undo_info: Option<TransferUndoInfo>,
@@ -1014,24 +1153,28 @@ fn build_create_file_record(
     }
 }
 
-/// 一括リネーム投入時に保持し、完了通知の `TransferUndoInfo`（実際に改名できた対）と
-/// 突き合わせて `BatchRename` レコードを確定するための文脈（#935）。
+/// The context held at batch rename submission, to settle the `BatchRename` record by matching it
+/// with the `TransferUndoInfo` of the completion notification (the pairs that were actually
+/// renamed) (#935).
 ///
-/// `undo` は投入時のプランから作った「全件成功すればこうなる」リスト。完了時に実績と
-/// 突き合わせて成功分だけへ絞る。表示名（`old_name` / `new_name`）はこちらが持つものを使い、
-/// 実績側のパスから作り直さない（ID ベース FS で実名を失わないため）。
+/// `undo` is the list made from the plan at submission, "this is how it looks if everything
+/// succeeds". At completion it is matched with the results and narrowed to what succeeded. The
+/// display names (`old_name` / `new_name`) use what this holds and are not rebuilt from the paths
+/// on the results side (so that real names are not lost on ID-based file systems).
 pub struct PendingBatchRename {
     pub fs: Arc<dyn FileSystem>,
     pub undo: BatchRenameUndo,
 }
 
-/// 属性/タイムスタンプ一括変更の前向きレコードを、完了通知が返した「実際に適用できたパス」だけへ
-/// 絞り込む（#939）。
+/// Narrows the forward record of a batch attribute / timestamp change to only the "paths that
+/// were actually applied" returned by the completion notification (#939).
 ///
-/// `undo_info.items` は適用に成功したパスの集合（対象が 1 パスなので `(p, p)` 対で運ばれる）。
-/// 全件成功なら投入時のリストと一致し、途中キャンセル・部分失敗ならその前半だけになる。成否に
-/// 関わらず呼ばれ、1 件も適用できていなければ実変更が無いので `None`（記録せず古い Undo を塞がない）。
-/// WindowState を介さない純粋ロジック。
+/// `undo_info.items` is the set of paths that were applied successfully (the target is a single
+/// path, so it is carried as `(p, p)` pairs). If everything succeeded it matches the list at
+/// submission, and on a mid-run cancel or a partial failure it is only the first part. It is
+/// called whether the job succeeded or not, and if nothing could be applied there is no real
+/// change, so `None` (nothing is recorded and an older Undo is not blocked). Pure logic that does
+/// not go through WindowState.
 fn build_bulk_change_record(
     record: OperationRecord,
     undo_info: Option<TransferUndoInfo>,
@@ -1062,8 +1205,9 @@ fn build_bulk_change_record(
                 Some(OperationRecord::UpdateTimestamps { fs, items })
             }
         }
-        // 画像の回転（#2016）: 実際に回せたファイルだけ（無劣化で回せず触らなかった・対象外の
-        // 形式・失敗は実績に載らない）。
+        // Image rotation (#2016): only the files that were actually rotated (files not touched
+        // because they could not be rotated losslessly, unsupported formats and failures are not
+        // in the results).
         OperationRecord::RotateImages { fs, items, turn } => {
             let items: Vec<PathBuf> = items.into_iter().filter(|p| applied.contains(p)).collect();
             if items.is_empty() {
@@ -1072,16 +1216,19 @@ fn build_bulk_change_record(
                 Some(OperationRecord::RotateImages { fs, items, turn })
             }
         }
-        // 投入側で一括変更レコードと対にしているため他種別は来ない。念のため素通しする。
+        // The submission side pairs this with a bulk-change record, so no other kind arrives. Pass
+        // it through just in case.
         other => Some(other),
     }
 }
 
-/// `PendingBatchRename` と完了時の `TransferUndoInfo` から `BatchRename` レコードを確定する（#935）。
+/// Settles the `BatchRename` record from `PendingBatchRename` and the `TransferUndoInfo` at
+/// completion (#935).
 ///
-/// `undo_info.items` は実際に rename が成功した `(旧パス, 新パス)` 対。全件成功なら投入時の
-/// リストと一致し、途中キャンセル・部分失敗ならその前半だけになる。1 件も成功していなければ
-/// `None` を返し、記録せず古い Undo を塞がない。WindowState を介さない純粋ロジック。
+/// `undo_info.items` are the `(old path, new path)` pairs whose rename actually succeeded. If
+/// everything succeeded it matches the list at submission, and on a mid-run cancel or a partial
+/// failure it is only the first part. If nothing succeeded it returns `None`, and nothing is
+/// recorded so an older Undo is not blocked. Pure logic that does not go through WindowState.
 fn build_batch_rename_record(
     pending: PendingBatchRename,
     undo_info: Option<TransferUndoInfo>,
@@ -1090,13 +1237,15 @@ fn build_batch_rename_record(
     if info.items.is_empty() {
         return None;
     }
-    // 突き合わせは旧パスで行う。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
-    // 一覧の各インデックスから 1 件ずつ組む）、両辺とも同じ `RenamePlan` のエントリのクローンなので
-    // 値が完全一致する。
+    // The matching is by old path. The same old path does not appear within one batch
+    // (`get_selected_items` builds one per index of the list), and both sides are clones of the
+    // entries of the same `RenamePlan`, so the values match exactly.
     //
-    // 新パスは**実績の側を採る**（#2353）。投入時のエントリは計画値で、プランの後に他プロセスが
-    // 同名を作るとシェルは衝突回避で `a (2).txt` を付ける——計画上の `a.txt` のまま積むと、次の
-    // Undo が衝突相手の `a.txt` を改名する。実宛先を返さない FS では実績の新パスは計画値と同じ。
+    // The new path **takes the results' side** (#2353). The entry at submission is the planned
+    // value, and if another process creates the same name after the plan, the shell appends
+    // `a (2).txt` to avoid the collision — stacking the planned `a.txt` as it is would make the
+    // next Undo rename the colliding `a.txt`. On a file system that does not return the actual
+    // destination, the new path of the results is the same as the planned value.
     let actual = actual_index(&info);
     let entries: Vec<_> = pending
         .undo
@@ -1120,19 +1269,22 @@ fn build_batch_rename_record(
     })
 }
 
-/// 一括リネームの項目ごとのタグ変更件数（`(旧パス, 件数)`、実績順）を、確定した `entries` の
-/// 区切りにする（#2358）。
+/// Turns the per-item tag change counts of a batch rename (`(old path, count)`, in results order)
+/// into the delimiters of the settled `entries` (#2358).
 ///
-/// **並べ替えはしない。** 件数は `tag_changes` の連続区間を指すので、件数だけを並べ替えても
-/// 変更列は実績順のままで、区間が別の項目を指してしまう。区間が正しいのは「実績の順 ==
-/// `entries` の順」のとき（どちらもプラン順: 実績は `apply_plan` がプラン順へ揃え、`entries` は
-/// `plan.applicable()` から組む）だけなので、ここでは旧パスを**順に**突き合わせて前提を確かめる。
-/// `entries` に無い項目は件数 0 なら読み飛ばす（変更を持たないので区間に影響しない）。順序が
-/// 合わない・件数を持つのに `entries` に無い・`entries` を覆いきれない・合計が `total`
-/// （`tag_changes.len()`）と合わないときは区切りとして使えないので `None`（警告を出す）。
+/// **It does not reorder.** A count points to a contiguous span of `tag_changes`, so reordering
+/// only the counts would leave the change list in results order and the span would point to a
+/// different item. The spans are correct only when "results order == `entries` order" (both are
+/// in plan order: `apply_plan` aligns the results to plan order, and `entries` is built from
+/// `plan.applicable()`), so here the old paths are matched **in order** to check that premise.
+/// An item not in `entries` is skipped if its count is 0 (it holds no change, so it does not
+/// affect the spans). When the order does not match, an item has a count but is not in `entries`,
+/// `entries` is not fully covered, or the total does not match `total` (`tag_changes.len()`), it
+/// cannot be used as delimiters, so `None` (a warning is logged).
 ///
-/// 移動（#2496）・コピー（#2495）も同じ規則で使う。`keys` は記録の項目を実績の左（一括リネームは
-/// 旧パス、移動・コピーは出所）で並べたもの。
+/// A move (#2496) and a copy (#2495) use the same rule. `keys` are the items of the record lined
+/// up by the left side of the results (the old path for a batch rename, the source for a move or
+/// copy).
 fn align_tag_spans(keys: &[&Path], spans: &[(PathBuf, usize)], total: usize) -> Option<Vec<usize>> {
     let mut aligned = Vec::with_capacity(keys.len());
     for (old, n) in spans {
@@ -1140,7 +1292,7 @@ fn align_tag_spans(keys: &[&Path], spans: &[(PathBuf, usize)], total: usize) -> 
             aligned.push(*n);
         } else if *n != 0 {
             log::warn!(
-                "タグ変更の区切りが記録の項目順と合わないため記録しない: {}",
+                "Not recording: the tag change spans do not match the item order of the record: {}",
                 old.display()
             );
             return None;
@@ -1148,7 +1300,7 @@ fn align_tag_spans(keys: &[&Path], spans: &[(PathBuf, usize)], total: usize) -> 
     }
     if aligned.len() != keys.len() {
         log::warn!(
-            "タグ変更の区切り（{} 件）が記録の項目（{} 件）を覆わないため記録しない",
+            "Not recording: the tag change spans ({} entries) do not cover the items of the record ({} items)",
             aligned.len(),
             keys.len()
         );
@@ -1156,14 +1308,17 @@ fn align_tag_spans(keys: &[&Path], spans: &[(PathBuf, usize)], total: usize) -> 
     }
     let sum: usize = aligned.iter().sum();
     if sum != total {
-        log::warn!("タグ変更の区切り（合計 {sum}）が変更件数（{total}）と合わないため記録しない");
+        log::warn!(
+            "Not recording: the tag change spans (total {sum}) do not match the change count ({total})"
+        );
         return None;
     }
     Some(aligned)
 }
 
-/// 前向きの記録へ載せるタグ変更の区切り（#2358 / #2496 / #2495）。項目ごとに分ける部分失敗を
-/// 持つ記録（一括リネーム・移動・コピー）だけが持ち、それ以外と整列できないときは `None`。
+/// The tag change spans put on a forward record (#2358 / #2496 / #2495). Only records that have a
+/// partial failure split per item (batch rename, move, copy) hold them, and it is `None` for
+/// anything else or when they cannot be aligned.
 fn record_tag_spans(
     record: &OperationRecord,
     spans: Option<&[(PathBuf, usize)]>,
@@ -1182,13 +1337,15 @@ fn record_tag_spans(
     align_tag_spans(&keys, spans, total)
 }
 
-/// 単独リネームの記録を、完了通知が運んだ**実際の宛先**で確定する（#2353）。
+/// Settles the record of a single rename with the **actual destination** carried by the
+/// completion notification (#2353).
 ///
-/// ローカルのリネームは衝突回避（`FOF_RENAMEONCOLLISION`）でシェルが `b (2).txt` のような別名を
-/// 付けることがあり、投入時に組んだ計画上の `new_path` のまま Undo すると、衝突した**他人の
-/// ファイル**を改名してしまう。`undo_info` に旧パスが `old_path` と一致する対があれば、その
-/// 新パスと `file_name()` で `new_path` / `new_name` を差し替える。実宛先を運ばない FS
-/// （`undo_info` が `None`、または対が無い）と `Rename` 以外は、そのまま返す。
+/// For a local rename the shell may append a different name such as `b (2).txt` to avoid a
+/// collision (`FOF_RENAMEONCOLLISION`), and undoing with the planned `new_path` built at
+/// submission would rename **someone else's file** that collided. If `undo_info` has a pair whose
+/// old path matches `old_path`, `new_path` / `new_name` are replaced by its new path and
+/// `file_name()`. A file system that does not carry the actual destination (`undo_info` is
+/// `None`, or there is no pair) and anything other than `Rename` is returned as it is.
 fn build_rename_record(
     record: OperationRecord,
     undo_info: Option<&TransferUndoInfo>,
@@ -1230,15 +1387,19 @@ fn build_rename_record(
     }
 }
 
-/// 新規フォルダーの記録を、完了通知が運んだ**実際に作られたパス**で確定する（#2344）。
+/// Settles the record of a new folder with the **path actually created** carried by the
+/// completion notification (#2344).
 ///
-/// 管理者の権限が要る場所ではシェルの `NewItem` で作り直し、確認を出している間に他のプロセスが
-/// 同名を作るとシェルは黙って `名前 (2)` を作る（実測）。投入時に組んだ `{親}/{名前}` のまま
-/// Undo すると、その**他人のフォルダー**をごみ箱へ送る。
+/// In a place that needs administrator rights, the folder is recreated with the shell's
+/// `NewItem`, and if another process creates the same name while the confirmation is shown, the
+/// shell silently creates `name (2)` (measured; `name` stands for the folder name). Undoing with
+/// the `{parent}/{name}` built at submission would send **someone else's folder** to the Recycle
+/// Bin.
 ///
-/// 差し替えるのはローカル / シェル FS（`is_undoable()` と同じ線引き）だけ。id ベースの
-/// クラウドの実パスは id の連なりで、`file_name()` を名前として使えない（その記録は取り消せない
-/// ので計画のままで害は無い）。実績が無ければ計画のまま。
+/// Only local / shell file systems are replaced (the same dividing line as `is_undoable()`). The
+/// real path on an id-based cloud is a chain of ids, and `file_name()` cannot be used as a name
+/// (that record cannot be undone, so leaving it as planned does no harm). Without results it
+/// stays as planned.
 fn build_create_dir_record(
     record: OperationRecord,
     undo_info: Option<&TransferUndoInfo>,
@@ -1259,9 +1420,9 @@ fn build_create_dir_record(
     match actual {
         Some(actual) => OperationRecord::Create {
             fs,
-            // 差し替えるのは名前の**最後のセグメント**だけ。名前は `2024/Q1` のように途中の
-            // 階層を含みうる（Redo がこれで作り直す）ので、丸ごと `file_name()` にすると
-            // Redo が親の直下に `Q1` を作る。
+            // Only the **last segment** of the name is replaced. The name can contain intermediate
+            // levels such as `2024/Q1` (Redo recreates with it), so making it `file_name()` as a
+            // whole would make Redo create `Q1` directly under the parent.
             name: match actual.file_name() {
                 Some(leaf) => match name.rfind(['/', '\\']) {
                     Some(i) => format!("{}{}", &name[..=i], leaf.to_string_lossy()),
@@ -1281,47 +1442,57 @@ fn build_create_dir_record(
     }
 }
 
-/// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
+/// Settles the Delete record from `PendingDelete` and the `TransferUndoInfo` at completion
+/// (#563).
 ///
-/// **記録するのは「実際に消えた分」だけ**（#1764。`build_duplicate_record` / #1427 と同型）。
-/// 2 件選んで 1 件がロックで残ったとき、全件を載せると Redo が残った側まで消しにいき、
-/// 逆に何も載せないと直後の `Z` が一つ前の無関係な操作を取り消す。ごみ箱内パスを捕捉でき、
-/// 復元能力を持つローカル FS のときだけ、捕捉できた項目に絞った可逆な `trash_paths` を載せる。
+/// **What is recorded is only "what actually disappeared"** (#1764. The same type as
+/// `build_duplicate_record` / #1427). When two are selected and one remains because of a lock,
+/// putting in everything would make Redo go and delete even the one that remained, and putting in
+/// nothing would make the next `Z` undo an unrelated earlier operation. Only for a local file
+/// system that can capture the paths inside the Recycle Bin and has the restore capability, a
+/// reversible `trash_paths` narrowed to the items that could be captured is put in.
 ///
-/// 材料を持たない削除（恒久削除・捕捉非対応のクラウド）は `trash_paths` を空にし、投入した
-/// 全件を載せた記録のみ・Undo 不可のレコードにする（厳密逆順は維持）。**そこで実績分へ
-/// 絞ってはいけない**——材料の欠如は「消えなかった」ではない（#1757）。
+/// A delete with no material (permanent deletion, a cloud that does not support capture) leaves
+/// `trash_paths` empty and makes a record-only, not-undoable record holding everything that was
+/// submitted (the strict reverse order is kept). **It must not be narrowed to the results there**
+/// — the lack of material does not mean "it did not disappear" (#1757).
 ///
-/// **「そもそも記録するか」はここでは決めない**（呼び出し側の [`UndoState::apply_completion`]
-/// が成否と `changed_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
-/// 空でも「消えたが材料が無い」のか「何も消えなかった」のかをここでは区別できない。
-/// WindowState を介さない純粋ロジック。
+/// **Whether to record at all is not decided here** (the caller [`UndoState::apply_completion`]
+/// decides by success or failure and `changed_any`). Whether anything really changed cannot be
+/// derived from the content of the record, so even with empty material this cannot tell "it
+/// disappeared but there is no material" from "nothing disappeared".
+/// Pure logic that does not go through WindowState.
 ///
-/// **対象 FS が 1 つに定まらない削除（`fs: None`, #1757）は `Opaque` を積む。** `Delete` レコードは
-/// Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、複数 FS の削除は
-/// そこへ載せられない——`trash_paths` を空にした `Delete` にすると Redo が別 FS のパスを
-/// 1 つの FS へ投げる（#1545 の事故形）。記録そのものは落とさない（#541 / #1758）。
-/// 完了通知が「実体が 1 件でも消えた」ことを表しているか（#1757）。
+/// **A delete whose target file system is not fixed to one (`fs: None`, #1757) stacks an
+/// `Opaque`.** A `Delete` record throws both the Undo (`restore_items`) and the Redo (delete
+/// again) at a single file system, so a delete across several file systems cannot be put there —
+/// making it a `Delete` with an empty `trash_paths` would make Redo throw the path of another file
+/// system at one file system (the accident shape of #1545). The record itself is not dropped
+/// (#541 / #1758).
+/// Whether the completion notification says "at least one real entity disappeared" (#1757).
 ///
-/// **捕捉件数（`items`）では測れない。** 捕捉非対応の FS（クラウド等）は削除に成功しても
-/// `delete_items` が `Ok(Vec::new())` を返すので、そのグループが消えたあと別グループで
-/// 失敗すると `items` は空のまま——件数で見ると「何も起きなかった」と読める。恒久削除も
-/// 同じくごみ箱内パスを持たない。判定はジョブ層が立てる
-/// [`TransferUndoInfo::changed_any`] だけに乗せる（`items` は復元の材料であって、
-/// 実変更があったかの印ではない）。
+/// **It cannot be measured by the capture count (`items`).** A file system that does not support
+/// capture (a cloud, etc.) has `delete_items` return `Ok(Vec::new())` even when the delete
+/// succeeded, so if another group then fails after that group disappeared, `items` stays empty —
+/// looking at the count reads as "nothing happened". Permanent deletion likewise has no paths
+/// inside the Recycle Bin. The decision rests only on [`TransferUndoInfo::changed_any`], which the
+/// job layer sets (`items` is material for restoring, not a mark of whether anything really
+/// changed).
 fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
     undo_info.as_ref().is_some_and(|i| i.changed_any)
 }
 
-/// Delete の Undo の材料（`trash_paths`）を戻せる FS か。シェルのごみ箱（ローカル）か、
-/// サーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）。
+/// Whether the file system can restore the material of a Delete's Undo (`trash_paths`). Either the
+/// shell's Recycle Bin (local), or a file system that can bring back the server-side bin by ID
+/// (Google Drive, #2712).
 fn restores_deleted_items(fs: &Arc<dyn FileSystem>) -> bool {
     fs.as_shell_actionable().is_some()
         || fs.as_writable().is_some_and(|w| w.supports_trash_restore())
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
-    // `pd.fs` を先に取り出すと以降 `pd` を借りられなくなるので、丸ごと分解しておく。
+    // Taking out `pd.fs` first would make `pd` impossible to borrow afterwards, so destructure it
+    // whole.
     let PendingDelete {
         fs,
         paths: submitted,
@@ -1332,9 +1503,10 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
             op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
         };
     };
-    // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
-    // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
-    // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
+    // The material for restoring. It is meaningful only when the source file system is one
+    // (`clean`), the paths inside the Recycle Bin could be captured, and the file system has the
+    // restore capability. `clean` is checked as a double guard so that several file systems are not
+    // made reversible (two places together with `pd.fs` on the submission side. #1757).
     let restorable = restores_deleted_items(&fs);
     let (captured, deleted, virtual_trash) = match undo_info {
         Some(info) => {
@@ -1343,8 +1515,10 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
             } else {
                 Vec::new()
             };
-            // 仮想ごみ箱（#1434）の材料は退避先の FS と対で載る。シェルの復元能力は要らない
-            // （戻しは退避先からの転送）が、`clean`（出所 FS が 1 つ）は同じく要る。
+            // The material of the Virtual Trash (#1434) is carried as a pair with the file system
+            // of the set-aside destination. The shell's restore capability is not needed (the
+            // restore is a transfer from the set-aside destination), but `clean` (the source file
+            // system is one) is needed just the same.
             let virtual_trash = match info.virtual_trash_fs {
                 Some(local) if info.clean && !info.virtual_trashed.is_empty() => {
                     Some(VirtualTrashRecord {
@@ -1359,19 +1533,24 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
         None => (Vec::new(), Vec::new(), None),
     };
 
-    // **実績分だけを記録する**（#1764。`build_duplicate_record` / #1427 と同型）。
+    // **Record only the part in the results** (#1764. The same type as `build_duplicate_record` /
+    // #1427).
     //
-    // `paths` / `names` も一緒に絞るのが要点。`trash_paths` だけ絞ると、Redo（再削除）が
-    // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
-    // 逆向きにも同じ向きにも正しく再生できない。
+    // The point is to narrow `paths` / `names` together. Narrowing only `trash_paths` would make
+    // Redo (delete again) go and delete **even the items that did not disappear** — unless the
+    // record is "what this operation actually did", it cannot be replayed correctly in the reverse
+    // direction or in the same direction.
     //
-    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS と Google Drive
-    // （#2712）だけだが、
-    // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
-    // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
+    // **There are two levels of material to narrow by.** Only the local file system and Google
+    // Drive (#2712) can hold the key for restoring (`captured`), but "which ones disappeared"
+    // (`deleted`) is known even on a file system that does not support capture. Falling back to
+    // everything when one cannot narrow by the key would make a partial failure on a cloud into a
+    // record that says "everything was deleted".
     //
-    // 鍵は 2 種類ある（#1434）——シェルのごみ箱内パスと仮想ごみ箱の退避先。どちらかを持つ項目が
-    // 「戻せる分」で、仮想ごみ箱の項目は `trash_paths` に空のパスで載る（`subset` が落とす）。
+    // There are two kinds of key (#1434) — a path inside the shell's Recycle Bin and the set-aside
+    // destination of the Virtual Trash. An item that has either one is "what can be restored", and
+    // an item of the Virtual Trash is carried in `trash_paths` as an empty path (`subset` drops
+    // it).
     let with_key = subset(&submitted, &submitted_names, |path| {
         captured
             .iter()
@@ -1393,8 +1572,10 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
             trash_paths: with_key.trash_paths,
         };
     }
-    // 鍵は無い（恒久削除・捕捉非対応の FS・捕捉に全部失敗した）。同一性が分かる分だけ記録し、
-    // それも分からなければ投入した全件へ戻す——材料の欠如は「消えなかった」ではない（#1757）。
+    // There is no key (permanent deletion, a file system that does not support capture, or all
+    // captures failed). Record only what can be identified, and if even that is unknown, fall back
+    // to everything that was submitted — the lack of material does not mean "it did not disappear"
+    // (#1757).
     let named = subset(&submitted, &submitted_names, |path| {
         deleted.contains(path).then(PathBuf::new)
     });
@@ -1412,16 +1593,18 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     }
 }
 
-/// [`build_delete_record`] が投入項目を絞った結果。`trash_paths` は `paths` と同順・同数で、
-/// `pick` が `None` を返した項目は 3 つとも落ちる。
+/// The result of [`build_delete_record`] narrowing the submitted items. `trash_paths` is in the
+/// same order and count as `paths`, and an item for which `pick` returns `None` is dropped from
+/// all three.
 struct DeleteSubset {
     paths: Vec<PathBuf>,
     names: Vec<String>,
     trash_paths: Vec<PathBuf>,
 }
 
-/// 投入項目を `pick` が拾ったものだけへ絞る。**3 つの列を同じ 1 回の走査で作る**——別々に
-/// 作ると、片方を直したときにもう片方が取り残されて長さがずれる（#1727 の「対を数える」）。
+/// Narrows the submitted items to only those `pick` picked up. **The three columns are built in
+/// the same single scan** — building them separately would leave one behind when the other is
+/// fixed and make the lengths drift (#1727's "count the pairs").
 fn subset(
     submitted: &[PathBuf],
     names: &[String],
@@ -1443,26 +1626,31 @@ fn subset(
     out
 }
 
-/// Redo（再適用）成功後にスタックへ戻すレコードを、再実行で捕捉した `undo_info` で更新する（#563）。
+/// Updates the record put back on the stack after a successful Redo (re-application) with the
+/// `undo_info` captured by the rerun (#563).
 ///
-/// Delete の Redo（再削除）はごみ箱内に**新しい `$R` パス**を作るため、元レコードの古い
-/// `trash_paths` のままだと次の Undo が存在しないパスを復元しようとして失敗する。再削除で捕捉した
-/// ごみ箱内パスから `trash_paths` を作り直す。
+/// A Delete's Redo (delete again) creates a **new `$R` path** inside the Recycle Bin, so if the
+/// old `trash_paths` of the original record were kept, the next Undo would try to restore a path
+/// that does not exist and fail. `trash_paths` is rebuilt from the paths inside the Recycle Bin
+/// captured by the re-delete.
 ///
-/// 新規ファイル作成の Redo（再作成）も同じ理由で作り直す（#1079）。一意名の解決がジョブ側へ
-/// 移ったため、Undo と Redo の間にユーザーが同名ファイルを作っていると、再作成で生まれるのは
-/// `New File` ではなく `New File (2)` になる。古い `created` のままだと次の Undo が**ユーザーの
-/// ファイルの方**をごみ箱へ送ってしまう。
+/// The Redo (recreate) of a new-file creation is also rebuilt for the same reason (#1079).
+/// Resolution of a unique name moved to the job side, so if the user created a file of the same
+/// name between Undo and Redo, what the recreation produces is `New File (2)` instead of
+/// `New File`. With the old `created`, the next Undo would send **the user's file** to the
+/// Recycle Bin.
 ///
-/// 新規フォルダー（Dir）は前向きと同じ [`build_create_dir_record`] で確定する（#2344）。
+/// A new folder (Dir) is settled by the same [`build_create_dir_record`] as forward (#2344).
 ///
-/// 複製（Duplicate）も前向きと同じ [`build_duplicate_record`] で確定する（#2487）。
+/// A duplicate (Duplicate) is also settled by the same [`build_duplicate_record`] as forward
+/// (#2487).
 ///
-/// 移動（Move）は別名に着地した項目の宛先を実績で直す（[`rebuild_move_landings`]。#2496）。
-/// コピー（Copy）も同じく直す（[`rebuild_copy_landings`]。#2514）。
+/// A move (Move) corrects the destination of an item that landed under a different name using the
+/// results ([`rebuild_move_landings`]. #2496). A copy (Copy) is corrected the same way
+/// ([`rebuild_copy_landings`]. #2514).
 ///
-/// それ以外（テンプレート …）は宛先が変わらない、あるいは
-/// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
+/// Everything else (templates …) has no change of destination, or carries no results to begin
+/// with, so it is returned as it is. Pure logic that does not go through WindowState.
 fn rebuild_redo_record(
     record: OperationRecord,
     undo_info: Option<TransferUndoInfo>,
@@ -1475,9 +1663,9 @@ fn rebuild_redo_record(
             trash_paths,
             virtual_trash,
         } => {
-            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直すと
-            // `trash_paths` が空になり、まだ生きている Undo 対象を履歴から取りこぼす
-            // （`Create` と同じ守り）。
+            // Without results (a route that carries no notification), keep the original record.
+            // Rebuilding would empty `trash_paths` and miss an Undo target that is still alive
+            // from the history (the same guard as `Create`).
             if undo_info.is_none() {
                 return OperationRecord::Delete {
                     virtual_trash,
@@ -1489,7 +1677,8 @@ fn rebuild_redo_record(
             }
             build_delete_record(
                 PendingDelete {
-                    // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
+                    // The very existence of a `Delete` record is the proof that "the target file
+                    // system is one" (#1757).
                     fs: Some(fs),
                     paths,
                     names,
@@ -1503,8 +1692,9 @@ fn rebuild_redo_record(
             name,
             kind: CreateKind::File { parent },
         } => {
-            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直しに失敗して
-            // `Opaque` へ落とすと、まだ生きている Undo 対象を履歴から取り落としてしまう。
+            // Without results (a route that carries no notification), keep the original record. If
+            // the rebuild failed and fell to `Opaque`, an Undo target that is still alive would be
+            // dropped from the history.
             if undo_info.is_none() {
                 return OperationRecord::Create {
                     fs,
@@ -1522,20 +1712,23 @@ fn rebuild_redo_record(
                 undo_info,
             )
         }
-        // リネームのやり直しも衝突回避で別名になりうる（#2353）。Undo の後に利用者が元の新しい
-        // 名前のファイルを作っていると、やり直しで生まれるのは `b (2).txt` で、古い `new_path`
-        // のままだと次の Undo が**利用者のファイルの方**を改名する（Create と同じ理由）。
+        // The redo of a rename can also end up under a different name by collision avoidance
+        // (#2353). If the user created a file with the original new name after the Undo, what the
+        // redo produces is `b (2).txt`, and with the old `new_path` the next Undo would rename
+        // **the user's file** (the same reason as Create).
         record @ OperationRecord::Rename { .. } => build_rename_record(record, undo_info.as_ref()),
-        // 新規フォルダーのやり直しも、管理者の権限が要る場所ではシェルの作り直しで `名前 (2)` に
-        // なりうる（#2344。前向きと同じ確定を通す）。
+        // The redo of a new folder can also become `name (2)` by the shell's recreation in a place
+        // that needs administrator rights (#2344. It goes through the same settlement as forward;
+        // `name` stands for the folder name).
         record @ OperationRecord::Create {
             kind: CreateKind::Dir { .. },
             ..
         } => build_create_dir_record(record, undo_info.as_ref()),
-        // 一括作成のやり直し（#1365）は既にある段をスキップするので、新しく作った根が前回と
-        // 違いうる。Undo の後に利用者が `a` を作っていると、`a\x` のやり直しの根は `a\x` で、
-        // 古い根 `a` のままだと次の Undo が**利用者のフォルダーごと**ごみ箱へ送る。根は必ず
-        // 今回の実績から作り直す（実績が無い＝何も作らなかったなら空＝取り消せない）。
+        // The redo of a batch creation (#1365) skips levels that already exist, so the newly
+        // created roots can differ from last time. If the user created `a` after the Undo, the
+        // root of the redo of `a\x` is `a\x`, and with the old root `a` the next Undo would send
+        // **the user's folder along with it** to the Recycle Bin. The roots are always rebuilt
+        // from this time's results (no results = nothing was created = empty = cannot be undone).
         OperationRecord::CreateDirs {
             fs,
             parent,
@@ -1552,10 +1745,11 @@ fn rebuild_redo_record(
                 entries,
             }
         }
-        // ファイル一括作成のやり直し（#2678）も、生成物は今回の実績から作り直す。名前は採番し
-        // 直さないので普通は記録どおりだが、作り直せなかった項目（Undo の後に利用者が同じ名前を
-        // 作った）を記録に残すと、次の Undo が**利用者のファイル**をごみ箱へ送る。実績が無ければ
-        // （通知を載せない経路）元の記録を保つ。
+        // The redo of a batch file creation (#2678) also rebuilds the created items from this
+        // time's results. The names are not renumbered, so they are normally as recorded, but if an
+        // item that could not be recreated (the user created the same name after the Undo) stayed
+        // in the record, the next Undo would send **the user's file** to the Recycle Bin. Without
+        // results (a route that carries no notification), keep the original record.
         OperationRecord::CreateFiles {
             fs,
             parent,
@@ -1573,10 +1767,13 @@ fn rebuild_redo_record(
                 created,
             }
         }
-        // 複製のやり直し（#2487）も前向きと同じ確定（`build_duplicate_record`）を通す。ローカルの
-        // 複製は一時名からの改名に失敗すると一時名のまま完成品を返すので、記録の `created` のまま
-        // だと次の Undo が**その名前を後から使った別の項目**を消しに行く。実績が無い・空なら
-        // （通知を載せない経路・契約違反）元の記録を保つ（Undo 対象を取りこぼさない）。
+        // The redo of a duplicate (#2487) also goes through the same settlement as forward
+        // (`build_duplicate_record`). A local duplicate returns the finished item under the
+        // temporary name when the rename from the temporary name fails, so with the recorded
+        // `created` as it is, the next Undo would go and delete **a different item that later used
+        // that name**. Without results or with empty results (a route that carries no
+        // notification, or a contract violation), keep the original record (so an Undo target is
+        // not missed).
         OperationRecord::Duplicate { fs, items } => {
             let pending = PendingDuplicate {
                 fs: fs.clone(),
@@ -1589,7 +1786,8 @@ fn rebuild_redo_record(
         }
         OperationRecord::BatchRename { fs, mut undo } => {
             if let Some(info) = &undo_info {
-                // やり直しは `old_path -> new_name`（`to_redo_plan`）なので実績の旧パスは `old_path`。
+                // The redo is `old_path -> new_name` (`to_redo_plan`), so the old path of the
+                // results is `old_path`.
                 let actual = actual_index(info);
                 for e in &mut undo.entries {
                     if let Some(actual) = actual.get(e.old_path.as_path()) {
@@ -1600,9 +1798,11 @@ fn rebuild_redo_record(
             }
             OperationRecord::BatchRename { fs, undo }
         }
-        // リンクのやり直しは新しいリンクを作るので、控え（#2369）を作り直したリンクのものへ
-        // 替える。古い控えのままだと次の Undo の照合が「入れ替わった」と判定して消さない。
-        // 前向きと同じ確定を通す。実績が無い・空なら（通知を載せない経路）元のレコードを保つ。
+        // The redo of a link creates a new link, so the note (#2369) is replaced with that of the
+        // recreated link. With the old note, the check at the next Undo would judge it "was
+        // swapped" and not delete it. It goes through the same settlement as forward. Without
+        // results or with empty results (a route that carries no notification), keep the original
+        // record.
         OperationRecord::Link {
             fs,
             dest_dir,
@@ -1616,7 +1816,8 @@ fn rebuild_redo_record(
                 mode,
             };
             match build_link_record(pending, undo_info) {
-                // 元の記録が持っていた「上書きして作った」名前は、Redo の記録にも残す（#2380）。
+                // The names "created by overwriting" that the original record held are kept in
+                // the record of the Redo too (#2380).
                 Some(OperationRecord::Link {
                     fs,
                     dest_dir,
@@ -1660,16 +1861,19 @@ fn rebuild_redo_record(
     }
 }
 
-/// コピーのやり直しが別名に着地した項目の宛先を、実績で作り直す（#2514）。
+/// Rebuilds, from the results, the destination of an item whose redo of a copy landed under a
+/// different name (#2514).
 ///
-/// Undo の後に利用者が宛先へ同じ名前のファイルを作っていると、やり直しは衝突回避（OS の確認で
-/// ［両方残す］・無人モードの KeepBoth）で `a (2).txt` に着地する。記録の `dest` が `a.txt` の
-/// ままだと、次の Undo が**利用者の `a.txt` の方**をごみ箱へ送る。
+/// If the user created a file of the same name at the destination after the Undo, the redo lands
+/// as `a (2).txt` through collision avoidance ([Keep both] in the OS's confirmation, or KeepBoth
+/// in unattended mode). If `dest` of the record stayed `a.txt`, the next Undo would send **the
+/// user's `a.txt`** to the Recycle Bin.
 ///
-/// 前向きの配置の名前（`placements.dest_names`。出所キー）も着地の名前へそろえる——次の
-/// やり直しがまた `a.txt` を狙って利用者のファイルと衝突しないように（[`rebuild_move_landings`]
-/// と同じ理由）。大小文字だけの違いは同じ着地とみなして触らない。実績に現れない項目（降下で
-/// 子を運んだ等）は記録のまま。
+/// The name of the forward placement (`placements.dest_names`; source key) is also aligned to the
+/// landed name — so that the next redo does not aim at `a.txt` again and collide with the user's
+/// file (the same reason as [`rebuild_move_landings`]). A difference only in letter case is
+/// regarded as the same landing and left alone. An item that does not appear in the results (one
+/// whose children were carried by descent, etc.) stays as recorded.
 fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> OperationRecord {
     let OperationRecord::Copy {
         src_fs,
@@ -1688,8 +1892,9 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         let Some(at) = actual.get(src.as_path()) else {
             continue;
         };
-        // 配下の着地も今回のものへ置き換える（#2781）。同じ着地の項目でも置き換える——次の Redo が
-        // 古い着地から付け替えようとしないように。
+        // The landings of the descendants are also replaced with this time's (#2781). They are
+        // replaced even for an item with the same landing — so that the next Redo does not try to
+        // re-point from the old landings.
         match info.descendant_items.get(src) {
             Some(landed) => {
                 descendant_landings.insert(src.clone(), landed.clone());
@@ -1717,14 +1922,18 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
     }
 }
 
-/// Undo（戻し）が成功したレコードを、戻しの実績で作り直す（#2353）。Redo スタックへ積む前に通す。
+/// Rebuilds a record whose Undo (revert) succeeded, using the results of the revert (#2353). It
+/// is passed through before being stacked on the Redo stack.
 ///
-/// リネームの戻しも衝突回避で別名になりうる——改名の後に利用者が元の名前のファイルを作って
-/// いると、戻しで生まれるのは `a (2).txt` で、古い `old_path` のままだと次の Redo が**利用者の
-/// ファイルの方**を改名する。戻しの実績は `(new_path, 実際に戻った先)` の対で届く。
-/// 移動の戻し（#2496）も同じく、実績 `(dest, 実際に戻った先)` で出所を直す。
+/// The revert of a rename can also end up under a different name by collision avoidance — if the
+/// user created a file with the original name after the rename, what the revert produces is
+/// `a (2).txt`, and with the old `old_path` the next Redo would rename **the user's file**. The
+/// results of the revert arrive as pairs of `(new_path, where it actually returned to)`.
+/// The revert of a move (#2496) likewise corrects the source using the results `(dest, where it
+/// actually returned to)`.
 ///
-/// リネーム・移動以外と、実績の無い（実宛先を返さない FS の）戻しはそのまま返す。
+/// Anything other than a rename or a move, and a revert without results (on a file system that
+/// does not return the actual destination), is returned as it is.
 fn rebuild_undone_record(
     record: OperationRecord,
     undo_info: Option<&TransferUndoInfo>,
@@ -1753,7 +1962,8 @@ fn rebuild_undone_record(
             }
         }
         OperationRecord::BatchRename { fs, mut undo } => {
-            // 戻しは `new_path -> old_name`（`to_undo_plan`）なので実績の旧パスは `new_path`。
+            // The revert is `new_path -> old_name` (`to_undo_plan`), so the old path of the results
+            // is `new_path`.
             let actual = actual_index(info);
             for e in &mut undo.entries {
                 if let Some(actual) = actual.get(e.new_path.as_path()) {
@@ -1763,39 +1973,50 @@ fn rebuild_undone_record(
             }
             OperationRecord::BatchRename { fs, undo }
         }
-        // 移動の戻しも衝突回避（OS の確認で［両方残す］）で別名に着地しうる（#2496）。戻し先に
-        // 利用者が元の名前の項目を作っていると、戻った実体は `a (2).txt` で、古い `src` のままだと
-        // 次の Redo が**利用者の `a.txt` の方**を移動する。出所を実際の着地へ直す。
+        // The revert of a move can also land under a different name by collision avoidance
+        // ([Keep both] in the OS's confirmation) (#2496). If the user created an item with the
+        // original name at the restore destination, the entity that came back is `a (2).txt`, and
+        // with the old `src` the next Redo would move **the user's `a.txt`**. The source is
+        // corrected to the actual landing.
         record @ OperationRecord::Move { .. } => rebuild_move_landings(record, info, true),
         other => other,
     }
 }
 
-/// 移動の戻し（`undo = true`）/ やり直しが別名に着地した項目を、実績で作り直す（#2496）。
+/// Rebuilds, from the results, the items whose revert (`undo = true`) / redo of a move landed
+/// under a different name (#2496).
 ///
-/// 戻し先・宛先に利用者が同じ名前の項目を作っていると、OS の確認で［両方残す］を選んだ着地は
-/// `a (2).txt` になる。記録が古いパスのままだと、次の操作が**利用者の `a.txt` の方**を動かす。
+/// If the user created an item of the same name at the restore destination / destination, the
+/// landing where [Keep both] was chosen in the OS's confirmation becomes `a (2).txt`. If the
+/// record stayed at the old path, the next operation would move **the user's `a.txt`**.
 ///
-/// 作り直した後の記録は**実体の在りかそのもの**を語る: `items` の着いた側（戻しなら `src`、
-/// やり直しなら `dest`）を着地へ直し、配置の名前も「やり直しはちょうど `dest` へ、戻しは
-/// ちょうど `src` へ着く」ようにそろえる。片側だけ直すと、次の戻し・やり直しがまた元の名前を
-/// 狙って利用者の項目と衝突する（そこで［置き換え］を選ぶと利用者の項目が失われる）。
+/// The rebuilt record speaks of **where the real entity is**: the arrival side of `items` (`src`
+/// for a revert, `dest` for a redo) is corrected to the landing, and the names of the placements
+/// are aligned so that "a redo arrives exactly at `dest`, and a revert arrives exactly at `src`".
+/// If only one side were corrected, the next revert / redo would aim at the original name again
+/// and collide with the user's item (and choosing [Replace] there would lose the user's item).
 ///
-/// 配置のキーの付け替えは**全項目ぶんを取り出してから入れ直す**。1 件ずつ付け替えると、
-/// ある項目の着地（`a (2).txt`）が同じ記録の別の項目の現在のキーと同じとき、後の取り出しが
-/// 先に入れた値を奪って名前が入れ替わる。
+/// The re-keying of the placements **takes out all items first and then puts them back**.
+/// Re-keying one at a time would, when the landing of one item (`a (2).txt`) equals the current
+/// key of another item in the same record, let the later take-out steal the value put in first
+/// and swap the names.
 ///
-/// アクセス権の控え（キーは出所）も戻しの着地へ付け替える。書き戻しは着地のパスで突き合わせる
-/// ので、次の戻しが着く `src` と同じパスでないと当たらない。
+/// The notes of the access rights (the key is the source) are also re-pointed to the landing of
+/// the revert. The write-back is matched by the landing's path, so it does not match unless it is
+/// the same path as the `src` that the next revert arrives at.
 ///
-/// 名前は**パスが実名を語る側からだけ**導く（[`path_name`]）。クラウド側は着地の ID が変わる
-/// だけで名前は変わらないので、ID を名前として配置へ入れない。
+/// The name is derived **only from the side whose path speaks the real name**
+/// ([`path_name`]). On the cloud side only the landing's ID changes and the name does not, so an
+/// ID is not put into the placements as a name.
 ///
-/// 大小文字だけの違い（記録は利用者が開いた `c:\work\a.txt`、シェルは実体の綴り
-/// `C:\Work\a.txt` で返す）は同じ着地とみなして触らない（#2507。[`rebuild_copy_landings`] と
-/// 同じ見方）。別名として扱うと、記録だけが実体の綴りへ書き換わってタグのキーとずれ、要らない
-/// 配置の付け替えが毎回走る。クラウドの境界パス（末尾は大小文字を区別する ID）にも同じ比較を
-/// 当てるが、新しく採番された ID が旧 ID と大小文字だけ違うことは事実上起きないので分けない。
+/// A difference only in letter case (the record has `c:\work\a.txt` as the user opened it, and
+/// the shell returns the real entity's spelling `C:\Work\a.txt`) is regarded as the same landing
+/// and left alone (#2507. The same view as [`rebuild_copy_landings`]). Treating it as a different
+/// name would rewrite only the record to the real entity's spelling, drift from the tag keys, and
+/// run an unneeded re-keying of the placements every time. The same comparison is also applied to
+/// the boundary path of a cloud (whose last component is an ID that distinguishes letter case),
+/// but a newly numbered ID differing from the old ID only in letter case practically never
+/// happens, so they are not separated.
 fn rebuild_move_landings(
     record: OperationRecord,
     info: &TransferUndoInfo,
@@ -1818,7 +2039,7 @@ fn rebuild_move_landings(
         return record;
     };
     let actual = actual_index(info);
-    // (項目の番号, 記録上の着いた側, 実際の着地)
+    // (item number, the arrival side in the record, the actual landing)
     let landed: Vec<(usize, PathBuf, PathBuf)> = items
         .iter()
         .enumerate()
@@ -1833,7 +2054,8 @@ fn rebuild_move_landings(
         .iter()
         .map(|(_, from, to)| (from.clone(), to.clone()))
         .collect();
-    // 着いた側をキーに持つ配置を付け替える（戻しは前向き＝出所キー、やり直しは戻し先＝宛先キー）。
+    // Re-key the placement that has the arrival side as its key (for a revert, the forward one =
+    // the source key; for a redo, the restore destination = the destination key).
     let keyed = if undo {
         &mut placements
     } else {
@@ -1842,9 +2064,10 @@ fn rebuild_move_landings(
     rekey_all(&mut keyed.rel_dirs, &renames);
     rekey_all(&mut keyed.dest_names, &renames);
     if undo {
-        // 出所での表示名（#2789。出所キー）も戻しの着地へ付け替える。名前の値は直さない——
-        // 実名を語るローカル側は表示がパスから名前を取り（`path_name`）、クラウド側は着地の ID が
-        // 変わるだけで名前は変わらない。
+        // The display name at the source (#2789; source key) is also re-pointed to the landing of
+        // the revert. The name values are not corrected — on the local side, which speaks the real
+        // name, the display takes the name from the path (`path_name`), and on the cloud side only
+        // the landing's ID changes and the name does not.
         rekey_all(&mut src_names, &renames);
         for snapshot in &mut acl_snapshots {
             if let Some((_, to)) = renames.iter().find(|(from, _)| *from == snapshot.path) {
@@ -1861,10 +2084,12 @@ fn rebuild_move_landings(
         let (src, dest) = &items[i];
         let src_name = |p: &Path| path_name(&src_fs, p);
         let dest_name = |p: &Path| path_name(&dest_fs, p);
-        // 着いた側から始める操作（戻しならやり直し、やり直しなら次の戻し）は、反対側の記録の
-        // 名前で着かせる。反対側の名前を導けなければ、付け替えた元の配置、それも無ければ
-        // 着く前の名前（利用者が元々付けていた名前）。
-        // 着いた側へ向かう操作は、着地の名前で着かせる（導けなければ触らない）。
+        // The operation that starts from the arrival side (a redo after a revert, the next revert
+        // after a redo) is made to arrive under the name recorded on the opposite side. If the
+        // opposite side's name cannot be derived, the placement that was re-pointed from; if that
+        // is also missing, the name before arrival (the name the user originally gave).
+        // The operation heading to the arrival side is made to arrive under the landed name (left
+        // alone if it cannot be derived).
         if undo {
             let forward = dest_name(dest)
                 .or_else(|| placements.dest_names.get(src).cloned())
@@ -1902,11 +2127,13 @@ fn rebuild_move_landings(
     }
 }
 
-/// Move の Redo に渡す振る舞い（#2621）。前向きの振る舞い（設定から解いたアクセス権・無人
-/// モード等, #1448 / #1583）に、**照合だけは元の移動の実効値**（記録の `verify`）を重ねる。
+/// The behavior handed to a Move's Redo (#2621). On top of the forward behavior (the access rights
+/// resolved from the settings, unattended mode, etc., #1448 / #1583), **only the check takes the
+/// effective value of the original move** (`verify` of the record).
 ///
-/// 設定から解き直すと、宛先入力ダイアログでその 1 回だけ付けた検証が外れ、同じ移動の
-/// やり直しが照合なしで出所を消す（PR#2623 レビュー P2）。
+/// If it were re-resolved from the settings, the verification applied only that one time in the
+/// destination input dialog would be lost, and redoing the same move would delete the source
+/// without a check (PR#2623 review P2).
 fn redo_move_behavior(
     policy: &super::file_operation_controller::TransferPolicy,
     record_verify: bool,
@@ -1917,20 +2144,24 @@ fn redo_move_behavior(
     }
 }
 
-/// `path` の末尾を、その項目の**名前**として使ってよいときだけ返す（#2496）。
+/// Returns the last component of `path` only when it may be used as the **name** of that item
+/// (#2496).
 ///
-/// 名前として使えるのは、境界パスの末尾が実名を語るローカル FS だけ。Google Drive / Box の
-/// 境界パスの末尾は ID で、URL 型のクラウドはパーセントエンコード済み（#2033）。それを配置の
-/// `dest_name` に入れると、転送（`copy_one_item`）が実名（`item.name`）より優先して、戻った
-/// ファイルの名前が ID に化ける。クラウドでは衝突が無くても、やり直しのたびに ID が変わって
-/// 着地が記録と食い違うので、この経路を必ず通る。
+/// It can be used as a name only on a local file system, where the last component of the boundary
+/// path speaks the real name. The last component of the boundary path of Google Drive / Box is an
+/// ID, and a URL-type cloud is already percent-encoded (#2033). Putting that into the
+/// placement's `dest_name` would make the transfer (`copy_one_item`) prefer it over the real name
+/// (`item.name`), and the name of the file that came back would turn into the ID. On a cloud,
+/// even without a collision, the ID changes at every redo and the landing drifts from the record,
+/// so this route is always passed through.
 fn path_name(fs: &Arc<dyn FileSystem>, path: &Path) -> Option<String> {
     fs.as_shell_actionable()?;
     path.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-/// `map` のキーを `renames`（旧キー → 新キー）どおりに付け替える（#2496）。**全部を取り出して
-/// から入れ直す**——1 件ずつだと、新キーが別の項目の旧キーと同じとき値を奪い合う。
+/// Re-keys the keys of `map` according to `renames` (old key → new key) (#2496). **It takes out
+/// everything first and then puts it back** — one at a time, the values would be fought over when
+/// a new key equals the old key of another item.
 fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
     let taken: Vec<(PathBuf, V)> = renames
         .iter()
@@ -1939,22 +2170,26 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
     map.extend(taken);
 }
 
-/// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
+/// The tag re-pointing that should **actually be applied** on the completion of an Undo
+/// (`undo = true`) / Redo (#2353).
 ///
-/// 記録済みの `tag_changes` は計画どおりの着地で組まれている。リネームの戻し・やり直しが衝突回避で
-/// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]。
-/// 移動は [`tag_follow::retarget_move_landings`]、#2499。コピーのやり直しは
-/// [`tag_follow::retarget_copy_landings`]、#2514）。当てる
-/// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
-/// 次の Undo / Redo が直していない側のキーを動かす。
+/// The recorded `tag_changes` are built with the planned landings. If the revert / redo of a
+/// rename landed under a different name by collision avoidance, the landing-side key of that item
+/// is corrected to the real name ([`tag_follow::retarget_landings`]. For a move,
+/// [`tag_follow::retarget_move_landings`], #2499. For the redo of a copy,
+/// [`tag_follow::retarget_copy_landings`], #2514). Both the changes to apply (`follow_tags`) and
+/// the changes to stack again (`apply_completion`) pass through here — if only one were fixed, the
+/// next Undo / Redo would move the key on the side that was not fixed.
 ///
-/// **移動のやり直しは、消えた出所フォルダーの付与を落とさない**（#2784）。移動の記録に載る
-/// `Forgotten` は、前向きの後始末（#2029）が消したフォルダーのぶんだけ。やり直しは展開済みの
-/// ファイル列を運び直すだけで後始末をしないので、戻しが作り直したフォルダーはやり直しの後も
-/// 残る——落とすと実体は在るのにタグだけ消える。件数と順序は保つ（区切り `tag_spans` が変更列の
-/// 連続区間を指す）ので、取り除かずに付与の空な（当てても何も変えない）変更へ置き換える。
-/// 判定は種別だけで出どころを見ない——移動の記録へ別の理由で `Forgotten` を積むようにするなら、
-/// ここも見直すこと。
+/// **The redo of a move does not drop the assignments of the source folders that disappeared**
+/// (#2784). The `Forgotten` carried by the record of a move covers only the folders that the
+/// cleanup of the forward run (#2029) removed. A redo just carries the already expanded file list
+/// again and does no cleanup, so the folders that the revert recreated remain after the redo —
+/// dropping them would make only the tags disappear while the entity exists. The count and order
+/// are kept (the spans `tag_spans` point to contiguous ranges of the change list), so instead of
+/// removing them they are replaced with a change whose assignment is empty (applying it changes
+/// nothing). The decision is by kind only and does not look at the origin — if a `Forgotten` is
+/// ever stacked into the record of a move for another reason, review this too.
 fn history_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -1976,7 +2211,7 @@ fn history_tag_changes(
         .collect()
 }
 
-/// [`history_tag_changes`] の着地の付け替え。
+/// The landing re-pointing of [`history_tag_changes`].
 fn retargeted_history_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -1985,15 +2220,17 @@ fn retargeted_history_tag_changes(
     let Some(info) = undo_info else {
         return entry.tag_changes.clone();
     };
-    // 複製のやり直しの着地も記録と違いうる（#2487。一時名のまま完成品が返る）。写したタグは
-    // 実際の着地へ当てる——記録どおりだと、その名前を後から使った別の項目にタグが付く。
+    // The landing of the redo of a duplicate can also differ from the record (#2487. The finished
+    // item is returned under the temporary name). The mapped tags are applied to the actual
+    // landing — as recorded, the tags would go to a different item that later used that name.
     if !undo && let OperationRecord::Duplicate { items, .. } = &entry.record {
         return retarget_duplicate_landings(&entry.tag_changes, items, info);
     }
     let actual = actual_index(info);
-    // 移動の戻し・やり直しも OS の衝突確認で［両方残す］を選ぶと別名に着地する（#2499）。親が
-    // 変わるので改名用の付け替えは使えない。戻しは `dest` を送って `src` へ、やり直しは `src` を
-    // 送って `dest` へ着く（`submit_reverse` / `submit_forward`）。
+    // The revert / redo of a move also lands under a different name when [Keep both] is chosen in
+    // the OS's collision confirmation (#2499). The parent changes, so the re-pointing for renames
+    // cannot be used. A revert sends `dest` and arrives at `src`, and a redo sends `src` and
+    // arrives at `dest` (`submit_reverse` / `submit_forward`).
     if let OperationRecord::Move {
         items,
         removed_dirs,
@@ -2005,7 +2242,8 @@ fn retargeted_history_tag_changes(
             .filter_map(|(src, dest)| {
                 let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
                 let at = actual.get(sent.as_path())?;
-                // 大小文字だけの違いは同じ着地（`rebuild_move_landings` と同じ見方。#2507）。
+                // A difference only in letter case is the same landing (the same view as
+                // `rebuild_move_landings`. #2507).
                 (!crate::infrastructure::path_identity::same_path(at, planned)).then(|| {
                     tag_follow::MoveLanding {
                         planned: planned.clone(),
@@ -2014,8 +2252,9 @@ fn retargeted_history_tag_changes(
                 })
             })
             .collect();
-        // フラット ID のクラウド（#2531）・MEGA（#2764）へ戻した配下は、作り直されて ID・ハンドルが
-        // 変わる。頂点の付け替えでは直らないので、ジョブが控えた配下の着地を足す。
+        // Descendants restored to a flat-ID cloud (#2531) or MEGA (#2764) are recreated and their
+        // IDs / handles change. Re-pointing the top does not fix that, so the landings of the
+        // descendants that the job noted are added.
         landings.extend(tag_follow::descendant_flat_landings(
             &entry.tag_changes,
             info.descendant_items.values().flatten(),
@@ -2025,9 +2264,10 @@ fn retargeted_history_tag_changes(
         if !undo {
             return changes;
         }
-        // 前向きの後始末で消えたフォルダー（#2784）。戻し転送が `src_parent` の下へ同じ階層で
-        // 作り直した先（`ensured_dirs`）へ、落としたタグの戻し先を付け替える——ID 型 FS では
-        // 作り直すと ID が変わる（PR#2793 レビュー P2）。
+        // The folders removed by the cleanup of the forward run (#2784). Re-point the restore
+        // destination of the dropped tags to where the return transfer recreated them under
+        // `src_parent` at the same hierarchy (`ensured_dirs`) — on an ID-type file system,
+        // recreating changes the ID (PR#2793 review P2).
         let folders: Vec<tag_follow::MoveLanding> = removed_dirs
             .iter()
             .filter_map(|d| {
@@ -2040,9 +2280,10 @@ fn retargeted_history_tag_changes(
             .collect();
         return tag_follow::retarget_removed_folders(&changes, &folders);
     }
-    // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
-    // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
-    // 送って `dest` へ着く。戻し（宛先のごみ箱送り）は着地を作らない。
+    // The redo of a copy also lands under a different name by collision avoidance (#2514). The
+    // mapped tags are applied to the actual landing — as recorded, the tags would go to the
+    // user's same-named file sitting at the planned destination. A redo sends `src` and arrives
+    // at `dest`. A revert (sending the destination to the Recycle Bin) creates no landing.
     if !undo
         && let OperationRecord::Copy {
             items,
@@ -2054,7 +2295,8 @@ fn retargeted_history_tag_changes(
             .iter()
             .filter_map(|(src, dest)| {
                 let at = actual.get(src.as_path())?;
-                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方。移動も同じ）。
+                // A difference only in letter case is the same landing (the same view as
+                // `rebuild_copy_landings`; a move does the same).
                 (!crate::infrastructure::path_identity::same_path(at, dest)).then(|| {
                     tag_follow::MoveLanding {
                         planned: dest.clone(),
@@ -2063,8 +2305,9 @@ fn retargeted_history_tag_changes(
                 })
             })
             .collect();
-        // MEGA へ作り直した配下（#2781）。`Copied` は出発側のキーを持たないので、記録が控えた
-        // 前回の着地と今回の着地を子の出所で突き合わせて、子ごとの着地にする。
+        // Descendants recreated in MEGA (#2781). `Copied` has no key for the departure side, so
+        // the previous landing noted by the record and this time's landing are matched by the
+        // child's source to make a landing per child.
         landings.extend(tag_follow::relanded_copy_descendants(
             descendant_landings,
             &info.descendant_items,
@@ -2083,7 +2326,8 @@ fn retargeted_history_tag_changes(
             actual,
         })
     };
-    // 戻しは `new_path -> old_name`、やり直しは `old_path -> new_name`（`to_undo_plan` / `to_redo_plan`）。
+    // A revert is `new_path -> old_name`, and a redo is `old_path -> new_name` (`to_undo_plan` /
+    // `to_redo_plan`).
     let renames: Vec<tag_follow::LandingRename> = match &entry.record {
         OperationRecord::Rename {
             old_path,
@@ -2114,15 +2358,18 @@ fn retargeted_history_tag_changes(
     tag_follow::retarget_landings(&entry.tag_changes, &renames, !undo)
 }
 
-/// 複製 1 件の生成物 `created` の同一性キー（タグの付与の頂点）。導けない（フラット ID の
-/// クラウド等）なら `None`——そのときは前向きでもタグを写していない（`TagFollowPlan::Duplicate`
-/// が同じ関数で宛先キーを組む）。
+/// The identity key of the created item `created` of one duplicate (the top of the tag
+/// assignment). `None` if it cannot be derived (a flat-ID cloud, etc.) — in that case the tags
+/// were not mapped in the forward run either (`TagFollowPlan::Duplicate` builds the destination
+/// key with the same function).
 fn duplicate_top_key(item: &DuplicateRecordItem, created: &Path) -> Option<String> {
     crate::application::navigator::transferred_identity_key(&item.item.dest_dir, &[], created)
 }
 
-/// 複製の項目について、記録の生成物 `created` と実績の生成物が違うものの `(計画上の頂点キー,
-/// 実際の頂点キー)`（#2487）。実績に現れない項目・同じ着地・キーを導けない項目は含めない。
+/// For the items of a duplicate whose created item `created` in the record differs from the
+/// created item in the results, `(planned top key, actual top key)` (#2487). Items that do not
+/// appear in the results, items with the same landing, and items whose key cannot be derived are
+/// not included.
 fn duplicate_landing_tops(
     items: &[DuplicateRecordItem],
     info: &TransferUndoInfo,
@@ -2144,8 +2391,10 @@ fn duplicate_landing_tops(
         .collect()
 }
 
-/// 複製のやり直しで写すタグの宛先キーを、着地が記録と違った項目だけ実際の着地へ直す（#2487）。
-/// 写す変更（`Copied`）とその打ち消し（`Forgotten`）が対象で、複製は付け替え（`Moved`）を作らない。
+/// Corrects the destination key of the tags mapped by the redo of a duplicate to the actual
+/// landing, only for the items whose landing differed from the record (#2487). The mapping change
+/// (`Copied`) and its cancellation (`Forgotten`) are the targets, and a duplicate does not make a
+/// re-pointing (`Moved`).
 fn retarget_duplicate_landings(
     changes: &[TagKeyChange],
     items: &[DuplicateRecordItem],
@@ -2178,8 +2427,9 @@ fn retarget_duplicate_landings(
         .collect()
 }
 
-/// 実績の `(旧パス, 新パス)` 対を旧パスで引く索引。一括リネームで項目ごとに実績を線形探索すると
-/// 項目数 × 実績数になる（#2042 と同じ型）ので、1 回組んでから引く。
+/// An index that looks up the `(old path, new path)` pairs of the results by old path. A linear
+/// search of the results per item in a batch rename would cost items × results (the same type as
+/// #2042), so it is built once and then looked up.
 fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
     info.items
         .iter()
@@ -2187,105 +2437,130 @@ fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
         .collect()
 }
 
-/// Undo / Redo の完了が履歴の記録をどう動かすか（#2358）。[`split_history_outcome`] の結果。
+/// How the completion of an Undo / Redo moves the record of the history (#2358). The result of
+/// [`split_history_outcome`].
 enum HistoryOutcome {
-    /// 実体は動いていない。記録は元のスタックへそのまま戻す。
+    /// The real entity did not move. The record is put back on the original stack as it is.
     Unchanged,
-    /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
+    /// The whole record moved (success, or even on failure all items were done).
     Whole,
-    /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
-    /// 一括作成とショートカットの Undo・移動とコピーの Undo / Redo・属性／タイムスタンプ一括変更の
-    /// Undo / Redo）。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
+    /// Only part of the record moved (the Undo / Redo of a batch rename, the Undo of a link, the
+    /// Undo / Redo of a duplicate, the Undo of a batch creation and of a shortcut, the Undo / Redo
+    /// of a move and of a copy, the Undo / Redo of a batch attribute / timestamp change). `done`
+    /// goes to the stack on the other side, and `rest` to the original stack.
     Partial {
         done: Box<HistoryEntry>,
         rest: Box<HistoryEntry>,
     },
-    /// 記録の全体が動いたが、記録そのものを実績で書き換えた（`done` を向こう側のスタックへ。
-    /// 元のスタックには何も残さない）。コピーのやり直しが衝突したフォルダーへ降りて、項目を
-    /// 運んだ子へ展開したとき（#2521。[`split_copy`]）。空の `rest` を積む `Partial` で代えると、
-    /// 何も運ばない記録が Redo に残り、次の `Y` が 1 段消費する。
+    /// The whole record moved, but the record itself was rewritten with the results (`done` goes
+    /// to the stack on the other side. Nothing is left on the original stack). When the redo of a
+    /// copy descended into a colliding folder and expanded into the children that carried the items
+    /// (#2521. [`split_copy`]). Replacing it with a `Partial` that stacks an empty `rest` would
+    /// leave a record that carries nothing in Redo, and the next `Y` would consume one step.
     Rewritten { done: Box<HistoryEntry> },
-    /// 記録の一部の項目が確かに無くなっていて、どちらの記録にも載せず捨てる（#2712。
-    /// [`split_trash_restore_undo`]）。`done` は向こうのスタックへ、`rest` は元のスタックへ。
-    /// 両方 `None` なら記録ごと消える。残すと同じ記録が先頭に居座り、`Z` が古い履歴へ届かない。
+    /// Some items of the record are certainly gone, and are discarded without being put in either
+    /// record (#2712. [`split_trash_restore_undo`]). `done` goes to the stack on the other side,
+    /// and `rest` to the original stack. If both are `None` the whole record disappears. If it
+    /// were kept, the same record would stay at the top and `Z` could not reach older history.
     Reduced {
         done: Option<Box<HistoryEntry>>,
         rest: Option<Box<HistoryEntry>>,
     },
 }
 
-/// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
+/// Classifies the completion of an Undo (`undo = true`) / Redo by how it moves the record
+/// (#2358).
 ///
-/// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
-/// （#2502。出所が残った成功は `Whole`）。実績が記録の項目より細かい成功も分け、降りたフォルダー
-/// は運んだ子へ展開し、既存物へ着地した項目は記録から外す（#2527）。コピーのやり直しも
-/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も分け、降りたフォルダーは運んだ
-/// 子へ展開し、既存物へ着地した項目は記録から外す。#2521）。
+/// A success means the whole record moved (`Whole`). However, a move is split even on success if
+/// an item that was [Skip]ped remains (#2502. A success where the source remained is `Whole`). A
+/// success whose results are finer than the items of the record is also split, a folder that was
+/// descended into is expanded into the children that were carried, and an item that landed on an
+/// existing one is removed from the record (#2527). The redo of a copy is likewise split even on
+/// success (#2514. A success whose results are finer than the items of the record is also split,
+/// a folder that was descended into is expanded into the children that were carried, and an item
+/// that landed on an existing one is removed from the record. #2521).
 ///
-/// 失敗のとき、たとえば `BatchRename` は実績
-/// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
-/// 部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、実際に動いた
-/// 分だけを向こう側のスタックへ移し、残りを元のスタックへ残す。全体を元へ戻すと、戻せなかった
-/// 項目は次の Undo の投入前チェック（`targets_present`）で記録ごと破棄され二度と戻せず、戻った
-/// 項目はやり直せなくなる。
+/// On failure, for example `BatchRename` can tell **done / not done per item** from the results
+/// (`TransferUndoInfo::items`). Symmetrically to the forward batch rename stacking a partial
+/// success as one batch of the results (`build_batch_rename_record`), only what actually moved is
+/// moved to the stack on the other side, and the rest is left on the original stack. Putting the
+/// whole back on the original would make the items that could not be restored be discarded along
+/// with the record by the pre-submission check of the next Undo (`targets_present`) and never be
+/// restorable, and the items that were restored could not be redone.
 ///
-/// 済みの判定は `rebuild_undone_record` / `rebuild_redo_record` と同じ見方で、実績の旧パス側に
-/// Undo なら `new_path`（戻しは `new_path -> old_name`）、Redo なら `old_path` があるか。
-/// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
+/// The decision of "done" takes the same view as `rebuild_undone_record` /
+/// `rebuild_redo_record`: whether the old-path side of the results has `new_path` for an Undo (a
+/// revert is `new_path -> old_name`) or `old_path` for a Redo. 0 items is `Unchanged`, and all
+/// items is `Whole` (a cancel raised after the last item, etc. Treated the same as a success).
 ///
-/// リンク作成の Undo も、照合できずに残した項目があれば同じく分ける（[`split_link_undo`]。#2369）。
-/// 複製とコピーの Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate`]。#2487 /
-/// [`split_copy`]。#2513）。済みの判定は実績の左（やり直しへ渡した出所）。
-/// 生成物をごみ箱へ送る Undo（複製・一括作成・ショートカット・コピー）は、送れた項目と残った
-/// 項目を分ける（[`split_duplicate`] / [`split_create_dirs_undo`] / [`split_shortcut_undo`]。
-/// #2492 / [`split_copy`]。#2495）。済みの判定は削除ジョブの `deleted_paths`。
-/// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。移動は**成功でも**分ける
-/// ——シェルの確認で［スキップ］した項目は成功で返り、実績に載らない（#2502）。
-/// 属性／タイムスタンプ一括変更の Undo / Redo も、適用できた項目と残りを分ける
-/// （[`split_bulk_change`]。#2675）。済みの判定は実績の左（適用できたパス）。
+/// The Undo of a link creation is also split likewise if it left items that could not be checked
+/// ([`split_link_undo`]. #2369). The Redo of a duplicate and of a copy also splits the items that
+/// could be recreated from those that could not ([`split_duplicate`]. #2487 / [`split_copy`].
+/// #2513). The decision of "done" is the left of the results (the source handed to the redo).
+/// An Undo that sends created items to the Recycle Bin (duplicate, batch creation, shortcut, copy)
+/// splits the items that could be sent from those that remained ([`split_duplicate`] /
+/// [`split_create_dirs_undo`] / [`split_shortcut_undo`]. #2492 / [`split_copy`]. #2495). The
+/// decision of "done" is the `deleted_paths` of the delete job.
+/// The Undo / Redo of a move also splits the items that could be carried from the rest
+/// ([`split_move`]. #2496). A move is split **even on success** — an item that was [Skip]ped in
+/// the shell's confirmation returns as a success and is not in the results (#2502).
+/// The Undo / Redo of a batch attribute / timestamp change also splits the items that could be
+/// applied from the rest ([`split_bulk_change`]. #2675). The decision of "done" is the left of
+/// the results (the paths that could be applied).
 ///
-/// 一括リネーム・移動・コピーのタグの変更は、項目ごとの区切り `tag_spans` で振り分ける
-/// （[`partition_tag_changes`]。移動とコピーのやり直しは [`item_tag_slices`] で切り、降りて展開した
-/// 項目のぶんは運んだ子ごとに分ける）。
+/// The tag changes of a batch rename, move and copy are sorted by the per-item spans `tag_spans`
+/// ([`partition_tag_changes`]. The redo of a move and of a copy is cut by [`item_tag_slices`], and
+/// the part of an item that was descended into and expanded is split per child that was carried).
 ///
-/// `apply_completion`（スタック）と `follow_tags`（タグの適用）が同じ関数で判定する——片方だけだと
-/// スタックとタグがずれる（`history_tag_changes` と同じ理由）。
+/// `apply_completion` (the stack) and `follow_tags` (applying the tags) decide with the same
+/// function — if only one did, the stack and the tags would drift apart (the same reason as
+/// `history_tag_changes`).
 fn split_history_outcome(
     entry: &HistoryEntry,
     undo: bool,
     success: bool,
     info: Option<&TransferUndoInfo>,
 ) -> HistoryOutcome {
-    // 移動の戻し転送・やり直しは向きを問わず、運べた項目と残りを分ける（失敗 #2496）。
-    // **成功でも分ける**（#2502）——シェルの確認で［スキップ］した項目は成功で返り、実績に
-    // 載らない。成功だけで全体を移すと、スキップして元の場所に残った項目で次の操作の投入前
-    // チェックが成り立たず、記録ごと破棄される。ただし出所が残った成功（変換して書き出した等）は
-    // 従来どおり全体を移す——`split_move` は分けずに `Unchanged` を返すので、成功した取り消しが
-    // 元のスタックに居残る。
-    // 実績が記録の項目より細かい成功（無人モードのやり直しが衝突したフォルダーへ降りて子を運んだ
-    // 等）も分ける（#2527）。`split_move` が運んだ子へ記録を展開する——全体を移すと、記録の宛先
-    // （利用者の既存フォルダー）を次の `Z` が中身ごと戻してしまう。シェルが無言で結合した項目
-    // （`overwritten`）も、向こう側の記録から外す。
+    // The return transfer and the redo of a move, in either direction, split the items that could
+    // be carried from the rest (failure #2496).
+    // **It splits even on success** (#2502) — an item that was [Skip]ped in the shell's
+    // confirmation returns as a success and is not in the results. Moving the whole on success
+    // alone would make the pre-submission check of the next operation fail on the items that were
+    // skipped and remained in the original place, and the whole record would be discarded.
+    // However, a success where the source remained (exported after conversion, etc.) moves the
+    // whole as before — `split_move` returns `Unchanged` without splitting, so a successful undo
+    // would stay on the original stack.
+    // A success whose results are finer than the items of the record (the redo in unattended mode
+    // descended into a colliding folder and carried the children, etc.) is also split (#2527).
+    // `split_move` expands the record into the children that were carried — moving the whole would
+    // let the next `Z` restore the destination of the record (the user's existing folder) together
+    // with its contents. Items the shell silently merged (`overwritten`) are also removed from the
+    // record on the other side.
     if let (OperationRecord::Move { .. }, Some(info)) = (&entry.record, info)
         && !(success && info.move_source_retained)
     {
         return split_move(entry, undo, success, info);
     }
-    // コピーのやり直しも**成功でも分ける**（#2514）——上書きの確認で［スキップ］した項目は成功で
-    // 返り、実績に載らない。全体を Undo 側へ移すと、スキップした項目の宛先（利用者の同名
-    // ファイル）が取り消しの対象に残り、次の `Z` がそれをごみ箱へ送る。実績が記録の項目より
-    // 細かい成功（無人モードが衝突したフォルダーへ降りた）も分ける——同じジョブでスキップした
-    // 最上位のファイルが混ざりうる。降りたフォルダーは運んだ子へ展開し、既存物へ着地した
-    // （結合・上書き）項目は記録から外す（`split_copy_redo`。#2521）。全体を移すと、記録の
-    // 宛先＝利用者の既存フォルダーを次の `Z` が中身ごとごみ箱へ送る。
+    // The redo of a copy is also split **even on success** (#2514) — an item that was [Skip]ped in
+    // the overwrite confirmation returns as a success and is not in the results. Moving the whole
+    // to the Undo side would leave the destination of the skipped item (the user's same-named
+    // file) among the Undo targets, and the next `Z` would send it to the Recycle Bin. A success
+    // whose results are finer than the items of the record (unattended mode descended into a
+    // colliding folder) is also split — a top-level file skipped in the same job may be mixed in.
+    // A folder that was descended into is expanded into the children that were carried, and an
+    // item that landed on an existing one (merge / overwrite) is removed from the record
+    // (`split_copy_redo`. #2521). Moving the whole would let the next `Z` send the destination of
+    // the record = the user's existing folder to the Recycle Bin together with its contents.
     if let (false, true, OperationRecord::Copy { .. }, Some(info)) =
         (undo, success, &entry.record, info)
     {
         return split_copy(entry, false, info);
     }
-    // 仮想ごみ箱（#1434）からの戻しも**成功でも分ける**——戻し転送の衝突で［スキップ］した
-    // 項目は成功で返り、退避先に残る。全体を Redo 側へ移すと、残った項目がどの記録からも
-    // 取り消せず、やり直しは元の場所に無い項目を消しにいく。
+    // The restore from the Virtual Trash (#1434) is also split **even on success** — an item that
+    // was [Skip]ped in a collision of the return transfer returns as a success and remains at the
+    // set-aside destination. Moving the whole to the Redo side would leave the remaining items
+    // undoable from no record, and the redo would go and delete items that are not in their
+    // original place.
     if let (
         true,
         OperationRecord::Delete {
@@ -2297,9 +2572,11 @@ fn split_history_outcome(
     {
         return split_virtual_delete_undo(entry, info);
     }
-    // サーバー側ごみ箱を戻す Delete（Google Drive, #2712）の Undo も**成功でも分ける**——
-    // 成功なら全件 restored で `Whole` になる。失敗では、戻せた分を Redo へ移し、ごみ箱にも
-    // 無い分を記録から外す（履歴を塞がない）。シェルのごみ箱（ローカル）の Delete は対象外。
+    // The Undo of a Delete that restores from the server-side bin (Google Drive, #2712) is also
+    // split **even on success** — on success everything is restored and it becomes `Whole`. On
+    // failure, what could be restored is moved to Redo, and what is not in the bin either is
+    // removed from the record (so the history is not blocked). A Delete of the shell's Recycle Bin
+    // (local) is out of scope.
     if let (
         true,
         OperationRecord::Delete {
@@ -2313,9 +2590,10 @@ fn split_history_outcome(
     {
         return split_trash_restore_undo(entry, info);
     }
-    // その Redo（もう一度ごみ箱へ送る, #2712）も分ける。シェルのごみ箱と違い、Redo で
-    // 送り直した項目は次の `Z` で戻せる——全体を Redo 側へ戻すと、送れた項目がどの記録にも
-    // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
+    // Its Redo (sending to the bin again, #2712) is also split. Unlike the shell's Recycle Bin, an
+    // item sent again by a Redo can be restored by the next `Z` — putting the whole back on the
+    // Redo side would leave the items that could be sent in no record, and the immediately
+    // following `Z` would undo an unrelated earlier operation.
     if let (
         false,
         OperationRecord::Delete {
@@ -2330,21 +2608,26 @@ fn split_history_outcome(
     {
         return split_trash_delete_redo(entry, info);
     }
-    // 画像の回転（#2016）の Undo / Redo も**成功でも分ける**——無劣化で回せなかった項目
-    // （`NeedsReencode`）と対象外の形式（`Unsupported`）は失敗に数えないので、外部でファイルが
-    // 変わって回らなかった項目があってもジョブは成功で返る。全体を向こうへ移すと、回っていない
-    // 項目が「回した」記録に載り、次の Redo / Undo が元と違う向きを作る。済みは実績の `(p, p)`。
+    // The Undo / Redo of an image rotation (#2016) is also split **even on success** — items that
+    // could not be rotated losslessly (`NeedsReencode`) and unsupported formats (`Unsupported`)
+    // are not counted as failures, so the job returns a success even when there are items that
+    // were not rotated because the file changed externally. Moving the whole to the other side
+    // would put the items that were not rotated in the "rotated" record, and the next Redo / Undo
+    // would produce an orientation different from the original. "Done" is the `(p, p)` of the
+    // results.
     if let (OperationRecord::RotateImages { .. }, Some(info)) = (&entry.record, info) {
         return split_bulk_change(entry, info);
     }
     if success {
         return HistoryOutcome::Whole;
     }
-    // 属性／タイムスタンプ一括変更の Undo / Redo（#2675）。ジョブは失敗した項目を飛ばして続行し
-    // （#2668 / #2672）、適用できたパスを成否に関わらず実績の `(p, p)` に載せる——前向きが
-    // `build_bulk_change_record` で適用分に絞って積むのと同じ形。向きを問わず投入したパスの
-    // まま返るので、済みの判定は実績の左に項目のパスがあるか。全体を元へ戻すと、動いた項目が
-    // どの記録にも載らず、次の `Z` が 1 つ前の操作を取り消す。
+    // The Undo / Redo of a batch attribute / timestamp change (#2675). The job skips the items
+    // that failed and continues (#2668 / #2672), and puts the paths that could be applied into
+    // the `(p, p)` of the results whether it succeeded or not — the same shape as the forward run
+    // narrowing to the applied part with `build_bulk_change_record` and stacking it. The paths come
+    // back as submitted in either direction, so the decision of "done" is whether the item's path
+    // is on the left of the results. Putting the whole back on the original would leave the items
+    // that moved in no record, and the next `Z` would undo the operation one before.
     if let Some(info) = info
         && let OperationRecord::SetAttributes { .. } | OperationRecord::UpdateTimestamps { .. } =
             &entry.record
@@ -2354,8 +2637,9 @@ fn split_history_outcome(
     if let (true, Some(info)) = (undo, info) {
         match &entry.record {
             OperationRecord::Link { .. } => return split_link_undo(entry, info),
-            // 生成物をごみ箱へ送る Undo（#2492）。削除ジョブは失敗しても消えた項目を
-            // `deleted_paths`（渡したパスのまま）に載せるので、送れた分と残りに分ける。
+            // The Undo that sends created items to the Recycle Bin (#2492). The delete job puts the
+            // items that disappeared into `deleted_paths` (as the paths that were handed over) even
+            // when it fails, so they are split into what could be sent and the rest.
             OperationRecord::Duplicate { items, .. } => {
                 let trashed = trashed_set(info);
                 let done = items
@@ -2374,24 +2658,27 @@ fn split_history_outcome(
             _ => {}
         }
     }
-    // 一括作成のやり直し（#1365）が一部の項目で失敗しても、作れた根があれば記録の全体を
-    // Undo 側へ移す（根は `rebuild_redo_record` が実績から作り直す）。元のスタックへ戻すと、
-    // 作ったフォルダーがどの記録にも載らず取り消せなくなる（前向きの一括作成が部分成功を
-    // 積むのと同じ扱い）。
+    // Even if the redo of a batch creation (#1365) fails for some items, if there are roots that
+    // could be created the whole record is moved to the Undo side (`rebuild_redo_record` rebuilds
+    // the roots from the results). Putting it back on the original stack would leave the created
+    // folders in no record and impossible to undo (the same treatment as the forward batch
+    // creation stacking a partial success).
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::CreateDirs { .. } = &entry.record
         && !info.items.is_empty()
     {
         return HistoryOutcome::Whole;
     }
-    // テンプレートからの作成（#884）のやり直しが失敗しても、作りかけを消せずに残したなら記録を
-    // Undo 側へ移す（前向きの `left_template_behind` と同じ扱い）。Redo 側へ戻すと、残った生成物が
-    // どの記録にも載らず、次の Redo も同名で失敗し続ける。
+    // Even if the redo of a creation from a template (#884) fails, if it left a half-created item
+    // that it could not delete, the record is moved to the Undo side (the same treatment as the
+    // forward `left_template_behind`). Putting it back on the Redo side would leave the remaining
+    // created item in no record, and the next Redo would keep failing on the same name.
     if !undo && left_template_behind(&entry.record, info) {
         return HistoryOutcome::Whole;
     }
-    // ファイル一括作成のやり直し（#2678）も、作り直せた生成物を Undo 側へ、残りを Redo 側へ
-    // 分ける（作り直せたものは実績に現れる）。
+    // The redo of a batch file creation (#2678) also splits the created items that could be
+    // recreated to the Undo side and the rest to the Redo side (what could be recreated appears in
+    // the results).
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::CreateFiles { .. } = &entry.record
     {
@@ -2402,16 +2689,18 @@ fn split_history_outcome(
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::Duplicate { items, .. } = &entry.record
     {
-        // 作り直せた項目は実績に `source` が現れる（[`build_duplicate_record`] と同じ見方）。
-        // 連番（#2677）では同じ `source` が並ぶので、出現順で対にする（[`duplicate_actuals`]）。
+        // An item that could be recreated has its `source` appear in the results (the same view as
+        // [`build_duplicate_record`]). In a numbered series (#2677) the same `source` repeats, so
+        // they are paired in order of appearance ([`duplicate_actuals`]).
         let done = duplicate_actuals(items.iter().map(|i| &i.item), &info.items)
             .into_iter()
             .map(|actual| actual.is_some())
             .collect();
         return split_duplicate(entry, done);
     }
-    // コピーのやり直し（#2513）も、作り直せた宛先を Undo 側へ、残りを Redo 側へ分ける。全体を
-    // Redo 側へ戻すと、作り直した宛先がどの記録にも載らず取り消せない。
+    // The redo of a copy (#2513) also splits the destinations that could be recreated to the Undo
+    // side and the rest to the Redo side. Putting the whole back on the Redo side would leave the
+    // recreated destinations in no record, and they could not be undone.
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::Copy { .. } = &entry.record
     {
@@ -2450,10 +2739,11 @@ fn split_history_outcome(
     }
 }
 
-/// 属性／タイムスタンプ一括変更の Undo / Redo が失敗したとき、適用できた項目と残りを分ける
-/// （#2675）。済みの判定は実績の左（適用できたパス。`write_applied_subset`）に項目のパスがあるか。
-/// 0 件は `Unchanged`、全件は `Whole`。一括変更の記録はタグの変更を持たないが、区切りの扱いは
-/// 他の記録と同じ [`partition_tag_changes`] に任せる。
+/// When the Undo / Redo of a batch attribute / timestamp change fails, splits the items that could
+/// be applied from the rest (#2675). The decision of "done" is whether the item's path is on the
+/// left of the results (the paths that could be applied; `write_applied_subset`). 0 items is
+/// `Unchanged`, and all items is `Whole`. The record of a bulk change holds no tag changes, but
+/// the handling of the spans is left to [`partition_tag_changes`], the same as for other records.
 fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let applied: std::collections::HashSet<&Path> =
         info.items.iter().map(|(p, _)| p.as_path()).collect();
@@ -2516,8 +2806,8 @@ fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOu
     }
 }
 
-/// 項目ごとの済み／未済から、分けるまでもない結果（0 件 = `Unchanged`、全件 = `Whole`）を返す。
-/// 分ける必要があれば `None`。
+/// From the per-item done / not done, returns the result that needs no splitting (0 items =
+/// `Unchanged`, all items = `Whole`). `None` if a split is needed.
 fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
     let done_count = is_done.iter().filter(|d| **d).count();
     if done_count == 0 {
@@ -2529,18 +2819,22 @@ fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
     None
 }
 
-/// 仮想ごみ箱（#1434）を含む削除の Undo の記録の分け方。
+/// How to split the record of the Undo of a delete that includes the Virtual Trash (#1434).
 ///
-/// 実績（`items`）は `(着地したパス, 退避先)` で、**退避先で引き当てる**。元パスで引くと、
-/// 衝突で［両方残す］を選んで `a~1.txt` に戻った項目が「`a.txt` を戻した」と読まれ、やり直し
-/// （`Y`）が利用者の残した既存の `a.txt` を消しにいく。済んだ項目のやり直しの対象は着地した
-/// パスへ付け替える（全件済みでも付け替えが要れば `Rewritten`）。
+/// The results (`items`) are `(landed path, set-aside destination)`, and are **looked up by the
+/// set-aside destination**. Looking up by the original path would read an item that came back as
+/// `a~1.txt` after choosing [Keep both] on a collision as "restored `a.txt`", and the redo (`Y`)
+/// would go and delete the existing `a.txt` the user had left. The redo target of a finished item
+/// is re-pointed to the landed path (even if all are done, it is `Rewritten` if re-pointing is
+/// needed).
 ///
-/// 同じ削除でシェルのごみ箱へ送った項目は `undelete` が項目ごとの結末を返さないので、
-/// **`restore_items` 自身が成功したか**でまとめて決める（ジョブはそのときだけごみ箱内パスを
-/// `(ごみ箱内パス, ごみ箱内パス)` で実績へ載せる）。ジョブ全体の成否で決めると、戻し転送だけが
-/// 失敗したときに戻ったシェル側が「残り」に入り、判定できないものを済みに倒すと戻っていない
-/// 項目を次の `Y` が消しにいく。
+/// Items sent to the shell's Recycle Bin in the same delete are decided together by **whether
+/// `restore_items` itself succeeded**, because `undelete` returns no per-item outcome (only then
+/// does the job put the paths inside the Recycle Bin into the results as `(path inside the
+/// Recycle Bin, path inside the Recycle Bin)`). Deciding by the success of the whole job would
+/// put the shell side that did come back into "rest" when only the return transfer fails, and
+/// falling to done for what cannot be determined would make the next `Y` go and delete items that
+/// did not come back.
 fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Delete {
         fs,
@@ -2552,7 +2846,7 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
     else {
         return HistoryOutcome::Unchanged;
     };
-    // 退避先 → 着地したパス。
+    // Set-aside destination -> landed path.
     let landing_by_trash: std::collections::HashMap<&Path, &Path> = info
         .items
         .iter()
@@ -2562,7 +2856,7 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
         && trash_paths
             .iter()
             .all(|t| landing_by_trash.contains_key(t.as_path()));
-    // 元パス → 着地したパス（仮想ごみ箱の項目で、戻せたものだけ）。
+    // Original path -> landed path (Virtual Trash items, only those that could be restored).
     let landing_of = |p: &PathBuf| -> Option<PathBuf> {
         v.items
             .iter()
@@ -2586,7 +2880,8 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
     }
     let (done_paths, rest_paths) = partition_by(paths, &is_done);
     let (done_names, rest_names) = partition_by(names, &is_done);
-    // 済んだ側はやり直しの対象を着地したパスへ付け替える（名前も着地の名前に）。
+    // On the done side, the redo target is re-pointed to the landed path (and the name to the
+    // landed name).
     let mut relanded = false;
     let (done_paths, done_names): (Vec<PathBuf>, Vec<String>) = done_paths
         .into_iter()
@@ -2609,7 +2904,8 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
         .into_iter()
         .map(|(orig, trash)| (landing_of(&orig).unwrap_or(orig), trash))
         .collect();
-    // シェルのごみ箱の材料はまとめて片側へ寄せる（上の判定と同じ規則）。
+    // The material of the shell's Recycle Bin goes together to one side (the same rule as the
+    // decision above).
     let (done_shell, rest_shell) = if shell_done {
         (trash_paths.clone(), Vec::new())
     } else {
@@ -2664,19 +2960,24 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
     }
 }
 
-/// サーバー側ごみ箱から戻す Delete（Google Drive, #2712）の Undo の完了で、記録をどう動かすか。
+/// How the completion of the Undo of a Delete that restores from the server-side bin (Google
+/// Drive, #2712) moves the record.
 ///
-/// 項目 i の結末は `trash_paths[i]`（`trash == src`）で引く: 実績 `info.items` の左にあれば
-/// 戻せた（`done`＝Redo 側へ）、`info.trash_gone` にあればごみ箱にも無い（捨てる）、どちらでも
-/// なければ残り（`rest`＝Undo 側に残す。一時的な失敗やキャンセルで未処理）。
+/// The outcome of item i is looked up by `trash_paths[i]` (`trash == src`): if it is on the left
+/// of the results `info.items` it could be restored (`done` = to the Redo side), if it is in
+/// `info.trash_gone` it is not in the bin either (discarded), and if neither it is the rest
+/// (`rest` = left on the Undo side. Unprocessed because of a transient failure or a cancel).
 ///
-/// - 全部戻せた → `Whole`。何も戻せず何も無くなっていない → `Unchanged`。
-/// - 無くなった項目が無く一部だけ戻せた → `Partial`。戻せた分が Redo に載らないと、戻った項目の
-///   再削除ができず、記録全体を Undo に戻すと次の `Z` が戻した項目を再び戻しにいく。
-/// - 無くなった項目がある → `Reduced`。外さないと、`untrash` が 404 の記録が先頭に居座って
-///   `Z` が永久に同じエラーになり、それより古い履歴へ届かない。
+/// - Everything restored → `Whole`. Nothing restored and nothing gone → `Unchanged`.
+/// - No item gone and only some restored → `Partial`. If what was restored were not put in Redo,
+///   the restored items could not be deleted again, and putting the whole record back on Undo
+///   would make the next `Z` go and restore the already restored items again.
+/// - Some items gone → `Reduced`. If they were not removed, a record whose `untrash` is a 404
+///   would stay at the top, `Z` would give the same error forever, and it could not reach older
+///   history.
 ///
-/// タグの変更は `rest` 側に元のまま載せ、`done` 側は空（`split_link_undo` と同じ扱い）。
+/// The tag changes are left as they were on the `rest` side, and the `done` side is empty (the
+/// same treatment as `split_link_undo`).
 fn split_trash_restore_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Delete {
         fs,
@@ -2693,8 +2994,9 @@ fn split_trash_restore_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     let gone: std::collections::HashSet<&Path> =
         info.trash_gone.iter().map(PathBuf::as_path).collect();
     if paths.len() != trash_paths.len() || names.len() != trash_paths.len() {
-        // `subset` は 3 列を同数で作るので通常は来ない。列がずれていて項目別に分けられないときは、
-        // 全件戻せたときだけ動いたことにする。
+        // `subset` builds the three columns with the same count, so this normally does not occur.
+        // When the columns have drifted and cannot be split per item, it counts as moved only if
+        // everything could be restored.
         let all = trash_paths.iter().all(|t| restored.contains(t.as_path()));
         return if all && !trash_paths.is_empty() {
             HistoryOutcome::Whole
@@ -2756,14 +3058,17 @@ fn split_trash_restore_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     }
 }
 
-/// サーバー側ごみ箱へ送る Delete（Google Drive, #2712）の Redo の完了で、記録をどう動かすか。
+/// How the completion of the Redo of a Delete that sends to the server-side bin (Google Drive,
+/// #2712) moves the record.
 ///
-/// 削除ジョブは途中で失敗・キャンセルしても、送れた項目を実績 `info.items` の左（投入した
-/// パスのまま）に載せる。送れた分を `done`（Undo 側へ。`rebuild_redo_record` がその分の
-/// `trash_paths` を実績から作り直す）、残りを `rest`（Redo 側に残す）へ分ける。成功なら全件が
-/// 載って `Whole`。何も送れなければ `Unchanged`。
+/// Even if the delete job fails or is canceled midway, it puts the items that could be sent on the
+/// left of the results `info.items` (as the paths that were submitted). What could be sent is
+/// split into `done` (to the Undo side; `rebuild_redo_record` rebuilds the `trash_paths` of that
+/// part from the results), and the rest into `rest` (left on the Redo side). On success all items
+/// are in it and it is `Whole`. If nothing could be sent it is `Unchanged`.
 ///
-/// タグの変更は `rest` 側に元のまま載せ、`done` 側は空（[`split_trash_restore_undo`] と同じ扱い）。
+/// The tag changes are left as they were on the `rest` side, and the `done` side is empty (the
+/// same treatment as [`split_trash_restore_undo`]).
 fn split_trash_delete_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Delete {
         fs,
@@ -2789,8 +3094,9 @@ fn split_trash_delete_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     }
     let (done_paths, rest_paths) = partition_by(paths, &is_done);
     let (done_names, rest_names) = partition_by(names, &is_done);
-    // `trash_paths` は Undo の材料で、Redo 側に残す記録では使わない（次の Redo で取り直す）。
-    // Undo 側へ移す記録は `to_undo` が実績から作り直すので、ここでは元パスを仮に置く。
+    // `trash_paths` is material for Undo and is not used by the record left on the Redo side (it
+    // is retaken at the next Redo). The record moved to the Undo side is rebuilt from the results
+    // by `to_undo`, so the original paths are put in here as a placeholder.
     let part = |paths: Vec<PathBuf>, names: Vec<String>, tag_changes: Vec<TagKeyChange>| {
         Box::new(HistoryEntry {
             meta: entry.meta,
@@ -2811,7 +3117,7 @@ fn split_trash_delete_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     }
 }
 
-/// `items` を `is_done`（同順・同数）で済んだ分と残りへ分ける。
+/// Splits `items` into the done part and the rest by `is_done` (same order and count).
 fn partition_by<T: Clone>(items: &[T], is_done: &[bool]) -> (Vec<T>, Vec<T>) {
     let mut done = Vec::new();
     let mut rest = Vec::new();
@@ -2825,15 +3131,17 @@ fn partition_by<T: Clone>(items: &[T], is_done: &[bool]) -> (Vec<T>, Vec<T>) {
     (done, rest)
 }
 
-/// 片側の記録が持つタグ変更とその区切り。
+/// The tag changes held by the record on one side, and their spans.
 type TagPart = (Vec<TagKeyChange>, Option<Vec<usize>>);
 
-/// タグの変更を、記録の項目ごとの区切り `tag_spans` で済んだ分（`done`）と残り（`rest`）へ
-/// 振り分ける（一括リネーム #2358 / 移動 #2496 / コピー #2495）。`is_done` は記録の項目と同順・同数。
+/// Sorts the tag changes into the done part (`done`) and the rest (`rest`) by the record's
+/// per-item spans `tag_spans` (batch rename #2358 / move #2496 / copy #2495). `is_done` has the
+/// same order and count as the items of the record.
 ///
-/// 区切りが整合しない（無い・項目数や合計が合わない）と、どの変更が済んだ項目のものか決め
-/// られないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、`rest` を
-/// 後で取り消したときに全タグが旧キーへ揃う。
+/// If the spans are inconsistent (missing, or the item count or total does not match), it cannot
+/// be decided which changes belong to the finished items, so `done` gets no tags and everything
+/// is left in `rest`. If everything is left in `rest`, all tags are aligned to the old keys when
+/// `rest` is undone later.
 fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, TagPart) {
     let spans = entry
         .tag_spans
@@ -2842,7 +3150,7 @@ fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, Ta
     let Some(spans) = spans else {
         if !entry.tag_changes.is_empty() {
             log::warn!(
-                "Undo / Redo が部分成功したが、タグ変更の区切りが無いため全部を未完了側へ残す"
+                "Undo / Redo partially succeeded, but there are no tag change spans, so everything is left on the unfinished side"
             );
         }
         return ((Vec::new(), None), (entry.tag_changes.clone(), None));
@@ -2860,8 +3168,9 @@ fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, Ta
     ((done.0, Some(done.1)), (rest.0, Some(rest.1)))
 }
 
-/// 移動の Undo / Redo で、記録の各項目がどうなったか（[`split_move`] の 4 分類）。`Move` 以外は空。
-/// 判定は [`split_move`] と、結合した項目のタグを当てる [`landed_move_tag_changes`] で共有する。
+/// What happened to each item of the record in the Undo / Redo of a move (the four categories of
+/// [`split_move`]). Empty for anything other than `Move`. The decision is shared by
+/// [`split_move`] and [`landed_move_tag_changes`], which applies the tags of merged items.
 fn move_step_fates(
     record: &OperationRecord,
     undo: bool,
@@ -2879,7 +3188,8 @@ fn move_step_fates(
     let actual = actual_index(info);
     let overwritten: std::collections::HashSet<&Path> =
         info.overwritten.iter().map(PathBuf::as_path).collect();
-    // 子へ降りる記録は、パスから実名と階層を導けるローカル FS 同士のときだけ作る。
+    // A record that descends into children is made only between local file systems, where the real
+    // name and hierarchy can be derived from the path.
     let local = src_fs.as_shell_actionable().is_some() && dest_fs.as_shell_actionable().is_some();
     items
         .iter()
@@ -2912,21 +3222,26 @@ fn move_step_fates(
             } else if local {
                 TransferStepFate::Expanded(children)
             } else {
-                log::warn!("移動の Undo / Redo が子へ降りたが、ローカルでないため展開せず残す");
+                log::warn!(
+                    "The Undo / Redo of a move descended into children, but it is not local, so it is left without expanding"
+                );
                 TransferStepFate::Rest
             }
         })
         .collect()
 }
 
-/// 移動の Undo / Redo で既存物へ結合した項目（[`TransferStepFate::Landed`]）のタグの変更（#2527）。
+/// The tag changes of the items merged into an existing one in the Undo / Redo of a move
+/// ([`TransferStepFate::Landed`]) (#2527).
 ///
-/// 結合した項目はどちらの記録にも載せない（[`split_move`]）が、**中身は実際に運ばれている**。
-/// 記録に載らないからと当てないと、運んだファイルのタグが元の（もう無い）キーに残り、利用者からは
-/// タグが消えたように見える。前向きの移動が結合でも実績どおりタグを追従させるのと同じく、今回の
-/// 完了でだけ当てる（記録には残さない——残すと次の操作が付け替えを打ち消す）。区切りが整合しない
-/// ときは、どの変更が結合した項目のものか決められないので当てない。出所が残ったとき（`split_move`
-/// が分けない）も当てない。
+/// A merged item is not put in either record ([`split_move`]), but **its contents were actually
+/// carried**. Not applying the changes just because they are not in a record would leave the tags
+/// of the carried files on the original (no longer existing) key, and to the user the tags would
+/// look as if they had vanished. Just as the forward move makes the tags follow according to the
+/// results even for a merge, they are applied only at this completion (not kept in a record —
+/// keeping them would let the next operation cancel the re-pointing). When the spans are
+/// inconsistent, it cannot be decided which changes belong to the merged items, so nothing is
+/// applied. Nothing is applied either when the source remained (`split_move` does not split).
 fn landed_move_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -2948,9 +3263,10 @@ fn landed_move_tag_changes(
         .collect()
 }
 
-/// Undo / Redo の完了で、タグのストアへ当てる変更（`follow_tags`）。範囲は `apply_completion` と
-/// 同じ [`split_history_outcome`] で決め（片方だけだとスタックとタグがずれる）、移動で既存物へ
-/// 結合した項目のぶん（記録には載らない）を足す（[`landed_move_tag_changes`]。#2527）。
+/// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
+/// range is decided by the same [`split_history_outcome`] as `apply_completion` (if only one did,
+/// the stack and the tags would drift apart), and the part for the items merged into an existing
+/// one in a move (not in a record) is added ([`landed_move_tag_changes`]. #2527).
 fn history_applied_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -2973,49 +3289,66 @@ fn history_applied_tag_changes(
     changes
 }
 
-/// 移動の Undo（戻し転送）/ Redo（やり直し）が一部の項目だけで終わったときの記録の分け方
-/// （失敗 #2496・成功でも［スキップ］した項目が残るとき #2502・結合と降下 #2527）。
+/// How to split the record when the Undo (return transfer) / Redo of a move ended with only some
+/// of the items (failure #2496; also on success when an item that was [Skip]ped remains #2502;
+/// merge and descent #2527).
 ///
-/// 戻し転送・やり直しは 1 件の失敗で残りを捨てず、運べた項目を実績 `(出所, 着地)` に載せる。
-/// 記録の全体を元のスタックへ戻すと、次の `Z` / `Y` の投入前チェック（`targets_present`）が
-/// 運び済みの項目で成り立たず記録ごと破棄される——**運べなかった項目は二度と取り消せず、
-/// 運べた項目もやり直せない**。運べた分を向こう側へ、残りを元のスタックへ分ける。
+/// The return transfer / redo does not throw away the rest on one failure, and puts the items that
+/// could be carried into the results `(source, landing)`. Putting the whole record back on the
+/// original stack would make the pre-submission check (`targets_present`) of the next `Z` / `Y`
+/// fail on the items already carried and the whole record would be discarded — **the items that
+/// could not be carried could never be undone, and the items that could be carried could not be
+/// redone**. What could be carried goes to the other side, and the rest to the original stack.
 ///
-/// 向きは「送った側」と「着いた側」で読む（Undo は宛先 `dest` を送って `src` へ着き、Redo は
-/// 出所 `src` を送って `dest` へ着く。`submit_reverse` / `submit_forward`）。どちらも記録の値を
-/// そのまま渡し、実績は渡したパスのまま返る（ネイティブ経路は `build_outcomes` が入力の `src` を
-/// 使う）。項目ごとに 4 通りに分ける（[`TransferStepFate`]）:
+/// The direction is read as "the sending side" and "the arrival side" (Undo sends the destination
+/// `dest` and arrives at `src`, and Redo sends the source `src` and arrives at `dest`.
+/// `submit_reverse` / `submit_forward`). Both hand over the values of the record as they are, and
+/// the results come back as the paths that were handed over (on the native route `build_outcomes`
+/// uses the input `src`). Each item is split in four ways ([`TransferStepFate`]):
 ///
-/// - **済み**: 送った側が実績の左に載った。
-/// - **既存物へ着地した**（`TransferUndoInfo::overwritten`）: シェルがフォルダーを無言で結合した・
-///   ［置き換え］を選んだ。実績は `(送った側, 着いた側)` で済みと見分けがつかないが、着いた側は
-///   **向こう側にもともと居た利用者の物**を含む。向こう側の記録へ移すと、次の操作がその中身ごと
-///   運んでしまう（Redo の結合なら、次の `Z` が利用者の `D\a\u.txt` を `S\a` へ運ぶ）。前向きの
-///   結合・上書きが `Opaque` になるのと同じく、取り消せない事実としてどちらの記録からも外す。
-/// - **降りた**: 無人モード（スキップ・両方残す）は衝突したフォルダーへ降りて子を運ぶ
-///   （`expand_colliding_folders`）。実績の左は送った側の配下で、送った側自身は載らない。運んだ子へ
-///   記録を展開する——フォルダーごと済みにすると、着いた側（利用者の既存フォルダー）を次の操作が
-///   中身ごと運び、残すと運んだ子が戻せない。スキップした子は実績に載らず、展開されない。
-///   降りるのは無人モードを効かせるやり直しだけで、戻し転送（`submit_reverse` は `unattended:
-///   None`）は現状降りない。Undo 側も同じ規則で読むのは、向きで判定を分けない防御のため。
-/// - **残る**: 運べなかった・［スキップ］した。元のスタックへ。
+/// - **Done**: the sending side is on the left of the results.
+/// - **Landed on an existing item** (`TransferUndoInfo::overwritten`): the shell silently merged
+///   the folder, or [Replace] was chosen. The results are `(sending side, arrival side)` and
+///   indistinguishable from done, but the arrival side contains **what the user already had on
+///   the other side**. Moving it to the record on the other side would make the next operation
+///   carry that along with its contents (for the merge of a Redo, the next `Z` would carry the
+///   user's `D\a\u.txt` to `S\a`). Just as a forward merge / overwrite becomes `Opaque`, it is
+///   removed from both records as a fact that cannot be undone.
+/// - **Descended**: unattended mode ([Skip] / [Keep both]) descends into the colliding folder and
+///   carries the children (`expand_colliding_folders`). The left of the results is under the
+///   sending side, and the sending side itself is not in it. The record is expanded into the
+///   children that were carried — treating the whole folder as done would let the next operation
+///   carry the arrival side (the user's existing folder) along with its contents, and leaving it
+///   would make the carried children impossible to restore. Children that were skipped are not
+///   in the results and are not expanded. Only a redo that applies unattended mode descends, and
+///   the return transfer (`submit_reverse` has `unattended: None`) currently does not. The Undo
+///   side is read by the same rule as a defense that does not split the decision by direction.
+/// - **Remains**: could not be carried, or was [Skip]ped. Goes to the original stack.
 ///
-/// 展開した子の配置は、次の操作が同じ場所へ運ぶよう宛先（戻しなら戻し先）からのセグメント列で
-/// 持つ: フォルダーの配置 ＋ 着いた側の名前 ＋ 中間セグメント。名前は前向きなら
-/// `placements.dest_names`（無ければ宛先の名前）、戻しなら `undo_placements.dest_names`（無ければ
-/// 出所の名前）。子には `dest_names` を入れない（子は自身の名前で着く）。展開は両側がローカル FS
-/// （`as_shell_actionable`）のときだけ——パスから実名と階層を導けない FS では残る側へ倒す。別名に
-/// 着地した子の宛先は、ここでは計画のまま置き、後段（`rebuild_move_landings`）が直す。
+/// The placement of an expanded child is held as a segment list from the destination (for a
+/// revert, the restore destination) so that the next operation carries it to the same place: the
+/// folder's placement + the name of the arrival side + the intermediate segments. The name is
+/// `placements.dest_names` for forward (the destination's name if absent), and
+/// `undo_placements.dest_names` for a revert (the source's name if absent). `dest_names` is not
+/// put into children (a child arrives under its own name). Expansion is done only when both sides
+/// are local file systems (`as_shell_actionable`) — on a file system where the real name and
+/// hierarchy cannot be derived from the path, it falls to the remaining side. The destination of a
+/// child that landed under a different name is left as planned here, and a later stage
+/// (`rebuild_move_landings`) corrects it.
 ///
-/// 項目ごとの付随情報も項目と一緒に動かす: 前向きの配置 `placements`（出所キー）・戻し先の
-/// 配置 `undo_placements`（宛先キー）・アクセス権の控え `acl_snapshots`（出所キー。着地・展開した
-/// フォルダー自身のぶんは捨てる）・タグ（[`partition_tag_changes`] と同じ区切り `tag_spans`。
-/// 展開した項目のぶんは運んだ子の配下のものだけを子ごとに振り分け、降りたフォルダー自身と運ばなかった
-/// 子の付け替えは捨てる——[`tag_follow::partition_moves_under`]）。どの項目にも属さない控えは
-/// `rest` へ寄せる——残る側こそこれから戻す。
+/// The accompanying information per item also moves together with the item: the forward placement
+/// `placements` (source key), the restore-destination placement `undo_placements` (destination
+/// key), the notes of the access rights `acl_snapshots` (source key. The part for the landed /
+/// expanded folder itself is discarded), and the tags (the same spans `tag_spans` as
+/// [`partition_tag_changes`]. For an expanded item, only the changes under the children that were
+/// carried are sorted per child, and the re-pointing of the folder that was descended into and of
+/// the children that were not carried is discarded — [`tag_follow::partition_moves_under`]). Notes
+/// that belong to no item go to `rest` — the remaining side is exactly what is going to be
+/// restored.
 ///
-/// **出所が残った（`move_source_retained`）ときは分けない。** FS 跨ぎの戻しで出所の削除に
-/// 失敗すると、運べた項目は両側に在る——どちらへ寄せても次の操作が残った実体と衝突する。
+/// **It does not split when the source remained (`move_source_retained`).** If deleting the source
+/// fails in a return across file systems, the items that could be carried exist on both sides —
+/// whichever side they are moved to, the next operation collides with the entity that remained.
 fn split_move(
     entry: &HistoryEntry,
     undo: bool,
@@ -3039,26 +3372,30 @@ fn split_move(
         return HistoryOutcome::Unchanged;
     };
     if info.move_source_retained {
-        log::warn!("移動の Undo / Redo で出所が残ったため、記録を分けない");
+        log::warn!("The source remained in the Undo / Redo of a move, so the record is not split");
         return HistoryOutcome::Unchanged;
     }
     let fates = move_step_fates(&entry.record, undo, info);
     let expanded = fates
         .iter()
         .any(|f| matches!(f, TransferStepFate::Expanded(_)));
-    // 既存物への着地はこのジョブの実績にしか現れないので、記録の項目自身でも降りた先の子でも、
-    // `overwritten` が空でなければ取り消せない変更が起きている。
+    // A landing on an existing item appears only in this job's results, so whether it is an item
+    // of the record itself or a child under a folder that was descended into, if `overwritten` is
+    // not empty a change that cannot be undone has occurred.
     let landed = !info.overwritten.is_empty();
     if !expanded && !landed {
         let is_done: Vec<bool> = fates
             .iter()
             .map(|f| matches!(f, TransferStepFate::Done))
             .collect();
-        // 成功したのに実績がどの項目とも（自身でも配下でも）突き合わないときは、従来どおり
-        // 全体を移す（#2502 の `reported_per_item` が `Whole` にしていた残りの形）。`Unchanged` に
-        // すると、運び終えた記録が元のスタックに居残り、次の投入前チェックで破棄される。
+        // When it succeeded but the results match none of the items (neither itself nor its
+        // descendants), move the whole as before (the remaining shape that `reported_per_item` of
+        // #2502 made `Whole`). With `Unchanged`, the record whose carrying has finished would stay
+        // on the original stack and be discarded by the next pre-submission check.
         if success && !info.items.is_empty() && !is_done.contains(&true) {
-            log::warn!("移動の Undo / Redo の実績が記録の項目と突き合わないため、全体を移す");
+            log::warn!(
+                "The results of the Undo / Redo of a move match no item of the record, so the whole is moved"
+            );
             return HistoryOutcome::Whole;
         }
         if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -3068,12 +3405,15 @@ fn split_move(
 
     let (spans_ok, slices) = item_tag_slices(entry, items.len());
     if !spans_ok && !entry.tag_changes.is_empty() {
-        log::warn!("移動の Undo / Redo を分けたが、タグ変更の区切りが無いため済んだ側へは当てない");
+        log::warn!(
+            "The Undo / Redo of a move was split, but there are no tag change spans, so they are not applied to the done side"
+        );
     }
 
     let mut done = TransferStepSide::default();
     let mut rest = TransferStepSide::default();
-    // 項目の付随情報（配置）を、項目と一緒に片側へ写す。
+    // Maps the accompanying information of an item (placements) to one side together with the
+    // item.
     let carry = |to: &mut TransferStepSide, src: &PathBuf, dest: &PathBuf| {
         if let Some(rel) = placements.rel_dirs.get(src) {
             to.placements.rel_dirs.insert(src.clone(), rel.clone());
@@ -3095,7 +3435,8 @@ fn split_move(
             to.src_names.insert(src.clone(), name.clone());
         }
     };
-    // アクセス権の控え（出所キー）の行き先。着地・展開した項目のぶんは捨てる。
+    // Where the notes of the access rights (source key) go. The part for landed / expanded items is
+    // discarded.
     let mut done_srcs: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     let mut dropped_srcs: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     for (((src, dest), fate), slice) in items.iter().zip(&fates).zip(&slices) {
@@ -3117,7 +3458,8 @@ fn split_move(
             }
             TransferStepFate::Expanded(children) => {
                 dropped_srcs.insert(src.as_path());
-                // 着いた側のパスで子ごとに振り分ける（やり直しは `to`、戻しは `from`）。
+                // Sort per child by the path of the arrival side (`to` for a redo, `from` for a
+                // revert).
                 let tops: Vec<PathBuf> = children
                     .iter()
                     .map(|(c_src, c_dest)| if undo { c_src } else { c_dest }.clone())
@@ -3143,7 +3485,8 @@ fn split_move(
                     .unwrap_or_default();
                 back.push(back_name);
                 for ((child_src, child_dest), group) in children.iter().zip(groups) {
-                    // 送った側のフォルダーからの中間セグメント（子自身の名前は含めない）。
+                    // The intermediate segments from the folder on the sending side (the child's
+                    // own name is not included).
                     let from = if undo { child_dest } else { child_src };
                     let mid: Vec<String> = from
                         .parent()
@@ -3159,10 +3502,12 @@ fn split_move(
                         rel.extend(mid.iter().cloned());
                         rel
                     };
-                    // 降りた転送は子ごとに権限を調整し、調整前の控えを子の出所キーで実績に
-                    // 積む（`adjust_transfer_acl`）。記録の控えはフォルダー自身のものしか
-                    // 持たないので、子のぶんを実績から写す——写さないと次の戻しで子の権限が
-                    // 戻らない（#2527）。
+                    // A transfer that descended adjusts the permissions per child and stacks the
+                    // notes from before the adjustment into the results under the child's source
+                    // key (`adjust_transfer_acl`). The note of the record holds only that of the
+                    // folder itself, so the part for the children is mapped from the results —
+                    // without it, the children's permissions would not come back on the next
+                    // revert (#2527).
                     done.acl_snapshots.extend(
                         info.acl_snapshots
                             .iter()
@@ -3204,10 +3549,10 @@ fn split_move(
             undo_placements: side.undo_placements,
             acl_snapshots: side.acl_snapshots,
             items: side.items,
-            // 分けた両側とも、元の移動の照合の有無を引き継ぐ（#2621）。
+            // Both sides of the split carry over whether the original move checked (#2621).
             verify: *verify,
             src_names: side.src_names,
-            // 消えた出所フォルダーは分けず、両側へ同じものを持たせる（#2784）。
+            // The removed source folders are not split, and both sides hold the same ones (#2784).
             removed_dirs: removed_dirs.clone(),
         },
         tag_changes: side.tag_changes,
@@ -3224,18 +3569,22 @@ fn split_move(
     )
 }
 
-/// リンク作成の Undo が失敗で終わったときの記録の分け方（#2369）。
+/// How to split the record when the Undo of a link creation ended in failure (#2369).
 ///
-/// Undo のジョブ（`UndoLinksJob`）は、控えと照合できない項目（照会の失敗）を消さずに残し、
-/// 片付いた項目（ごみ箱へ送った・確かに無い・別の項目に入れ替わっていた）だけを
-/// `links.settled` に載せる。片付いた分は redo 側へ、残した分はこの記録のまま undo 側へ
-/// 分ける——全体を undo 側へ戻すと、接続が戻ってからの再度の Undo が送り済みの項目まで
-/// 照合し直し（確かに無い→片付いた）、全体を redo 側へ移すと残したリンクを二度と消せない。
+/// The Undo job (`UndoLinksJob`) leaves undeleted the items it cannot check against the note (the
+/// query failed), and puts only the settled items (sent to the Recycle Bin, certainly absent, or
+/// swapped for a different item) into `links.settled`. What was settled goes to the redo side,
+/// and what was left stays in this record on the undo side — putting the whole back on the undo
+/// side would make the next Undo after the connection returns check even the items already sent
+/// again (certainly absent → settled), and moving the whole to the redo side would make it
+/// impossible ever to delete the links that were left.
 ///
-/// 入れ替わっていた項目を redo 側へ移すのは、それがもう作ったリンクではないから。やり直すと
-/// 同じ名前で衝突の確認が出る（Redo は無人モードを効かせない）。
+/// An item that had been swapped is moved to the redo side because it is no longer a link that
+/// was created. Redoing would show a collision confirmation for the same name (Redo does not apply
+/// unattended mode).
 ///
-/// リンク作成はタグを動かさないので、`tag_changes` は分けずに残す側（`rest`）へ寄せる。
+/// A link creation does not move tags, so `tag_changes` goes unsplit to the side that remains
+/// (`rest`).
 fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Link {
         fs,
@@ -3277,35 +3626,42 @@ fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     }
 }
 
-/// 削除ジョブが消したと確かに言える項目（[`TransferUndoInfo::deleted_paths`]。渡したパスのまま）。
+/// The items the delete job can say for certain it removed ([`TransferUndoInfo::deleted_paths`],
+/// as the paths that were handed over).
 fn trashed_set(info: &TransferUndoInfo) -> std::collections::HashSet<&Path> {
     info.deleted_paths.iter().map(PathBuf::as_path).collect()
 }
 
-/// 複製の Undo / Redo が失敗で終わったときの記録の分け方（Redo #2487 / Undo #2492）。`is_done` は
-/// その項目が今回済んだか。
+/// How to split the record when the Undo / Redo of a duplicate ended in failure (Redo #2487 /
+/// Undo #2492). `is_done` tells whether that item was done this time.
 ///
-/// **Redo**: 複製ジョブは 1 件の失敗で残りを捨てず、成否に関わらず作れた分を実績
-/// （`(複製元, 生成物)`）に載せる。Undo の後に利用者が片方と同じ名前の項目を作っていると、
-/// やり直しは 1 件だけ作り直してもう 1 件が `AlreadyExists` で失敗する。記録の全体を Redo 側へ
-/// 戻すと、**作り直した項目はどの記録にも載らず取り消せない**うえ、もう一度のやり直しでも
-/// `AlreadyExists` で失敗し続ける。全体を Undo 側へ移す（一括作成と同じ扱い）と、失敗した項目の
-/// 写しのタグが**利用者の同名項目**へ当たる。そこで一括リネームの部分失敗と同じく、作り直せた分を
-/// Undo 側へ、残りを Redo 側へ分ける。
+/// **Redo**: the duplicate job does not throw away the rest on one failure, and puts what could
+/// be created into the results (`(duplicate source, created item)`) whether it succeeded or not.
+/// If the user created an item with the same name as one of them after the Undo, the redo
+/// recreates only one and the other fails with `AlreadyExists`. Putting the whole record back on
+/// the Redo side would leave **the recreated item in no record, impossible to undo**, and another
+/// redo would keep failing with `AlreadyExists`. Moving the whole to the Undo side (the same
+/// treatment as a batch creation) would make the tags of the mapping of the failed item land on
+/// **the user's same-named item**. So, as with the partial failure of a batch rename, what could
+/// be recreated goes to the Undo side and the rest to the Redo side.
 ///
-/// **Undo**: 生成物のごみ箱送りが一部で失敗する（使用中のロック等）と、全体を Undo 側へ戻した
-/// 記録は次の `Z` の投入前チェック（`targets_present`）が送り済みの項目で成り立たず、記録ごと
-/// 破棄される——**残った生成物は二度と取り消せず、送れた項目もやり直せない**。送れた分を
-/// Redo 側へ、残りを Undo 側へ分ける。
+/// **Undo**: if sending the created items to the Recycle Bin partly fails (a lock because they
+/// are in use, etc.), a record put back whole on the Undo side would fail the pre-submission check
+/// (`targets_present`) of the next `Z` on the items already sent, and the whole record would be
+/// discarded — **the created items that remained could never be undone, and the items that could
+/// be sent could not be redone**. What could be sent goes to the Redo side and the rest to the
+/// Undo side.
 ///
-/// タグの変更（写しの `Copied`）は、各項目の生成物（記録の `created`）の頂点キーの配下にあるかで
-/// 振り分ける（Redo では計画上の着地。付け替えは分けた後に [`history_tag_changes`] が行う）。
-/// どの項目にも属さない変更は `rest` へ寄せる——`done` へ寄せると、済まなかった項目の宛先に
-/// タグが当たりうる。
+/// The tag changes (`Copied` of the mapping) are sorted by whether they are under the top key of
+/// each item's created item (`created` of the record) (for Redo, the planned landing. The
+/// re-pointing is done by [`history_tag_changes`] after the split). Changes that belong to no item
+/// go to `rest` — putting them in `done` could apply tags to the destination of an item that was
+/// not done.
 ///
-/// 済んだかどうかは項目と同順の `is_done` で受け取る。述語（項目 → 真偽）にしないのは、連番
-/// （#2677）では同じ `source` の項目が並び、項目の中身だけでは実績のどれに当たるかが決まらない
-/// ため（[`duplicate_actuals`]）。
+/// Whether an item is done is received as `is_done`, in the same order as the items. It is not a
+/// predicate (item → bool) because in a numbered series (#2677) items with the same `source` line
+/// up, and the content of the item alone does not decide which of the results it matches
+/// ([`duplicate_actuals`]).
 fn split_duplicate(entry: &HistoryEntry, is_done: Vec<bool>) -> HistoryOutcome {
     let OperationRecord::Duplicate { fs, items } = &entry.record else {
         return HistoryOutcome::Unchanged;
@@ -3354,21 +3710,25 @@ fn split_duplicate(entry: &HistoryEntry, is_done: Vec<bool>) -> HistoryOutcome {
     }
 }
 
-/// 一括フォルダー作成の Undo が失敗で終わったときの記録の分け方（#2492）。
+/// How to split the record when the Undo of a batch folder creation ended in failure (#2492).
 ///
-/// Undo は新規に作った根（`created_roots`）をごみ箱へ送る。送れた根を Redo 側へ、残った根を
-/// Undo 側へ分ける（理由は [`split_duplicate`] の Undo と同じ）。
+/// Undo sends the newly created roots (`created_roots`) to the Recycle Bin. The roots that could
+/// be sent go to the Redo side and the roots that remained go to the Undo side (the reason is the
+/// same as the Undo of [`split_duplicate`]).
 ///
-/// 投入した項目（`entries`）は、**`entry_roots` が送れた根の項目を `done`、それ以外（残った根・
-/// 何も作らなかった項目）を `rest`** へ振り分ける。対応で分けるのは、根がシェルの実パスで、
-/// 昇格の作り直し（#2344）により入力の綴りと別名（`A` → `A (2)`）になりうるため——入力から
-/// 合成したパスでは引けず、`A\x | B` で B だけ送れたときに `A\x` が送れた側へ入って、残った
-/// 記録の項目が空になる。`rest` に多めに入れても、既に在る段はやり直しがスキップし、根は実績
-/// から作り直すので害は無い。
+/// The submitted items (`entries`) are sorted so that **the items whose `entry_roots` is a root
+/// that could be sent go to `done`, and the others (a root that remained, an item that created
+/// nothing) go to `rest`**. They are split by correspondence because a root is the shell's real
+/// path and, through the recreation by elevation (#2344), can have a different spelling from the
+/// input (`A` → `A (2)`) — it cannot be looked up with a path synthesized from the input, and when
+/// only B could be sent in `A\x | B`, `A\x` would go to the sent side and the items of the
+/// remaining record would become empty. Putting a few too many in `rest` does no harm, since the
+/// redo skips levels that already exist and the roots are rebuilt from the results.
 ///
-/// `entry_roots` が `entries` と同数でない（契約違反）ときは、分けずに `Unchanged`。
+/// When `entry_roots` does not have the same count as `entries` (a contract violation), it is
+/// `Unchanged` without splitting.
 ///
-/// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
+/// A batch creation does not move tags, so `tag_changes` goes to the side that remains (`rest`).
 fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::CreateDirs {
         fs,
@@ -3393,7 +3753,7 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
     }
     if entry_roots.len() != entries.len() {
         log::warn!(
-            "CreateDirs の entry_roots ({}) が entries ({}) と同数でないので、記録を分けない",
+            "entry_roots ({}) of CreateDirs does not have the same count as entries ({}), so the record is not split",
             entry_roots.len(),
             entries.len()
         );
@@ -3433,10 +3793,11 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
     }
 }
 
-/// ショートカット作成の Undo が失敗で終わったときの記録の分け方（#2492）。生成した `.lnk` の
-/// うち、ごみ箱へ送れたものを Redo 側へ、残ったものを Undo 側へ分ける（理由は
-/// [`split_duplicate`] の Undo と同じ）。ショートカット作成はタグを動かさないので、
-/// `tag_changes` は残す側（`rest`）へ寄せる。
+/// How to split the record when the Undo of a shortcut creation ended in failure (#2492). Of the
+/// `.lnk` files that were created, those that could be sent to the Recycle Bin go to the Redo
+/// side and those that remained go to the Undo side (the reason is the same as the Undo of
+/// [`split_duplicate`]). A shortcut creation does not move tags, so `tag_changes` goes to the side
+/// that remains (`rest`).
 fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Shortcut { fs, items } = &entry.record else {
         return HistoryOutcome::Unchanged;
@@ -3467,25 +3828,33 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
     }
 }
 
-/// コピーの Undo / Redo が一部の項目だけで終わったときの記録の分け方（Undo #2495 / Redo #2513・
-/// 成功でも［スキップ］した項目が残るとき #2514）。
+/// How to split the record when the Undo / Redo of a copy ended with only some of the items (Undo
+/// #2495 / Redo #2513; also on success when an item that was [Skip]ped remains #2514).
 ///
-/// **Undo**: 生成した宛先のうち、ごみ箱へ送れたものを Redo 側へ、残ったものを Undo 側へ分ける
-/// （理由は [`split_duplicate`] の Undo と同じ）。済みの判定は削除ジョブの `deleted_paths`。
+/// **Undo**: of the destinations that were created, those that could be sent to the Recycle Bin go
+/// to the Redo side and those that remained go to the Undo side (the reason is the same as the
+/// Undo of [`split_duplicate`]). The decision of "done" is the `deleted_paths` of the delete job.
 ///
-/// **Redo**: コピーのやり直しは 1 件の失敗で残りを捨てず、作り直せた分を実績 `(出所, 着地)` に
-/// 載せる。記録の全体を Redo 側へ戻すと、**作り直した宛先はどの記録にも載らず取り消せない**うえ、
-/// 次のやり直しがその宛先と衝突する（複製の Redo #2487 と同じ型）。作り直せた分を Undo 側へ、
-/// 残りを Redo 側へ分ける。済みの判定は実績の左——やり直しへ渡した出所 `src` で、渡したパスの
-/// まま返る（[`split_move`] の Redo と同じ）。着地（実績の右）が記録の宛先と違う項目
-/// （衝突回避の別名）も済みで、Undo へ積む前に [`rebuild_copy_landings`] が宛先を着地へ直す。
-/// 上書きの確認で［スキップ］した項目は成功でも実績に載らず、残り（Redo 側）になる（#2514）。
-/// 既存物への着地（結合・上書き）と、衝突したフォルダーへの降下の扱いは [`split_copy_redo`]（#2521）。
+/// **Redo**: the redo of a copy does not throw away the rest on one failure, and puts what could
+/// be recreated into the results `(source, landing)`. Putting the whole record back on the Redo
+/// side would leave **the recreated destinations in no record, impossible to undo**, and the next
+/// redo would collide with those destinations (the same type as the Redo of a duplicate #2487).
+/// What could be recreated goes to the Undo side and the rest to the Redo side. The decision of
+/// "done" is the left of the results — the source `src` handed to the redo, which comes back as
+/// the path that was handed over (the same as the Redo of [`split_move`]). An item whose landing
+/// (the right of the results) differs from the destination of the record (a name changed by
+/// collision avoidance) is also done, and [`rebuild_copy_landings`] corrects the destination to
+/// the landing before it is stacked on Undo. An item that was [Skip]ped in the overwrite
+/// confirmation is not in the results even on success, and becomes the rest (Redo side) (#2514).
+/// The handling of a landing on an existing item (merge / overwrite) and of descent into a
+/// colliding folder is in [`split_copy_redo`] (#2521).
 ///
-/// 前向きの配置 `placements`（出所キー）は項目と一緒に動かす——やり直しが同じ配置で運び直す。
-/// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。キーの
-/// 照合では、配下だけタグ付きの項目（頂点の写しが無い）や検索結果の同名を区別できないので、
-/// 前向きに記録した項目ごとの件数で分ける（[`HistoryEntry::tag_spans`] と同じ理由）。
+/// The forward placement `placements` (source key) moves together with the item — the redo
+/// carries again with the same placement. The mapping of tags (`Copied`) is sorted by the spans
+/// `tag_spans` ([`partition_tag_changes`]). Matching by key cannot tell apart an item where only a
+/// descendant has tags (there is no mapping of the top) or the same name in search results, so
+/// they are split by the per-item counts recorded in the forward run (the same reason as
+/// [`HistoryEntry::tag_spans`]).
 fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Copy {
         src_fs,
@@ -3544,47 +3913,62 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
     }
 }
 
-/// コピーのやり直し・移動の Undo / Redo で、記録の 1 項目がどうなったか（[`split_copy_redo`] /
-/// [`split_move`]）。「送った側」はコピーと移動の Redo なら出所、移動の Undo なら宛先。
+/// What happened to one item of the record in the redo of a copy / the Undo / Redo of a move
+/// ([`split_copy_redo`] / [`split_move`]). "The sending side" is the source for the Redo of a
+/// copy and of a move, and the destination for the Undo of a move.
 enum TransferStepFate {
-    /// 送った側自身が実績に載った（別名の着地を含む）。向こう側のスタックへ。
+    /// The sending side itself is in the results (including a landing under a different name).
+    /// Goes to the stack on the other side.
     Done,
-    /// 衝突したフォルダーへ降りて、配下を運んだ（#2521 / #2527）。運んだ子の項目
-    /// `(子の出所, 子の宛先)`（実績に載らなかった側は計画上のパス）へ展開して向こう側へ。
+    /// Descended into a colliding folder and carried its descendants (#2521 / #2527). Expanded into
+    /// the items of the children that were carried, `(child's source, child's destination)` (the
+    /// side not in the results is the planned path), and goes to the other side.
     Expanded(Vec<(PathBuf, PathBuf)>),
-    /// 運べなかった・［スキップ］した。元のスタックへ。
+    /// Could not be carried, or was [Skip]ped. Goes to the original stack.
     Rest,
-    /// 既存物へ着地した（上書き・フォルダーの結合）。どちらの側にも載せない（取り消せない）。
+    /// Landed on an existing item (overwrite / folder merge). Not put on either side (it cannot be
+    /// undone).
     Landed,
 }
 
-/// コピーのやり直し（Redo）の記録の分け方（#2513 / #2514 / #2521）。[`split_copy`] の Redo 側。
+/// How to split the record of the redo (Redo) of a copy (#2513 / #2514 / #2521). The Redo side of
+/// [`split_copy`].
 ///
-/// 項目ごとに 3 通りに分ける（[`TransferStepFate`]）:
+/// Each item is split in three ways ([`TransferStepFate`]):
 ///
-/// - **済み**: 出所自身が実績の左に載った。別名に着地した項目も済みで、Undo へ積む前に
-///   [`rebuild_copy_landings`] が宛先を着地へ直す。
-/// - **既存物へ着地した**（`TransferUndoInfo::overwritten`）: OS の確認でフォルダーの結合を承認
-///   した・［置き換え］を選んだ。実績は `(d, D\d)` で済みと見分けがつかないが、記録の宛先は
-///   **利用者の既存物**で、Undo へ移すと次の `Z` が利用者の中身ごとごみ箱へ送る。前向きの結合・
-///   上書きが `Opaque` になるのと同じく**取り消せない事実**として、どちらの記録からも外す。Redo に
-///   残すと次の `Y` が同じ結合・上書きをやり直す（無人の上書きなら、その後の利用者の編集を黙って
-///   上書きし直す）。済んだ側が空になるときは `Opaque` を Undo へ積む——何も積まないと、直後の
-///   `Z` が一つ前の無関係な操作を取り消す（#541 の柱。PR 前セルフレビュー medium）。
-/// - **降りた**: 無人モード（スキップ・両方残す）は衝突したフォルダーへ降りて子を運ぶ
-///   （`expand_colliding_folders`）。実績の左は配下で、出所自身は載らない。運んだ子へ記録を
-///   展開する——フォルダーごと済みにすると記録の宛先（利用者の既存フォルダー）を次の `Z` が
-///   中身ごとごみ箱へ送り（PR#2520 レビュー P1）、Redo に残すと運んだ子が取り消せない。
-///   スキップした子は実績に載らないので展開されない（利用者の既存物なので載せない）。
+/// - **Done**: the source itself is on the left of the results. An item that landed under a
+///   different name is also done, and [`rebuild_copy_landings`] corrects the destination to the
+///   landing before it is stacked on Undo.
+/// - **Landed on an existing item** (`TransferUndoInfo::overwritten`): the folder merge was
+///   approved in the OS's confirmation, or [Replace] was chosen. The results are `(d, D\d)` and
+///   indistinguishable from done, but the destination of the record is **the user's existing
+///   item**, and moving it to Undo would make the next `Z` send it to the Recycle Bin together
+///   with the user's contents. Just as a forward merge / overwrite becomes `Opaque`, it is removed
+///   from both records as **a fact that cannot be undone**. Leaving it in Redo would make the next
+///   `Y` redo the same merge / overwrite (with an unattended overwrite, it would silently overwrite
+///   again the user's later edits). When the done side becomes empty, an `Opaque` is stacked on
+///   Undo — stacking nothing would make the immediately following `Z` undo an unrelated earlier
+///   operation (a pillar of #541. Pre-PR self-review medium).
+/// - **Descended**: unattended mode ([Skip] / [Keep both]) descends into the colliding folder and
+///   carries the children (`expand_colliding_folders`). The left of the results is the
+///   descendants, and the source itself is not in it. The record is expanded into the children
+///   that were carried — treating the whole folder as done would let the next `Z` send the
+///   destination of the record (the user's existing folder) to the Recycle Bin together with its
+///   contents (PR#2520 review P1), and leaving it in Redo would make the carried children
+///   impossible to undo. Children that were skipped are not in the results, so they are not
+///   expanded (they are the user's existing items, so they are not put in).
 ///
-/// 展開した子の配置は、次の `Y` が同じ場所へ運ぶよう `dest_dir` からのセグメント列で持つ:
-/// フォルダーの配置 ＋ フォルダーの宛先の名前 ＋ 出所側の中間セグメント。出所側で割ってよいのは、
-/// 衝突したフォルダーへの降下がローカル同士のシェル転送（`expand_colliding_folders`）でしか
-/// 起きないから。FS 跨ぎのコピー（#2781）は既存のフォルダーへ結合して `overwritten` に載る。
+/// The placement of an expanded child is held as a segment list from `dest_dir` so that the next
+/// `Y` carries it to the same place: the folder's placement + the name of the folder's
+/// destination + the intermediate segments on the source side. Splitting on the source side is
+/// fine because descent into a colliding folder happens only in a shell transfer between locals
+/// (`expand_colliding_folders`). A copy across file systems (#2781) merges into the existing folder
+/// and ends up in `overwritten`.
 ///
-/// タグの写しは項目ごとの区切り `tag_spans` で項目へ割り当て、展開した項目のぶんは運んだ子の
-/// 配下のものだけを子ごとに振り分ける（[`tag_follow::partition_copies_under`]）。降りたフォルダー
-/// 自身とスキップした子の写しは捨てる（利用者の物にタグを付けない）。
+/// The tag mappings are assigned to items by the per-item spans `tag_spans`, and for an expanded
+/// item only those under the children that were carried are sorted per child
+/// ([`tag_follow::partition_copies_under`]). The mappings of the folder that was descended into
+/// and of the children that were skipped are discarded (tags are not put on the user's items).
 fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Copy {
         src_fs,
@@ -3630,8 +4014,9 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     let expanded = fates
         .iter()
         .any(|f| matches!(f, TransferStepFate::Expanded(_)));
-    // 既存物への着地はこのジョブの実績にしか現れないので、記録の項目自身でも降りた先の子でも、
-    // `overwritten` が空でなければ取り消せない変更が起きている。
+    // A landing on an existing item appears only in this job's results, so whether it is an item
+    // of the record itself or a child under a folder that was descended into, if `overwritten` is
+    // not empty a change that cannot be undone has occurred.
     let landed = !info.overwritten.is_empty();
     if !expanded && !landed {
         let is_done: Vec<bool> = fates
@@ -3643,10 +4028,13 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         }
     }
 
-    // 項目ごとのタグの変更。区切りが整合しなければ、済んだ側へは何も当てず、全部を残る側へ置く。
+    // The per-item tag changes. If the spans are inconsistent, nothing is applied to the done
+    // side and everything is put on the remaining side.
     let (spans_ok, slices) = item_tag_slices(entry, items.len());
     if !spans_ok && !entry.tag_changes.is_empty() {
-        log::warn!("コピーのやり直しを分けたが、タグ変更の区切りが無いため済んだ側へは当てない");
+        log::warn!(
+            "The redo of a copy was split, but there are no tag change spans, so they are not applied to the done side"
+        );
     }
 
     let mut done = TransferStepSide::default();
@@ -3725,9 +4113,10 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     )
 }
 
-/// 記録の項目ごとのタグ変更の切れ端（`tag_spans` の順）と、区切りが整合したか。整合しない
-/// （無い・項目数や合計が合わない）と、どの変更がどの項目のものか決められないので、切れ端は
-/// すべて空で `false`。
+/// The per-item slices of tag changes of the record (in the order of `tag_spans`), and whether the
+/// spans were consistent. If they are not (missing, or the item count or total does not match),
+/// it cannot be decided which change belongs to which item, so all slices are empty and it is
+/// `false`.
 fn item_tag_slices(entry: &HistoryEntry, item_count: usize) -> (bool, Vec<&[TagKeyChange]>) {
     let spans = entry
         .tag_spans
@@ -3745,11 +4134,14 @@ fn item_tag_slices(entry: &HistoryEntry, item_count: usize) -> (bool, Vec<&[TagK
     (spans.is_some(), slices)
 }
 
-/// [`split_copy_redo`] / [`split_move`] が組んだ両側の記録から、結果を決める。
+/// Decides the result from the records of both sides built by [`split_copy_redo`] /
+/// [`split_move`].
 ///
-/// 済んだ側が空（既存物への着地だけ）なら `Opaque` を積む——何も積まないと、直後の操作が一つ前の
-/// 無関係な操作を取り消す。区切りが整合しなければ済んだ側のタグを捨て、残る側へ全部を置く（残る側が
-/// 空なら当てる先が無く捨てる）。残る側が空なら `Rewritten`、そうでなければ `Partial`。
+/// If the done side is empty (only landings on existing items), an `Opaque` is stacked — stacking
+/// nothing would make the immediately following operation undo an unrelated earlier operation. If
+/// the spans are inconsistent, the tags of the done side are discarded and everything is put on
+/// the remaining side (if the remaining side is empty there is nowhere to apply them, so they are
+/// discarded). If the remaining side is empty it is `Rewritten`, otherwise `Partial`.
 fn finish_transfer_step(
     entry: &HistoryEntry,
     mut done: HistoryEntry,
@@ -3759,13 +4151,15 @@ fn finish_transfer_step(
     op_type: usize,
 ) -> HistoryOutcome {
     if done_is_empty {
-        // ここへ来るのは既存物への着地があったときだけ（降りた展開なら子が済んだ側に在る）。
+        // Reaching here happens only when there was a landing on an existing item (with a
+        // descent expansion the children are on the done side).
         done = OperationRecord::Opaque { op_type }.into();
     }
     if !spans_ok {
         done.tag_changes.clear();
         done.tag_spans = None;
-        // 区切りが無ければ残る側へ全部を置く。残る側が空（`Rewritten`）なら当てる先が無く捨てる。
+        // Without spans, put everything on the remaining side. If the remaining side is empty
+        // (`Rewritten`) there is nowhere to apply them, so they are discarded.
         rest.tag_changes = entry.tag_changes.clone();
         rest.tag_spans = None;
     }
@@ -3780,8 +4174,9 @@ fn finish_transfer_step(
     }
 }
 
-/// [`split_copy_redo`] / [`split_move`] が組む片側（済んだ側・残る側）の記録の材料。
-/// `undo_placements` と `acl_snapshots` は移動だけが使う。
+/// The material of the record of one side (the done side or the remaining side) built by
+/// [`split_copy_redo`] / [`split_move`]. `undo_placements` and `acl_snapshots` are used only by a
+/// move.
 #[derive(Default)]
 struct TransferStepSide {
     items: Vec<(PathBuf, PathBuf)>,
@@ -3790,14 +4185,16 @@ struct TransferStepSide {
     acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
     tag_changes: Vec<TagKeyChange>,
     tag_spans: Vec<usize>,
-    /// 配下の着地（#2781）。コピーだけが使う。
+    /// The landings of the descendants (#2781). Used only by a copy.
     descendant_landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
-    /// 出所での表示名（#2789。出所キー）。展開した子は載せない（衝突したフォルダーへの降下は
-    /// ローカル同士のシェル転送でしか起きず——各分割関数の説明——表示はパスから名前を取る）。
+    /// The display name at the source (#2789; source key). Expanded children are not put in
+    /// (descent into a colliding folder happens only in a shell transfer between locals — see the
+    /// explanation of each split function — and the display takes the name from the path).
     src_names: HashMap<PathBuf, String>,
 }
 
-/// [`split_copy_redo`] / [`split_move`] の残る側が空（項目が 1 件も無い）か。
+/// Whether the remaining side of [`split_copy_redo`] / [`split_move`] is empty (has no item at
+/// all).
 fn rest_is_empty(rest: &HistoryEntry) -> bool {
     matches!(
         &rest.record,
@@ -3806,7 +4203,8 @@ fn rest_is_empty(rest: &HistoryEntry) -> bool {
     )
 }
 
-/// Undo で戻せない（上書きして作った）リンクの件数（#2380）。`Link` 以外は 0。
+/// The number of links that Undo cannot restore (created by overwriting) (#2380). 0 for anything
+/// other than `Link`.
 fn link_undo_overwritten_count(record: &OperationRecord) -> usize {
     match record {
         OperationRecord::Link { overwritten, .. } => overwritten.len(),
@@ -3814,33 +4212,40 @@ fn link_undo_overwritten_count(record: &OperationRecord) -> usize {
     }
 }
 
-/// `path` の表示名。名前が取れなければ `fallback`（ルートなど）。
+/// The display name of `path`. `fallback` if no name can be obtained (a root, etc.).
 fn name_of(path: &Path, fallback: String) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or(fallback)
 }
 
-/// 記録した `(出所, 宛先)` 対から**出所**だけを取り出す。Redo（前向きのやり直し）が触る側。
+/// Takes out only the **sources** from the recorded `(source, destination)` pairs. The side that
+/// Redo (the redo of the forward run) touches.
 fn srcs_of(items: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     items.iter().map(|(src, _)| src.clone()).collect()
 }
 
-/// 記録した `(出所, 宛先)` 対から**宛先**だけを取り出す。Undo（戻し・削除）が触る側。
+/// Takes out only the **destinations** from the recorded `(source, destination)` pairs. The side
+/// that Undo (revert / delete) touches.
 fn dests_of(items: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     items.iter().map(|(_, dest)| dest.clone()).collect()
 }
 
-/// 転送の記録の項目ごとの**宛先での**表示名（#2789）。Copy の Undo（宛先のごみ箱送り）・Move の
-/// Undo（戻し転送）の進捗と、取り消し履歴の対象に出す。
+/// The display name **at the destination** for each item of a transfer record (#2789). Shown in the
+/// progress of the Undo of a Copy (sending the destination to the Recycle Bin) and of the Undo of
+/// a Move (return transfer), and in the target of the Undo history.
 ///
-/// パスが実名を語る宛先（ローカル, [`path_name`]）ではパスの末尾——衝突回避の別名（`a (2).txt`）は
-/// それにしか現れない。それ以外（境界パスの末尾が ID の Google Drive / Box / MEGA など）は前向きで
-/// 名乗った名前（`placements.dest_names`）、無ければ出所での表示名、それも無ければパスの末尾。
+/// For a destination whose path speaks the real name (local, [`path_name`]) it is the last
+/// component of the path — a name changed by collision avoidance (`a (2).txt`) appears only
+/// there. Otherwise (Google Drive / Box / MEGA, where the last component of the boundary path is an
+/// ID), it is the name given in the forward run (`placements.dest_names`), else the display name at
+/// the source, else the last component of the path.
 ///
-/// **既知の制限**: ローカル以外の宛先で衝突回避の別名（［両方残す］の `a (2).txt`）に着地した項目は、
-/// 別名でなく元の名前で出る。着地の名前はストリーミング転送（`copy_one_item`）しか知らず、実績
-/// （`TransferUndoInfo::items`）は宛先の境界パスしか運ばない。ID を出すよりは読める側へ倒している。
+/// **Known limitation**: an item that landed under a name changed by collision avoidance
+/// ([Keep both]'s `a (2).txt`) at a non-local destination shows up under its original name, not the
+/// changed name. Only the streaming transfer (`copy_one_item`) knows the landed name, and the
+/// results (`TransferUndoInfo::items`) carry only the boundary path of the destination. It falls
+/// to the readable side rather than showing an ID.
 fn names_at_dest(
     dest_fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, PathBuf)],
@@ -3858,8 +4263,9 @@ fn names_at_dest(
         .collect()
 }
 
-/// 転送の記録の項目ごとの**出所での**表示名（#2789）。Redo（前向きのやり直し）の進捗に出す。
-/// 規則は [`names_at_dest`] と同じ（実名を語るパスならその末尾、無ければ記録した名前）。
+/// The display name **at the source** for each item of a transfer record (#2789). Shown in the
+/// progress of Redo (the redo of the forward run). The rule is the same as [`names_at_dest`] (the
+/// last component if the path speaks the real name, otherwise the recorded name).
 fn names_at_src(
     src_fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, PathBuf)],
@@ -3875,9 +4281,10 @@ fn names_at_src(
         .collect()
 }
 
-/// Copy / Move の Undo が投入する項目列（#2789）。Copy は生成した宛先群（ごみ箱送り）、Move は
-/// 宛先群を記録した戻し先の配置つき（戻し転送, #2030）。どちらも進捗の名前は [`names_at_dest`]。
-/// 転送以外の記録は空。
+/// The item list that the Undo of a Copy / Move submits (#2789). For a Copy, the destinations that
+/// were created (sent to the Recycle Bin); for a Move, the destinations with the recorded
+/// restore-destination placement (return transfer, #2030). In both, the name in the progress is
+/// [`names_at_dest`]. Empty for a record that is not a transfer.
 fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
     match record {
         OperationRecord::Copy {
@@ -3891,8 +4298,9 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
             names_at_dest(dest_fs, items, placements, src_names),
             dest_fs,
         ),
-        // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
-        // 転送であることは `build_transfer_record` が保証している, #1644）。
+        // The source of the return transfer is one, "the destination file system where the created
+        // items are" (that the record is reversible = a single-file-system transfer is guaranteed
+        // by `build_transfer_record`, #1644).
         OperationRecord::Move {
             dest_fs,
             items,
@@ -3910,8 +4318,9 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
     }
 }
 
-/// Copy / Move の Redo が投入する項目列（#2789）。出所群を前向きの配置つきで（#1645）、進捗の名前は
-/// [`names_at_src`]。転送以外の記録は空。
+/// The item list that the Redo of a Copy / Move submits (#2789). The sources with the forward
+/// placement (#1645), and the name in the progress is [`names_at_src`]. Empty for a record that is
+/// not a transfer.
 fn redo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
     match record {
         OperationRecord::Copy {
@@ -3938,8 +4347,9 @@ fn redo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
 }
 
 impl OperationRecord {
-    /// Copy / Move の項目ごとの宛先での表示名（#2789。[`names_at_dest`]）。取り消し履歴の対象列が
-    /// 使う。転送以外の記録は `None`。
+    /// The display name at the destination for each item of a Copy / Move (#2789.
+    /// [`names_at_dest`]). Used by the target column of the Undo history. `None` for a record that
+    /// is not a transfer.
     pub fn transfer_dest_names(&self) -> Option<Vec<String>> {
         match self {
             OperationRecord::Copy {
@@ -3961,8 +4371,9 @@ impl OperationRecord {
     }
 }
 
-/// `paths` の各要素の表示名（`file_name`）を返す。パスの末尾が実名を語る FS の記録だけに使う
-/// ——転送の記録は [`names_at_dest`] / [`names_at_src`]（#2789）。
+/// Returns the display name (`file_name`) of each element of `paths`. Used only for the records of
+/// a file system where the last component of the path speaks the real name — for transfer records
+/// use [`names_at_dest`] / [`names_at_src`] (#2789).
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
@@ -3974,32 +4385,36 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Undo（逆操作）か Redo（再適用）かの向き。投入前の対象存在チェックで参照する側が変わる（#561）。
+/// The direction, Undo (the reverse operation) or Redo (the re-application). Which side the
+/// pre-submission target-existence check looks at depends on it (#561).
 #[derive(Clone, Copy)]
 enum HistoryDirection {
     Undo,
     Redo,
 }
 
-/// スタック先頭レコードの投入前判定結果（#561）。
+/// The pre-submission decision for the record on top of the stack (#561).
 enum StepDecision {
-    /// スタックが空（履歴端）。
+    /// The stack is empty (the end of the history).
     Empty,
-    /// 先頭が非可逆（`is_undoable() == false`。`Opaque` のほか、可逆条件を満たさなかった
-    /// `Delete` / `Rename` / `BatchRename` 等。判定は [`OperationRecord::is_undoable`]）。
-    /// 古い操作を飛び越えない。
+    /// The top is irreversible (`is_undoable() == false`: besides `Opaque`, a `Delete` / `Rename` /
+    /// `BatchRename` etc. that did not meet the reversibility condition; the decision is
+    /// [`OperationRecord::is_undoable`]). It does not skip over older operations.
     NotReversible,
-    /// 逆操作/再適用の対象がローカル上に不在。当該レコードを破棄して安全失敗する。
+    /// The target of the reverse operation / re-application is missing locally. The record is
+    /// discarded and the step fails safely.
     TargetMissing,
-    /// 実行可。投入する。
+    /// Runnable. It is submitted.
     Ready,
 }
 
-/// 投入前の存在チェックで「成功に必要なローカル対象」とその FS を返す（#561）。
+/// Returns the "local targets needed for success" and their file system for the pre-submission
+/// existence check (#561).
 ///
-/// Undo は逆操作が触る先（Rename=new_path、Create=created、Delete=ごみ箱内 trash_paths、
-/// Copy/Move=生成 dest 群）、Redo は前向き再適用が触る元（Rename=old_path、Create=親/複製元、
-/// Delete=復元済み paths、Copy/Move=src 群）を返す。`Opaque` はチェック対象外（`None`）。
+/// For Undo it returns what the reverse operation touches (Rename=new_path, Create=created,
+/// Delete=trash_paths in the Recycle Bin, Copy/Move=the created dest items); for Redo, what the
+/// forward re-application touches (Rename=old_path, Create=parent/duplicate source, Delete=the
+/// restored paths, Copy/Move=the src items). `Opaque` is outside the check (`None`).
 fn target_paths(
     record: &OperationRecord,
     dir: HistoryDirection,
@@ -4011,7 +4426,8 @@ fn target_paths(
         (OperationRecord::Rename { fs, old_path, .. }, Redo) => Some((fs, vec![old_path.clone()])),
         (OperationRecord::Create { fs, created, .. }, Undo) => Some((fs, vec![created.clone()])),
         (OperationRecord::Create { fs, kind, .. }, Redo) => {
-            // 再生成は「容れ物」が要る: Dir は親ディレクトリ、File/FromTemplate も親。
+            // Re-creation needs the "container": the parent directory for Dir, and the parent for
+            // File/FromTemplate too.
             let needed = match kind {
                 CreateKind::Dir { parent }
                 | CreateKind::File { parent }
@@ -4019,15 +4435,16 @@ fn target_paths(
             };
             Some((fs, needed.into_iter().collect()))
         }
-        // 複製（#1427）: Undo は生成物を消し、Redo は複製元が在ることを要する。
+        // Duplicate (#1427): Undo deletes the created items, and Redo needs the duplicate sources
+        // to exist.
         (OperationRecord::Duplicate { fs, items, .. }, Undo) => {
             Some((fs, items.iter().map(|i| i.created.clone()).collect()))
         }
         (OperationRecord::Duplicate { fs, items, .. }, Redo) => {
             Some((fs, items.iter().map(|i| i.item.source.clone()).collect()))
         }
-        // 一括フォルダー作成（#1365）: Undo は新規に作った根が在ることを要し、Redo は
-        // 作成先の親が在ることを要する。
+        // Batch folder creation (#1365): Undo needs the newly created roots to exist, and Redo
+        // needs the parent of the creation destination to exist.
         (
             OperationRecord::CreateDirs {
                 fs, created_roots, ..
@@ -4035,13 +4452,17 @@ fn target_paths(
             Undo,
         ) => Some((fs, created_roots.clone())),
         (OperationRecord::CreateDirs { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
-        // ファイル一括作成（#2678）: Undo は生成物が在ることを要し、Redo は作成先が在ることを要する。
+        // Batch file creation (#2678): Undo needs the created items to exist, and Redo needs the
+        // creation destination to exist.
         (OperationRecord::CreateFiles { fs, created, .. }, Undo) => Some((fs, created.clone())),
         (OperationRecord::CreateFiles { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
-        // 仮想ごみ箱（#1434）の分は退避先（ローカル）に在ることを要する。期限切れで掃除された
-        // 退避単位はここで不在になり、記録ごと破棄される（ジョブを投げて失敗し続けない）。
-        // 同じ記録のシェルのごみ箱内パスは見ない——部分失敗で先に戻った分が不在になり、まだ
-        // 戻せる退避の分まで記録ごと捨てることになる（シェル側の不在はジョブが失敗で返す）。
+        // The part in the Virtual Trash (#1434) needs to exist at the set-aside destination
+        // (local). A set-aside unit that was cleaned up on expiry is missing here, and the whole
+        // record is discarded (a job is not submitted only to keep failing). The paths in the
+        // shell's Recycle Bin of the same record are not looked at — the part that was already
+        // reverted by a partial failure would be missing, and the whole record would be thrown
+        // away even though the set-aside items that can still be reverted remain (a missing item
+        // on the shell side is returned by the job as a failure).
         (
             OperationRecord::Delete {
                 virtual_trash: Some(v),
@@ -4060,18 +4481,20 @@ fn target_paths(
         (OperationRecord::Copy { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
         (OperationRecord::Move { dest_fs, items, .. }, Undo) => Some((dest_fs, dests(items))),
         (OperationRecord::Move { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
-        // Shortcut: Undo は生成した .lnk（dest）を削除、Redo はリンク先（src）が要る。
+        // Shortcut: Undo deletes the created .lnk (dest), and Redo needs the link target (src).
         (OperationRecord::Shortcut { fs, items }, Undo) => Some((fs, dests(items))),
         (OperationRecord::Shortcut { fs, items }, Redo) => Some((fs, srcs(items))),
-        // リンク（#1342）: Redo はリンク先（src）が要る。Undo は事前に確かめない（#2369）——
-        // Undo のジョブが項目ごとに控えと照合し、確かに無いものは片付いた扱いにする。ここで
-        // 1 件の不在を理由に記録ごと捨てると、同じ記録の残りのリンク（巻き戻しで残ったか
-        // 確かめられなかったリンクは実際に消えていることがある）まで取り消せなくなる。
+        // Link (#1342): Redo needs the link target (src). Undo does not check beforehand
+        // (#2369) — the Undo job checks each item against its note, and treats what is surely
+        // missing as settled. If the whole record were thrown away here because of one missing
+        // item, the remaining links of the same record (a link that remained after a rollback, or
+        // one that could not be confirmed, may actually be gone) could no longer be undone.
         (OperationRecord::Link { .. }, Undo) => None,
         (OperationRecord::Link { fs, items, .. }, Redo) => {
             Some((fs, items.iter().map(|i| i.target.clone()).collect()))
         }
-        // 一括リネーム（#935）: Undo は改名後の全パス、Redo は改名前の全パスが揃っている必要がある。
+        // Batch rename (#935): Undo needs all the paths after the rename to be present, and Redo
+        // needs all the paths before the rename.
         (OperationRecord::BatchRename { fs, undo }, Undo) => Some((
             fs,
             undo.entries.iter().map(|e| e.new_path.clone()).collect(),
@@ -4080,57 +4503,68 @@ fn target_paths(
             fs,
             undo.entries.iter().map(|e| e.old_path.clone()).collect(),
         )),
-        // 属性/タイムスタンプ一括変更（#939）: Undo/Redo とも各項目のパスがその場に在ることが条件。
+        // Batch change of attributes / timestamps (#939): for both Undo and Redo, the path of each
+        // item must be present where it is.
         (OperationRecord::SetAttributes { fs, items }, _) => {
             Some((fs, items.iter().map(|i| i.path.clone()).collect()))
         }
         (OperationRecord::UpdateTimestamps { fs, items }, _) => {
             Some((fs, items.iter().map(|i| i.path.clone()).collect()))
         }
-        // 画像の回転（#2016）: Undo/Redo とも回したファイルがその場に在ることが条件。
+        // Image rotation (#2016): for both Undo and Redo, the rotated file must be present where it
+        // is.
         (OperationRecord::RotateImages { fs, items, .. }, _) => Some((fs, items.clone())),
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
 
-/// 逆操作/再適用の投入前に、対象がローカル FS 上に存在するか確認する（#561 堅牢化の中核）。
+/// Before submitting a reverse operation / re-application, checks that the targets exist on the
+/// local file system (the core of the #561 hardening).
 ///
-/// 外部要因で対象が消えている場合、ジョブを投入してもハード失敗し、`apply_completion` の押し戻しで
-/// 同じレコードを無限リトライしてスタックが詰まる。投入前に検出して当該レコードを破棄するための判定。
-/// クラウド FS（ごみ箱能力なし）は `exists()` がネットワーク I/O で UI を塞ぐため確認をスキップし
-/// （`true` を返し）、従来どおりジョブ失敗経路に委ねる。存在確認のみで厳密な同一性確認はしない。
+/// When a target has disappeared for an external reason, submitting the job would still fail hard,
+/// and the push-back of `apply_completion` would retry the same record forever and jam the stack.
+/// This is the decision for detecting that before submission and discarding the record. For a
+/// cloud file system (no Recycle Bin capability), `exists()` would block the UI with network I/O,
+/// so the check is skipped (returns `true`) and left to the usual job-failure route. It only
+/// checks existence and does not check identity strictly.
 ///
-/// 存在確認は [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists)
-/// を使う。`Ok(false)`（確かに無い）だけを対象不在として
-/// レコードを破棄する。`Err`（NAS の瞬断など「分からない」）はレコードを残し、従来どおりジョブ
-/// 失敗経路に委ねる——失敗した Undo/Redo は `apply_completion` がレコードをスタックへ戻すので、
-/// 接続が戻ってから再度 `Z` で取り消せる。`bool` の `exists` で畳むと瞬断の瞬間に履歴が恒久的に
-/// 消えていた（#2140）。
+/// The existence check uses
+/// [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists). Only `Ok(false)`
+/// (surely missing) counts as a missing target and discards the record. `Err` ("unknown", such as
+/// a momentary drop of a NAS) keeps the record and leaves it to the usual job-failure route — a
+/// failed Undo/Redo is put back on the stack by `apply_completion`, so it can be undone with `Z`
+/// again after the connection returns. Folding it with the `bool` `exists` made the history
+/// vanish permanently at the moment of a momentary drop (#2140).
 fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
     let Some((fs, paths)) = target_paths(record, dir) else {
         return true;
     };
-    // ローカル（ごみ箱能力あり）のみ事前確認。クラウドはスキップ。
+    // Pre-check only for local (with Recycle Bin capability). Cloud is skipped.
     if fs.as_shell_actionable().is_none() {
         return true;
     }
     paths.iter().all(|p| !matches!(fs.try_exists(p), Ok(false)))
 }
 
-/// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
+/// Decides the "copy source directory", the revert destination of the Undo of a move, in the
+/// file-system boundary form (#542).
 ///
-/// 選択経路でコピー元の親が異なる:
-/// - **ListView**: 選択項目は現在ディレクトリの子なので、戻し先は現在ディレクトリ自身。
-/// - **TreeView**: 選択ノード自体が move 対象なので、戻し先はその親。ツリー選択時はリストが
-///   ノード自身へナビゲートしており `current_path` がノードと一致しうるため、ノードの
-///   `VirtualPath::parent()` から親を導く（GD の segments も正しく辿れる）。親が取れない
-///   （ルート選択等）場合は現在ディレクトリにフォールバックする。
+/// The parent of the copy source differs by the selection route:
+/// - **ListView**: the selected items are children of the current directory, so the revert
+///   destination is the current directory itself.
+/// - **TreeView**: the selected node itself is the move target, so the revert destination is its
+///   parent. On a tree selection the list has navigated to the node itself and `current_path` may
+///   equal the node, so the parent is derived from the node's `VirtualPath::parent()` (the
+///   segments of GD are followed correctly too). When no parent can be taken (a root selection,
+///   etc.), it falls back to the current directory.
 ///
-/// 戻り値は転送ジョブの**宛先ディレクトリ**として source FS へ渡るので、必ず
-/// [`VirtualPath::fs_boundary_path`] で落とす（#963）。`to_path_buf()` は接続型（SFTP / FTP /
-/// WebDAV / S3）で**正規 URL**、アーカイブで `書庫.zip\内部パス` を返すため、そのまま渡すと
-/// `sftp://user@host/upload` をサーバーパスとして送ることになる（#870 と同じ形。PR #1555 レビュー指摘）。
-/// ローカル・ID ベース（GD は実フォルダー ID）では両者は同値なので挙動は変わらない。
+/// The return value goes to the source file system as the **destination directory** of the
+/// transfer job, so it must always be lowered with [`VirtualPath::fs_boundary_path`] (#963).
+/// `to_path_buf()` returns the **canonical URL** for the connection file systems (SFTP / FTP /
+/// WebDAV / S3) and `archive.zip\internal\path` for an archive, so passing it as is would send
+/// `sftp://user@host/upload` as a server path (the same shape as #870; PR #1555 review finding).
+/// For local and ID-based file systems (GD uses the real folder ID) the two are equal, so the
+/// behavior does not change.
 pub(crate) fn source_parent_dir(
     focused: FocusedPane,
     current_path: &VirtualPath,
@@ -4139,11 +4573,12 @@ pub(crate) fn source_parent_dir(
     source_parent_location(focused, current_path, tree_selected).fs_boundary_path()
 }
 
-/// 出所ディレクトリの**ロケーション**（#1319）。[`source_parent_dir`] はこれを FS 境界形へ
-/// 落としたもの。
+/// The **location** of the source directory (#1319). [`source_parent_dir`] is this lowered to the
+/// file-system boundary form.
 ///
-/// タグの同一性キーは境界パスからは組めない——接続型 FS の境界形は `/home/alice` で、
-/// 正規 URL（`sftp://host/home/alice`）と別物だから。落とす前の値が要るのはそのため。
+/// The identity key of a tag cannot be built from the boundary path — the boundary form of a
+/// connection file system is `/home/alice`, which is different from the canonical URL
+/// (`sftp://host/home/alice`). That is why the value before lowering is needed.
 pub(crate) fn source_parent_location(
     focused: FocusedPane,
     current_path: &VirtualPath,
@@ -4152,21 +4587,23 @@ pub(crate) fn source_parent_location(
     match focused {
         FocusedPane::TreeView => tree_selected
             .and_then(tree_node_parent_location)
-            // セクション疑似ルート（cloud:// 等, #656）が親になるルート級ノードは、
-            // 実 FS ディレクトリを戻し先にできないため現在ディレクトリへフォールバックする。
+            // A root-level node whose parent is a section pseudo root (cloud:// etc., #656) cannot
+            // use a real file-system directory as the revert destination, so it falls back to the
+            // current directory.
             .unwrap_or_else(|| current_path.clone()),
         FocusedPane::ListView => current_path.clone(),
     }
 }
 
-/// ツリーのノードの**親フォルダーのロケーション**（#542 / #2086）。
+/// The **location of the parent folder** of a tree node (#542 / #2086).
 ///
-/// セクション疑似ルート（`drives://` / `cloud://` 等, #656）が親になるルート級ノードは、
-/// 実 FS のディレクトリを親にできないので `None`。
+/// A root-level node whose parent is a section pseudo root (`drives://` / `cloud://` etc., #656)
+/// cannot have a real file-system directory as its parent, so it is `None`.
 pub(crate) fn tree_node_parent_location(node: &VirtualPath) -> Option<VirtualPath> {
     node.parent().filter(|p| {
-        // サーバーだけの UNC（`\\server`）とシェルの「ネットワーク」ノードも実フォルダーでは
-        // ないので戻し先にしない（UNC 共有ルートの親がサーバーになった, #1489）。
+        // A server-only UNC (`\\server`) and the shell's "Network" node are not real folders
+        // either, so they are not used as the revert destination (the parent of a UNC share root
+        // became the server, #1489).
         !matches!(p, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
             && !matches!(p, VirtualPath::Physical(pb)
                 if pb.to_string_lossy().contains("://")
@@ -4174,17 +4611,21 @@ pub(crate) fn tree_node_parent_location(node: &VirtualPath) -> Option<VirtualPat
     })
 }
 
-/// 転送の項目列を、記録した配置ごと組み直す（#1645 / #1479 / #2030）。`paths` を引ける形で
-/// `placements` を渡すこと（前向きなら出所パス、戻し転送なら宛先パス）。
+/// Rebuilds the item list of a transfer, including the recorded placement (#1645 / #1479 / #2030).
+/// Pass `placements` in a form that `paths` can look up (the source paths for the forward
+/// direction, the destination paths for a return transfer).
 ///
-/// **配置まで復元する。** `dest_dir` だけを渡すと階層再現の Redo が平坦化し、集中複写の Redo は
-/// 元の名前へ戻る。どちらも別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐ
-/// はずのものが Redo でだけ起きる。戻し転送（#2030）でも同じで、配置を載せないと階層に散って
-/// いた n 件が 1 か所へ畳んだ名前で吐き出される。記録に無いパス（従来の転送）は空のまま
-/// ＝宛先直下・そのパスの名前。
+/// **It restores the placement too.** Passing only `dest_dir` would flatten the Redo of a
+/// hierarchy-preserving copy, and the Redo of a flatten copy would go back to the original name.
+/// Either way, same-named files from different folders collide in one destination — what this
+/// feature is meant to prevent would happen only in Redo. The same holds for a return transfer
+/// (#2030): without the placement, n items that were scattered over the hierarchy are spilled
+/// into one place under the folded name. A path not in the record (a conventional transfer) stays
+/// empty = directly under the destination, with the name of that path.
 ///
-/// `names` は `paths` と同順の進捗用の表示名（#2789。[`names_at_src`] / [`names_at_dest`]）。
-/// パスの末尾からは作らない——ID ベース FS では末尾が ID で、進捗に ID が出る。
+/// `names` are the display names for the progress, in the same order as `paths` (#2789;
+/// [`names_at_src`] / [`names_at_dest`]). They are not built from the end of the path — in an
+/// ID-based file system the end is an ID, and the ID would appear in the progress.
 fn placed_sources(
     paths: Vec<PathBuf>,
     names: Vec<String>,
@@ -4205,15 +4646,19 @@ fn placed_sources(
         .collect()
 }
 
-/// 降下集約（#1984）を含む転送の**前向きの配置**（Redo 用）を実績から写す（#2033）。
+/// Maps the **forward placement** (for Redo) of a transfer that includes descent aggregation
+/// (#1984) from the results (#2033).
 ///
-/// 材料は展開時（`expand_descended`）に積まれた [`DescendedPlacement`]。投入時の
-/// [`PendingTransfer::placements`] では引けない——あちらのキーは**展開前のフォルダー**で、
-/// `items` の `src` は**展開後のファイル**なので必ず miss し、畳んだ名前を失って宛先直下へ
-/// 平坦化する（#1645 の「記録・逆操作・再適用の 3 つを数える」）。
+/// The material is the [`DescendedPlacement`] queued at expansion time (`expand_descended`). It
+/// cannot be looked up with [`PendingTransfer::placements`] at submission time — the keys there
+/// are the **folders before expansion** while the `src` of `items` is the **file after
+/// expansion**, so it always misses, loses the folded name, and flattens to directly under the
+/// destination (#1645, "count the three: the record, the reverse operation and the
+/// re-application").
 ///
-/// **実績に無い項目が 1 件でもあれば `None`。** ジョブが運んだのに配置を持ち帰らなかった
-/// （＝この経路を通っていない）ということなので、導けたことにしない。
+/// **`None` if even one item is not in the results.** It means the job carried the item but did
+/// not bring back a placement (= it did not go through this route), so it is not treated as
+/// derived.
 fn descended_forward(
     items: &[(PathBuf, PathBuf)],
     placements: &HashMap<PathBuf, DescendedPlacement>,
@@ -4233,29 +4678,32 @@ fn descended_forward(
     Some(forward)
 }
 
-/// 降下集約（#1984）を含む move の**戻し先の配置**を実績から写す（#2030 / #2033）。
-/// キーは宛先パスで、値は `src_parent` から元の親までのセグメント列と元の名前。
+/// Maps the **placement of the revert destination** of a move that includes descent aggregation
+/// (#1984) from the results (#2030 / #2033). The key is the destination path, and the value is
+/// the segment sequence from `src_parent` to the original parent plus the original name.
 ///
-/// # 綴りを割って導かない
+/// # Do not derive it by splitting the spelling
 ///
-/// #2030 はここを実績パスの `strip_prefix` で導いていたが、それが成立するのは**境界パスの
-/// セグメントが復号済みの実名である FS だけ**だった。倒れ方が 2 通りあり、どちらも
-/// `None`（＝非可逆）へ倒すしかなかった:
+/// #2030 derived this with `strip_prefix` on the result paths, but that holds **only for file
+/// systems whose boundary-path segments are decoded real names**. It failed in two ways, and both
+/// had no choice but to fall to `None` (= irreversible):
 ///
-/// - **フラット id のクラウド**（`gdrive://{id}` / `box://{id}`）… 境界形が末尾の id 単体なので
-///   親子に包含関係が無く、`strip_prefix` が必ず外れる。
-/// - **https:// URL のクラウド**（SharePoint / OneDrive / Dropbox）… 割れはするが、割れた
-///   セグメントが**パーセントエンコード済みで実名ではない**（`Photo Album` は `Photo%20Album`）。
-///   これを実名として `ensure_dest_subdir` へ渡すと Graph は**その綴りのフォルダーを作って
-///   成功を返す**——「戻せない」より悪い「別の場所へ戻して成功を名乗る」になる。
+/// - **Flat-id clouds** (`gdrive://{id}` / `box://{id}`) ... the boundary form is the trailing id
+///   alone, so parent and child have no containment relation, and `strip_prefix` always misses.
+/// - **https:// URL clouds** (SharePoint / OneDrive / Dropbox) ... it does split, but the split
+///   segments are **percent-encoded and not real names** (`Photo Album` is `Photo%20Album`).
+///   Passing that to `ensure_dest_subdir` as a real name makes Graph **create a folder with that
+///   spelling and return success** — worse than "cannot be reverted": "reverted to a different
+///   place while claiming success".
 ///
-/// **綴りを割るのをやめ、実名を実績として運ぶ形にした**（#2033）。展開時に FS が返した名前を
-/// [`DescendedPlacement::origin`] がそのまま持っているので、境界パスの綴りを一度も読まない
-/// ——上の 2 つはどちらも同じ経路で扱える。
+/// **We stopped splitting the spelling and made it carry the real name as a result** (#2033).
+/// [`DescendedPlacement::origin`] holds the name the file system returned at expansion time as
+/// is, so the spelling of the boundary path is never read — both cases above are handled by the
+/// same route.
 ///
-/// 導けない項目（[`DescendedPlacement::origin`] が `None`）が 1 件でもあれば `None`。半端に
-/// 導いた場所へ戻すのは、戻さないより悪い。判断の材料と理由は
-/// `job_manager::flatten_descend::origin_of` に 1 か所だけ置いてある。
+/// `None` if even one item cannot be derived ([`DescendedPlacement::origin`] is `None`). Reverting
+/// to a half-derived place is worse than not reverting. The material and reasons for the decision
+/// are kept in exactly one place, `job_manager::flatten_descend::origin_of`.
 fn descended_backward(
     items: &[(PathBuf, PathBuf)],
     placements: &HashMap<PathBuf, DescendedPlacement>,
@@ -4275,16 +4723,19 @@ fn descended_backward(
     Some(backward)
 }
 
-/// copy の記録が持つ**前向きの配置**を決める（#2033）。
+/// Decides the **forward placement** that the record of a copy holds (#2033).
 ///
-/// 降下集約（#1984）を含む copy でも Redo は配置を要る——投入時の
-/// [`PendingTransfer::placements`] のキーは**展開前のフォルダー**なので、展開後のファイルでは
-/// 引けずに Redo だけが宛先直下へ元の名前で落ちる（別フォルダーの同名ファイルが 1 つの宛先で
-/// 衝突する＝この機能が防ぐはずのもの）。move 側は #2030 が直したが、copy 側はそのままだった。
+/// Even a copy that includes descent aggregation (#1984) needs the placement in Redo — the keys
+/// of [`PendingTransfer::placements`] at submission time are the **folders before expansion**, so
+/// they cannot be looked up with the files after expansion, and only Redo lands directly under the
+/// destination with the original name (same-named files from different folders collide in one
+/// destination = what this feature is meant to prevent). #2030 fixed the move side, but the copy
+/// side was left as it was.
 ///
-/// **導けなくても記録は落とさない**（move との違い）。copy の Undo は生成物をごみ箱送りする
-/// だけで戻し先を要さないので、失われるのは Redo の配置だけ——そこで `Opaque` へ倒すと、
-/// 取り消せるはずのコピーまで履歴から消える。
+/// **The record is not dropped even if it cannot be derived** (the difference from a move). The
+/// Undo of a copy only sends the created items to the Recycle Bin and does not need a revert
+/// destination, so only the placement of Redo is lost — and falling to `Opaque` there would erase
+/// from the history even a copy that could have been undone.
 fn copy_placements(
     descended: bool,
     forward: ItemPlacements,
@@ -4297,12 +4748,15 @@ fn copy_placements(
     descended_forward(items, placements).unwrap_or(forward)
 }
 
-/// move の記録が持つ 2 つの配置（前向き / 戻し先）を決める（#2030 / #2033）。**どちらか片方でも
-/// 導けなければ `None`** で、呼び出し側はそれを非可逆へ倒す。
+/// Decides the two placements (forward / revert destination) that the record of a move holds
+/// (#2030 / #2033). **`None` if either one cannot be derived**, and the caller falls to
+/// irreversible.
 ///
-/// 降下集約（#1984）を含まない転送は投入時の値をそのまま通し、戻し先は空＝従来の戻し方
-/// （`src_parent` の直下へ宛先で名乗っていた名前のまま）。**そこへ導出を課してはいけない**
-/// ——パスの包含関係を持たないフラット id のクラウドでは普通の move まで非可逆へ落ちる。
+/// A transfer that does not include descent aggregation (#1984) passes the value at submission
+/// time as is, and the revert destination is empty = the conventional way of reverting (directly
+/// under `src_parent`, with the name used at the destination). **Do not impose the derivation
+/// there** — in a flat-id cloud, which has no path containment relation, even an ordinary move
+/// would fall to irreversible.
 fn transfer_placements(
     descended: bool,
     forward: ItemPlacements,
@@ -4318,10 +4772,11 @@ fn transfer_placements(
     ))
 }
 
-/// 記録の項目ごとの出所での表示名を決める（#2789）。降下集約（#1984）で展開された項目は投入時の
-/// 名前（キーが展開前のフォルダー）では引けないので、展開時に FS が返した実名
-/// （[`DescendOrigin::name`](crate::domain::file_system::DescendOrigin::name)）を先に見る。
-/// どちらも無い項目は載せない（表示はパスの末尾へ落ちる）。
+/// Decides the display name at the source for each item of the record (#2789). An item expanded
+/// by descent aggregation (#1984) cannot be looked up with the name at submission time (whose key
+/// is the folder before expansion), so the real name the file system returned at expansion time
+/// ([`DescendOrigin::name`](crate::domain::file_system::DescendOrigin::name)) is looked at first.
+/// An item with neither is not included (the display falls back to the end of the path).
 fn record_src_names(
     items: &[(PathBuf, PathBuf)],
     submitted: &HashMap<PathBuf, String>,
@@ -4340,8 +4795,8 @@ fn record_src_names(
         .collect()
 }
 
-/// 移動の後始末（#2029）が消した出所フォルダーを、記録の [`RemovedDir`] へ写す（#2784）。
-/// `rel_dir` は `src_parent` からの階層 `[top_name] + sub_dirs`。
+/// Maps the source folders removed by the cleanup of a move (#2029) to the [`RemovedDir`] of the
+/// record (#2784). `rel_dir` is the hierarchy from `src_parent`, `[top_name] + sub_dirs`.
 fn removed_dirs_of(sources: &[crate::application::job_manager::RemovedSource]) -> Vec<RemovedDir> {
     sources
         .iter()
@@ -4354,12 +4809,15 @@ fn removed_dirs_of(sources: &[crate::application::job_manager::RemovedSource]) -
         .collect()
 }
 
-/// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
+/// Finalizes the Copy/Move record from the `PendingTransfer` and the `TransferUndoInfo` at
+/// completion (#560).
 ///
-/// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
-/// #560）と FS 跨ぎ（戻し転送で取り消し, #542）の双方が可逆で、戻し先には投入時に捕捉した
-/// `src_dir` を使う。copy は宛先が生成物を戻せるごみ箱へ送れる FS（[`restores_deleted_items`]）
-/// なら出所の FS を問わず可逆（#2781）。WindowState を介さない純粋ロジック。
+/// When the reversibility condition is not met, it returns a record-only `Opaque`. A move is
+/// reversible both within the same file system (with Recycle Bin capability, #560) and across file
+/// systems (undone with a return transfer, #542), and the revert destination uses the `src_dir`
+/// captured at submission time. A copy is reversible regardless of the source file system as long
+/// as the destination file system can send the created items to a Recycle Bin that can restore
+/// them ([`restores_deleted_items`], #2781). Pure logic that does not go through WindowState.
 fn build_transfer_record(
     pt: PendingTransfer,
     undo_info: Option<TransferUndoInfo>,
@@ -4375,45 +4833,57 @@ fn build_transfer_record(
     let Some(info) = undo_info else {
         return opaque;
     };
-    // 完全コピー＆上書きゼロ（clean）かつ宛先が判明していること。上書き・部分失敗・捕捉漏れ等は
-    // 記録のみ（上書きは OS 任せで旧内容を失い Undo 復元できないため非可逆, #576）。
+    // The copy must be complete with zero overwrites (clean) and the destination must be known.
+    // Overwrites, partial failures, missed captures and the like are record-only (an overwrite is
+    // left to the OS and loses the old content, which Undo cannot restore, so it is irreversible,
+    // #576).
     if !info.clean || info.items.is_empty() {
         return opaque;
     }
 
     let items = info.items;
-    // 後始末で消えた出所フォルダー（#2784）。移動でしか埋まらない。
+    // The source folders removed by the cleanup (#2784). Filled only by a move.
     let removed_dirs = removed_dirs_of(&info.removed_sources);
-    // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
+    // The access rights before the adjustment (#1583). Filled only by a move, and empty when the
+    // setting is at its default.
     let acl_snapshots = info.acl_snapshots;
-    // 配下の着地（#2781）。コピーの Redo が MEGA の配下のタグを付け替える材料。
+    // The landings of the descendants (#2781). The material by which the Redo of a copy re-points
+    // the tags under MEGA.
     let descendant_landings = info.descendant_items;
-    // 降下集約（#1984）で展開された項目ごとの配置（#2033）。降下を含まない転送では空。
+    // The placement of each item expanded by descent aggregation (#1984) (#2033). Empty for a
+    // transfer that does not include descent.
     let descended_placements = info.descended_placements;
-    // 出所での表示名（#2789）。Undo / Redo の進捗と取り消し履歴の対象に出す。
+    // The display name at the source (#2789). Shown in the progress of Undo / Redo and as the
+    // target in the Undo history.
     let src_names = record_src_names(&items, &pt.src_names, &descended_placements);
-    // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
+    // A transfer whose sources span several file systems (synthetic listing, #1644) has no
+    // determinate source file system for the reverse operation, so it is irreversible.
     let Some(src_fs) = pt.src_fs else {
         return opaque;
     };
     let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
-        // 出所が残った move（変換して書き出した項目を含む #1874）は、成功で返っても「宛先はできたが
-        // 出所も残る」中間状態。dest を出所へ戻す Undo が現存する出所と衝突するため非可逆にする
-        // （#2543）。失敗経路（`build_partial_transfer_record`）と同じ規則——`clean` は変換で落ちない
-        // ので、ここで見ないと可逆 Move が積まれ、Undo が `.docx` をまだ在る Google ドキュメントの
-        // 隣へ戻そうとする。
+        // A move whose source remained (including an item written out after conversion, #1874) is
+        // in the intermediate state "the destination was created but the source remains" even if it
+        // returns success. The Undo that moves dest back to the source would collide with the
+        // existing source, so it is made irreversible (#2543). The same rule as the failure route
+        // (`build_partial_transfer_record`) — `clean` does not drop on conversion, so without
+        // looking here a reversible Move would be queued, and Undo would try to return the `.docx`
+        // next to the Google document that is still there.
         if info.move_source_retained {
             return opaque;
         }
-        // 同一 FS（#560）はごみ箱能力（ローカル）を要件とする。FS跨ぎ（#542）は逆 move が
-        // 「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路（`request_move_items` が自動選択）を
-        // 通り、ごみ箱能力に依存せず双方向（local⇔cloud）で安全に取り消せるため許可する。
-        // 別アカウント間も `is_same_filesystem == false` で同経路を通る。
+        // The same file system (#560) requires Recycle Bin capability (local). Across file
+        // systems (#542), the reverse move goes through the cross_fs route "return transfer, then
+        // delete only the items that could be returned" (`request_move_items` selects it
+        // automatically), and can be undone safely in both directions (local<->cloud) without
+        // depending on Recycle Bin capability, so it is allowed. Between different accounts it also
+        // goes through the same route with `is_same_filesystem == false`.
         if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
             return opaque;
         }
-        // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは非可逆。
+        // Irreversible when the revert destination is not uniquely determined (an external move
+        // from multiple parents, #588).
         let Some(src_parent) = pt.src_dir else {
             return opaque;
         };
@@ -4427,8 +4897,9 @@ fn build_transfer_record(
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダーを
-            // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
+            // The revert destination is the real directory captured at submission time. It points
+            // at the parent folder correctly even in an ID-based file system (GD), so the Undo in
+            // the cloud->local direction can restore to the original place too (#542).
             src_parent,
             placements,
             undo_placements,
@@ -4438,13 +4909,15 @@ fn build_transfer_record(
             removed_dirs,
         }
     } else {
-        // copy の Undo は生成した dest を宛先 FS のごみ箱へ送るだけで、出所を要さない（#2781）。
-        // 要件は宛先の削除がごみ箱送りであること——シェルのごみ箱（ローカル）か、戻せるサーバー
-        // 側ごみ箱（Google Drive・OneDrive 個人用・業務用・SharePoint（#2750）・Box・Dropbox・MEGA）。
-        // 削除が恒久になる宛先
-        // （SFTP / FTP / WebDAV / S3 / WPD）は非可逆のまま。`supports_permanent_delete` では
-        // 判定しない——既定の `false` は「保証できない」で、恒久削除の WPD も `false` を返す。
-        // 仮想ごみ箱（#1434）も使わない（`request_delete_items` が Undo の削除を退避しない理由）。
+        // The Undo of a copy only sends the created dest to the Recycle Bin of the destination file
+        // system, and does not need the source (#2781). The requirement is that deletion at the
+        // destination is a move to a Recycle Bin — the shell's Recycle Bin (local), or a
+        // server-side bin that can restore (Google Drive, OneDrive personal / business,
+        // SharePoint (#2750), Box, Dropbox, MEGA). A destination where deletion is permanent
+        // (SFTP / FTP / WebDAV / S3 / WPD) stays irreversible. It is not decided by
+        // `supports_permanent_delete` — the default `false` means "cannot be guaranteed", and WPD,
+        // whose deletion is permanent, also returns `false`. The Virtual Trash (#1434) is not used
+        // either (the reason `request_delete_items` does not set aside the deletion of Undo).
         if !restores_deleted_items(&pt.dest_fs) {
             return opaque;
         }
@@ -4462,17 +4935,19 @@ fn build_transfer_record(
     }
 }
 
-/// 途中失敗した copy/move（#544）の「完了済みの可逆な部分集合」から手動 Undo 用の
-/// Copy/Move レコードを組む。`build_transfer_record` と異なり `clean` を要求しない（失敗時は
-/// 常に非 clean だが、`info.items` は完全コピー済みのトップレベル項目のみを含むため）。
-/// 無人モードの降下は実績に降りた子を載せるが、それは `overwrote` が立つ（#2528）ので下の
-/// 抑止で落ちる。
+/// Builds the Copy/Move record for a manual Undo from the "completed reversible subset" of a
+/// copy/move that failed midway (#544). Unlike `build_transfer_record`, it does not require
+/// `clean` (a failure is always non-clean, but `info.items` contains only top-level items that
+/// were copied completely). The descent of unattended mode puts the children it descended into in
+/// the results, but that raises `overwrote` (#2528), so it drops at the suppression below.
 ///
-/// Explorer 準拠で部分結果は保持し、取り消したいユーザーが `Z`（Undo）で消せるようにするのが目的。
-/// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
-/// Phase 2）。可逆条件（copy=宛先の削除がごみ箱送り／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
-/// 可）を満たさない、または完了済み項目が無いときは `None`（記録せず古い Undo を塞がない）。
-/// WindowState を介さない純粋ロジック。
+/// The purpose is to keep the partial results, following Explorer, so that a user who wants to
+/// undo them can remove them with `Z` (Undo). For safety, an operation that involved an overwrite
+/// (`overwrote`) is excluded (restoring the old file lost to an overwrite is Phase 2). When the
+/// reversibility condition is not met (copy = deletion at the destination goes to a Recycle Bin /
+/// move = Recycle Bin capability for the same file system, a return transfer is OK across file
+/// systems), or there are no completed items, it is `None` (nothing is recorded, so an older Undo
+/// is not blocked). Pure logic that does not go through WindowState.
 fn build_partial_transfer_record(
     pt: PendingTransfer,
     undo_info: Option<TransferUndoInfo>,
@@ -4482,35 +4957,46 @@ fn build_partial_transfer_record(
         return None;
     }
     let items = info.items;
-    // 後始末で消えた出所フォルダー（#2784）。規約は `build_transfer_record` と同じ。
+    // The source folders removed by the cleanup (#2784). The convention is the same as
+    // `build_transfer_record`.
     let removed_dirs = removed_dirs_of(&info.removed_sources);
-    // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
-    // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
+    // Even for a transfer that failed midway, **the access rights rewritten up to that point** are
+    // brought back (#1583). Dropping them would leave the partial Undo with "the move was
+    // reverted but the permissions are still adjusted".
     let acl_snapshots = info.acl_snapshots;
-    // 配下の着地（#2781）。規約は `build_transfer_record` と同じ。
+    // The landings of the descendants (#2781). The convention is the same as
+    // `build_transfer_record`.
     let descendant_landings = info.descendant_items;
-    // 降下集約（#1984）で展開された項目ごとの配置（#2033）。規約は `build_transfer_record` と同じ。
+    // The placement of each item expanded by descent aggregation (#1984) (#2033). The convention
+    // is the same as `build_transfer_record`.
     let descended_placements = info.descended_placements;
-    // 出所での表示名（#2789）。規約は `build_transfer_record` と同じ。
+    // The display name at the source (#2789). The convention is the same as
+    // `build_transfer_record`.
     let src_names = record_src_names(&items, &pt.src_names, &descended_placements);
-    // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
+    // A transfer whose sources span several file systems (synthetic listing, #1644) has no
+    // determinate source file system for the reverse operation, so it is not recorded.
     let src_fs = pt.src_fs?;
     let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
-        // 出所削除に失敗した move は「コピー済みだが出所も残る」中間状態。dest を出所へ戻す
-        // Undo が現存する出所と衝突するため記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
+        // A move whose source deletion failed is in the intermediate state "copied but the source
+        // remains". The Undo that moves dest back to the source would collide with the existing
+        // source, so it is not recorded (#544 Phase 2; the intermediate state is not left alone
+        // but stopped safely).
         if info.move_source_retained {
             return None;
         }
-        // 同一 FS の戻し move はごみ箱能力を要さないが、`build_transfer_record` と整合させ
-        // 同一 FS かつごみ箱能力なし（クラウド同士）は対象外にする。FS 跨ぎは #542 経路で可。
+        // A reverse move within the same file system does not need Recycle Bin capability, but to
+        // stay consistent with `build_transfer_record`, the same file system without Recycle Bin
+        // capability (cloud to cloud) is excluded. Across file systems it is OK via the #542 route.
         if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
             return None;
         }
-        // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは記録しない。
+        // Not recorded when the revert destination is not uniquely determined (an external move
+        // from multiple parents, #588).
         let src_parent = pt.src_dir?;
-        // 降下集約（#1984）の扱いは `build_transfer_record` と同じ規則で（#2030 / #2033）。
-        // 部分実行でも項目ごとの戻し先は要り、導けなければ記録しない。
+        // Descent aggregation (#1984) is handled by the same rule as `build_transfer_record`
+        // (#2030 / #2033). Even for a partial run the revert destination of each item is needed,
+        // and it is not recorded if it cannot be derived.
         let (placements, undo_placements) =
             transfer_placements(pt.descended, pt.placements, &items, &descended_placements)?;
         Some(OperationRecord::Move {
@@ -4527,7 +5013,8 @@ fn build_partial_transfer_record(
             removed_dirs,
         })
     } else {
-        // copy の可逆条件は `build_transfer_record` と同じ（宛先の削除がごみ箱送り, #2781）。
+        // The reversibility condition of a copy is the same as `build_transfer_record` (deletion at
+        // the destination is a move to a Recycle Bin, #2781).
         if !restores_deleted_items(&pt.dest_fs) {
             return None;
         }
@@ -4545,39 +5032,48 @@ fn build_partial_transfer_record(
     }
 }
 
-/// 履歴の 1 段。操作そのものと、**その操作が実際に動かしたタグの付与**（#1319）。
+/// One step of the history. The operation itself, and **the tag assignments that the operation
+/// actually moved** (#1319).
 ///
-/// タグの変更を記録に載せるのは、Undo / Redo の投入経路（[`UndoController::submit_reverse`] /
-/// [`submit_forward`](UndoController::submit_forward)）が前向きの合流点
-/// （`FileOperationController::submit_transfer` など）を**通らない**から。そこで逆向きの
-/// キー導出をもう一度書くと、経路の数だけ取りこぼしが再発する。動かした対をそのまま覚えて
-/// おけば、逆適用は [`TagKeyChange::revert`] を当てるだけで済む（FS の形の知識が要らない）。
+/// Tag changes are put on the record because the submission routes of Undo / Redo
+/// ([`UndoController::submit_reverse`] / [`submit_forward`](UndoController::submit_forward)) do
+/// **not** go through the forward merge point (`FileOperationController::submit_transfer` etc.).
+/// Writing the reverse key derivation there once more would bring back misses as many times as
+/// there are routes. If the moved pairs are remembered as they are, the reverse application only
+/// has to apply [`TagKeyChange::revert`] (no knowledge of the shape of the file system is needed).
 #[derive(Clone)]
 pub struct HistoryEntry {
     pub record: OperationRecord,
-    /// この操作が付け替え／複写／消去したタグの付与。追従の対象が無ければ空。
+    /// The tag assignments that this operation re-pointed / copied / erased. Empty when there is
+    /// nothing to follow.
     pub tag_changes: Vec<TagKeyChange>,
-    /// `BatchRename` の `undo.entries`（#2358）・`Move` / `Copy` の `items`（#2496 / #2495）と 1 対 1・同順で、
-    /// 各項目が `tag_changes` のうち何件を占めるか（連続区間。合計は `tag_changes.len()`）。
-    /// それ以外の記録・不明のときは `None`。キー名の照合では、配下だけタグ付きの項目（頂点の変更が無い）や検索結果の
-    /// 同名を区別できないので、前向きに記録する時点で項目ごとの件数を残す。
+    /// One-to-one and in the same order as `undo.entries` of `BatchRename` (#2358) and `items` of
+    /// `Move` / `Copy` (#2496 / #2495): how many of `tag_changes` each item occupies (contiguous
+    /// spans; the total is `tag_changes.len()`). `None` for any other record, or when unknown.
+    /// Matching by key name cannot tell apart an item whose only tags are underneath (no change at
+    /// the top) or same-named items in search results, so the count per item is left at the time
+    /// of the forward recording.
     pub tag_spans: Option<Vec<usize>>,
-    /// 履歴の中での同一性と記録時刻（#1463）。値を振るのは `undo_stack` へ**新しく**積む
-    /// [`UndoState::push_undo`] だけで、記録を組み立てる側は控えを運ぶだけ（取り消しに
-    /// 失敗して戻る記録・部分失敗の残りは元の値のまま [`UndoState::reinsert_undo`] で戻る）。
+    /// The identity within the history and the recording time (#1463). The only thing that assigns
+    /// the values is [`UndoState::push_undo`], which **newly** pushes onto `undo_stack`; the side
+    /// that builds the record only carries the note (a record that goes back after a failed Undo,
+    /// and the remainder of a partial failure, return with their original values via
+    /// [`UndoState::reinsert_undo`]).
     pub meta: EntryMeta,
 }
 
-/// 履歴の 1 段の同一性と記録時刻（#1463）。
+/// The identity and recording time of one step of the history (#1463).
 ///
-/// `id` は `undo_stack` へ新しく積むたびに単調に増える。**`undo_stack` は常に `id` の昇順**
-/// ——任意選択 Undo で途中の段を抜き出しても、失敗して戻る段は `id` で元の位置へ差し戻す。
-/// 既定値（`id == 0`・時刻なし）は「まだ積まれていない」記録の印で、テストが直に積んだ段も
-/// これになる。
+/// `id` increases monotonically each time a step is newly pushed onto `undo_stack`. **`undo_stack`
+/// is always in ascending `id` order** — even if a step in the middle is pulled out by a selective
+/// Undo, a step that fails and goes back is put back at its original position by `id`. The default
+/// (`id == 0`, no time) is the mark of a record that "has not been pushed yet", and a step that a
+/// test pushes directly has it too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EntryMeta {
     pub id: u64,
-    /// `undo_stack` へ積んだ時刻（操作が完了した時刻。Redo なら再適用が完了した時刻）。
+    /// The time it was pushed onto `undo_stack` (the time the operation completed; for Redo, the
+    /// time the re-application completed).
     pub recorded_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
@@ -4593,79 +5089,99 @@ impl From<OperationRecord> for HistoryEntry {
 }
 
 impl HistoryEntry {
-    /// この段が現在 Undo 可能か。判断材料は操作そのものだけで、タグの実績は関係しない
-    /// （タグの付け替えは可逆性を増やしも減らしもしない）。
+    /// Whether this step can be undone now. The only material for the decision is the operation
+    /// itself, and the tag results are irrelevant (re-pointing tags neither adds nor removes
+    /// reversibility).
     pub fn is_undoable(&self) -> bool {
         self.record.is_undoable()
     }
 }
 
-/// 投入済みジョブ（`JobId`）が Undo/Redo 履歴のどの遷移に属するかを示す。
-/// 完了通知受信時にこの文脈を見てスタック間でレコードを移動する。
+/// Shows which transition of the Undo/Redo history a submitted job (`JobId`) belongs to. When the
+/// completion notification is received, this context is consulted to move the record between the
+/// stacks.
 pub enum JobHistoryContext {
-    /// 通常の前向き操作。成功で `undo_stack` に push し、`redo_stack` をクリアする。
+    /// An ordinary forward operation. On success it is pushed onto `undo_stack` and `redo_stack`
+    /// is cleared.
     Forward(OperationRecord),
-    /// copy/move の前向き操作（#560）。成功時に完了通知の実宛先（`TransferUndoInfo`）と
-    /// 突き合わせて Copy/Move か Opaque を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    /// A forward copy/move operation (#560). On success it is matched against the actual
+    /// destination of the completion notification (`TransferUndoInfo`) to determine Copy/Move or
+    /// Opaque, pushed onto `undo_stack`, and `redo_stack` is cleared.
     ForwardTransfer(PendingTransfer),
-    /// delete の前向き操作（#563）。成功時に完了通知のごみ箱内パス（`TransferUndoInfo`）と
-    /// 突き合わせて可逆/非可逆の Delete を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    /// A forward delete operation (#563). On success it is matched against the paths in the
+    /// Recycle Bin of the completion notification (`TransferUndoInfo`) to determine a reversible /
+    /// irreversible Delete, pushed onto `undo_stack`, and `redo_stack` is cleared.
     ForwardDelete(PendingDelete),
-    /// 新規ファイル作成の前向き操作（#1079）。成功時に完了通知の生成パス（`TransferUndoInfo`）と
-    /// 突き合わせて `Create` を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    /// A forward new-file-creation operation (#1079). On success it is matched against the created
+    /// paths of the completion notification (`TransferUndoInfo`) to determine `Create`, pushed onto
+    /// `undo_stack`, and `redo_stack` is cleared.
     ForwardCreateFile(PendingCreateFile),
-    /// 複製の前向き操作（#1427）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
-    /// 突き合わせ、実際に作れた分だけの `Duplicate` を `undo_stack` へ push する。複数選択では
-    /// 1 件ずつ独立に成否が決まるので、部分失敗でも作れた分を 1 バッチとして取り消せるように
-    /// するため（一括リネームと同じ扱い）。
+    /// A forward duplicate operation (#1427). **Regardless of success or failure** it is matched
+    /// against the results of the completion notification (`TransferUndoInfo`), and a `Duplicate`
+    /// with only the items actually created is pushed onto `undo_stack`. With multiple selection,
+    /// success is decided for each item independently, so this lets the created items be undone as
+    /// one batch even after a partial failure (the same treatment as batch rename).
     ForwardDuplicate(PendingDuplicate),
-    /// 一括フォルダー作成の前向き操作（#1365）。**成否に関わらず**完了通知の実績
-    /// （`TransferUndoInfo.items` = 新規に作った根）があれば `CreateDirs` を `undo_stack` へ
-    /// push する。部分失敗・キャンセルでも作れた分を 1 バッチとして取り消せるようにするため。
+    /// A forward batch-folder-creation operation (#1365). **Regardless of success or failure**, if
+    /// the results of the completion notification (`TransferUndoInfo.items` = the newly created
+    /// roots) exist, a `CreateDirs` is pushed onto `undo_stack`. This lets the created items be
+    /// undone as one batch even after a partial failure or a cancel.
     ForwardCreateDirs(PendingCreateDirs),
-    /// ファイル一括作成の前向き操作（#2678）。**成否に関わらず**完了通知の実績（作ったファイル）が
-    /// あれば `CreateFiles` を `undo_stack` へ push する（一括フォルダー作成と同じ理由）。
+    /// A forward batch-file-creation operation (#2678). **Regardless of success or failure**, if
+    /// the results of the completion notification (the created files) exist, a `CreateFiles` is
+    /// pushed onto `undo_stack` (the same reason as batch folder creation).
     ForwardCreateFiles(PendingCreateFiles),
-    /// リンク作成の前向き操作（#1342）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
-    /// 突き合わせ、作れた分だけの `Link` を `undo_stack` へ push する。上書きして作った分は
-    /// `Link` から外して名前だけ持ち（`overwritten`）、残りが無ければ `Opaque` を積む（#2380）。
+    /// A forward link-creation operation (#1342). **Regardless of success or failure** it is
+    /// matched against the results of the completion notification (`TransferUndoInfo`), and a
+    /// `Link` with only the links created is pushed onto `undo_stack`. The links created by
+    /// overwriting are taken out of the `Link` and only their names are held (`overwritten`), and
+    /// if nothing remains an `Opaque` is pushed (#2380).
     ForwardLink(PendingLink),
-    /// 一括リネームの前向き操作（#935）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
-    /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
-    /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
+    /// A forward batch-rename operation (#935). **Regardless of success or failure** it is matched
+    /// against the results of the completion notification (`TransferUndoInfo`), and a
+    /// `BatchRename` with only the items actually renamed is pushed onto `undo_stack`. This lets
+    /// the succeeded items be undone as one batch even after a cancel midway or a partial failure.
     ForwardBatchRename(PendingBatchRename),
-    /// 属性/タイムスタンプ一括変更の前向き操作（#939）。**成否に関わらず**完了通知の実績
-    /// （`TransferUndoInfo` = 実際に適用できたパス）と突き合わせ、その subset だけの
-    /// `SetAttributes` / `UpdateTimestamps` を `undo_stack` へ push する。途中キャンセル・
-    /// 部分失敗でも適用済み分を正確に取り消せるようにするため。
+    /// A forward batch change of attributes / timestamps (#939). **Regardless of success or
+    /// failure** it is matched against the results of the completion notification
+    /// (`TransferUndoInfo` = the paths actually applied), and a `SetAttributes` /
+    /// `UpdateTimestamps` with only that subset is pushed onto `undo_stack`. This lets the applied
+    /// part be undone exactly even after a cancel midway or a partial failure.
     ForwardBulkChange(OperationRecord),
-    /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
+    /// The reverse operation of Undo. On success it goes back to `redo_stack`, on failure to
+    /// `undo_stack`.
     Undo(HistoryEntry),
-    /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
+    /// The re-application of Redo. On success it goes back to `undo_stack`, on failure to
+    /// `redo_stack`.
     Redo(HistoryEntry),
 }
 
-/// Undo/Redo の状態。`UIState` が 1 つ保持する。
+/// The state of Undo/Redo. One is held by `UIState`.
 #[derive(Default)]
 pub struct UndoState {
     pub undo_stack: Vec<HistoryEntry>,
     pub redo_stack: Vec<HistoryEntry>,
-    /// 投入中ジョブの履歴文脈。完了通知で参照して解決する。
+    /// The history context of jobs being submitted. Consulted and resolved by the completion
+    /// notification.
     pub pending: HashMap<JobId, JobHistoryContext>,
-    /// 投入中ジョブのタグ追従計画（#1319）。完了通知で**実績と突き合わせて**確定する。
+    /// The tag following plan of jobs being submitted (#1319). Determined by the completion
+    /// notification **matched against the results**.
     ///
-    /// `pending` と別の表にしてあるのは、履歴文脈を持たない投入（恒久削除は `Opaque` として
-    /// 積まれるので `pending` に載らない, #1758）にも追従が要るため。
+    /// It is a separate table from `pending` because a submission that has no history context
+    /// (a permanent deletion is pushed as `Opaque`, so it is not in `pending`, #1758) needs
+    /// following too.
     pub tag_follow: HashMap<JobId, TagFollowPlan>,
-    /// 最後に振った [`EntryMeta::id`]（#1463）。0 は「未採番」の印なので 1 から振る。
+    /// The last [`EntryMeta::id`] assigned (#1463). 0 is the mark of "not numbered", so numbering
+    /// starts from 1.
     last_id: u64,
-    /// 実行中の任意選択 Undo（#1463）。`None` ＝ 走っていない。
+    /// The selective Undo in progress (#1463). `None` = not running.
     pub selective: Option<selective::SelectiveUndo>,
 }
 
 impl UndoState {
-    /// 新しく `undo_stack` の先頭へ積む（前向きの完了・やり直しの完了, #1463）。ここで
-    /// [`EntryMeta`] を振り直すので、`undo_stack` は常に `id` の昇順になる。
+    /// Newly pushes onto the top of `undo_stack` (the completion of a forward operation / the
+    /// completion of a redo, #1463). [`EntryMeta`] is assigned anew here, so `undo_stack` is always
+    /// in ascending `id` order.
     fn push_undo(&mut self, mut entry: HistoryEntry) {
         self.last_id += 1;
         entry.meta = EntryMeta {
@@ -4675,30 +5191,36 @@ impl UndoState {
         self.undo_stack.push(entry);
     }
 
-    /// 取り消しに失敗した段・部分失敗の残りを、**元の `id` の位置へ**差し戻す（#1463）。
+    /// Puts a step whose Undo failed, or the remainder of a partial failure, back **at the position
+    /// of its original `id`** (#1463).
     ///
-    /// 先頭へ積み直す形だと、任意選択 Undo で途中から抜いた段が新しい操作の上に来る。
-    /// そうなると次の `Z` がそれを先に取り消し、依存の判定（新しい操作が同じ項目を変えて
-    /// いないか）も逆向きに読まれる。`Z` で先頭から抜いた段は元々先頭なので、従来どおり
-    /// 先頭へ戻る——ただし取り消しの最中に別の前向き操作が積まれたときは、その下へ戻る
-    /// （完了順でなく操作順を保つ）。
+    /// If it were pushed onto the top again, a step pulled out of the middle by a selective Undo
+    /// would end up above newer operations. Then the next `Z` would undo it first, and the
+    /// dependency decision (whether a newer operation changed the same item) would also be read
+    /// the wrong way round. A step pulled off the top by `Z` was on top originally, so it goes back
+    /// to the top as before — but when another forward operation was pushed while the Undo was in
+    /// progress, it goes back below that one (this keeps the order of operations, not the order of
+    /// completion).
     fn reinsert_undo(&mut self, entry: HistoryEntry) {
         let id = entry.meta.id;
         let at = self.undo_stack.partition_point(|e| e.meta.id <= id);
         self.undo_stack.insert(at, entry);
     }
 
-    /// 完了したジョブの履歴文脈を解決し、成否に応じてスタック間でレコードを移動する。
-    /// 当該ジョブが履歴に関与していれば（pending を消費したら）`true` を返す。無関係なら
-    /// `false`（呼び出し側が非可逆操作の記録判断に使う）。WindowState を介さない純粋ロジック。
+    /// Resolves the history context of a completed job and, depending on success or failure, moves
+    /// the record between the stacks. Returns `true` if the job was involved in the history (if it
+    /// consumed the pending entry). `false` if unrelated (the caller uses it to decide whether to
+    /// record an irreversible operation). Pure logic that does not go through WindowState.
     ///
-    /// `tag_changes` はこの操作が実際に動かしたタグの付与（#1319）。**前向きの記録にだけ**
-    /// 載る——Undo / Redo は積み直すレコードが既に自分の分を持っており、逆適用そのものは
-    /// 呼び出し側（[`UndoController::handle_completion`]）がストアへ当てる。
+    /// `tag_changes` are the tag assignments this operation actually moved (#1319). They are put
+    /// **only on the forward record** — for Undo / Redo the record that is pushed again already
+    /// holds its own part, and the caller ([`UndoController::handle_completion`]) applies the
+    /// reverse application itself to the store.
     ///
-    /// **テスト専用**（#2358）。本番の完了は [`Self::apply_completion_with_tag_spans`] を通す
-    /// ——こちらは一括リネームの項目ごとのタグ件数を渡さないので、本番で呼ぶと `tag_spans` が
-    /// 記録されず、部分失敗した Undo / Redo でタグを項目ごとに分けられなくなる。
+    /// **Test only** (#2358). The production completion goes through
+    /// [`Self::apply_completion_with_tag_spans`] — this one does not pass the per-item tag counts
+    /// of a batch rename, so calling it in production would leave `tag_spans` unrecorded, and a
+    /// partially failed Undo / Redo could no longer separate the tags item by item.
     #[cfg(test)]
     pub fn apply_completion(
         &mut self,
@@ -4710,9 +5232,10 @@ impl UndoState {
         self.apply_completion_with_tag_spans(job_id, success, undo_info, tag_changes, None)
     }
 
-    /// [`apply_completion`](Self::apply_completion) に、項目ごとのタグ変更件数
-    /// （`(実績の左, 件数)`）を足した本体。`BatchRename`（#2358）と `Move` / `Copy`（#2496 /
-    /// #2495）の前向き記録だけが使い、[`HistoryEntry::tag_spans`] へ項目と同順に整列して載せる。
+    /// The body of [`apply_completion`](Self::apply_completion) with the per-item tag change counts
+    /// (`(left side of the results, count)`) added. Only the forward records of `BatchRename`
+    /// (#2358) and `Move` / `Copy` (#2496 / #2495) use it, and it puts the counts onto
+    /// [`HistoryEntry::tag_spans`] aligned in the same order as the items.
     pub fn apply_completion_with_tag_spans(
         &mut self,
         job_id: JobId,
@@ -4730,7 +5253,8 @@ impl UndoState {
             tag_changes: tag_changes.clone(),
             tag_spans: None,
         };
-        // 項目ごとに分ける部分失敗を持つ記録（一括リネーム・移動・コピー）は、区切りも一緒に積む。
+        // A record that has a partial failure split by item (batch rename, move, copy) is pushed
+        // together with its spans.
         let entry_with_spans = |record: OperationRecord| HistoryEntry {
             meta: EntryMeta::default(),
             tag_spans: record_tag_spans(&record, tag_spans.as_deref(), tag_changes.len()),
@@ -4739,34 +5263,42 @@ impl UndoState {
         match ctx {
             JobHistoryContext::Forward(record) => {
                 if success {
-                    // 単独リネーム（#2353）と新規フォルダー（#2344）は実宛先で確定する
-                    // （それ以外は素通し）。
+                    // A single rename (#2353) and a new folder (#2344) are determined by the actual
+                    // destination (anything else passes through).
                     let record = build_rename_record(record, undo_info.as_ref());
                     let record = build_create_dir_record(record, undo_info.as_ref());
                     self.push_undo(entry(record));
-                    // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
+                    // A new forward operation invalidates the redo sequence (standard undo
+                    // semantics).
                     self.redo_stack.clear();
                 } else if left_template_behind(&record, undo_info.as_ref()) {
-                    // テンプレートからの作成（#884）が失敗しても、作りかけを消せずに残したなら
-                    // （ジョブが実績へ載せる）その生成物を記録する。積まないと変更が履歴から漏れ、
-                    // 次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。
+                    // Even if creation from a template (#884) fails, if the half-made item could
+                    // not be removed and was left behind, that created item (which the job puts in
+                    // the results) is recorded. Without pushing it, the change leaks out of the
+                    // history and the next Undo undoes a different earlier operation (the PR#2694
+                    // review P2 pointed this out again).
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardTransfer(pt) => {
                 if success {
-                    // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
+                    // Push Copy/Move if reversible from the actual destination, and Opaque if
+                    // irreversible (this keeps the strict reverse order).
                     self.push_undo(entry_with_spans(build_transfer_record(pt, undo_info)));
                     self.redo_stack.clear();
                 } else {
-                    // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
-                    // 可逆レコードを作れない失敗（cross-FS copy・上書きあり・move_source_retained）でも、
-                    // 実変更が残るなら新たな前向き変更として redo 系列を無効化する。これを怠ると直前の
-                    // Undo 後にこの失敗を挟んだとき古い Redo が不整合な状態に対して実行可能なまま残る。
+                    // Whether the real files were partially changed even on failure (completed
+                    // items / overwrite / move source remaining). Even for a failure that cannot
+                    // build a reversible record (cross-FS copy, with overwrite,
+                    // move_source_retained), if a real change remains it invalidates the redo
+                    // sequence as a new forward change. Neglecting this, when this failure is
+                    // sandwiched after the previous Undo, the old Redo stays runnable against an
+                    // inconsistent state.
                     //
-                    // `changed_any` は `items` に載らない実変更（#2633）——途中で失敗した項目が宛先に
-                    // 作ったフォルダー・書いた子。最初の項目で失敗すると他の印はどれも立たない。
+                    // `changed_any` is a real change that is not in `items` (#2633) — the folders
+                    // that an item that failed midway created at the destination, and the children
+                    // it wrote. When the first item fails, none of the other marks is raised.
                     let mutated = undo_info.as_ref().is_some_and(|i| {
                         !i.items.is_empty()
                             || i.overwrote
@@ -4774,29 +5306,36 @@ impl UndoState {
                             || i.changed_any
                     });
                     if let Some(record) = build_partial_transfer_record(pt, undo_info) {
-                        // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
-                        // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
-                        // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
+                        // The completed reversible subset is recorded so it can be undone with a
+                        // manual Undo (`Z`) (#544, following Explorer: the partial results are kept
+                        // and the Undo is user-initiated). It is pushed only when a reversible
+                        // record was obtained, and Opaque is not pushed (so an older Undo is not
+                        // blocked).
                         self.push_undo(entry_with_spans(record));
                         self.redo_stack.clear();
                     } else if mutated {
-                        // 可逆レコードは作らないが実変更は残った。履歴の分岐破壊を防ぐため redo のみ無効化。
+                        // No reversible record is built but a real change remained. Only redo is
+                        // invalidated, to prevent the history from branching and breaking.
                         self.redo_stack.clear();
                     }
                 }
             }
             JobHistoryContext::ForwardDelete(pd) => {
-                // **成功・部分失敗のいずれでも、実際に消えた分を 1 バッチとして記録する**
-                // （#1764）。成功時のみ記録にすると、2 件中 1 件がロックで残った削除が履歴に
-                // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1720 / #1758 と同じ
-                // 失敗条件）。逆に全件を記録すると、消えなかった項目まで Redo で消してしまう。
+                // **On both success and partial failure, the items that actually disappeared are
+                // recorded as one batch** (#1764). If it were recorded only on success, a deletion
+                // in which 1 of 2 items was left by a lock would not appear in the history, and the
+                // immediately following `Z` would undo the previous unrelated operation (the same
+                // failure condition as #1720 / #1758). Conversely, recording all items would make
+                // Redo delete even the items that did not disappear.
                 //
-                // 転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）のと分かれるのは、
-                // **削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
-                // 1 件も消えなかった失敗は積まない（実変更が無いので履歴に載せる理由がない）。
-                // 空のレコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ
-                // 届かなくなる。成功は実績の有無に関わらず積む——通知を載せない経路でも
-                // 操作は起きている。
+                // It differs from the failure route of a transfer, which does not push `Opaque`
+                // (so an older Undo is not blocked), because **deletion is on the side that cannot
+                // be taken back** (the pillar of #541 / #1758). A failure in which no item
+                // disappeared is not pushed (there is no real change, so no reason to put it in the
+                // history). Pushing an empty record would make `Z` consume one step with "The last
+                // operation cannot be undone", and the operation before it would become
+                // unreachable. A success is pushed whether or not there are results — the
+                // operation happened even on a route that carries no notification.
                 if success || deleted_something(&undo_info) {
                     self.push_undo(entry(build_delete_record(pd, undo_info)));
                     self.redo_stack.clear();
@@ -4804,79 +5343,94 @@ impl UndoState {
             }
             JobHistoryContext::ForwardCreateFile(pc) => {
                 if success {
-                    // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
+                    // Determine Create from the paths actually created and push it (Opaque if there
+                    // are no results).
                     self.push_undo(entry(build_create_file_record(pc, undo_info)));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardDuplicate(pd) => {
-                // 成功・部分失敗・キャンセルのいずれでも、実際に作れた分があれば 1 バッチとして
-                // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
-                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // On success, partial failure and cancel alike, if anything was actually created it
+                // is recorded as one batch (#1427). If it were recorded only on success, a state in
+                // which only 4 of 5 items were created would not be in the history, and the next
+                // Undo would undo "the operation before that" (breaking the strict reverse order).
                 if let Some(record) = build_duplicate_record(pd, undo_info) {
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardCreateDirs(pc) => {
-                // 成功・部分失敗・キャンセルのいずれでも、新規に作れた根があれば記録する
-                // （#1365）。成功時のみ記録にすると、一部の項目が失敗した一括作成が履歴に
-                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // On success, partial failure and cancel alike, if any root was newly created it is
+                // recorded (#1365). If it were recorded only on success, a batch creation in which
+                // some items failed would not appear in the history, and the next Undo would undo
+                // "the operation before that" (a break of the strict reverse order).
                 if let Some(record) = build_create_dirs_record(pc, undo_info) {
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardCreateFiles(pc) => {
-                // 成功・部分失敗・キャンセルのいずれでも、作れたファイルがあれば記録する（#2678）。
-                // 成功時のみにすると、一部が失敗した一括作成が履歴に載らず、次の Undo が
-                // 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // On success, partial failure and cancel alike, if any file was created it is
+                // recorded (#2678). If it were only on success, a batch creation in which some
+                // failed would not appear in the history, and the next Undo would undo "the
+                // operation before that" (a break of the strict reverse order).
                 if let Some(record) = build_create_files_record(pc, undo_info.as_ref()) {
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardLink(pl) => {
-                // 成功・部分失敗・キャンセルのいずれでも、実際に作れた分があれば記録する
-                // （#1342）。成功時のみ記録にすると、途中キャンセルで一部だけ作れた状態が履歴に
-                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                // On success, partial failure and cancel alike, if anything was actually created it
+                // is recorded (#1342). If it were recorded only on success, a state in which only
+                // some items were created by a cancel midway would not appear in the history, and
+                // the next Undo would undo "the operation before that" (a break of the strict
+                // reverse order).
                 if let Some(record) = build_link_record(pl, undo_info) {
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardBatchRename(pb) => {
-                // 成功・部分失敗・キャンセルのいずれでも、実際に改名できた分があれば 1 バッチ
-                // として記録する。成功時のみ記録にすると、途中キャンセルで半分改名された状態が
-                // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
-                // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
+                // On success, partial failure and cancel alike, if any item was actually renamed it
+                // is recorded as one batch. If it were recorded only on success, a state in which
+                // half the items were renamed by a cancel midway would not appear in the history,
+                // and the next Undo would undo "the operation before that" (a break of the strict
+                // reverse order). If no item was renamed there is no real change, so nothing is
+                // recorded.
                 if let Some(record) = build_batch_rename_record(pb, undo_info) {
                     self.push_undo(entry_with_spans(record));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardBulkChange(record) => {
-                // 成功・部分失敗・キャンセルのいずれでも、実際に適用できた分だけを記録する（#939）。
-                // 成功時のみ記録にすると、途中でエラー／キャンセルして数件だけ変更が残ったときに
-                // 履歴へ載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
-                // 逆に全件を記録すると、適用されなかった項目まで Redo で変更してしまう。
+                // On success, partial failure and cancel alike, only the items actually applied are
+                // recorded (#939). If it were recorded only on success, when an error / cancel
+                // midway left the change on just a few items it would not appear in the history,
+                // and the next Undo would undo "the operation before that" (a break of the strict
+                // reverse order). Conversely, recording all items would make Redo change even the
+                // items that were not applied.
                 if let Some(record) = build_bulk_change_record(record, undo_info) {
                     self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
-            // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
-            // 一括作成とショートカットの Undo・移動とコピー・属性／タイムスタンプ一括変更）の部分失敗は、
-            // 前向きが部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、
-            // 実際に動いた分だけが向こうのスタックへ移り、残りが元のスタックに残る（#2358 / #2492 /
-            // #2495 / #2513 / #2675）。移動とコピーのやり直しは成功でも、［スキップ］した項目が
-            // 残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ `split_history_outcome`。
+            // For a record whose done / not done state per item is known from the results (batch
+            // rename, the Undo of a link, duplicate, the Undo of batch creation and shortcut, move
+            // and copy, batch change of attributes / timestamps), on a partial failure — symmetric
+            // with the forward side pushing a partial success as one batch of results
+            // (`build_batch_rename_record`) — only the items that actually moved go over to the
+            // other stack, and the rest stays on the original stack (#2358 / #2492 / #2495 / #2513
+            // / #2675). Even when the redo of a move or copy succeeds, it is split the same way if
+            // an item that was [Skip]ped remains (#2502 / #2514). The decision is
+            // `split_history_outcome`, the same as `follow_tags`.
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
-                    // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
-                    // タグも実際に当てたもの（`follow_tags` と同じ関数）で積み直す。
+                    // If the revert landed under another name to avoid a collision, fix it so that
+                    // the redo starts from that name (#2353). The tags are also pushed again with
+                    // what was actually applied (the same function as `follow_tags`).
                     let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
-                    // 区切りは不変（再構築も着地の付け替えも項目数と変更の件数・順序を保つ）。
+                    // The spans are unchanged (neither the rebuild nor the re-pointing of landings
+                    // changes the number of items, or the count and order of changes).
                     HistoryEntry {
                         meta: done.meta,
                         record: rebuild_undone_record(done.record, undo_info.as_ref()),
@@ -4886,7 +5440,8 @@ impl UndoState {
                 };
                 match split_history_outcome(&done, true, success, undo_info.as_ref()) {
                     HistoryOutcome::Whole => self.redo_stack.push(to_redo(done)),
-                    // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
+                    // If the reverse operation fails, the record returns to the undo stack to keep
+                    // the state consistent.
                     HistoryOutcome::Unchanged => self.reinsert_undo(done),
                     HistoryOutcome::Partial { done, rest } => {
                         self.redo_stack.push(to_redo(*done));
@@ -4905,10 +5460,12 @@ impl UndoState {
             }
             JobHistoryContext::Redo(done) => {
                 let to_undo = |done: HistoryEntry| {
-                    // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
-                    // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
-                    // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
-                    // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
+                    // The Redo of a Delete (deleting again) makes a new Recycle Bin location (the
+                    // $R path), so putting the old `trash_paths` of the original record back as
+                    // they are would make the next Undo try to restore a path that does not exist
+                    // and fail. `trash_paths` is updated from the `undo_info` captured by the
+                    // second deletion (#563). If the redo of a rename landed under another name,
+                    // the tags are also pushed again with what was actually applied (#2353).
                     let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
                     HistoryEntry {
                         meta: done.meta,
@@ -4939,53 +5496,60 @@ impl UndoState {
         true
     }
 
-    /// Undo/Redo の逆操作・再適用ジョブが現在 in-flight か（#561）。
+    /// Whether a reverse-operation / re-application job of Undo/Redo is currently in flight (#561).
     ///
-    /// in-flight 中の連続 `Z`/`Y` を抑止して履歴ナビゲーションを 1 件ずつ逐次適用させ、
-    /// 並行投入による厳密逆順の乱れ・失敗時の押し戻し競合（スタック破綻）を防ぐ。前向き操作
-    /// （Forward*）は履歴ナビゲーションではないため対象外。
+    /// It suppresses consecutive `Z`/`Y` while a job is in flight so that history navigation is
+    /// applied one step at a time, and prevents a disturbed strict reverse order caused by parallel
+    /// submission and a push-back race on failure (a broken stack). Forward operations (Forward*)
+    /// are not history navigation, so they are excluded.
     pub fn has_inflight_history_job(&self) -> bool {
         self.pending
             .values()
             .any(|c| matches!(c, JobHistoryContext::Undo(_) | JobHistoryContext::Redo(_)))
     }
 
-    /// 非可逆な前向き操作（copy/move/compress/extract/恒久削除）を記録のみの
-    /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
-    /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
+    /// Pushes an irreversible forward operation (copy/move/compress/extract/permanent deletion)
+    /// onto `undo_stack` as a record-only `Opaque`. This puts every operation on the history, and
+    /// an Undo while an irreversible operation is on top "does nothing" (it keeps the strict
+    /// reverse order and does not skip over older operations).
     fn record_opaque(&mut self, op_type: usize) {
         self.push_undo(OperationRecord::Opaque { op_type }.into());
-        // 新規前向き操作なので redo 系列を無効化する。
+        // It is a new forward operation, so the redo sequence is invalidated.
         self.redo_stack.clear();
     }
 }
 
-/// Undo/Redo のコマンド投入・完了処理を担うコントローラー。
+/// The controller that handles the submission and completion of Undo/Redo commands.
 pub struct UndoController;
 
 impl UndoController {
-    /// 前向き操作の投入時にレコードを pending 登録する。`with_job_manager_recorded` 経由で
-    /// 採番された `JobId` に紐付ける。完了成功で `undo_stack` へ昇格する。
+    /// Registers the record as pending when a forward operation is submitted. It is tied to the
+    /// `JobId` numbered via `with_job_manager_recorded`. On a successful completion it is promoted
+    /// to `undo_stack`.
     pub fn register_forward(state: &mut WindowState, job_id: JobId, record: OperationRecord) {
         Self::register_pending(state, job_id, JobHistoryContext::Forward(record));
     }
 
-    /// 任意の履歴文脈を pending 登録する。`Forward` 以外の文脈（#939 の
-    /// [`JobHistoryContext::ForwardBulkChange`] など）を投入側から登録するための入口。
+    /// Registers an arbitrary history context as pending. The entry point for the submitting side
+    /// to register a context other than `Forward` (such as [`JobHistoryContext::ForwardBulkChange`]
+    /// of #939).
     pub fn register_pending(state: &mut WindowState, job_id: JobId, ctx: JobHistoryContext) {
         state.ui.undo.pending.insert(job_id, ctx);
     }
 
-    /// 完了通知受信時の履歴解決。
+    /// History resolution when a completion notification is received.
     ///
-    /// 1. 当該ジョブが前向き/Undo/Redo に関与していればスタック間でレコードを移動する。
-    /// 2. 関与せず成功し、かつ変更系の非可逆操作（copy/move/compress/extract/恒久削除）
-    ///    なら `Opaque` として記録する。これで全操作が履歴に乗り、厳密逆順が保たれる。
-    /// 3. **失敗でも、戻せない形で実体が失われていれば記録する**（#1757）。恒久削除は文脈を
-    ///    持たない（#1758）ので、複数 FS にまたがる削除でグループ 1 が成功しグループ 2 が
-    ///    失敗すると、`success` だけを見る形では実体が消えたのに履歴へ何も載らない。
-    /// 4. **成功しても、実変更が無ければ記録しない操作がある**（#1784）。判定は
-    ///    [`Self::has_mutation_evidence`] に集約する。
+    /// 1. If the job was involved in a forward operation / Undo / Redo, the record is moved between
+    ///    the stacks.
+    /// 2. If it was not involved, succeeded, and is a modifying irreversible operation
+    ///    (copy/move/compress/extract/permanent deletion), it is recorded as `Opaque`. This puts
+    ///    every operation on the history and keeps the strict reverse order.
+    /// 3. **Even on failure, it is recorded if the real entity was lost in a way that cannot be
+    ///    taken back** (#1757). A permanent deletion has no context (#1758), so when a deletion
+    ///    spanning several file systems succeeds for group 1 and fails for group 2, a form that
+    ///    looks only at `success` puts nothing on the history although the real entity is gone.
+    /// 4. **Some operations are not recorded even on success if there was no real change**
+    ///    (#1784). The decision is gathered in [`Self::has_mutation_evidence`].
     pub fn handle_completion(
         state: &mut WindowState,
         job_id: JobId,
@@ -4994,7 +5558,8 @@ impl UndoController {
         undo_info: Option<TransferUndoInfo>,
     ) {
         let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
-        // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
+        // Tag following is decided **before** the history context is consumed (because the
+        // direction is determined by the context).
         let (tag_changes, tag_spans) =
             Self::follow_tags(state, job_id, success, undo_info.as_ref());
         let consumed = state.ui.undo.apply_completion_with_tag_spans(
@@ -5012,21 +5577,24 @@ impl UndoController {
         }
     }
 
-    /// この完了通知に**実変更があった**と言えるか（#1784）。
+    /// Whether this completion notification can be said to have **had a real change** (#1784).
     ///
-    /// 大半の操作は `success` を実変更の代理にできる——ジョブが自分で実体を動かすので、成功は
-    /// 「動かした」を意味する。**シェルに委ねる復元だけは代理にできない**:
+    /// For most operations `success` can stand in for a real change — the job moves the real
+    /// entity itself, so success means "it moved". **Only a restore delegated to the shell cannot
+    /// be stood in for**:
     ///
-    /// - 「すべて元に戻す」は**空のごみ箱でも実行できる**（`needs_recycle_bin` は選択も件数も
-    ///   見ない）。1 件も無ければ `failed == 0` で成功する。
-    /// - `undelete` verb は衝突ダイアログをキャンセルされても `Ok` を返す（#1765 で
-    ///   `SHEmptyRecycleBin` / `delete` verb について実測したのと同じ形）。
+    /// - "Restore All" **can run even on an empty Recycle Bin** (`needs_recycle_bin` looks at
+    ///   neither the selection nor the count). If there is no item it succeeds with `failed == 0`.
+    /// - The `undelete` verb returns `Ok` even when the collision dialog is canceled (the same
+    ///   shape as what #1765 measured for `SHEmptyRecycleBin` / the `delete` verb).
     ///
-    /// どちらも「何もしていない操作」で `Opaque` が積まれる。`Opaque` は取り消せないので
-    /// [`Self::perform_undo`] が消費せず、**その手前の Undo へ永久に届かなくなる**。
+    /// Both are "operations that did nothing" for which an `Opaque` would be pushed. An `Opaque`
+    /// cannot be undone, so [`Self::perform_undo`] does not consume it, and **the Undo before it
+    /// becomes unreachable forever**.
     ///
-    /// 逆向き（実際に戻したのに積まない）は `changed_any` が拾う——復元ジョブは実体を見て
-    /// 印を立てるので、部分的にしか戻らず `Err` で終わった回も記録される。
+    /// The reverse direction (it actually reverted but nothing is pushed) is caught by
+    /// `changed_any` — the restore job raises the mark by looking at the real entity, so a run
+    /// that only partially reverted and ended with `Err` is also recorded.
     fn has_mutation_evidence(op_type: usize, success: bool, changed_any: bool) -> bool {
         use crate::application::job_manager::file_op as op;
         match op_type {
@@ -5035,18 +5603,21 @@ impl UndoController {
         }
     }
 
-    /// 完了通知を持たない**同期実行**の前向き操作を `Opaque` として記録する（#1765）。
+    /// Records a **synchronously executed** forward operation that has no completion notification
+    /// as an `Opaque` (#1765).
     ///
-    /// ごみ箱の項目の恒久削除（#1600）・「ごみ箱を空にする」（#1326）・選択項目の復元（#563）は
-    /// シェルの API を UI スレッドで直接呼ぶ——シェルの確認がモーダルで出ている間、利用者は
-    /// 他の操作をしない——のでジョブを起こさず、[`Self::handle_completion`] を通らない。記録の
-    /// 規則（[`Self::is_recordable_mutation`]）は完了通知の側にあるため、**この経路は自分で積む
-    /// しかない**。積まなければ、直後の `Z` が一つ前の無関係な操作を取り消す
-    /// （#541 の柱・#1758 / #1784 と同じ失敗）。
+    /// The permanent deletion of Recycle Bin items (#1600), "Empty Recycle Bin" (#1326) and the
+    /// restore of selected items (#563) call the shell API directly on the UI thread — while the
+    /// shell's confirmation is shown modally, the user does not do anything else — so they do not
+    /// start a job and do not go through [`Self::handle_completion`]. The recording rule
+    /// ([`Self::is_recordable_mutation`]) lives on the completion-notification side, so **this
+    /// route has no choice but to push by itself**. If it did not, the immediately following `Z`
+    /// would undo the previous unrelated operation (the pillar of #541, the same failure as #1758
+    /// / #1784).
     ///
-    /// 呼ぶのは**実体が動いたと確かめたときだけ**。シェルの確認をキャンセルしても `Ok` が
-    /// 返るので、戻り値ではなく実績（[`DeleteOutcome::deleted_any`] /
-    /// [`RestoreOutcome::restored_any`]）で決める。
+    /// Call it **only when it has been confirmed that the real entity moved**. `Ok` is returned
+    /// even when the shell's confirmation is canceled, so decide it not by the return value but by
+    /// the results ([`DeleteOutcome::deleted_any`] / [`RestoreOutcome::restored_any`]).
     ///
     /// [`RestoreOutcome::restored_any`]: crate::domain::file_system::RestoreOutcome::restored_any
     ///
@@ -5055,35 +5626,43 @@ impl UndoController {
         state.ui.undo.record_opaque(op_type);
     }
 
-    /// 完了したジョブのタグ追従を確定してストアへ当て、前向きの記録に載せる分を返す（#1319）。
+    /// Determines the tag following of a completed job, applies it to the store, and returns the
+    /// part to put on the forward record (#1319).
     ///
-    /// 向きは履歴文脈が決める:
+    /// The direction is decided by the history context:
     ///
-    /// - **前向き**: 投入時の計画（[`UndoState::tag_follow`]）を**実績**と突き合わせる。
-    ///   成否に関わらず実績のぶんだけ追うのは、部分失敗でも実際に動いたものは動いたから。
-    /// - **Undo / Redo**: 積まれているレコードが持つ実績を、逆向き／同じ向きへ当て直す。
-    ///   ここで導出をやり直さないのが要点（[`HistoryEntry`] のドキュメント参照）。失敗時は
-    ///   実体が動いていないので、ストアにも触らない（[`split_history_outcome`] が `Partial` を
-    ///   返す部分失敗と、［スキップ］が残った移動の成功（#2502）だけは、動いた項目の分を当てる）。
+    /// - **Forward**: the plan at submission time ([`UndoState::tag_follow`]) is matched against
+    ///   the **results**. It follows by the results whether the job succeeded or failed, because
+    ///   even in a partial failure what actually moved has moved.
+    /// - **Undo / Redo**: the results held by the record on the stack are applied again in the
+    ///   reverse / same direction. The point is not to redo the derivation here (see the
+    ///   documentation of [`HistoryEntry`]). On failure the real entity did not move, so the store
+    ///   is not touched either (only a partial failure for which [`split_history_outcome`] returns
+    ///   `Partial`, and the success of a move that left a [Skip]ped item (#2502), apply the part
+    ///   for the items that moved).
     fn follow_tags(
         state: &mut WindowState,
         job_id: JobId,
         success: bool,
         undo_info: Option<&TransferUndoInfo>,
     ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
-        // 計画は成否に関わらず引き取る（残すと投入中ジョブの表が育つ）。
+        // The plan is taken whether the job succeeded or failed (leaving it would let the table
+        // of jobs being submitted grow).
         let plan = state.ui.undo.tag_follow.remove(&job_id);
         let Some(store) = state.ui.tags.store().cloned() else {
-            return (Vec::new(), None); // タグ機能が配線されていない（テスト等）。
+            return (Vec::new(), None); // The tag feature is not wired (tests etc.).
         };
-        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。リネームの着地が衝突回避で
-        // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
+        // Undo / Redo hold their own results. This is exclusive with the forward plan. If the
+        // landing of a rename differs from the plan because of collision avoidance, the real name
+        // is fixed for that part before applying (#2353).
         //
-        // 当てる範囲は `apply_completion` と同じ `split_history_outcome` で決める（片方だけだと
-        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分だけ動いた（`Partial`。
-        // 部分失敗と、［スキップ］が残った移動・コピーのやり直しの成功 #2502 / #2514）は、実際に
-        // 動いた項目の分だけ当てる（#2358 / #2492）。
-        // 移動で既存物へ結合した項目は記録に載らないが、運んだ中身のタグは当てる（#2527）。
+        // The range to apply is decided by `split_history_outcome`, the same as in
+        // `apply_completion` (if only one of them did, the stack and the tags would diverge; the
+        // same reason as `history_tag_changes`). When only a part moved (`Partial`: a partial
+        // failure, and the success of the redo of a move / copy that left a [Skip]ped item, #2502
+        // / #2514), only the items that actually moved are applied (#2358 / #2492).
+        // An item merged into an existing one by a move is not put on the record, but the tags of
+        // the contents that were carried are applied (#2527).
         let applicable = |e: &HistoryEntry, reverse: bool| {
             (
                 reverse,
@@ -5109,8 +5688,9 @@ impl UndoController {
                     .as_ref()
                     .map(|p| p.resolve_with_spans(&store, success, undo_info))
                     .unwrap_or_default();
-                // 当てるが記録に積まない変更（#2784。Undo で作り直されないフォルダーのぶん）。
-                // 記録へ積む変更と同じ、適用前のストアで組む。
+                // Changes that are applied but not put on the record (#2784; the part for folders
+                // that Undo does not recreate). Built from the store before applying, the same as
+                // the changes put on the record.
                 let unrecorded = plan
                     .as_ref()
                     .map(|p| p.unrecorded_changes(&store, undo_info))
@@ -5126,7 +5706,8 @@ impl UndoController {
         (changes, spans)
     }
 
-    /// 操作の投入時にタグ追従計画を登録する（#1319）。対象が無ければ登録しない。
+    /// Registers the tag following plan when an operation is submitted (#1319). Not registered if
+    /// there is no target.
     pub fn register_tag_follow(state: &mut WindowState, job_id: JobId, plan: TagFollowPlan) {
         if plan.is_empty() {
             return;
@@ -5134,8 +5715,9 @@ impl UndoController {
         state.ui.undo.tag_follow.insert(job_id, plan);
     }
 
-    /// copy/move 投入時に `ForwardTransfer` 文脈を pending 登録する（#560）。完了成功で
-    /// 実宛先（`TransferUndoInfo`）と突き合わせ、可逆なら Copy/Move として `undo_stack` へ積む。
+    /// Registers the `ForwardTransfer` context as pending when a copy/move is submitted (#560). On
+    /// a successful completion it is matched against the actual destination (`TransferUndoInfo`),
+    /// and if reversible it is pushed onto `undo_stack` as Copy/Move.
     pub fn register_forward_transfer(
         state: &mut WindowState,
         job_id: JobId,
@@ -5148,8 +5730,9 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardTransfer(pending));
     }
 
-    /// delete 投入時に `ForwardDelete` 文脈を pending 登録する（#563）。完了成功で捕捉した
-    /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせ、可逆/非可逆の Delete を `undo_stack` へ積む。
+    /// Registers the `ForwardDelete` context as pending when a delete is submitted (#563). On a
+    /// successful completion it is matched against the captured paths in the Recycle Bin
+    /// (`TransferUndoInfo`), and a reversible / irreversible Delete is pushed onto `undo_stack`.
     pub fn register_forward_delete(state: &mut WindowState, job_id: JobId, pending: PendingDelete) {
         state
             .ui
@@ -5158,9 +5741,11 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardDelete(pending));
     }
 
-    /// 一括リネーム投入時に `ForwardBatchRename` 文脈を pending 登録する（#935）。完了時に
-    /// 実際に改名できた対（`TransferUndoInfo`）と突き合わせ、成功分だけの `BatchRename` を
-    /// `undo_stack` へ積む（途中キャンセル・部分失敗でも成功分を取り消せるようにする）。
+    /// Registers the `ForwardBatchRename` context as pending when a batch rename is submitted
+    /// (#935). On completion it is matched against the pairs that were actually renamed
+    /// (`TransferUndoInfo`), and a `BatchRename` with only the succeeded part is pushed onto
+    /// `undo_stack` (so the succeeded part can be undone even after a cancel midway or a partial
+    /// failure).
     pub fn register_forward_batch_rename(
         state: &mut WindowState,
         job_id: JobId,
@@ -5173,9 +5758,9 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardBatchRename(pending));
     }
 
-    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/duplicate と、
-    /// #939 の属性/タイムスタンプ一括変更は pending 経由で実レコードを記録するためここには
-    /// 含めない）。
+    /// Whether this is an irreversible modifying operation that should be recorded on the history
+    /// (the reversible create/rename/duplicate, and the batch change of attributes / timestamps of
+    /// #939, record a real record via pending, so they are not included here).
     fn is_recordable_mutation(op_type: usize) -> bool {
         use crate::application::job_manager::file_op as op;
         matches!(
@@ -5184,42 +5769,55 @@ impl UndoController {
                 | op::MOVE_ITEMS
                 | op::COMPRESS_ITEMS
                 | op::EXTRACT_ITEMS
-                // 分割・結合は圧縮・展開と同じ扱い（#868）。元は消さないので失われるものは
-                // 無いが、生成物を消す逆操作は持たないため「記録するだけ」に留める。
+                // Split and join are treated the same as compress and extract (#868). The original
+                // is not deleted so nothing is lost, but there is no reverse operation that deletes
+                // the created items, so it stays "record only".
                 | op::SPLIT_FILE
                 | op::JOIN_FILES
-                // チェックサムファイルの作成も同じ（#1391）。生成物を消す逆操作を持たないので
-                // 記録だけ。積まないと直後の `Z` が一つ前の無関係な操作を取り消す。
+                // The creation of a checksum file is the same (#1391). It has no reverse operation
+                // that deletes the created item, so it is record only. If it were not pushed, the
+                // immediately following `Z` would undo the previous unrelated operation.
                 | op::CREATE_CHECKSUM
-                // テキストの文字コード変換（#1369）も記録だけ。戻す手段は `.bak` で、逆操作は
-                // 持たない（`.bak` を残さない選択もでき、書き戻す元が保証されない）。
+                // The text encoding conversion (#1369) is also record only. The way to revert it
+                // is the `.bak`, and it has no reverse operation (one can choose not to leave a
+                // `.bak`, and then the source to write back from is not guaranteed).
                 | op::CONVERT_TEXT
-                // 画像の回転（#2016）でここへ来るのは**再エンコードで回した 2 本目だけ**。無劣化の
-                // 前向き・Undo・Redo は pending 文脈を持ち `apply_completion` が消費するので二重記録に
-                // ならない。再エンコードは画質が戻らないので逆操作を持たせず、記録だけ積む。
+                // What comes here for an image rotation (#2016) is **only the second one, rotated
+                // by re-encoding**. The lossless forward operation, Undo and Redo hold a pending
+                // context and `apply_completion` consumes them, so they are not recorded twice.
+                // Re-encoding does not bring the image quality back, so it is given no reverse
+                // operation and only a record is pushed.
                 | op::ROTATE_IMAGES
-                // 削除でここへ来るのは**恒久削除（#862）だけ**（#1758）。通常削除・Undo/Redo
-                // 由来の削除・仮想 move の元削除（#597）はいずれも pending 文脈を持ち
-                // `apply_completion` が消費するので、ここまで来ない＝二重記録にならない。
-                // 取り返しのつかない操作こそ履歴を飛び越えさせない（#541 の柱）ため、逆操作を
-                // 持たない `Opaque` として積む。
+                // What comes here for a deletion is **only a permanent deletion (#862)** (#1758).
+                // An ordinary deletion, a deletion derived from Undo/Redo, and the source deletion
+                // of a virtual move (#597) all hold a pending context and `apply_completion`
+                // consumes them, so they do not get here = no double recording. It is exactly an
+                // operation that cannot be taken back that must not let the history be skipped over
+                // (the pillar of #541), so it is pushed as an `Opaque` that has no reverse
+                // operation.
                 | op::DELETE_ITEMS
-                // ごみ箱からの復元（#1784）。ここへ来るのは**「すべて元に戻す」だけ**——削除の
-                // Undo は同じ `RESTORE_ITEMS` だが pending 文脈を持ち `apply_completion` が
-                // 消費するので二重記録にならない。復元は取り返しがつくが、積まないと直後の
-                // `Z` が一つ前の無関係な操作を取り消す（#541 の厳密逆順が破れる）。元の場所を
-                // 取り出す機構が無く、対象もシェルの列挙結果なので逆操作は持たせられない。
-                // **積む条件だけは他と違う**（[`Self::has_mutation_evidence`]）。
+                // Restoring from the Recycle Bin (#1784). What comes here is **only "Restore All"**
+                // — the Undo of a deletion is the same `RESTORE_ITEMS`, but it holds a pending
+                // context and `apply_completion` consumes it, so it is not recorded twice. A
+                // restore can be taken back, but if it were not pushed the immediately following
+                // `Z` would undo the previous unrelated operation (the strict reverse order of
+                // #541 would break). There is no mechanism to retrieve the original location, and
+                // the target is the shell's enumeration result, so a reverse operation cannot be
+                // given. **Only the condition for pushing differs from the others**
+                // ([`Self::has_mutation_evidence`]).
                 | op::RESTORE_ITEMS
         )
     }
 
-    /// 直近の可逆操作を取り消す（Ctrl 相当の単一キー `Z`）。
+    /// Undoes the most recent reversible operation (the single key `Z`, equivalent to Ctrl).
     ///
-    /// 複数段化と堅牢化（#561）:
-    /// - in-flight の Undo/Redo がある間は逐次化のため何もしない（厳密逆順・スタック整合の保証）。
-    /// - 先頭が空 / 非可逆（`is_undoable() == false`）なら toast で通知し、古い操作を飛び越えない。
-    /// - 逆操作の対象がローカル上に不在なら、投入せず当該レコードを破棄して toast で通知（安全失敗）。
+    /// Multiple steps and hardening (#561):
+    /// - While an Undo/Redo is in flight, nothing is done, to serialize them (this guarantees the
+    ///   strict reverse order and stack consistency).
+    /// - If the top is empty / irreversible (`is_undoable() == false`), a toast notifies and the
+    ///   older operations are not skipped over.
+    /// - If the target of the reverse operation is missing locally, nothing is submitted, the
+    ///   record is discarded, and a toast notifies (a safe failure).
     pub fn perform_undo(state: &mut WindowState, window: HWND) {
         if state.ui.undo.has_inflight_history_job() {
             return;
@@ -5240,7 +5838,8 @@ impl UndoController {
         }
     }
 
-    /// 直近に取り消した操作を再適用する（単一キー `Y`）。挙動は [`Self::perform_undo`] と対称（#561）。
+    /// Re-applies the most recently undone operation (the single key `Y`). The behavior is
+    /// symmetric with [`Self::perform_undo`] (#561).
     pub fn perform_redo(state: &mut WindowState, window: HWND) {
         if state.ui.undo.has_inflight_history_job() {
             return;
@@ -5261,7 +5860,8 @@ impl UndoController {
         }
     }
 
-    /// スタック先頭レコードを投入前判定する（#561）。空・非可逆・対象不在・実行可を区別する。
+    /// Makes the pre-submission decision for the record on top of the stack (#561). It tells apart
+    /// empty, irreversible, target missing and runnable.
     fn classify(top: Option<&HistoryEntry>, dir: HistoryDirection) -> StepDecision {
         match top.map(|e| &e.record) {
             None => StepDecision::Empty,
@@ -5271,7 +5871,8 @@ impl UndoController {
         }
     }
 
-    /// 情報 toast（履歴端に達した等）を表示する。`toast_manager` 未設定なら何もしない。
+    /// Shows an info toast (the end of the history was reached, etc.). Does nothing if
+    /// `toast_manager` is not set.
     fn toast_info(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -5279,7 +5880,8 @@ impl UndoController {
         }
     }
 
-    /// 警告 toast（非可逆・対象不在等）を表示する。`toast_manager` 未設定なら何もしない。
+    /// Shows a warning toast (irreversible, target missing, etc.). Does nothing if `toast_manager`
+    /// is not set.
     fn toast_warning(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -5287,20 +5889,24 @@ impl UndoController {
         }
     }
 
-    /// レコードの逆操作を JobManager へ投入し、`Undo` 文脈で pending 登録する。
+    /// Submits the reverse operation of the record to the JobManager and registers it as pending
+    /// with the `Undo` context.
     fn submit_reverse(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
-        // 戻し転送でも**フォルダーの更新日時は設定に従う**（#1486）。アクセス権と違って控えた
-        // スナップショットが無く、前向きで揃えた値は宛先フォルダーが現に持っている——それを
-        // 運び戻すと元の状態に戻る。設定に従わないと、ボリューム跨ぎの移動の Undo が
-        // 「戻したのに日時だけ転送時刻」を作る。
-        // 更新日時の許容差（#1485）も同じ 1 世代の設定から取る。読むのを 1 回にしないと、
-        // 同じ戻し転送のなかで 2 つの世代の設定が混ざる。
+        // Even for a return transfer, **the modification time of folders follows the setting**
+        // (#1486). Unlike access rights there is no noted snapshot, and the value set in the
+        // forward direction is what the destination folder actually has now — carrying it back
+        // restores the original state. If the setting were not followed, the Undo of a move across
+        // volumes would produce "reverted, but only the time is the transfer time".
+        // The tolerance for the modification time (#1485) is also taken from the same one
+        // generation of the setting. If it were not read only once, settings of two generations
+        // would be mixed within the same return transfer.
         let policy = super::file_operation_controller::transfer_policy(state);
         let preserve_dir_timestamps = policy.preserve_dir_timestamps;
         let config_timestamp_tolerance = policy.timestamp_tolerance;
-        // 上書きして作ったリンクは Undo で消さない。黙って一部だけ戻さず件数を知らせる（#2380）。
-        // 投入できなかったときは取り消し自体が起きないので知らせない。
+        // Links created by overwriting are not deleted by Undo. Instead of silently reverting only
+        // part, the count is reported (#2380). When the submission failed, the Undo itself does not
+        // happen, so nothing is reported.
         let overwritten_links = link_undo_overwritten_count(&entry.record);
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
@@ -5321,11 +5927,13 @@ impl UndoController {
                 TransferSource::all_from(vec![created.clone()], vec![name.clone()], fs),
                 hwnd,
             ),
-            // Delete の Undo: 捕捉したごみ箱内パス（trash_paths）へ restore_items（undelete verb）。
-            // 元 paths では復元できない（消えている）ため、ごみ箱内シェルパスを使う（#563）。
+            // The Undo of a Delete: restore_items (the undelete verb) on the captured paths in the
+            // Recycle Bin (trash_paths). The original paths cannot be restored (they are gone), so
+            // the shell paths in the Recycle Bin are used (#563).
             //
-            // 仮想ごみ箱（#1434）へ退避した分があれば、退避先から戻すジョブへ回す。同じ削除で
-            // シェルのごみ箱へ送った分も同じジョブが戻す（`Z` 1 回で両方）。
+            // If some items were set aside into the Virtual Trash (#1434), they go to the job that
+            // reverts from the set-aside destination. The items that the same deletion sent to the
+            // shell's Recycle Bin are also reverted by the same job (both with one `Z`).
             OperationRecord::Delete {
                 fs,
                 trash_paths,
@@ -5345,9 +5953,10 @@ impl UndoController {
                 trash_paths,
                 ..
             } => {
-                // `restore_trashed` の進捗に実名を出すための表示名。この腕の記録は `subset` が
-                // `paths` / `names` / `trash_paths` を同数で作るので通常は一致し、長さの確認は
-                // 保険（ずれた名前を実名として出さないため）。
+                // The display names for showing the real names in the progress of
+                // `restore_trashed`. The record of this arm is built by `subset` with `paths` /
+                // `names` / `trash_paths` of the same count, so they normally match, and the length
+                // check is insurance (so that misaligned names are not shown as real names).
                 let trash_names = (names.len() == trash_paths.len()).then(|| names.clone());
                 jm.request_restore_items(
                     trash_paths.clone(),
@@ -5357,27 +5966,32 @@ impl UndoController {
                     hwnd,
                 )
             }
-            // Copy の Undo: 生成した dest 群を宛先 FS のごみ箱へ送る（#560）。クラウドの宛先は
-            // サーバー側のごみ箱（#2781。記録は戻せるごみ箱の FS にしか作られない）。
+            // The Undo of a Copy: sends the created dest items to the Recycle Bin of the
+            // destination file system (#560). A cloud destination uses the server-side bin (#2781;
+            // a record is only built for a file system whose bin can restore).
             record @ OperationRecord::Copy { .. } => {
                 jm.request_delete_items(undo_transfer_sources(record), hwnd)
             }
-            // Move の Undo: dest 群を出所の親（src_parent）へ戻す（#560/#542）。
+            // The Undo of a Move: reverts the dest items to the parent of the source (src_parent)
+            // (#560/#542).
             record @ OperationRecord::Move {
                 src_fs,
                 src_parent,
                 acl_snapshots,
                 ..
             } => {
-                // **項目ごとの戻し先を載せる**（#2030。`undo_transfer_sources`）。降下集約（#1984）で
-                // 階層に散っていたものを集めた move は、これが無いと n 件を `src_parent` の直下へ
-                // 畳んだ名前のまま吐き出す。`rel_dir` は転送側の `ensure_dest_subdir` が中間フォルダーへ
-                // 起こすので、戻し転送の仕組みそのものは 1 行も変えなくてよい。降下を含まない
-                // move では空＝従来どおり。
+                // **Carry the revert destination of each item** (#2030; `undo_transfer_sources`). A
+                // move that gathered what was scattered over the hierarchy by descent aggregation
+                // (#1984) would, without this, spill n items directly under `src_parent` with the
+                // folded name. `rel_dir` is turned into intermediate folders by
+                // `ensure_dest_subdir` on the transfer side, so the return-transfer mechanism
+                // itself does not need to change by even one line. Empty for a move that does not
+                // include descent = as before.
                 //
-                // アクセス権は**設定ではなく記録に従う**（#1583）。ここで設定を読み直すと、
-                // 前向きの転送のあとに設定を変えた利用者の Undo が、戻したついでに権限を
-                // 別の状態へ書き換えることになる。
+                // The access rights **follow the record, not the setting** (#1583). If the setting
+                // were read again here, the Undo of a user who changed the setting after the
+                // forward transfer would rewrite the permissions to a different state as a side
+                // effect of reverting.
                 jm.request_move_items(
                     undo_transfer_sources(record),
                     src_parent.clone(),
@@ -5386,28 +6000,33 @@ impl UndoController {
                     crate::application::job_manager::TransferBehavior {
                         acl: crate::domain::acl::AclAction::Restore(acl_snapshots.clone()),
                         preserve_dir_timestamps,
-                        // **戻し転送に無人モードは効かせない**（#1448）。戻し先に何かあるのは
-                        // 「取り消したい操作が上書きしていた」ときで、そこを設定の方針で
-                        // 黙って処理すると取り消しが 2 度目の破壊になる。ここは確認を出す。
+                        // **Unattended mode is not applied to a return transfer** (#1448).
+                        // Something being at the revert destination means "the operation to undo
+                        // had overwritten it", and handling that silently by the setting's policy
+                        // would make the Undo a second destruction. A confirmation is shown here.
                         unattended: None,
-                        // 許容差（#1485）は**設定どおり**。無人モードと違って「何をするか」を
-                        // 決めないので、戻し転送で黙らせる理由が無い——出す確認ダイアログの
-                        // 「新しい」印が、前向きの転送と同じ規則で付くほうが読み違えない。
+                        // The tolerance (#1485) is **as set**. Unlike unattended mode it does not
+                        // decide "what to do", so there is no reason to silence it in a return
+                        // transfer — the "newer" mark in the confirmation dialog it shows is less
+                        // misleading when it is attached by the same rule as the forward transfer.
                         timestamp_tolerance: config_timestamp_tolerance,
-                        // 移動の戻し転送に検証は無い（#1387。検証はコピーだけ）。
+                        // A return transfer of a move has no verification (#1387; verification is
+                        // for copies only).
                         verify: false,
                     },
                 )
             }
-            // 複製の Undo: 生成物群をごみ箱送り（#1427）。単一複製の頃は `Create` の Undo が
-            // 1 件を消していたのと同じ動作を、実際に作れた全件へ広げたもの。
+            // The Undo of a Duplicate: sends the created items to the Recycle Bin (#1427). It
+            // extends to all items actually created the same behavior by which the Undo of a
+            // `Create` deleted one item back when duplicating was single.
             OperationRecord::Duplicate { fs, items, .. } => {
                 let created: Vec<PathBuf> = items.iter().map(|i| i.created.clone()).collect();
                 let names = items.iter().map(|i| i.item.new_name.clone()).collect();
                 jm.request_delete_items(TransferSource::all_from(created, names, fs), hwnd)
             }
-            // 一括フォルダー作成の Undo: 新規に作った根だけをごみ箱送り（#1365）。既存だった
-            // 中間・葉は根の外なので消えない。
+            // The Undo of a batch folder creation: sends only the newly created roots to the
+            // Recycle Bin (#1365). The intermediate folders and leaves that already existed are
+            // outside the roots, so they are not deleted.
             OperationRecord::CreateDirs {
                 fs, created_roots, ..
             } => {
@@ -5417,49 +6036,54 @@ impl UndoController {
                     hwnd,
                 )
             }
-            // ファイル一括作成の Undo: 作ったファイル群をごみ箱送り（#2678）。
+            // The Undo of a batch file creation: sends created files to the Recycle Bin (#2678).
             OperationRecord::CreateFiles { fs, created, .. } => {
                 let names = file_names(created);
                 jm.request_delete_items(TransferSource::all_from(created.clone(), names, fs), hwnd)
             }
-            // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
+            // The Undo of a Shortcut: sends the created .lnk files to the Recycle Bin (#590).
             OperationRecord::Shortcut { fs, items } => {
                 let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
                 let names = file_names(&lnks);
                 jm.request_delete_items(TransferSource::all_from(lnks, names, fs), hwnd)
             }
-            // リンクの Undo: 生成したリンク群を、控えと照合してからごみ箱送り（#1342 / #2369）。
+            // The Undo of a Link: sends the created links to the Recycle Bin after checking them
+            // against the notes (#1342 / #2369).
             OperationRecord::Link { fs, items, .. } => jm.request_undo_create_links(
                 items.iter().map(|i| (i.link.clone(), i.identity)).collect(),
                 fs.clone(),
                 hwnd,
             ),
-            // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
-            // 同じ一括リネームジョブとして投入する（#935）。
+            // The Undo of a batch rename: submits the reverse plan (new_path -> old_name in reverse
+            // order) as the same batch rename job as the forward one (#935).
             OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
                 undo.to_undo_plan(),
                 crate::domain::file_system::RenameIntent::RestoreName,
                 fs.clone(),
                 hwnd,
             ),
-            // 属性一括変更の Undo: その操作が変えたビットだけ旧属性へ戻す（#939 / #1464）。
+            // The Undo of a batch attribute change: reverts only the bits that the operation
+            // changed to the old attributes (#939 / #1464).
             OperationRecord::SetAttributes { fs, items } => {
                 let entries = items.iter().map(AttrChangeItem::undo_entry).collect();
                 jm.request_change_attributes(entries, fs.clone())
             }
-            // タイムスタンプ一括変更の Undo: 各項目を旧日時（変更した種別のみ）へ戻す（#939）。
+            // The Undo of a batch timestamp change: reverts each item to its old time (only the
+            // kinds that were changed) (#939).
             OperationRecord::UpdateTimestamps { fs, items } => {
                 let entries = items.iter().map(|i| (i.path.clone(), i.old)).collect();
                 let names = items.iter().map(|i| i.name.clone()).collect();
                 jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
-            // 画像の回転の Undo: 回したファイルを逆向きへ無劣化で回す（#2016）。
+            // The Undo of an image rotation: rotates the rotated files in the reverse direction
+            // losslessly (#2016).
             OperationRecord::RotateImages { items, turn, .. } => {
                 Self::request_rotate(jm, items, turn.inverse())
             }
             OperationRecord::Opaque { .. } => None,
         });
-        // 上書きして作ったリンクは Undo で消さない。黙って一部だけ戻さず件数を知らせる（#2380）。
+        // Links created by overwriting are not deleted by Undo. Instead of silently reverting only
+        // part, the count is reported (#2380).
         if job_id.is_some() && overwritten_links > 0 {
             Self::toast_warning(
                 state,
@@ -5474,15 +6098,18 @@ impl UndoController {
         );
     }
 
-    /// レコードの前向き操作を再適用し、`Redo` 文脈で pending 登録する。
+    /// Re-applies the forward operation of the record and registers it as pending with the `Redo`
+    /// context.
     fn submit_forward(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
-        // Redo は**前向きの転送**なので、アクセス権の調整も設定に従う（#1583）。記録に従う
-        // のは Undo の戻し転送だけ。フォルダーの更新日時（#1486）も同じ設定から解く。
+        // Redo is a **forward transfer**, so the adjustment of access rights also follows the
+        // setting (#1583). Only the return transfer of Undo follows the record. The modification
+        // time of folders (#1486) is also resolved from the same setting.
         let policy = super::file_operation_controller::transfer_policy(state);
-        // 移動の振る舞いは `redo_move_behavior` が同じ `policy` から組む。
+        // The behavior of a move is built by `redo_move_behavior` from the same `policy`.
         let copy_acl = policy.copy_acl.clone();
-        // 仮想ごみ箱へ退避した削除のやり直し（#1434）が、設定を切られていたときの方針の材料。
+        // The material for the policy when the setting has been turned off on the redo of a
+        // deletion that was set aside into the Virtual Trash (#1434).
         let redo_config = state
             .services
             .config_repository
@@ -5514,23 +6141,25 @@ impl UndoController {
                 CreateKind::File { parent } => {
                     jm.request_create_file(parent.clone(), name.clone(), fs.clone(), hwnd)
                 }
-                // テンプレート（#884）は中身ごと再生成する。`request_create_file` に流すと
-                // 内容が失われて 0 バイトになる。
+                // A template (#884) is regenerated together with its contents. Routing it into
+                // `request_create_file` would lose the contents and leave 0 bytes.
                 CreateKind::FromTemplate { template, .. } => {
                     jm.request_create_from_template(template.clone(), created.clone())
                 }
             },
-            // 複製の Redo: 記録した項目を同じ名前で作り直す（#1427）。名前は解決済みのものを
-            // そのまま使う——Undo でごみ箱へ送った後なので空いており、採番し直すと Redo の
-            // 結果が元と別名になる。
+            // The Redo of a Duplicate: recreates the recorded items under the same names (#1427).
+            // The already resolved names are used as they are — they are free because the items
+            // were sent to the Recycle Bin by Undo, and numbering them again would make the result
+            // of Redo have a different name from the original.
             OperationRecord::Duplicate { fs, items } => jm.request_duplicate_items(
                 items.iter().map(|i| i.item.clone()).collect(),
                 fs.clone(),
                 hwnd,
                 copy_acl,
             ),
-            // 一括フォルダー作成の Redo: 記録した項目を同じ親へ投げ直す（#1365）。Undo で
-            // ごみ箱へ送った根は無いので作り直され、既存の段はスキップされる。結果は使い捨て。
+            // The Redo of a batch folder creation: resubmits the recorded items to the same parent
+            // (#1365). The roots sent to the Recycle Bin by Undo are gone, so they are recreated,
+            // and levels that already exist are skipped. The result is thrown away.
             OperationRecord::CreateDirs {
                 fs,
                 parent,
@@ -5543,9 +6172,11 @@ impl UndoController {
                 hwnd,
                 Default::default(),
             ),
-            // ファイル一括作成の Redo: 記録した名前で同じ中身を作り直す（#2678）。採番し直さない
-            // ——Undo で送った後なので空いており、別名にするとやり直しの結果が元と食い違う。
-            // 埋まっていれば（利用者が同じ名前を作った）その項目だけ失敗する。結果は使い捨て。
+            // The Redo of a batch file creation: recreates the same contents under the recorded
+            // names (#2678). It does not number them again — they are free because the items were
+            // sent away by Undo, and giving another name would make the result of the redo differ
+            // from the original. If a name is taken (the user created the same name), only that
+            // item fails. The result is thrown away.
             OperationRecord::CreateFiles {
                 parent,
                 template,
@@ -5557,8 +6188,9 @@ impl UndoController {
                 file_names(created),
                 Default::default(),
             ),
-            // 仮想ごみ箱（#1434）へ退避した削除の Redo は、もう一度退避する。方針は
-            // `for_redo`——設定を切ったあとでも恒久削除に化けさせない。
+            // The Redo of a deletion set aside into the Virtual Trash (#1434) sets it aside again.
+            // The policy is `for_redo` — it is not turned into a permanent deletion even after the
+            // setting has been turned off.
             OperationRecord::Delete {
                 fs,
                 paths,
@@ -5576,14 +6208,16 @@ impl UndoController {
                     )
                 })),
             ),
-            // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
+            // The Redo of a Delete: sends the original paths to the Recycle Bin again (they are at
+            // their original location because Undo restored them).
             OperationRecord::Delete {
                 fs, paths, names, ..
             } => jm.request_delete_items(
                 TransferSource::all_from(paths.clone(), names.clone(), fs),
                 hwnd,
             ),
-            // Copy の Redo: src 群を dest_dir へ**同じ配置で**再コピー（#1645）。
+            // The Redo of a Copy: copies the src items again to dest_dir **with the same
+            // placement** (#1645).
             record @ OperationRecord::Copy {
                 dest_fs, dest_dir, ..
             } => jm.request_copy_items(
@@ -5591,10 +6225,11 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
-                // Redo は前向きの転送のやり直しなので、前向きと同じ振る舞いで流す（#1448）。
+                // Redo is a redo of the forward transfer, so it runs with the same behavior as the
+                // forward one (#1448).
                 policy.behavior(copy_acl, false),
             ),
-            // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
+            // The Redo of a Move: moves the src items again to dest_dir with the same placement.
             record @ OperationRecord::Move {
                 dest_fs,
                 dest_dir,
@@ -5605,16 +6240,18 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
-                // Copy の Redo と同じ理由で前向きの振る舞いを使う（#1448）。照合だけは
-                // 設定でなく元の移動の実効値に従う（#2621）。
+                // The forward behavior is used for the same reason as the Redo of a Copy (#1448).
+                // Only the verification follows the effective value of the original move rather
+                // than the setting (#2621).
                 redo_move_behavior(&policy, *verify),
             ),
-            // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
+            // The Redo of a Shortcut: regenerates from items (link target, .lnk) (#590).
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
-            // リンクの Redo: items（出所, 生成したリンク）から記録した名前で作り直す（#1342）。
-            // **戻し転送と同じ理由で無人モードは効かせない**（#1448）——宛先に何かあるのは
-            // 「取り消したい操作が上書きしていた」ときで、そこを設定の方針で黙って処理すると
-            // 取り消しが 2 度目の破壊になる。
+            // The Redo of a Link: recreates from items (source, created link) under the recorded
+            // names (#1342). **Unattended mode is not applied, for the same reason as a return
+            // transfer** (#1448) — something being at the destination means "the operation to undo
+            // had overwritten it", and handling that silently by the setting's policy would make
+            // the Undo a second destruction.
             OperationRecord::Link {
                 fs,
                 dest_dir,
@@ -5642,25 +6279,27 @@ impl UndoController {
                     .collect();
                 jm.request_redo_create_links(sources, dest_dir.clone(), fs.clone(), *mode)
             }
-            // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
+            // The Redo of a batch rename: re-applies the forward plan old_path -> new_name (#935).
             OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
                 undo.to_redo_plan(),
                 crate::domain::file_system::RenameIntent::NewName,
                 fs.clone(),
                 hwnd,
             ),
-            // 属性一括変更の Redo: その操作が変えたビットだけ付け直す（#939 / #1464）。
+            // The Redo of a batch attribute change: sets again only the bits that the operation
+            // changed (#939 / #1464).
             OperationRecord::SetAttributes { fs, items } => {
                 let entries = items.iter().map(AttrChangeItem::redo_entry).collect();
                 jm.request_change_attributes(entries, fs.clone())
             }
-            // タイムスタンプ一括変更の Redo: 各項目を新日時（変更した種別のみ）へ設定する（#939）。
+            // The Redo of a batch timestamp change: sets each item to its new time (only the kinds
+            // that were changed) (#939).
             OperationRecord::UpdateTimestamps { fs, items } => {
                 let entries = items.iter().map(|i| (i.path.clone(), i.new)).collect();
                 let names = items.iter().map(|i| i.name.clone()).collect();
                 jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
-            // 画像の回転の Redo: 同じ向きへ無劣化で回し直す（#2016）。
+            // The Redo of an image rotation: rotates again the same way, losslessly (#2016).
             OperationRecord::RotateImages { items, turn, .. } => {
                 Self::request_rotate(jm, items, *turn)
             }
@@ -5674,9 +6313,10 @@ impl UndoController {
         );
     }
 
-    /// 画像の回転の Undo / Redo を投げる（#2016）。無劣化だけで回す——記録に載るのは無劣化で
-    /// 回せた項目だけで、その逆と回し直しも無劣化で回る。結果の受け皿は読まない（済み／未済は
-    /// 実績の `(p, p)` から `split_bulk_change` が分ける）。
+    /// Submits the Undo / Redo of an image rotation (#2016). It rotates only losslessly — only the
+    /// items that could be rotated losslessly are on the record, and their reverse and re-rotation
+    /// also rotate losslessly. The receiver of the result is not read (done / not done is split by
+    /// `split_bulk_change` from the `(p, p)` of the results).
     fn request_rotate(
         jm: &crate::application::job_manager::JobManager,
         items: &[PathBuf],
@@ -5702,7 +6342,7 @@ impl UndoController {
         )
     }
 
-    /// JobManager を借用してジョブ投入クロージャを実行する。未設定なら `None`。
+    /// Borrows the JobManager and runs the job-submission closure. `None` if it is not set.
     fn with_jm<F>(state: &WindowState, f: F) -> Option<JobId>
     where
         F: FnOnce(&JobManager) -> Option<JobId>,
@@ -5710,7 +6350,8 @@ impl UndoController {
         state.services.job_manager.as_ref().and_then(f)
     }
 
-    /// 投入結果を受けて処理中カウント・操作ラベル・pending 文脈を登録する。
+    /// Takes the submission result and registers the in-progress count, the operation label and the
+    /// pending context.
     fn finish_submit(
         state: &mut WindowState,
         job_id: Option<JobId>,
@@ -5739,8 +6380,9 @@ mod tests {
         OperationRecord::Opaque { op_type: 999 }
     }
 
-    /// ごみ箱内パスを `trash_paths` に持つ Delete レコード（捕捉済み）。`fs` は
-    /// 渡されたものを使い、ごみ箱能力の有無で可逆性を切り替えてテストする。
+    /// A Delete record that has paths in the Recycle Bin in `trash_paths` (captured). `fs` uses
+    /// what is passed, and the tests switch reversibility by the presence of Recycle Bin
+    /// capability.
     fn delete_record(fs: Arc<dyn FileSystem>, trash_paths: Vec<PathBuf>) -> OperationRecord {
         OperationRecord::Delete {
             virtual_trash: None,
@@ -5754,7 +6396,8 @@ mod tests {
     #[test]
     fn forward_success_pushes_undo_and_clears_redo() {
         let mut s = UndoState::default();
-        // 既存の redo 系列を用意し、前向き操作成功でクリアされることを確認する。
+        // Prepare an existing redo sequence and confirm that it is cleared by a successful forward
+        // operation.
         s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
@@ -5766,7 +6409,7 @@ mod tests {
         assert!(s.pending.is_empty());
     }
 
-    /// 前向き操作を `n` 本完了させ、積まれた段の id を返す（#1463）。
+    /// Completes `n` forward operations and returns the ids of the pushed steps (#1463).
     fn complete_forwards(s: &mut UndoState, n: u64) {
         for raw in 0..n {
             let id = JobId::from_raw(1000 + raw);
@@ -5787,8 +6430,9 @@ mod tests {
         assert!(s.undo_stack.iter().all(|e| e.meta.recorded_at.is_some()));
     }
 
-    /// 任意選択 Undo で途中から抜いた段が失敗したら、先頭でなく元の位置へ戻る（#1463）。
-    /// 先頭へ戻ると、次の `Z` が古い段を先に取り消し、依存の判定も逆向きに読まれる。
+    /// If a step pulled out of the middle by a selective Undo fails, it goes back to its original
+    /// position, not to the top (#1463). If it went back to the top, the next `Z` would undo the
+    /// older step first, and the dependency decision would also be read the wrong way round.
     #[test]
     fn reinsert_returns_failed_middle_undo_to_its_position() {
         let mut s = UndoState::default();
@@ -5803,8 +6447,9 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// `Z` の取り消しの最中に別の前向き操作が完了してから取り消しが失敗したら、戻る段は
-    /// 新しい操作の**下**に入る（#1463。操作順を保つ）。
+    /// If another forward operation completes during the Undo by `Z` and then the Undo fails, the
+    /// step that goes back enters **below** the new operation (#1463; this keeps the order of
+    /// operations).
     #[test]
     fn forward_landing_during_undo_stays_above_failed_entry() {
         let mut s = UndoState::default();
@@ -5894,7 +6539,8 @@ mod tests {
 
     #[test]
     fn delete_with_trash_paths_is_undoable() {
-        // ごみ箱内パスを捕捉済み＋ごみ箱能力ありのローカル FS → 復元可能（#563）。
+        // Paths in the Recycle Bin captured + a local file system with Recycle Bin capability ->
+        // restorable (#563).
         let rec = delete_record(
             local_fs(),
             vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")],
@@ -5904,20 +6550,22 @@ mod tests {
 
     #[test]
     fn delete_without_trash_paths_is_not_undoable() {
-        // 捕捉漏れ／恒久削除で trash_paths が空なら、ごみ箱能力があっても Undo 不可（#563）。
+        // If trash_paths is empty because of a missed capture / permanent deletion, it cannot be
+        // undone even with Recycle Bin capability (#563).
         let rec = delete_record(local_fs(), vec![]);
         assert!(!rec.is_undoable());
     }
 
     #[test]
     fn delete_on_non_shell_actionable_fs_is_not_undoable() {
-        // ごみ箱能力の無い FS（クラウド相当）は trash_paths があっても復元不可。
+        // A file system without Recycle Bin capability (equivalent to a cloud) cannot be restored
+        // even with trash_paths.
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let rec = delete_record(fs, vec![PathBuf::from("trash")]);
         assert!(!rec.is_undoable());
     }
 
-    // ─── サーバー側ごみ箱の復元（#2712）の Undo の分け方 ───────────────────────
+    // ─── How the Undo of a restore from the server-side bin (#2712) is split ───────────
 
     fn trash_restorable_fs() -> Arc<dyn FileSystem> {
         let mock = MockFileSystem::new(vec![]);
@@ -5925,7 +6573,7 @@ mod tests {
         Arc::new(mock)
     }
 
-    /// `ids` を削除した記録（`trash == src`、名前は `<id>.txt`）。
+    /// A record of having deleted `ids` (`trash == src`, the name is `<id>.txt`).
     fn gd_delete_entry(ids: &[&str]) -> HistoryEntry {
         OperationRecord::Delete {
             fs: trash_restorable_fs(),
@@ -5943,7 +6591,8 @@ mod tests {
         .into()
     }
 
-    /// `restore_trashed` の実績（戻せた分と、ごみ箱にも無い分）。
+    /// The results of `restore_trashed` (what could be reverted, and what is not in the bin
+    /// either).
     fn gd_restore_info(restored: &[&str], gone: &[&str]) -> TransferUndoInfo {
         let p = |i: &&str| PathBuf::from(format!("gdrive://{i}"));
         TransferUndoInfo {
@@ -5955,7 +6604,8 @@ mod tests {
         }
     }
 
-    /// 記録の `(names)`。`paths` / `trash_paths` と同順同数であることも確かめる。
+    /// The `(names)` of the record. It also checks that they are in the same order and count as
+    /// `paths` / `trash_paths`.
     fn gd_names(e: &HistoryEntry) -> Vec<String> {
         match &e.record {
             OperationRecord::Delete {
@@ -5968,7 +6618,7 @@ mod tests {
                 assert_eq!(paths, trash_paths);
                 names.clone()
             }
-            _ => panic!("Delete であること"),
+            _ => panic!("must be a Delete"),
         }
     }
 
@@ -5976,8 +6626,9 @@ mod tests {
         v.iter().map(|i| format!("{i}.txt")).collect()
     }
 
-    /// A は戻り B は一時的な失敗: 戻せた A は Redo 側、B は Undo 側に残る。実績を捨てて全体を
-    /// Undo に戻すと、戻った A が Redo に載らず落ちる。
+    /// A is reverted and B has a transient failure: the reverted A stays on the Redo side and B on
+    /// the Undo side. If the results were discarded and the whole thing went back to Undo, the
+    /// reverted A would not be put on Redo and would fall through.
     #[test]
     fn trash_restore_undo_partial_moves_restored_to_redo() {
         let entry = gd_delete_entry(&["A", "B"]);
@@ -5986,9 +6637,9 @@ mod tests {
                 assert_eq!(gd_names(&done), names_of(&["A"]));
                 assert_eq!(gd_names(&rest), names_of(&["B"]));
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("must be Partial"),
         }
-        // 成功で全件戻れば Whole、何も戻らなければ Unchanged。
+        // Whole if everything was reverted on success, Unchanged if nothing was reverted.
         assert!(matches!(
             split_history_outcome(&entry, true, true, Some(&gd_restore_info(&["A", "B"], &[]))),
             HistoryOutcome::Whole
@@ -5999,7 +6650,8 @@ mod tests {
         ));
     }
 
-    /// A は戻り B はごみ箱にも無い: A は Redo 側、B は記録から外れる（どちらにも残らない）。
+    /// A is reverted and B is not in the bin either: A goes to the Redo side and B drops out of the
+    /// record (it stays in neither).
     #[test]
     fn trash_restore_undo_drops_gone_items() {
         let entry = gd_delete_entry(&["A", "B"]);
@@ -6008,11 +6660,12 @@ mod tests {
                 assert_eq!(gd_names(&done.expect("done")), names_of(&["A"]));
                 assert!(rest.is_none());
             }
-            _ => panic!("Reduced であること"),
+            _ => panic!("must be Reduced"),
         }
     }
 
-    /// 全部ごみ箱にも無い: 記録ごと消える。残すと先頭に居座って `Z` が古い履歴へ届かない。
+    /// None is in the bin either: the whole record disappears. If it were kept, it would sit on top
+    /// and `Z` could not reach the older history.
     #[test]
     fn trash_restore_undo_all_gone_discards_record() {
         let entry = gd_delete_entry(&["A", "B"]);
@@ -6030,7 +6683,8 @@ mod tests {
         ));
     }
 
-    /// A は無く B は一時的な失敗: A は捨て、B だけ Undo 側に残して再試行できる。
+    /// A is gone and B has a transient failure: A is discarded and only B stays on the Undo side so
+    /// it can be retried.
     #[test]
     fn trash_restore_undo_gone_and_failed_keeps_rest() {
         let entry = gd_delete_entry(&["A", "B"]);
@@ -6039,12 +6693,14 @@ mod tests {
                 assert!(done.is_none());
                 assert_eq!(gd_names(&rest.expect("rest")), names_of(&["B"]));
             }
-            _ => panic!("Reduced であること"),
+            _ => panic!("must be Reduced"),
         }
     }
 
-    /// `apply_completion` を通して: 全部ごみ箱に無い Undo の完了後、その記録は Undo スタックから
-    /// 消え、下の記録が先頭になる（Redo にも載らない）。`Unchanged` 扱いだと記録が居座って落ちる。
+    /// Through `apply_completion`: after the completion of an Undo in which none of the items is in
+    /// the bin, the record disappears from the Undo stack and the record below becomes the top (it
+    /// is not put on Redo either). Treated as `Unchanged`, the record would sit there and fall
+    /// through.
     #[test]
     fn trash_restore_undo_all_gone_unblocks_the_stack() {
         let mut s = UndoState::default();
@@ -6063,7 +6719,8 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// 削除ジョブ（Redo の再削除）の実績: `sent` をごみ箱へ送れた（`trash == src`）。
+    /// The results of a delete job (the second deletion of Redo): `sent` could be sent to the bin
+    /// (`trash == src`).
     fn gd_redelete_info(sent: &[&str]) -> TransferUndoInfo {
         let p = |i: &&str| PathBuf::from(format!("gdrive://{i}"));
         TransferUndoInfo {
@@ -6075,8 +6732,9 @@ mod tests {
         }
     }
 
-    /// Redo（再びごみ箱へ）の部分成功・途中キャンセル: 送れた A は Undo 側、B は Redo 側に残る。
-    /// 分けずに全体を Redo へ戻すと、ごみ箱にある A がどの記録にも載らない（PR#2723 レビュー P2）。
+    /// Partial success / cancel midway of Redo (to the bin again): the A that was sent stays on the
+    /// Undo side and B on the Redo side. If the whole thing went back to Redo without splitting, A
+    /// in the bin would be on no record (PR#2723 review P2).
     #[test]
     fn trash_delete_redo_partial_moves_sent_to_undo() {
         let entry = gd_delete_entry(&["A", "B"]);
@@ -6085,9 +6743,9 @@ mod tests {
                 assert_eq!(gd_names(&done), names_of(&["A"]));
                 assert_eq!(gd_names(&rest), names_of(&["B"]));
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("must be Partial"),
         }
-        // 全件送れれば Whole、何も送れなければ Unchanged。
+        // Whole if every item could be sent, Unchanged if none could.
         assert!(matches!(
             split_history_outcome(&entry, false, true, Some(&gd_redelete_info(&["A", "B"]))),
             HistoryOutcome::Whole
@@ -6098,8 +6756,9 @@ mod tests {
         ));
     }
 
-    /// `apply_completion` を通して: A だけ送れて失敗した Redo の後、Undo の先頭は A だけの Delete
-    /// （`trash_paths` も A）で、Redo には B だけが残る。直後の `Z` が A を戻せる。
+    /// Through `apply_completion`: after a Redo that sent only A and failed, the top of Undo is a
+    /// Delete of A only (`trash_paths` is also A), and only B remains in Redo. The immediately
+    /// following `Z` can revert A.
     #[test]
     fn trash_delete_redo_partial_keeps_sent_item_undoable() {
         let mut s = UndoState::default();
@@ -6109,16 +6768,16 @@ mod tests {
 
         s.apply_completion(id, false, Some(gd_redelete_info(&["A"])), Vec::new());
 
-        let top = s.undo_stack.last().expect("A の記録が Undo に載る");
+        let top = s.undo_stack.last().expect("the record of A is on Undo");
         assert_eq!(gd_names(top), names_of(&["A"]));
         assert!(top.record.is_undoable());
         assert_eq!(s.redo_stack.len(), 1);
         assert_eq!(gd_names(&s.redo_stack[0]), names_of(&["B"]));
     }
 
-    // ─── #935 一括リネーム Undo ──────────────────────────────────────────────
+    // ─── #935 Undo of a batch rename ─────────────────────────────────────────
 
-    /// `old1.txt -> new1.txt` / `old2.txt -> new2.txt` の実績を持つ一括リネームレコード。
+    /// A batch rename record that has the results `old1.txt -> new1.txt` / `old2.txt -> new2.txt`.
     fn batch_rename_record(fs: Arc<dyn FileSystem>) -> OperationRecord {
         use crate::application::batch_rename::RenamedEntry;
         let entry = |n: u32| RenamedEntry {
@@ -6142,14 +6801,16 @@ mod tests {
 
     #[test]
     fn batch_rename_is_not_undoable_on_non_shell_actionable_fs() {
-        // ごみ箱能力の無い FS（クラウド相当）は単一 Rename と同様に Undo 対象外。
+        // A file system without Recycle Bin capability (equivalent to a cloud) is excluded from
+        // Undo, the same as a single Rename.
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         assert!(!batch_rename_record(fs).is_undoable());
     }
 
     #[test]
     fn batch_rename_with_no_entries_is_not_undoable() {
-        // 実績 0 件（1 件も改名できなかった）レコードは戻す対象が無いため Undo 不可。
+        // A record with 0 results (no item could be renamed) has nothing to revert, so it cannot be
+        // undone.
         let rec = OperationRecord::BatchRename {
             fs: local_fs(),
             undo: BatchRenameUndo::default(),
@@ -6157,10 +6818,10 @@ mod tests {
         assert!(!rec.is_undoable());
     }
 
-    // ─── #2376 元の名前を正確に戻せない改名 ─────────────────────────────────
+    // ─── #2376 Renames whose original name cannot be reverted exactly ───────
 
-    /// `C:\d\` 直下の `a<未対サロゲート>b.txt`。`String` では表せない（一覧の表示名は
-    /// `a\u{FFFD}b.txt` に落ちる, #1563）。
+    /// `a<lone surrogate>b.txt` directly under `C:\d\`. It cannot be represented as a `String` (the
+    /// display name in the list falls to `a\u{FFFD}b.txt`, #1563).
     fn unpaired_surrogate_path() -> PathBuf {
         use std::os::windows::ffi::OsStringExt;
         let mut wide: Vec<u16> = "C:\\d\\a".encode_utf16().collect();
@@ -6169,8 +6830,9 @@ mod tests {
         PathBuf::from(std::ffi::OsString::from_wide(&wide))
     }
 
-    /// 元の名前を `String` で表せない単独リネームは Undo できない（#2376）。表示名の
-    /// `a\u{FFFD}b.txt` へ戻すと、元の名前ではない別のファイル名を黙って作る。
+    /// A single rename whose original name cannot be represented as a `String` cannot be undone
+    /// (#2376). Reverting to the display name `a\u{FFFD}b.txt` would silently create a different
+    /// file name that is not the original one.
     #[test]
     fn rename_with_unpaired_surrogate_name_is_not_undoable() {
         let rename_from = |old_path: PathBuf| OperationRecord::Rename {
@@ -6182,15 +6844,15 @@ mod tests {
         };
         assert!(
             !rename_from(unpaired_surrogate_path()).is_undoable(),
-            "表せない名前へは戻せない"
+            "cannot revert to a name that cannot be represented"
         );
-        // 対照: 名前そのものに U+FFFD を持つ（実名が表せる）なら戻せる。`old_name` ではなく
-        // `old_path` で判定していることを固定する。
+        // Control: it can be reverted if the name itself contains U+FFFD (the real name can be
+        // represented). This pins that the decision uses `old_path`, not `old_name`.
         assert!(rename_from(PathBuf::from("C:\\d\\a\u{FFFD}b.txt")).is_undoable());
     }
 
-    /// 一括リネームは 1 件でも戻せない名前があれば全体を Undo 不可にする（#2376。1 バッチ =
-    /// 1 操作なので一部だけ戻さない）。
+    /// A batch rename becomes entirely non-undoable if even one name cannot be reverted (#2376;
+    /// 1 batch = 1 operation, so only part is not reverted).
     #[test]
     fn batch_rename_with_one_unrestorable_entry_is_not_undoable() {
         let mut rec = batch_rename_record(local_fs());
@@ -6202,7 +6864,8 @@ mod tests {
         assert!(!rec.is_undoable());
     }
 
-    /// 投入時の「全件成功すればこうなる」リスト（old{n} -> new{n} を n 件）。
+    /// The list at submission time of "this is what it becomes if every item succeeds" (n items of
+    /// old{n} -> new{n}).
     fn pending_batch(fs: Arc<dyn FileSystem>, n: u32) -> PendingBatchRename {
         use crate::application::batch_rename::RenamedEntry;
         PendingBatchRename {
@@ -6220,7 +6883,7 @@ mod tests {
         }
     }
 
-    /// 実績（実際に改名できた対）を載せた完了通知。
+    /// A completion notification carrying the results (the pairs that were actually renamed).
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -6252,7 +6915,7 @@ mod tests {
         }
     }
 
-    /// 単独リネームの前向き記録（計画上は `C:\d\a.txt` -> `C:\d\b.txt`）。
+    /// The forward record of a single rename (in the plan, `C:\d\a.txt` -> `C:\d\b.txt`).
     fn rename_record() -> OperationRecord {
         OperationRecord::Rename {
             fs: local_fs(),
@@ -6274,12 +6937,13 @@ mod tests {
             OperationRecord::Rename {
                 new_path, new_name, ..
             } => (new_path.clone(), new_name.clone()),
-            _ => panic!("Rename が返るべき"),
+            _ => panic!("a Rename should be returned"),
         }
     }
 
-    /// #2353: シェルが衝突回避で付けた実宛先（`b (2).txt`）が記録される。計画上の `b.txt` の
-    /// ままだと、Undo が衝突した他人のファイルを改名する。
+    /// #2353: The actual destination (`b (2).txt`) that the shell attached to avoid a collision is
+    /// recorded. If it stayed at the planned `b.txt`, Undo would rename someone else's colliding
+    /// file.
     #[test]
     fn build_rename_record_uses_actual_destination() {
         let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
@@ -6290,7 +6954,8 @@ mod tests {
         );
     }
 
-    /// #2353: 実宛先を運ばない FS（`None`）や旧パスの合わない対、`Rename` 以外は変えない。
+    /// #2353: A file system that does not carry the actual destination (`None`), a pair whose old
+    /// path does not match, and anything other than `Rename` are not changed.
     #[test]
     fn build_rename_record_keeps_plan_without_actual() {
         let planned = (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string());
@@ -6309,7 +6974,8 @@ mod tests {
         ));
     }
 
-    /// #2353: 完了通知の実績が `apply_completion` を経て、積まれる Rename に反映される。
+    /// #2353: The results of the completion notification go through `apply_completion` and are
+    /// reflected in the Rename that is pushed.
     #[test]
     fn forward_rename_completion_records_actual_destination() {
         let mut s = UndoState::default();
@@ -6319,7 +6985,7 @@ mod tests {
         let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
         assert_eq!(
-            rename_dest(&s.undo_stack.last().expect("積まれる").record),
+            rename_dest(&s.undo_stack.last().expect("is pushed").record),
             (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
         );
     }
@@ -6338,12 +7004,13 @@ mod tests {
     fn created_of(rec: &OperationRecord) -> (PathBuf, String) {
         match rec {
             OperationRecord::Create { created, name, .. } => (created.clone(), name.clone()),
-            _ => panic!("Create が返るべき"),
+            _ => panic!("a Create should be returned"),
         }
     }
 
-    /// #2344: 新規フォルダーは完了通知が運んだ実パス（シェルが衝突で付けた `folder (2)`）で
-    /// 記録される。計画の `folder` のままだと、Undo が衝突した他人のフォルダーを消す。
+    /// #2344: A new folder is recorded with the actual path carried by the completion notification
+    /// (`folder (2)`, which the shell attached on a collision). If it stayed at the planned
+    /// `folder`, Undo would delete someone else's colliding folder.
     #[test]
     fn forward_create_dir_completion_records_actual_created_path() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -6354,13 +7021,14 @@ mod tests {
         let info = rename_info("C:\\d", "C:\\d\\folder (2)");
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
         assert_eq!(
-            created_of(&s.undo_stack.last().expect("積まれる").record),
+            created_of(&s.undo_stack.last().expect("is pushed").record),
             (PathBuf::from("C:\\d\\folder (2)"), "folder (2)".to_string())
         );
     }
 
-    /// #2344: やり直し（Redo）で作り直した新規フォルダーも実パスで積み直す。前向きだけ直すと、
-    /// やり直しで `folder (2)` になったとき次の Undo が他人の `folder` を消す。
+    /// #2344: A new folder recreated by a redo (Redo) is also pushed again with its actual path. If
+    /// only the forward direction were fixed, when the redo produced `folder (2)` the next Undo
+    /// would delete someone else's `folder`.
     #[test]
     fn redo_create_dir_completion_records_actual_created_path() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -6371,8 +7039,9 @@ mod tests {
         );
     }
 
-    /// #2344: 途中の階層を含む名前（`2024/Q1`）は最後のセグメントだけが実名になる。丸ごと
-    /// `Q1` にすると Redo が親の直下に作る。
+    /// #2344: For a name that includes intermediate levels (`2024/Q1`), only the last segment
+    /// becomes the real name. If the whole name became `Q1`, Redo would create it directly under
+    /// the parent.
     #[test]
     fn build_create_dir_record_keeps_intermediate_segments_of_the_name() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -6391,7 +7060,8 @@ mod tests {
         );
     }
 
-    /// #2344: 実績が無い・取り消せない FS（クラウド）・`Dir` 以外は計画のまま。
+    /// #2344: With no results, a file system that cannot be undone (cloud), or anything other than
+    /// `Dir`, the plan is kept.
     #[test]
     fn build_create_dir_record_keeps_plan_otherwise() {
         let planned = (PathBuf::from("C:\\d\\folder"), "folder".to_string());
@@ -6417,11 +7087,11 @@ mod tests {
             OperationRecord::Rename {
                 old_path, old_name, ..
             } => (old_path.clone(), old_name.clone()),
-            _ => panic!("Rename が返るべき"),
+            _ => panic!("a Rename should be returned"),
         }
     }
 
-    /// `C:\d\a.txt -> C:\d\b.txt` と `C:\d\c.txt -> C:\d\e.txt` の一括リネーム。
+    /// A batch rename of `C:\d\a.txt -> C:\d\b.txt` and `C:\d\c.txt -> C:\d\e.txt`.
     fn two_item_batch_rename() -> OperationRecord {
         use crate::application::batch_rename::RenamedEntry;
         let entry = |old: &str, new: &str| RenamedEntry {
@@ -6444,13 +7114,14 @@ mod tests {
                 .entries
                 .iter()
                 .map(|e| {
-                    // パスと表示名が食い違っていないことも同時に見る。
+                    // Also check at the same time that the path and the display name do not
+                    // disagree.
                     assert_eq!(e.old_path.file_name().unwrap().to_str(), Some(&*e.old_name));
                     assert_eq!(e.new_path.file_name().unwrap().to_str(), Some(&*e.new_name));
                     (e.old_name.clone(), e.new_name.clone())
                 })
                 .collect(),
-            _ => panic!("BatchRename が返るべき"),
+            _ => panic!("a BatchRename should be returned"),
         }
     }
 
@@ -6463,9 +7134,9 @@ mod tests {
         }
     }
 
-    /// #2353: 単独リネームの Undo（`b.txt -> a.txt`）が、改名後に利用者が作った `a.txt` と衝突して
-    /// `a (2).txt` に戻ったら、Redo の出所を `a (2).txt` にする。`a.txt` のままだと Redo が
-    /// **利用者のファイル**を改名する。
+    /// #2353: If the Undo of a single rename (`b.txt -> a.txt`) collides with an `a.txt` the user
+    /// created after the rename and reverts to `a (2).txt`, the source of Redo becomes
+    /// `a (2).txt`. If it stayed `a.txt`, Redo would rename **the user's file**.
     #[test]
     fn undo_of_rename_that_collided_redoes_from_the_actual_name() {
         let mut s = UndoState::default();
@@ -6474,7 +7145,7 @@ mod tests {
             .insert(id, JobHistoryContext::Undo(history(rename_record())));
         let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
-        let rec = &s.redo_stack.last().expect("Redo へ積まれる").record;
+        let rec = &s.redo_stack.last().expect("pushed onto Redo").record;
         assert_eq!(
             rename_source(rec),
             (PathBuf::from("C:\\d\\a (2).txt"), "a (2).txt".to_string())
@@ -6482,12 +7153,12 @@ mod tests {
         assert_eq!(
             rename_dest(rec),
             (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string()),
-            "改名後の側は変えない"
+            "the post-rename side is not changed"
         );
     }
 
-    /// #2353: 単独リネームの Redo（`a.txt -> b.txt`）が衝突して `b (2).txt` になったら、次の Undo が
-    /// そこから戻るようにする。
+    /// #2353: If the Redo of a single rename (`a.txt -> b.txt`) collides and becomes `b (2).txt`,
+    /// the next Undo reverts from there.
     #[test]
     fn redo_of_rename_that_collided_undoes_from_the_actual_name() {
         let mut s = UndoState::default();
@@ -6496,14 +7167,15 @@ mod tests {
             .insert(id, JobHistoryContext::Redo(history(rename_record())));
         let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
-        let rec = &s.undo_stack.last().expect("Undo へ積まれる").record;
+        let rec = &s.undo_stack.last().expect("pushed onto Undo").record;
         assert_eq!(
             rename_dest(rec),
             (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
         );
     }
 
-    /// #2353: 一括リネームの Undo / Redo も、実績に現れた項目だけを実名へ直す（現れない項目は計画どおり）。
+    /// #2353: The Undo / Redo of a batch rename also fix to the real names only the items that
+    /// appear in the results (items that do not appear stay as planned).
     #[test]
     fn undo_and_redo_of_batch_rename_follow_the_actual_names() {
         let mut s = UndoState::default();
@@ -6512,10 +7184,10 @@ mod tests {
             undo_id,
             JobHistoryContext::Undo(history(two_item_batch_rename())),
         );
-        // 戻しは `new_path -> old_name`。`b.txt` の戻しだけ衝突した。
+        // The revert is `new_path -> old_name`. Only the revert of `b.txt` collided.
         let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
         assert!(s.apply_completion(undo_id, true, Some(info), Vec::new()));
-        let undone = s.redo_stack.pop().expect("Redo へ積まれる").record;
+        let undone = s.redo_stack.pop().expect("pushed onto Redo").record;
         assert_eq!(
             batch_entries(&undone),
             vec![
@@ -6527,11 +7199,11 @@ mod tests {
         let redo_id = JobId::from_raw(2);
         s.pending
             .insert(redo_id, JobHistoryContext::Redo(history(undone)));
-        // やり直しは `old_path -> new_name`。今度は `c.txt` 側が衝突した。
+        // The redo is `old_path -> new_name`. This time the `c.txt` side collided.
         let info = rename_info("C:\\d\\c.txt", "C:\\d\\e (2).txt");
         assert!(s.apply_completion(redo_id, true, Some(info), Vec::new()));
         assert_eq!(
-            batch_entries(&s.undo_stack.last().expect("Undo へ積まれる").record),
+            batch_entries(&s.undo_stack.last().expect("pushed onto Undo").record),
             vec![
                 ("a (2).txt".to_string(), "b.txt".to_string()),
                 ("c.txt".to_string(), "e (2).txt".to_string()),
@@ -6539,10 +7211,12 @@ mod tests {
         );
     }
 
-    /// #2353（PR#2355 レビュー P1）: 一括リネームの前向きの記録も、完了通知の実績（実宛先）で
-    /// 確定する。投入時のエントリは計画値で、プランの後に他プロセスが `b.txt` を作るとシェルは
-    /// `b (2).txt` を付ける——計画のまま積むと次の Undo が衝突相手の `b.txt` を改名する。実績に
-    /// 現れない項目は積まず、計画どおりの項目はそのまま。
+    /// #2353 (PR#2355 review P1): The forward record of a batch rename is also determined by the
+    /// results of the completion notification (the actual destinations). The entries at submission
+    /// time are planned values, and if another process creates `b.txt` after the plan, the shell
+    /// attaches `b (2).txt` — pushing it as planned would make the next Undo rename the colliding
+    /// `b.txt`. Items that do not appear in the results are not pushed, and items as planned stay
+    /// as they are.
     #[test]
     fn forward_batch_rename_completion_records_actual_destinations() {
         use crate::application::batch_rename::RenamedEntry;
@@ -6576,7 +7250,7 @@ mod tests {
             .insert(id, JobHistoryContext::ForwardBatchRename(pending));
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert_eq!(
-            batch_entries(&s.undo_stack.last().expect("積まれる").record),
+            batch_entries(&s.undo_stack.last().expect("is pushed").record),
             vec![
                 ("a.txt".to_string(), "b (2).txt".to_string()),
                 ("c.txt".to_string(), "e.txt".to_string()),
@@ -6584,9 +7258,10 @@ mod tests {
         );
     }
 
-    /// #2353: 戻しが `a (2).txt` に着地したら、当てるタグの付け替えも積み直す付け替えも
-    /// `a (2).txt` へ向ける。記録どおり `a.txt` へ当てると、改名の後に利用者が作った `a.txt` に
-    /// タグが付き、自分のファイルからは外れる。
+    /// #2353: If the revert lands on `a (2).txt`, both the tag re-pointing that is applied and the
+    /// re-pointing that is pushed again are directed to `a (2).txt`. Applying it to `a.txt` as
+    /// recorded would put the tag on the `a.txt` the user created after the rename, and take it off
+    /// their own file.
     #[test]
     fn undo_of_rename_that_collided_retargets_the_tag_changes() {
         let key = |p: &str| {
@@ -6612,12 +7287,13 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Undo(done));
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
         assert_eq!(
-            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            s.redo_stack.last().expect("pushed onto Redo").tag_changes,
             expected
         );
     }
 
-    /// #2353: 実績を運ばない FS（`None`）の Undo / Redo では記録を変えない。
+    /// #2353: In the Undo / Redo of a file system that does not carry results (`None`), the record
+    /// is not changed.
     #[test]
     fn undo_and_redo_of_rename_keep_the_record_without_actual() {
         let mut s = UndoState::default();
@@ -6625,7 +7301,7 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::Undo(history(rename_record())));
         assert!(s.apply_completion(id, true, None, Vec::new()));
-        let rec = s.redo_stack.pop().expect("Redo へ積まれる").record;
+        let rec = s.redo_stack.pop().expect("pushed onto Redo").record;
         assert_eq!(
             rename_source(&rec),
             (PathBuf::from("C:\\d\\a.txt"), "a.txt".to_string())
@@ -6634,12 +7310,12 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Redo(history(rec)));
         assert!(s.apply_completion(id, true, None, Vec::new()));
         assert_eq!(
-            rename_dest(&s.undo_stack.last().expect("Undo へ積まれる").record),
+            rename_dest(&s.undo_stack.last().expect("pushed onto Undo").record),
             (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string())
         );
     }
 
-    /// 3 件の一括リネーム記録（`old{i}.txt <-> new{i}.txt`、i = 1..=3）。
+    /// A batch rename record of 3 items (`old{i}.txt <-> new{i}.txt`, i = 1..=3).
     fn batch3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
         HistoryEntry {
             meta: EntryMeta::default(),
@@ -6652,8 +7328,9 @@ mod tests {
         }
     }
 
-    /// 戻し（`undo`）／やり直し（`!undo`）の実績。`done` は済んだ項目の 0 始まり番号、`back` は
-    /// 着地名の上書き（番号 -> 名前）。戻しは `new_path -> old`、やり直しは `old_path -> new`。
+    /// The results of a revert (`undo`) / redo (`!undo`). `done` is the 0-based numbers of the
+    /// items that are done, and `back` overrides the landing names (number -> name). A revert is
+    /// `new_path -> old`, and a redo is `old_path -> new`.
     fn batch_progress(undo: bool, done: &[usize], back: &[(usize, &str)]) -> TransferUndoInfo {
         let mut info = renamed_info(0, false);
         info.items = done
@@ -6678,13 +7355,13 @@ mod tests {
         info
     }
 
-    /// 記録の `old_name` を並べる（どの項目が載っているかの見分け用）。
+    /// Lists the `old_name` of the record (to tell which items are on it).
     fn old_names(entry: &HistoryEntry) -> Vec<String> {
         match &entry.record {
             OperationRecord::BatchRename { undo, .. } => {
                 undo.entries.iter().map(|e| e.old_name.clone()).collect()
             }
-            _ => panic!("BatchRename が返るべき"),
+            _ => panic!("a BatchRename should be returned"),
         }
     }
 
@@ -6707,9 +7384,11 @@ mod tests {
         assert!(s.apply_completion(id, success, info, Vec::new()));
     }
 
-    /// #2358: 一括リネームの Undo が部分失敗したら、戻せた項目（0・2 番）だけが Redo へ、戻せな
-    /// かった項目（1 番）は Undo に残る。全体を Undo へ戻すと、戻せなかった項目が次の Undo の
-    /// 投入前チェックで記録ごと破棄され二度と戻せず、戻った項目は Redo できない。
+    /// #2358: If the Undo of a batch rename partially fails, only the items that could be reverted
+    /// (numbers 0 and 2) go to Redo, and the item that could not be reverted (number 1) stays on
+    /// Undo. If the whole thing went back to Undo, the item that could not be reverted would be
+    /// discarded with the whole record by the pre-submission check of the next Undo and could never
+    /// be reverted, and the items that were reverted could not be redone.
     #[test]
     fn batch_rename_undo_partial_failure_moves_done_to_redo_and_rest_to_undo() {
         let mut s = UndoState::default();
@@ -6725,7 +7404,8 @@ mod tests {
         assert_eq!(old_names(&s.redo_stack[0]), vec!["old1.txt", "old3.txt"]);
     }
 
-    /// #2358: Redo 側も対称。やり直せた項目だけが Undo へ、残りは Redo に残る。
+    /// #2358: The Redo side is symmetric. Only the items that could be redone go to Undo, and the
+    /// rest stays on Redo.
     #[test]
     fn batch_rename_redo_partial_failure_moves_done_to_undo_and_rest_to_redo() {
         let mut s = UndoState::default();
@@ -6739,7 +7419,8 @@ mod tests {
         assert_eq!(old_names(&s.redo_stack[0]), vec!["old1.txt", "old3.txt"]);
     }
 
-    /// #2358: Redo へ積む済みの部分は、戻しの実績（`a (2).txt` 等）で作り直す（#2353 と同じ）。
+    /// #2358: The done part pushed onto Redo is rebuilt from the results of the revert
+    /// (`a (2).txt` etc.), the same as #2353.
     #[test]
     fn batch_rename_partial_undo_rebuilds_done_part_with_actual_destination() {
         let mut s = UndoState::default();
@@ -6750,7 +7431,7 @@ mod tests {
             Some(batch_progress(true, &[0], &[(0, "old1 (2).txt")])),
         );
         let OperationRecord::BatchRename { undo, .. } = &s.redo_stack[0].record else {
-            panic!("BatchRename が返るべき");
+            panic!("a BatchRename should be returned");
         };
         assert_eq!(undo.entries.len(), 1);
         assert_eq!(undo.entries[0].old_name, "old1 (2).txt");
@@ -6758,11 +7439,12 @@ mod tests {
             undo.entries[0].old_path,
             PathBuf::from("C:\\d\\old1 (2).txt")
         );
-        // 戻せなかった側は記録のまま。
+        // The side that could not be reverted stays as recorded.
         assert_eq!(old_names(&s.undo_stack[0]), vec!["old2.txt", "old3.txt"]);
     }
 
-    /// #2358: 区切りが整合していれば、タグ変更は各項目の区間のまま done / rest へ振り分ける。
+    /// #2358: If the spans are consistent, the tag changes are distributed to done / rest with the
+    /// span of each item kept.
     #[test]
     fn batch_rename_partial_undo_splits_tag_changes_by_spans() {
         let entry = batch3(
@@ -6773,7 +7455,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("Partial should be returned");
         };
         assert_eq!(
             done.tag_changes,
@@ -6783,12 +7465,13 @@ mod tests {
         assert!(rest.tag_changes.is_empty());
         assert_eq!(rest.tag_spans, Some(vec![0]));
 
-        // 済んだのが 1 番だけなら、その項目の区間（0 件）だけが done、残りは rest。
+        // If only number 1 is done, only the span of that item (0 changes) is done, and the rest is
+        // rest.
         let info = batch_progress(true, &[1], &[]);
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("Partial should be returned");
         };
         assert!(done.tag_changes.is_empty());
         assert_eq!(done.tag_spans, Some(vec![0]));
@@ -6799,8 +7482,8 @@ mod tests {
         assert_eq!(rest.tag_spans, Some(vec![1, 2]));
     }
 
-    /// #2358: 区切りが無い（または合計が合わない）と、どの変更が戻った項目のものか決められない。
-    /// done はタグ無し、全部を rest に残す。
+    /// #2358: Without spans (or when the total does not match), it cannot be decided which changes
+    /// belong to the items that were reverted. done gets no tags, and everything stays on rest.
     #[test]
     fn partial_split_without_spans_keeps_all_tags_on_rest() {
         let info = batch_progress(true, &[0], &[]);
@@ -6809,7 +7492,7 @@ mod tests {
             let HistoryOutcome::Partial { done, rest } =
                 split_history_outcome(&entry, true, false, Some(&info))
             else {
-                panic!("Partial が返るべき");
+                panic!("Partial should be returned");
             };
             assert!(done.tag_changes.is_empty());
             assert_eq!(done.tag_spans, None);
@@ -6818,7 +7501,8 @@ mod tests {
         }
     }
 
-    /// #2358: 失敗通知でも全項目が済んでいれば成功と同じ扱い（Undo・Redo とも元に残さない）。
+    /// #2358: Even with a failure notification, if every item is done it is treated the same as a
+    /// success (neither Undo nor Redo leaves it on the original side).
     #[test]
     fn batch_rename_failed_undo_with_all_items_done_is_treated_as_success() {
         let mut s = UndoState::default();
@@ -6842,9 +7526,11 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
     }
 
-    /// #2366: 部分失敗で分けた残りの再試行が 1 件も進まなくても、元のスタックへ戻す（破棄しない）。
-    /// #2358 はここで記録を捨てていたが、その理由（戻し先の異常名を検証が毎回弾く）は無くなり、
-    /// 残る失敗はロック・スキップ・キャンセルのような一時的なものなので、捨てると後で戻せない。
+    /// #2366: Even if the retry of the rest split off by a partial failure makes no progress on any
+    /// item, it goes back to the original stack (it is not discarded). #2358 discarded the record
+    /// here, but its reason (the verification rejected the abnormal name at the revert destination
+    /// every time) is gone, and the remaining failures are transient ones such as a lock, a skip or
+    /// a cancel, so discarding it would make it impossible to revert later.
     #[test]
     fn retrying_the_partial_rest_without_progress_keeps_it() {
         for undo in [true, false] {
@@ -6869,7 +7555,9 @@ mod tests {
                 false,
                 Some(batch_progress(undo, &[0, 2], &[])),
             );
-            let rest = origin(&mut s).pop().expect("残りが元の側へ残る");
+            let rest = origin(&mut s)
+                .pop()
+                .expect("the rest stays on the original side");
             complete_history(
                 &mut s,
                 ctx(rest),
@@ -6877,12 +7565,17 @@ mod tests {
                 Some(batch_progress(undo, &[], &[])),
             );
             let kept = origin(&mut s);
-            assert_eq!(kept.len(), 1, "undo={undo}: 進まなかった残りを捨てない");
+            assert_eq!(
+                kept.len(),
+                1,
+                "undo={undo}: a rest with no progress is not dropped"
+            );
             assert_eq!(old_names(&kept[0]), vec!["old2.txt"], "undo={undo}");
         }
     }
 
-    /// #2358: 1 件も済んでいない失敗（実績なし・空の実績）は従来どおり元のスタックへ戻す。
+    /// #2358: A failure in which no item is done (no results, empty results) goes back to the
+    /// original stack as before.
     #[test]
     fn batch_rename_failed_undo_with_nothing_done_keeps_record() {
         for info in [None, Some(batch_progress(true, &[], &[]))] {
@@ -6907,7 +7600,8 @@ mod tests {
         assert_eq!(old_names(&s.redo_stack[0]).len(), 3);
     }
 
-    /// #2358: `BatchRename` 以外の失敗は、実績があっても従来どおり元のスタックへ戻す。
+    /// #2358: A failure of anything other than `BatchRename` goes back to the original stack as
+    /// before, even with results.
     #[test]
     fn non_batch_rename_failure_keeps_record_even_with_actual() {
         let mut s = UndoState::default();
@@ -6938,33 +7632,35 @@ mod tests {
                 .expect("record");
         match &rec {
             OperationRecord::BatchRename { undo, .. } => assert_eq!(undo.len(), 3),
-            _ => panic!("BatchRename が返るべき"),
+            _ => panic!("a BatchRename should be returned"),
         }
     }
 
-    /// 途中キャンセル・部分失敗でも、実際に改名できた分だけを 1 バッチとして記録する。
-    /// これが無いと半分改名された状態が履歴に載らず、次の Undo が 1 つ前の操作を取り消す。
+    /// Even after a cancel midway or a partial failure, only the items that were actually renamed
+    /// are recorded as one batch. Without this, a half-renamed state would not appear in the
+    /// history, and the next Undo would undo the previous operation.
     #[test]
     fn batch_rename_partial_records_only_completed_entries() {
-        // 3 件投入・2 件成功（キャンセル相当で clean=false）。
+        // 3 items submitted, 2 succeeded (clean=false, equivalent to a cancel).
         let rec =
             build_batch_rename_record(pending_batch(local_fs(), 3), Some(renamed_info(2, false)))
-                .expect("部分成功でも記録されるべき");
+                .expect("a partial success should be recorded too");
         match &rec {
             OperationRecord::BatchRename { undo, .. } => {
                 assert_eq!(undo.len(), 2);
                 assert_eq!(undo.entries[0].new_name, "new1.txt");
                 assert_eq!(undo.entries[1].new_name, "new2.txt");
             }
-            _ => panic!("BatchRename が返るべき"),
+            _ => panic!("a BatchRename should be returned"),
         }
-        assert!(rec.is_undoable(), "成功分は取り消せるべき");
+        assert!(rec.is_undoable(), "the succeeded part should be undoable");
     }
 
-    /// #2358: 一括リネームの前向き記録は、項目ごとのタグ変更件数を `entries` と同順で
-    /// `tag_spans` に載せる。1 番が欠けても（実績が 2 件）、件数 0 の項目があっても、区切りは
-    /// 確定した `entries` に揃い合計が変更件数に一致する。合計が合わない・順序が違う（区間が
-    /// 別の項目を指す）・件数を持つ項目が記録に無いなら `None`。
+    /// #2358: The forward record of a batch rename puts the per-item tag change counts on
+    /// `tag_spans` in the same order as `entries`. Even if number 1 is missing (2 results) or an
+    /// item has a count of 0, the spans align with the determined `entries` and the total matches
+    /// the number of changes. `None` if the total does not match, the order differs (a span would
+    /// point at another item), or an item that has a count is not on the record.
     #[test]
     fn forward_batch_rename_records_tag_spans_aligned_to_entries() {
         let moved = |i: u32| TagKeyChange::Moved {
@@ -6975,7 +7671,7 @@ mod tests {
         let old = |i: u32| PathBuf::from(format!("C:\\d\\old{i}.txt"));
         let run = |changes: Vec<TagKeyChange>, spans: Vec<(PathBuf, usize)>| {
             let mut info = renamed_info(3, false);
-            info.items.remove(0); // 1 番は改名できなかった。
+            info.items.remove(0); // Number 1 could not be renamed.
             let mut s = UndoState::default();
             let id = JobId::from_raw(1);
             s.pending.insert(
@@ -6983,22 +7679,23 @@ mod tests {
                 JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
             );
             assert!(s.apply_completion_with_tag_spans(id, false, Some(info), changes, Some(spans)));
-            s.undo_stack.pop().expect("積まれるべき")
+            s.undo_stack.pop().expect("should be pushed")
         };
 
-        // 実績順。件数 0 の 2 番を含む。記録されない 1 番が件数 0 で混ざっても読み飛ばす。
+        // In the order of the results. Includes number 2 with a count of 0. Number 1, which is not
+        // recorded, is skipped even if it is mixed in with a count of 0.
         let entry = run(
             vec![moved(1), moved(2)],
             vec![(old(1), 0), (old(2), 0), (old(3), 2)],
         );
         let OperationRecord::BatchRename { undo, .. } = &entry.record else {
-            panic!("BatchRename が返るべき");
+            panic!("a BatchRename should be returned");
         };
         assert_eq!(undo.entries.len(), 2);
         assert_eq!(entry.tag_spans, Some(vec![0, 2]));
         assert_eq!(entry.tag_changes.len(), 2);
 
-        // 合計が変更件数と合わないなら区切りは持たない。
+        // If the total does not match the number of changes, no spans are held.
         assert_eq!(
             run(
                 vec![moved(1), moved(2), moved(3)],
@@ -7007,12 +7704,14 @@ mod tests {
             .tag_spans,
             None
         );
-        // 順序が記録と違えば、件数だけ並べ替えても区間が別の項目を指すので持たない。
+        // If the order differs from the record, no spans are held, because even reordering only the
+        // counts would make a span point at another item.
         assert_eq!(
             run(vec![moved(1), moved(2)], vec![(old(3), 2), (old(2), 0)]).tag_spans,
             None
         );
-        // 件数を持つ項目が記録に無い（変更列に記録外の項目の分が混ざる）なら持たない。
+        // If an item that has a count is not on the record (the change sequence is mixed with the
+        // part of an item outside the record), no spans are held.
         assert_eq!(
             run(
                 vec![moved(1), moved(2)],
@@ -7022,7 +7721,7 @@ mod tests {
             None
         );
 
-        // spans を渡さない経路（他の種別・不明）は None。
+        // A route that does not pass spans (other kinds, unknown) gets None.
         let mut s = UndoState::default();
         let id = JobId::from_raw(2);
         s.pending.insert(
@@ -7035,8 +7734,8 @@ mod tests {
 
     #[test]
     fn batch_rename_nothing_renamed_records_nothing() {
-        // 1 件も改名できていない（即キャンセル等）なら実変更が無いので記録しない
-        // （古い Undo を塞がない）。
+        // If no item could be renamed (an immediate cancel, etc.), there is no real change, so
+        // nothing is recorded (an older Undo is not blocked).
         assert!(
             build_batch_rename_record(pending_batch(local_fs(), 3), Some(renamed_info(0, false)))
                 .is_none()
@@ -7044,7 +7743,8 @@ mod tests {
         assert!(build_batch_rename_record(pending_batch(local_fs(), 3), None).is_none());
     }
 
-    /// 完了通知の実績が届けば、ジョブ失敗（キャンセル）でも `undo_stack` へ積まれる。
+    /// If the results of the completion notification arrive, it is pushed onto `undo_stack` even
+    /// when the job failed (was canceled).
     #[test]
     fn forward_batch_rename_pushes_on_cancelled_job() {
         let mut s = UndoState::default();
@@ -7055,21 +7755,25 @@ mod tests {
             JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
         );
 
-        // success = false（OperationCancelled 相当）でも 2 件は改名済み。
+        // Even with success = false (equal to OperationCancelled), 2 items are already renamed.
         s.apply_completion(id, false, Some(renamed_info(2, false)), Vec::new());
 
-        assert_eq!(s.undo_stack.len(), 1, "成功分が履歴へ積まれるべき");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "the succeeded part should be pushed onto the history"
+        );
         assert!(s.undo_stack[0].is_undoable());
         assert!(
             s.redo_stack.is_empty(),
-            "新たな前向き変更なので redo は無効化"
+            "redo is invalidated because it is a new forward change"
         );
     }
 
     #[test]
     fn batch_rename_target_paths_flip_by_direction() {
         let rec = batch_rename_record(local_fs());
-        // Undo は改名後のパスが、Redo は改名前のパスが揃っている必要がある。
+        // Undo needs the post-rename paths to be present, and Redo needs the pre-rename paths.
         let (_, undo_targets) = target_paths(&rec, HistoryDirection::Undo).expect("undo targets");
         assert_eq!(
             undo_targets,
@@ -7088,18 +7792,22 @@ mod tests {
         );
     }
 
-    /// ごみ箱内パス（復元の鍵）を組む。`$R` 名だけ渡せば済むようにしてある。
+    /// Builds a path in the Recycle Bin (the key for restoring). It is made so that passing only
+    /// the `$R` name is enough.
     fn trash(name: &str) -> PathBuf {
         PathBuf::from(format!("C:\\$Recycle.Bin\\x\\{name}"))
     }
 
-    /// 削除の完了通知を組む。`captured` は `(元パス, ごみ箱内の $R 名)`。
+    /// Builds the completion notification of a deletion. `captured` is `(original path, the $R name
+    /// in the Recycle Bin)`.
     ///
-    /// `changed_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
-    /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
+    /// `changed_any` is decided **independently of whether anything was captured** (#1757), so it
+    /// is made so that it can be true even when the material is empty — deriving it from the count
+    /// here would make it impossible for the test side to reproduce the defect.
     fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
-        // 捕捉できたものは当然「消えたもの」でもある（材料と同一性は別の枠だが、
-        // ローカル FS の通常の削除では同じ集合になる）。
+        // What could be captured is of course also "what disappeared" (the material and the
+        // identity are separate slots, but for an ordinary deletion on a local file system they
+        // are the same set).
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -7119,7 +7827,8 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
-            // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
+            // The source file system is one (a double guard so that several file systems are not
+            // made reversible; #1757).
             clean: true,
             overwrote: false,
             overwritten: Vec::new(),
@@ -7128,8 +7837,10 @@ mod tests {
         }
     }
 
-    /// **復元の材料を持たない FS**（捕捉非対応のクラウド・恒久削除）の完了通知。
-    /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
+    /// The completion notification of a **file system that has no restore material** (a cloud that
+    /// does not support capture, permanent deletion). It carries only the identity of what
+    /// disappeared. If `deleted` is empty, it means "something disappeared but which one cannot be
+    /// said".
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -7154,7 +7865,8 @@ mod tests {
         }
     }
 
-    /// 全件捕捉＋ローカル FS → trash_paths を載せた可逆 Delete（従来どおり）。
+    /// All items captured + a local file system -> a reversible Delete carrying trash_paths (as
+    /// before).
     #[test]
     fn build_delete_record_clean_capture_is_undoable() {
         let fs = local_fs();
@@ -7180,9 +7892,10 @@ mod tests {
         assert!(rec.is_undoable());
     }
 
-    /// シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive, #2712）の削除は、
-    /// 捕捉したサーバー側ごみ箱のパス（`trash == src`）を載せた可逆 Delete になる。判定を
-    /// シェル限定に戻すと `trash_paths` が空になり落ちる。
+    /// The deletion on a file system that has no shell and declares `supports_trash_restore`
+    /// (Google Drive, #2712) becomes a reversible Delete carrying the captured paths in the
+    /// server-side bin (`trash == src`). If the decision were restored to shell-only,
+    /// `trash_paths` would be empty and this would fail.
     #[test]
     fn delete_on_trash_restorable_remote_is_undoable() {
         let mock = MockFileSystem::new(vec![]);
@@ -7204,8 +7917,8 @@ mod tests {
         assert!(rec.is_undoable());
     }
 
-    /// 対照: シェルも `supports_trash_restore` も無い FS（その他のクラウド）は、同じ材料が
-    /// 来ても `trash_paths` を載せず Undo 不可のまま。
+    /// Control: a file system with neither a shell nor `supports_trash_restore` (other clouds)
+    /// carries no `trash_paths` even if the same material arrives, and stays non-undoable.
     #[test]
     fn delete_on_plain_remote_stays_not_undoable() {
         let mock = MockFileSystem::new(vec![]);
@@ -7224,12 +7937,15 @@ mod tests {
         assert!(!rec.is_undoable());
     }
 
-    /// **部分的にしか消えなかった削除は、消えた分だけを可逆に記録する**（#1764）。
+    /// **A deletion that only partially disappeared records only the part that disappeared as
+    /// reversible** (#1764).
     ///
-    /// 2 件選んで 1 件がロックで残ったとき、旧実装は全件を載せたうえで `trash_paths` を空に
-    /// していた＝消えた側も復元できず、`Z` は「取り消せません」で 1 段消費するだけだった。
-    /// `paths` / `names` も一緒に絞るのが要点——`trash_paths` だけ絞ると、Redo（再削除）が
-    /// **消えなかった項目まで**消しにいく（`build_duplicate_record` / #1427 と同型）。
+    /// When 2 items were selected and 1 was left by a lock, the old implementation put all items
+    /// on the record and emptied `trash_paths` = the part that disappeared could not be restored
+    /// either, and `Z` only consumed one step with "The last operation cannot be undone". The
+    /// point is to narrow `paths` / `names` together — if only `trash_paths` were narrowed, Redo
+    /// (deleting again) would go and delete **even the item that had not disappeared** (the same
+    /// shape as `build_duplicate_record` / #1427).
     #[test]
     fn build_delete_record_records_only_what_was_actually_deleted() {
         let fs = local_fs();
@@ -7241,7 +7957,7 @@ mod tests {
             ],
             names: vec!["gone.txt".to_string(), "locked.txt".to_string()],
         };
-        // 捕捉できたのは 1 件だけ（もう 1 件はロックで残った）。
+        // Only 1 item could be captured (the other was left by a lock).
         let rec = build_delete_record(pd, Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])));
         match &rec {
             OperationRecord::Delete {
@@ -7253,20 +7969,25 @@ mod tests {
                 assert_eq!(
                     paths,
                     &vec![PathBuf::from("C:\\gone.txt")],
-                    "残った側を Redo で巻き込まない"
+                    "the side that was left is not dragged in by Redo"
                 );
                 assert_eq!(names, &vec!["gone.txt".to_string()]);
                 assert_eq!(trash_paths, &vec![trash("$R1.txt")]);
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
-        assert!(rec.is_undoable(), "消えた側は Z で戻せる");
+        assert!(
+            rec.is_undoable(),
+            "the side that disappeared can be reverted with Z"
+        );
     }
 
-    /// **材料が無いことは「消えなかった」ではない**（#1757）。捕捉非対応の FS は成功しても
-    /// 実績が空なので、そこで実績分へ絞ると成功した削除が空のレコードになる。
+    /// **Having no material does not mean "it did not disappear"** (#1757). A file system that does
+    /// not support capture has empty results even on success, so narrowing to the results there
+    /// would turn a successful deletion into an empty record.
     ///
-    /// 同一性すら名指しできない（`deleted_paths` も空）ときは投入した全件を載せる。
+    /// When even the identity cannot be named (`deleted_paths` is also empty), all submitted items
+    /// are carried.
     #[test]
     fn build_delete_record_without_material_keeps_every_submitted_path() {
         let fs = local_fs();
@@ -7280,19 +8001,24 @@ mod tests {
             OperationRecord::Delete {
                 paths, trash_paths, ..
             } => {
-                assert_eq!(paths.len(), 2, "材料が無いだけで消えている");
+                assert_eq!(paths.len(), 2, "they are gone, there is just no material");
                 assert!(trash_paths.is_empty());
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
-        assert!(!rec.is_undoable(), "復元の鍵が無いので取り消せない");
+        assert!(
+            !rec.is_undoable(),
+            "it cannot be undone because there is no restore key"
+        );
     }
 
-    /// **復元の鍵が無くても、同一性が分かれば実績分だけを記録する**（#1764 / PR#1776 レビュー）。
+    /// **Even without a restore key, if the identity is known, only the results are recorded**
+    /// (#1764 / PR#1776 review).
     ///
-    /// 捕捉非対応の FS（クラウド・接続型）は 1 件ずつ消していくので途中で失敗しうる。鍵が
-    /// 無いことを理由に投入した全件へ戻すと、**残っている項目まで「消した」という記録**になり、
-    /// 履歴が実際の操作を表さなくなる。
+    /// A file system that does not support capture (cloud, connection file system) deletes one item
+    /// at a time and can fail midway. If it went back to all submitted items because there is no
+    /// key, the record would say **"deleted" even for the items that remain**, and the history
+    /// would no longer represent the actual operation.
     #[test]
     fn build_delete_record_without_material_still_narrows_to_what_was_deleted() {
         let fs = local_fs();
@@ -7311,7 +8037,7 @@ mod tests {
             } => {
                 assert_eq!(paths, &vec![PathBuf::from("C:\\gone.txt")]);
                 assert_eq!(names, &vec!["gone.txt".to_string()]);
-                assert!(trash_paths.is_empty(), "復元の鍵は無い");
+                assert!(trash_paths.is_empty(), "there is no restore key");
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
@@ -7320,7 +8046,7 @@ mod tests {
 
     #[test]
     fn build_delete_record_missing_info_is_not_undoable() {
-        // 捕捉情報なし（通知を載せない経路）→ 非可逆 Delete。
+        // No capture information (a route that carries no notification) -> an irreversible Delete.
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs),
@@ -7331,10 +8057,12 @@ mod tests {
         assert!(!rec.is_undoable());
     }
 
-    /// 投入時の文脈は、**ジョブへ渡すのと同じ項目列**から対象 FS と paths/names を導く（#1757）。
+    /// The context at submission time derives the target file system and paths/names from **the
+    /// same item list that is passed to the job** (#1757).
     ///
-    /// 出所が割れていれば `fs` は `None`——代表 1 つを載せると、Redo（再削除）が別 FS のパスを
-    /// その FS へ投げる（#1545 の事故形）。
+    /// If the sources are split, `fs` is `None` — carrying one representative would make Redo
+    /// (deleting again) throw the path of another file system at that file system (the accident
+    /// shape of #1545).
     #[test]
     fn a_pending_delete_derives_its_fs_from_the_item_list() {
         let local = local_fs();
@@ -7353,7 +8081,10 @@ mod tests {
             src("C:\\a.txt", "a.txt", &local),
             src("C:\\b.txt", "b.txt", &local),
         ]);
-        assert!(single.fs.is_some(), "同一 FS の選択なら対象 FS は定まる");
+        assert!(
+            single.fs.is_some(),
+            "the target file system is determined for a selection on one file system"
+        );
         assert_eq!(
             single.paths,
             vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")]
@@ -7366,16 +8097,22 @@ mod tests {
         ]);
         assert!(
             mixed.fs.is_none(),
-            "複数 FS にまたがる削除は逆操作の材料を持たない"
+            "a deletion spanning several file systems has no material for the reverse operation"
         );
-        assert_eq!(mixed.names, vec!["a.txt", "報告書"], "表示名は項目列のもの");
+        assert_eq!(
+            mixed.names,
+            vec!["a.txt", "報告書"],
+            "the display names are those of the item list"
+        );
     }
 
-    /// **失敗した削除でも、消えたものがあれば履歴に積む**（#1757 / PR#1773 レビュー P1）。
+    /// **Even a failed deletion is pushed onto the history if something disappeared** (#1757 /
+    /// PR#1773 review P1).
     ///
-    /// 複数 FS にまたがる削除は FS ごとに順に実行するので、グループ 1 が成功しグループ 2 が
-    /// 失敗する。ここを `success` だけで見ると、実体が消えているのに履歴へ何も載らず、直後の
-    /// `Z` が**一つ前の無関係な操作**を取り消す（#1720 と同じ失敗条件）。
+    /// A deletion spanning several file systems runs per file system in turn, so group 1 succeeds
+    /// and group 2 fails. If this looked only at `success`, nothing would appear in the history
+    /// although the real entity is gone, and the immediately following `Z` would undo **the
+    /// previous unrelated operation** (the same failure condition as #1720).
     #[test]
     fn a_failed_delete_that_trashed_something_still_lands_in_the_history() {
         let mut s = UndoState::default();
@@ -7384,12 +8121,12 @@ mod tests {
         s.pending.insert(
             id,
             JobHistoryContext::ForwardDelete(PendingDelete {
-                fs: None, // 複数 FS にまたがる削除
+                fs: None, // A deletion spanning several file systems
                 paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("gdrive://x")],
                 names: vec!["a.txt".to_string(), "報告書".to_string()],
             }),
         );
-        // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
+        // Group 1 (local) could be deleted. It fails at group 2 (cloud) = the job is Err.
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -7423,21 +8160,23 @@ mod tests {
                     op_type: crate::application::job_manager::file_op::DELETE_ITEMS
                 })
             ),
-            "消えたものがあるなら失敗でも履歴に積む: {:?}",
+            "if something disappeared, it is pushed onto the history even on failure: {:?}",
             s.undo_stack.len()
         );
         assert!(
             s.redo_stack.is_empty(),
-            "実変更があったので redo 系列は無効"
+            "the redo sequence is invalid because there was a real change"
         );
     }
 
-    /// **捕捉非対応の FS が先に成功した削除も履歴に載ること**（PR#1773 レビュー P1 の再指摘）。
+    /// **A deletion that a capture-unsupported file system completed first must also appear in the
+    /// history** (PR#1773 review P1, pointed out again).
     ///
-    /// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返す。その後のグループが
-    /// 失敗すると `items` は空のままなので、**捕捉件数で「消えたか」を測ると
-    /// 「何も起きなかった」と読める**——サーバー側ごみ箱へ移動済みなのに履歴へ載らず、
-    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `changed_any` に乗せる。
+    /// The `delete_items` of a cloud file system returns `Ok(Vec::new())` even on success. If a
+    /// later group fails, `items` stays empty, so **measuring "did it disappear" by the capture
+    /// count reads as "nothing happened"** — although it was already moved to the server-side bin
+    /// it would not appear in the history, and the immediately following `Z` would undo the
+    /// previous unrelated operation. The decision rides on `changed_any`.
     #[test]
     fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
         let mut s = UndoState::default();
@@ -7451,7 +8190,8 @@ mod tests {
                 names: vec!["報告書".to_string(), "a.txt".to_string()],
             }),
         );
-        // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
+        // Group 1 (cloud) could be deleted but the capture is unsupported, so the results are
+        // empty. It fails at group 2.
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -7478,20 +8218,26 @@ mod tests {
         assert_eq!(
             s.undo_stack.len(),
             1,
-            "捕捉できていなくても、消えたなら履歴に積む"
+            "if it disappeared, it is pushed onto the history even if it was not captured"
         );
-        assert!(!s.undo_stack[0].is_undoable(), "積まれるが取り消せない");
+        assert!(
+            !s.undo_stack[0].is_undoable(),
+            "it is pushed but cannot be undone"
+        );
         assert!(
             s.redo_stack.is_empty(),
-            "実変更があったので redo 系列は無効"
+            "the redo sequence is invalid because there was a real change"
         );
     }
 
-    /// **グループ内で部分的に失敗した削除は、消えた分を可逆に積む**（#1764）。
+    /// **A deletion that partially failed within a group pushes the part that disappeared as
+    /// reversible** (#1764).
     ///
-    /// 2 件選んで 1 件がロックで残った削除は `Err` で返るが、もう 1 件はごみ箱にある。旧実装は
-    /// ここで何も積まず（`success` のときだけ積んでいた）、直後の `Z` が一つ前の無関係な操作を
-    /// 取り消した。#1757 で `Opaque` は積むようになったが、それだと**消えた側も戻せない**。
+    /// A deletion in which 2 items were selected and 1 was left by a lock returns `Err`, but the
+    /// other item is in the Recycle Bin. The old implementation pushed nothing here (it pushed only
+    /// on `success`), and the immediately following `Z` undid the previous unrelated operation.
+    /// #1757 made it push an `Opaque`, but then **the part that disappeared cannot be reverted
+    /// either**.
     #[test]
     fn a_partially_failed_delete_is_still_undoable_for_what_it_removed() {
         let mut s = UndoState::default();
@@ -7509,14 +8255,14 @@ mod tests {
             }),
         );
 
-        // 1 件だけ消えて（捕捉あり）、もう 1 件はロックで残った＝ジョブは Err。
+        // Only 1 item disappeared (captured), and the other was left by a lock = the job is Err.
         assert!(s.apply_completion(
             id,
             false,
             Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])),
             Vec::new()
         ));
-        let record = &s.undo_stack.last().expect("消えた分は履歴に積む").record;
+        let record = &s.undo_stack.last().expect("deleted part is pushed").record;
         match record {
             OperationRecord::Delete {
                 paths, trash_paths, ..
@@ -7524,20 +8270,24 @@ mod tests {
                 assert_eq!(
                     paths,
                     &vec![PathBuf::from("C:\\gone.txt")],
-                    "Redo が残った側を巻き込まない"
+                    "Redo does not drag in the side that was left"
                 );
                 assert_eq!(trash_paths.len(), 1);
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
-        assert!(record.is_undoable(), "消えた側は Z で戻せる");
+        assert!(
+            record.is_undoable(),
+            "the side that disappeared can be reverted with Z"
+        );
         assert!(
             s.redo_stack.is_empty(),
-            "実変更があったので redo 系列は無効"
+            "the redo sequence is invalid because there was a real change"
         );
     }
 
-    /// 1 件も消えなかった失敗は積まない（実変更が無いので履歴に載せる理由がない）。
+    /// A failure in which no item disappeared is not pushed (there is no real change, so no reason
+    /// to put it in the history).
     #[test]
     fn a_failed_delete_that_removed_nothing_is_not_recorded() {
         let mut s = UndoState::default();
@@ -7574,15 +8324,20 @@ mod tests {
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
-        assert!(s.undo_stack.is_empty(), "何も消えていない失敗は積まない");
-        assert_eq!(s.redo_stack.len(), 1, "redo 系列もそのまま");
+        assert!(
+            s.undo_stack.is_empty(),
+            "a failure in which nothing disappeared is not pushed"
+        );
+        assert_eq!(s.redo_stack.len(), 1, "the redo sequence is left as it is");
     }
 
-    /// 対象 FS が 1 つに定まらない削除は `Opaque` として積む（#1757）。
+    /// A deletion whose target file system is not determined as one is pushed as an `Opaque`
+    /// (#1757).
     ///
-    /// `trash_paths` を空にした `Delete` にすると、記録としては残るが **Redo が別 FS のパスを
-    /// 1 つの FS へ投げる**。記録そのものは落とさない（#541 / #1758——`Opaque` なので直後の
-    /// `Z` は「取り消せません」で止まり、一つ前の操作を飛び越えない）。
+    /// Making it a `Delete` with empty `trash_paths` would keep it as a record, but **Redo would
+    /// throw the paths of different file systems at one file system**. The record itself is not
+    /// dropped (#541 / #1758 — being an `Opaque`, the immediately following `Z` stops at "The last
+    /// operation cannot be undone" and does not skip over the previous operation).
     #[test]
     fn a_multi_fs_delete_is_recorded_as_opaque() {
         let pd = PendingDelete {
@@ -7590,7 +8345,8 @@ mod tests {
             paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("gdrive://x")],
             names: vec!["a.txt".to_string(), "報告書".to_string()],
         };
-        // 実績（ごみ箱内パス）が載っていても、可逆な Delete へは倒さない。
+        // Even if the results (paths in the Recycle Bin) are carried, it does not fall to a
+        // reversible Delete.
         let rec = build_delete_record(pd, Some(delete_info(&[("C:\\a.txt", "$R1.txt")])));
         assert!(
             matches!(
@@ -7599,15 +8355,16 @@ mod tests {
                     op_type: crate::application::job_manager::file_op::DELETE_ITEMS
                 }
             ),
-            "複数 FS の削除は DELETE_ITEMS の Opaque として積む"
+            "a deletion on several file systems is pushed as an Opaque of DELETE_ITEMS"
         );
         assert!(!rec.is_undoable());
     }
 
     #[test]
     fn redo_delete_refreshes_trash_paths() {
-        // Delete の Redo（再削除）は新しい $R パスを捕捉する。次の Undo が使えるよう、戻すレコードの
-        // trash_paths は古いものではなく再削除で捕捉した新しいパスに更新されること（#563）。
+        // The Redo of a Delete (deleting again) captures a new $R path. So that the next Undo can
+        // use it, the trash_paths of the record that goes back must be updated to the new path
+        // captured by the second deletion, not the old one (#563).
         let mut s = UndoState::default();
         let fs = local_fs();
         let stale = OperationRecord::Delete {
@@ -7652,7 +8409,7 @@ mod tests {
                 assert_eq!(
                     trash_paths,
                     &vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt")],
-                    "再削除で捕捉した新しい $R パスに更新されるべき"
+                    "should be updated to the new $R path captured by the second deletion"
                 );
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
@@ -7706,8 +8463,9 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// 仮想ごみ箱の片付け（#2714）は退避フォルダー（利用者の実体ではない）の恒久削除で、
-    /// 取り消す対象が無い。記録対象に入れると直後の `Z` が履歴の空きを埋める。
+    /// The cleanup of the Virtual Trash (#2714) is a permanent deletion of the set-aside folder
+    /// (not the user's real entity), and there is nothing to undo. If it were made a recording
+    /// target, the immediately following `Z` would fill the gap in the history.
     #[test]
     fn discard_virtual_trash_is_not_recorded() {
         use crate::application::job_manager::file_op as op;
@@ -7721,33 +8479,37 @@ mod tests {
         use crate::application::job_manager::file_op as op;
         assert!(UndoController::is_recordable_mutation(op::COPY_ITEMS));
         assert!(UndoController::is_recordable_mutation(op::MOVE_ITEMS));
-        // 削除でここへ来るのは恒久削除だけ（通常削除は pending 文脈が消費する）。取り返しの
-        // つかない操作を履歴から落とさないため記録対象に含める（#1758）。
+        // What comes here for a deletion is only a permanent deletion (an ordinary deletion is
+        // consumed by the pending context). It is included in the recording targets so that an
+        // operation that cannot be taken back is not dropped from the history (#1758).
         assert!(UndoController::is_recordable_mutation(op::DELETE_ITEMS));
-        // 復元でここへ来るのは「すべて元に戻す」だけ（削除の Undo は pending 文脈が消費する）。
-        // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す（#1784）。
+        // What comes here for a restore is only "Restore All" (the Undo of a deletion is consumed
+        // by the pending context). If it were not pushed, the immediately following `Z` would undo
+        // the previous unrelated operation (#1784).
         assert!(UndoController::is_recordable_mutation(op::RESTORE_ITEMS));
-        // チェックサムファイルの作成（#1391）は生成物を消す逆操作を持たないので記録だけ。
-        // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す。検証は何も変えない。
+        // The creation of a checksum file (#1391) has no reverse operation that deletes the created
+        // item, so it is record only. If it were not pushed, the immediately following `Z` would
+        // undo the previous unrelated operation. A verification changes nothing.
         assert!(UndoController::is_recordable_mutation(op::CREATE_CHECKSUM));
         assert!(UndoController::is_recordable_mutation(op::CONVERT_TEXT));
-        // 画像の回転（#2016）は再エンコードの 2 本目だけが文脈なしで来る（記録だけ）。
+        // Only the second one of an image rotation (#2016), by re-encoding, comes without a
+        // context (record only).
         assert!(UndoController::is_recordable_mutation(op::ROTATE_IMAGES));
         assert!(!UndoController::is_recordable_mutation(
             op::VERIFY_CHECKSUMS
         ));
-        // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
+        // Reversible ones (recorded via pending) are not included in the Opaque recording targets.
         assert!(!UndoController::is_recordable_mutation(op::RENAME));
     }
 
-    /// **復元だけは `success` を実変更の代理にしない**こと（#1784）。
+    /// **Only a restore does not let `success` stand in for a real change** (#1784).
     ///
-    /// 規則を `is_recordable_mutation` と分けてあるのはここが op ごとに違うため。表と実装を
-    /// 同じ入力から突き合わせる（#1197 の型）。
+    /// The rule is kept apart from `is_recordable_mutation` because it differs per op here. The
+    /// table and the implementation are matched from the same input (the pattern of #1197).
     #[test]
     fn only_the_restore_requires_real_evidence() {
         use crate::application::job_manager::file_op as op;
-        // (op, success, changed_any, 積むか)
+        // (op, success, changed_any, whether it is pushed)
         let cases = [
             (op::RESTORE_ITEMS, true, false, false),
             (op::RESTORE_ITEMS, true, true, true),
@@ -7767,20 +8529,23 @@ mod tests {
         }
     }
 
-    /// 恒久削除（#862）の完了は履歴に `Opaque` として載ること（#1758）。
+    /// The completion of a permanent deletion (#862) appears on the history as an `Opaque`
+    /// (#1758).
     ///
-    /// 恒久削除は `ForwardDelete` 文脈を登録しないので、完了通知はどの pending にも該当しない。
-    /// ここで記録しないと直後の `Z` が**一つ前の無関係な操作**を取り消す（#541 の厳密逆順が破れる）。
+    /// A permanent deletion does not register a `ForwardDelete` context, so the completion
+    /// notification matches no pending entry. If it were not recorded here, the immediately
+    /// following `Z` would undo **the previous unrelated operation** (the strict reverse order of
+    /// #541 would break).
     #[test]
     fn permanent_delete_completion_records_an_entry_that_blocks_undo() {
         let (mut state, _cfg) = make_window_state();
-        // 一つ前の操作として「取り消せる」レコードを積んでおく。恒久削除が履歴に載らないと、
-        // 直後の `Z` はこれを取り消してしまう。
+        // Push a record that "can be undone" as the previous operation. If the permanent deletion
+        // did not appear in the history, the immediately following `Z` would undo it.
         state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
         state.ui.undo.redo_stack.push(opaque().into());
         assert!(
             state.ui.undo.undo_stack[0].is_undoable(),
-            "前提: 一つ前の操作は取り消せる（そうでないとこのテストのシナリオが成立しない）"
+            "premise: the previous operation can be undone (else this scenario does not hold)"
         );
 
         UndoController::handle_completion(
@@ -7794,24 +8559,25 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             2,
-            "恒久削除も履歴に積まれる（一つ前の操作を先頭から押し下げる）"
+            "a permanent deletion is pushed too (pushing the previous operation down from the top)"
         );
         assert!(
             !state.ui.undo.undo_stack.last().unwrap().is_undoable(),
-            "積まれるが取り消せない（`Opaque`）"
+            "it is pushed but cannot be undone (`Opaque`)"
         );
         assert!(
             state.ui.undo.redo_stack.is_empty(),
-            "新規の前向き操作なので redo 系列は無効化される"
+            "the redo sequence is invalidated because it is a new forward operation"
         );
     }
 
-    /// **失敗した恒久削除でも、戻せない形で失われていれば履歴に積む**
-    /// （#1757 / PR#1773 レビュー P1）。
+    /// **Even a failed permanent deletion is pushed onto the history if it was lost in a way that
+    /// cannot be taken back** (#1757 / PR#1773 review P1).
     ///
-    /// 恒久削除は文脈を持たない（#1758）ので、`success` だけを見る形では、複数 FS にまたがる
-    /// 削除でグループ 1 が消えてグループ 2 が失敗したときに履歴へ何も載らない。ごみ箱内パスは
-    /// 生まれないので判定材料は [`TransferUndoInfo::changed_any`] のほう。
+    /// A permanent deletion has no context (#1758), so a form that looks only at `success` puts
+    /// nothing on the history when, in a deletion spanning several file systems, group 1 is deleted
+    /// and group 2 fails. No paths in the Recycle Bin are produced, so the material for the
+    /// decision is [`TransferUndoInfo::changed_any`].
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
@@ -7831,7 +8597,8 @@ mod tests {
             overwritten: Vec::new(),
             move_source_retained: false,
             changed_any,
-            // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
+            // The form of a permanent deletion where "something disappeared but which one cannot be
+            // said" (the identity cannot be named).
             deleted_paths: Vec::new(),
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
@@ -7841,7 +8608,7 @@ mod tests {
             item_src_fs: Vec::new(),
         };
 
-        // 1 件も消えていない失敗は積まない（実変更が無い）。
+        // A failure in which no item disappeared is not pushed (there is no real change).
         UndoController::handle_completion(
             &mut state,
             JobId::from_raw(1),
@@ -7852,10 +8619,10 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             1,
-            "何も失われていない失敗は積まない"
+            "a failure in which nothing was lost is not pushed"
         );
 
-        // 消えたものがあれば、失敗でも `Opaque` を積む。
+        // If something disappeared, an `Opaque` is pushed even on failure.
         UndoController::handle_completion(
             &mut state,
             JobId::from_raw(2),
@@ -7866,19 +8633,20 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             2,
-            "失われたものがあれば履歴に積む（一つ前の操作を飛び越えさせない）"
+            "if something was lost it is pushed (the previous operation is not skipped over)"
         );
         assert!(
             !state.ui.undo.undo_stack.last().unwrap().is_undoable(),
-            "積まれるが取り消せない（`Opaque`）"
+            "it is pushed but cannot be undone (`Opaque`)"
         );
         assert!(
             state.ui.undo.redo_stack.is_empty(),
-            "redo 系列は無効化される"
+            "the redo sequence is invalidated"
         );
     }
 
-    /// 通常削除は `ForwardDelete` 文脈が消費するので、`Opaque` と**二重には積まれない**こと（#1758）。
+    /// An ordinary deletion is consumed by the `ForwardDelete` context, so it is **not pushed
+    /// twice** together with an `Opaque` (#1758).
     #[test]
     fn trash_delete_completion_records_exactly_one_entry() {
         let (mut state, _cfg) = make_window_state();
@@ -7928,26 +8696,28 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             1,
-            "文脈由来の `Delete` 1 件だけ（`Opaque` を重ねない）"
+            "only the one context-derived `Delete` (no `Opaque` is stacked on top)"
         );
         assert!(
             state.ui.undo.undo_stack[0].is_undoable(),
-            "ごみ箱内パスを捕捉した通常削除は取り消せる"
+            "an ordinary deletion that captured the paths in the Recycle Bin can be undone"
         );
     }
 
-    /// **投入側の門番**（#1758）。`Opaque` を積んでよいのは「文脈を持たない削除＝恒久削除だけ」
-    /// という前提そのものを固定する。
+    /// **The gatekeeper on the submission side** (#1758). It pins the premise itself that an
+    /// `Opaque` may be pushed only for "a deletion that has no context = only a permanent
+    /// deletion".
     ///
-    /// この前提が崩れる（恒久削除も文脈を登録する／通常削除が登録しなくなる）と、完了時の記録は
-    /// 二重になるか消えるかのどちらかになるが、`handle_completion` 側のテストは投入側を通らない
-    /// ので素通りする。実際の投入関数（`submit_delete`）を通して確かめる。
+    /// If this premise breaks (a permanent deletion also registers a context / an ordinary
+    /// deletion stops registering one), the record at completion becomes either doubled or gone,
+    /// but the tests on the `handle_completion` side do not go through the submission side, so they
+    /// would pass. This is confirmed through the actual submission function (`submit_delete`).
     #[test]
     fn only_the_permanent_delete_is_submitted_without_a_history_context() {
         for permanent in [false, true] {
             let (mut state, _cfg) = make_window_state();
-            // ジョブが採番されないと文脈は登録されない（投入側の分岐より手前で落ちる）ため、
-            // 実際に採番する JobManager を挿す。
+            // The context is not registered unless the job is numbered (it drops before the branch
+            // on the submission side), so a JobManager that actually numbers jobs is attached.
             let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
             let fs = state.services.file_system.clone();
             crate::presentation::windows::window_state::FileOperationController::submit_delete(
@@ -7973,20 +8743,21 @@ mod tests {
             if permanent {
                 assert_eq!(
                     registered, 0,
-                    "恒久削除は文脈を持たない（完了時に `Opaque` として積まれる側）"
+                    "a permanent deletion has no context (pushed as an `Opaque` at completion)"
                 );
             } else {
                 assert_eq!(
                     registered, 1,
-                    "通常削除は文脈を持つ（完了時に `Delete` を確定する側）"
+                    "an ordinary deletion has a context (determines a `Delete` at completion)"
                 );
             }
         }
     }
 
-    // ─── #1784 ごみ箱からの復元の履歴 ───────────────────────────────────────
+    // ─── #1784 History of restoring from the Recycle Bin ────────────────────
 
-    /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
+    /// The `TransferUndoInfo` carried by the completion notification of a restore (it holds no
+    /// material and carries only the mark of a real change).
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -8011,9 +8782,10 @@ mod tests {
         }
     }
 
-    /// 「すべて元に戻す」の完了は履歴に `Opaque` として載ること（#1784）。
+    /// The completion of "Restore All" appears on the history as an `Opaque` (#1784).
     ///
-    /// 載せないと、直後の `Z` が**一つ前の無関係な操作**を取り消す（#541 の厳密逆順が破れる）。
+    /// If it were not put there, the immediately following `Z` would undo **the previous unrelated
+    /// operation** (the strict reverse order of #541 would break).
     #[test]
     fn restore_all_completion_records_an_entry_that_blocks_undo() {
         let (mut state, _cfg) = make_window_state();
@@ -8021,7 +8793,7 @@ mod tests {
         state.ui.undo.redo_stack.push(opaque().into());
         assert!(
             state.ui.undo.undo_stack[0].is_undoable(),
-            "前提: 一つ前の操作は取り消せる"
+            "premise: the previous operation can be undone"
         );
 
         UndoController::handle_completion(
@@ -8035,24 +8807,25 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             2,
-            "復元も履歴に積まれる（一つ前の操作を先頭から押し下げる）"
+            "a restore is pushed too (pushing the previous operation down from the top)"
         );
         assert!(
             !state.ui.undo.undo_stack.last().unwrap().is_undoable(),
-            "積まれるが取り消せない（`Opaque`）——元の場所を持たないので逆操作を作れない"
+            "pushed but not undoable (`Opaque`): no original location to build a reverse operation"
         );
         assert!(
             state.ui.undo.redo_stack.is_empty(),
-            "新規の前向き操作なので redo 系列は無効化される"
+            "the redo sequence is invalidated because it is a new forward operation"
         );
     }
 
-    /// **1 件も戻らなかった復元は、成功していても積まない**（#1784）。
+    /// **A restore in which no item was reverted is not pushed even if it succeeded** (#1784).
     ///
-    /// 「すべて元に戻す」は空のごみ箱でも実行できる（`needs_recycle_bin` は選択も件数も見ない）。
-    /// `undelete` は衝突ダイアログをキャンセルされても `Ok` を返すので、`success` を実変更の
-    /// 代理にすると**何もしていない操作で `Z` が塞がれる**——`Opaque` は取り消せないので
-    /// `perform_undo` が消費せず、その手前の Undo へ永久に届かなくなる。
+    /// "Restore All" can run even on an empty Recycle Bin (`needs_recycle_bin` looks at neither the
+    /// selection nor the count). `undelete` returns `Ok` even when the collision dialog is
+    /// canceled, so letting `success` stand in for a real change would **block `Z` with an
+    /// operation that did nothing** — an `Opaque` cannot be undone, so `perform_undo` does not
+    /// consume it, and the Undo before it becomes unreachable forever.
     #[test]
     fn a_successful_restore_that_restored_nothing_is_not_recorded() {
         let (mut state, _cfg) = make_window_state();
@@ -8069,18 +8842,19 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             1,
-            "1 件も戻っていないなら積まない（手前の Undo を塞がない）"
+            "if no item was reverted it is not pushed (the Undo before it is not blocked)"
         );
         assert!(
             state.ui.undo.undo_stack.last().unwrap().is_undoable(),
-            "先頭は一つ前の取り消せる操作のまま"
+            "the top stays the previous operation that can be undone"
         );
     }
 
-    /// **部分的に失敗した復元でも、戻った分があれば積む**（#1784）。
+    /// **Even a partially failed restore is pushed if anything was reverted** (#1784).
     ///
-    /// 元の場所が失われている項目は Explorer でも復元できず `failed > 0` になるが、戻った項目は
-    /// 実際に動いている。`success` だけを見る形では実変更が履歴から落ちる（#1764 と同じ失敗）。
+    /// An item whose original location is lost cannot be restored even by Explorer and gives
+    /// `failed > 0`, but the items that were reverted have actually moved. A form that looks
+    /// only at `success` drops the real change from the history (the same failure as #1764).
     #[test]
     fn a_failed_restore_that_moved_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
@@ -8098,18 +8872,19 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             2,
-            "戻ったものがあれば失敗でも積む"
+            "if anything was reverted it is pushed even on failure"
         );
         assert!(
             state.ui.undo.redo_stack.is_empty(),
-            "redo 系列は無効化される"
+            "the redo sequence is invalidated"
         );
     }
 
-    /// 実績を運ぶ `TransferUndoInfo` が付かない復元完了は積まないこと（#1784）。
+    /// A restore completion that carries no `TransferUndoInfo` with results is not pushed (#1784).
     ///
-    /// 能力の無い FS（`as_shell_actionable()` が `None`）で弾かれた回がこれで、実体は 1 ミリも
-    /// 動いていない。`undo_info` の欠落を「測れなかった＝強気に積む」と読むと、ここで `Z` が塞がる。
+    /// This is the case rejected by a file system without the capability (`as_shell_actionable()`
+    /// is `None`), where the real entity has not moved at all. If the absence of `undo_info` were
+    /// read as "could not be measured = push boldly", `Z` would be blocked here.
     #[test]
     fn a_restore_completion_without_an_outcome_is_not_recorded() {
         let (mut state, _cfg) = make_window_state();
@@ -8123,14 +8898,19 @@ mod tests {
             None,
         );
 
-        assert_eq!(state.ui.undo.undo_stack.len(), 1, "実績が無いなら積まない");
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "if there are no results it is not pushed"
+        );
     }
 
-    /// **削除の Undo（`Z` による復元）は二重に積まれないこと**（#1784）。
+    /// **The Undo of a deletion (restoring via `Z`) must not be pushed twice** (#1784).
     ///
-    /// Undo 由来の復元は前向きの「すべて元に戻す」と**同じ `RESTORE_ITEMS`** を通るが、投入時に
-    /// `Undo` 文脈を持つので `apply_completion` が消費する。ここで `Opaque` も重ねると、履歴が
-    /// 1 操作ぶん膨らんだうえ Redo が塞がれる。
+    /// A restore derived from Undo goes through **the same `RESTORE_ITEMS`** as the forward
+    /// "Restore All", but it holds an `Undo` context at submission time, so `apply_completion`
+    /// consumes it. If an `Opaque` were also stacked here, the history would grow by one operation
+    /// and Redo would be blocked.
     #[test]
     fn an_undo_driven_restore_records_exactly_one_entry() {
         let (mut state, _cfg) = make_window_state();
@@ -8150,26 +8930,28 @@ mod tests {
             job_id,
             crate::application::job_manager::file_op::RESTORE_ITEMS,
             true,
-            // Undo 経路の `RestoreItemsJob` は実績を載せないが、載っていても結果は変わらない
-            // ことを同時に固定する（文脈の消費が先に効く）。
+            // The `RestoreItemsJob` of the Undo route does not carry results, but this also pins
+            // that the outcome does not change even if it does (the consumption of the context
+            // takes effect first).
             Some(restore_info(true)),
         );
 
         assert!(
             state.ui.undo.undo_stack.is_empty(),
-            "取り消した操作は undo スタックから降りたまま（`Opaque` を重ねない）"
+            "the undone operation stays off the undo stack (no `Opaque` is stacked on top)"
         );
         assert_eq!(
             state.ui.undo.redo_stack.len(),
             1,
-            "取り消したレコードは redo 側へ移る"
+            "the undone record moves to the redo side"
         );
     }
 
-    // ─── #560 copy/move Undo ────────────────────────────────────────────────
+    // ─── #560 Undo of a copy/move ───────────────────────────────────────────
 
-    /// ごみ箱能力あり（ローカル相当）の共有 FS を 1 つ返す。src/dest を同一 Arc にすると
-    /// `is_same_filesystem`（ptr_eq）が true になり、同一 FS 条件を満たす。
+    /// Returns one shared file system with Recycle Bin capability (equivalent to local). Making
+    /// src/dest the same Arc makes `is_same_filesystem` (ptr_eq) true, which meets the
+    /// same-file-system condition.
     fn local_fs() -> Arc<dyn FileSystem> {
         Arc::new(MockFileSystem::new(vec![]).shell_actionable())
     }
@@ -8215,10 +8997,11 @@ mod tests {
         }
     }
 
-    /// 移動の記録は、その転送が実際に使った照合の有無を持つ（#2621）。成功の記録・部分失敗の
-    /// 記録のどちらでも。
+    /// The record of a move holds whether the verification that the transfer actually used was on
+    /// (#2621). For both the record of a success and the record of a partial failure.
     ///
-    /// 落ちる条件: 記録へ写さない（Redo が設定から解き直し、ダイアログでその回だけ付けた検証が外れる）。
+    /// Fails when: it is not copied into the record (Redo re-resolves it from the settings, and the
+    /// verification attached only that time via the dialog drops).
     #[test]
     fn a_move_record_carries_the_verify_flag() {
         let fs = local_fs();
@@ -8228,22 +9011,24 @@ mod tests {
                 Some(clean_info()),
             ) {
                 OperationRecord::Move { verify: got, .. } => assert_eq!(got, verify),
-                _ => panic!("Move になっていない"),
+                _ => panic!("it is not a Move"),
             }
             match build_partial_transfer_record(
                 pending_copy(&fs, true).with_verify(verify),
                 Some(clean_info()),
             ) {
                 Some(OperationRecord::Move { verify: got, .. }) => assert_eq!(got, verify),
-                _ => panic!("Move になっていない"),
+                _ => panic!("it is not a Move"),
             }
         }
     }
 
-    /// Move の Redo は、照合だけ**記録の値**に従い、それ以外は設定から解いた前向きの振る舞い。
+    /// The Redo of a Move follows **the recorded value** only for the verification, and otherwise
+    /// the forward behavior resolved from the settings.
     ///
-    /// 落ちる条件: 照合を設定から解き直す（記録 true・設定 false で外れる／記録 false・設定 true で
-    /// 付く）、または照合以外まで記録で上書きする。
+    /// Fails when: the verification is re-resolved from the settings (it drops with record true /
+    /// setting false, and is attached with record false / setting true), or even things other than
+    /// the verification are overwritten by the record.
     #[test]
     fn redo_of_a_move_follows_the_recorded_verify_flag() {
         use crate::domain::config::{AppConfig, FileOperationsConfig};
@@ -8269,11 +9054,13 @@ mod tests {
         }
     }
 
-    /// 階層再現転送（#1645）の Redo は**同じ配置で**運び直す。
+    /// The Redo of a hierarchy-preserving transfer (#1645) carries again **with the same
+    /// placement**.
     ///
-    /// レコードが持つのは `dest_dir` 1 つなので、配置を別に記録しないと Redo だけが平坦化し、
-    /// 別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐはずのものが
-    /// Redo でだけ起きる。ここで見るのは `submit_forward` が使う項目列そのもの。
+    /// The record holds only one `dest_dir`, so unless the placement is recorded separately only
+    /// Redo flattens, and same-named files from different folders collide in one destination — what
+    /// this feature is meant to prevent happens only in Redo. What is checked here is the very item
+    /// list that `submit_forward` uses.
     #[test]
     fn redo_restores_the_recorded_placement() {
         let fs = local_fs();
@@ -8300,19 +9087,20 @@ mod tests {
         assert_eq!(
             sources[0].rel_dir,
             vec!["src", "a"],
-            "記録した所在を持つ項目は同じサブフォルダーへ戻す"
+            "an item with a recorded location goes back to the same subfolder"
         );
         assert!(
             sources[1].rel_dir.is_empty(),
-            "記録に無い項目は宛先直下（従来の平坦な転送）"
+            "an unrecorded item goes directly under the destination (conventional flat transfer)"
         );
     }
 
-    /// 投入時の文脈は、**ジョブへ渡すのと同じ項目列**から出所 FS と配置の両方を導く
-    /// （#1644 / #1645）。
+    /// The context at submission time derives both the source file system and the placement from
+    /// **the same item list that is passed to the job** (#1644 / #1645).
     ///
-    /// 配置を投入側（`submit_transfer`）で組み立てる形にしていた間は、そこを空にしても全テストが
-    /// 緑のままだった——同じ材料から 2 度導く形は、片方だけ更新し忘れても誰も気付かない。
+    /// While the placement was built on the submission side (`submit_transfer`), all tests stayed
+    /// green even when it was emptied — a form that derives twice from the same material goes
+    /// unnoticed even if only one of them is forgotten when updating.
     #[test]
     fn a_pending_transfer_derives_both_the_source_fs_and_the_placement() {
         let fs = local_fs();
@@ -8346,23 +9134,26 @@ mod tests {
             PathBuf::from("C:\\dst"),
             None,
         );
-        assert!(pt.src_fs.is_some(), "同一 FS の選択なら出所 FS は定まる");
+        assert!(
+            pt.src_fs.is_some(),
+            "the source file system is determined for a selection on one file system"
+        );
         assert_eq!(
             pt.placements
                 .rel_dirs
                 .get(std::path::Path::new("C:\\proj\\src\\a\\x.txt")),
             Some(&vec!["src".to_string(), "a".to_string()]),
-            "所在を持つ項目の配置が記録される"
+            "the placement of an item with a location is recorded"
         );
         assert_eq!(
             pt.placements.rel_dirs.len(),
             1,
-            "宛先直下の項目は載せない（空マップ＝従来の平坦な転送）"
+            "an item directly under the destination is not carried (empty map = as before)"
         );
     }
 
-    /// 投入から記録までで配置が落ちないこと（#1645）。`build_transfer_record` は
-    /// `PendingTransfer` の配置をそのままレコードへ載せる。
+    /// The placement must not drop between submission and the record (#1645).
+    /// `build_transfer_record` puts the placement of the `PendingTransfer` on the record as is.
     #[test]
     fn a_transfer_record_carries_the_placement() {
         let fs = local_fs();
@@ -8380,15 +9171,17 @@ mod tests {
                     Some(&vec!["src".to_string(), "a".to_string()])
                 );
             }
-            _ => panic!("Copy レコードになるべき（可逆条件は満たしている）"),
+            _ => panic!("should be a Copy record (the reversibility condition is met)"),
         }
     }
 
-    /// 集中複写 / 集中移動（#1479）の**宛先名**も、投入 → 記録 → Redo の 3 段を往復する。
+    /// The **destination name** of a flatten copy / flatten move (#1479) also makes a round trip
+    /// through the 3 stages of submission -> record -> Redo.
     ///
-    /// 階層再現（#1645）の 3 つのテストと**同じ形で**見る。落ちる場所も同じで、どこか 1 段で
-    /// 落ちると Redo だけが出所の名前へ戻り、別フォルダーの同名ファイルが 1 つの宛先で
-    /// 衝突する——この機能が防ぐはずのものが Redo でだけ起きる。
+    /// It is checked **in the same form** as the 3 tests of the hierarchy-preserving copy (#1645).
+    /// The place where it fails is the same too: if it drops at any one stage, only Redo goes back
+    /// to the source's name, and same-named files from different folders collide in one
+    /// destination — what this feature is meant to prevent happens only in Redo.
     #[test]
     fn the_folded_name_round_trips_from_submission_to_redo() {
         let fs = local_fs();
@@ -8410,7 +9203,8 @@ mod tests {
         )
         .remove(0);
 
-        // 1. 投入時の文脈は、ジョブへ渡すのと同じ項目列から宛先名を導く。
+        // 1. The context at submission time derives the destination name from the same item list
+        //    that is passed to the job.
         let pt = PendingTransfer::from_sources(
             false,
             &[folded, plain],
@@ -8427,18 +9221,18 @@ mod tests {
         assert_eq!(
             pt.placements.dest_names.len(),
             1,
-            "出所の名前のままの項目は載せない（空マップ＝従来の転送）"
+            "an item keeping the source's name is not carried (empty map = as before)"
         );
 
-        // 2. 記録がそれを落とさない。
+        // 2. The record does not drop it.
         let mut recorded = pending_copy(&fs, false);
         recorded.placements.dest_names = pt.placements.dest_names.clone();
         let placements = match build_transfer_record(recorded, Some(clean_info())) {
             OperationRecord::Copy { placements, .. } => placements,
-            _ => panic!("Copy レコードになるべき（可逆条件は満たしている）"),
+            _ => panic!("should be a Copy record (the reversibility condition is met)"),
         };
 
-        // 3. Redo が記録から同じ名前で組み直す。
+        // 3. Redo rebuilds from the record under the same name.
         let items = vec![
             (
                 PathBuf::from("C:\\proj\\src\\a\\x.txt"),
@@ -8453,16 +9247,16 @@ mod tests {
         assert_eq!(sources[0].dest_name.as_deref(), Some("src_a_x.txt"));
         assert!(
             sources[1].dest_name.is_none(),
-            "記録に無い項目は出所の名前のまま（従来の転送）"
+            "an item not on the record keeps the source's name (a conventional transfer)"
         );
     }
 
-    // ─── #2030 / #2033 降下集約を含む move の戻し先 ─────────────────────────
+    // ─── #2030 / #2033 Revert destination of a move that includes descent aggregation ───
 
-    /// 降下集約（#1984）を含む move の投入時の文脈。
+    /// The context at submission time of a move that includes descent aggregation (#1984).
     ///
-    /// **配置は展開前のフォルダー 1 件しか指していない**——`expand_descended` はジョブ層で
-    /// 走るので、投入時には配下のファイルがまだ現れていない。
+    /// **The placement points at only the 1 folder before expansion** — `expand_descended` runs in
+    /// the job layer, so the files underneath have not appeared yet at submission time.
     fn descending_move(fs: &Arc<dyn FileSystem>) -> PendingTransfer {
         PendingTransfer {
             src_dir: Some(PathBuf::from("C:\\proj")),
@@ -8475,8 +9269,9 @@ mod tests {
         }
     }
 
-    /// 展開が積んだ配置 1 件（#2033）。`origin` は「戻し先から見た元の親の実名列」と「元の実名」。
-    /// `top_src` は投入したトップレベル項目の FS 境界パス（#1319）。
+    /// One placement queued by the expansion (#2033). `origin` is "the sequence of real names of
+    /// the original parent as seen from the revert destination" and "the original real name".
+    /// `top_src` is the file-system boundary path of the submitted top-level item (#1319).
     fn placed(
         dest_name: &str,
         origin_rel: &[&str],
@@ -8494,10 +9289,12 @@ mod tests {
         }
     }
 
-    /// 展開後の実績。階層に散っていた 2 件が、畳んだ名前で 1 か所へ着いている。
+    /// The results after expansion. The 2 items that were scattered over the hierarchy have landed
+    /// in one place under the folded name.
     ///
-    /// **配置は綴りから導かない**（#2033）——ジョブ層の `expand_descended` が展開時に FS から
-    /// 受け取った実名をそのまま積んだもの。
+    /// **The placement is not derived from the spelling** (#2033) — it is the real names that
+    /// `expand_descended` in the job layer received from the file system at expansion time,
+    /// queued as they are.
     fn descended_info() -> TransferUndoInfo {
         TransferUndoInfo {
             links: Default::default(),
@@ -8525,10 +9322,12 @@ mod tests {
         }
     }
 
-    /// パスの包含関係を持たない FS（フラット id のクラウド）の転送とその実績。
+    /// A transfer on a file system with no path containment relation (a flat-id cloud) and its
+    /// results.
     ///
-    /// `descended` のときは実績の配置も積む（#2033）。フラット id でも展開時の実名は取れるので、
-    /// **綴りが割れないことは戻せないことを意味しない**。
+    /// When `descended`, the placement of the results is also queued (#2033). Even with flat ids
+    /// the real name at expansion time can be obtained, so **the spelling not being splittable does
+    /// not mean it cannot be reverted**.
     fn flat_id_move(
         fs: &Arc<dyn FileSystem>,
         descended: bool,
@@ -8559,10 +9358,12 @@ mod tests {
         (pt, info)
     }
 
-    /// 降下の印は**ジョブへ渡すのと同じ項目列**から導く（#2030 / #1645）。
+    /// The descent mark is derived from **the same item list that is passed to the job** (#2030 /
+    /// #1645).
     ///
-    /// 落ちる条件: 印を導き忘れる——記録側が普通の move と見分けられなくなり、階層に散って
-    /// いた n 件を `src_parent` の直下へ畳んだ名前のまま吐き出す誤復元をそのまま通す。
+    /// Fails when: the mark is forgotten — the record side can no longer tell it from an ordinary
+    /// move, and a wrong revert that spills the n items scattered over the hierarchy directly under
+    /// `src_parent` with the folded name goes through as it is.
     #[test]
     fn a_pending_transfer_derives_the_descent_mark() {
         let fs = local_fs();
@@ -8586,7 +9387,10 @@ mod tests {
             PathBuf::from("C:\\dst"),
             Some(PathBuf::from("C:\\proj")),
         );
-        assert!(marked.descended, "降下の指示を含む転送は印が立つ");
+        assert!(
+            marked.descended,
+            "a transfer that includes a descent instruction gets the mark"
+        );
 
         let plain = PendingTransfer::from_sources(
             true,
@@ -8595,14 +9399,18 @@ mod tests {
             PathBuf::from("C:\\dst"),
             Some(PathBuf::from("C:\\proj")),
         );
-        assert!(!plain.descended, "普通の転送に印は立たない");
+        assert!(
+            !plain.descended,
+            "an ordinary transfer does not get the mark"
+        );
     }
 
-    /// 保持フィルターのマスク（#2229）だけが付いた転送も、降下集約と同じ印が立つ——
-    /// `descend` は無いが `mask` が展開を起こすので、項目ごとの戻し先を要する点は同じ。
+    /// A transfer with only the mask of a held filter (#2229) also gets the same mark as descent
+    /// aggregation — there is no `descend`, but the `mask` causes the expansion, so it is the same
+    /// in that the revert destination of each item is needed.
     ///
-    /// 落ちる条件: `descend` の有無だけを見て `mask` を見ない（マスク付き転送の move が
-    /// `src_parent` 直下へ誤って畳んだ名前で戻る）。
+    /// Fails when: only the presence of `descend` is looked at and `mask` is not (the move of a
+    /// masked transfer wrongly goes back directly under `src_parent` with the folded name).
     #[test]
     fn a_masked_transfer_is_marked_descended() {
         let fs = local_fs();
@@ -8623,13 +9431,18 @@ mod tests {
             PathBuf::from("C:\\dst"),
             Some(PathBuf::from("C:\\proj")),
         );
-        assert!(masked.descended, "マスクだけの転送にも印が立つ");
+        assert!(
+            masked.descended,
+            "a transfer with only a mask also gets the mark"
+        );
     }
 
-    /// 降下集約の move は、**項目ごとの戻し先**を持って可逆になる（#2030）。
+    /// A move with descent aggregation becomes reversible by holding **the revert destination of
+    /// each item** (#2030).
     ///
-    /// 落ちる条件: 戻し先の枠を作らない／キーを宛先でなく出所にする——どちらでも
-    /// `submit_reverse` が引けず、n 件が `src_parent` の直下へ畳んだ名前のまま戻る。
+    /// Fails when: the slot for the revert destination is not built, or the key is made the source
+    /// instead of the destination — either way `submit_reverse` cannot look it up, and the n items
+    /// go back directly under `src_parent` with the folded name.
     #[test]
     fn a_descending_move_records_where_each_item_came_from() {
         let fs = local_fs();
@@ -8638,26 +9451,28 @@ mod tests {
             undo_placements, ..
         } = &rec
         else {
-            panic!("降下集約の move も可逆に記録されるべき");
+            panic!("a move with descent aggregation should also be recorded as reversible");
         };
         let dest = PathBuf::from("C:\\dst\\img_a_x.png");
         assert_eq!(
             undo_placements.rel_dirs.get(&dest),
             Some(&vec!["img".to_string(), "a".to_string()]),
-            "戻し先は `src_parent` から元の親までのセグメント列"
+            "the revert destination is the segment list from `src_parent` to the original parent"
         );
         assert_eq!(
             undo_placements.dest_names.get(&dest),
             Some(&"x.png".to_string()),
-            "名前は畳む前のもの"
+            "the name is the one before folding"
         );
     }
 
-    /// 降下した move が消した出所フォルダーの実績を、`src_parent` からの階層
-    /// `[top_name] + sub_dirs` で記録へ載せる（#2784）。完了・部分失敗のどちらの組み立てでも。
+    /// Puts the results of the source folders removed by a descended move on the record as the
+    /// hierarchy `[top_name] + sub_dirs` from `src_parent` (#2784). For both the completed and the
+    /// partial-failure build.
     ///
-    /// 落ちる条件: 載せない／`top_name` を落として `sub_dirs` だけにする（Undo の戻し転送が
-    /// 作り直すフォルダーの相対セグメント列と食い違い、作り直した ID への付け替えが外れる）。
+    /// Fails when: they are not put on the record, or `top_name` is dropped leaving only `sub_dirs`
+    /// (it would disagree with the relative segment sequence of the folders that the return
+    /// transfer of Undo recreates, and the re-pointing to the recreated ID would drop).
     #[test]
     fn a_descending_move_records_the_removed_source_dirs() {
         let fs = local_fs();
@@ -8689,51 +9504,60 @@ mod tests {
 
         let rec = build_transfer_record(descending_move(&fs), Some(info()));
         let OperationRecord::Move { removed_dirs, .. } = &rec else {
-            panic!("降下集約の move は Move で記録されるべき");
+            panic!("a move with descent aggregation should be recorded as a Move");
         };
-        assert_eq!(removed_dirs, &expected, "完了した move の記録");
+        assert_eq!(removed_dirs, &expected, "the record of a completed move");
 
         let rec = build_partial_transfer_record(descending_move(&fs), Some(info()))
-            .expect("部分失敗でも完了分は記録される");
+            .expect("the completed part is recorded even on a partial failure");
         let OperationRecord::Move { removed_dirs, .. } = &rec else {
-            panic!("部分失敗の記録も Move であるべき");
+            panic!("the record of a partial failure should also be a Move");
         };
-        assert_eq!(removed_dirs, &expected, "部分失敗の move の記録");
+        assert_eq!(
+            removed_dirs, &expected,
+            "the record of a partially failed move"
+        );
     }
 
-    /// 降下集約の move は、**前向きの配置も実績から導き直す**（#2030 / #1645）。
+    /// A move with descent aggregation **also re-derives the forward placement from the results**
+    /// (#2030 / #1645).
     ///
-    /// 投入時の配置は展開前のフォルダーを指しているので、展開後のファイルでは引けない。
-    /// 落ちる条件: 投入時の値をそのまま載せる——Redo だけが畳んだ名前を失って宛先直下へ
-    /// 元の名前で落ち、別フォルダーの同名ファイルが 1 つの宛先で衝突する。
+    /// The placement at submission time points at the folder before expansion, so it cannot be
+    /// looked up with the files after expansion. Fails when: the value at submission time is put
+    /// on the record as it is — only Redo loses the folded name and lands directly under the
+    /// destination with the original name, and same-named files from different folders collide in
+    /// one destination.
     #[test]
     fn a_descending_move_rewrites_its_forward_placement_for_redo() {
         let fs = local_fs();
         let rec = build_transfer_record(descending_move(&fs), Some(descended_info()));
         let OperationRecord::Move { placements, .. } = &rec else {
-            panic!("降下集約の move も可逆に記録されるべき");
+            panic!("a move with descent aggregation should also be recorded as reversible");
         };
         assert_eq!(
             placements
                 .dest_names
                 .get(std::path::Path::new("C:\\proj\\img\\a\\x.png")),
             Some(&"img_a_x.png".to_string()),
-            "Redo は展開後のファイルを畳んだ名前で運び直す"
+            "Redo carries the file after expansion again under the folded name"
         );
         assert!(
             !placements
                 .dest_names
                 .contains_key(std::path::Path::new("C:\\proj\\img")),
-            "展開前のフォルダーを指す投入時の値は残さない"
+            "the value at submission time that points at the folder before expansion is not kept"
         );
     }
 
-    /// 降下集約を含む **copy** も、Redo のために前向きの配置を実績から導き直す（#2033）。
+    /// A **copy** that includes descent aggregation also re-derives the forward placement from the
+    /// results for Redo (#2033).
     ///
-    /// copy の Undo は生成物をごみ箱送りするので戻し先は要らないが、**Redo は要る**——投入時の
-    /// 配置は展開前のフォルダーを指しているので、展開後のファイルでは引けない。落ちる条件:
-    /// move 側だけ直して copy を忘れる——Redo だけが畳んだ名前を失って宛先直下へ元の名前で
-    /// 落ち、別フォルダーの同名ファイルが 1 つの宛先で衝突する。
+    /// The Undo of a copy sends the created items to the Recycle Bin, so it needs no revert
+    /// destination, but **Redo does** — the placement at submission time points at the folder
+    /// before expansion, so it cannot be looked up with the files after expansion. Fails when: only
+    /// the move side is fixed and the copy is forgotten — only Redo loses the folded name and lands
+    /// directly under the destination with the original name, and same-named files from different
+    /// folders collide in one destination.
     #[test]
     fn a_descending_copy_rewrites_its_forward_placement_for_redo() {
         let fs = local_fs();
@@ -8744,28 +9568,30 @@ mod tests {
         let OperationRecord::Copy { placements, .. } =
             build_transfer_record(pt, Some(descended_info()))
         else {
-            panic!("同一 FS のごみ箱能力ありなので Copy レコードになる");
+            panic!("a Copy record, as the same file system has Recycle Bin capability");
         };
         assert_eq!(
             placements
                 .dest_names
                 .get(std::path::Path::new("C:\\proj\\img\\a\\x.png")),
             Some(&"img_a_x.png".to_string()),
-            "Redo は展開後のファイルを畳んだ名前で運び直す"
+            "Redo carries the file after expansion again under the folded name"
         );
         assert!(
             !placements
                 .dest_names
                 .contains_key(std::path::Path::new("C:\\proj\\img")),
-            "展開前のフォルダーを指す投入時の値は残さない"
+            "the value at submission time that points at the folder before expansion is not kept"
         );
     }
 
-    /// 配置を導けない降下 copy は、**記録ごと落とさずに**投入時の値へ倒す（#2033）。
+    /// A descent copy whose placement cannot be derived falls to the value at submission time,
+    /// **without dropping the whole record** (#2033).
     ///
-    /// copy の Undo は宛先をごみ箱送りするだけなので戻し先を要さない。落ちる条件: move と
-    /// 同じ規則で `Opaque` にする——取り消せるはずのコピーが履歴から消え、直後の `Z` が
-    /// 一つ前の無関係な操作を取り消す。
+    /// The Undo of a copy only sends the destination to the Recycle Bin, so it needs no revert
+    /// destination. Fails when: it is made an `Opaque` by the same rule as a move — a copy that
+    /// could have been undone vanishes from the history, and the immediately following `Z` undoes
+    /// the previous unrelated operation.
     #[test]
     fn a_descending_copy_without_recorded_placements_is_still_undoable() {
         let fs = local_fs();
@@ -8783,20 +9609,22 @@ mod tests {
         let rec = build_transfer_record(pt, Some(info));
         assert!(
             matches!(rec, OperationRecord::Copy { .. }),
-            "配置を導けなくても copy は可逆のまま"
+            "a copy stays reversible even if the placement cannot be derived"
         );
         assert!(rec.is_undoable());
     }
 
-    /// **パーセントエンコード済みの綴りを持つ FS でも戻せる**（#2033。本 Issue の主題）。
+    /// **It can be reverted even on a file system whose spelling is percent-encoded** (#2033; the
+    /// subject of this Issue).
     ///
-    /// SharePoint / OneDrive / Dropbox の境界パスは `build_graph_url` がエンコードしたもので、
-    /// 割ったセグメントは実名ではない（`Photo Album` は `Photo%20Album`）。#2030 はそこを
-    /// 検出して非可逆へ倒していたが、記録が**展開時の実名**を運ぶようになったので綴りを
-    /// 一度も読まずに戻せる。
+    /// The boundary paths of SharePoint / OneDrive / Dropbox are encoded by `build_graph_url`, and
+    /// the split segments are not real names (`Photo Album` is `Photo%20Album`). #2030 detected
+    /// that and fell to irreversible, but now that the record carries **the real name at expansion
+    /// time**, it can be reverted without reading the spelling at all.
     ///
-    /// 落ちる条件: 実績の配置を読まずに境界パスを割る形へ戻す——`%` 入りの名前が
-    /// `ensure_dest_subdir` へ渡り、**元の場所ではないどこかへ戻して成功を名乗る**。
+    /// Fails when: it goes back to splitting the boundary path without reading the placement of the
+    /// results — a name containing `%` is passed to `ensure_dest_subdir`, and **it reverts to
+    /// somewhere that is not the original place while claiming success**.
     #[test]
     fn a_descending_move_on_a_percent_encoded_cloud_is_reversible() {
         let fs = local_fs();
@@ -8829,24 +9657,26 @@ mod tests {
             undo_placements, ..
         } = build_transfer_record(pt, Some(info))
         else {
-            panic!("実名を運んでいれば URL 型クラウドでも可逆");
+            panic!("with the real name carried, even a URL-type cloud is reversible");
         };
         assert_eq!(
             undo_placements.rel_dirs.get(&dest),
             Some(&vec!["Photo Album".to_string()]),
-            "戻し先の階層は**デコード済みの実名**（`Photo%20Album` ではない）"
+            "the revert hierarchy is the **decoded real name** (not `Photo%20Album`)"
         );
         assert_eq!(
             undo_placements.dest_names.get(&dest),
             Some(&"資料.txt".to_string()),
-            "名前も実名（`%E8%B3%87%E6%96%99.txt` ではない）"
+            "the name is also the real name (not `%E8%B3%87%E6%96%99.txt`)"
         );
     }
 
-    /// **親子に包含関係を持たない FS（フラット id）でも戻せる**（#2033）。
+    /// **It can be reverted even on a file system with no containment relation between parent and
+    /// child (flat id)** (#2033).
     ///
-    /// `gdrive://{id}` の境界形は末尾 id 単体なので `strip_prefix` は必ず外れる。綴りを割らなく
-    /// なったので、あちらも同じ経路に乗る。落ちる条件: 「割れないから戻せない」を残す。
+    /// The boundary form of `gdrive://{id}` is the trailing id alone, so `strip_prefix` always
+    /// misses. Now that the spelling is no longer split, that case also takes the same route.
+    /// Fails when: "it cannot be split so it cannot be reverted" is kept.
     #[test]
     fn a_descending_move_on_a_flat_id_cloud_is_reversible() {
         let fs = local_fs();
@@ -8855,7 +9685,7 @@ mod tests {
             undo_placements, ..
         } = build_transfer_record(pt, Some(info))
         else {
-            panic!("フラット id のクラウドでも可逆");
+            panic!("reversible even on a flat-id cloud");
         };
         let dest = PathBuf::from("gdrive://landed");
         assert_eq!(
@@ -8868,10 +9698,12 @@ mod tests {
         );
     }
 
-    /// 実績の配置を**持たない**降下転送は非可逆（#2033）。
+    /// A descent transfer that **does not have** the placement in the results is irreversible
+    /// (#2033).
     ///
-    /// 落ちる条件: 引けなかったキーを黙って飛ばす——その項目だけ戻し先を失い、畳んだ名前の
-    /// まま `src_parent` の直下へ落ちる。「導けなかった」を既定の場所へ化けさせない（#1947）。
+    /// Fails when: a key that could not be looked up is silently skipped — only that item loses its
+    /// revert destination and lands directly under `src_parent` with the folded name. "Could not be
+    /// derived" must not be turned into a default place (#1947).
     #[test]
     fn a_descending_move_without_recorded_placements_stays_opaque() {
         let fs = local_fs();
@@ -8888,19 +9720,21 @@ mod tests {
         ));
     }
 
-    /// 出所での居場所を導けない項目が**1 件でも**混ざれば非可逆（#2033）。
+    /// If an item whose place at the source cannot be derived is mixed in, **even one**, it is
+    /// irreversible (#2033).
     ///
-    /// `origin` が `None` になるのは、一覧が所在を載せている（＝トップレベル項目が戻し先の
-    /// 直下に居なかった）場合と、1 段の子として解釈できない綴りが混ざる場合。判断は
-    /// `flatten_descend::origin_of` の 1 か所。落ちる条件: 導けた項目だけで記録を作る——
-    /// バッチの一部だけが誤った親へ復元される。
+    /// `origin` becomes `None` when the listing carries a location (= the top-level item was not
+    /// directly under the revert destination), and when a spelling that cannot be interpreted as a
+    /// one-level child is mixed in. The decision is in exactly one place,
+    /// `flatten_descend::origin_of`. Fails when: the record is built with only the items that could
+    /// be derived — only part of the batch is restored to a wrong parent.
     #[test]
     fn a_descending_move_with_one_underivable_origin_stays_opaque() {
         let fs = local_fs();
         let mut info = descended_info();
         info.descended_placements
             .get_mut(std::path::Path::new("C:\\proj\\img\\b\\x.png"))
-            .expect("前提: 2 件とも配置を持つ")
+            .expect("premise: both items have a placement")
             .origin = None;
         assert!(matches!(
             build_transfer_record(descending_move(&fs), Some(info)),
@@ -8908,10 +9742,11 @@ mod tests {
         ));
     }
 
-    /// 降下を含まない move には導出を課さない（#2030）。
+    /// The derivation is not imposed on a move that does not include descent (#2030).
     ///
-    /// 落ちる条件: 全 move に「戻し先を導けなければ非可逆」を課す——パスの包含関係を持たない
-    /// フラット id のクラウドでは、**普通の** move の Undo が軒並み失われる。
+    /// Fails when: "irreversible if the revert destination cannot be derived" is imposed on every
+    /// move — on a flat-id cloud, which has no path containment relation, the Undo of **ordinary**
+    /// moves is lost across the board.
     #[test]
     fn a_plain_move_keeps_the_previous_way_of_going_back() {
         let fs = local_fs();
@@ -8920,16 +9755,19 @@ mod tests {
             undo_placements, ..
         } = build_transfer_record(pt, Some(info))
         else {
-            panic!("普通の move は導出を課さずに可逆のまま");
+            panic!("an ordinary move stays reversible without the derivation being imposed");
         };
-        assert!(undo_placements.is_empty(), "戻し先は空＝従来の戻し方");
+        assert!(
+            undo_placements.is_empty(),
+            "the revert destination is empty = the conventional way of reverting"
+        );
     }
 
-    /// 記録した戻し先は、**戻し転送の項目列に載る**（#2030）。`submit_reverse` が組むのと
-    /// 同じヘルパーで見る。
+    /// The recorded revert destination **is carried in the item list of the return transfer**
+    /// (#2030). It is checked with the same helper that `submit_reverse` builds with.
     ///
-    /// 落ちる条件: 枠は作ったのに載せ忘れる——記録だけが正しく、実際の Undo は畳んだ名前の
-    /// まま `src_parent` の直下へ吐き出す。
+    /// Fails when: the slot was built but carrying it is forgotten — only the record is correct,
+    /// and the actual Undo spills directly under `src_parent` with the folded name.
     #[test]
     fn the_undo_transfer_carries_the_recorded_origin() {
         let fs = local_fs();
@@ -8941,7 +9779,7 @@ mod tests {
             ..
         } = &rec
         else {
-            panic!("降下集約の move も可逆に記録されるべき");
+            panic!("a move with descent aggregation should also be recorded as reversible");
         };
         let sources = placed_sources(dests_of(items), Vec::new(), dest_fs, undo_placements);
         assert_eq!(sources[0].rel_dir, vec!["img", "a"]);
@@ -8950,16 +9788,17 @@ mod tests {
         assert_eq!(sources[1].dest_name.as_deref(), Some("x.png"));
     }
 
-    /// 部分実行の記録（#544）でも同じ規則で判定する（#2030 / #2033）。
+    /// The record of a partial run (#544) is also decided by the same rule (#2030 / #2033).
     ///
-    /// 落ちる条件: 記録側 2 か所のうち一方だけ直す——途中で失敗した降下集約の move が、
-    /// 誤った戻し先を持ったまま手動 Undo の対象になる。
+    /// Fails when: only one of the 2 places on the record side is fixed — a move with descent
+    /// aggregation that failed midway becomes a target of the manual Undo while holding a wrong
+    /// revert destination.
     #[test]
     fn a_partial_descending_move_needs_the_same_placement() {
         let fs = local_fs();
         assert!(
             build_partial_transfer_record(descending_move(&fs), Some(descended_info())).is_some(),
-            "導ける降下集約は部分 Undo も作る"
+            "descent aggregation that can be derived builds a partial Undo too"
         );
         let info = TransferUndoInfo {
             links: Default::default(),
@@ -8970,17 +9809,18 @@ mod tests {
         };
         assert!(
             build_partial_transfer_record(descending_move(&fs), Some(info)).is_none(),
-            "導けなければ部分 Undo も作らない"
+            "if it cannot be derived, no partial Undo is built either"
         );
     }
 
-    /// 戻し先の名前は「**その FS に現にあった名前**」なので、Windows が許さない綴りでも通す
-    /// （#2030）。
+    /// The name of the revert destination is "**the name that actually existed on that file
+    /// system**", so a spelling that Windows does not allow is let through (#2030).
     ///
-    /// 落ちる条件: 前向きの生成規則（`is_generatable_name`）を戻し側にも課す——`a*b.txt` の
-    /// ような名前は Google Drive / WebDAV では実在するので、1 件混ざるだけで**バッチ全体の
-    /// Undo が無言で消える**。検査は展開側（`flatten_descend::origin_of`）にあるが、記録側が
-    /// 受け取った値を再検査して落とさないこともここで見る。
+    /// Fails when: the forward generation rule (`is_generatable_name`) is also imposed on the
+    /// revert side — a name like `a*b.txt` really exists on Google Drive / WebDAV, so just one such
+    /// item **silently erases the Undo of the whole batch**. The check is on the expansion side
+    /// (`flatten_descend::origin_of`), but this also verifies that the record side does not
+    /// re-check the value it receives and drop it.
     #[test]
     fn the_recorded_origin_keeps_a_name_only_the_source_fs_could_make() {
         let fs = local_fs();
@@ -8999,7 +9839,7 @@ mod tests {
             undo_placements, ..
         } = build_transfer_record(descending_move(&fs), Some(info))
         else {
-            panic!("出所に現にあった名前なら戻せる");
+            panic!("a name that actually existed at the source can be reverted");
         };
         assert_eq!(
             undo_placements.dest_names.get(&dest),
@@ -9011,11 +9851,13 @@ mod tests {
         );
     }
 
-    /// 降下したフォルダーと**同時に選ばれた素のファイル**が同じバッチに混ざる形（#2030）。
+    /// The shape where a descended folder and a **plain file selected at the same time** are mixed
+    /// in the same batch (#2030).
     ///
-    /// `apply_placement` の `Flatten` 腕は選択のうち**ディレクトリにだけ**降下の指示を載せる
-    /// ので、これが実運用の普通の構成になる。落ちる条件: 降下分だけを見て配置を組む——素の
-    /// ファイルが戻し先を持たず、宛先の名前のまま `src_parent` へ落ちる。
+    /// The `Flatten` arm of `apply_placement` puts the descent instruction **only on directories**
+    /// of the selection, so this is the ordinary configuration in real use. Fails when: the
+    /// placement is built looking only at the descended part — the plain file has no revert
+    /// destination and lands in `src_parent` under its destination name.
     #[test]
     fn a_descending_move_of_a_folder_and_a_loose_file_places_both() {
         let fs = local_fs();
@@ -9023,8 +9865,9 @@ mod tests {
         let loose_src = PathBuf::from("C:\\proj\\top.txt");
         let loose = PathBuf::from("C:\\dst\\top.txt");
         info.items.push((loose_src.clone(), loose.clone()));
-        // 素のファイルも展開が配置を積む（降りなかった項目の枝）。畳んでいないので
-        // `dest_name` は `None`、出所は戻し先の直下。
+        // The expansion queues a placement for the plain file too (the branch for items that were
+        // not descended into). It is not folded, so `dest_name` is `None`, and the source is
+        // directly under the revert destination.
         info.descended_placements.insert(
             loose_src.clone(),
             crate::domain::file_system::DescendedPlacement {
@@ -9044,31 +9887,31 @@ mod tests {
             ..
         } = &rec
         else {
-            panic!("混在バッチも可逆に記録されるべき");
+            panic!("a mixed batch should also be recorded as reversible");
         };
         assert!(
             !undo_placements.rel_dirs.contains_key(&loose),
-            "出所の直下に居た項目に相対階層は載らない"
+            "no relative hierarchy is put on an item that was directly under the source"
         );
         assert_eq!(
             undo_placements.dest_names.get(&loose),
             Some(&"top.txt".to_string()),
-            "素のファイルも元の名前で戻す"
+            "the plain file is also reverted under its original name"
         );
         assert_eq!(
             undo_placements
                 .rel_dirs
                 .get(std::path::Path::new("C:\\dst\\img_a_x.png")),
             Some(&vec!["img".to_string(), "a".to_string()]),
-            "同じバッチの降下分は階層を持ったまま"
+            "the descended part of the same batch keeps its hierarchy"
         );
         assert!(
             !placements.dest_names.contains_key(&loose_src),
-            "畳んでいない素のファイルは前向きの改名も持たない（出所の名前のまま）"
+            "a plain file that was not folded has no forward rename (it keeps the source's name)"
         );
     }
 
-    // ─── #542 戻し先ディレクトリの決定（ListView / TreeView） ────────────────
+    // ─── #542 Deciding the revert destination directory (ListView / TreeView) ───
 
     fn gd(segments: &[(&str, &str)]) -> VirtualPath {
         VirtualPath::GoogleDrive {
@@ -9081,7 +9924,8 @@ mod tests {
 
     #[test]
     fn source_parent_dir_listview_uses_current_path() {
-        // ListView 選択は現在ディレクトリの子。戻し先は現在ディレクトリ自身。
+        // A ListView selection is a child of the current directory. The revert destination is the
+        // current directory itself.
         let current = VirtualPath::Physical(PathBuf::from("C:\\src"));
         let dir = source_parent_dir(FocusedPane::ListView, &current, None);
         assert_eq!(dir, PathBuf::from("C:\\src"));
@@ -9089,20 +9933,22 @@ mod tests {
 
     #[test]
     fn source_parent_dir_treeview_uses_selected_node_parent() {
-        // TreeView 選択はノード自身が対象。current はノードと一致しうるため、ノードの親が戻し先。
+        // In a TreeView selection the node itself is the target. current may equal the node, so the
+        // parent of the node is the revert destination.
         let node = VirtualPath::Physical(PathBuf::from("C:\\src\\dir"));
         let current = node.clone();
         let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
         assert_eq!(
             dir,
             PathBuf::from("C:\\src"),
-            "ノードの親（C:\\src）が戻し先になるべき"
+            "the parent of the node (C:\\src) should be the revert destination"
         );
     }
 
     #[test]
     fn source_parent_dir_treeview_gd_uses_real_parent_folder_id() {
-        // GD ツリーノードの親は VirtualPath::parent で segments を pop して実フォルダー ID を得る。
+        // The parent of a GD tree node gets the real folder ID by popping the segments in
+        // VirtualPath::parent.
         let node = gd(&[
             ("root", "Drive"),
             ("folder_id", "Folder"),
@@ -9110,37 +9956,41 @@ mod tests {
         ]);
         let current = node.clone();
         let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
-        // 親 = 末尾 segment を除いた GD パスの to_path_buf = 直近 segment の実 ID。
+        // Parent = the to_path_buf of the GD path without the last segment = the real ID of the
+        // nearest segment.
         assert_eq!(dir, PathBuf::from("folder_id"));
     }
 
-    /// 戻し先は**FS 境界形**で返す（#963 / PR #1555 レビュー指摘）。
+    /// The revert destination is returned in the **file-system boundary form** (#963 / PR #1555
+    /// review finding).
     ///
-    /// この値は move の Undo で戻し転送の**宛先ディレクトリ**として source FS へ渡る。接続型
-    /// （SFTP / FTP / WebDAV / S3）の `to_path_buf()` は正規 URL なので、そのまま渡すと
-    /// `debug_assert_server_path` が鳴るか、サーバー上の別パスへ書き戻すことになる（#870 と同じ形）。
-    /// ツリー（ノードの親）と一覧（カレント）の両分岐を通す——片方だけ直しても穴が残る。
+    /// In the Undo of a move, this value is passed to the source file system as the **destination
+    /// directory** of the return transfer. The `to_path_buf()` of a connection file system (SFTP /
+    /// FTP / WebDAV / S3) is the canonical URL, so passing it as is would either trip
+    /// `debug_assert_server_path` or write back to a different path on the server (the same shape
+    /// as #870). Both branches, the tree (the parent of the node) and the list (the current
+    /// directory), are exercised — fixing only one leaves a hole.
     #[test]
     fn source_parent_dir_returns_fs_boundary_form() {
-        // (VirtualPath 文字列, ツリーの戻し先, 一覧の戻し先, 説明)
+        // (VirtualPath string, tree revert destination, list revert destination, description)
         let cases: &[(&str, &str, &str, &str)] = &[
             (
                 "sftp://user@host:22/upload/sub",
                 "/upload",
                 "/upload/sub",
-                "SFTP はサーバー絶対パス（正規 URL を渡すと戻し転送が別パスになる）",
+                "SFTP: a server absolute path (a canonical URL would redirect the return transfer)",
             ),
             (
                 "webdav://user@host:8080/dav/docs",
                 "/dav",
                 "/dav/docs",
-                "WebDAV も同じ（#963 の assert が鳴る形）",
+                "WebDAV is the same (the shape that trips the assert of #963)",
             ),
             (
                 "C:\\src\\dir",
                 "C:\\src",
                 "C:\\src\\dir",
-                "ローカルは境界形と同値（従来経路の非回帰）",
+                "local is equal to the boundary form (no regression of the conventional route)",
             ),
         ];
 
@@ -9149,19 +9999,19 @@ mod tests {
             assert_eq!(
                 source_parent_dir(FocusedPane::TreeView, &node, Some(&node)),
                 PathBuf::from(*tree_expected),
-                "{why}（ツリー＝ノードの親）"
+                "{why} (tree = the parent of the node)"
             );
             assert_eq!(
                 source_parent_dir(FocusedPane::ListView, &node, None),
                 PathBuf::from(*list_expected),
-                "{why}（一覧＝カレント）"
+                "{why} (list = the current directory)"
             );
         }
     }
 
     #[test]
     fn source_parent_dir_treeview_root_falls_back_to_current() {
-        // ルートノード（親なし）は現在ディレクトリにフォールバックする。
+        // A root node (no parent) falls back to the current directory.
         let node = gd(&[("root", "Drive")]);
         let current = VirtualPath::Physical(PathBuf::from("C:\\fallback"));
         let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
@@ -9170,28 +10020,32 @@ mod tests {
 
     #[test]
     fn tree_node_parent_location_rejects_section_pseudo_roots() {
-        // ドライブ直下はセクション疑似ルート（drives://）が親になるので None。
+        // Directly under a drive, the parent is the section pseudo root (drives://), so None.
         let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
         assert_eq!(tree_node_parent_location(&drive_root), None);
 
-        // 通常のディレクトリはそのまま親を返す。
+        // An ordinary directory returns its parent as is.
         let node = VirtualPath::Physical(PathBuf::from("C:\\src\\dir"));
         assert_eq!(
             tree_node_parent_location(&node),
             Some(VirtualPath::Physical(PathBuf::from("C:\\src")))
         );
 
-        // UNC 共有ルートの親はサーバー `\\server`（#1489。#2107 では parent() 自体が None）。
-        // サーバールートは実フォルダーでないので戻し先にしない（#2086 の「ルート級として断る」）。
+        // The parent of a UNC share root is the server `\\server` (#1489; in #2107 parent() itself
+        // is None). A server root is not a real folder, so it is not used as the revert destination
+        // (#2086, "refused as root-level").
         let unc_share_root = VirtualPath::Physical(PathBuf::from(r"\\server\share"));
         assert_eq!(tree_node_parent_location(&unc_share_root), None);
     }
 
-    /// 出所が複数 FS にまたがる転送は、完全成功でも非可逆（`Opaque`）として記録する（#1644）。
+    /// A transfer whose sources span several file systems is recorded as irreversible (`Opaque`)
+    /// even on a complete success (#1644).
     ///
-    /// 逆操作の出所 FS が 1 つに定まらないため、材料そのものを持たせない（`src_fs: None`）。
-    /// 代表 1 つを載せると、逆 move が**別 FS のパスをその FS へ投げる**（#1545 の事故形）。
-    /// **記録は落とさない**——履歴に乗らないと、直後の `Z` が一つ前の無関係な操作を取り消す。
+    /// The source file system of the reverse operation is not determined as one, so the material
+    /// itself is not held (`src_fs: None`). Carrying one representative would make the reverse move
+    /// **throw the path of another file system at that file system** (the accident shape of #1545).
+    /// **The record is not dropped** — if it did not appear on the history, the immediately
+    /// following `Z` would undo the previous unrelated operation.
     #[test]
     fn a_transfer_spanning_multiple_source_filesystems_is_not_reversible() {
         let fs = local_fs();
@@ -9203,30 +10057,35 @@ mod tests {
             let rec = build_transfer_record(pending, Some(clean_info()));
             assert!(
                 matches!(rec, OperationRecord::Opaque { .. }),
-                "混在転送は Opaque（is_move={is_move}）"
+                "a mixed transfer is an Opaque (is_move={is_move})"
             );
             assert!(!rec.is_undoable(), "is_move={is_move}");
 
-            // 部分失敗の手動 Undo（#544）でも同じ——こちらは記録そのものを作らない。
+            // The same for the manual Undo of a partial failure (#544) — this one builds no record
+            // at all.
             let partial = PendingTransfer {
                 src_fs: None,
                 ..pending_copy(&fs, is_move)
             };
             assert!(
                 build_partial_transfer_record(partial, Some(clean_info())).is_none(),
-                "混在転送は部分 Undo も作らない（is_move={is_move}）"
+                "a mixed transfer builds no partial Undo either (is_move={is_move})"
             );
         }
     }
 
-    /// 調整前のアクセス権は**移動のレコードにだけ**載る（#1583）。
+    /// The access rights before the adjustment are carried **only on the record of a move**
+    /// (#1583).
     ///
-    /// 移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない——記録が落ちると
-    /// 「取り消したのに私的フォルダーの遮断が外れたまま」が残る。コピーは宛先ごとごみ箱へ送るので
-    /// 持たない（持たせると、消えた宛先へ書き戻そうとする記録が履歴に残る）。
+    /// A move is a re-pointing of the same object, so the return transfer alone does not bring the
+    /// permissions back — if the record dropped them, "the inheritance block of the private folder
+    /// stays removed although it was undone" would remain. A copy sends the destination itself to
+    /// the Recycle Bin, so it holds none (if it did, a record that tries to write back to a
+    /// destination that is gone would remain in the history).
     ///
-    /// **部分失敗（`build_partial_transfer_record`）でも運ぶ**——そこまでに書き換えたぶんは
-    /// 実際に変わっているので、手動 Undo でも戻せる必要がある。
+    /// **They are carried on a partial failure (`build_partial_transfer_record`) too** — what was
+    /// rewritten up to that point has actually changed, so the manual Undo must be able to revert
+    /// it as well.
     #[test]
     fn only_a_move_record_carries_the_permission_snapshots() {
         let fs = local_fs();
@@ -9246,41 +10105,44 @@ mod tests {
                 assert_eq!(
                     acl_snapshots,
                     vec![snapshot.clone()],
-                    "移動が記録を落とした"
+                    "the move dropped the record"
                 );
             }
-            _ => panic!("Move レコードにならない"),
+            _ => panic!("it does not become a Move record"),
         }
         match build_partial_transfer_record(pending_copy(&fs, true), Some(info())) {
             Some(OperationRecord::Move { acl_snapshots, .. }) => {
                 assert_eq!(
                     acl_snapshots,
                     vec![snapshot.clone()],
-                    "部分失敗の手動 Undo が記録を落とした"
+                    "the manual Undo of a partial failure dropped the record"
                 );
             }
-            _ => panic!("部分 Move レコードにならない"),
+            _ => panic!("it does not become a partial Move record"),
         }
-        // コピーはそもそも持てる枠が無い（型で担保）。ここでは Copy になることだけ確かめる。
+        // A copy has no slot to hold them in the first place (guaranteed by the type). Here it is
+        // only checked that it becomes a Copy.
         assert!(matches!(
             build_transfer_record(pending_copy(&fs, false), Some(info())),
             OperationRecord::Copy { .. }
         ));
     }
 
-    /// 合成一覧の戻し先は `None`（#1644）。`pinned://` を戻し転送の宛先にしてはならない。
+    /// The revert destination of a synthetic listing is `None` (#1644). `pinned://` must not become
+    /// the destination of a return transfer.
     ///
-    /// ツリー側は疑似ルート（`"://"` を含む）を除外していたが、一覧側にその除外が無かった。
-    /// 一覧の分岐そのものは `source_parent_dir` の外（`selection_src_parent`）が持つので、
-    /// ここでは「除外が無ければ `pinned://` が返る」という**直さなければならなかった値**を
-    /// 固定して、判定の置き場所を取り違えないようにする。
+    /// The tree side excluded pseudo roots (those containing `"://"`), but the list side had no
+    /// such exclusion. The list branch itself is held outside `source_parent_dir`
+    /// (`selection_src_parent`), so here **the value that had to be fixed**, "`pinned://` is
+    /// returned if there is no exclusion", is pinned, so that the place of the decision is not
+    /// mixed up.
     #[test]
     fn source_parent_dir_of_a_pinned_listing_would_be_the_pseudo_root() {
         let pinned = VirtualPath::from_string("pinned://");
         assert_eq!(
             source_parent_dir(FocusedPane::ListView, &pinned, None),
             PathBuf::from("pinned://"),
-            "合成一覧を素通しするとどこも指さない文字列が戻し先になる"
+            "a synthetic listing passed straight through yields a destination that points nowhere"
         );
     }
 
@@ -9305,11 +10167,12 @@ mod tests {
         assert!(rec.is_undoable());
     }
 
-    /// 出所が残った move（変換して書き出した項目を含む）は、**成功で返っても** `Opaque`（#2543）。
-    /// `Converted` は `clean` を落とさないので、`move_source_retained` を見ないと可逆 Move が積まれ、
-    /// Undo が `.docx` をまだ在る Google ドキュメントの隣へ戻そうとする。失敗経路
-    /// （`partial_record_move_with_source_retained_is_none`）と同じ規則。
-    /// 落ちる条件: 成功経路で `move_source_retained` を見ない。
+    /// A move whose source remained (including an item written out after conversion) is an `Opaque`
+    /// **even if it returned success** (#2543). `Converted` does not drop `clean`, so without
+    /// looking at `move_source_retained` a reversible Move would be queued, and Undo would try to
+    /// return the `.docx` next to the Google document that is still there. The same rule as the
+    /// failure route (`partial_record_move_with_source_retained_is_none`).
+    /// Fails when: `move_source_retained` is not looked at on the success route.
     #[test]
     fn transfer_record_move_with_source_retained_is_opaque() {
         let fs = local_fs();
@@ -9338,10 +10201,11 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    // ─── #576 上書きは Explorer 準拠で OS 任せ・非可逆 ─────────────────────────
+    // ─── #576 Overwrites are left to the OS and irreversible, following Explorer ────────
 
-    /// 上書きが起きた（`overwrote == true`）copy/move 用 info（#576）。上書きは OS 任せで旧内容を
-    /// 失うため非 clean かつ Undo 対象外になる。#544 の部分失敗テストでも使う。
+    /// The info for a copy/move in which an overwrite happened (`overwrote == true`) (#576). An
+    /// overwrite is left to the OS and loses the old content, so it is non-clean and excluded from
+    /// Undo. Also used by the partial-failure tests of #544.
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -9371,7 +10235,8 @@ mod tests {
 
     #[test]
     fn overwrite_transfer_is_not_reversible() {
-        // 上書きを伴う copy/move は OS 任せで旧内容を失い Undo 復元できないため記録のみ（#576）。
+        // A copy/move that involves an overwrite is left to the OS, loses the old content and
+        // cannot be restored by Undo, so it is record only (#576).
         let fs = local_fs();
         let rec = build_transfer_record(pending_copy(&fs, false), Some(overwrite_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -9384,7 +10249,8 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    /// 出所と宛先の FS が別インスタンスの copy（`pending_copy` の形で FS だけ分けたもの）。
+    /// A copy whose source and destination file systems are different instances (the shape of
+    /// `pending_copy` with only the file systems separated).
     fn pending_cross_fs_copy(
         src: Arc<dyn FileSystem>,
         dest: Arc<dyn FileSystem>,
@@ -9396,15 +10262,17 @@ mod tests {
         }
     }
 
-    /// サーバー側ごみ箱から戻せるクラウド相当（シェル不可・`supports_trash_restore`）のモック。
+    /// A mock equivalent to a cloud that can restore from a server-side bin (no shell,
+    /// `supports_trash_restore`).
     fn trash_restorable_cloud_fs() -> Arc<dyn FileSystem> {
         let fs = MockFileSystem::new(vec![]);
         fs.set_trash_restore_support(true);
         Arc::new(fs)
     }
 
-    /// #2781: 宛先がローカルなら出所が別 FS（クラウド→ローカル）でも copy は可逆。Undo は宛先を
-    /// シェルのごみ箱へ送るだけで出所を要さない。同一 FS を要件に残すと落ちる。
+    /// #2781: If the destination is local, a copy is reversible even when the source is a different
+    /// file system (cloud -> local). Undo only sends the destination to the shell's Recycle Bin and
+    /// does not need the source. Fails if the same file system is kept as a requirement.
     #[test]
     fn cross_fs_copy_into_local_is_reversible() {
         let src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -9412,8 +10280,9 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Copy { .. }));
     }
 
-    /// #2781: 宛先の削除が戻せるサーバー側ごみ箱へ入る FS（Google Drive・MEGA など）へのコピーは
-    /// 可逆。宛先のシェル能力を要件に残すと落ちる。
+    /// #2781: A copy to a file system whose deletion goes into a server-side bin that can restore
+    /// (Google Drive, MEGA, etc.) is reversible. Fails if the shell capability of the destination
+    /// is kept as a requirement.
     #[test]
     fn copy_into_trash_restorable_cloud_is_reversible() {
         let rec = build_transfer_record(
@@ -9423,9 +10292,11 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Copy { .. }));
     }
 
-    /// #2781: 削除が恒久になる宛先（SFTP / WebDAV / WPD 相当。ごみ箱から戻せない）へのコピーは
-    /// 非可逆のまま——Undo が恒久削除になる。`supports_permanent_delete` で判定する（既定の `false`
-    /// を「ごみ箱送り」と読む）と、恒久削除の宛先まで取り消しの対象になって落ちる。
+    /// #2781: A copy to a destination where deletion is permanent (equivalent to SFTP / WebDAV /
+    /// WPD; cannot be restored from a bin) stays irreversible — Undo would become a permanent
+    /// deletion. Fails if it is decided by `supports_permanent_delete` (reading the default `false`
+    /// as "sent to a bin"), because then even a permanent-deletion destination becomes a target of
+    /// Undo.
     #[test]
     fn copy_into_permanent_delete_fs_stays_opaque() {
         let dest = MockFileSystem::new(vec![]);
@@ -9437,10 +10308,10 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    // ─── #2789 転送の Undo / Redo の進捗と履歴の対象に出す名前 ──────────────
+    // ─── #2789 Names shown in the progress and history target of a transfer's Undo / Redo ───
 
-    /// 出所 1 件（表示名つき）を `dest_path` へ運んだ転送の文脈と実績。ID 型の FS なら境界パスの
-    /// 末尾は ID。
+    /// The context and results of a transfer that carried 1 source item (with a display name) to
+    /// `dest_path`. On an ID-type file system the end of the boundary path is an ID.
     fn named_transfer(
         is_move: bool,
         src_fs: Arc<dyn FileSystem>,
@@ -9470,11 +10341,12 @@ mod tests {
         sources.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// ID 型の宛先（Google Drive / Box / MEGA 相当。境界パスの末尾が ID）へのコピーの Undo は、
-    /// 進捗にも取り消し履歴の対象にも出所での名前を出す。成功・途中失敗の両方の記録で。
+    /// The Undo of a copy to an ID-type destination (equivalent to Google Drive / Box / MEGA; the
+    /// end of the boundary path is an ID) shows the name at the source in both the progress and the
+    /// target of the Undo history. For the records of both a success and a failure midway.
     ///
-    /// 落ちる条件: 名前を宛先パスの末尾から作る（`abc123` が出る）、または投入時の名前を記録へ
-    /// 写さない。
+    /// Fails when: the name is built from the end of the destination path (`abc123` shows up), or
+    /// the name at submission time is not copied into the record.
     #[test]
     fn copy_into_an_id_based_cloud_names_the_item_by_its_source_name() {
         let transfer = || {
@@ -9491,7 +10363,7 @@ mod tests {
         let whole = build_transfer_record(pt, Some(info));
         let (pt, info) = transfer();
         let partial = build_partial_transfer_record(pt, Some(info))
-            .expect("途中失敗でも完了済みの分は記録される");
+            .expect("the completed part is recorded even on a failure midway");
         for rec in [whole, partial] {
             assert!(matches!(rec, OperationRecord::Copy { .. }));
             assert_eq!(source_names(&undo_transfer_sources(&rec)), ["report.pdf"]);
@@ -9499,10 +10371,11 @@ mod tests {
         }
     }
 
-    /// ID 型の宛先への移動の Undo（戻し転送）も、進捗に出所での名前を出す。
+    /// The Undo of a move to an ID-type destination (the return transfer) also shows the name at
+    /// the source in the progress.
     ///
-    /// 落ちる条件: 戻し転送の項目列を宛先パスの末尾から名付ける（`placed_sources` が
-    /// `file_names(&dests)` を使っていた形）。
+    /// Fails when: the item list of the return transfer is named from the end of the destination
+    /// path (the form where `placed_sources` used `file_names(&dests)`).
     #[test]
     fn undo_of_a_move_into_an_id_based_cloud_names_the_item_by_its_source_name() {
         let (pt, info) = named_transfer(
@@ -9519,11 +10392,13 @@ mod tests {
         assert_eq!(rec.transfer_dest_names(), Some(vec!["report.pdf".into()]));
     }
 
-    /// 出所が ID 型（クラウド→ローカル）の転送の Redo は出所での名前を出す。宛先がローカルなら
-    /// Undo と履歴は宛先パスの末尾——衝突回避の別名（`photo (2).jpg`）はそこにしか現れない。
+    /// The Redo of a transfer whose source is an ID type (cloud -> local) shows the name at the
+    /// source. If the destination is local, Undo and the history use the end of the destination
+    /// path — the collision-avoidance alias (`photo (2).jpg`) appears only there.
     ///
-    /// 落ちる条件: Redo の項目列を出所パスの末尾から名付ける（`srcid` が出る）、または宛先が
-    /// ローカルでも記録の名前を優先する（別名が元の名前に化ける）。
+    /// Fails when: the item list of Redo is named from the end of the source path (`srcid` shows
+    /// up), or the recorded name is preferred even when the destination is local (the alias turns
+    /// into the original name).
     #[test]
     fn redo_from_an_id_based_cloud_names_the_item_by_its_source_name() {
         for is_move in [false, true] {
@@ -9549,12 +10424,15 @@ mod tests {
         }
     }
 
-    /// **既知の制限の固定**（`names_at_dest`）: ローカル以外の宛先で衝突回避の別名に着地した項目は、
-    /// 元の名前で出る。パス型のクラウド（URL の末尾はパーセントエンコード済み）でも末尾を名前に
-    /// しない——エンコードされた綴りや ID を出すより読める側へ倒す。着地の名前をジョブから運ぶ
-    /// 形にしたら、このテストを別名が出る形へ書き換える。
+    /// **Pinning a known limitation** (`names_at_dest`): an item that landed under a
+    /// collision-avoidance alias on a non-local destination is shown under its original name. Even
+    /// on a path-type cloud (the end of the URL is percent-encoded) the end is not used as the
+    /// name — it falls to the readable side rather than showing an encoded spelling or an ID. Once
+    /// the landing name is carried from the job, rewrite this test into a form where the alias
+    /// appears.
     ///
-    /// 落ちる条件: ローカル以外でもパスの末尾を名前にする（`a%20(2).txt` が出る）。
+    /// Fails when: the end of the path is used as the name even for a non-local destination
+    /// (`a%20(2).txt` shows up).
     #[test]
     fn an_alias_landing_on_a_non_local_destination_shows_the_original_name() {
         let (pt, info) = named_transfer(
@@ -9569,10 +10447,12 @@ mod tests {
         assert_eq!(rec.transfer_dest_names(), Some(vec!["a b.txt".into()]));
     }
 
-    /// 降下集約（#1984）で展開された項目は、投入時の名前（キーが展開前のフォルダー）では引けない
-    /// ので、展開時に FS が返した実名（`DescendOrigin::name`）を使う。
+    /// An item expanded by descent aggregation (#1984) cannot be looked up with the name at
+    /// submission time (whose key is the folder before expansion), so the real name that the file
+    /// system returned at expansion time (`DescendOrigin::name`) is used.
     ///
-    /// 落ちる条件: 記録の名前を投入時の表だけから引く（展開した子が ID で出る）。
+    /// Fails when: the name of the record is looked up only from the table at submission time (the
+    /// expanded child shows up as an ID).
     #[test]
     fn a_descended_item_is_named_by_its_origin_name() {
         let (mut pt, mut info) = named_transfer(
@@ -9605,7 +10485,7 @@ mod tests {
         assert_eq!(source_names(&redo_transfer_sources(&rec)), ["child.txt"]);
     }
 
-    /// ローカルの 2 件を ID 型の宛先へ運んだコピー / 移動の記録。
+    /// The record of a copy / move that carried 2 local items to an ID-type destination.
     fn two_items_into_cloud(is_move: bool) -> OperationRecord {
         let src_fs = local_fs();
         let sources = TransferSource::all_from(
@@ -9640,10 +10520,10 @@ mod tests {
         build_transfer_record(pt, Some(info))
     }
 
-    /// 分けた記録（済んだ側, 残る側）の対象の名前。
+    /// The target names of the split records (the done side, the remaining side).
     fn partial_names(outcome: HistoryOutcome) -> (Option<Vec<String>>, Option<Vec<String>>) {
         let HistoryOutcome::Partial { done, rest } = outcome else {
-            panic!("分かれるべき");
+            panic!("it should be split");
         };
         (
             done.record.transfer_dest_names(),
@@ -9651,9 +10531,11 @@ mod tests {
         )
     }
 
-    /// 途中で止まった Undo で記録を分けても、名前は項目と一緒に両側へ動く（コピー / 移動）。
+    /// Even when an Undo that stopped midway splits the record, the names move to both sides
+    /// together with the items (copy / move).
     ///
-    /// 落ちる条件: 分割で `src_names` を写さない（分けた側の名前が ID へ落ちる）、または取り違える。
+    /// Fails when: the split does not copy `src_names` (the name of a split side falls to an ID),
+    /// or mixes them up.
     #[test]
     fn splitting_a_transfer_record_keeps_each_items_name() {
         let entry = HistoryEntry::from(two_items_into_cloud(false));
@@ -9680,10 +10562,12 @@ mod tests {
         );
     }
 
-    /// クラウドへ戻した移動の Undo で出所の ID が変わったら、名前のキーも新しい ID へ付け替える
-    /// ——次の Redo の進捗が名前を引けるように。
+    /// When the ID of the source changes in the Undo of a move reverted to the cloud, the key of
+    /// the name is also re-keyed to the new ID — so that the progress of the next Redo can look up
+    /// the name.
     ///
-    /// 落ちる条件: 戻しの着地で `src_names` を付け替えない（Redo の進捗に新しい ID が出る）。
+    /// Fails when: `src_names` is not re-keyed at the landing of the revert (the new ID shows up in
+    /// the progress of Redo).
     #[test]
     fn undoing_a_move_back_to_a_new_cloud_id_keeps_the_name() {
         let (pt, info) = named_transfer(
@@ -9705,7 +10589,7 @@ mod tests {
         };
         let rec = rebuild_undone_record(rec, Some(&undone));
         let OperationRecord::Move { items, .. } = &rec else {
-            panic!("Move のまま");
+            panic!("it stays a Move");
         };
         assert_eq!(items[0].0, PathBuf::from("gdrive://new"));
         assert_eq!(source_names(&redo_transfer_sources(&rec)), ["a.txt"]);
@@ -9713,7 +10597,8 @@ mod tests {
 
     #[test]
     fn non_shell_actionable_fs_is_not_reversible() {
-        // ごみ箱能力の無い FS（クラウド相当）の同一 FS copy は Undo 対象にしない。
+        // A same-file-system copy on a file system without Recycle Bin capability (equivalent to a
+        // cloud) is not made a target of Undo.
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let pt = PendingTransfer {
             is_move: false,
@@ -9730,12 +10615,13 @@ mod tests {
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
-    // ─── #542 FS 跨ぎ move Undo ──────────────────────────────────────────────
+    // ─── #542 Undo of a move across file systems ────────────────────────────
 
     #[test]
     fn cross_fs_clean_move_builds_move_record() {
-        // src と dest が別インスタンス（ptr_eq=false）= FS 跨ぎ。clean move は逆転送で
-        // 取り消せるため Move レコードを構築する（copy と異なり同一 FS 条件は不要）。
+        // src and dest are different instances (ptr_eq=false) = across file systems. A clean move
+        // can be undone with a reverse transfer, so a Move record is built (unlike a copy, the
+        // same-file-system condition is not needed).
         let src: Arc<dyn FileSystem> = local_fs();
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
@@ -9751,7 +10637,7 @@ mod tests {
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         match &rec {
-            // 戻し先は捕捉した src_dir（出所ディレクトリ）。
+            // The revert destination is the captured src_dir (the source directory).
             OperationRecord::Move { src_parent, .. } => {
                 assert_eq!(src_parent, &PathBuf::from("C:\\src"));
             }
@@ -9762,8 +10648,9 @@ mod tests {
 
     #[test]
     fn cross_fs_move_to_cloud_dest_builds_move_record() {
-        // ローカル → クラウド（ごみ箱能力なし）の clean move。逆 move は戻し転送→移動先削除の
-        // cross_fs 経路を通るため、宛先がごみ箱非対応でも Undo 可能（#542 中核ケース）。
+        // A clean move from local to a cloud (no Recycle Bin capability). The reverse move goes
+        // through the cross_fs route "return transfer -> delete at the move destination", so it can
+        // be undone even if the destination does not support a Recycle Bin (the core case of #542).
         let src: Arc<dyn FileSystem> = local_fs();
         let cloud_dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let pt = PendingTransfer {
@@ -9784,9 +10671,10 @@ mod tests {
 
     #[test]
     fn cross_fs_move_from_cloud_uses_captured_src_dir() {
-        // クラウド → ローカルの move。src が ID ベース（gdrive://{id}）で `src.parent()` が
-        // 親フォルダーを導けなくても、捕捉した src_dir（実フォルダー ID）を戻し先に使うため
-        // Undo で元の場所へ復元できる（#542 cloud→local 方向のバグ修正）。
+        // A move from cloud to local. Even if src is ID-based (gdrive://{id}) and `src.parent()`
+        // cannot derive the parent folder, the captured src_dir (the real folder ID) is used as the
+        // revert destination, so Undo can restore to the original place (the fix of the #542
+        // cloud->local direction bug).
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
@@ -9818,7 +10706,7 @@ mod tests {
             src_fs: Some(cloud_src),
             dest_fs: local_dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            // 投入時に捕捉した出所フォルダーの実 ID。
+            // The real ID of the source folder captured at submission time.
             src_dir: Some(PathBuf::from("parent_folder_id")),
             placements: ItemPlacements::default(),
             descended: false,
@@ -9880,12 +10768,13 @@ mod tests {
         ));
     }
 
-    // ─── #544 部分失敗ロールバック（Explorer 準拠の手動 Undo 記録） ─────────────
+    // ─── #544 Partial-failure rollback (manual Undo record, following Explorer) ─────────
 
     #[test]
     fn forward_transfer_failure_with_completed_items_records_undoable_copy() {
-        // 途中失敗でも完了済みの可逆な部分集合（clean_info の items）は手動 Undo 用に Copy として
-        // 記録し、`Z`（Undo）で取り消せるようにする（#544, Explorer 準拠）。
+        // Even on a failure midway, the completed reversible subset (the items of clean_info) is
+        // recorded as a Copy for a manual Undo, so that it can be undone with `Z` (Undo) (#544,
+        // following Explorer).
         let mut s = UndoState::default();
         let fs = local_fs();
         let id = JobId::from_raw(12);
@@ -9906,7 +10795,8 @@ mod tests {
 
     #[test]
     fn forward_transfer_failure_with_no_completed_items_records_nothing() {
-        // 完了済み項目が無い失敗（items 空）は記録せず、古い Undo を塞がない（#544）。
+        // A failure with no completed items (items empty) is not recorded, so an older Undo is not
+        // blocked (#544).
         let mut s = UndoState::default();
         let fs = local_fs();
         let id = JobId::from_raw(13);
@@ -9927,8 +10817,8 @@ mod tests {
 
     #[test]
     fn forward_transfer_failure_with_overwrite_records_nothing() {
-        // 上書きを伴った失敗は、完了済み項目を取り消すと上書きで消えた旧ファイルを失い得るため
-        // Phase 1 では記録しない（#544）。
+        // A failure that involved an overwrite is not recorded in Phase 1, because undoing the
+        // completed items could lose the old file lost to the overwrite (#544).
         let mut s = UndoState::default();
         let fs = local_fs();
         let id = JobId::from_raw(14);
@@ -9942,10 +10832,12 @@ mod tests {
         assert!(s.undo_stack.is_empty());
     }
 
-    /// #2633: 取り消せる記録（`items`）が空でも、途中で失敗した項目が宛先に残した物（`changed_any`）が
-    /// あれば実変更で、Redo の系列を捨てる。`undo_stack` には何も積まない。
-    /// 落ちる条件: `mutated` に `changed_any` を含めない（残した物があるのに古い Redo が生き残り、
-    /// 次の Redo が実態とずれた状態へ適用される）／対照の `changed_any: false` まで捨てる。
+    /// #2633: Even if the undoable record (`items`) is empty, if the item that failed midway left
+    /// something at the destination (`changed_any`), that is a real change and the Redo sequence is
+    /// discarded. Nothing is pushed onto `undo_stack`.
+    /// Fails when: `changed_any` is not included in `mutated` (an old Redo survives although
+    /// something was left, and the next Redo is applied to a state that has diverged from reality)
+    /// / even the control `changed_any: false` is discarded.
     #[test]
     fn forward_transfer_failure_with_partial_landing_clears_redo() {
         for (changed_any, redo_len) in [(true, 0), (false, 1)] {
@@ -9973,8 +10865,8 @@ mod tests {
         }
     }
 
-    /// #2781: 途中失敗した FS 跨ぎ copy も、宛先が戻せるごみ箱を持てば完了済みの分を記録する
-    /// （規則は `build_transfer_record` と同じ）。
+    /// #2781: A cross-file-system copy that failed midway also records the completed part if the
+    /// destination has a bin that can restore (the rule is the same as `build_transfer_record`).
     #[test]
     fn partial_record_copy_into_trash_restorable_cloud_is_built() {
         let pt = pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
@@ -9984,10 +10876,12 @@ mod tests {
         ));
     }
 
-    /// #2781: 前向きのコピーの実績が控えた配下の着地（`descendant_items`）が、成功・途中失敗の
-    /// どちらの記録の `descendant_landings` にも載る。
-    /// 落ちる条件: 記録へ写さない（MEGA へコピー → `Z` → 初回の `Y` で前回の着地が空になり、配下の
-    /// タグが頂点の接頭辞を差し替えただけの実在しないキーへ付く）。
+    /// #2781: The landings of the descendants (`descendant_items`) noted by the results of the
+    /// forward copy are carried in the `descendant_landings` of the records of both a success and a
+    /// failure midway.
+    /// Fails when: they are not copied into the record (copy to MEGA -> `Z` -> on the first `Y` the
+    /// previous landings are empty, and the tags of the descendants are attached to a nonexistent
+    /// key made by merely swapping the prefix of the top).
     #[test]
     fn copy_record_keeps_forward_descendant_landings() {
         let landed = HashMap::from([(
@@ -10005,28 +10899,31 @@ mod tests {
         let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
         let whole = build_transfer_record(pt(), Some(info()));
         let partial = build_partial_transfer_record(pt(), Some(info()));
-        for (label, rec) in [("成功", Some(whole)), ("途中失敗", partial)] {
+        for (label, rec) in [("success", Some(whole)), ("failure midway", partial)] {
             let Some(OperationRecord::Copy {
                 descendant_landings,
                 ..
             }) = rec
             else {
-                panic!("{label}: Copy が返るべき");
+                panic!("{label}: a Copy should be returned");
             };
             assert_eq!(descendant_landings, landed, "{label}");
         }
     }
 
-    /// #2781: 削除が恒久になる宛先への途中失敗した copy は記録しない（Undo が恒久削除になる）。
+    /// #2781: A copy that failed midway to a destination where deletion is permanent is not
+    /// recorded (Undo would become a permanent deletion).
     #[test]
     fn partial_record_copy_into_permanent_delete_fs_is_none() {
         let pt = pending_cross_fs_copy(local_fs(), Arc::new(MockFileSystem::new(vec![])));
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
 
-    /// #2528: 無人モードの降下を含む転送が途中で失敗したとき、実績は降りた子 `(S\d\x, D\d\x)` で、
-    /// `add_native` が `overwrote` を立てる。部分記録は積まない——積むと移動の Undo が `src_parent`
-    /// 直下（`S\x`）へ戻し、コピーの Redo が宛先直下（`D\x`）へ落とす。
+    /// #2528: When a transfer that includes the descent of unattended mode fails midway, the
+    /// results are the descended children `(S\d\x, D\d\x)`, and `add_native` raises `overwrote`. A
+    /// partial record is not pushed — if it were, the Undo of a move would revert directly under
+    /// `src_parent` (`S\x`), and the Redo of a copy would drop directly under the destination
+    /// (`D\x`).
     #[test]
     fn partial_record_of_a_descended_merge_is_not_built() {
         for is_move in [false, true] {
@@ -10053,14 +10950,15 @@ mod tests {
             };
             assert!(
                 build_partial_transfer_record(pt, Some(info)).is_none(),
-                "降りた子を項目にした部分記録を積んだ（is_move={is_move}）"
+                "a partial record of the descended children was pushed (is_move={is_move})"
             );
         }
     }
 
     #[test]
     fn partial_record_cross_fs_move_builds_move() {
-        // FS 跨ぎ move の完了済み項目は戻し転送で取り消せる（#542 経路）ため Move を構築する。
+        // The completed items of a cross-file-system move can be undone with a return transfer
+        // (the #542 route), so a Move is built.
         let src: Arc<dyn FileSystem> = local_fs();
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
@@ -10085,15 +10983,16 @@ mod tests {
 
     #[test]
     fn partial_record_missing_info_is_none() {
-        // 完了情報が無い（None）失敗は記録対象なし。
+        // A failure with no completion information (None) has nothing to record.
         let fs = local_fs();
         assert!(build_partial_transfer_record(pending_copy(&fs, false), None).is_none());
     }
 
     #[test]
     fn partial_record_move_with_source_retained_is_none() {
-        // 出所削除失敗で出所が残った move は、Undo（dest を出所へ戻す）が現存出所と衝突するため
-        // 記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
+        // A move whose source remained because the source deletion failed is not recorded, because
+        // the Undo (moving dest back to the source) would collide with the existing source (#544
+        // Phase 2; the intermediate state is not left alone but stopped safely).
         let fs = local_fs();
         let info = TransferUndoInfo {
             links: Default::default(),
@@ -10113,7 +11012,8 @@ mod tests {
 
     #[test]
     fn partial_record_move_source_deleted_builds_move() {
-        // 出所削除に成功した move（move_source_retained=false）は可逆 Move を構築する。
+        // A move whose source deletion succeeded (move_source_retained=false) builds a reversible
+        // Move.
         let fs = local_fs();
         let rec = build_partial_transfer_record(pending_copy(&fs, true), Some(clean_info()));
         assert!(matches!(rec, Some(OperationRecord::Move { .. })));
@@ -10121,13 +11021,14 @@ mod tests {
 
     #[test]
     fn forward_transfer_failure_with_partial_changes_clears_redo() {
-        // 可逆レコードを作れない失敗（削除が恒久の宛先への copy = dest をごみ箱送りできない,
-        // #2781）でも、完了済み項目が残るなら新たな前向き変更として redo を無効化する（履歴の
-        // 分岐破壊を防ぐ）。
+        // Even for a failure that cannot build a reversible record (a copy to a destination where
+        // deletion is permanent = dest cannot be sent to a Recycle Bin, #2781), if completed items
+        // remain, redo is invalidated as a new forward change (this prevents the history from
+        // branching and breaking).
         let mut s = UndoState::default();
         s.redo_stack.push(opaque().into());
         let src: Arc<dyn FileSystem> = local_fs();
-        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![])); // ごみ箱なし
+        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![])); // No Recycle Bin
         let id = JobId::from_raw(15);
         s.pending.insert(
             id,
@@ -10148,17 +11049,18 @@ mod tests {
 
         assert!(
             s.undo_stack.is_empty(),
-            "削除が恒久の宛先への copy は可逆レコードを積まない"
+            "a copy to a destination where deletion is permanent pushes no reversible record"
         );
         assert!(
             s.redo_stack.is_empty(),
-            "実変更が残るので redo は無効化される"
+            "redo is invalidated because a real change remains"
         );
     }
 
     #[test]
     fn forward_transfer_failure_without_changes_keeps_redo() {
-        // 実変更が無い失敗（items 空・上書きなし・出所残存なし）は redo を保持する。
+        // A failure with no real change (items empty, no overwrite, no source remaining) keeps
+        // redo.
         let mut s = UndoState::default();
         s.redo_stack.push(opaque().into());
         let fs = local_fs();
@@ -10176,12 +11078,17 @@ mod tests {
         s.apply_completion(id, false, Some(empty), Vec::new());
 
         assert!(s.undo_stack.is_empty());
-        assert_eq!(s.redo_stack.len(), 1, "実変更が無い失敗は redo を保持する");
+        assert_eq!(
+            s.redo_stack.len(),
+            1,
+            "a failure with no real change keeps redo"
+        );
     }
 
-    // ─── #561 複数段化と堅牢化 ───────────────────────────────────────────────
+    // ─── #561 Multiple steps and hardening ───────────────────────────────────
 
-    /// `op_type` を識別子に使う Opaque を作り、スタック内の順序を検証できるようにする。
+    /// Builds an Opaque that uses `op_type` as its identifier, so the order within the stack can be
+    /// verified.
     fn tagged(n: usize) -> OperationRecord {
         OperationRecord::Opaque { op_type: n }
     }
@@ -10193,26 +11100,28 @@ mod tests {
         }
     }
 
-    /// 指定パスのみを「存在する」とみなすローカル（ごみ箱能力あり）FS。
+    /// A local file system (with Recycle Bin capability) that treats only the given paths as
+    /// "existing".
     fn local_with(paths: Vec<&str>) -> Arc<dyn FileSystem> {
         Arc::new(MockFileSystem::new(paths).shell_actionable())
     }
 
     #[test]
     fn multi_step_undo_then_redo_round_trips_in_strict_order() {
-        // 3 つの前向き操作（最新が 3）を積み、連続 Undo→連続 Redo で元の順序へ厳密復帰すること。
+        // Push three forward operations (the newest is 3); consecutive Undos followed by
+        // consecutive Redos must return to the original order exactly.
         let mut s = UndoState::default();
         for n in [1, 2, 3] {
             s.undo_stack.push(tagged(n).into());
         }
-        // 連続 Undo: 先頭を pop して Undo 成功を適用。
+        // Consecutive Undos: pop the top and apply a successful Undo.
         for _ in 0..3 {
             let rec = s.undo_stack.pop().unwrap();
             let id = JobId::from_raw(100);
             s.pending.insert(id, JobHistoryContext::Undo(rec));
             s.apply_completion(id, true, None, Vec::new());
         }
-        // redo_stack は Undo した順（3,2,1）。
+        // redo_stack is in the order of the Undos (3, 2, 1).
         assert_eq!(
             s.redo_stack
                 .iter()
@@ -10221,14 +11130,14 @@ mod tests {
             vec![3, 2, 1]
         );
         assert!(s.undo_stack.is_empty());
-        // 連続 Redo: 先頭を pop して Redo 成功を適用。
+        // Consecutive Redos: pop the top and apply a successful Redo.
         for _ in 0..3 {
             let rec = s.redo_stack.pop().unwrap();
             let id = JobId::from_raw(101);
             s.pending.insert(id, JobHistoryContext::Redo(rec));
             s.apply_completion(id, true, None, Vec::new());
         }
-        // undo_stack は元の順序（1,2,3）に復帰。
+        // undo_stack returns to the original order (1, 2, 3).
         assert_eq!(
             s.undo_stack
                 .iter()
@@ -10243,11 +11152,11 @@ mod tests {
     fn has_inflight_history_job_detects_only_undo_redo() {
         let mut s = UndoState::default();
         assert!(!s.has_inflight_history_job());
-        // 前向き操作は履歴ナビゲーションではないので in-flight 扱いしない。
+        // A forward operation is not history navigation, so it does not count as in-flight.
         s.pending
             .insert(JobId::from_raw(1), JobHistoryContext::Forward(opaque()));
         assert!(!s.has_inflight_history_job());
-        // Undo/Redo は in-flight として検出される。
+        // Undo/Redo is detected as in-flight.
         s.pending
             .insert(JobId::from_raw(2), JobHistoryContext::Undo(opaque().into()));
         assert!(s.has_inflight_history_job());
@@ -10255,7 +11164,7 @@ mod tests {
 
     #[test]
     fn opaque_record_has_no_target_to_check() {
-        // Opaque は投入対象にならないため存在チェックは常に present。
+        // Opaque is never a submission target, so the existence check is always present.
         assert!(targets_present(&opaque(), HistoryDirection::Undo));
         assert!(targets_present(&opaque(), HistoryDirection::Redo));
     }
@@ -10272,22 +11181,23 @@ mod tests {
 
     #[test]
     fn undo_rename_present_when_new_path_exists() {
-        // Undo は new_path を old_name へ戻すため new_path の存在が必要。
+        // Undo reverts new_path to old_name, so new_path must exist.
         let rec = rename_rec(local_with(vec!["C:\\new.txt"]));
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
 
     #[test]
     fn undo_rename_missing_when_new_path_absent() {
-        // new_path が外部削除されていれば Undo 対象不在。
+        // If new_path was deleted externally, the Undo target is missing.
         let rec = rename_rec(local_with(vec![]));
         assert!(!targets_present(&rec, HistoryDirection::Undo));
     }
 
-    /// NAS の瞬断など「分からない」（`try_exists` が `Err`）はレコードを残す（#2140）。
+    /// An "unknown" result (`try_exists` returns `Err`), such as a momentary drop of a NAS, keeps
+    /// the record (#2140).
     ///
-    /// `try_exists` を `exists` に戻す変異（`Err` が `false`＝無いに畳まれる）と
-    /// `matches!(.., Ok(true))` にする変異で落ちる。
+    /// Fails under the mutation that reverts `try_exists` to `exists` (`Err` folds into `false`,
+    /// i.e. "absent") and under the mutation that turns it into `matches!(.., Ok(true))`.
     #[test]
     fn undo_keeps_the_record_when_target_presence_is_unknown() {
         let fs: Arc<dyn FileSystem> = Arc::new(
@@ -10297,22 +11207,22 @@ mod tests {
         );
         assert!(
             !fs.exists(std::path::Path::new("C:\\new.txt")),
-            "bool の exists は Err を false に畳む＝これを見ていれば破棄される"
+            "the bool exists folds Err into false, i.e. a record that relied on it would be dropped"
         );
         let rec = rename_rec(fs);
         assert!(
             targets_present(&rec, HistoryDirection::Undo),
-            "分からないレコードは残す（ジョブ失敗経路に委ねる）"
+            "keep a record whose presence is unknown (leave it to the job-failure route)"
         );
         assert!(
             targets_present(&rec, HistoryDirection::Redo),
-            "Redo 側も同じ"
+            "same for the Redo side"
         );
     }
 
     #[test]
     fn redo_rename_checks_old_path() {
-        // Redo は old_path を new_name へリネームするため old_path の存在が必要。
+        // Redo renames old_path to new_name, so old_path must exist.
         let present = rename_rec(local_with(vec!["C:\\old.txt"]));
         assert!(targets_present(&present, HistoryDirection::Redo));
         let absent = rename_rec(local_with(vec![]));
@@ -10321,7 +11231,7 @@ mod tests {
 
     #[test]
     fn undo_create_checks_created_path() {
-        // Undo（created を削除）は created の存在が必要。
+        // Undo (which deletes created) requires created to exist.
         let fs = local_with(vec!["C:\\dir"]);
         let rec = OperationRecord::Create {
             fs,
@@ -10343,11 +11253,13 @@ mod tests {
         assert!(!targets_present(&absent, HistoryDirection::Undo));
     }
 
-    /// Redo の容れ物は**記録した親**で、生成物から割り戻したものではない（#1855）。
+    /// The container for a Redo is the **recorded parent**, not one derived back from the created
+    /// item (#1855).
     ///
-    /// 名前に区切りを含むと両者は食い違う——`C:\dir` の下に `a/b` を作ると生成物は
-    /// `C:\dir\a/b` で、`created.parent()` は `C:\dir\a`（誰も作っていない場所）になる。
-    /// 割り戻す形へ戻ると、この Redo は「容れ物が無い」として止まる。
+    /// When the name contains a separator the two disagree — creating `a/b` under `C:\dir` gives a
+    /// created item `C:\dir\a/b`, and `created.parent()` is `C:\dir\a` (a place nobody created).
+    /// If the code reverts to deriving it back, this Redo stops because "the container is
+    /// missing".
     #[test]
     fn redo_create_dir_needs_the_recorded_parent_not_the_split_one() {
         let rec = OperationRecord::Create {
@@ -10360,7 +11272,7 @@ mod tests {
         };
         assert!(
             targets_present(&rec, HistoryDirection::Redo),
-            "記録した親（C:\\dir）が在れば Redo できるべき"
+            "Redo should be possible when the recorded parent (C:\\dir) exists"
         );
 
         let elsewhere = OperationRecord::Create {
@@ -10373,11 +11285,11 @@ mod tests {
         };
         assert!(
             !targets_present(&elsewhere, HistoryDirection::Redo),
-            "記録した親が無ければ Redo は止まるべき"
+            "Redo should stop when the recorded parent is missing"
         );
     }
 
-    // ─── ファイル一括作成（#2678）─────────────────────────────────────────
+    // ─── Batch file creation (#2678) ─────────────────────────────────────
 
     fn null_template() -> crate::domain::shell_new::ShellNewTemplate {
         crate::domain::shell_new::ShellNewTemplate {
@@ -10397,7 +11309,7 @@ mod tests {
         }
     }
 
-    /// 実績 `(作ったパス, 作ったパス)` と、削除ジョブが消したパス。
+    /// The results `(created path, created path)` and the paths the delete job removed.
     fn create_files_info(made: &[&str], deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             items: made
@@ -10412,7 +11324,7 @@ mod tests {
     fn files_created_of(entry: &HistoryEntry) -> Vec<PathBuf> {
         match &entry.record {
             OperationRecord::CreateFiles { created, .. } => created.clone(),
-            _ => panic!("CreateFiles であること"),
+            _ => panic!("expected CreateFiles"),
         }
     }
 
@@ -10424,8 +11336,9 @@ mod tests {
         })
     }
 
-    /// 前向きの記録は実績（実際に作れたファイル）だけを持つ。部分失敗でも作れた分があれば積み、
-    /// 1 件も作れていなければ積まない（空のレコードは `Z` を 1 段無駄に消費する）。
+    /// The forward record holds only the results (the files actually created). Even on a partial
+    /// failure it is pushed if anything was created, and it is not pushed if nothing was created
+    /// (an empty record would waste one step of `Z`).
     #[test]
     fn create_files_record_keeps_only_actual() {
         let mut s = UndoState::default();
@@ -10441,8 +11354,15 @@ mod tests {
             )),
             vec![],
         );
-        assert_eq!(s.undo_stack.len(), 1, "失敗でも作れた分があれば積む");
-        assert!(s.redo_stack.is_empty(), "前向きの操作で redo は無効化する");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "push it if anything was created, even on failure"
+        );
+        assert!(
+            s.redo_stack.is_empty(),
+            "a forward operation invalidates the Redo stack"
+        );
         assert_eq!(
             files_created_of(&s.undo_stack[0]),
             vec![
@@ -10463,16 +11383,20 @@ mod tests {
         assert_eq!(
             s.redo_stack.len(),
             1,
-            "何も作らなかったので redo は触らない"
+            "nothing was created, so leave the Redo stack alone"
         );
         let id = JobId::from_raw(2);
         s.pending.insert(id, pending_create_files());
         s.apply_completion(id, true, None, vec![]);
-        assert!(s.undo_stack.is_empty(), "実績が無ければ成功でも積まない");
+        assert!(
+            s.undo_stack.is_empty(),
+            "do not push without results, even on success"
+        );
     }
 
-    /// 可逆条件は一括フォルダー作成と同じ（ごみ箱送りなのでローカル FS 限定・実績が空なら不可）。
-    /// Undo は生成物が在ること、Redo は作成先が在ることを要する。
+    /// The reversibility condition is the same as for batch folder creation (the items go to the
+    /// Recycle Bin, so local file systems only; not reversible when the results are empty). Undo
+    /// requires the created items to exist, and Redo requires the creation destination to exist.
     #[test]
     fn create_files_undoable_only_on_shell_fs_and_targets_are_created_then_parent() {
         assert!(create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt"]).is_undoable());
@@ -10483,7 +11407,7 @@ mod tests {
         assert!(!create_files_record(local_with(vec![]), &[]).is_undoable());
 
         let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
-        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("対象あり");
+        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("has a target");
         assert_eq!(
             undo,
             vec![
@@ -10491,13 +11415,14 @@ mod tests {
                 PathBuf::from("C:\\dir\\a2.txt")
             ]
         );
-        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("対象あり");
+        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("has a target");
         assert_eq!(redo, vec![PathBuf::from("C:\\dir")]);
     }
 
-    /// Undo のごみ箱送りが一部で失敗したら、送れた分を Redo 側へ、残った分を Undo 側へ分ける。
-    /// 全体を Undo 側へ戻すと、次の `Z` の投入前チェックが送り済みの項目で成り立たず、残った
-    /// ファイルが二度と取り消せなくなる。
+    /// If sending to the Recycle Bin fails for some items in an Undo, the items that were sent go
+    /// to the Redo side and the remaining ones go to the Undo side. Putting the whole record back
+    /// on the Undo side would make the pre-submission check of the next `Z` fail on the items
+    /// already sent, and the remaining files could never be undone again.
     #[test]
     fn create_files_undo_partial_splits_by_trashed() {
         let mut s = UndoState::default();
@@ -10520,9 +11445,10 @@ mod tests {
         );
     }
 
-    /// やり直しが一部で失敗したら（Undo の後に利用者が同じ名前を作った）、作り直せた分を
-    /// Undo 側へ、残りを Redo 側へ分ける。作れなかった名前を Undo 側へ載せると、次の `Z` が
-    /// **利用者のファイル**をごみ箱へ送る。
+    /// If a Redo fails for some items (the user created the same name after the Undo), the items
+    /// that could be recreated go to the Undo side and the rest go to the Redo side. Putting a
+    /// name that could not be created on the Undo side would make the next `Z` send the **user's
+    /// file** to the Recycle Bin.
     #[test]
     fn create_files_redo_partial_splits_by_created() {
         let mut s = UndoState::default();
@@ -10544,7 +11470,7 @@ mod tests {
             vec![PathBuf::from("C:\\dir\\a1.txt")]
         );
 
-        // 1 件も作り直せなければ記録は Redo 側のまま。
+        // If nothing could be recreated, the record stays on the Redo side.
         let mut s = UndoState::default();
         let id = JobId::from_raw(2);
         let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt"]);
@@ -10557,7 +11483,8 @@ mod tests {
         );
     }
 
-    /// 成功したやり直しは生成物を今回の実績から作り直す。実績が無い経路では元の記録を保つ。
+    /// A successful Redo rebuilds the created items from this run's results. A route with no
+    /// results keeps the original record.
     #[test]
     fn create_files_redo_record_rebuilt_from_actual() {
         let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
@@ -10573,9 +11500,10 @@ mod tests {
         assert_eq!(files_created_of(&kept.into()).len(), 2);
     }
 
-    /// 一括作成の記録も他の前向き完了と同じく段の同一性（`EntryMeta.id`）を振られる。振られないと
-    /// 取り消し履歴の一覧（#1463）で後の一括作成だけを選んでも、同じ id 0 の古い方へ解決して
-    /// 選んでいない方のファイルをごみ箱へ送る（PR#2694 レビュー P2）。
+    /// The batch creation record also gets a step identity (`EntryMeta.id`), like every other
+    /// forward completion. Without one, selecting only the later batch creation in the Undo
+    /// history list (#1463) would resolve to the older one with the same id 0 and send the files
+    /// of the unselected one to the Recycle Bin (PR#2694 review P2).
     #[test]
     fn create_files_records_get_distinct_ids_and_resolve_to_the_selected_one() {
         let mut s = UndoState::default();
@@ -10585,15 +11513,18 @@ mod tests {
             s.apply_completion(id, true, Some(create_files_info(&[file], &[])), vec![]);
         }
         let (a, b) = (s.undo_stack[0].meta.id, s.undo_stack[1].meta.id);
-        assert!(a != 0 && b > a, "採番されて昇順に並ぶ（{a}, {b}）");
+        assert!(
+            a != 0 && b > a,
+            "numbered and in ascending order ({a}, {b})"
+        );
         assert!(s.undo_stack.iter().all(|e| e.meta.recorded_at.is_some()));
-        // 互いに独立な 2 バッチの後の方だけを選ぶと、その段だけに解決する。
+        // Selecting only the later of two independent batches resolves to that step alone.
         assert_eq!(
             selective::plan_selective_undo(&s.undo_stack, &[b]),
             Ok(vec![b])
         );
 
-        // 作りかけを残した単一のテンプレート作成の記録も同じく採番される。
+        // The record of a single template creation that left a partial file behind is numbered too.
         let id = JobId::from_raw(3);
         s.pending
             .insert(id, JobHistoryContext::Forward(from_template_record()));
@@ -10617,8 +11548,9 @@ mod tests {
         }
     }
 
-    /// テンプレートからの作成（#884）が失敗しても、作りかけを消せずに残した（ジョブが実績へ
-    /// 載せた）なら記録を積む。実績が無い失敗は従来どおり積まない（PR#2694 レビュー P2 の再指摘）。
+    /// Even if creation from a template (#884) fails, the record is pushed when it could not
+    /// delete the partial file and left it behind (the job put it in the results). A failure with
+    /// no results is not pushed, as before (PR#2694 review P2, raised again).
     #[test]
     fn failed_template_create_is_recorded_only_when_it_left_a_file_behind() {
         let left = TransferUndoInfo {
@@ -10631,7 +11563,11 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::Forward(from_template_record()));
         s.apply_completion(id, false, Some(left.clone()), vec![]);
-        assert_eq!(s.undo_stack.len(), 1, "残した生成物は取り消せるよう積む");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "push the item left behind so it can be undone"
+        );
         assert!(s.redo_stack.is_empty());
 
         let mut s = UndoState::default();
@@ -10639,9 +11575,13 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::Forward(from_template_record()));
         s.apply_completion(id, false, None, vec![]);
-        assert!(s.undo_stack.is_empty(), "何も残していない失敗は積まない");
+        assert!(
+            s.undo_stack.is_empty(),
+            "do not push a failure that left nothing behind"
+        );
 
-        // やり直しが残した場合も、記録を Undo 側へ移す（Redo 側へ戻すと残った生成物が漏れる）。
+        // When a Redo leaves something behind, the record also moves to the Undo side (putting it
+        // back on the Redo side would leak the created item that was left).
         let mut s = UndoState::default();
         let id = JobId::from_raw(3);
         s.pending
@@ -10651,7 +11591,7 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    // ─── 一括フォルダー作成（#1365）─────────────────────────────────────────
+    // ─── Batch folder creation (#1365) ───────────────────────────────────────
 
     fn create_dirs_record(fs: Arc<dyn FileSystem>, roots: &[&str]) -> OperationRecord {
         OperationRecord::CreateDirs {
@@ -10676,7 +11616,8 @@ mod tests {
             ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
-            // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
+            // The first root belongs to the item `a\x`, and the rest are keyed by the root itself
+            // (`(item key, root)`).
             items: roots
                 .iter()
                 .enumerate()
@@ -10712,20 +11653,25 @@ mod tests {
         })
     }
 
-    /// Undo が確かめるのは**根だけ**（既存だった中間・葉は消さないので見ない）。Redo は
-    /// 作り直す先の親が在ることだけを要する。
+    /// Undo checks **only the roots** (intermediate folders and leaves that already existed are not
+    /// deleted, so they are not looked at). Redo requires only that the parent where it recreates
+    /// the folders exists.
     #[test]
     fn create_dirs_record_undo_trashes_created_roots_only() {
         let roots = ["C:\\dir\\a\\x", "C:\\dir\\b"];
         let rec = create_dirs_record(local_with(vec![]), &roots);
-        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("対象あり");
+        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("has a target");
         assert_eq!(
             undo,
             roots.iter().map(PathBuf::from).collect::<Vec<_>>(),
-            "Undo の対象は created_roots だけ"
+            "the Undo target is created_roots only"
         );
-        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("対象あり");
-        assert_eq!(redo, vec![PathBuf::from("C:\\dir")], "Redo の対象は親");
+        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("has a target");
+        assert_eq!(
+            redo,
+            vec![PathBuf::from("C:\\dir")],
+            "the Redo target is the parent"
+        );
 
         assert!(targets_present(
             &create_dirs_record(local_with(roots.to_vec()), &roots),
@@ -10741,7 +11687,8 @@ mod tests {
         ));
     }
 
-    /// 可逆条件は `Duplicate` と同じ（ごみ箱送りなのでローカル FS 限定・実績が空なら不可）。
+    /// The reversibility condition is the same as for `Duplicate` (the items go to the Recycle Bin,
+    /// so local file systems only; not reversible when the results are empty).
     #[test]
     fn create_dirs_is_undoable_only_on_a_shell_actionable_fs_with_roots() {
         assert!(create_dirs_record(local_with(vec![]), &["C:\\dir\\b"]).is_undoable());
@@ -10752,9 +11699,10 @@ mod tests {
         assert!(!create_dirs_record(local_with(vec![]), &[]).is_undoable());
     }
 
-    /// 前向きの記録は**失敗でも**実績（新規に作った根）があれば積む。成功時のみにすると、
-    /// 一部の項目が失敗した一括作成が履歴に載らず、次の Undo が 1 つ前の操作を取り消す。
-    /// 実績が空なら積まない（空のレコードは `Z` を 1 段無駄に消費する）。
+    /// The forward record is pushed **even on failure** if there are results (newly created
+    /// roots). If it were pushed only on success, a batch creation where some items failed would
+    /// not appear in the history, and the next Undo would undo the operation before it. It is not
+    /// pushed when the results are empty (an empty record would waste one step of `Z`).
     #[test]
     fn create_dirs_forward_is_recorded_even_on_partial_failure() {
         let mut s = UndoState::default();
@@ -10767,16 +11715,24 @@ mod tests {
             Some(create_dirs_undo_info(&["C:\\dir\\a\\x"])),
             vec![],
         );
-        assert_eq!(s.undo_stack.len(), 1, "失敗でも根があれば積む");
-        assert!(s.redo_stack.is_empty(), "前向きの操作で redo は無効化する");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "push it if there is a root, even on failure"
+        );
+        assert!(
+            s.redo_stack.is_empty(),
+            "a forward operation invalidates the Redo stack"
+        );
         match &s.undo_stack[0].record {
             OperationRecord::CreateDirs { created_roots, .. } => {
                 assert_eq!(created_roots, &vec![PathBuf::from("C:\\dir\\a\\x")]);
             }
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         }
 
-        // 実績が空（全項目失敗・全部既存）なら積まず、redo も触らない。
+        // With empty results (every item failed, or all already existed) nothing is pushed and the
+        // Redo stack is left alone.
         let mut s = UndoState::default();
         s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(2);
@@ -10787,12 +11743,16 @@ mod tests {
         let id = JobId::from_raw(3);
         s.pending.insert(id, pending_create_dirs());
         s.apply_completion(id, true, None, vec![]);
-        assert!(s.undo_stack.is_empty(), "実績が無ければ成功でも積まない");
+        assert!(
+            s.undo_stack.is_empty(),
+            "do not push without results, even on success"
+        );
     }
 
-    /// 一括作成のやり直しは根を**今回の実績**から作り直す（#1365）。Undo の後に利用者が `a` を
-    /// 作っていると、`a\x` のやり直しで新しく作るのは `a\x` だけ。古い根 `a` のまま Undo
-    /// 側へ積むと、次の Undo が利用者のフォルダー `a` ごとごみ箱へ送る。
+    /// The Redo of a batch creation rebuilds the roots from **this run's results** (#1365). If the
+    /// user created `a` after the Undo, the Redo of `a\x` newly creates only `a\x`. Pushing it to
+    /// the Undo side with the old root `a` would make the next Undo send the user's folder `a` to
+    /// the Recycle Bin along with it.
     #[test]
     fn create_dirs_redo_rebuilds_roots_from_the_redo_result() {
         let mut s = UndoState::default();
@@ -10807,17 +11767,18 @@ mod tests {
             Some(create_dirs_undo_info(&["C:\\dir\\a\\x"])),
             vec![],
         );
-        match &s.undo_stack.last().expect("Undo 側へ積む").record {
+        match &s.undo_stack.last().expect("pushed to the Undo side").record {
             OperationRecord::CreateDirs { created_roots, .. } => {
                 assert_eq!(created_roots, &vec![PathBuf::from("C:\\dir\\a\\x")]);
             }
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         }
     }
 
-    /// やり直しが一部の項目で失敗しても、作れた根があれば Undo 側へ積む（#1365）。Redo 側へ
-    /// 戻すと、作ったフォルダーがどの記録にも載らず取り消せなくなる。何も作れなかった失敗は
-    /// 従来どおり Redo 側へ戻す。
+    /// Even if a Redo fails for some items, it is pushed to the Undo side when there are roots that
+    /// could be created (#1365). Putting it back on the Redo side would leave the created folders
+    /// in no record, so they could not be undone. A failure that created nothing goes back to the
+    /// Redo side, as before.
     #[test]
     fn a_partially_failed_create_dirs_redo_moves_to_the_undo_side() {
         let mut s = UndoState::default();
@@ -10831,7 +11792,11 @@ mod tests {
             Some(create_dirs_undo_info(&["C:\\dir\\a"])),
             vec![],
         );
-        assert_eq!(s.undo_stack.len(), 1, "作れた根があれば Undo 側");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "the Undo side when a root could be created"
+        );
         assert!(s.redo_stack.is_empty());
 
         let mut s = UndoState::default();
@@ -10839,13 +11804,18 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Redo(record.into()));
         s.apply_completion(id, false, None, vec![]);
         assert!(s.undo_stack.is_empty());
-        assert_eq!(s.redo_stack.len(), 1, "何も作れなければ Redo 側へ戻す");
+        assert_eq!(
+            s.redo_stack.len(),
+            1,
+            "back to the Redo side when nothing could be created"
+        );
     }
 
-    // ─── 複製（#1427）───────────────────────────────────────────────────────
+    // ─── Duplicate (#1427) ───────────────────────────────────────────────────
 
-    /// `(複製元, 生成する名前)` から投入項目を組む。複製先は複製元の親フォルダー（このテスト
-    /// 群はすべて同じ親を持つ通常ビューの形なので、ここから導いてよい）。
+    /// Builds a submission item from `(duplicate source, name to create)`. The duplicate
+    /// destination is the parent folder of the source (every test in this group has the shape of
+    /// an ordinary view with the same parent, so it may be derived from here).
     fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
         let source = PathBuf::from(source);
         let dest_dir = crate::domain::virtual_path::VirtualPath::from_physical(
@@ -10859,10 +11829,11 @@ mod tests {
         }
     }
 
-    /// #1427: 記録するのは**実際に作れた分だけ**。
+    /// #1427: Only **what was actually created** is recorded.
     ///
-    /// 複数選択の複製は 1 件ずつ独立に成否が決まる。投入した一覧をそのまま積むと、失敗した
-    /// 項目の生成物を Undo が消しに行き、`Z` が「対象がありません」で 1 段だけ進む。
+    /// In a multi-selection duplicate, success or failure is decided per item. Pushing the
+    /// submitted list as it is would make the Undo go delete the created items of the failed
+    /// ones, and `Z` would advance a single step with "Target not found".
     #[test]
     fn duplicate_record_keeps_only_the_items_that_were_created() {
         let pending = PendingDuplicate {
@@ -10872,7 +11843,8 @@ mod tests {
                 dup_item("C:\\dir\\b.txt", "b~1.txt"),
             ],
         };
-        // 実績は b だけ（a は異常名などで作れなかった）。
+        // The results contain only b (a could not be created, for example because of an abnormal
+        // name).
         let undo_info = TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -10898,23 +11870,23 @@ mod tests {
             item_src_fs: Vec::new(),
         };
         let record =
-            build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
+            build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
         match record {
             OperationRecord::Duplicate { items, .. } => {
-                assert_eq!(items.len(), 1, "作れた分だけを記録すること");
+                assert_eq!(items.len(), 1, "record only what was created");
                 assert_eq!(items[0].item.new_name, "b~1.txt");
                 assert_eq!(
                     items[0].created.to_string_lossy(),
                     "C:\\dir/b~1.txt",
-                    "生成物はジョブの報告をそのまま持つこと"
+                    "the created item holds the job's report as it is"
                 );
             }
-            other => panic!("Duplicate であること: {:?}", other.is_undoable()),
+            other => panic!("expected Duplicate: {:?}", other.is_undoable()),
         }
     }
 
-    /// #1427: 1 件も作れていなければ記録しない。空のレコードを積むと `Z` が
-    /// 「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。
+    /// #1427: Nothing is recorded if nothing was created. Pushing an empty record would make `Z`
+    /// consume one step with "Cannot undo" and never reach the operation before it.
     #[test]
     fn duplicate_record_is_absent_when_nothing_was_created() {
         let pending = PendingDuplicate {
@@ -10924,7 +11896,8 @@ mod tests {
         assert!(build_duplicate_record(pending, None).is_none());
     }
 
-    /// #1427: 可逆条件は `Create` と同じ（生成物のごみ箱送りなのでローカル FS 限定）。
+    /// #1427: The reversibility condition is the same as for `Create` (the created items go to the
+    /// Recycle Bin, so local file systems only).
     #[test]
     fn duplicate_is_undoable_only_on_a_shell_actionable_fs() {
         let items = vec![DuplicateRecordItem {
@@ -10936,13 +11909,14 @@ mod tests {
             items: items.clone(),
         };
         assert!(local.is_undoable());
-        // クラウド（ごみ箱能力なし）は Undo の削除が恒久削除になるため不可。
+        // A cloud file system (no Recycle Bin capability) is not reversible, because the deletion
+        // in the Undo would become a permanent deletion.
         let cloud = OperationRecord::Duplicate {
             fs: Arc::new(MockFileSystem::new(vec![])),
             items,
         };
         assert!(!cloud.is_undoable());
-        // 実績が空なら消す対象が無い。
+        // With empty results there is nothing to delete.
         let empty = OperationRecord::Duplicate {
             fs: local_with(vec![]),
             items: vec![],
@@ -10950,8 +11924,9 @@ mod tests {
         assert!(!empty.is_undoable());
     }
 
-    /// #1427: Undo は生成物、Redo は複製元の存在を要する。**全件**を見ること——片方だけ
-    /// 数えると、外部で消された生成物を消しにいく／消えた複製元を作り直そうとして失敗する。
+    /// #1427: Undo requires the created items to exist and Redo requires the duplicate sources to
+    /// exist. **All** of them must be checked — counting only one side makes it go delete created
+    /// items that were removed externally, or fail trying to recreate from sources that are gone.
     #[test]
     fn undo_duplicate_checks_created_redo_checks_sources() {
         let items = vec![
@@ -10978,7 +11953,7 @@ mod tests {
             &rec(local_with(sources.clone())),
             HistoryDirection::Redo
         ));
-        // 片方だけ在る状態では成立しない。
+        // It does not hold when only one of them exists.
         assert!(!targets_present(
             &rec(local_with(vec![created[0]])),
             HistoryDirection::Undo
@@ -10989,9 +11964,9 @@ mod tests {
         ));
     }
 
-    /// #2261: 複製の Redo は**項目ごとの** `dest_dir` を保って再投入すること。バッチの
-    /// `dest_dir` を 1 つだけ持ち回っていた頃の形へ戻す変異では、2 件目が 1 件目の宛先へ
-    /// 再投入されて赤になる。
+    /// #2261: The Redo of a duplicate must resubmit while keeping the **per-item** `dest_dir`. The
+    /// mutation that reverts to the old shape, where a single batch `dest_dir` was carried around,
+    /// resubmits the second item to the destination of the first and turns this test red.
     #[test]
     fn redo_of_duplicate_resubmits_each_items_dest_dir() {
         let (mut state, _cfg) = make_window_state();
@@ -11033,7 +12008,7 @@ mod tests {
                     .count()
                     >= 2
             },
-            "複製の Redo による再作成ジョブ（2 件）",
+            "the two recreate jobs from the Redo of a duplicate",
         );
         let calls: Vec<(PathBuf, PathBuf, String)> = fs
             .get_calls()
@@ -11059,7 +12034,7 @@ mod tests {
                     "y~1.txt".to_string()
                 ),
             ],
-            "各項目が自分の dest_dir へ再投入されること"
+            "each item must be resubmitted to its own dest_dir"
         );
     }
 
@@ -11070,7 +12045,7 @@ mod tests {
         }
     }
 
-    /// `a.txt → a~1.txt` と `b.txt → b~1.txt` の 2 件を複製した記録。
+    /// A record of duplicating two items, `a.txt → a~1.txt` and `b.txt → b~1.txt`.
     fn two_dup_items() -> Vec<DuplicateRecordItem> {
         vec![
             dup_record_item("C:\\dir\\a.txt", "a~1.txt", "C:\\dir\\a~1.txt"),
@@ -11088,24 +12063,27 @@ mod tests {
                 .iter()
                 .map(|i| (i.item.new_name.clone(), i.created.clone()))
                 .collect(),
-            other => panic!("Duplicate であること: {:?}", other.is_undoable()),
+            other => panic!("expected Duplicate: {:?}", other.is_undoable()),
         }
     }
 
-    /// 項目の生成物（計画上）へ写すタグの変更。
+    /// The tag change that copies to the item's created item (as planned).
     fn copied_to(item: &DuplicateRecordItem, created: &str, tag: &str) -> TagKeyChange {
         TagKeyChange::Copied {
-            to: duplicate_top_key(item, Path::new(created)).expect("ローカルはキーを組める"),
+            to: duplicate_top_key(item, Path::new(created)).expect("a local path can build a key"),
             tags: vec![crate::domain::tag::TagId::new(tag)],
         }
     }
 
-    /// #2487: 複製のやり直しは記録を**今回の実績**で作り直す。ローカルの複製は一時名からの改名に
-    /// 失敗すると一時名のまま完成品を返すので、記録の `created` のまま Undo 側へ積むと、次の
-    /// Undo がその名前を後から使った別の項目を消しに行く。実績が無ければ元の記録を保つ。
+    /// #2487: The Redo of a duplicate rebuilds the record from **this run's results**. A local
+    /// duplicate returns the finished product under the temporary name if renaming from the
+    /// temporary name fails, so pushing the record to the Undo side with its recorded `created`
+    /// would make the next Undo go delete another item that later used that name. Without results,
+    /// the original record is kept.
     ///
-    /// 一時名が返るのは改名が失敗した `Err` のときだけ（`duplicate_item`）なので、完了は失敗で
-    /// 届く。全件が実績にあれば記録は丸ごと Undo 側へ移る（`split_duplicate` の `Whole`）。
+    /// The temporary name is returned only on the `Err` where the rename failed
+    /// (`duplicate_item`), so the completion arrives as a failure. If every item is in the
+    /// results, the whole record moves to the Undo side (`Whole` of `split_duplicate`).
     #[test]
     fn duplicate_redo_rebuilds_created_from_the_redo_result() {
         let record = OperationRecord::Duplicate {
@@ -11121,8 +12099,12 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::Redo(record.clone().into()));
         s.apply_completion(id, false, Some(info), vec![]);
-        assert_eq!(s.undo_stack.len(), 1, "全件が実績にあれば 1 レコードのまま");
-        assert!(s.redo_stack.is_empty(), "Redo 側に何も残さない");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "stays one record when every item is in the results"
+        );
+        assert!(s.redo_stack.is_empty(), "leave nothing on the Redo side");
         assert_eq!(
             dup_created(&s.undo_stack[0].record),
             vec![
@@ -11132,19 +12114,20 @@ mod tests {
                 ),
                 ("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt")),
             ],
-            "生成物は実績のパスで、Redo の投入名は記録のまま"
+            "created is the path from the results; the Redo submission name stays as recorded"
         );
 
-        // 実績が無い（通知を載せない経路）なら元の記録を保つ。
+        // Without results (a route that carries no notification) the original record is kept.
         assert_eq!(
             dup_created(&rebuild_redo_record(record.clone(), None)),
             dup_created(&record)
         );
     }
 
-    /// #2487: やり直しが一部で失敗したら、作り直せた分を Undo 側へ、残りを Redo 側へ分ける。
-    /// 記録の全体を Redo 側へ戻すと、作り直した項目はどの記録にも載らず取り消せない。何も
-    /// 作れなかった失敗は従来どおり全体を Redo 側へ戻す。
+    /// #2487: If a Redo fails for some items, the items that could be recreated go to the Undo
+    /// side and the rest go to the Redo side. Putting the whole record back on the Redo side would
+    /// leave the recreated items in no record, so they could not be undone. A failure that created
+    /// nothing puts the whole record back on the Redo side, as before.
     #[test]
     fn a_partially_failed_duplicate_redo_splits_done_and_rest() {
         let record = OperationRecord::Duplicate {
@@ -11155,19 +12138,28 @@ mod tests {
         let id = JobId::from_raw(1);
         s.pending
             .insert(id, JobHistoryContext::Redo(record.clone().into()));
-        // b は利用者が同名を作っていて `AlreadyExists`。a だけ作り直せた。
+        // The user had created the same name as b, giving `AlreadyExists`. Only a could be
+        // recreated.
         s.apply_completion(
             id,
             false,
             Some(dup_undo_info(&[("C:\\dir\\a.txt", "C:\\dir\\a~1.txt")])),
             vec![],
         );
-        assert_eq!(s.undo_stack.len(), 1, "作り直せた分は Undo 側");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "the items that could be recreated go to the Undo side"
+        );
         assert_eq!(
             dup_created(&s.undo_stack[0].record),
             vec![("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt"))]
         );
-        assert_eq!(s.redo_stack.len(), 1, "作れなかった分は Redo 側に残す");
+        assert_eq!(
+            s.redo_stack.len(),
+            1,
+            "the items that could not be created stay on the Redo side"
+        );
         assert_eq!(
             dup_created(&s.redo_stack[0].record),
             vec![("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt"))]
@@ -11181,11 +12173,11 @@ mod tests {
         assert_eq!(
             dup_created(&s.redo_stack[0].record).len(),
             2,
-            "何も作れなければ記録の全体を Redo 側へ戻す"
+            "if nothing could be created, the whole record goes back to the Redo side"
         );
     }
 
-    /// 1 つの複製元から作った連番（#2677）。
+    /// A numbered series made from one duplicate source (#2677).
     fn series_dup_items() -> Vec<DuplicateRecordItem> {
         vec![
             dup_record_item("C:\\dir\\a.txt", "a~1.txt", "C:\\dir\\a~1.txt"),
@@ -11194,9 +12186,11 @@ mod tests {
         ]
     }
 
-    /// #2677: 同じ複製元から作った連番は、実績と**出現順に**対にする。`source` の `find` で最初の
-    /// 1 件を引くと、3 件とも 1 個目の生成物に結び付き、`Z` が同じものを 3 回消しに行く。
-    /// 連番は失敗した時点で残りを作らない（`DuplicateJob`）ので、実績は先頭からの連続になる。
+    /// #2677: A numbered series made from the same duplicate source is paired with the results
+    /// **in order of appearance**. Looking up the first match with `find` on `source` would tie all
+    /// three items to the first created item, and `Z` would go delete the same one three times.
+    /// The series stops creating the rest as soon as one fails (`DuplicateJob`), so the results
+    /// are a run from the start.
     #[test]
     fn duplicate_record_pairs_copies_of_one_source_in_order() {
         let pending = PendingDuplicate {
@@ -11211,20 +12205,22 @@ mod tests {
             ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt"),
             ("C:\\dir\\a.txt", "C:\\dir\\a~2.txt"),
         ]);
-        let record = build_duplicate_record(pending, Some(info)).expect("実績があれば記録する");
+        let record =
+            build_duplicate_record(pending, Some(info)).expect("records when results exist");
         assert_eq!(
             dup_created(&record),
             vec![
                 ("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt")),
                 ("a~2.txt".to_string(), PathBuf::from("C:\\dir\\a~2.txt")),
             ],
-            "作れた 2 個を、それぞれの名前と生成物の組で記録すること"
+            "record the two that were created, each as a pair of its name and its created item"
         );
     }
 
-    /// #2677: 連番のやり直しが途中で失敗したら、作り直せた先頭側を Undo 側へ、残りを Redo 側へ
-    /// 分ける。済みの判定を `source` の有無で行うと、1 個でも作れれば 3 個とも「済み」になり、
-    /// 作れなかった `a~3` がどの記録からも消える。
+    /// #2677: If the Redo of a numbered series fails partway, the leading items that could be
+    /// recreated go to the Undo side and the rest go to the Redo side. Deciding "done" by whether
+    /// `source` is present would mark all three as "done" as soon as one was created, and the
+    /// `a~3` that could not be created would vanish from every record.
     #[test]
     fn a_partially_failed_series_redo_splits_by_occurrence() {
         let record = OperationRecord::Duplicate {
@@ -11257,8 +12253,9 @@ mod tests {
         );
     }
 
-    /// #2677: 連番のやり直しで 2 個目だけ一時名に着地したら、付け替えるのは 2 個目のキーだけ。
-    /// `source` の `find` だと全項目が 1 個目の実績（記録どおり）を見て、付け替えが起きない。
+    /// #2677: If only the second item of a numbered series lands under a temporary name in a Redo,
+    /// only the key of the second item is re-keyed. With `find` on `source`, every item would see
+    /// the result of the first item (as recorded), and no re-keying would happen.
     #[test]
     fn series_redo_landing_tops_follow_each_copy() {
         let items = series_dup_items();
@@ -11268,7 +12265,11 @@ mod tests {
             ("C:\\dir\\a.txt", "C:\\dir\\a~3.txt"),
         ]);
         let tops = duplicate_landing_tops(&items, &info);
-        assert_eq!(tops.len(), 1, "着地が違うのは 2 個目だけ: {tops:?}");
+        assert_eq!(
+            tops.len(),
+            1,
+            "only the second item lands differently: {tops:?}"
+        );
         assert_eq!(
             tops[0].0,
             duplicate_top_key(&items[1], Path::new("C:\\dir\\a~2.txt")).unwrap()
@@ -11279,8 +12280,9 @@ mod tests {
         );
     }
 
-    /// #2487: 部分失敗の分割はタグの写しも項目ごとに振り分ける。全部を作り直せた側へ寄せると、
-    /// 作れなかった項目の宛先——**利用者が作った同名項目**——にタグが付く。
+    /// #2487: The split on a partial failure also distributes the tag mappings per item. Putting
+    /// all of them on the side that could be recreated would attach the tags to the destination of
+    /// the item that could not be created — **the same-name item the user made**.
     #[test]
     fn partial_duplicate_redo_splits_tag_changes_by_item() {
         let items = two_dup_items();
@@ -11298,14 +12300,23 @@ mod tests {
         let info = dup_undo_info(&[("C:\\dir\\a.txt", "C:\\dir\\a~1.txt")]);
         match split_history_outcome(&entry, false, false, Some(&info)) {
             HistoryOutcome::Partial { done, rest } => {
-                assert_eq!(done.tag_changes, vec![a], "作り直せた a の写しだけ");
-                assert_eq!(rest.tag_changes, vec![b], "b の写しは Redo 側に残す");
+                assert_eq!(
+                    done.tag_changes,
+                    vec![a],
+                    "only the mapping of a, which was recreated"
+                );
+                assert_eq!(
+                    rest.tag_changes,
+                    vec![b],
+                    "the mapping of b stays on the Redo side"
+                );
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("expected Partial"),
         }
     }
 
-    /// 生成物をごみ箱へ送る Undo の削除ジョブの実績。`deleted` は消えたと確かに言える項目。
+    /// The results of the Undo delete job that sends the created items to the Recycle Bin.
+    /// `deleted` holds the items that can be said with certainty to be gone.
     fn trash_undo_info(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
@@ -11314,10 +12325,12 @@ mod tests {
         }
     }
 
-    /// #2492: 複製の Undo が一部で失敗したら（使用中のロック等）、ごみ箱へ送れた分を Redo 側へ、
-    /// 残りを Undo 側へ分ける。全体を Undo 側へ戻すと、次の `Z` の投入前チェックが送り済みの
-    /// 項目で成り立たず記録ごと破棄される。何も送れなければ全体を Undo 側へ、全部送れたら
-    /// 全体を Redo 側へ。
+    /// #2492: If the Undo of a duplicate fails for some items (a lock held by another process,
+    /// for example), the items that could be sent to the Recycle Bin go to the Redo side and the
+    /// rest go to the Undo side. Putting the whole record back on the Undo side would make the
+    /// pre-submission check of the next `Z` fail on the items already sent, and the whole record
+    /// would be discarded. If nothing could be sent, the whole record goes to the Undo side; if
+    /// everything was sent, the whole record goes to the Redo side.
     #[test]
     fn a_partially_failed_duplicate_undo_splits_trashed_and_rest() {
         let record = OperationRecord::Duplicate {
@@ -11333,14 +12346,22 @@ mod tests {
             s
         };
 
-        // b~1 はロックされていて残った。
+        // b~1 was locked and stayed behind.
         let s = undo_once(&["C:\\dir\\a~1.txt"]);
-        assert_eq!(s.redo_stack.len(), 1, "送れた分は Redo 側");
+        assert_eq!(
+            s.redo_stack.len(),
+            1,
+            "the items that were sent go to the Redo side"
+        );
         assert_eq!(
             dup_created(&s.redo_stack[0].record),
             vec![("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt"))]
         );
-        assert_eq!(s.undo_stack.len(), 1, "残った分は Undo 側");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "the items that remained go to the Undo side"
+        );
         assert_eq!(
             dup_created(&s.undo_stack[0].record),
             vec![("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt"))]
@@ -11351,7 +12372,7 @@ mod tests {
         assert_eq!(
             dup_created(&s.undo_stack[0].record).len(),
             2,
-            "何も送れなければ記録の全体を Undo 側へ戻す"
+            "if nothing could be sent, the whole record goes back to the Undo side"
         );
 
         let s = undo_once(&["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"]);
@@ -11359,12 +12380,13 @@ mod tests {
         assert_eq!(
             dup_created(&s.redo_stack[0].record).len(),
             2,
-            "全部送れていれば（キャンセルが最後の後に立った等）全体を Redo 側へ"
+            "if everything was sent (e.g. the cancel came after the last item), the whole record goes to the Redo side"
         );
     }
 
-    /// #2492: Undo の分割もタグの写しを項目ごとに振り分ける。`done`（送れた a）の写しだけを
-    /// 打ち消し、残った b の写しは b に付いたまま Undo 側の記録に残す。
+    /// #2492: The split of an Undo also distributes the tag mappings per item. Only the mapping of
+    /// `done` (a, which was sent) is canceled out, and the mapping of the remaining b stays in the
+    /// record on the Undo side, still attached to b.
     #[test]
     fn partial_duplicate_undo_splits_tag_changes_by_item() {
         let items = two_dup_items();
@@ -11382,16 +12404,24 @@ mod tests {
         let info = trash_undo_info(&["C:\\dir\\a~1.txt"]);
         match split_history_outcome(&entry, true, false, Some(&info)) {
             HistoryOutcome::Partial { done, rest } => {
-                assert_eq!(done.tag_changes, vec![a], "送れた a の写しだけ打ち消す");
-                assert_eq!(rest.tag_changes, vec![b], "b の写しは Undo 側に残す");
+                assert_eq!(
+                    done.tag_changes,
+                    vec![a],
+                    "cancel out only the mapping of a, which was sent"
+                );
+                assert_eq!(
+                    rest.tag_changes,
+                    vec![b],
+                    "the mapping of b stays on the Undo side"
+                );
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("expected Partial"),
         }
     }
 
-    /// #2492: 分けた後の次の `Z` は**残った生成物だけ**を対象にする。修正前は記録の全体が
-    /// Undo 側に残り、送り済みの a~1 が無いことで `targets_present` が偽になって記録ごと
-    /// 破棄されていた。
+    /// #2492: After the split, the next `Z` targets **only the remaining created items**. Before
+    /// the fix the whole record stayed on the Undo side, `targets_present` became false because
+    /// the already-sent a~1 was gone, and the whole record was discarded.
     #[test]
     fn after_a_partial_duplicate_undo_the_next_undo_targets_only_the_rest() {
         let mut s = UndoState::default();
@@ -11400,7 +12430,7 @@ mod tests {
             id,
             JobHistoryContext::Undo(
                 OperationRecord::Duplicate {
-                    // a~1 はごみ箱へ送られ、b~1 だけが残っている。
+                    // a~1 was sent to the Recycle Bin and only b~1 remains.
                     fs: local_with(vec!["C:\\dir\\b~1.txt"]),
                     items: two_dup_items(),
                 }
@@ -11413,17 +12443,22 @@ mod tests {
             Some(trash_undo_info(&["C:\\dir\\a~1.txt"])),
             vec![],
         );
-        let rest = &s.undo_stack.last().expect("残りは Undo 側").record;
-        let (_, targets) = target_paths(rest, HistoryDirection::Undo).expect("対象あり");
+        let rest = &s
+            .undo_stack
+            .last()
+            .expect("the rest is on the Undo side")
+            .record;
+        let (_, targets) = target_paths(rest, HistoryDirection::Undo).expect("has a target");
         assert_eq!(targets, vec![PathBuf::from("C:\\dir\\b~1.txt")]);
         assert!(
             targets_present(rest, HistoryDirection::Undo),
-            "次の Z は残った b~1 を取り消せる"
+            "the next Z can undo the remaining b~1"
         );
     }
 
-    /// #2492: 一括作成の Undo の部分失敗は、送れた根と残った根で分け、投入した項目も根の配下で
-    /// 振り分ける。
+    /// #2492: A partial failure of the Undo of a batch creation splits by the roots that were sent
+    /// and the roots that remained, and distributes the submitted items by the root they sit
+    /// under.
     #[test]
     fn a_partially_failed_create_dirs_undo_splits_roots_and_entries() {
         let entry: HistoryEntry = OperationRecord::CreateDirs {
@@ -11446,7 +12481,7 @@ mod tests {
                 created_roots,
                 ..
             } => (entries.clone(), created_roots.clone()),
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         };
         let info = trash_undo_info(&["C:\\dir\\a"]);
         match split_history_outcome(&entry, true, false, Some(&info)) {
@@ -11457,7 +12492,7 @@ mod tests {
                         vec![vec!["a".to_string(), "x".to_string()]],
                         vec![PathBuf::from("C:\\dir\\a")]
                     ),
-                    "送れた根 a と、その配下の項目 a\\x は Redo 側"
+                    "the root a that was sent and its item a\\x go to the Redo side"
                 );
                 assert_eq!(
                     parts(&rest),
@@ -11465,10 +12500,10 @@ mod tests {
                         vec![vec!["b".to_string()]],
                         vec![PathBuf::from("C:\\dir\\b")]
                     ),
-                    "残った根 b は Undo 側"
+                    "the root b that remained goes to the Undo side"
                 );
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("expected Partial"),
         }
         assert!(matches!(
             split_history_outcome(&entry, true, false, Some(&trash_undo_info(&[]))),
@@ -11485,7 +12520,8 @@ mod tests {
         ));
     }
 
-    /// #2492: ショートカットの Undo の部分失敗は、送れた `.lnk` と残った `.lnk` で分ける。
+    /// #2492: A partial failure of the Undo of a shortcut splits by the `.lnk` that was sent and
+    /// the `.lnk` that remained.
     #[test]
     fn a_partially_failed_shortcut_undo_splits_lnks() {
         let items = vec![
@@ -11505,15 +12541,23 @@ mod tests {
         .into();
         let lnks = |o: &HistoryEntry| match &o.record {
             OperationRecord::Shortcut { items, .. } => items.clone(),
-            _ => panic!("Shortcut であること"),
+            _ => panic!("expected Shortcut"),
         };
         let info = trash_undo_info(&["C:\\dir\\a.txt.lnk"]);
         match split_history_outcome(&entry, true, false, Some(&info)) {
             HistoryOutcome::Partial { done, rest } => {
-                assert_eq!(lnks(&done), vec![items[0].clone()], "送れた a は Redo 側");
-                assert_eq!(lnks(&rest), vec![items[1].clone()], "残った b は Undo 側");
+                assert_eq!(
+                    lnks(&done),
+                    vec![items[0].clone()],
+                    "a, which was sent, goes to the Redo side"
+                );
+                assert_eq!(
+                    lnks(&rest),
+                    vec![items[1].clone()],
+                    "b, which remained, goes to the Undo side"
+                );
             }
-            _ => panic!("Partial であること"),
+            _ => panic!("expected Partial"),
         }
         assert!(matches!(
             split_history_outcome(&entry, true, false, Some(&trash_undo_info(&[]))),
@@ -11533,10 +12577,13 @@ mod tests {
         ));
     }
 
-    /// #2492: 一括作成の Undo の部分失敗を完了処理に通すと、送れた根は Redo 側、残った根は
-    /// Undo 側に積まれる。作成ジョブは根を大文字小文字無視で畳むので、`A | a\b | C` の
-    /// `a\b` は根 `A` の配下——`Path::starts_with` で引くと `a\b` が残り側へ落ち、`A` の
-    /// やり直しがごみ箱へ送った `A\b` を作り直さない。分けた後の次の `Z` は残った `C` だけを見る。
+    /// #2492: When a partial failure of the Undo of a batch creation goes through completion
+    /// handling, the roots that were sent are pushed to the Redo side and the roots that remained
+    /// to the Undo side. The creation job case-folds the roots (case-insensitively), so in
+    /// `A | a\b | C` the `a\b` sits under the root `A` — looking it up with `Path::starts_with`
+    /// would drop `a\b` to the remaining side, and the Redo of `A` would not recreate the `A\b`
+    /// that was sent to the Recycle Bin. After the split, the next `Z` looks only at the remaining
+    /// `C`.
     #[test]
     fn partial_create_dirs_undo_keeps_case_folded_entries_with_their_root() {
         let mut s = UndoState::default();
@@ -11545,7 +12592,7 @@ mod tests {
             id,
             JobHistoryContext::Undo(
                 OperationRecord::CreateDirs {
-                    // A はごみ箱へ送られ、C だけが残っている。
+                    // A was sent to the Recycle Bin and only C remains.
                     fs: local_with(vec!["C:\\dir\\C"]),
                     parent: PathBuf::from("C:\\dir"),
                     entries: vec![
@@ -11570,7 +12617,7 @@ mod tests {
                 created_roots,
                 ..
             } => (entries.clone(), created_roots.clone()),
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         };
         assert_eq!(s.redo_stack.len(), 1);
         assert_eq!(
@@ -11582,7 +12629,7 @@ mod tests {
                 ],
                 vec![PathBuf::from("C:\\dir\\A")]
             ),
-            "a\\b は A と一緒にやり直す"
+            "a\\b is redone together with A"
         );
         assert_eq!(s.undo_stack.len(), 1);
         let rest = &s.undo_stack[0].record;
@@ -11595,11 +12642,12 @@ mod tests {
         );
         assert!(
             targets_present(rest, HistoryDirection::Undo),
-            "次の Z は残った C を取り消せる"
+            "the next Z can undo the remaining C"
         );
 
-        // 逆に A が残り C が送れたなら、a\b は A と一緒に Undo 側に残る（配下の判定が大文字
-        // 小文字を区別すると a\b が C の側へ流れ、残った A の記録から外れる）。
+        // Conversely, if A remained and C was sent, a\b stays on the Undo side together with A (if
+        // the check for "sits under" were case-sensitive, a\b would flow to the side of C and drop
+        // out of the record of the remaining A).
         let entry: HistoryEntry = OperationRecord::CreateDirs {
             fs: local_with(vec![]),
             parent: PathBuf::from("C:\\dir"),
@@ -11620,7 +12668,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial であること");
+            panic!("expected Partial");
         };
         assert_eq!(
             parts(&done.record),
@@ -11638,14 +12686,16 @@ mod tests {
                 ],
                 vec![PathBuf::from("C:\\dir\\A")]
             ),
-            "a\\b は残った A と一緒に Undo 側"
+            "a\\b goes to the Undo side together with the remaining A"
         );
     }
 
-    /// #2492: 根がシェルの作り直し（#2344）で別名（`A (2)`）になっても、項目は入力の綴りでなく
-    /// 実際に辿った根で振り分ける。`A\x | B` で B だけ送れたとき、入力から合成した `A\x` は
-    /// 残った根 `A (2)` に一致しないので、合成パスで引くと `A\x` が送れた側へ入って残った記録の
-    /// 項目が空になる（後で Redo しても何も作れない）。
+    /// #2492: Even when the shell's recreation (#2344) gives a root another name (`A (2)`), the
+    /// items are distributed by the root that was actually followed, not by the spelling of the
+    /// input. When only B was sent in `A\x | B`, the `A\x` composed from the input does not match
+    /// the remaining root `A (2)`, so looking it up by the composed path would put `A\x` on the
+    /// side that was sent and leave the items of the remaining record empty (a later Redo would
+    /// create nothing).
     #[test]
     fn partial_create_dirs_undo_keeps_entries_with_a_renamed_root() {
         let a2 = PathBuf::from("C:\\dir\\A (2)");
@@ -11676,7 +12726,7 @@ mod tests {
                 entry_roots,
                 ..
             } => (entries.clone(), created_roots.clone(), entry_roots.clone()),
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         };
         assert_eq!(s.redo_stack.len(), 1);
         assert_eq!(
@@ -11695,11 +12745,12 @@ mod tests {
                 vec![a2.clone()],
                 vec![Some(a2.clone())]
             ),
-            "A\\x は残った根 A (2) と一緒に Undo 側に残る"
+            "A\\x stays on the Undo side together with the remaining root A (2)"
         );
     }
 
-    /// #2492: `entry_roots` が `entries` と同数でない記録は分けない（契約違反の防御）。
+    /// #2492: A record whose `entry_roots` does not have the same count as `entries` is not split
+    /// (a defense against a contract violation).
     #[test]
     fn create_dirs_undo_with_mismatched_entry_roots_is_not_split() {
         let entry: HistoryEntry = OperationRecord::CreateDirs {
@@ -11716,8 +12767,9 @@ mod tests {
         ));
     }
 
-    /// #2492: 実績 `(項目のキー, 根)` から、`created_roots`（重複除去）と項目ごとの `entry_roots`
-    /// （何も作らなかった項目は `None`）を組む。やり直しの作り直しも同じ対応を作る。
+    /// #2492: From the results `(item key, root)`, builds `created_roots` (deduplicated) and the
+    /// per-item `entry_roots` (`None` for an item that created nothing). The rebuild in a Redo
+    /// builds the same mapping.
     #[test]
     fn create_dirs_record_maps_each_entry_to_its_root() {
         let root_a = PathBuf::from("C:\\dir\\A");
@@ -11747,7 +12799,7 @@ mod tests {
                 entry_roots,
                 ..
             } => (created_roots.clone(), entry_roots.clone()),
-            _ => panic!("CreateDirs であること"),
+            _ => panic!("expected CreateDirs"),
         };
 
         let built = build_create_dirs_record(
@@ -11758,13 +12810,13 @@ mod tests {
             },
             Some(info.clone()),
         )
-        .expect("根があれば記録する");
+        .expect("records when there is a root");
         assert_eq!(
             facts(&built),
             (expected_roots.clone(), expected_entry_roots.clone())
         );
 
-        // やり直し: 古い対応（別の根）を実績から作り直す。
+        // Redo: rebuild the stale mapping (to other roots) from the results.
         let stale = OperationRecord::CreateDirs {
             fs: local_with(vec![]),
             parent: PathBuf::from("C:\\dir"),
@@ -11777,13 +12829,14 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         s.apply_completion(id, true, Some(info), vec![]);
         assert_eq!(
-            facts(&s.undo_stack.last().expect("Undo 側へ積む").record),
+            facts(&s.undo_stack.last().expect("pushed to the Undo side").record),
             (expected_roots, expected_entry_roots)
         );
     }
 
-    /// #2492: ショートカットの Undo の部分失敗を完了処理に通すと、送れた `.lnk` は Redo 側、
-    /// 残った `.lnk` は Undo 側に積まれ、次の `Z` は残りだけを見る。
+    /// #2492: When a partial failure of the Undo of a shortcut goes through completion handling,
+    /// the `.lnk` that was sent is pushed to the Redo side and the `.lnk` that remained to the
+    /// Undo side, and the next `Z` looks only at the remaining one.
     #[test]
     fn partial_shortcut_undo_stacks_trashed_and_rest() {
         let items = vec![
@@ -11816,7 +12869,7 @@ mod tests {
         );
         let lnks = |r: &OperationRecord| match r {
             OperationRecord::Shortcut { items, .. } => items.clone(),
-            _ => panic!("Shortcut であること"),
+            _ => panic!("expected Shortcut"),
         };
         assert_eq!(s.redo_stack.len(), 1);
         assert_eq!(lnks(&s.redo_stack[0].record), vec![items[0].clone()]);
@@ -11826,9 +12879,11 @@ mod tests {
         assert!(targets_present(rest, HistoryDirection::Undo));
     }
 
-    /// #2487: 分割と着地の付け替えが重なる部分失敗——a は一時名に着地し、b は `AlreadyExists` で
-    /// 失敗する。振り分けは**計画上の**キーで行い、付け替えはその後。順序を逆にすると a の写しが
-    /// Redo 側へ落ち、Redo 側の b は計画上のキー（利用者の同名項目ではなく、次に作り直す宛先）を保つ。
+    /// #2487: A partial failure where the split and the re-keying of the landing overlap — a
+    /// lands under a temporary name, and b fails with `AlreadyExists`. The distribution is done by
+    /// the **planned** key, and the re-keying comes after it. In the reverse order the mapping of
+    /// a would fall to the Redo side, whereas the b on the Redo side keeps the planned key (the
+    /// destination it will recreate next, not the user's same-name item).
     #[test]
     fn partial_duplicate_redo_with_a_moved_landing_keeps_each_items_tags() {
         let items = two_dup_items();
@@ -11862,18 +12917,19 @@ mod tests {
         assert_eq!(
             s.undo_stack[0].tag_changes,
             vec![a_actual],
-            "Undo 側は a の写しを実際の着地のキーで持つ"
+            "the Undo side holds the mapping of a under the key of the actual landing"
         );
         assert_eq!(s.redo_stack.len(), 1);
         assert_eq!(
             s.redo_stack[0].tag_changes,
             vec![b_planned],
-            "Redo 側は b の写しだけを計画上のキーで持つ"
+            "the Redo side holds only the mapping of b, under the planned key"
         );
     }
 
-    /// #2487: やり直しの着地が記録と違った項目は、写すタグも実際の着地へ当てる（当てる変更と
-    /// 積み直す変更の両方が `history_tag_changes` を通る）。着地が同じ項目はそのまま。
+    /// #2487: For an item whose landing in a Redo differs from the record, the tags to copy are
+    /// also applied to the actual landing (both the change to apply and the change to re-push go
+    /// through `history_tag_changes`). An item whose landing is the same is left as it is.
     #[test]
     fn duplicate_redo_retargets_copied_tags_to_the_actual_landing() {
         let items = two_dup_items();
@@ -11900,14 +12956,14 @@ mod tests {
                 copied_to(&items[1], "C:\\dir\\b~1.txt", "blue"),
             ]
         );
-        // Undo（生成物をごみ箱へ送る）は記録をそのまま打ち消す。
+        // Undo (which sends the created items to the Recycle Bin) cancels out the record as it is.
         assert_eq!(
             history_tag_changes(&entry, true, Some(&info)),
             entry.tag_changes
         );
     }
 
-    // ─── リンク（#1342）───────────────────────────────────────────────────────
+    // ─── Links (#1342) ───────────────────────────────────────────────────────
 
     fn pending_link(mode: crate::domain::link::LinkMode) -> PendingLink {
         PendingLink {
@@ -11952,13 +13008,13 @@ mod tests {
         }
     }
 
-    /// #1342: 記録するのは**実際に作れた分だけ**。`undo_info` が無い、または実績が空なら記録
-    /// しない。
+    /// #1342: Only **what was actually created** is recorded. Nothing is recorded if `undo_info`
+    /// is missing or the results are empty.
     #[test]
     fn build_link_record_keeps_only_created_items() {
         let pl = pending_link(crate::domain::link::LinkMode::Symbolic { relative: false });
         let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], true, false);
-        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
+        let record = build_link_record(pl, Some(undo_info)).expect("records when results exist");
         match record {
             OperationRecord::Link {
                 dest_dir, items, ..
@@ -11966,36 +13022,38 @@ mod tests {
                 assert_eq!(dest_dir, PathBuf::from("C:\\dst"));
                 assert_eq!(items, vec![link_item("C:\\src\\a.txt", "C:\\dst\\a.txt")]);
             }
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
 
         let empty_items = pending_link(crate::domain::link::LinkMode::HardOrJunction);
         assert!(
             build_link_record(empty_items, Some(link_undo_info(vec![], true, false))).is_none(),
-            "実績が空なら記録しない"
+            "do not record when the results are empty"
         );
 
         let no_info = pending_link(crate::domain::link::LinkMode::HardOrJunction);
         assert!(
             build_link_record(no_info, None).is_none(),
-            "undo_info が無ければ記録しない"
+            "do not record without undo_info"
         );
     }
 
-    /// #1342: 途中失敗・キャンセルで作れた分だけの実績（`clean == false` かつ `overwrote ==
-    /// false`）は、作れたリンクを消せば戻るので `Link` のまま扱う。
+    /// #1342: Results that hold only what was created before a failure partway or a cancel
+    /// (`clean == false` and `overwrote == false`) are still handled as a `Link`, because deleting
+    /// the created links reverts them.
     #[test]
     fn a_partially_failed_link_result_keeps_the_created_links() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
         let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], false, false);
-        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
+        let record = build_link_record(pl, Some(undo_info)).expect("records when results exist");
         match record {
             OperationRecord::Link { items, .. } => assert_eq!(items.len(), 1),
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// #1342: リンクの Undo は生成したリンク群だけをごみ箱送りする。リンク先を巻き込まない。
+    /// #1342: The Undo of links sends only the created links to the Recycle Bin. It does not drag
+    /// in the link targets.
     #[test]
     fn undo_of_links_trashes_the_created_links_only() {
         let (mut state, _cfg) = make_window_state();
@@ -12026,7 +13084,7 @@ mod tests {
                     )
                 })
             },
-            "リンクの Undo による削除ジョブ",
+            "the delete job from the Undo of links",
         );
         let deleted = fs
             .get_calls()
@@ -12035,22 +13093,22 @@ mod tests {
                 crate::tests::mocks::file_system_mock::CallLog::DeleteItems(paths) => Some(paths),
                 _ => None,
             })
-            .expect("削除ジョブが投入されるべき");
+            .expect("a delete job should be submitted");
         assert_eq!(
             deleted,
             vec![PathBuf::from("C:\\dst\\a.txt")],
-            "生成したリンクだけをごみ箱へ送ること（リンク先は含まない）"
+            "send only the created links to the Recycle Bin (not the link targets)"
         );
     }
 
-    /// 作成日時が `secs` 秒の項目から取った控え（#2369）。
+    /// The note taken from an item whose creation time is `secs` seconds (#2369).
     fn link_identity(secs: u64) -> crate::domain::link::LinkIdentity {
         use crate::tests::mocks::GetItemStep::Created;
         let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let probe = MockFileSystem::new(vec![]);
         probe.script_get_item(PathBuf::from("C:\\probe"), vec![Created(at)]);
         crate::domain::link::LinkIdentity::of(&probe.get_item(Path::new("C:\\probe")).unwrap())
-            .expect("日時のある項目から控えが取れる")
+            .expect("a note can be taken from an item with a timestamp")
     }
 
     fn link_record(items: Vec<LinkRecordItem>) -> OperationRecord {
@@ -12066,12 +13124,13 @@ mod tests {
     fn link_paths(record: &OperationRecord) -> Vec<PathBuf> {
         match record {
             OperationRecord::Link { items, .. } => items.iter().map(|i| i.link.clone()).collect(),
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// #2369: 記録の各項目は作成直後の控えを持つ。控えが取れなかったリンクは `None`
-    /// （Undo は照合せずに消す）。取り違えると Undo の照合が別のリンクの控えで外れる。
+    /// #2369: Each item of the record holds the note taken right after creation. A link whose note
+    /// could not be taken has `None` (the Undo deletes it without checking). If they were mixed
+    /// up, the check in the Undo would fail against the note of another link.
     #[test]
     fn build_link_record_attaches_identities() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12086,7 +13145,7 @@ mod tests {
         info.links
             .identities
             .insert(PathBuf::from("C:\\dst\\a.txt"), link_identity(2));
-        match build_link_record(pl, Some(info)).expect("実績があれば記録する") {
+        match build_link_record(pl, Some(info)).expect("records when results exist") {
             OperationRecord::Link { items, .. } => assert_eq!(
                 items,
                 vec![
@@ -12097,19 +13156,19 @@ mod tests {
                     link_item("C:\\src\\b.txt", "C:\\dst\\b.txt"),
                 ]
             ),
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// リンクの記録で `overwritten` が持つ名前（Link 以外は panic）。
+    /// The names held by `overwritten` in a link record (panics for anything but a Link).
     fn link_overwritten_names(record: &OperationRecord) -> Vec<String> {
         match record {
             OperationRecord::Link { overwritten, .. } => overwritten.clone(),
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// `record`（Link）の `overwritten` を差し替える。
+    /// Replaces the `overwritten` of `record` (a Link).
     fn with_overwritten(record: OperationRecord, names: &[&str]) -> OperationRecord {
         match record {
             OperationRecord::Link {
@@ -12129,8 +13188,9 @@ mod tests {
         }
     }
 
-    /// #2380: 置き換えて作ったリンクは `items`（Undo で消す）から外し、名前だけを `overwritten`
-    /// に持つ。外さないと、戻せない上書きを Undo が消してしまう。
+    /// #2380: A link made by replacing something is removed from `items` (what the Undo deletes),
+    /// and only its name is held in `overwritten`. Without that, the Undo would delete an
+    /// overwrite that cannot be reverted.
     #[test]
     fn build_link_record_excludes_overwritten_links_and_keeps_their_names() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12143,14 +13203,15 @@ mod tests {
             true,
         );
         info.links.overwritten = vec![PathBuf::from("C:\\dst\\a.txt")];
-        let record = build_link_record(pl, Some(info)).expect("実績があれば記録する");
+        let record = build_link_record(pl, Some(info)).expect("records when results exist");
         assert_eq!(link_paths(&record), vec![PathBuf::from("C:\\dst\\b.txt")]);
         assert_eq!(link_overwritten_names(&record), vec!["a.txt".to_string()]);
     }
 
-    /// #2380: 既存の a.txt を 1 つ目が置き換え、同名の 2 つ目がそのリンクを置き換えると、実績に
-    /// 同じパスが 2 回載る（`overwritten` には 1 つ目の分だけ）。残るリンクは 1 つなので、両方を
-    /// 外し、知らせる件数も 1。
+    /// #2380: If the first item replaces an existing a.txt and the second item with the same name
+    /// replaces that link, the same path appears twice in the results (`overwritten` holds only
+    /// the first one's). Only one link remains, so both are removed and the count to report is
+    /// also 1.
     #[test]
     fn build_link_record_counts_a_twice_replaced_name_once() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12164,14 +13225,16 @@ mod tests {
             true,
         );
         info.links.overwritten = vec![PathBuf::from("C:\\dst\\a.txt")];
-        let record = build_link_record(pl, Some(info)).expect("実績があれば記録する");
+        let record = build_link_record(pl, Some(info)).expect("records when results exist");
         assert_eq!(link_paths(&record), vec![PathBuf::from("C:\\dst\\b.txt")]);
         assert_eq!(link_overwritten_names(&record), vec!["a.txt".to_string()]);
     }
 
-    /// #2380: 新規に作った a.txt を同名の 2 つ目が置き換えると（自分のリンクの置き換えは上書きに
-    /// 数えない）、実績に同じパスが 2 回載る。今あるのは後のリンクなので、後の出所と控えで
-    /// 1 項目に畳む。畳まないと Undo が同じパスを 2 度照合し、Redo が同名を 2 度作る。
+    /// #2380: If the second item with the same name replaces a newly created a.txt (replacing its
+    /// own link does not count as an overwrite), the same path appears twice in the results. What
+    /// exists now is the later link, so the two are merged into one item using the later source
+    /// and note. Without the merge, the Undo would check the same path twice and the Redo would
+    /// create the same name twice.
     #[test]
     fn build_link_record_folds_a_link_path_recorded_twice() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12186,7 +13249,7 @@ mod tests {
         info.links
             .identities
             .insert(PathBuf::from("C:\\dst\\a.txt"), link_identity(7));
-        let record = build_link_record(pl, Some(info)).expect("実績があれば記録する");
+        let record = build_link_record(pl, Some(info)).expect("records when results exist");
         match record {
             OperationRecord::Link {
                 items, overwritten, ..
@@ -12200,11 +13263,12 @@ mod tests {
                 );
                 assert!(overwritten.is_empty());
             }
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// #2380: 置き換えたリンクしか無ければ Undo で消せるものが無いので `Opaque`。
+    /// #2380: If there are only replaced links, there is nothing the Undo can delete, so the
+    /// record is an `Opaque`.
     #[test]
     fn build_link_record_with_only_overwritten_links_is_opaque() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12218,7 +13282,8 @@ mod tests {
         ));
     }
 
-    /// #2380: 置き換えの隣で巻き戻しで残ったリンク（survivor）は、`Link` に載せて Undo で消せる。
+    /// #2380: A link left by a rollback next to a replacement (a survivor) is put in the `Link`
+    /// so the Undo can delete it.
     #[test]
     fn build_link_record_keeps_a_survivor_next_to_a_replacement() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -12234,7 +13299,7 @@ mod tests {
         info.links
             .identities
             .insert(PathBuf::from("C:\\dst\\b.txt"), link_identity(3));
-        match build_link_record(pl, Some(info)).expect("実績があれば記録する") {
+        match build_link_record(pl, Some(info)).expect("records when results exist") {
             OperationRecord::Link {
                 items, overwritten, ..
             } => {
@@ -12247,12 +13312,13 @@ mod tests {
                 );
                 assert_eq!(overwritten, vec!["a.txt".to_string()]);
             }
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// #2380: Redo の完了で記録を作り直しても、元の記録の「上書きして作った」名前は消えない。
-    /// Redo で新たに上書きした分は重複なく足す。
+    /// #2380: Even when the record is rebuilt on the completion of a Redo, the names the original
+    /// record made "by overwriting" are not lost. What the Redo newly overwrote is added without
+    /// duplicates.
     #[test]
     fn rebuild_redo_record_keeps_the_overwritten_names() {
         let record = with_overwritten(
@@ -12263,8 +13329,9 @@ mod tests {
         let rebuilt = rebuild_redo_record(record.clone(), Some(info));
         assert_eq!(link_overwritten_names(&rebuilt), vec!["a.txt".to_string()]);
 
-        // Undo のあとに他のプロセスが b.txt を作り、Redo の衝突確認で上書きした: b.txt は
-        // `items` から外れて元の a.txt のあとに足され、c.txt は残りの項目。
+        // After the Undo, another process created b.txt and the Redo overwrote it at the conflict
+        // prompt: b.txt leaves `items` and is added after the original a.txt, and c.txt is the
+        // remaining item.
         let record = with_overwritten(
             link_record(vec![
                 link_item("C:\\src\\b.txt", "C:\\dst\\b.txt"),
@@ -12285,13 +13352,13 @@ mod tests {
         assert_eq!(
             link_overwritten_names(&rebuilt),
             vec!["a.txt".to_string(), "b.txt".to_string()],
-            "元→新の順で、重複なし"
+            "original first, then new, without duplicates"
         );
         assert_eq!(link_paths(&rebuilt), vec![PathBuf::from("C:\\dst\\c.txt")]);
     }
 
-    /// #2380: リンク Undo が部分失敗で記録を分けても、`overwritten` は done・rest の両方が持つ
-    /// （どちらの側の Undo でも件数を知らせられる）。
+    /// #2380: Even when the Undo of links splits the record on a partial failure, `overwritten` is
+    /// held by both done and rest (so the count can be reported by the Undo on either side).
     #[test]
     fn split_link_undo_carries_overwritten_to_both_parts() {
         let entry: HistoryEntry = with_overwritten(
@@ -12307,7 +13374,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("片付いた分と残した分に分かれること");
+            panic!("expected a split into the settled part and the held part");
         };
         assert_eq!(
             link_overwritten_names(&done.record),
@@ -12319,7 +13386,8 @@ mod tests {
         );
     }
 
-    /// #2380: トーストで知らせる件数は `Link` の `overwritten` だけ。他の記録は 0。
+    /// #2380: The count reported in the toast comes only from the `overwritten` of a `Link`. Any
+    /// other record gives 0.
     #[test]
     fn link_undo_overwritten_count_counts_only_link_records() {
         let with_two = with_overwritten(
@@ -12339,9 +13407,10 @@ mod tests {
         );
     }
 
-    /// #2369: リンクの Undo が照会できずに残した項目は undo 側へ、片付いた項目は redo 側へ
-    /// 分ける。全体を undo 側へ戻すと送り済みまで照合し直し、全体を redo 側へ移すと残した
-    /// リンクを二度と消せない。
+    /// #2369: Items that the Undo of links left because it could not query them go to the undo
+    /// side, and items that were settled go to the redo side. Putting the whole record back on
+    /// the undo side would re-check even the items already sent, and moving the whole record to
+    /// the redo side would leave the held links impossible to delete ever again.
     #[test]
     fn link_undo_partial_keeps_held_on_undo_stack() {
         let entry: HistoryEntry = link_record(vec![
@@ -12355,7 +13424,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("片付いた分と残した分に分かれること");
+            panic!("expected a split into the settled part and the held part");
         };
         assert_eq!(
             link_paths(&done.record),
@@ -12366,7 +13435,8 @@ mod tests {
             vec![PathBuf::from("C:\\dst\\b.txt")]
         );
 
-        // 全件片付いていれば成功と同じ扱い、何も片付いていなければ記録はそのまま。
+        // If every item is settled it is treated the same as a success, and if nothing is settled
+        // the record is left as it is.
         info.links.settled = vec![
             PathBuf::from("C:\\dst\\a.txt"),
             PathBuf::from("C:\\dst\\b.txt"),
@@ -12380,7 +13450,7 @@ mod tests {
             split_history_outcome(&entry, true, false, Some(&info)),
             HistoryOutcome::Unchanged
         ));
-        // Redo の失敗は分けない（Redo は `settled` を書かない）。
+        // A failure of a Redo is not split (a Redo does not write `settled`).
         info.links.settled = vec![PathBuf::from("C:\\dst\\a.txt")];
         assert!(matches!(
             split_history_outcome(&entry, false, false, Some(&info)),
@@ -12388,8 +13458,9 @@ mod tests {
         ));
     }
 
-    /// #2369: リンクの Undo は投入前に存在を確かめない。1 件の不在で記録ごと捨てると、
-    /// 同じ記録の残りのリンクまで取り消せなくなる（照合と不在の扱いはジョブが項目ごとに行う）。
+    /// #2369: The Undo of links does not check for existence before submission. Discarding the
+    /// whole record because one item is missing would make the remaining links of the same record
+    /// impossible to undo (the job handles the check and the missing items per item).
     #[test]
     fn link_undo_skips_presence_precheck() {
         let fs: Arc<dyn FileSystem> =
@@ -12407,8 +13478,9 @@ mod tests {
         assert!(targets_present(&record, HistoryDirection::Undo));
     }
 
-    /// #2369: Redo の完了は作り直したリンクの控えで記録を作り直す。古い控えのままだと次の
-    /// Undo の照合が「入れ替わった」と判定し、リンクを消せない。
+    /// #2369: The completion of a Redo rebuilds the record with the note of the recreated link.
+    /// With the old note, the check in the next Undo would judge it "swapped" and could not delete
+    /// the link.
     #[test]
     fn link_redo_refreshes_identity() {
         let record = link_record(vec![LinkRecordItem {
@@ -12423,18 +13495,18 @@ mod tests {
             OperationRecord::Link { items, .. } => {
                 assert_eq!(items[0].identity, Some(link_identity(5)));
             }
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
-        // 実績が無ければ元の記録を保つ（Undo 対象を取りこぼさない）。
+        // Without results the original record is kept (so no Undo target is missed).
         match rebuild_redo_record(record, None) {
             OperationRecord::Link { items, .. } => {
                 assert_eq!(items[0].identity, Some(link_identity(2)));
             }
-            other => panic!("Link であること: {:?}", other.is_undoable()),
+            other => panic!("expected Link: {:?}", other.is_undoable()),
         }
     }
 
-    /// #1342: リンクの Redo は記録した名前で同じ `dest_dir` へ作り直す。
+    /// #1342: The Redo of links recreates them under the recorded names in the same `dest_dir`.
     #[test]
     fn redo_of_links_recreates_with_the_recorded_names() {
         let (mut state, _cfg) = make_window_state();
@@ -12465,7 +13537,7 @@ mod tests {
                     )
                 })
             },
-            "リンクの Redo による作成ジョブ",
+            "the create job from the Redo of links",
         );
         let created = fs.get_calls().into_iter().find_map(|c| match c {
             crate::tests::mocks::file_system_mock::CallLog::CreateLink(dir, name, target, kind) => {
@@ -12481,17 +13553,18 @@ mod tests {
                 PathBuf::from("C:\\src\\a.txt"),
                 crate::domain::link::LinkKind::Hard,
             )),
-            "記録した名前でリンクを作り直すこと"
+            "recreate the links under the recorded names"
         );
     }
 
     #[test]
     fn undo_delete_checks_trash_paths() {
-        // Undo（ごみ箱から復元）は捕捉した trash_paths の存在が必要。
+        // Undo (which restores from the Recycle Bin) requires the captured trash_paths to exist.
         let trash = "C:\\$Recycle.Bin\\x\\$R1.txt";
         let present = delete_record(local_with(vec![trash]), vec![PathBuf::from(trash)]);
         assert!(targets_present(&present, HistoryDirection::Undo));
-        // ごみ箱内のシェル項目が外部削除（ごみ箱を空にした等）されていれば不在。
+        // If the shell item in the Recycle Bin was deleted externally (the Recycle Bin was emptied,
+        // for example), it is missing.
         let absent = delete_record(local_with(vec![]), vec![PathBuf::from(trash)]);
         assert!(!targets_present(&absent, HistoryDirection::Undo));
     }
@@ -12501,7 +13574,7 @@ mod tests {
         let src = "C:\\src\\a.txt";
         let dst = "C:\\dst\\a.txt";
         let items = vec![(PathBuf::from(src), PathBuf::from(dst))];
-        // Undo は生成 dest をごみ箱送りするため dest の存在が必要。
+        // Undo sends the created dest to the Recycle Bin, so dest must exist.
         let undo_present = OperationRecord::Copy {
             src_fs: local_with(vec![dst]),
             dest_fs: local_with(vec![dst]),
@@ -12522,7 +13595,7 @@ mod tests {
             src_names: Default::default(),
         };
         assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
-        // Redo は src を再コピーするため src の存在が必要。
+        // Redo copies src again, so src must exist.
         let redo_present = OperationRecord::Copy {
             src_fs: local_with(vec![src]),
             dest_fs: local_with(vec![src]),
@@ -12537,7 +13610,8 @@ mod tests {
 
     #[test]
     fn cloud_target_skips_existence_check() {
-        // ごみ箱能力なし（クラウド相当）の dest_fs は exists を見ず present 扱い（UI ブロック回避）。
+        // A dest_fs with no Recycle Bin capability (the cloud equivalent) is treated as present
+        // without looking at exists (to avoid blocking the UI).
         let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let rec = OperationRecord::Move {
             src_fs: local_fs(),
@@ -12558,7 +13632,7 @@ mod tests {
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
 
-    // ─── #2496 移動の Undo / Redo の部分失敗 ──────────────────────────────────
+    // ─── #2496 Partial failure of the Undo / Redo of a move ──────────────────
 
     fn src_of(i: usize) -> PathBuf {
         PathBuf::from(format!("C:\\src\\a{}.txt", i + 1))
@@ -12568,9 +13642,11 @@ mod tests {
         PathBuf::from(format!("C:\\dst\\a{}.txt", i + 1))
     }
 
-    /// 3 件の移動記録（`C:\src\a{n}.txt -> C:\dst\a{n}.txt`）。項目ごとの付随情報を持たせる:
-    /// 前向きの配置（出所キー: 0・1 番に階層、2 番に名前）、戻し先の配置（宛先キー: 0 番に階層、
-    /// 1・2 番に名前）、アクセス権の控え（0・1 番と、どの項目にも属さない 1 件）。
+    /// A move record of three items (`C:\src\a{n}.txt -> C:\dst\a{n}.txt`). Each item carries
+    /// accompanying information: the forward placements (source key: hierarchy for items 0 and 1,
+    /// a name for item 2), the restore-destination placements (destination key: hierarchy for item
+    /// 0, names for items 1 and 2), and the notes of the access rights (items 0 and 1, plus one
+    /// that belongs to no item).
     fn move3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
         let snapshot = |p: &str| crate::domain::acl::AclSnapshot {
             path: PathBuf::from(p),
@@ -12613,8 +13689,9 @@ mod tests {
         }
     }
 
-    /// 戻し（`undo`）／やり直しの実績。`done` は運べた項目の 0 始まり番号、`landed` は着地の
-    /// 上書き（番号 -> 着地パス）。戻しは `dest -> src`、やり直しは `src -> dest`。
+    /// The results of a revert (`undo`) / Redo. `done` holds the 0-based numbers of the items that
+    /// were carried, and `landed` holds landing overrides (number -> landing path). A revert goes
+    /// `dest -> src`, and a Redo goes `src -> dest`.
     fn move_progress(undo: bool, done: &[usize], landed: &[(usize, &str)]) -> TransferUndoInfo {
         let mut info = renamed_info(0, false);
         info.items = done
@@ -12638,13 +13715,16 @@ mod tests {
     fn move_items(entry: &HistoryEntry) -> Vec<(PathBuf, PathBuf)> {
         match &entry.record {
             OperationRecord::Move { items, .. } => items.clone(),
-            _ => panic!("Move が返るべき"),
+            _ => panic!("a Move should be returned"),
         }
     }
 
-    /// #2496: 移動の Undo（戻し転送）が部分失敗したら、戻せた項目（0・2 番）だけが Redo へ、
-    /// 戻せなかった項目（1 番）は Undo に残る。全体を Undo へ戻すと、次の `Z` の投入前チェックが
-    /// 戻し済みの宛先で成り立たず記録ごと破棄され、残りは二度と戻せず戻せた分もやり直せない。
+    /// #2496: If the Undo of a move (the return transfer) partially fails, only the items that
+    /// were reverted (items 0 and 2) go to the Redo, and the item that could not be reverted
+    /// (item 1) stays in the Undo. Putting the whole record back into the Undo would make the
+    /// pre-submission check of the next `Z` fail on the destinations already reverted and the
+    /// whole record would be discarded, so the rest could never be reverted and the reverted ones
+    /// could not be redone either.
     #[test]
     fn move_undo_partial_failure_splits_done_to_redo_and_rest_to_undo() {
         let mut s = UndoState::default();
@@ -12663,7 +13743,8 @@ mod tests {
         assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2496: 分けた後の次の `Z` は残りの宛先だけを確かめる（戻し済みの宛先で破棄されない）。
+    /// #2496: After the split, the next `Z` checks only the destinations of the rest (it is not
+    /// discarded because of the destinations already reverted).
     #[test]
     fn after_a_partial_move_undo_the_next_undo_targets_only_the_rest() {
         let mut s = UndoState::default();
@@ -12674,11 +13755,12 @@ mod tests {
             Some(move_progress(true, &[0, 2], &[])),
         );
         let (_, paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Move は対象を持つ");
+            .expect("a Move has targets");
         assert_eq!(paths, vec![dest_of(1)]);
     }
 
-    /// #2496: Redo（やり直し）も対称。運べた項目だけが Undo へ、残りは Redo に残る。
+    /// #2496: The Redo is symmetric. Only the items that were carried go to the Undo, and the rest
+    /// stay in the Redo.
     #[test]
     fn move_redo_partial_failure_splits_done_to_undo_and_rest_to_redo() {
         let mut s = UndoState::default();
@@ -12694,12 +13776,14 @@ mod tests {
             vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
         );
         let (_, paths) = target_paths(&s.redo_stack[0].record, HistoryDirection::Redo)
-            .expect("Move は対象を持つ");
+            .expect("a Move has targets");
         assert_eq!(paths, vec![src_of(0), src_of(2)]);
     }
 
-    /// #2496: 項目ごとの付随情報（前向きの配置・戻し先の配置・アクセス権の控え・タグ）は項目と
-    /// 一緒に動く。どの項目にも属さない控えは残る側（これから戻す側）へ。
+    /// #2496: The per-item accompanying information (the forward placements, the
+    /// restore-destination placements, the notes of the access rights, and the tags) moves with
+    /// the items. A note that belongs to no item goes to the side that remains (the side that will
+    /// be reverted next).
     #[test]
     fn partial_move_undo_carries_placements_acl_and_tags_with_items() {
         let entry = move3(
@@ -12710,7 +13794,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         let parts = |e: &HistoryEntry| match &e.record {
             OperationRecord::Move {
@@ -12736,7 +13820,7 @@ mod tests {
                 let acl: Vec<PathBuf> = acl_snapshots.iter().map(|s| s.path.clone()).collect();
                 (fwd, back, acl)
             }
-            _ => panic!("Move が返るべき"),
+            _ => panic!("a Move should be returned"),
         };
         assert_eq!(
             parts(&done),
@@ -12763,7 +13847,8 @@ mod tests {
         assert_eq!(rest.tag_spans, Some(vec![1]));
     }
 
-    /// #2496: 区切りが無ければ、どの変更が戻った項目のものか決められないので全部を残す側へ。
+    /// #2496: Without spans, it cannot be decided which changes belong to the items that were
+    /// reverted, so all of them go to the side that remains.
     #[test]
     fn partial_move_without_spans_keeps_all_tags_on_rest() {
         let entry = move3(vec![tag_moved(1), tag_moved(2)], None);
@@ -12771,14 +13856,16 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         assert!(done.tag_changes.is_empty());
         assert_eq!(rest.tag_changes, vec![tag_moved(1), tag_moved(2)]);
     }
 
-    /// #2496: 出所が残った（FS 跨ぎの戻しで出所の削除に失敗した）ときは分けない。運べた項目が
-    /// 両側に在り、どちらへ寄せても次の操作が残った実体と衝突する。全件・0 件も分けない。
+    /// #2496: When the source remained (a revert across file systems failed to delete the source),
+    /// the record is not split. The items that were carried exist on both sides, and whichever side
+    /// they are moved to, the next operation collides with the real entity that remained. Neither
+    /// all items nor zero items are split either.
     #[test]
     fn move_undo_with_source_retained_is_not_split() {
         let entry = move3(Vec::new(), None);
@@ -12800,9 +13887,12 @@ mod tests {
         ));
     }
 
-    /// #2502: 戻し転送でシェルの確認に［スキップ］と答えた項目は、転送が**成功**で返っても
-    /// 実績に載らない。成功だけで全体を Redo へ移すと、スキップして宛先に残った 1 番で次の `Y`
-    /// の投入前チェックが成り立たず記録ごと破棄される。戻せた分だけ Redo へ、残りは Undo に残す。
+    /// #2502: An item for which the shell's confirmation was answered with [Skip] in a return
+    /// transfer does not appear in the results even if the transfer returns **success**. Moving the
+    /// whole record to the Redo on success alone would make the pre-submission check of the next
+    /// `Y` fail on item 1, which was skipped and remains at the destination, and the whole record
+    /// would be discarded. Only the items that were reverted go to the Redo, and the rest stay in
+    /// the Undo.
     #[test]
     fn move_undo_success_with_a_skipped_item_splits_done_to_redo_and_rest_to_undo() {
         let mut s = UndoState::default();
@@ -12818,11 +13908,12 @@ mod tests {
         );
         assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
         let (_, paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Move は対象を持つ");
+            .expect("a Move has targets");
         assert_eq!(paths, vec![dest_of(1)]);
     }
 
-    /// #2502: やり直しも対称。成功でもスキップした項目は Redo に残り、運べた分だけが Undo へ。
+    /// #2502: The Redo is symmetric. Even on success, an item that was skipped stays in the Redo,
+    /// and only the items that were carried go to the Undo.
     #[test]
     fn move_redo_success_with_a_skipped_item_splits_done_to_undo_and_rest_to_redo() {
         let mut s = UndoState::default();
@@ -12839,8 +13930,9 @@ mod tests {
         );
     }
 
-    /// #2502: 全件をスキップした戻し転送は、成功で返っても何も動いていない。記録は Undo に残す
-    /// （Redo へ移すと、宛先に残った実体で次の `Y` が成り立たず破棄される）。
+    /// #2502: A return transfer that skipped every item has moved nothing even if it returns
+    /// success. The record stays in the Undo (moving it to the Redo would make the next `Y` fail on
+    /// the real entities remaining at the destination and be discarded).
     #[test]
     fn move_undo_success_with_every_item_skipped_stays_on_undo() {
         let mut s = UndoState::default();
@@ -12854,8 +13946,9 @@ mod tests {
         assert_eq!(move_items(&s.undo_stack[0]).len(), 3);
     }
 
-    /// #2502 / #2527: 成功したのに実績が記録のどの項目とも（自身でも配下でも）突き合わないときは、
-    /// 従来どおり全体を移す。`Unchanged` にすると運び終えた記録が Redo に居残る。
+    /// #2502 / #2527: When it succeeded but the results match none of the items of the record
+    /// (neither the item itself nor anything under it), the whole record is moved, as before.
+    /// Returning `Unchanged` would leave the record that has finished carrying in the Redo.
     #[test]
     fn move_redo_success_unrelated_to_the_record_items_moves_whole() {
         let entry = move3(Vec::new(), None);
@@ -12868,17 +13961,20 @@ mod tests {
             split_history_outcome(&entry, false, true, Some(&info)),
             HistoryOutcome::Whole
         ));
-        // 失敗なら突き合った項目が無い＝何も運べていないので、元のスタックに残す。
+        // On failure no item matched, i.e. nothing was carried, so it stays in the original stack.
         assert!(matches!(
             split_history_outcome(&entry, false, false, Some(&info)),
             HistoryOutcome::Unchanged
         ));
     }
 
-    /// #2502 / #2527: 無人モードのやり直しが、宛先の同名フォルダー（0 番）へ降りて子を運んだ形。
-    /// 実績の左は子のパスで、記録の項目と突き合わない。全体を移すと記録の宛先（利用者の既存
-    /// フォルダー）が Undo に載るので、運んだ子へ展開して Undo へ、降りなかった項目（1・2 番。
-    /// ここでは実績に載らない）は Redo に残す。
+    /// #2502 / #2527: The shape of a Redo in unattended mode that descended into the same-name
+    /// folder at the destination (item 0) and carried its children. The left side of the results
+    /// is the path of a child and does not match the items of the record. Moving the whole record
+    /// would put the destination of the record (the user's existing folder) in the Undo, so it is
+    /// expanded into the children that were carried and goes to the Undo, and the items that were
+    /// not descended into (items 1 and 2, which do not appear in the results here) stay in the
+    /// Redo.
     #[test]
     fn move_redo_success_reported_below_the_record_items_expands_the_folder() {
         let entry = move3(Vec::new(), None);
@@ -12896,9 +13992,10 @@ mod tests {
         );
     }
 
-    /// #2502: 出所が残った**成功**（変換して書き出した等）は従来どおり全体を移す。成功でも
-    /// `split_move` へ渡すと、出所残存で分けずに `Unchanged` を返し、成功した取り消しが Undo に
-    /// 居残る。
+    /// #2502: A **success** where the source remained (it was converted and written out, for
+    /// example) moves the whole record, as before. Passing even a success to `split_move` would
+    /// return `Unchanged` without splitting because the source remains, and the Undo that
+    /// succeeded would remain on the Undo stack.
     #[test]
     fn move_undo_success_with_source_retained_moves_whole() {
         let entry = move3(Vec::new(), None);
@@ -12910,11 +14007,14 @@ mod tests {
         ));
     }
 
-    /// #2496: 戻しが別名（OS の［両方残す］）に着地したら、Redo の出所をその着地へ直す。古い
-    /// 出所のままだと次の `Y` が**利用者が作った同名の項目**を移動する。記録は実体の在りかを
-    /// 語る——やり直しはちょうど記録の宛先へ（前向きの配置を着地のキーへ付け替える）、次の戻しは
-    /// ちょうど着地へ（戻し先の名前を着地の名前に）着く。アクセス権の控えも着地へ付け替える
-    /// （書き戻しは着地のパスで突き合わせる）。成功・部分失敗のどちらでも。
+    /// #2496: When a revert lands under another name (the OS's [Keep both]), the source of the
+    /// Redo is re-pointed to that landing. With the old source, the next `Y` would move **the
+    /// same-name item the user made**. The record tells where the real entity is — the Redo goes
+    /// exactly to the destination of the record (the forward placements are re-keyed to the key of
+    /// the landing), and the next revert arrives exactly at the landing (the restore-destination
+    /// name becomes the name of the landing). The notes of the access rights are re-pointed to the
+    /// landing as well (the write-back matches by the landing path). This holds for both success
+    /// and partial failure.
     #[test]
     fn move_undo_renamed_landing_rebuilds_redo_source() {
         let landed = PathBuf::from("C:\\src\\a1 (2).txt");
@@ -12927,7 +14027,7 @@ mod tests {
                 success,
                 Some(move_progress(true, done, &[(0, "C:\\src\\a1 (2).txt")])),
             );
-            let redo = s.redo_stack.last().expect("Redo へ積まれる");
+            let redo = s.redo_stack.last().expect("pushed to the Redo");
             let OperationRecord::Move {
                 items,
                 placements,
@@ -12936,7 +14036,7 @@ mod tests {
                 ..
             } = &redo.record
             else {
-                panic!("Move が返るべき");
+                panic!("a Move should be returned");
             };
             assert_eq!(items[0], (landed.clone(), dest_of(0)), "success={success}");
             assert_eq!(
@@ -12954,11 +14054,11 @@ mod tests {
                     .get(&dest_of(0))
                     .map(String::as_str),
                 Some("a1 (2).txt"),
-                "次の戻しがまた元の名前を狙う"
+                "the next revert again aims at the original name"
             );
             assert!(acl_snapshots.iter().any(|s| s.path == landed));
             assert!(acl_snapshots.iter().all(|s| s.path != src_of(0)));
-            // 着地が記録どおりの項目は触らない。
+            // An item whose landing is as recorded is left alone.
             if success {
                 assert_eq!(items[1], (src_of(1), dest_of(1)));
                 assert_eq!(
@@ -12969,8 +14069,10 @@ mod tests {
         }
     }
 
-    /// #2496: やり直しが別名に着地したら、Undo 側の宛先をその着地へ直す。戻し先の配置（宛先キー）
-    /// も付け替え、戻しはちょうど記録の出所へ、次のやり直しはちょうど着地へ着く。
+    /// #2496: When a Redo lands under another name, the destination on the Undo side is re-pointed
+    /// to that landing. The restore-destination placements (destination key) are re-keyed as well,
+    /// so the revert goes exactly to the source of the record and the next Redo arrives exactly at
+    /// the landing.
     #[test]
     fn move_redo_renamed_landing_rebuilds_dest() {
         let landed = PathBuf::from("C:\\dst\\a2 (2).txt");
@@ -12990,9 +14092,9 @@ mod tests {
             placements,
             undo_placements,
             ..
-        } = &s.undo_stack.last().expect("Undo へ積まれる").record
+        } = &s.undo_stack.last().expect("pushed to the Undo").record
         else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         assert_eq!(items[1], (src_of(1), landed.clone()));
         assert_eq!(
@@ -13003,9 +14105,10 @@ mod tests {
         assert_eq!(
             placements.dest_names.get(&src_of(1)).map(String::as_str),
             Some("a2 (2).txt"),
-            "次のやり直しがまた元の名前を狙う"
+            "the next Redo again aims at the original name"
         );
-        // 戻し先の階層を持つ項目が別名に着地したら、階層ごと着地のキーへ付け替える。
+        // When an item that has a restore-destination hierarchy lands under another name, the
+        // whole hierarchy is re-keyed to the key of the landing.
         let mut s = UndoState::default();
         complete_history(
             &mut s,
@@ -13019,9 +14122,9 @@ mod tests {
         );
         let OperationRecord::Move {
             undo_placements, ..
-        } = &s.undo_stack.last().expect("Undo へ積まれる").record
+        } = &s.undo_stack.last().expect("pushed to the Undo").record
         else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         let landed = PathBuf::from("C:\\dst\\a1 (2).txt");
         assert_eq!(
@@ -13034,8 +14137,9 @@ mod tests {
         );
     }
 
-    /// #2496: ある項目の着地（`a (2).txt`）が同じ記録の別の項目の出所と同じでも、配置が項目の
-    /// 間で入れ替わらない（1 件ずつ付け替えると、後の取り出しが先に入れた値を奪う）。
+    /// #2496: Even if the landing of one item (`a (2).txt`) equals the source of another item of
+    /// the same record, the placements do not get swapped between the items (re-keying one item at
+    /// a time would let a later removal take the value inserted earlier).
     #[test]
     fn move_undo_landing_on_another_items_key_keeps_each_placement() {
         let p = |s: &str| PathBuf::from(s);
@@ -13072,7 +14176,7 @@ mod tests {
             items, placements, ..
         } = &s.redo_stack[0].record
         else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         assert_eq!(items[0].0, p("C:\\src\\a (2).txt"));
         assert_eq!(items[1].0, p("C:\\src\\a (3).txt"));
@@ -13100,10 +14204,11 @@ mod tests {
         );
     }
 
-    /// #2496（PR#2501 レビュー P2）: クラウド側の着地は ID が変わるだけで、パスの末尾は名前では
-    /// ない。やり直し・戻しで ID が変わっても、ID を名前として配置へ入れない（入れると
-    /// `copy_one_item` が実名より優先し、戻ったファイルの名前が ID に化ける）。ローカル側の
-    /// 名前は従来どおり実名で入る。
+    /// #2496 (PR#2501 review P2): A landing on the cloud side only changes the ID, and the last
+    /// segment of the path is not a name. Even if the ID changes in a Redo or a revert, the ID is
+    /// not put into the placements as a name (if it were, `copy_one_item` would prefer it over the
+    /// real name, and the name of the file that came back would turn into the ID). The name on the
+    /// local side is put in as the real name, as before.
     #[test]
     fn a_cloud_landing_does_not_turn_its_id_into_a_name() {
         let p = |s: &str| PathBuf::from(s);
@@ -13119,10 +14224,10 @@ mod tests {
                 placements.dest_names.clone(),
                 undo_placements.dest_names.clone(),
             ),
-            _ => panic!("Move が返るべき"),
+            _ => panic!("a Move should be returned"),
         };
 
-        // local → Drive の移動のやり直し。宛先の ID が変わる。
+        // A Redo of a move from local to Drive. The ID of the destination changes.
         let to_cloud = HistoryEntry::from(OperationRecord::Move {
             src_fs: local_fs(),
             dest_fs: cloud.clone(),
@@ -13144,14 +14249,14 @@ mod tests {
         assert_eq!(item, (p("C:\\src\\a.txt"), p("gdrive://new_id")));
         assert!(
             forward.values().all(|n| n != "new_id"),
-            "ID が名前になった: {forward:?}"
+            "the ID became a name: {forward:?}"
         );
         assert_eq!(
             back.get(&p("gdrive://new_id")).map(String::as_str),
             Some("a.txt")
         );
 
-        // Drive → local の移動の戻し。出所の ID が変わる。
+        // A revert of a move from Drive to local. The ID of the source changes.
         let from_cloud = HistoryEntry::from(OperationRecord::Move {
             src_fs: cloud,
             dest_fs: local_fs(),
@@ -13178,7 +14283,7 @@ mod tests {
         assert_eq!(item, (p("gdrive://new_id"), p("C:\\dst\\a.txt")));
         assert!(
             back.values().all(|n| n != "new_id"),
-            "ID が名前になった: {back:?}"
+            "the ID became a name: {back:?}"
         );
         assert_eq!(
             forward.get(&p("gdrive://new_id")).map(String::as_str),
@@ -13186,8 +14291,8 @@ mod tests {
         );
     }
 
-    /// #2496 / #2495: 前向きの移動とコピーは、項目ごとのタグ変更の区切りを記録に載せる（部分
-    /// 失敗でタグを項目と一緒に分ける材料）。
+    /// #2496 / #2495: A forward move and copy put the per-item spans of tag changes in the record
+    /// (the material for splitting the tags together with the items on a partial failure).
     #[test]
     fn forward_transfer_records_tag_spans_aligned_with_items() {
         let fs = local_fs();
@@ -13213,10 +14318,10 @@ mod tests {
         }
     }
 
-    // ─── #2495 コピーの Undo の部分失敗 ──────────────────────────────────────
+    // ─── #2495 Partial failure of the Undo of a copy ─────────────────────────
 
-    /// 3 件のコピー記録（`C:\src\a{n}.txt -> C:\dst\a{n}.txt`）。前向きの配置（出所キー: 0 番に
-    /// 階層、2 番に名前）を持たせる。
+    /// A copy record of three items (`C:\src\a{n}.txt -> C:\dst\a{n}.txt`). It carries the forward
+    /// placements (source key: hierarchy for item 0, a name for item 2).
     fn copy3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
         HistoryEntry {
             meta: EntryMeta::default(),
@@ -13237,7 +14342,8 @@ mod tests {
         }
     }
 
-    /// コピーの Undo（宛先のごみ箱送り）の実績。`trashed` は送れた項目の 0 始まり番号。
+    /// The results of the Undo of a copy (sending the destinations to the Recycle Bin). `trashed`
+    /// holds the 0-based numbers of the items that could be sent.
     fn copy_undo_progress(trashed: &[usize]) -> TransferUndoInfo {
         let mut info = renamed_info(0, false);
         info.deleted_paths = trashed.iter().map(|&i| dest_of(i)).collect();
@@ -13247,7 +14353,7 @@ mod tests {
     fn copy_items(entry: &HistoryEntry) -> Vec<(PathBuf, PathBuf)> {
         match &entry.record {
             OperationRecord::Copy { items, .. } => items.clone(),
-            _ => panic!("Copy が返るべき"),
+            _ => panic!("a Copy should be returned"),
         }
     }
 
@@ -13258,9 +14364,12 @@ mod tests {
         }
     }
 
-    /// #2495: コピーの Undo が部分失敗したら、ごみ箱へ送れた宛先（0・2 番）だけが Redo へ、
-    /// 残った宛先（1 番）は Undo に残る。全体を Undo へ戻すと、次の `Z` の投入前チェックが送り
-    /// 済みの宛先で成り立たず記録ごと破棄され、残りは二度と取り消せず送れた分もやり直せない。
+    /// #2495: If the Undo of a copy partially fails, only the destinations that could be sent to
+    /// the Recycle Bin (items 0 and 2) go to the Redo, and the destination that remained (item 1)
+    /// stays in the Undo. Putting the whole record back into the Undo would make the
+    /// pre-submission check of the next `Z` fail on the destinations already sent and the whole
+    /// record would be discarded, so the rest could never be undone and the ones that were sent
+    /// could not be redone either.
     #[test]
     fn copy_undo_partial_failure_splits_done_to_redo_and_rest_to_undo() {
         let mut s = UndoState::default();
@@ -13279,7 +14388,8 @@ mod tests {
         assert_eq!(copy_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2495: 分けた後の次の `Z` は残りの宛先だけを確かめ、`Y` は送れた分の出所だけを運び直す。
+    /// #2495: After the split, the next `Z` checks only the destinations of the rest, and `Y`
+    /// carries again only the sources of the items that were sent.
     #[test]
     fn after_a_partial_copy_undo_the_next_undo_targets_only_the_rest() {
         let mut s = UndoState::default();
@@ -13290,15 +14400,16 @@ mod tests {
             Some(copy_undo_progress(&[0, 2])),
         );
         let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(undo_paths, vec![dest_of(1)]);
         let (_, redo_paths) = target_paths(&s.redo_stack[0].record, HistoryDirection::Redo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(redo_paths, vec![src_of(0), src_of(2)]);
     }
 
-    /// #2495: 前向きの配置とタグの写しは項目と一緒に動く。区切りが無ければ、どの写しが送れた
-    /// 項目のものか決められないので全部を残す側へ。
+    /// #2495: The forward placements and the tag mappings move with the items. Without spans, it
+    /// cannot be decided which mappings belong to the items that were sent, so all of them go to
+    /// the side that remains.
     #[test]
     fn partial_copy_undo_carries_placements_and_tags_with_items() {
         let entry = copy3(
@@ -13309,7 +14420,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         let placed = |e: &HistoryEntry| match &e.record {
             OperationRecord::Copy { placements, .. } => {
@@ -13322,7 +14433,7 @@ mod tests {
                 keys.sort();
                 keys
             }
-            _ => panic!("Copy が返るべき"),
+            _ => panic!("a Copy should be returned"),
         };
         assert_eq!(placed(&done), vec![src_of(0), src_of(2)]);
         assert!(placed(&rest).is_empty());
@@ -13338,13 +14449,14 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&info))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         assert!(done.tag_changes.is_empty());
         assert_eq!(rest.tag_changes, vec![tag_copied(1), tag_copied(2)]);
     }
 
-    /// #2495: 1 件も送れなかったら記録はそのまま Undo 側へ、全件送れていたら全体を Redo 側へ。
+    /// #2495: If nothing could be sent, the record goes back to the Undo side as it is, and if
+    /// every item was sent, the whole record goes to the Redo side.
     #[test]
     fn copy_undo_none_or_all_trashed_is_not_split() {
         let entry = copy3(Vec::new(), None);
@@ -13358,19 +14470,22 @@ mod tests {
         ));
     }
 
-    // ─── #2513 コピーの Redo の部分失敗 ──────────────────────────────────────
+    // ─── #2513 Partial failure of the Redo of a copy ─────────────────────────
 
-    /// コピーのやり直しの実績。`redone` は作り直せた項目の 0 始まり番号。実績の左はやり直しへ
-    /// 渡した出所のまま返る。
+    /// The results of the Redo of a copy. `redone` holds the 0-based numbers of the items that
+    /// could be recreated. The left side of the results comes back as the source that was handed
+    /// to the Redo.
     fn copy_redo_progress(redone: &[usize]) -> TransferUndoInfo {
         let mut info = renamed_info(0, false);
         info.items = redone.iter().map(|&i| (src_of(i), dest_of(i))).collect();
         info
     }
 
-    /// #2513: コピーの Redo が部分失敗したら、作り直せた宛先（0・2 番）だけが Undo へ、作れ
-    /// なかった項目（1 番）は Redo に残る。全体を Redo へ戻すと、作り直した宛先はどの記録にも
-    /// 載らず取り消せないうえ、次の `Y` がその宛先と衝突する。
+    /// #2513: If the Redo of a copy partially fails, only the destinations that could be
+    /// recreated (items 0 and 2) go to the Undo, and the item that could not be created (item 1)
+    /// stays in the Redo. Putting the whole record back into the Redo would leave the recreated
+    /// destinations in no record, so they could not be undone, and the next `Y` would collide with
+    /// those destinations.
     #[test]
     fn copy_redo_partial_failure_splits_done_to_undo_and_rest_to_redo() {
         let mut s = UndoState::default();
@@ -13389,7 +14504,8 @@ mod tests {
         assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2513: 分けた後の次の `Z` は作り直した宛先だけを確かめ、`Y` は残りの出所だけを運び直す。
+    /// #2513: After the split, the next `Z` checks only the destinations that were recreated, and
+    /// `Y` carries again only the sources of the rest.
     #[test]
     fn after_a_partial_copy_redo_the_next_steps_target_only_their_side() {
         let mut s = UndoState::default();
@@ -13400,14 +14516,15 @@ mod tests {
             Some(copy_redo_progress(&[0, 2])),
         );
         let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(undo_paths, vec![dest_of(0), dest_of(2)]);
         let (_, redo_paths) = target_paths(&s.redo_stack[0].record, HistoryDirection::Redo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(redo_paths, vec![src_of(1)]);
     }
 
-    /// #2513: Redo の分割でも、前向きの配置とタグの写しは項目と一緒に動く。
+    /// #2513: In the split of a Redo too, the forward placements and the tag mappings move with
+    /// the items.
     #[test]
     fn partial_copy_redo_carries_placements_and_tags_with_items() {
         let entry = copy3(
@@ -13417,7 +14534,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[1])))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         let placed = |e: &HistoryEntry| match &e.record {
             OperationRecord::Copy { placements, .. } => {
@@ -13430,7 +14547,7 @@ mod tests {
                 keys.sort();
                 keys
             }
-            _ => panic!("Copy が返るべき"),
+            _ => panic!("a Copy should be returned"),
         };
         assert!(placed(&done).is_empty());
         assert_eq!(placed(&rest), vec![src_of(0), src_of(2)]);
@@ -13443,9 +14560,11 @@ mod tests {
         assert_eq!(rest.tag_spans, Some(vec![1, 2]));
     }
 
-    /// #2513 / #2514: 部分失敗のやり直しで別名（`a2 (2).txt`）に着地した項目も済みで、Undo へ
-    /// 積む記録の宛先は着地へ作り直す。記録の宛先 `a2.txt`（衝突した利用者のファイル）のまま
-    /// だと、次の `Z` がそれをごみ箱へ送る。大小文字だけの違いは同じ着地とみなして書き換えない。
+    /// #2513 / #2514: An item that landed under another name (`a2 (2).txt`) in a partially failed
+    /// Redo is also done, and the destination of the record pushed to the Undo is rebuilt to the
+    /// landing. With the recorded destination `a2.txt` (the user's file that it collided with),
+    /// the next `Z` would send it to the Recycle Bin. A difference in letter case alone is
+    /// regarded as the same landing and is not rewritten.
     #[test]
     fn partial_copy_redo_rebuilds_items_that_landed_under_another_name() {
         let mut info = copy_redo_progress(&[]);
@@ -13470,8 +14589,9 @@ mod tests {
         assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(2), dest_of(2))]);
     }
 
-    /// #2513: 1 件も作り直せなかったら記録はそのまま Redo 側へ、全件作り直せていたら全体を
-    /// Undo 側へ。成功でも同じ（#2514）。
+    /// #2513: If nothing could be recreated, the record goes back to the Redo side as it is, and
+    /// if every item was recreated, the whole record goes to the Undo side. The same holds on
+    /// success (#2514).
     #[test]
     fn copy_redo_none_or_all_redone_is_not_split() {
         let entry = copy3(Vec::new(), None);
@@ -13492,11 +14612,13 @@ mod tests {
         }
     }
 
-    // ─── #2514 コピーの Redo の［スキップ］と別名着地 ─────────────────────────
+    // ─── #2514 [Skip] and landing under another name in the Redo of a copy ───
 
-    /// #2514: 上書きの確認で［スキップ］した項目（1 番）は、やり直しが成功で返っても実績に載らない。
-    /// 作り直せた宛先（0・2 番）だけが Undo へ、スキップした項目は Redo に残る。全体を Undo へ
-    /// 移すと、1 番の宛先——スキップの原因になった利用者の同名ファイル——を次の `Z` がごみ箱へ送る。
+    /// #2514: An item (item 1) that was [Skip]ped at the overwrite confirmation does not appear in
+    /// the results even if the Redo returns success. Only the destinations that could be recreated
+    /// (items 0 and 2) go to the Undo, and the skipped item stays in the Redo. Moving the whole
+    /// record to the Undo would let the next `Z` send the destination of item 1 — the user's
+    /// same-name file that caused the skip — to the Recycle Bin.
     #[test]
     fn copy_redo_skip_on_success_keeps_the_skipped_item_on_redo() {
         let mut s = UndoState::default();
@@ -13507,17 +14629,20 @@ mod tests {
             Some(copy_redo_progress(&[0, 2])),
         );
         let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(undo_paths, vec![dest_of(0), dest_of(2)]);
         assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2514 / #2521: 無人モードのやり直しが衝突したフォルダー（0 番）へ降りて子を運び、同じ
-    /// ジョブで最上位のファイル（1 番）をスキップした。実績が記録の項目より細かい成功でも分ける
-    /// ——全体を Undo へ移すと、1 番の宛先（利用者の同名ファイル）を次の `Z` がごみ箱へ送る
-    /// （セルフレビュー medium）。降りたフォルダーは済みにせず、運んだ子へ展開する——記録の宛先
-    /// （利用者の既存フォルダー）を Undo に載せると、次の `Z` が利用者の中身ごとごみ箱へ送る
-    /// （PR#2520 レビュー P1）。成功でも失敗でも同じ。
+    /// #2514 / #2521: A Redo in unattended mode descended into the colliding folder (item 0) and
+    /// carried its children, and in the same job skipped the top-level file (item 1). The record
+    /// is split even on a success whose results are finer than the items of the record — moving
+    /// the whole record to the Undo would let the next `Z` send the destination of item 1 (the
+    /// user's same-name file) to the Recycle Bin (self-review medium). The folder that was
+    /// descended into is not counted as done and is expanded into the children that were carried —
+    /// putting the destination of the record (the user's existing folder) in the Undo would let
+    /// the next `Z` send the user's contents to the Recycle Bin along with it (PR#2520 review P1).
+    /// The same holds on success and on failure.
     #[test]
     fn copy_redo_descended_folder_expands_and_skipped_file_stays_on_redo() {
         let mut info = copy_redo_progress(&[2]);
@@ -13532,7 +14657,7 @@ mod tests {
                 Some(info.clone()),
             );
             let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-                .expect("Copy は対象を持つ");
+                .expect("a Copy has targets");
             assert_eq!(
                 undo_paths,
                 vec![dest_of(0).join("x.txt"), dest_of(2)],
@@ -13546,8 +14671,8 @@ mod tests {
         }
     }
 
-    /// 降りたフォルダー（`C:\src\a1.txt` を `C:\dst\a1.txt` へ）の配下を運んだ実績。`children` は
-    /// フォルダーからの相対パス。
+    /// The results of carrying what is under a folder that was descended into (`C:\src\a1.txt` to
+    /// `C:\dst\a1.txt`). `children` are paths relative to the folder.
     fn copy_redo_descended_progress(children: &[&str]) -> TransferUndoInfo {
         let mut info = copy_redo_progress(&[1, 2]);
         info.items.extend(
@@ -13558,9 +14683,10 @@ mod tests {
         info
     }
 
-    /// #2521: 降りたフォルダー（0 番）は運んだ子（`x.txt`・`sub\y.txt`）へ展開して Undo へ積む。
-    /// 次の `Z` の対象は子だけで、利用者の既存フォルダー（`C:\dst\a1.txt`）自身は載らない。
-    /// 他の項目（1・2 番）は記録どおり。
+    /// #2521: The folder that was descended into (item 0) is expanded into the children that were
+    /// carried (`x.txt` and `sub\y.txt`) and pushed to the Undo. The target of the next `Z` is the
+    /// children only; the user's existing folder (`C:\dst\a1.txt`) itself is not included. The
+    /// other items (items 1 and 2) are as recorded.
     #[test]
     fn copy_redo_descended_folder_expands_to_carried_children() {
         let mut s = UndoState::default();
@@ -13572,7 +14698,7 @@ mod tests {
         );
         assert!(s.redo_stack.is_empty());
         let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(
             undo_paths,
             vec![
@@ -13584,9 +14710,11 @@ mod tests {
         );
     }
 
-    /// #2521: 展開した子の次の `Y` は、宛先の同じ場所（`C:\dst\s1\a1.txt\sub\y.txt`）へ運ぶ。
-    /// 配置はフォルダーの配置（`s1`）＋ フォルダーの宛先の名前 ＋ 出所側の中間セグメント。
-    /// 配置を持たないと `C:\dst\y.txt` へ平坦に落ちる。他の項目の配置は記録どおり残る。
+    /// #2521: The next `Y` of an expanded child carries it to the same place at the destination
+    /// (`C:\dst\s1\a1.txt\sub\y.txt`). The placement is the placement of the folder (`s1`) + the
+    /// name of the folder's destination + the intermediate segments on the source side. Without a
+    /// placement it would land flat at `C:\dst\y.txt`. The placements of the other items remain as
+    /// recorded.
     #[test]
     fn copy_redo_descended_children_redo_into_the_same_place() {
         let mut s = UndoState::default();
@@ -13603,7 +14731,7 @@ mod tests {
             ..
         } = &s.undo_stack[0].record
         else {
-            panic!("Copy が返るべき");
+            panic!("a Copy should be returned");
         };
         let sources = placed_sources(srcs_of(items), Vec::new(), src_fs, placements);
         let rel = |i: usize| sources[i].rel_dir.clone();
@@ -13615,8 +14743,9 @@ mod tests {
         assert_eq!(sources[3].dest_name.as_deref(), Some("n3.txt"));
     }
 
-    /// #2521: 全項目が済み、そのうちフォルダーが降りた展開なら、Redo には何も残さない。空の
-    /// 記録を積むと、次の `Y` が何も運ばずに 1 段消費する。
+    /// #2521: If every item is done and some of them are expansions of folders that were descended
+    /// into, nothing is left in the Redo. Pushing an empty record would make the next `Y` consume
+    /// one step without carrying anything.
     #[test]
     fn copy_redo_all_done_with_descent_leaves_no_empty_redo() {
         let mut s = UndoState::default();
@@ -13630,11 +14759,14 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// #2521: OS の確認でフォルダーの結合（または［置き換え］）を承認した項目（0 番）は、実績が
-    /// `(出所, 記録の宛先)` で済みと見分けがつかないが、既存物へ着地した（`overwritten`）ので
-    /// Undo に載せない——記録の宛先は利用者の既存フォルダーで、次の `Z` が中身ごとごみ箱へ送る。
-    /// Redo にも残さない——次の `Y` が同じ結合・上書きをやり直す（前向きの結合も取り消せない）。
-    /// 作れなかった項目（1 番）は Redo に残る。成功でも失敗でも同じ。
+    /// #2521: An item (item 0) for which the folder merge (or [Replace]) was approved at the OS
+    /// confirmation cannot be told apart from done, because its results are `(source, destination
+    /// of the record)`, but it landed on an existing entity (`overwritten`), so it is not put in
+    /// the Undo — the destination of the record is the user's existing folder, and the next `Z`
+    /// would send it to the Recycle Bin with its contents. It is not left in the Redo either — the
+    /// next `Y` would redo the same merge or overwrite (the forward merge cannot be undone
+    /// either). The item that could not be created (item 1) stays in the Redo. The same holds on
+    /// success and on failure.
     #[test]
     fn copy_redo_merged_folder_leaves_both_records() {
         let mut info = copy_redo_progress(&[0, 2]);
@@ -13649,7 +14781,7 @@ mod tests {
                 Some(info.clone()),
             );
             let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-                .expect("Copy は対象を持つ");
+                .expect("a Copy has targets");
             assert_eq!(undo_paths, vec![dest_of(2)], "success={success}");
             assert_eq!(
                 copy_items(&s.redo_stack[0]),
@@ -13659,9 +14791,11 @@ mod tests {
         }
     }
 
-    /// #2521: 全項目が既存物へ着地した（結合・上書き）やり直しは、取り消せない変更として `Opaque`
-    /// を Undo へ積み、Redo には何も残さない。何も積まないと、直後の `Z` が一つ前の無関係な操作を
-    /// 取り消し、Redo に残すと次の `Y` が同じ上書きをやり直す（セルフレビュー medium）。
+    /// #2521: A Redo in which every item landed on an existing entity (merge or overwrite) pushes
+    /// an `Opaque` to the Undo as a change that cannot be undone, and leaves nothing in the Redo.
+    /// If nothing were pushed, the `Z` right after would undo an unrelated earlier operation, and
+    /// if it were left in the Redo, the next `Y` would redo the same overwrite (self-review
+    /// medium).
     #[test]
     fn copy_redo_all_landed_on_existing_records_opaque() {
         let mut info = copy_redo_progress(&[0, 1, 2]);
@@ -13684,10 +14818,11 @@ mod tests {
         ));
     }
 
-    /// #2521: 無人モードの［両方残す］で降りた子が衝突して別名（`x (2).txt`）に着地したら、次の
-    /// `Z` の対象はその着地で、計画上の `x.txt`（利用者の既存ファイル）ではない。次の `Y` の名前も
-    /// 着地へそろい、写したタグも着地へ付け替わる。展開した子が後段の作り直し
-    /// （`rebuild_copy_landings`）を通ることを固定する。
+    /// #2521: If a child descended into with [Keep both] in unattended mode collides and lands
+    /// under another name (`x (2).txt`), the target of the next `Z` is that landing, not the
+    /// planned `x.txt` (the user's existing file). The name for the next `Y` is aligned to the
+    /// landing as well, and the tag mappings are re-keyed to the landing. This pins that the
+    /// expanded children go through the later rebuild (`rebuild_copy_landings`).
     #[test]
     fn copy_redo_descended_child_renamed_landing_is_rebuilt() {
         let copied = |p: &Path| TagKeyChange::Copied {
@@ -13708,10 +14843,10 @@ mod tests {
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
         let done = &s.undo_stack[0];
         let (_, undo_paths) =
-            target_paths(&done.record, HistoryDirection::Undo).expect("Copy は対象を持つ");
+            target_paths(&done.record, HistoryDirection::Undo).expect("a Copy has targets");
         assert_eq!(undo_paths, vec![landed.clone(), dest_of(1), dest_of(2)]);
         let OperationRecord::Copy { placements, .. } = &done.record else {
-            panic!("Copy が返るべき");
+            panic!("a Copy should be returned");
         };
         assert_eq!(
             placements
@@ -13723,9 +14858,10 @@ mod tests {
         assert_eq!(done.tag_changes, vec![copied(&landed)]);
     }
 
-    /// #2521: 展開した項目のタグの写しは、運んだ子の配下のものだけを子ごとの区切りで Undo へ
-    /// 積む。降りたフォルダー自身（利用者の既存フォルダー）とスキップした子（`y.txt`。利用者の
-    /// 既存ファイル）への写しは捨てる——当てると利用者の物にタグが付く。
+    /// #2521: Of the tag mappings of an expanded item, only those under the children that were
+    /// carried are pushed to the Undo, with a span per child. The mappings to the folder that was
+    /// descended into (the user's existing folder) and to the skipped child (`y.txt`, the user's
+    /// existing file) are dropped — applying them would tag the user's own items.
     #[test]
     fn copy_redo_descended_tags_only_on_carried_children() {
         let copied = |p: &Path| TagKeyChange::Copied {
@@ -13764,8 +14900,10 @@ mod tests {
         assert_eq!(done.tag_spans, Some(vec![1, 1, 1, 0]));
     }
 
-    /// #2514: ［スキップ］で分けた成功でも、写したタグは済んだ側だけを着地へ直して当て、区切りを
-    /// 保って Undo へ積む。スキップした項目の写しは Redo 側に残る（利用者のファイルへ当てない）。
+    /// #2514: Even on a success split by [Skip], the tag mappings of the done side only are
+    /// re-pointed to the landing and applied, and pushed to the Undo with their spans kept. The
+    /// mappings of the skipped item stay on the Redo side (they are not applied to the user's
+    /// file).
     #[test]
     fn copy_redo_skip_retargets_tags_only_on_the_done_side() {
         let copied = |p: &Path| TagKeyChange::Copied {
@@ -13791,9 +14929,10 @@ mod tests {
         assert_eq!(rest.tag_spans, Some(vec![1]));
     }
 
-    /// #2514: やり直しが別名（`a2 (2).txt`）に着地したら、次の Undo の対象は着地のパスになり、
-    /// 前向きの配置の名前も着地へそろう（次の `Y` がまた `a2.txt` を狙って利用者のファイルと
-    /// 衝突しない）。他の項目の配置はそのまま。
+    /// #2514: When a Redo lands under another name (`a2 (2).txt`), the target of the next Undo
+    /// becomes the path of the landing, and the name in the forward placements is aligned to the
+    /// landing as well (the next `Y` does not aim at `a2.txt` again and collide with the user's
+    /// file). The placements of the other items are left as they are.
     #[test]
     fn copy_redo_landing_under_another_name_is_rebuilt_to_the_landing() {
         let mut info = copy_redo_progress(&[0, 1, 2]);
@@ -13807,13 +14946,13 @@ mod tests {
         );
         assert!(s.redo_stack.is_empty());
         let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
-            .expect("Copy は対象を持つ");
+            .expect("a Copy has targets");
         assert_eq!(
             undo_paths,
             vec![dest_of(0), PathBuf::from("C:\\dst\\a2 (2).txt"), dest_of(2)]
         );
         let OperationRecord::Copy { placements, .. } = &s.undo_stack[0].record else {
-            panic!("Copy が返るべき");
+            panic!("a Copy should be returned");
         };
         assert_eq!(
             placements.dest_names.get(&src_of(1)).map(String::as_str),
@@ -13826,8 +14965,9 @@ mod tests {
         assert!(!placements.dest_names.contains_key(&src_of(0)));
     }
 
-    /// #2514: やり直しが別名に着地したら、写したタグを着地のキーへ当て、Undo へ積む変更も同じ
-    /// ものにする。記録どおり `a2.txt` へ当てると、利用者の同名ファイルに写しのタグが付く。
+    /// #2514: When a Redo lands under another name, the copied tags are applied to the key of the
+    /// landing, and the change pushed to the Undo is made the same. Applying them to `a2.txt` as
+    /// recorded would attach the copied tags to the user's same-name file.
     #[test]
     fn copy_redo_retargets_copied_tags_to_the_actual_landing() {
         let copied = |p: &Path| TagKeyChange::Copied {
@@ -13849,12 +14989,12 @@ mod tests {
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
         assert_eq!(
-            s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
+            s.undo_stack.last().expect("pushed to the Undo").tag_changes,
             expected
         );
     }
 
-    // ─── #2781 MEGA へコピーしたフォルダーの Redo と配下のタグ ──────────────
+    // ─── #2781 Redo of a folder copied to MEGA and the tags under it ─────────
 
     fn dl(src: &str, dest: &str) -> crate::application::job_manager::DescendantLanding {
         crate::application::job_manager::DescendantLanding {
@@ -13872,11 +15012,11 @@ mod tests {
                 descendant_landings,
                 ..
             } => descendant_landings.clone(),
-            _ => panic!("Copy が返るべき"),
+            _ => panic!("a Copy should be returned"),
         }
     }
 
-    /// `copy3` の記録に配下の着地を持たせる。
+    /// Gives the record of `copy3` the landings of what is under it.
     fn with_descendant_landings(
         mut entry: HistoryEntry,
         landings: HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
@@ -13886,12 +15026,12 @@ mod tests {
                 descendant_landings,
                 ..
             } => *descendant_landings = landings,
-            _ => panic!("Copy が返るべき"),
+            _ => panic!("a Copy should be returned"),
         }
         entry
     }
 
-    /// MEGA へコピーした `Sub`（頂点 `OLDTOP01`・子 `OLDFIL01`）の前向きの記録。
+    /// The forward record of `Sub` copied to MEGA (top `OLDTOP01`, child `OLDFIL01`).
     fn mega_copy_entry() -> HistoryEntry {
         let mega_key = |tail: &str| {
             crate::domain::virtual_path::VirtualPath::from_string(&format!(
@@ -13943,10 +15083,12 @@ mod tests {
         info
     }
 
-    /// #2781: MEGA へコピーしたフォルダーの Redo は作り直すのでハンドルが変わる。頂点は実績の着地、
-    /// 配下は記録が控えた前回の着地と今回の着地の対から、新しいハンドルのキーへ付け替える。
-    /// 落ちる条件: 記録の `descendant_landings` を読まない（配下が旧キーのまま残骸になる、または
-    /// 頂点の接頭辞差し替えで実在しない `…/NEWTOP01/OLDFIL01` になる）。
+    /// #2781: The Redo of a folder copied to MEGA recreates it, so the handle changes. The top is
+    /// re-keyed to the key of the new handle from the landing in the results, and what is under it
+    /// from the pair of the previous landing noted by the record and the current landing.
+    /// Fails when: the `descendant_landings` of the record is not read (what is under it remains
+    /// as debris under the old key, or the top's prefix replacement yields the non-existent
+    /// `…/NEWTOP01/OLDFIL01`).
     #[test]
     fn copy_redo_into_mega_retargets_descendant_tags() {
         let mega_key = |tail: &str| {
@@ -13972,8 +15114,10 @@ mod tests {
         );
     }
 
-    /// #2781: Redo の完了で、記録の配下の着地は今回の着地へ作り直される。
-    /// 落ちる条件: 作り直しを忘れる（2 回目の Redo が古い着地から付け替えようとする）。
+    /// #2781: On the completion of a Redo, the landings under the record are rebuilt to the
+    /// current landings.
+    /// Fails when: the rebuild is forgotten (the second Redo tries to re-key from the old
+    /// landing).
     #[test]
     fn copy_redo_rebuilds_descendant_landings() {
         let entry = mega_copy_entry();
@@ -13983,9 +15127,9 @@ mod tests {
         assert_eq!(
             descendant_landings_of(&rebuilt),
             info.descendant_items,
-            "記録の配下の着地が今回の着地になる"
+            "the landings under the record become the current landings"
         );
-        // 実績に現れない項目のエントリはそのまま残る。
+        // The entries of items that do not appear in the results remain as they are.
         let untouched = rebuild_copy_landings(entry.record.clone(), &renamed_info(0, true));
         assert_eq!(
             descendant_landings_of(&HistoryEntry::from(untouched)),
@@ -13993,8 +15137,9 @@ mod tests {
         );
     }
 
-    /// #2781: 部分分割では、配下の着地は自分の項目の側へ付いていく（Undo の分割・Redo の分割とも）。
-    /// 落ちる条件: 分割で `descendant_landings` を落とす／両側に同じものを持たせる。
+    /// #2781: In a partial split, the landings under an item follow their own item's side (in both
+    /// the split of an Undo and the split of a Redo).
+    /// Fails when: the split drops `descendant_landings`, or gives both sides the same ones.
     #[test]
     fn split_copy_partitions_descendant_landings() {
         let landings = HashMap::from([
@@ -14004,11 +15149,11 @@ mod tests {
         let only = |i: usize| HashMap::from([(src_of(i), landings[&src_of(i)].clone())]);
         let entry = with_descendant_landings(copy3(Vec::new(), None), landings.clone());
 
-        // Undo: 0 番だけがごみ箱へ送れた。
+        // Undo: only item 0 could be sent to the Recycle Bin.
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, false, Some(&copy_undo_progress(&[0])))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         assert_eq!(descendant_landings_of(&done), only(0));
         assert_eq!(
@@ -14016,19 +15161,20 @@ mod tests {
             HashMap::from([(src_of(1), landings[&src_of(1)].clone())])
         );
 
-        // Redo: 1 番だけが作り直せた。
+        // Redo: only item 1 could be recreated.
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[1])))
         else {
-            panic!("Partial が返るべき");
+            panic!("a Partial should be returned");
         };
         assert_eq!(descendant_landings_of(&done), only(1));
         assert_eq!(descendant_landings_of(&rest), only(0));
     }
 
-    // ─── #2784 移動の後始末で消えた出所フォルダーのタグ ─────────────────────
+    // ─── #2784 Tags of a source folder removed by the cleanup of a move ──────
 
-    /// 前向きの後始末（#2029）が消したフォルダー `C:\src\Sub` の付与を落とす変更。
+    /// The change that drops the assignment of the folder `C:\src\Sub` removed by the forward
+    /// cleanup (#2029).
     fn forgotten_folder(tags: Vec<crate::domain::tag::TagId>) -> TagKeyChange {
         TagKeyChange::Forgotten {
             key: path_key(Path::new("C:\\src\\Sub")),
@@ -14036,12 +15182,13 @@ mod tests {
         }
     }
 
-    /// #2784: 移動のやり直しは、消えた出所フォルダーの付与を落とさない（戻しが作り直したフォルダーは
-    /// やり直しの後も残る）。件数と順序は保ち、付与を空にした変更へ置き換える。当てる変更と、Undo へ
-    /// 積み直す変更の両方。
+    /// #2784: The Redo of a move does not drop the assignment of the source folder that was
+    /// removed (the folder recreated by the revert remains after the Redo). The count and order
+    /// are kept, and the change is replaced with one whose assignment is empty. This applies to
+    /// both the change to apply and the change to re-push to the Undo.
     ///
-    /// 落ちる条件: やり直しで `Forgotten` をそのまま当てる（実在するフォルダーのタグが消える）／
-    /// 取り除いて区切り `tag_spans` と件数がずれる。
+    /// Fails when: the Redo applies `Forgotten` as it is (the tags of a folder that exists are
+    /// lost), or removes it so that the count no longer matches the spans `tag_spans`.
     #[test]
     fn move_redo_keeps_the_tag_of_a_folder_the_undo_recreated() {
         let red = vec![crate::domain::tag::TagId::new("red")];
@@ -14065,15 +15212,16 @@ mod tests {
 
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
-        let pushed = s.undo_stack.last().expect("Undo へ積まれる");
+        let pushed = s.undo_stack.last().expect("pushed to the Undo");
         assert_eq!(pushed.tag_changes, expected);
         assert_eq!(pushed.tag_spans, Some(vec![2, 1, 1]));
     }
 
-    /// #2784: 移動の戻しは消えたフォルダーの付与を記録どおり打ち消す（`revert` で `Copied` に
-    /// なり、作り直されたフォルダーへタグが戻る）。
+    /// #2784: The revert of a move cancels out the assignment of the removed folder as recorded
+    /// (it becomes `Copied` on `revert`, and the tags return to the recreated folder).
     ///
-    /// 落ちる条件: 戻しでも付与を空にする（フォルダーのタグが戻らない）。
+    /// Fails when: the revert also empties the assignment (the tags of the folder do not come
+    /// back).
     #[test]
     fn move_undo_restores_the_tag_of_a_removed_folder() {
         let red = vec![crate::domain::tag::TagId::new("red")];
@@ -14093,13 +15241,15 @@ mod tests {
         );
     }
 
-    /// #2784（PR#2793 レビュー P2）: Box など ID 型 FS の出所で消えたフォルダーは、Undo の戻し転送が
-    /// 作り直すと新しい ID になる。落としたタグの戻し先（`Forgotten::key`）を、戻し転送が `src_parent`
-    /// の下へ同じ階層で作り直した先（`ensured_dirs`）へ付け替える。パス型の消えたフォルダーと、
-    /// 作り直した先の分からないフォルダーは記録どおり。
+    /// #2784 (PR#2793 review P2): A folder removed from a source on an ID-based file system such
+    /// as Box gets a new ID when the return transfer of the Undo recreates it. The restore
+    /// destination of the dropped tags (`Forgotten::key`) is re-pointed to where the return
+    /// transfer recreated it under `src_parent` with the same hierarchy (`ensured_dirs`). A
+    /// removed folder on a path-based file system, and a folder whose recreated location is not
+    /// known, are as recorded.
     ///
-    /// 落ちる条件: 旧 ID のキーへ戻す（作り直したフォルダーが未タグのまま旧キーが残骸として蘇る）／
-    /// やり直しでも付け替える。
+    /// Fails when: the tags go back to the key of the old ID (the recreated folder stays untagged
+    /// and the old key comes back to life as debris), or the Redo re-points them too.
     #[test]
     fn move_undo_rekeys_a_removed_flat_id_folder_to_the_recreated_id() {
         let key = |s: &str| VirtualPath::from_string(s).to_canonical_url();
@@ -14134,7 +15284,8 @@ mod tests {
         let mut info = move_progress(true, &[0, 1, 2], &[]);
         info.ensured_dirs = HashMap::from([
             (vec!["Sub".to_string()], PathBuf::from("box://new_sub")),
-            // 作り直した ID が裸で返る形（#2508 の 2 回目以降の戻しと同じ）。
+            // The shape where the recreated ID comes back bare (the same as the second and later
+            // reverts of #2508).
             (
                 vec!["Sub".to_string(), "S".to_string()],
                 PathBuf::from("new_s"),
@@ -14153,7 +15304,7 @@ mod tests {
                 moved_item(2),
             ]
         );
-        // 作り直した先が実績に無ければ記録どおり。
+        // If the recreated location is not in the results, it is as recorded.
         info.ensured_dirs.clear();
         assert_eq!(
             history_tag_changes(&entry, true, Some(&info)),
@@ -14161,13 +15312,13 @@ mod tests {
         );
     }
 
-    // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
+    // ─── #2499 Tags when the Undo / Redo of a move lands under another name ──
 
     fn path_key(p: &Path) -> String {
         crate::domain::virtual_path::VirtualPath::Physical(p.to_path_buf()).to_canonical_url()
     }
 
-    /// 項目 `i` の付け替え（`src -> dest`）。
+    /// The re-keying of item `i` (`src -> dest`).
     fn moved_item(i: usize) -> TagKeyChange {
         TagKeyChange::Moved {
             from: path_key(&src_of(i)),
@@ -14184,9 +15335,11 @@ mod tests {
         }
     }
 
-    /// #2499: 戻しが `a1 (2).txt` に着地したら、当てる付け替えも積み直す付け替えも着地へ向ける。
-    /// 記録どおり `a1.txt` へ当てると、戻し先に利用者が作った同名の `a1.txt` にタグが付き、戻った
-    /// 実体からは外れる。着地が計画どおりの項目（1・2 番）はそのまま。
+    /// #2499: When a revert lands on `a1 (2).txt`, both the re-keying to apply and the re-keying
+    /// to re-push are pointed at the landing. Applying it to `a1.txt` as recorded would tag the
+    /// same-name `a1.txt` that the user made at the restore destination, and the tags would come
+    /// off the real entity that came back. Items whose landing is as planned (items 1 and 2) are
+    /// left as they are.
     #[test]
     fn move_undo_retargets_tags_to_the_actual_landing() {
         let entry = move3(
@@ -14204,15 +15357,17 @@ mod tests {
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
         assert_eq!(
-            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            s.redo_stack.last().expect("pushed to the Redo").tag_changes,
             expected,
-            "積み直す付け替えも着地へ向く（次の Redo が着地から運ぶ）"
+            "the re-keying to re-push also points at the landing (the next Redo carries from it)"
         );
     }
 
-    /// #2508: Google Drive からローカルへ移した項目の Undo は、戻し転送がクラウドへ作り直すので
-    /// ID が変わる（実績の着地は新しい裸の ID）。当てる付け替えも積み直す付け替えも新しい ID の
-    /// キーへ向ける——記録どおり旧 ID のキーへ戻すと、戻った実体にタグが付かず旧キーは残骸になる。
+    /// #2508: The Undo of an item moved from Google Drive to local recreates it in the cloud in
+    /// the return transfer, so the ID changes (the landing in the results is the new bare ID).
+    /// Both the re-keying to apply and the re-keying to re-push are pointed at the key of the new
+    /// ID — putting them back on the key of the old ID as recorded would leave the real entity
+    /// that came back untagged and the old key as debris.
     #[test]
     fn move_undo_from_gdrive_rekeys_the_tag_to_the_new_id() {
         let gd_key = |id: &str| {
@@ -14253,22 +15408,23 @@ mod tests {
 
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
-        let redo = s.redo_stack.last().expect("Redo へ積まれる");
+        let redo = s.redo_stack.last().expect("pushed to the Redo");
         assert_eq!(
             redo.tag_changes, expected,
-            "積み直す付け替えも新しい ID（次の Redo が新しい ID のキーから外す）"
+            "the re-keying to re-push also uses the new ID (the next Redo removes it from the key of the new ID)"
         );
         assert_eq!(
             move_items(redo),
             vec![(PathBuf::from("new_a"), landed)],
-            "前提: 記録も新しい ID へ作り直される（次の戻しの計画上の着地は裸の ID）"
+            "premise: the record is also rebuilt to the new ID (the planned landing of the next revert is the bare ID)"
         );
     }
 
-    /// #2531: Google Drive からローカルへ移したフォルダーの Undo は、配下も作り直すので子の ID も
-    /// 変わる。子の付け替えは頂点の配下に無いので、ジョブが控えた配下の着地
-    /// （`descendant_items`）から新しい ID のキーへ向ける。落ちる条件: 配下の着地を渡さない
-    /// （子のタグが旧 ID のキーへ戻って残骸になる）。
+    /// #2531: The Undo of a folder moved from Google Drive to local also recreates what is under
+    /// it, so the IDs of the children change too. The re-keying of a child is not under the top,
+    /// so it is pointed at the key of the new ID from the landings under it that the job noted
+    /// (`descendant_items`). Fails when: the landings under it are not passed (the tags of the
+    /// children go back to the key of the old ID and become debris).
     #[test]
     fn move_undo_retargets_descendant_tags_to_new_flat_ids() {
         let gd_key = |id: &str| {
@@ -14319,10 +15475,12 @@ mod tests {
         );
     }
 
-    /// #2764: MEGA からローカルへ移したフォルダーの Undo は、戻し転送が MEGA へ作り直すので頂点も
-    /// 配下もハンドルが変わる。頂点は実績の着地、配下は控えた着地から、新しいハンドルのキーへ向ける。
-    /// 落ちる条件: 頂点を旧ハンドルのまま／配下を頂点の接頭辞差し替え（`…/NEWTOP01/FILE0002`）で
-    /// 済ませる（実在しないキーになる）。
+    /// #2764: The Undo of a folder moved from MEGA to local recreates it on MEGA in the return
+    /// transfer, so the handles of both the top and what is under it change. The top is pointed at
+    /// the key of the new handle from the landing in the results, and what is under it from the
+    /// landings that were noted. Fails when: the top keeps the old handle, or what is under it is
+    /// handled by replacing the top's prefix (`…/NEWTOP01/FILE0002`), which yields a key that does
+    /// not exist.
     #[test]
     fn move_undo_retargets_mega_tags_to_new_handles() {
         let mega_key = |tail: &str| {
@@ -14389,7 +15547,8 @@ mod tests {
         );
     }
 
-    /// #2499: やり直しが `C:\dst\a2 (2).txt` に着地したら、`to` 側を着地へ直して Undo へ積む。
+    /// #2499: When a Redo lands on `C:\dst\a2 (2).txt`, the `to` side is re-pointed to the landing
+    /// and pushed to the Undo.
     #[test]
     fn move_redo_retargets_tags_to_the_actual_landing() {
         let entry = move3(
@@ -14407,15 +15566,15 @@ mod tests {
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
         assert_eq!(
-            s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
+            s.undo_stack.last().expect("pushed to the Undo").tag_changes,
             expected
         );
     }
 
-    /// #2499: 項目 `a1.txt` の戻しが、同じ記録のもう 1 件の計画上の着地 `a2.txt` の名前に
-    /// 着地し、`a2.txt` の戻しは `a2 (2).txt` に着地した。付け替えは連鎖しない——`a1` のタグは
-    /// `a2.txt` へ、`a2` のタグは `a2 (2).txt` へ（入れ替わったり両方が `a2 (2).txt` へ寄ったり
-    /// しない）。
+    /// #2499: The revert of item `a1.txt` landed on the name of the planned landing `a2.txt` of
+    /// the other item of the same record, and the revert of `a2.txt` landed on `a2 (2).txt`. The
+    /// re-keying does not chain — the tags of `a1` go to `a2.txt` and the tags of `a2` go to
+    /// `a2 (2).txt` (they are not swapped, and both do not end up on `a2 (2).txt`).
     #[test]
     fn move_undo_landing_on_another_items_name_does_not_swap_tags() {
         let entry = move3(
@@ -14437,10 +15596,11 @@ mod tests {
         );
     }
 
-    /// #2499（PR#2505 レビュー P2）: 小文字で開いた `c:\work\a.txt` の移動を Undo して、シェルが
-    /// 実体の綴り `C:\Work\a (2).txt` へ戻す → Redo（衝突なし）→ 戻し先に `a (2).txt` を作って
-    /// もう一度 Undo（`C:\Work\a (3).txt`）。記録は作り直しで実体の綴りになり、タグのキーは
-    /// 利用者の綴りのまま——2 回目の Undo でも付け替えが着地へ届く。
+    /// #2499 (PR#2505 review P2): Undo the move of `c:\work\a.txt` that was opened in lower case,
+    /// and the shell reverts it to the real spelling `C:\Work\a (2).txt` → Redo (no collision) →
+    /// create `a (2).txt` at the restore destination and Undo once more (`C:\Work\a (3).txt`).
+    /// The record takes the real spelling through the rebuild, while the tag keys stay in the
+    /// user's spelling — the re-keying reaches the landing on the second Undo too.
     #[test]
     fn move_undo_redo_undo_with_a_differently_spelled_parent_keeps_following_the_landing() {
         let src = PathBuf::from("c:\\work\\a.txt");
@@ -14475,11 +15635,11 @@ mod tests {
             true,
             Some(info(&dest, "C:\\Work\\a (2).txt")),
         );
-        let redo = s.redo_stack.pop().expect("Redo へ積まれる");
+        let redo = s.redo_stack.pop().expect("pushed to the Redo");
         assert_eq!(
             move_items(&redo),
             vec![(PathBuf::from("C:\\Work\\a (2).txt"), dest.clone())],
-            "前提: 記録は実体の綴りへ作り直される"
+            "premise: the record is rebuilt to the real spelling"
         );
         complete_history(
             &mut s,
@@ -14487,7 +15647,7 @@ mod tests {
             true,
             Some(info(Path::new("C:\\Work\\a (2).txt"), "C:\\dst\\a.txt")),
         );
-        let undo = s.undo_stack.pop().expect("Undo へ積まれる");
+        let undo = s.undo_stack.pop().expect("pushed to the Undo");
         complete_history(
             &mut s,
             JobHistoryContext::Undo(undo),
@@ -14495,12 +15655,13 @@ mod tests {
             Some(info(&dest, "C:\\Work\\a (3).txt")),
         );
         assert_eq!(
-            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            s.redo_stack.last().expect("pushed to the Redo").tag_changes,
             vec![moved_keys("c:\\work\\a (3).txt", "C:\\dst\\a.txt")]
         );
     }
 
-    /// 移動記録の付随情報（項目・配置・アクセス権の控えのパス）を比べられる形で取り出す。
+    /// Extracts the accompanying information of a move record (the items, the placements, and the
+    /// paths of the notes of the access rights) in a form that can be compared.
     #[allow(clippy::type_complexity)]
     fn move_parts(
         entry: &HistoryEntry,
@@ -14520,7 +15681,7 @@ mod tests {
             ..
         } = &entry.record
         else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         (
             items.clone(),
@@ -14532,9 +15693,11 @@ mod tests {
         )
     }
 
-    /// #2507: 戻し・やり直しの着地が記録と大小文字だけ違う（シェルは実体の綴りで返す）なら、
-    /// 同じ着地とみなして記録を作り直さない。別名として扱うと、記録だけが実体の綴りへ書き換わって
-    /// タグのキーとずれ、要らない配置の付け替えが走る（`rebuild_copy_landings` と同じ見方）。
+    /// #2507: If the landing of a revert or Redo differs from the record only in letter case (the
+    /// shell returns the real spelling), it is regarded as the same landing and the record is not
+    /// rebuilt. Treating it as another name would rewrite only the record to the real spelling,
+    /// which would drift from the tag keys and trigger an unnecessary re-keying of the placements
+    /// (the same view as `rebuild_copy_landings`).
     #[test]
     fn move_case_only_landing_keeps_the_record() {
         for (undo, landed) in [(true, "C:\\SRC\\A1.TXT"), (false, "C:\\DST\\A1.TXT")] {
@@ -14556,13 +15719,14 @@ mod tests {
             } else {
                 s.undo_stack.last()
             }
-            .expect("向こう側へ積まれる");
+            .expect("pushed to the other side");
             assert_eq!(move_parts(moved), original, "undo={undo}");
         }
     }
 
-    /// #2507: 大小文字だけ違う着地では、当てるタグの付け替えも記録どおり（名前の綴りを着地から
-    /// 拾ってキーを書き換えない）。
+    /// #2507: For a landing that differs only in letter case, the re-keying of the tags to apply
+    /// is also as recorded (the spelling of the name is not picked up from the landing to rewrite
+    /// the key).
     #[test]
     fn move_case_only_landing_keeps_the_recorded_tag_changes() {
         let entry = move3(
@@ -14579,8 +15743,9 @@ mod tests {
         }
     }
 
-    /// #2499: 部分失敗でも、運べた側（`done`）の付け替えを着地へ向けて当てる。運べなかった
-    /// 項目の付け替えは元のスタックに記録どおり残る。
+    /// #2499: Even on a partial failure, the re-keying of the side that was carried (`done`) is
+    /// pointed at the landing and applied. The re-keying of the items that could not be carried
+    /// stays in the original stack as recorded.
     #[test]
     fn partial_move_undo_retargets_only_the_done_tags() {
         let entry = move3(
@@ -14600,7 +15765,7 @@ mod tests {
         assert_eq!(s.undo_stack[0].tag_changes, vec![moved_item(1)]);
     }
 
-    // ─── #2527 移動の Undo / Redo の結合と降下 ───────────────────────────────
+    // ─── #2527 Merge and descent in the Undo / Redo of a move ────────────────
 
     fn move_dir_src() -> PathBuf {
         PathBuf::from("C:\\S\\a")
@@ -14610,7 +15775,7 @@ mod tests {
         PathBuf::from("C:\\D\\a")
     }
 
-    /// フォルダー 1 件の移動記録（`C:\S\a -> C:\D\a`）。付随情報は空。
+    /// A move record of one folder (`C:\S\a -> C:\D\a`). The accompanying information is empty.
     fn move_dir_entry() -> HistoryEntry {
         OperationRecord::Move {
             src_fs: local_fs(),
@@ -14628,7 +15793,8 @@ mod tests {
         .into()
     }
 
-    /// 実績 `items`（左は送ったパス）と、既存物へ着地した `overwritten` を載せた完了通知。
+    /// A completion notification carrying the results `items` (the left side is the path that was
+    /// sent) and `overwritten`, the items that landed on existing entities.
     fn move_info(items: Vec<(PathBuf, PathBuf)>, overwritten: Vec<PathBuf>) -> TransferUndoInfo {
         let mut info = renamed_info(0, false);
         info.items = items;
@@ -14648,12 +15814,13 @@ mod tests {
 
     type RelDirs = Vec<(PathBuf, Vec<String>)>;
 
-    /// 移動記録の前向きの配置と戻し先の配置（`rel_dirs`）を、キーを並べ替えて取り出す。
+    /// Extracts the forward placements and the restore-destination placements (`rel_dirs`) of a
+    /// move record, with the keys sorted.
     fn move_rel_dirs(entry: &HistoryEntry) -> (RelDirs, RelDirs) {
         let (_, fwd, fwd_names, back, back_names, _) = move_parts(entry);
         assert!(
             fwd_names.is_empty() && back_names.is_empty(),
-            "子に dest_names は入れない"
+            "do not put dest_names on a child"
         );
         let sorted = |m: HashMap<PathBuf, Vec<String>>| {
             let mut v: Vec<_> = m.into_iter().collect();
@@ -14663,10 +15830,12 @@ mod tests {
         (sorted(fwd), sorted(back))
     }
 
-    /// #2527: シェルが既存フォルダーへ無言で結合した移動の Redo（実績は `(S\a, D\a)` で
-    /// `overwritten` に `S\a`）は、取り消せない変更。記録の宛先 `D\a` は利用者の既存フォルダーで、
-    /// Undo へ移すと次の `Z` が利用者の `D\a\u.txt` まで `S\a` へ運ぶ。`Opaque` を積み、Redo にも
-    /// 残さない（次の `Y` が同じ結合をやり直す）。何も積まないと直後の `Z` が無関係な操作を取り消す。
+    /// #2527: A Redo of a move that the shell silently merged into an existing folder (the results
+    /// are `(S\a, D\a)` with `S\a` in `overwritten`) is a change that cannot be undone. The
+    /// destination of the record `D\a` is the user's existing folder, and moving it to the Undo
+    /// would let the next `Z` carry even the user's `D\a\u.txt` to `S\a`. An `Opaque` is pushed
+    /// and nothing is left in the Redo either (the next `Y` would redo the same merge). If nothing
+    /// were pushed, the `Z` right after would undo an unrelated operation.
     #[test]
     fn move_redo_merged_into_existing_folder_is_not_undoable() {
         let info = move_info(
@@ -14687,13 +15856,14 @@ mod tests {
         }
     }
 
-    /// FS 跨ぎの移動記録（#2532）。出所はローカル、宛先はローカルでない FS（`as_shell_actionable()`
-    /// が `None`、WebDAV 等のサーバーパス）。項目は `(S\a, /D/a)` と `(S\b, /D/b)`。
+    /// A move record across file systems (#2532). The source is local and the destination is a
+    /// non-local file system (`as_shell_actionable()` is `None`, a server path such as WebDAV).
+    /// The items are `(S\a, /D/a)` and `(S\b, /D/b)`.
     fn cross_fs_move_entry() -> HistoryEntry {
         let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         assert!(
             dest_fs.as_shell_actionable().is_none(),
-            "宛先がローカルでない前提"
+            "premise: the destination is not local"
         );
         OperationRecord::Move {
             src_fs: local_fs(),
@@ -14714,11 +15884,12 @@ mod tests {
         .into()
     }
 
-    /// #2532: FS 跨ぎの移動のやり直しで、2 項目のうち `S\a` だけが既存フォルダー `/D/a` へ結合した
-    /// （ストリーミング経路が `overwritten` に出所を積む）。結合した項目だけが記録から外れ、
-    /// 新しく運んだ `S\b` は Undo へ移る。落ちる条件: FS 跨ぎの実績で着地の突き合わせを外す
-    /// （`/D/a` が Undo に載り、次の `Z` が利用者の中身ごと `S\a` へ運ぶ）／全体を `Opaque` に倒す
-    /// （取り消せる `S\b` まで Undo できなくなる）。
+    /// #2532: In the Redo of a move across file systems, of the two items only `S\a` merged into
+    /// the existing folder `/D/a` (the streaming route puts the source in `overwritten`). Only the
+    /// merged item leaves the record, and the newly carried `S\b` moves to the Undo. Fails when:
+    /// the matching of landings is dropped for the results across file systems (`/D/a` lands in
+    /// the Undo and the next `Z` carries it to `S\a` with the user's contents), or the whole
+    /// record falls to `Opaque` (even `S\b`, which can be undone, can no longer be undone).
     #[test]
     fn cross_fs_move_redo_drops_only_the_landed_item() {
         let info = move_info(
@@ -14743,11 +15914,12 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// #2532: Undo の向き。戻し転送（宛先 FS → ローカル）の出所は記録の宛先なので、ストリーミング
-    /// 経路が `overwritten` に積むのは `/D/a`（送った側）で、戻し先 `S\a` に利用者が置いた物へ
-    /// 結合している。両項目とも結合なら Redo には `Opaque` を積み、Undo には残さない。落ちる条件:
-    /// Undo の向きで送った側（宛先パス）との突き合わせを外す（次の `Y` が利用者の `S\a` の中身まで
-    /// `/D` へ運ぶ）。
+    /// #2532: The Undo direction. The source of the return transfer (destination file system →
+    /// local) is the destination of the record, so what the streaming route puts in `overwritten`
+    /// is `/D/a` (the sending side), merged into what the user placed at the restore destination
+    /// `S\a`. If both items merged, an `Opaque` is pushed to the Redo and nothing is left in the
+    /// Undo. Fails when: the matching with the sending side (the destination path) is dropped in
+    /// the Undo direction (the next `Y` carries even the contents of the user's `S\a` to `/D`).
     #[test]
     fn cross_fs_move_undo_landed_into_existing_source_is_not_redoable() {
         let info = move_info(
@@ -14771,12 +15943,13 @@ mod tests {
         }
     }
 
-    /// #2527: 2 項目のうち結合した 1 件（`S\a`）だけが記録から外れ、普通に運べた項目は Undo へ移る。
+    /// #2527: Of the two items, only the one that merged (`S\a`) leaves the record, and the item
+    /// that was carried normally moves to the Undo.
     #[test]
     fn move_redo_drops_only_the_merged_item() {
         let mut entry = move_dir_entry();
         let OperationRecord::Move { items, .. } = &mut entry.record else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         items.push((PathBuf::from("C:\\S\\b"), PathBuf::from("C:\\D\\b")));
         let info = move_info(
@@ -14795,7 +15968,8 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// 降りた Redo の実績（`S\a` 自身は載らず、配下の子だけが載る）。
+    /// The results of a Redo that descended (`S\a` itself does not appear, only the children under
+    /// it).
     fn move_redo_descended_info(children: &[&str]) -> TransferUndoInfo {
         move_info(
             children
@@ -14806,10 +15980,12 @@ mod tests {
         )
     }
 
-    /// #2527: 無人モードの Redo が衝突したフォルダーへ降りて子を運んだ。記録は運んだ子へ展開して
-    /// Undo へ積む——`(S\a, D\a)` のままだと、次の `Z` が利用者の既存フォルダー `D\a` を中身ごと
-    /// `S\a` へ運ぶ。子の配置は次の `Y` / `Z` が同じ場所へ運ぶよう `a`（`sub`）のセグメントを持つ
-    /// （前向きは出所キー、戻し先は宛先キー）。Redo には何も残さない。
+    /// #2527: A Redo in unattended mode descended into the colliding folder and carried its
+    /// children. The record is expanded into the children that were carried and pushed to the
+    /// Undo — left as `(S\a, D\a)`, the next `Z` would carry the user's existing folder `D\a` to
+    /// `S\a` with its contents. The placements of the children hold the segments of `a` (`sub`) so
+    /// that the next `Y` / `Z` carries them to the same place (forward: the source key; restore
+    /// destination: the destination key). Nothing is left in the Redo.
     #[test]
     fn move_redo_descended_folder_expands_to_moved_children() {
         let info = move_redo_descended_info(&["x.txt", "sub\\y.txt"]);
@@ -14847,9 +16023,11 @@ mod tests {
         );
     }
 
-    /// #2527: フォルダー自身が別の名前で置かれる配置（`dest_names`）なら、子のセグメントはその名前
-    /// （前向きは `placements.dest_names`、戻しは `undo_placements.dest_names`）。宛先のパスの末尾は
-    /// 使わない——記録の宛先と配置の名前が食い違うときも、次の `Y` / `Z` は配置どおりに運ぶ。
+    /// #2527: If the folder itself is placed under another name (`dest_names`), the segment of a
+    /// child is that name (forward: `placements.dest_names`; revert: `undo_placements.dest_names`).
+    /// The last segment of the destination path is not used — even when the destination of the
+    /// record and the name in the placements disagree, the next `Y` / `Z` carries by the
+    /// placements.
     #[test]
     fn move_redo_descended_keeps_folder_placement_names() {
         let mut entry = move_dir_entry();
@@ -14860,7 +16038,7 @@ mod tests {
             ..
         } = &mut entry.record
         else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         items[0].1 = PathBuf::from("C:\\D\\b (2)");
         placements
@@ -14892,9 +16070,11 @@ mod tests {
         );
     }
 
-    /// #2527: 降りた先の子が［両方残す］で別名（`x - コピー.txt`）に着地したら、次の `Z` の対象は
-    /// その着地で、次の戻し先の名前は元の名前（`x.txt`）。展開した子が後段の作り直し
-    /// （`rebuild_move_landings`）を通ることを固定する（配置のキーも着地へ付け替わる）。
+    /// #2527: If a child descended into lands under another name (`x - コピー.txt`) with [Keep
+    /// both], the target of the next `Z` is that landing, and the next restore-destination name is
+    /// the original name (`x.txt`). This pins that the expanded children go through the later
+    /// rebuild (`rebuild_move_landings`) (the keys of the placements are also re-pointed to the
+    /// landing).
     #[test]
     fn move_redo_descended_leaf_renamed_restores_original_name() {
         let landed = move_dir_dest().join("x - コピー.txt");
@@ -14919,9 +16099,10 @@ mod tests {
         assert_eq!(back_rel.get(&landed), Some(&vec!["a".to_string()]));
     }
 
-    /// #2527: 降りて 1 件だけ運び、他の子はスキップした。スキップした子は実績に載らず展開されない
-    /// ——記録は運んだ 1 件だけで、Redo には何も残らない（`S\a` を残すと次の `Y` が運び済みの
-    /// 子を含めて投入前チェックで破棄される）。
+    /// #2527: It descended and carried only one item and skipped the other children. The skipped
+    /// children do not appear in the results and are not expanded — the record holds only the one
+    /// that was carried, and nothing is left in the Redo (if `S\a` were left, the next `Y` would
+    /// be discarded by the pre-submission check, including the children already carried).
     #[test]
     fn move_redo_descended_skipped_children_stay_out() {
         let info = move_redo_descended_info(&["x.txt"]);
@@ -14939,9 +16120,10 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    /// #2527: Undo も同型。戻し先 `S\a` に利用者が置いた物があり、シェルが無言で結合した
-    /// （実績 `(D\a, S\a)`、`overwritten` に `D\a`）。Redo へ移すと次の `Y` が利用者の `S\a\v.txt`
-    /// まで `D` へ運ぶ。`Opaque` を Redo へ積み、Undo には残さない。
+    /// #2527: The Undo has the same shape. The user had placed something at the restore
+    /// destination `S\a`, and the shell silently merged into it (results `(D\a, S\a)`, with `D\a`
+    /// in `overwritten`). Moving it to the Redo would let the next `Y` carry even the user's
+    /// `S\a\v.txt` to `D`. An `Opaque` is pushed to the Redo and nothing is left in the Undo.
     #[test]
     fn move_undo_merged_into_existing_source_is_not_redoable() {
         let info = move_info(
@@ -14962,8 +16144,9 @@ mod tests {
         }
     }
 
-    /// #2527: Undo が降りた（戻し先の同名フォルダーへ子を運んだ）場合も展開する。子は
-    /// `(S\a\x.txt, D\a\x.txt)` で、Redo へ積む。
+    /// #2527: The expansion also applies when the Undo descended (carried its children into the
+    /// same-name folder at the restore destination). The child is `(S\a\x.txt, D\a\x.txt)` and is
+    /// pushed to the Redo.
     #[test]
     fn move_undo_descended_folder_expands_to_moved_children() {
         let info = move_info(
@@ -14984,10 +16167,11 @@ mod tests {
         );
     }
 
-    /// #2527: 降りた Redo のタグの付け替えは、運んだ子の配下のものだけを Undo へ積む。降りた
-    /// フォルダー自身（`S\a -> D\a`）とスキップした子（`skip.txt`）の付け替えは捨てる——当てると
-    /// 利用者の既存フォルダー・ファイルにタグが付く。区切りは子ごと（1 件）。当てるタグ
-    /// （`follow_tags` が使う `history_tag_changes`）も同じ。
+    /// #2527: Of the re-keying of tags in a Redo that descended, only what is under the children
+    /// that were carried is pushed to the Undo. The re-keying of the folder that was descended
+    /// into (`S\a -> D\a`) and of the skipped child (`skip.txt`) is dropped — applying it would
+    /// tag the user's existing folder and file. The spans are per child (one). The same holds for
+    /// the tags to apply (the `history_tag_changes` that `follow_tags` uses).
     #[test]
     fn move_redo_descended_partitions_tags_to_children() {
         let moved =
@@ -15016,7 +16200,8 @@ mod tests {
         assert_eq!(applied, done.tag_changes);
     }
 
-    /// `S\a -> D\a` の移動記録に、フォルダー自身と配下 `x.txt` の付け替えを 1 項目ぶん載せたもの。
+    /// A move record of `S\a -> D\a` carrying, for one item, the re-keying of the folder itself and
+    /// of the `x.txt` under it.
     fn move_dir_entry_with_tags() -> (HistoryEntry, Vec<TagKeyChange>) {
         let moved =
             |from: PathBuf, to: PathBuf| moved_keys(from.to_str().unwrap(), to.to_str().unwrap());
@@ -15033,9 +16218,11 @@ mod tests {
         (entry, changes)
     }
 
-    /// #2527（セルフレビュー medium）: 結合した項目は記録に載せないが、中身は実際に運ばれている。
-    /// 今回の完了では付け替えを当てる——当てないと、運んだ `x.txt` のタグがもう無い `S\a\x.txt` の
-    /// キーに残る。記録（Undo に積んだ `Opaque`）には残さない。Undo 向きの結合も同じ。
+    /// #2527 (self-review medium): The item that merged is not put in the record, but its
+    /// contents were actually carried. The re-keying is applied on this completion — otherwise the
+    /// tags of the carried `x.txt` would stay on the key of `S\a\x.txt`, which no longer exists.
+    /// It is not kept in the record (the `Opaque` pushed to the Undo). The same holds for a merge
+    /// in the Undo direction.
     #[test]
     fn move_merged_item_tags_follow_the_moved_content() {
         let (entry, changes) = move_dir_entry_with_tags();
@@ -15066,14 +16253,15 @@ mod tests {
         );
     }
 
-    /// #2527: 結合した項目と普通に運べた項目が混ざっても、当てるのは両方のぶん（運べた項目は記録
-    /// 経由、結合した項目は記録の外から）。区切りが整合しなければ結合した項目のぶんは当てない。
+    /// #2527: Even when a merged item and a normally carried item are mixed, what is applied
+    /// covers both (the carried item via the record, the merged item from outside the record). If
+    /// the spans are not consistent, the part for the merged item is not applied.
     #[test]
     fn move_merged_item_tags_are_applied_alongside_done_items() {
         let (mut entry, changes) = move_dir_entry_with_tags();
         let b = moved_keys("C:\\S\\b", "C:\\D\\b");
         let OperationRecord::Move { items, .. } = &mut entry.record else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         items.push((PathBuf::from("C:\\S\\b"), PathBuf::from("C:\\D\\b")));
         entry.tag_changes.push(b.clone());
@@ -15095,9 +16283,11 @@ mod tests {
         assert!(history_applied_tag_changes(&entry, false, true, Some(&info)).is_empty());
     }
 
-    /// #2527（セルフレビュー medium）: 降りた Redo は子ごとに権限を調整し、調整前の控えを子の出所
-    /// キーで実績に積む。展開した記録へ写さないと、次の `Z` で子の権限が戻らない。降りたフォルダー
-    /// 自身の控え（記録側）と、展開しなかった子の控えは載せない。
+    /// #2527 (self-review medium): A Redo that descended adjusts the permissions per child and
+    /// puts the notes from before the adjustment in the results under the source key of the child.
+    /// If they are not carried over to the expanded record, the permissions of the children are
+    /// not restored by the next `Z`. The note of the folder that was descended into (on the record
+    /// side) and the notes of the children that were not expanded are not carried over.
     #[test]
     fn move_redo_descended_carries_the_children_acl_snapshots() {
         let snapshot = |p: PathBuf| crate::domain::acl::AclSnapshot {
@@ -15107,7 +16297,7 @@ mod tests {
         };
         let mut entry = move_dir_entry();
         let OperationRecord::Move { acl_snapshots, .. } = &mut entry.record else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         acl_snapshots.push(snapshot(move_dir_src()));
         let mut info = move_redo_descended_info(&["x.txt"]);
@@ -15118,17 +16308,17 @@ mod tests {
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
         let OperationRecord::Move { acl_snapshots, .. } = &s.undo_stack[0].record else {
-            panic!("Move が返るべき");
+            panic!("a Move should be returned");
         };
         let paths: Vec<&PathBuf> = acl_snapshots.iter().map(|s| &s.path).collect();
         assert_eq!(paths, vec![&move_dir_src().join("x.txt")]);
     }
 
-    // ─── #2366 リネームの Undo / Redo が FS へ運ぶ意図 ──────────────────────
+    // ─── #2366 The intent that the Undo / Redo of a rename passes to the FS ──
 
-    /// `perform_undo` / `perform_redo` で `record` を走らせ、FS の `rename_batch` が受け取った
-    /// 意図を返す。単独リネームも `RenameJob` が `rename_batch` 1 件として走らせるので同じ
-    /// 観測点で見える。
+    /// Runs `record` through `perform_undo` / `perform_redo` and returns the intent that the file
+    /// system's `rename_batch` received. A single rename is also run by `RenameJob` as one
+    /// `rename_batch` item, so it is visible at the same observation point.
     fn intents_after(
         record: impl FnOnce(Arc<MockFileSystem>) -> OperationRecord,
         redo: bool,
@@ -15138,7 +16328,8 @@ mod tests {
         state.services.job_manager = Some(JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        // 投入前判定（`targets_present`）が対象の実在を見るので、記録に出てくるパスは置いておく。
+        // The pre-submission check (`targets_present`) looks at whether the target exists, so the
+        // paths that appear in the record are put in place.
         let fs = Arc::new(
             MockFileSystem::new(vec![
                 "C:\\d\\dot.",
@@ -15160,13 +16351,15 @@ mod tests {
         }
         crate::tests::wait::until(
             || !fs.rename_batch_intents().is_empty(),
-            "リネームの Undo / Redo ジョブ",
+            "the rename job from the Undo / Redo",
         );
         fs.rename_batch_intents()
     }
 
-    /// #2366: Undo の戻しは `RestoreName`（改名前に実在した名前。異常名でも弾かない）、
-    /// Redo は `NewName`。`submit_reverse` に `NewName` を渡すと戻し先の検証で毎回失敗する。
+    /// #2366: The revert of an Undo uses `RestoreName` (a name that really existed before the
+    /// rename; it is not rejected even if it is an abnormal name), and a Redo uses `NewName`.
+    /// Passing `NewName` to `submit_reverse` fails the validation of the restore destination every
+    /// time.
     #[test]
     fn single_rename_undo_restores_and_redo_creates() {
         use crate::domain::file_system::RenameIntent;
@@ -15184,7 +16377,7 @@ mod tests {
         assert_eq!(intents_after(record, true), vec![RenameIntent::NewName]);
     }
 
-    /// #2366: 一括リネームも同じ（Undo は `RestoreName`、Redo は `NewName`）。
+    /// #2366: Batch rename is the same (Undo uses `RestoreName`, Redo uses `NewName`).
     #[test]
     fn batch_rename_undo_restores_and_redo_creates() {
         use crate::domain::file_system::RenameIntent;
@@ -15196,11 +16389,12 @@ mod tests {
         assert_eq!(intents_after(record, true), vec![RenameIntent::NewName]);
     }
 
-    // ─── #703 perform_undo/perform_redo の in-flight ガード統合テスト ─────────────
+    // ─── #703 Integration tests of the in-flight guard of perform_undo/perform_redo ──
 
-    /// `perform_undo`/`perform_redo` を叩くための最小 `WindowState` を組む。
-    /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。一時ファイルは
-    /// config ストアの実体がテスト中に生存する必要があるため呼び出し側で保持する。
+    /// Builds the minimal `WindowState` for calling `perform_undo`/`perform_redo`.
+    /// A heavyweight constructor that follows the `TestSetup` of the `command_handler` tests. The
+    /// temporary files are held by the caller because the real config store must stay alive for
+    /// the duration of the test.
     pub(super) fn make_window_state() -> (WindowState, TempConfig) {
         use crate::domain::config::AppConfig;
         use crate::tests::mocks::{CapturingFileOperationNotifier, MockFactory};
@@ -15247,20 +16441,22 @@ mod tests {
 
     #[test]
     fn perform_undo_is_noop_while_history_job_in_flight() {
-        // in-flight な Undo ジョブがある間は、実行可能（Ready）なレコードが先頭にあっても
-        // `perform_undo` はガードで即 return し、スタック/pending を一切変更しない（#561/#703）。
-        // ガードの early-return を除去すると classify が Ready を返して undo_stack.pop() が走り、
-        // 下の `undo_stack` 長の assert が失敗する（退行検出）。
+        // While an in-flight Undo job exists, even if an executable (Ready) record is at the top,
+        // `perform_undo` returns immediately at the guard and changes neither the stacks nor
+        // pending (#561/#703). If the early return of the guard is removed, classify returns Ready
+        // and undo_stack.pop() runs, so the assert on the `undo_stack` length below fails
+        // (regression detection).
         let (mut state, _cfg) = make_window_state();
         let window = HWND(std::ptr::null_mut());
 
-        // Ready 判定になるレコード（ローカル FS＋new_path 存在の Rename）を先頭へ。
+        // Put a record that is judged Ready (a Rename on a local file system with new_path
+        // present) at the top.
         state
             .ui
             .undo
             .undo_stack
             .push(rename_rec(local_with(vec!["C:\\new.txt"])).into());
-        // in-flight な Undo ジョブを pending に登録（ガードのトリガ）。
+        // Register an in-flight Undo job in pending (the trigger of the guard).
         state.ui.undo.pending.insert(
             JobId::from_raw(700),
             JobHistoryContext::Undo(opaque().into()),
@@ -15271,29 +16467,31 @@ mod tests {
         assert_eq!(
             state.ui.undo.undo_stack.len(),
             1,
-            "ガードで no-op のため undo_stack は pop されない"
+            "the guard makes it a no-op, so undo_stack is not popped"
         );
         assert_eq!(
             state.ui.undo.pending.len(),
             1,
-            "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
+            "no new job is submitted and pending stays at the one in-flight job"
         );
     }
 
     #[test]
     fn perform_redo_is_noop_while_history_job_in_flight() {
-        // perform_undo と対称。in-flight な履歴ジョブがある間は `perform_redo` もガードで即 return し、
-        // redo_stack/pending を変更しない（#561/#703）。ガード除去で redo_stack.pop() が走り失敗する。
+        // Symmetric with perform_undo. While an in-flight history job exists, `perform_redo` also
+        // returns immediately at the guard and changes neither redo_stack nor pending
+        // (#561/#703). Removing the guard makes redo_stack.pop() run and the test fail.
         let (mut state, _cfg) = make_window_state();
         let window = HWND(std::ptr::null_mut());
 
-        // Ready 判定になるレコード（Redo は old_path を参照するため old_path 存在の Rename）。
+        // A record that is judged Ready (Redo refers to old_path, so a Rename with old_path
+        // present).
         state
             .ui
             .undo
             .redo_stack
             .push(rename_rec(local_with(vec!["C:\\old.txt"])).into());
-        // in-flight な Redo ジョブを pending に登録（ガードのトリガ）。
+        // Register an in-flight Redo job in pending (the trigger of the guard).
         state.ui.undo.pending.insert(
             JobId::from_raw(701),
             JobHistoryContext::Redo(opaque().into()),
@@ -15304,19 +16502,20 @@ mod tests {
         assert_eq!(
             state.ui.undo.redo_stack.len(),
             1,
-            "ガードで no-op のため redo_stack は pop されない"
+            "the guard makes it a no-op, so redo_stack is not popped"
         );
         assert_eq!(
             state.ui.undo.pending.len(),
             1,
-            "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
+            "no new job is submitted and pending stays at the one in-flight job"
         );
     }
 
-    /// #1427: 複製の Undo は生成物を**全件**ごみ箱へ送る。
+    /// #1427: The Undo of a duplicate sends **every** created item to the Recycle Bin.
     ///
-    /// 1 件目だけ／最後の 1 件だけを消す形へ変えるとここが赤になる。単一複製の頃は `Create` の
-    /// Undo が 1 件を消していたので、件数を数えていない実装でも緑になってしまう。
+    /// Changing it to delete only the first item, or only the last one, turns this red. In the
+    /// days of a single duplicate, the Undo of `Create` deleted one item, so an implementation
+    /// that does not count the items would still be green.
     #[test]
     fn undo_of_a_duplicate_deletes_every_created_item() {
         let (mut state, _cfg) = make_window_state();
@@ -15354,7 +16553,7 @@ mod tests {
                     )
                 })
             },
-            "複製の Undo による削除ジョブ",
+            "the delete job from the Undo of a duplicate",
         );
         let deleted = fs
             .get_calls()
@@ -15363,15 +16562,15 @@ mod tests {
                 crate::tests::mocks::file_system_mock::CallLog::DeleteItems(paths) => Some(paths),
                 _ => None,
             })
-            .expect("削除ジョブが投入されるべき");
+            .expect("a delete job should be submitted");
         assert_eq!(
             deleted,
             created.iter().map(PathBuf::from).collect::<Vec<_>>(),
-            "生成物を全件ごみ箱へ送ること"
+            "send every created item to the Recycle Bin"
         );
     }
 
-    // ─── 属性/タイムスタンプ一括変更（#939）───────────────────────────────
+    // ─── Batch change of attributes / timestamps (#939) ──────────────────────
 
     fn attr_item(path: &str, old: u32, new: u32) -> AttrChangeItem {
         AttrChangeItem {
@@ -15381,27 +16580,30 @@ mod tests {
         }
     }
 
-    /// Undo/Redo は `old ^ new`（変えたビット）を mask にしてジョブを組む（#1464）。
-    /// mask の外（例: 外部で後から付いた暗号化 E）を古い記録の値で上書きしないため。
+    /// Undo/Redo builds the job with `old ^ new` (the bits that were changed) as the mask (#1464).
+    /// This is so that bits outside the mask (for example the encryption bit E that was set
+    /// externally later) are not overwritten with the value of the old record.
     #[test]
     fn attr_undo_redo_entries_carry_changed_bits_as_mask() {
         const H: u32 = 0x2;
         const E: u32 = 0x4000;
-        // 隠しを付けた操作（旧: 0 → 新: H）。
+        // An operation that set hidden (old: 0 → new: H).
         let it = attr_item("C:\\a.txt", 0, H);
         assert_eq!(it.undo_entry(), (PathBuf::from("C:\\a.txt"), 0, H));
         assert_eq!(it.redo_entry(), (PathBuf::from("C:\\a.txt"), H, H));
-        // E は触っていないので mask に入らない。
+        // E was not touched, so it is not in the mask.
         assert_eq!(it.undo_entry().2 & E, 0);
         assert_eq!(it.redo_entry().2 & E, 0);
     }
 
-    /// 属性は対象が空でなければ可逆。タイムスタンプ側（#1621）と**揃えない**のは意図的。
+    /// Attributes are reversible as long as the target is not empty. Not **aligning** this with
+    /// the timestamp side (#1621) is intentional.
     ///
-    /// 旧属性は必ず実測値（列挙の `dwFileAttributes`）で、`FILE_ATTRIBUTE_NORMAL`（0x80）が
-    /// 立つため 0 にはならない（`local_filesystem::tests::enumerated_attributes_are_never_zero`）。
-    /// そのうえ 0 を書き戻す Undo も「全属性クリア」という実変更で、日時側のような黙った no-op に
-    /// ならない。だから「旧値が空か」を見る判定を足す余地が無い。
+    /// The old attributes are always a measured value (the `dwFileAttributes` of the enumeration),
+    /// and `FILE_ATTRIBUTE_NORMAL` (0x80) is set, so they are never 0
+    /// (`local_filesystem::tests::enumerated_attributes_are_never_zero`). Moreover, an Undo that
+    /// writes back 0 is also a real change, "clear all attributes", and is not a silent no-op like
+    /// on the timestamp side. So there is no room to add a check for "is the old value empty".
     #[test]
     fn set_attributes_undoable_only_when_nonempty() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -15418,7 +16620,7 @@ mod tests {
                 items: vec![attr_item("C:\\a.txt", 0, 0x21)],
             }
             .is_undoable(),
-            "旧属性 0 も「全属性を落とす」実変更なので可逆のまま（日時側と揃えない）"
+            "old attributes of 0 are also a real change that clears all attributes, so it stays reversible (not aligned with the timestamp side)"
         );
 
         let empty = OperationRecord::SetAttributes { fs, items: vec![] };
@@ -15445,11 +16647,14 @@ mod tests {
         }
     }
 
-    /// #1621: 可逆条件は「対象が空でない」だけでは足りず、**変更した種別の旧値がある**こと。
+    /// #1621: The reversibility condition is not just "the target is not empty"; it also requires
+    /// that **the old value of the kind that was changed exists**.
     ///
-    /// 旧値の無い項目を可逆と見なすと、Undo は `update_timestamps(None, None, None)` ＝成功扱いの
-    /// no-op になり、失敗もエラーも出ないまま履歴だけが 1 段進む（利用者には「取り消した」と見える）。
-    /// 変更しなかった種別の旧値は要らない（ジョブが据え置くだけで戻すものが無い）。
+    /// If an item without an old value were regarded as reversible, the Undo would be
+    /// `update_timestamps(None, None, None)`, i.e. a no-op that counts as a success, and only the
+    /// history would advance one step without any failure or error (to the user it looks like
+    /// "undone"). The old value of a kind that was not changed is not needed (the job just leaves
+    /// it as is and there is nothing to restore).
     #[test]
     fn update_timestamps_undoable_only_when_changed_kinds_have_old_values() {
         let changed_modified = FileTimestamps {
@@ -15467,7 +16672,7 @@ mod tests {
                 changed_modified,
             )])
             .is_undoable(),
-            "変更した種別の旧値があれば可逆（未変更の created/accessed が None でも構わない）"
+            "reversible if the old value of the changed kind exists (created/accessed may be None if unchanged)"
         );
 
         assert!(
@@ -15477,16 +16682,21 @@ mod tests {
                 changed_modified,
             )])
             .is_undoable(),
-            "旧値が無ければ不可（GD が modifiedTime を返さない項目の形）"
+            "not reversible without an old value (the shape of an item for which GD does not return modifiedTime)"
         );
 
-        assert!(!ts_record(vec![]).is_undoable(), "対象が空なら不可（#939）");
+        assert!(
+            !ts_record(vec![]).is_undoable(),
+            "not reversible when the target is empty (#939)"
+        );
     }
 
-    /// #1621: 判定は 3 種それぞれに効く。1 種でも旧値が欠ければ可逆と見なさない。
+    /// #1621: The check applies to each of the 3 kinds. If the old value is missing for even one
+    /// kind, it is not regarded as reversible.
     ///
-    /// ローカル FS でも `read_timestamps` は「取得できない種別のみ `None`」を返す契約なので、
-    /// 作成/アクセス日時だけが欠ける形は起こりうる。
+    /// Even on a local file system, `read_timestamps` has the contract of returning `None` only
+    /// for "the kinds that cannot be obtained", so a shape where only the creation/access time is
+    /// missing can occur.
     #[test]
     fn update_timestamps_old_value_is_required_for_each_kind() {
         let new = FileTimestamps {
@@ -15501,7 +16711,10 @@ mod tests {
         };
         let rec = |old| ts_record(vec![ts_item("C:\\a.txt", old, new)]);
 
-        assert!(rec(full_old).is_undoable(), "3 種とも旧値があれば可逆");
+        assert!(
+            rec(full_old).is_undoable(),
+            "reversible if all 3 kinds have old values"
+        );
 
         for (kind, old) in [
             (
@@ -15528,15 +16741,17 @@ mod tests {
         ] {
             assert!(
                 !rec(old).is_undoable(),
-                "{kind} の旧値が欠けたら可逆と見なしてはならない"
+                "must not be regarded as reversible when the old value of {kind} is missing"
             );
         }
     }
 
-    /// #1621: 1 件でも旧値が欠けたら**操作ごと**不可。
+    /// #1621: If the old value is missing for even one item, **the whole operation** is not
+    /// reversible.
     ///
-    /// 欠けた項目だけ落として残りを戻すと、黙って一部を残す点で no-op と同じ不誠実になる。
-    /// 記録自体は残るので厳密逆順は保たれ、`Z` は「取り消せません」と返す。
+    /// Dropping only the item with the missing value and reverting the rest would be as
+    /// dishonest as a no-op, in that it silently leaves part of it behind. The record itself
+    /// remains, so the strict reverse order is kept, and `Z` answers "Cannot undo".
     #[test]
     fn update_timestamps_not_undoable_when_any_item_lacks_its_old_value() {
         let new = FileTimestamps {
@@ -15554,7 +16769,7 @@ mod tests {
                 ts_item("C:\\b.txt", with_old, new),
             ])
             .is_undoable(),
-            "全項目に旧値があれば可逆"
+            "reversible if every item has an old value"
         );
 
         assert!(
@@ -15563,7 +16778,7 @@ mod tests {
                 ts_item("C:\\b.txt", FileTimestamps::default(), new),
             ])
             .is_undoable(),
-            "2 件中 1 件でも旧値が欠けたら操作ごと不可"
+            "not reversible as a whole if even 1 of the 2 items lacks an old value"
         );
     }
 
@@ -15576,13 +16791,13 @@ mod tests {
         };
         let expected = vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")];
         for dir in [HistoryDirection::Undo, HistoryDirection::Redo] {
-            let (_, paths) = target_paths(&rec, dir).expect("bulk change は対象パスを返す");
+            let (_, paths) = target_paths(&rec, dir).expect("a bulk change returns target paths");
             assert_eq!(paths, expected);
         }
     }
 
-    /// 失敗・キャンセルで終わった一括変更の実績。ジョブは適用できたパスを載せ、`clean` を偽で返す
-    /// （`write_applied_subset`）。
+    /// The results of a bulk change that ended in failure or cancellation. The job carries the
+    /// paths that could be applied and returns `clean` as false (`write_applied_subset`).
     fn failed_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             clean: false,
@@ -15590,7 +16805,8 @@ mod tests {
         }
     }
 
-    /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
+    /// The results when every item could be applied (`TransferUndoInfo`). A bulk change carries
+    /// them as `(path, path)` pairs.
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -15627,7 +16843,7 @@ mod tests {
         };
         let mut s = UndoState::default();
 
-        // Forward 成功 → undo_stack へ昇格（Opaque ではなく実レコード）。
+        // A successful Forward → promoted to undo_stack (a real record, not an Opaque).
         let fwd = JobId::from_raw(940);
         s.pending
             .insert(fwd, JobHistoryContext::ForwardBulkChange(rec));
@@ -15638,7 +16854,7 @@ mod tests {
             Some(OperationRecord::SetAttributes { .. })
         ));
 
-        // Undo 成功 → redo_stack へ移動。
+        // A successful Undo → moves to redo_stack.
         let undo_id = JobId::from_raw(941);
         let popped = s.undo_stack.pop().unwrap();
         s.pending.insert(undo_id, JobHistoryContext::Undo(popped));
@@ -15646,7 +16862,7 @@ mod tests {
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1);
 
-        // Redo 成功 → undo_stack へ戻る。
+        // A successful Redo → goes back to undo_stack.
         let redo_id = JobId::from_raw(942);
         let popped = s.redo_stack.pop().unwrap();
         s.pending.insert(redo_id, JobHistoryContext::Redo(popped));
@@ -15657,9 +16873,11 @@ mod tests {
 
     #[test]
     fn bulk_change_records_only_applied_subset_on_partial_failure() {
-        // 3 件投入し 2 件だけ適用できて失敗したケース。**失敗でも**適用済み 2 件だけを記録する。
-        // 記録しないと部分変更が履歴に残らず次の Undo が 1 つ前の操作を取り消し、全件記録すると
-        // 適用されなかった項目まで Redo で変更してしまう（#939）。
+        // The case where 3 items were submitted and only 2 could be applied before it failed.
+        // **Even on failure**, only the 2 applied items are recorded. If nothing were recorded,
+        // the partial change would not remain in the history and the next Undo would undo the
+        // operation before it, and if all 3 were recorded, a Redo would also change the item that
+        // was never applied (#939).
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let rec = OperationRecord::SetAttributes {
             fs,
@@ -15681,14 +16899,18 @@ mod tests {
             Vec::new(),
         );
 
-        assert_eq!(s.undo_stack.len(), 1, "失敗でも適用済み分は記録する");
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "record the applied items even on failure"
+        );
         match s.undo_stack.last().map(|e| &e.record) {
             Some(OperationRecord::SetAttributes { items, .. }) => {
                 let paths: Vec<&PathBuf> = items.iter().map(|i| &i.path).collect();
                 assert_eq!(
                     paths,
                     vec![&PathBuf::from("C:\\a.txt"), &PathBuf::from("C:\\b.txt")],
-                    "適用できた 2 件だけに絞られる"
+                    "narrowed to the 2 items that could be applied"
                 );
             }
             other => panic!("unexpected record: {}", other.is_some()),
@@ -15697,7 +16919,8 @@ mod tests {
 
     #[test]
     fn bulk_change_records_nothing_when_no_item_applied() {
-        // 1 件も適用できていなければ実変更が無いので記録しない（古い Undo を塞がない）。
+        // If no item could be applied there is no real change, so nothing is recorded (an older
+        // Undo is not blocked).
         let rec = ts_record(vec![ts_item(
             "C:\\a.txt",
             FileTimestamps {
@@ -15722,14 +16945,15 @@ mod tests {
 
     #[test]
     fn bulk_change_cancelled_keeps_applied_subset_undoable() {
-        // 途中キャンセル（成功扱いでない完了）でも適用済み分は取り消せる（#939）。
+        // Even when canceled partway (a completion that does not count as a success), the applied
+        // items can be undone (#939).
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let rec = OperationRecord::SetAttributes {
             fs,
             items: vec![attr_item("C:\\a.txt", 0, 1), attr_item("C:\\b.txt", 0, 1)],
         };
         let mut s = UndoState::default();
-        // 既存の redo 系列は新たな前向き変更で無効化される。
+        // The existing Redo series is invalidated by the new forward change.
         s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(952);
         s.pending
@@ -15739,10 +16963,14 @@ mod tests {
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
-        assert!(s.redo_stack.is_empty(), "実変更があったので redo は無効化");
+        assert!(
+            s.redo_stack.is_empty(),
+            "there was a real change, so the Redo stack is invalidated"
+        );
     }
 
-    /// 一括変更の記録が持つ項目のパス（`SetAttributes` / `UpdateTimestamps`）。
+    /// The paths of the items held by a bulk change record (`SetAttributes` /
+    /// `UpdateTimestamps`).
     fn bulk_change_paths(record: &OperationRecord) -> Vec<PathBuf> {
         match record {
             OperationRecord::SetAttributes { items, .. } => {
@@ -15752,11 +16980,11 @@ mod tests {
                 items.iter().map(|i| i.path.clone()).collect()
             }
             OperationRecord::RotateImages { items, .. } => items.clone(),
-            _ => panic!("一括変更の記録ではない"),
+            _ => panic!("not a bulk change record"),
         }
     }
 
-    /// a / b / c の 3 件を持つ属性・タイムスタンプの一括変更記録。
+    /// Bulk change records of attributes, timestamps and rotation with the three items a / b / c.
     fn bulk_change_records_abc() -> Vec<OperationRecord> {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let paths = ["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"];
@@ -15774,7 +17002,8 @@ mod tests {
                 items: paths.iter().map(|p| attr_item(p, 0, 1)).collect(),
             },
             ts_record(paths.iter().map(|p| ts_item(p, old, new)).collect()),
-            // 画像の回転（#2016）も同じ「適用できたパスの (p, p)」で分ける。
+            // The rotation of images (#2016) is split by the same "(p, p) of the paths that could
+            // be applied".
             OperationRecord::RotateImages {
                 fs: Arc::new(MockFileSystem::new(vec![])),
                 items: paths.iter().map(PathBuf::from).collect(),
@@ -15783,8 +17012,10 @@ mod tests {
         ]
     }
 
-    /// 画像の回転（#2016）の前向き: 回せた分だけに絞り、向きはそのまま持つ。1 件も回せなければ
-    /// 積まない。落ちる条件: 無劣化で回せず触らなかった項目まで Undo で逆へ回す／向きを落とす。
+    /// The forward record of the rotation of images (#2016): narrowed to the items that could be
+    /// rotated, and the direction is kept as it is. Nothing is pushed if no item could be rotated.
+    /// Fails when: the Undo rotates back even items that could not be rotated losslessly and were
+    /// left untouched, or the direction is dropped.
     #[test]
     fn rotate_images_records_only_rotated_items_with_the_turn() {
         use crate::application::image_rotate::QuarterTurn;
@@ -15803,7 +17034,7 @@ mod tests {
                 assert_eq!(items, &vec![PathBuf::from("C:\\b.jpg")]);
                 assert_eq!(*turn, QuarterTurn::CounterClockwise);
             }
-            _ => panic!("回転の記録が積まれていない"),
+            _ => panic!("no rotation record was pushed"),
         }
         assert!(s.undo_stack[0].is_undoable());
 
@@ -15812,12 +17043,17 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
         s.apply_completion(id, true, Some(applied_info(&[])), Vec::new());
-        assert!(s.undo_stack.is_empty(), "1 件も回せなければ積まない");
+        assert!(
+            s.undo_stack.is_empty(),
+            "do not push if no item could be rotated"
+        );
     }
 
-    /// 回転の Undo / Redo は**成功で返っても**実績で分ける（セルフレビュー M1）。外部で向きの
-    /// タグや形式が変わって回らなかった項目は失敗に数えられず、全体を移すと回っていない項目が
-    /// 向こうの記録に載る。落ちる条件: 成功のときに `Whole` を返す。
+    /// The Undo / Redo of a rotation splits by the results **even when it returns success**
+    /// (self-review M1). An item that did not rotate because its orientation tag or format was
+    /// changed externally is not counted as a failure, and moving the whole record would put the
+    /// item that was not rotated in the record on the other side. Fails when: it returns `Whole`
+    /// on success.
     #[test]
     fn rotate_images_undo_redo_splits_even_on_success() {
         use crate::application::image_rotate::QuarterTurn;
@@ -15831,7 +17067,7 @@ mod tests {
             let HistoryOutcome::Partial { done, rest } =
                 split_history_outcome(&entry, undo, true, Some(&info))
             else {
-                panic!("成功でも実績で分ける（undo = {undo}）");
+                panic!("split by the results even on success (undo = {undo})");
             };
             assert_eq!(
                 bulk_change_paths(&done.record),
@@ -15849,7 +17085,8 @@ mod tests {
         ));
     }
 
-    /// 書き戻しは実ファイルへの `ReplaceFileW` なので、ローカル FS の記録だけが可逆。
+    /// The write-back is a `ReplaceFileW` onto the real file, so only a record on a local file
+    /// system is reversible.
     #[test]
     fn rotate_images_undoable_only_locally_and_when_nonempty() {
         use crate::application::image_rotate::QuarterTurn;
@@ -15871,8 +17108,9 @@ mod tests {
 
     #[test]
     fn bulk_change_undo_redo_partial_failure_splits_done_and_rest() {
-        // #2675: 一括変更の Undo / Redo が b だけで失敗し a と c が適用できたら、a と c を向こう側、
-        // b を元の側へ分ける。全体を元へ戻すと、動いた a と c がどの記録にも載らない。
+        // #2675: If the Undo / Redo of a bulk change fails only on b and a and c could be applied,
+        // a and c go to the other side and b stays on the original side. Putting the whole record
+        // back on the original side would leave the a and c that moved in no record.
         let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
             for undo in [true, false] {
@@ -15880,17 +17118,17 @@ mod tests {
                 let HistoryOutcome::Partial { done, rest } =
                     split_history_outcome(&entry, undo, false, Some(&info))
                 else {
-                    panic!("部分失敗は分ける（undo = {undo}）");
+                    panic!("a partial failure is split (undo = {undo})");
                 };
                 assert_eq!(
                     bulk_change_paths(&done.record),
                     vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")],
-                    "適用できた a と c が向こう側（undo = {undo}）"
+                    "a and c, which could be applied, go to the other side (undo = {undo})"
                 );
                 assert_eq!(
                     bulk_change_paths(&rest.record),
                     vec![PathBuf::from("C:\\b.txt")],
-                    "失敗した b が元の側（undo = {undo}）"
+                    "b, which failed, stays on the original side (undo = {undo})"
                 );
             }
         }
@@ -15898,7 +17136,8 @@ mod tests {
 
     #[test]
     fn bulk_change_undo_redo_failure_with_none_or_all_done_is_unchanged_or_whole() {
-        // 0 件は従来どおり記録全体を元へ（`Unchanged`）、全件は全体を向こうへ（`Whole`）。
+        // With 0 items the whole record stays on the original side (`Unchanged`), as before, and
+        // with every item the whole record goes to the other side (`Whole`).
         let none = failed_info(&[]);
         let all = failed_info(&["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
@@ -15909,14 +17148,14 @@ mod tests {
                         split_history_outcome(&entry, undo, false, Some(&none)),
                         HistoryOutcome::Unchanged
                     ),
-                    "0 件は Unchanged（undo = {undo}）"
+                    "0 items is Unchanged (undo = {undo})"
                 );
                 assert!(
                     matches!(
                         split_history_outcome(&entry, undo, false, Some(&all)),
                         HistoryOutcome::Whole
                     ),
-                    "全件は Whole（undo = {undo}）"
+                    "every item is Whole (undo = {undo})"
                 );
             }
         }
@@ -15924,13 +17163,14 @@ mod tests {
 
     #[test]
     fn bulk_change_partial_undo_redo_moves_done_across_stacks() {
-        // #2675: Redo が一部だけ通ったら、やり直せた分が Undo スタックへ積まれ、次の `Z` が
-        // 1 つ前の操作でなくそれを取り消す。Undo の一部成功も対称に、戻せた分が Redo へ。
+        // #2675: If a Redo succeeds only in part, the items that were redone are pushed to the
+        // Undo stack, and the next `Z` undoes them instead of the operation before. A partial
+        // success of an Undo is symmetric: the items that were reverted go to the Redo.
         let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
-            // Redo の部分成功。
+            // A partial success of the Redo.
             let mut s = UndoState::default();
-            s.undo_stack.push(opaque().into()); // 一括変更より前の操作。
+            s.undo_stack.push(opaque().into()); // An operation before the bulk change.
             let id = JobId::from_raw(2675);
             s.pending.insert(
                 id,
@@ -15940,7 +17180,7 @@ mod tests {
             assert_eq!(
                 s.undo_stack.len(),
                 2,
-                "やり直せた分が Undo スタックの先頭へ"
+                "the items that were redone go to the top of the Undo stack"
             );
             assert_eq!(
                 bulk_change_paths(&s.undo_stack[1].record),
@@ -15952,13 +17192,17 @@ mod tests {
                 vec![PathBuf::from("C:\\b.txt")]
             );
 
-            // Undo の部分成功。
+            // A partial success of the Undo.
             let mut s = UndoState::default();
             let id = JobId::from_raw(2676);
             s.pending
                 .insert(id, JobHistoryContext::Undo(HistoryEntry::from(record)));
             s.apply_completion(id, false, Some(info.clone()), Vec::new());
-            assert_eq!(s.redo_stack.len(), 1, "戻せた分が Redo スタックへ");
+            assert_eq!(
+                s.redo_stack.len(),
+                1,
+                "the items that were reverted go to the Redo stack"
+            );
             assert_eq!(
                 bulk_change_paths(&s.redo_stack[0].record),
                 vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
@@ -15966,7 +17210,7 @@ mod tests {
             assert_eq!(
                 s.undo_stack.len(),
                 1,
-                "戻せなかった分が Undo スタックに残る"
+                "the items that could not be reverted stay on the Undo stack"
             );
             assert_eq!(
                 bulk_change_paths(&s.undo_stack[0].record),
@@ -15975,7 +17219,7 @@ mod tests {
         }
     }
 
-    // ─── #1079 新規ファイル作成（完了時にレコード確定） ──────────────────────
+    // ─── #1079 New file creation (the record is finalized on completion) ─────
 
     fn pending_create(fs: Arc<dyn FileSystem>) -> PendingCreateFile {
         PendingCreateFile {
@@ -15985,7 +17229,7 @@ mod tests {
         }
     }
 
-    /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
+    /// The results `(parent directory, real path of the created item)` that the job carried.
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
@@ -16010,8 +17254,9 @@ mod tests {
         }
     }
 
-    /// 一意名の解決がワーカースレッドへ移っても、Undo は生成物を特定できること（#541 の要件）。
-    /// 特定するのは合成パスではなく **FS が返した実パス**。
+    /// Even after the resolution of a unique name has moved to the worker thread, the Undo must be
+    /// able to identify the created item (a requirement of #541). What identifies it is not a
+    /// composed path but **the real path that the file system returned**.
     #[test]
     fn create_file_record_uses_path_reported_by_job() {
         let rec = build_create_file_record(
@@ -16026,18 +17271,25 @@ mod tests {
                 ..
             } => {
                 assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
-                assert_eq!(name, "New File (2)", "Redo 用の名前は実パス由来");
+                assert_eq!(
+                    name, "New File (2)",
+                    "the name for Redo comes from the real path"
+                );
                 assert!(
                     matches!(kind, CreateKind::File { parent } if parent == &PathBuf::from("C:\\dir"))
                 );
             }
-            _ => panic!("Create が返るべき"),
+            _ => panic!("a Create should be returned"),
         }
-        assert!(rec.is_undoable(), "ローカル FS の生成は取り消せるべき");
+        assert!(
+            rec.is_undoable(),
+            "a creation on a local file system should be undoable"
+        );
     }
 
-    /// id 系クラウド（Box/GD）では実パスが id になる。`dir.join(name)` で合成していた旧実装は
-    /// `box://0\New File` という無効パスを記録していた（#774 / #1079）。
+    /// On ID-based clouds (Box/GD) the real path is an ID. The old implementation, which composed
+    /// the path with `dir.join(name)`, recorded the invalid path `box://0\New File` (#774 /
+    /// #1079).
     #[test]
     fn create_file_record_keeps_id_based_path_intact() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -16073,12 +17325,13 @@ mod tests {
             OperationRecord::Create { created, .. } => {
                 assert_eq!(created, &PathBuf::from("box://12345"));
             }
-            _ => panic!("Create が返るべき"),
+            _ => panic!("a Create should be returned"),
         }
     }
 
-    /// 実績が取れなければ生成物を特定できないので `Opaque` にとどめる。**記録は落とさない**
-    /// ——落とすと履歴に穴が空き、次の `Z` が 1 つ前の操作を取り消す。
+    /// If the results cannot be obtained, the created item cannot be identified, so it stays an
+    /// `Opaque`. **The record is not dropped** — dropping it would leave a hole in the history and
+    /// the next `Z` would undo the operation before it.
     #[test]
     fn create_file_without_outcome_records_opaque() {
         let rec = build_create_file_record(pending_create(local_fs()), None);
@@ -16110,14 +17363,18 @@ mod tests {
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
-        assert!(s.redo_stack.is_empty(), "前向き操作で redo 系列は無効化");
+        assert!(
+            s.redo_stack.is_empty(),
+            "a forward operation invalidates the Redo series"
+        );
     }
 
-    /// Redo（再作成）で別名になったら、レコードの `created` も追随すること（#1079）。
+    /// When a Redo (recreation) ends up under another name, the `created` of the record must
+    /// follow (#1079).
     ///
-    /// Undo と Redo の間にユーザーが同名ファイルを作っていると、一意名の解決はジョブ側なので
-    /// 生まれるのは `New File (2)`。追随しないと次の `Z` が**ユーザーのファイルの方**を
-    /// ごみ箱へ送る。
+    /// If the user created a same-name file between the Undo and the Redo, the resolution of the
+    /// unique name is on the job side, so what gets created is `New File (2)`. Without following
+    /// it, the next `Z` would send **the user's file** to the Recycle Bin.
     #[test]
     fn create_file_redo_follows_the_newly_resolved_name() {
         let mut s = UndoState::default();
@@ -16132,7 +17389,7 @@ mod tests {
         };
         s.pending.insert(id, JobHistoryContext::Redo(record.into()));
 
-        // 再作成では既存の "New File" を避けて "New File (2)" が生まれた。
+        // The recreation avoided the existing "New File" and produced "New File (2)".
         s.apply_completion(
             id,
             true,
@@ -16145,12 +17402,12 @@ mod tests {
                 assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
                 assert_eq!(name, "New File (2)");
             }
-            _ => panic!("Create が返るべき"),
+            _ => panic!("a Create should be returned"),
         }
     }
 
-    /// 実績を載せない完了で Redo レコードを取り落とさないこと。`Opaque` へ落とすと、まだ
-    /// 生きている Undo 対象が履歴から消える。
+    /// A completion that carries no results must not lose the Redo record. Dropping it to an
+    /// `Opaque` would make an Undo target that is still alive disappear from the history.
     #[test]
     fn create_file_redo_without_outcome_keeps_original_record() {
         let mut s = UndoState::default();
@@ -16176,11 +17433,12 @@ mod tests {
             OperationRecord::Create { created, .. } => {
                 assert_eq!(created, &PathBuf::from("C:\\dir\\New File"));
             }
-            _ => panic!("元の Create が保たれるべき"),
+            _ => panic!("the original Create should be kept"),
         }
     }
 
-    /// 作成に失敗したら生成物は無いので何も積まない（`Z` が存在しないパスを消しにいかない）。
+    /// If the creation fails there is no created item, so nothing is pushed (`Z` does not go to
+    /// delete a path that does not exist).
     #[test]
     fn create_file_failure_records_nothing() {
         let mut s = UndoState::default();
@@ -16196,9 +17454,10 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
-    // ─── 仮想ごみ箱（#1434）───────────────────────────────────────────
+    // ─── Virtual Trash (#1434) ────────────────────────────────────────
 
-    /// 退避の実績を載せた削除の完了通知。`virtual_trashed` は `(元パス, 退避先)`。
+    /// A completion notification of a deletion carrying the results of set-aside.
+    /// `virtual_trashed` is `(original path, set-aside destination)`.
     fn virtual_delete_info(
         virtual_trashed: &[(&str, &str)],
         local: Arc<dyn FileSystem>,
@@ -16243,8 +17502,10 @@ mod tests {
         }
     }
 
-    /// ごみ箱能力の無い FS の削除でも、退避できた分は可逆な記録になり、記録は退避できた分へ
-    /// 絞られる。退避の材料を捨てる（取り消せない）・投入した全件を載せる、で落ちる。
+    /// Even for a deletion on a file system without Recycle Bin capability, the items that could
+    /// be set aside become a reversible record, and the record is narrowed to the items that
+    /// could be set aside. Fails when: the material of the set-aside is discarded (not
+    /// undoable), or every submitted item is carried.
     #[test]
     fn build_delete_record_virtual_items_are_undoable_without_shell() {
         let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -16281,13 +17542,17 @@ mod tests {
                     )]
                 );
             }
-            _ => panic!("退避の材料を持つ Delete になるべき"),
+            _ => panic!("expected a Delete that holds the set-aside material"),
         }
-        assert!(rec.is_undoable(), "ごみ箱能力が無くても退避分は戻せる");
+        assert!(
+            rec.is_undoable(),
+            "the set-aside items can be reverted even without Recycle Bin capability"
+        );
     }
 
-    /// 戻し転送で［スキップ］された項目（成功で返る）は Undo 側に残し、戻せた分だけを Redo 側へ
-    /// 移す。全体を移す（残った項目が取り消せなくなる）で落ちる。
+    /// An item that was [Skip]ped in the return transfer (which returns success) stays on the Undo
+    /// side, and only the items that were reverted move to the Redo side. Fails when: the whole
+    /// record is moved (the remaining items could no longer be undone).
     #[test]
     fn virtual_delete_undo_splits_skipped_items_even_on_success() {
         let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -16312,7 +17577,7 @@ mod tests {
         let HistoryOutcome::Partial { done, rest } =
             split_history_outcome(&entry, true, true, Some(&info))
         else {
-            panic!("戻せた分と残りに分かれるべき");
+            panic!("expected a split into the reverted part and the rest");
         };
         let paths_of = |e: &HistoryEntry| match &e.record {
             OperationRecord::Delete {
@@ -16320,14 +17585,15 @@ mod tests {
                 virtual_trash: Some(v),
                 ..
             } => (paths.clone(), v.items.len()),
-            _ => panic!("Delete のまま"),
+            _ => panic!("expected it to stay a Delete"),
         };
         assert_eq!(paths_of(&done), (vec![PathBuf::from("/r/a.txt")], 1));
         assert_eq!(paths_of(&rest), (vec![PathBuf::from("/r/b.txt")], 1));
     }
 
-    /// 投入前の存在確認は**退避先**で行う（期限切れで掃除された退避単位の記録は破棄する）。
-    /// 元の FS（リモート）で確かめる・確かめない、で落ちる。
+    /// The pre-submission existence check is done at the **set-aside destination** (the record of
+    /// a set-aside unit that was cleaned up after expiring is discarded). Fails when: the check is
+    /// made on the original file system (the remote one), or is not made.
     #[test]
     fn virtual_delete_undo_checks_the_trash_copy_on_the_local_fs() {
         let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -16337,17 +17603,20 @@ mod tests {
             local.clone(),
             &[("/r/a.txt", "C:\\vt\\e\\0\\a.txt")],
         );
-        let (fs, paths) = target_paths(&rec, HistoryDirection::Undo).expect("確かめる対象");
-        assert!(Arc::ptr_eq(fs, &local), "退避先の FS で確かめる");
+        let (fs, paths) = target_paths(&rec, HistoryDirection::Undo).expect("a target to check");
+        assert!(
+            Arc::ptr_eq(fs, &local),
+            "check on the file system of the set-aside destination"
+        );
         assert_eq!(paths, vec![PathBuf::from("C:\\vt\\e\\0\\a.txt")]);
         assert!(
             !targets_present(&rec, HistoryDirection::Undo),
-            "退避先に無ければ不在"
+            "missing if it is not at the set-aside destination"
         );
     }
 
-    /// `Z` は退避先から元の場所へ戻すジョブを投入する。シェルの `restore_items` へ回す・
-    /// 何も投入しない、で落ちる。
+    /// `Z` submits a job that reverts from the set-aside destination to the original location.
+    /// Fails when: it is routed to the shell's `restore_items`, or nothing is submitted.
     #[test]
     fn undo_virtual_delete_dispatches_restore_virtual_trash() {
         let (mut state, _cfg) = make_window_state();
@@ -16375,7 +17644,7 @@ mod tests {
 
         crate::tests::wait::until(
             || remote.get_write_data(Path::new("/r/a.txt")).is_some(),
-            "退避先からの戻し",
+            "the revert from the set-aside destination",
         );
         assert_eq!(
             remote.get_write_data(Path::new("/r/a.txt")).as_deref(),
@@ -16386,12 +17655,13 @@ mod tests {
                 c,
                 crate::tests::mocks::file_system_mock::CallLog::RestoreItems(_)
             )),
-            "シェルの復元へは回さない"
+            "it is not routed to the shell's restore"
         );
     }
 
-    /// 別名に着地した戻し（［両方残す］）は、やり直しの対象を**着地したパス**へ付け替えて
-    /// Redo 側へ移す。元パス（利用者が残した既存物）のまま移す、で落ちる。
+    /// A revert that landed under another name ([Keep both]) re-points the target of the Redo to
+    /// **the path where it landed** and moves it to the Redo side. Fails when: it is moved with
+    /// the original path (the existing entity the user left).
     #[test]
     fn virtual_delete_undo_relands_the_redo_target_on_a_renamed_restore() {
         let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -16411,14 +17681,14 @@ mod tests {
         let HistoryOutcome::Rewritten { done } =
             split_history_outcome(&entry, true, true, Some(&info))
         else {
-            panic!("付け替えた記録で Redo 側へ移るべき");
+            panic!("expected it to move to the Redo side with the re-pointed record");
         };
         match &done.record {
             OperationRecord::Delete { paths, names, .. } => {
                 assert_eq!(paths, &vec![PathBuf::from("/r/a~1.txt")]);
                 assert_eq!(names, &vec!["a~1.txt".to_string()]);
             }
-            _ => panic!("Delete のまま"),
+            _ => panic!("expected it to stay a Delete"),
         }
     }
 }

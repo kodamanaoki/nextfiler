@@ -1,32 +1,37 @@
-//! フォルダー構造のコピー（#1365）の、対象の決め方とクリップボードへ載せる文字列。
+//! How the targets of copying a folder structure (#1365) are chosen, and the string that goes onto
+//! the clipboard.
 //!
-//! 配下のフォルダーだけを相対パスの複数行テキストにして載せる。別の場所の［新規フォルダー
-//! 作成］へ貼り付けると、改行は ` | ` に畳まれ `\` は階層として一括作成される（フォルダー構成の
-//! テンプレート複製）。走査は `CopyDirTreeJob`（バックグラウンド）が行い、ここは状態を持たない
-//! 純粋な部分——「何を起点にするか」「行をどう連結するか」——だけを持つ。
+//! Only the folders underneath are put on the clipboard, as multi-line text of relative paths.
+//! Pasting it into "New Folder" somewhere else folds the line breaks into ` | ` and creates each
+//! `\` as a hierarchy in one batch (duplicating a folder layout as a template). The scan is done by
+//! `CopyDirTreeJob` (in the background); this file holds only the stateless, pure parts — "what is
+//! the origin" and "how are the lines joined".
 
 use crate::domain::file_system::{FileItem, FileType};
 
-/// 対象が無い（選択にファイルしか無い、または起点にできる場所が無い）。
+/// There is no target (the selection holds only files, or there is no place that can be the
+/// origin).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NoTarget;
 
-/// 一覧フォーカスでの起点の決まり方。
+/// How the origin is determined when the list has focus.
 #[derive(Debug)]
 pub(crate) enum DirTreeTargets {
-    /// 選んだフォルダー（出力の各行は選んだフォルダー名から始まる）。
+    /// The selected folders (each output line starts with the selected folder's name).
     Folders(Vec<FileItem>),
-    /// 選択が無いので、カレントの配下全体（カレント自身は出さず、行は子フォルダー名から始まる）。
+    /// Nothing is selected, so the whole tree under the current folder (the current folder itself
+    /// is not output, and each line starts with a child folder's name).
     CurrentWhole,
 }
 
-/// 一覧の選択（`..` を除いたもの）から起点を決める。
+/// Determines the origin from the list's selection (with `..` excluded).
 ///
-/// - フォルダーが 1 つでも選ばれていれば、そのフォルダーだけ（ファイルは無視する）。
-/// - 選択が空なら、カレントの配下全体。
-/// - 選択にファイルしか無いなら対象なし。**カレント全体へ倒さない**——ファイルを選んで押した
-///   利用者の意図は「そのもの」であって、無関係な全体を載せると貼り付け先で大量のフォルダーが
-///   作られる。
+/// - If even one folder is selected, only those folders (files are ignored).
+/// - If the selection is empty, the whole tree under the current folder.
+/// - If the selection holds only files, there is no target. **Do not fall back to the whole
+///   current folder** — what a user who selected files and pressed the key meant was "those
+///   things", and putting an unrelated whole tree on the clipboard would create a large number of
+///   folders at the paste destination.
 pub(crate) fn dir_tree_targets(selection: Vec<FileItem>) -> Result<DirTreeTargets, NoTarget> {
     let selection: Vec<FileItem> = selection
         .into_iter()
@@ -43,7 +48,8 @@ pub(crate) fn dir_tree_targets(selection: Vec<FileItem>) -> Result<DirTreeTarget
     }
 }
 
-/// 行を CRLF で連結する（末尾に改行を付けない。`path_text::build_text` と同じ流儀）。
+/// Joins the lines with CRLF (no trailing line break; the same convention as
+/// `path_text::build_text`).
 pub(crate) fn join_lines(lines: &[String]) -> String {
     lines.join("\r\n")
 }
@@ -72,7 +78,7 @@ mod tests {
         ));
     }
 
-    /// `..` だけの選択は「選択なし」と同じ（`..` は対象にならない）。
+    /// A selection of only `..` is the same as "no selection" (`..` is never a target).
     #[test]
     fn only_the_parent_dir_entry_counts_as_no_selection() {
         assert!(matches!(
@@ -81,7 +87,8 @@ mod tests {
         ));
     }
 
-    /// ファイルしか選ばれていなければ対象なし。カレント全体へ倒さない。
+    /// If only files are selected, there is no target. Do not fall back to the whole current
+    /// folder.
     #[test]
     fn files_only_selection_has_no_target() {
         assert!(matches!(
@@ -93,7 +100,7 @@ mod tests {
         ));
     }
 
-    /// フォルダーとファイルの混在はフォルダーだけを対象にする（順序は選択のまま）。
+    /// A mix of folders and files targets only the folders (the order stays as selected).
     #[test]
     fn folders_are_taken_and_files_are_ignored() {
         let result = dir_tree_targets(vec![
@@ -102,7 +109,7 @@ mod tests {
             item("b", FileType::Directory),
         ]);
         let Ok(DirTreeTargets::Folders(dirs)) = result else {
-            panic!("フォルダー選択になるはず: {result:?}");
+            panic!("expected a folder selection: {result:?}");
         };
         let names: Vec<&str> = dirs.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["z", "b"]);
