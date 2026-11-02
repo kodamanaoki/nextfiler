@@ -239,3 +239,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | タブ列 | tab strip | | The row of tabs inside the tab bar, as opposed to the new-tab button and the chevron next to it. |
 | 端送り | edge scrolling | | Scrolling the tab bar while a drag is held near its edge (#1257). |
 | 滞留 | dwell | | A file drag staying over a tab; after a while it switches to that tab. |
+| ヘッダー帯 | header band | `header_band_height` | The band at the top of the main window that stacks the address bar row, the toolbar row (#1505) and the folder bar row (#1431); the Mica backdrop is extended over it. |
+| マークサーチ | mark search | `marked_only` | An incremental search that hits only marked items, toggled with `Shift+Space` (#2293). |
+| 空きキー | free key | `free_keys_are_documented` | A key with no binding in any tier, listed in table 1 of the keyboard spec. It must reach the control's default behavior. |
+| 束縛表 | binding table | `BINDINGS` | The table of default key bindings. Merged with `[keybindings]` it becomes the *effective binding table*. |
+| 昇格（書庫内パス） | promotion | `resolve_native_archive_path` | Resolving a hand-typed native path that runs through an archive file (`C:\work\src.zip\docs`) into an archive-internal path (#1212). Not UAC *elevation*. |
