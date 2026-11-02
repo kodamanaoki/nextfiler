@@ -687,7 +687,7 @@ ACLs, versioning, presigned URLs, and HTTPS endpoints with self-signed certifica
 
 ### Seafile (#2537) mapping
 
-Implemented (`infrastructure/seafile_filesystem/`). As with WebDAV and S3, it is **not put on any of the three foundations, and
+Implemented (`infrastructure/seafile_filesystem/`); the full specification is [Seafile](../specs/filesystem/seafile.md). As with WebDAV and S3, it is **not put on any of the three foundations, and
 `FileSystem` / `WritableFileSystem` are implemented directly.** ①'s `CloudProvider` presupposes OAuth, and Seafile's
 authentication is **one fixed API token per user** (`Authorization: Token …`). ③ has no dependence on tokio as a principle, and
 HTTP does not fit. There are no new crates (reqwest's `json` / `multipart` / `stream` and serde_json).

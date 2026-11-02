@@ -7026,7 +7026,8 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 
 - **Behavior**: Connects to a Seafile server through the Web API and makes it browsable as `seafile://`
   (HTTPS) / `seafilehttp://` (plain-text HTTP) (#2537). A sync client (SeaDrive / Seafile Client) is not
-  required.
+  required. The connection flow, what is saved and how each operation maps onto the Web API are
+  specified in [Seafile](../filesystem/seafile.md).
 - **Trigger**: "Connect to Seafile..." in the Network menu, the command palette (`seafile-connect`), "New"
   in Manage Connections, and typing `seafile://` into the address bar (if not connected, it falls back to
   the dialog).
