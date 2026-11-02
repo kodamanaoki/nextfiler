@@ -1,68 +1,74 @@
-//! 利用者の**ブラウザーへ返すページ**に、開発者が書いた日本語が直書きされていないことを
-//! 担保する（#1658）。
+//! Guarantees that the **pages returned to the user's browser** have no Japanese written directly
+//! by a developer (#1658).
 //!
-//! # なぜ機械で押さえるか
+//! # Why it is checked by machine
 //!
-//! OAuth のコールバックは、認可コードを受け取った直後にブラウザーへ完了ページを返す。ここは
-//! アプリのウィンドウではないので `AppError` も Win32 の描画も通らず、**HTML を組み立てて
-//! ソケットへ書くだけ**。起票時点ではその HTML に日本語が 3 か所直書きされていて、en ロケール
-//! でも日本語が出ていた。しかも `<title>` だけ英語で、1 枚の中でロケールが割れていた。
-//! `make_auth_service` が単一の `OAuthTokenProvider` を 5 系統へ配るので、**OAuth ログインが
-//! 成功するたびに必ず通る**経路だった。
+//! Right after receiving the authorization code, the OAuth callback returns a completion page to
+//! the browser. This is not an application window, so neither `AppError` nor Win32 drawing is
+//! involved: it **just builds HTML and writes it to a socket**. At filing, that HTML had Japanese
+//! written directly in 3 places, and Japanese showed even in the en locale. On top of that only
+//! `<title>` was English, so the locale was split within a single page. `make_auth_service` hands
+//! a single `OAuthTokenProvider` out to 5 routes, so it was a path that **is always taken whenever
+//! an OAuth sign-in succeeds**.
 //!
-//! 既存の検査はどれも届かない——`app_error_payloads_carry_no_japanese_literals`（#1652）は
-//! `AppError::…` / `ErrorDetail::…` の括弧の中しか見ず、`ja_catalog_uses_consistent_terminology`
-//! は ftl の値しか読まず、`markdown_uses_consistent_terminology`（#2858 で削除）は `.md` しか読まない。
+//! None of the existing checks reaches it — `app_error_payloads_carry_no_japanese_literals`
+//! (#1652) looks only inside the parentheses of `AppError::…` / `ErrorDetail::…`,
+//! `ja_catalog_uses_consistent_terminology` reads only the values of the ftl, and
+//! `markdown_uses_consistent_terminology` (removed at #2858) reads only `.md`.
 //!
-//! # 縛りの形
+//! # Shape of the restriction
 //!
-//! **「利用者のブラウザーへ渡る文字列リテラル」に日本語文字が無いこと。**
+//! **A "string literal that goes to the user's browser" has no Japanese characters.**
 //!
-//! 対象は場所ではなく**内容**で決める（[`is_served_to_a_browser`]）。`src/` には日本語の文字列
-//! リテラルが 5000 件以上あり、その大半はテストの期待値やログなので一律には禁止できない。かと
-//! いって「`oauth_token_provider.rs` を見る」と場所を名指しすると、次に別の場所でページを組み
-//! 立てた瞬間に破れる（#1652 の走査が `AppError::` の span に閉じているのと同じ理由）。
-//! 内容で決めておけば、**どのファイルに新しいページを書いても**同じ検査が効く。
+//! The target is decided by **content**, not by location ([`is_served_to_a_browser`]). `src/` has
+//! more than 5000 Japanese string literals, most of which are test expectations and logs, so they
+//! cannot be banned across the board. Naming a location, as in "look at
+//! `oauth_token_provider.rs`", would break the moment a page is built somewhere else next (the same
+//! reason the scan of #1652 is confined to the span of `AppError::`). If it is decided by content,
+//! the same check works **whichever file a new page is written in**.
 //!
-//! # 何を対象にしないか
+//! # What is not targeted
 //!
-//! - **相手のレスポンスを解析するためのフィクスチャ。** WebDAV の `PROPFIND` 応答のように、
-//!   XML の中へ `HTTP/1.1 200 OK` が現れるものは「自分が返すページ」ではない。この種の
-//!   フィクスチャは日本語のファイル名を含むのが正常なので、ステータス行は**リテラルの先頭に
-//!   あるときだけ**レスポンスと見なす。
-//! - **コメント。** doc コメントに例として書いたマークアップは字句解析で潰される
-//!   （`tests/common/mod.rs`）。
+//! - **Fixtures for parsing the other side's response.** Something where `HTTP/1.1 200 OK` appears
+//!   inside XML, like a WebDAV `PROPFIND` response, is not "a page we return". Such fixtures
+//!   normally contain Japanese file names, so a status line counts as a response **only when it is
+//!   at the start of the literal**.
+//! - **Comments.** Markup written as an example in a doc comment is masked by lexing
+//!   (`tests/common/mod.rs`).
 //!
-//! # この検査だけでは足りないところ
+//! # Where this check alone is not enough
 //!
-//! 判定はリテラル 1 個に閉じるので、`let msg = "…"; format!("<html>{msg}</html>")` のように
-//! **マークアップと文言を別のリテラルへ割ると素通りする**。組み立て方に依らず押さえるのは
-//! `tests/auth_callback_page_locale_test.rs` の役目で、あちらは実際に描画したページを見る。
-//! 静的な走査は「新しいページがどこかに増えた」ことを、動的な検査は「既にあるページの中身」を
-//! 見る——どちらか片方では穴が残る。
+//! The judgment is confined to a single literal, so **splitting the markup and the wording into
+//! separate literals slips through**, as in `let msg = "…"; format!("<html>{msg}</html>")`. What
+//! catches it regardless of how it is assembled is the job of
+//! `tests/auth_callback_page_locale_test.rs`, which looks at the actually rendered page. The static
+//! scan sees "a new page was added somewhere", and the dynamic check sees "the content of a page
+//! that already exists" — with only one of them, a hole remains.
 
 use std::fs;
 
-// 日本語かどうかの判定は `i18n.rs`（および #1652 の検査）と共有する。符号位置の範囲を
-// 片方だけ足して素通しが生まれるのを防ぐ。
+// The judgment of whether something is Japanese is shared with `i18n.rs` (and the check of #1652).
+// This prevents a pass-through from arising when the code point ranges are extended in only one
+// of them.
 use nextfiler::infrastructure::i18n::contains_japanese;
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
 
-/// この文字列リテラルは、そのまま利用者のブラウザーへ渡るか。
+/// Whether this string literal goes to the user's browser as it is.
 ///
-/// - HTTP レスポンスとして**自分が組み立てる**もの: ステータス行で始まる。
-/// - HTML 文書: `<html` か `<!doctype html` を含む。
+/// - What **we build** as an HTTP response: starts with a status line.
+/// - An HTML document: contains `<html` or `<!doctype html`.
 ///
-/// ステータス行を `contains` で見ないのは、相手のレスポンスを解析するフィクスチャ（WebDAV の
-/// `PROPFIND` 応答の `<d:status>HTTP/1.1 200 OK</d:status>` など）を巻き込まないため。
+/// The status line is not looked for with `contains` so as not to catch fixtures that parse the
+/// other side's response (such as `<d:status>HTTP/1.1 200 OK</d:status>` in a WebDAV `PROPFIND`
+/// response).
 fn is_served_to_a_browser(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.starts_with("http/1.") || lower.contains("<html") || lower.contains("<!doctype html")
 }
 
-/// 走査の集計。下限ガード（空回り防止）に使う。
+/// The tally of the scan. Used for the lower-bound guard (vacuity guard).
 #[derive(Debug, Default)]
 struct Tally {
     files: usize,
@@ -70,7 +76,7 @@ struct Tally {
     served: usize,
 }
 
-/// 1 ファイルぶんの違反を集める。返すのは `(行, リテラルの抜粋)`。
+/// Collects the violations of one file. What it returns is `(line, excerpt of the literal)`.
 fn violations_in(src: &str, tally: &mut Tally) -> Vec<(usize, String)> {
     let lexed = lex(src);
     let mut out = Vec::new();
@@ -87,7 +93,7 @@ fn violations_in(src: &str, tally: &mut Tally) -> Vec<(usize, String)> {
     out
 }
 
-/// 報告用の抜粋。ページ 1 枚ぶんのマークアップは長いので頭だけ出す。
+/// An excerpt for the report. The markup of a whole page is long, so only the head is shown.
 fn excerpt(value: &str) -> String {
     const LIMIT: usize = 120;
     if value.chars().count() <= LIMIT {
@@ -98,7 +104,7 @@ fn excerpt(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 本題: リポジトリに違反が無いこと
+// 1. The main point: the repository has no violation
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -109,7 +115,7 @@ fn pages_served_to_the_browser_carry_no_japanese_literals() {
 
     for path in rust_files() {
         let src = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         tally.files += 1;
         for (line, value) in violations_in(&src, &mut tally) {
             count += 1;
@@ -119,42 +125,45 @@ fn pages_served_to_the_browser_carry_no_japanese_literals() {
 
     assert!(
         count == 0,
-        "ブラウザーへ返すページに日本語リテラルが {count} 件ある。文言はカタログのキー\n\
-         （`auth-callback-*` のような）へ移し、`fl!` で引いてエスケープしてから差し込むこと。\n\
-         直書きすると en ロケールでも日本語のページが出る:\n{report}"
+        "{count} Japanese literals in pages returned to the browser. Move the wording to catalog \
+         keys\n\
+         (like `auth-callback-*`), and insert it after drawing it with `fl!` and escaping it.\n\
+         Written directly, a Japanese page appears even in the en locale:\n{report}"
     );
 
-    // 空回り防止。走査器や分類器が壊れると「違反 0 件」で緑のまま倒れる。下限は #1658 の実測
-    // （ファイル 608 / リテラル 30824 / ブラウザーへ渡るもの 24）から取った、通常の増減では
-    // 割らない値。
+    // Vacuity guard. If the scanner or the classifier breaks, it falls over green with "0
+    // violations". The lower bounds are taken from the measurements of #1658 (608 files / 30824
+    // literals / 24 that go to the browser) and are values that ordinary growth and shrinkage do
+    // not drop below.
     assert!(
         tally.files >= 400,
-        "走査した .rs が {} 件しかない。走査の起点が壊れている",
+        "only {} .rs files were scanned; the starting point of the scan is broken",
         tally.files
     );
     assert!(
         tally.literals >= 20000,
-        "文字列リテラルが {} 件しか取れていない。字句解析が壊れている",
+        "only {} string literals were picked up; the lexing is broken",
         tally.literals
     );
     assert!(
         tally.served >= 10,
-        "ブラウザーへ渡るリテラルが {} 件しか見つからない。分類器が壊れている",
+        "only {} literals that go to the browser were found; the classifier is broken",
         tally.served
     );
 }
 
 // ---------------------------------------------------------------------------
-// 2. 分類器と走査器そのものの固定
+// 2. Pinning the classifier and the scanner themselves
 // ---------------------------------------------------------------------------
 //
-// 実コードだけを相手にすると、何も見つけられなくなった状態と「違反が無い」状態を区別できない。
+// Against the real code alone, the state where nothing can be found any more cannot be told apart
+// from the state where "there is no violation".
 //
-// フィクスチャは**マークアップと日本語を別のリテラルに分けて**組み立てる。1 つのリテラルに
-// まとめて書くと、このファイル自身が上の
-// `pages_served_to_the_browser_carry_no_japanese_literals` に引っかかる。
+// The fixtures are assembled with **the markup and the Japanese in separate literals**. Written
+// together in one literal, this file itself would trip
+// `pages_served_to_the_browser_carry_no_japanese_literals` above.
 
-/// 「認証が完了しました」。マークアップを含むリテラルとは別に置く（上の注記）。
+/// `認証が完了しました`. Kept apart from the literals that contain markup (the note above).
 const JAPANESE: &str = "認証が完了しました";
 
 fn violations(src: &str) -> Vec<String> {
@@ -173,14 +182,14 @@ fn the_classifier_flags_a_response_we_build() {
     assert!(is_served_to_a_browser("<!DOCTYPE html><body>hi</body>"));
     assert!(
         is_served_to_a_browser("<HTML>"),
-        "タグ名の大小で取りこぼさないこと"
+        "must not miss it because of the case of the tag name"
     );
 }
 
 #[test]
 fn the_classifier_ignores_a_status_line_inside_a_document() {
-    // 相手のレスポンスを解析するためのフィクスチャ（WebDAV の PROPFIND 応答）。自分が返す
-    // ページではないので対象外。この種のフィクスチャは日本語のファイル名を含むのが正常。
+    // A fixture for parsing the other side's response (a WebDAV PROPFIND response). It is not a
+    // page we return, so it is out of scope. Such fixtures normally contain Japanese file names.
     let propfind = format!(
         "<d:response><d:href>/dav/{}.txt</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>",
         JAPANESE
@@ -194,7 +203,7 @@ fn the_classifier_ignores_ordinary_text() {
     assert!(!is_served_to_a_browser(""));
     assert!(
         !is_served_to_a_browser("a < b && c > d"),
-        "不等号だけでマークアップ扱いしないこと"
+        "must not treat it as markup just because of the inequality signs"
     );
 }
 
@@ -210,29 +219,35 @@ fn the_scanner_flags_japanese_in_a_page() {
 #[test]
 fn the_scanner_flags_japanese_in_a_response_header_literal() {
     let src = format!(r#"format!("HTTP/1.1 200 OK\r\n\r\n<p>{JAPANESE}</p>")"#);
-    assert_eq!(violations(&src).len(), 1, "ステータス行で始まる形");
+    assert_eq!(
+        violations(&src).len(),
+        1,
+        "the form that starts with a status line"
+    );
 }
 
 #[test]
 fn the_scanner_ignores_a_localized_page() {
-    // 直したあとの形。文言はカタログから来るので、マークアップのリテラルに日本語は無い。
+    // The shape after the fix. The wording comes from the catalog, so the markup literal has no
+    // Japanese.
     let src = r#"format!("<html><h2>{}</h2></html>", escape_html(&crate::fl!("auth-callback-success-title")))"#;
     assert_eq!(violations(src), Vec::<String>::new());
 }
 
 #[test]
 fn the_scanner_ignores_japanese_outside_served_literals() {
-    // 画面に出ない日本語（テストの期待値・ログ）まで縛ると `src/` の 5000 件超が巻き添えになる。
+    // Binding even Japanese that does not show on screen (test expectations, logs) would catch
+    // the 5000+ in `src/` as collateral.
     let src = format!(r#"assert_eq!(name, "{JAPANESE}");"#);
     assert_eq!(violations(&src), Vec::<String>::new());
 }
 
 #[test]
 fn the_scanner_ignores_markup_examples_in_comments() {
-    // doc コメントにページの例を書けること。潰さないと、このモジュールの説明そのものが
-    // 違反として挙がる。
-    // このフィクスチャの文字列自身がマークアップ扱いになるので、日本語は別リテラルのまま
-    // 差し込む（ファイル冒頭の注記）。
+    // A page example can be written in a doc comment. Without masking, the explanation of this
+    // module itself would be raised as a violation.
+    // The string of this fixture itself would be treated as markup, so the Japanese is inserted
+    // as a separate literal (the note at the top of the file).
     let src = format!("/// <html><h2>{JAPANESE}</h2></html>\nfn f() {{}}");
     assert_eq!(violations(&src), Vec::<String>::new());
 }

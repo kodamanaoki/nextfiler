@@ -1,70 +1,74 @@
-//! [`AppError::message_key`] が返すキーが、実際に i18n カタログに在ることを担保する（#1868）。
+//! Guarantees that the keys [`AppError::message_key`] returns actually exist in the i18n catalogs
+//! (#1868).
 //!
-//! # なぜ機械で押さえるか
+//! # Why it is checked by machine
 //!
-//! `message_key()` はキー文字列を返すだけで、解決するのは表示側（`ErrorPresenter::localize`）。
-//! **綴りを間違えても型は通り、テストも通る**——`#1868` で新しいバリアントを足したときに
-//! キーを 1 文字変える変異を入れてみたところ、`cargo test` は全件緑のままだった。壊れるのは
-//! 実行時、そのエラーが出たときだけで、しかも出るのは「そのエラーが起きた場面」なので
-//! 気付きにくい。
+//! `message_key()` only returns a key string; resolving it is up to the display side
+//! (`ErrorPresenter::localize`). **A misspelling still type-checks, and the tests still pass** —
+//! when a new variant was added at `#1868`, a mutation that changed one character of the key left
+//! `cargo test` all green. It breaks only at run time, only when that error occurs, and since it
+//! shows only "in the situation where that error happened", it is hard to notice.
 //!
-//! 既存の検査はどれもここへ届かない:
+//! None of the existing checks reaches this:
 //!
-//! - `all_locales_have_identical_message_keys`（`i18n.rs`）は **ja と en のキー集合が同じか**
-//!   しか見ない。両方に無いキーは両方に無いまま一致する。
-//! - `error_message_i18n_test` は `AppError` の**payload に日本語リテラルが無いか**を見る。
-//! - `i18n_key_expectation_test` は**テストの期待値**にキーを直書きさせない縛りで、向きが逆。
+//! - `all_locales_have_identical_message_keys` (`i18n.rs`) only looks at **whether the key sets of
+//!   ja and en are the same**. A key missing from both stays missing from both and still matches.
+//! - `error_message_i18n_test` looks at **whether the `AppError` payload has a Japanese literal**.
+//! - `i18n_key_expectation_test` is a restriction that forbids writing keys directly into **test
+//!   expectations**, and points the opposite way.
 //!
-//! # 縛りの形
+//! # Shape of the restriction
 //!
-//! **`message_key()` の本文に現れる文字列リテラルが、すべて ja / en 両方のカタログの
-//! メッセージ ID であること。**
+//! **Every string literal that appears in the body of `message_key()` is a message ID in both the
+//! ja and en catalogs.**
 //!
-//! ja / en を両方見るのは、`all_locales_have_identical_message_keys` に寄りかからないため。
-//! あちらは別のテストバイナリで走る別の不変条件で、片方だけの追加を将来そちらが許す形に
-//! 変わったとき、ここが黙って緩む。
+//! Both ja and en are checked so as not to lean on `all_locales_have_identical_message_keys`. That
+//! is a different invariant running in a different test binary, and if it ever changes to allow
+//! adding to only one side, this check would loosen silently.
 //!
-//! # 解析は AST で行う
+//! # The analysis is done on the AST
 //!
-//! Rust 側は `syn`、ftl 側は `fluent-syntax`（どちらも既に dev-dependency）。行ベースで
-//! `=> "…"` を拾う形では、ブロックを開く腕
-//! （`ArchivePasswordUnsupportedFormat(_) => { … }`）の中のキーを落とす——実際、この縛りを
-//! 書く前に素振りした正規表現がそれを取りこぼしていた。**取りこぼしは緑になる**ので、
-//! 書き方の揺れに依らない読み方をする。
+//! `syn` on the Rust side and `fluent-syntax` on the ftl side (both already dev-dependencies). A
+//! line-based pick-up of `=> "…"` drops the keys inside an arm that opens a block
+//! (`ArchivePasswordUnsupportedFormat(_) => { … }`) — in fact, the regular expression tried out
+//! before writing this restriction missed exactly that. **A miss stays green**, so it reads in a
+//! way that does not depend on variations in how the code is written.
 //!
-//! # 空回り防止
+//! # Vacuity guard
 //!
-//! 抽出器が壊れると「キー 0 件」で緑のまま倒れる。そこで
+//! If the extractor breaks, it falls over green with "0 keys". So
 //!
-//! - 拾ったキー数に下限を置き、
-//! - **抽出器そのものを fixture で固定する**（実コードだけを相手にすると、`message_key` を
-//!   見つけられなくなっても検出できない）。
+//! - a lower bound is put on the number of keys picked up, and
+//! - **the extractor itself is pinned with fixtures** (against the real code alone, even failing to
+//!   find `message_key` would go undetected).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// 走査対象。`AppError::message_key` の定義ファイル。
+/// The scan target. The file that defines `AppError::message_key`.
 const ERROR_SOURCE: &str = "src/domain/error.rs";
 
-/// カタログ。ここに挙げた**すべて**にキーが在ることを要求する。
+/// The catalogs. A key is required to exist in **all** of those listed here.
 const CATALOGS: &[&str] = &[
     "assets/i18n/ja/nextfiler.ftl",
     "assets/i18n/en/nextfiler.ftl",
 ];
 
-/// 拾えるべきキー数の下限（2026-08-26 時点で 55）。抽出器が壊れて 0 件になったのを
-/// 「違反なし」と読まないための番人であって、正確な件数を固定するものではない。
+/// The lower bound on the number of keys that should be picked up (55 as of 2026-08-26). It is a
+/// sentinel so that an extractor that broke and yields 0 is not read as "no violation"; it does
+/// not pin the exact count.
 const MIN_KEYS: usize = 50;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// `message_key` の本文に現れる文字列リテラルをすべて集める。
+/// Collects every string literal that appears in the body of `message_key`.
 ///
-/// 腕の形（式で返す / ブロックを開く / 別の実装へ委譲する）に依らず、本文の AST を丸ごと
-/// 辿って `ExprLit` の文字列だけを拾う。`Unresolved(inner) => inner.message_key()` のような
-/// リテラルを持たない腕は自然に対象外になる。
+/// Regardless of the shape of the arm (returns an expression / opens a block / delegates to another
+/// implementation), it walks the whole AST of the body and picks up only the strings of `ExprLit`.
+/// An arm that has no literal, such as `Unresolved(inner) => inner.message_key()`, is naturally out
+/// of scope.
 fn keys_in_message_key(source: &str) -> Vec<String> {
     use syn::visit::Visit;
 
@@ -91,13 +95,14 @@ fn keys_in_message_key(source: &str) -> Vec<String> {
     finder.visit_file(&file);
     let block = finder
         .0
-        .expect("`fn message_key` が見つからない。改名したなら ERROR_SOURCE ごと見直すこと");
+        .expect("`fn message_key` not found; if renamed, revisit ERROR_SOURCE as well");
     let mut literals = Literals(Vec::new());
     literals.visit_block(&block);
     literals.0
 }
 
-/// ftl のメッセージ ID を集める（`fluent-syntax` の AST から。用語 `-term` は対象外）。
+/// Collects the message IDs of an ftl (from the `fluent-syntax` AST; `-term` terms are out of
+/// scope).
 fn message_ids(source: &str) -> BTreeSet<String> {
     use fluent_syntax::ast;
 
@@ -116,27 +121,27 @@ fn message_ids(source: &str) -> BTreeSet<String> {
 #[test]
 fn every_message_key_exists_in_every_catalog() {
     let source = std::fs::read_to_string(repo_root().join(ERROR_SOURCE))
-        .unwrap_or_else(|e| panic!("{ERROR_SOURCE} が読めない: {e}"));
+        .unwrap_or_else(|e| panic!("cannot read {ERROR_SOURCE}: {e}"));
     let keys = keys_in_message_key(&source);
     assert!(
         keys.len() >= MIN_KEYS,
-        "`message_key` から拾えたキーが {} 件しかない（下限 {MIN_KEYS}）。抽出器が壊れている疑い",
+        "only {} keys were picked up from `message_key` (lower bound {MIN_KEYS}); the extractor is suspected broken",
         keys.len()
     );
 
     for catalog in CATALOGS {
         let text = std::fs::read_to_string(repo_root().join(catalog))
-            .unwrap_or_else(|e| panic!("{catalog} が読めない: {e}"));
+            .unwrap_or_else(|e| panic!("cannot read {catalog}: {e}"));
         let ids = message_ids(&text);
         assert!(
             !ids.is_empty(),
-            "{catalog}: メッセージ ID が 1 件も取れない"
+            "{catalog}: not a single message ID could be picked up"
         );
         let missing: Vec<&String> = keys.iter().filter(|k| !ids.contains(*k)).collect();
         assert!(
             missing.is_empty(),
-            "{catalog}: `AppError::message_key` が返すキーがカタログに無い（実行時に生のキーが\
-             画面へ出る）: {missing:#?}"
+            "{catalog}: a key `AppError::message_key` returns is not in the catalog (a raw key \
+             would be shown on screen at run time): {missing:#?}"
         );
     }
 }

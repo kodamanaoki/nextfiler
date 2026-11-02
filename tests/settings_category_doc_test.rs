@@ -1,20 +1,24 @@
-//! `docs/dev/specs/operations/configuration.md` の「3.1 Overall structure」のカテゴリ数・ツリー図と
-//! 「3.2 Responsibilities of each panel」の表が、設定ダイアログの唯一の定義ソースである
-//! `settings_dialog/category.rs` の `CATEGORIES` と一致していることを検証する（#1594）。
+//! Verifies that the category count and tree diagram of "3.1 Overall structure" and the table of
+//! "3.2 Responsibilities of each panel" in `docs/dev/specs/operations/configuration.md` match
+//! `CATEGORIES` of `settings_dialog/category.rs`, which is the single source of definition of the
+//! settings dialog (#1594).
 //!
-//! この 2 節はカテゴリの追加・並べ替えのたびに**黙ってずれる**。#1594 で見つかったずれは
-//! 「migemo（#864）の行が無く、それより後ろの idx が全て 1 ずつずれている」というもので、
-//! 同じファイルの 1.10 節は migemo を正しく書いていた——つまり**追加した本人が
-//! 触った節だけが更新され、離れた 2 節が取り残された**。集合と順序として突き合わせておけば、
-//! 次のずれは `cargo test` が落として教える。
+//! These 2 sections **silently drift** every time a category is added or reordered. The drift found
+//! at #1594 was "the row for migemo (#864) is missing, and every idx after it is off by one", while
+//! section 1.10 of the same file described migemo correctly — that is, **only the section the
+//! person who added it touched was updated, and the 2 distant sections were left behind**. If they
+//! are matched as a set and an order, `cargo test` will fail and tell us about the next drift.
 //!
-//! 同種の「リポジトリ内のファイルと実装の整合をテストで縛る」パターンとして、
-//! `tests/architecture_dependency_doc_test.rs`（#1544）・`src/infrastructure/config_repository.rs`
-//! の `config.toml.example` 照合・`src/domain/overlay_state.rs` の i18n カタログ照合がある。
+//! Similar patterns of "binding the consistency between a file in the repository and the
+//! implementation with a test" are `tests/architecture_dependency_doc_test.rs` (#1544), the
+//! `config.toml.example` check of `src/infrastructure/config_repository.rs`, and the i18n catalog
+//! check of `src/domain/overlay_state.rs`.
 //!
-//! **表示名は en カタログの値と厳密一致で比べる**（文書が英語なので en のみ。#2857 で ja から切り替えた）。`i18n_key` の
-//! 実在は `category.rs` の `category_keys_exist_in_both_catalogs` が ja/en 両方で見ており、
-//! ここは「文書に書かれた名前が実際にツリーへ出る名前か」だけを見る。
+//! **Display names are compared by strict equality with the values of the en catalog** (only en,
+//! since the document is in English; switched from ja at #2857). That the `i18n_key` exists is
+//! checked in both ja and en by `category_keys_exist_in_both_catalogs` of `category.rs`, and here
+//! we look only at "whether the name written in the document is the name that actually appears in
+//! the tree".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,7 +31,7 @@ const CATALOG_REL: &str = "assets/i18n/en/nextfiler.ftl";
 const CATEGORY_DIR_REL: &str = "src/presentation/dialogs/settings_dialog/category";
 const CATEGORY_SRC_REL: &str = "src/presentation/dialogs/settings_dialog/category.rs";
 
-/// パネルを持たないカテゴリ（`EmptyPanel`）のファイル列に書く記号。
+/// The symbol written in the File column of a category that has no panel (`EmptyPanel`).
 const NO_PANEL: &str = "—";
 
 fn repo_root() -> PathBuf {
@@ -36,22 +40,22 @@ fn repo_root() -> PathBuf {
 
 fn read_repo_file(rel: &str) -> String {
     let path = repo_root().join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()))
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
-// 実測側（CATEGORIES + en カタログ）
+// The measured side (CATEGORIES + the en catalog)
 // ---------------------------------------------------------------------------
 
-/// `CATEGORIES` の 1 件を、文書と突き合わせられる形に落としたもの。
+/// One entry of `CATEGORIES`, reduced to a form that can be matched against the document.
 struct Measured {
-    /// ツリーに出る表示名（`i18n_key` を en カタログで解決したもの）。
+    /// The display name that appears in the tree (the `i18n_key` resolved in the en catalog).
     name: String,
-    /// `CATEGORIES` の並び順 ＝ パネル index ＝ ツリーノードの `lParam`。
+    /// The order of `CATEGORIES` = the panel index = the `lParam` of the tree node.
     idx: usize,
-    /// 祖先の数（0 = ルート）。ツリー図ではこの数だけ段が下がる。
+    /// The number of ancestors (0 = root). In the tree diagram it steps down by this many levels.
     depth: usize,
-    /// 右ペインのパネルのファイル名。`None` は `make_panel: None`（`EmptyPanel`）。
+    /// The file name of the right pane's panel. `None` is `make_panel: None` (`EmptyPanel`).
     panel_file: Option<String>,
 }
 
@@ -64,7 +68,7 @@ fn measure() -> Vec<Measured> {
         .map(|(idx, c)| {
             let name = catalog.get(c.i18n_key).cloned().unwrap_or_else(|| {
                 panic!(
-                    "i18n キー '{}'（id={}）が {CATALOG_REL} に無い",
+                    "the i18n key '{}' (id={}) is not in {CATALOG_REL}",
                     c.i18n_key, c.id
                 )
             });
@@ -78,8 +82,9 @@ fn measure() -> Vec<Measured> {
         .collect()
 }
 
-/// `id` の祖先の数（0 = ルート）。親を辿るだけで、循環は `category.rs` の
-/// `parent_ids_exist_and_precede_children` が別に禁じている（前方参照を許さないので循環は作れない）。
+/// The number of ancestors of `id` (0 = root). It only follows the parents; cycles are forbidden
+/// separately by `parent_ids_exist_and_precede_children` of `category.rs` (forward references are
+/// not allowed, so a cycle cannot be made).
 fn category_depth(id: &str) -> usize {
     let mut depth = 0;
     let mut current = id;
@@ -90,47 +95,53 @@ fn category_depth(id: &str) -> usize {
     {
         depth += 1;
         current = parent;
-        assert!(depth <= CATEGORIES.len(), "`{id}` の親子関係が循環している");
+        assert!(
+            depth <= CATEGORIES.len(),
+            "the parent-child relations of `{id}` form a cycle"
+        );
     }
     depth
 }
 
-/// `category.rs` の `CATEGORIES` 定義を読んで、カテゴリごとの (id, パネルファイル名) を得る。
+/// Reads the `CATEGORIES` definition in `category.rs` and gets the (id, panel file name) of each
+/// category.
 ///
-/// **どのカテゴリがどのパネルを開くかは `CATEGORIES` の値からは取れない**——`make_panel` は
-/// クロージャで、`bookmarks` → `panel_bookmark.rs` / `cloud-general` → `panel_cloud.rs` のように
-/// `id` からも導けない。だからといって対応表をこのテストに手書きすると、それ自体が
-/// 「文書と同じように古くなる 2 つ目の写し」になる（#1594 が直しているものと同じ形）。
-/// ソースの `panel_xxx::create` をそのまま読む。
+/// **Which category opens which panel cannot be taken from the values of `CATEGORIES`** —
+/// `make_panel` is a closure, and it cannot be derived from the `id` either, as in
+/// `bookmarks` → `panel_bookmark.rs` / `cloud-general` → `panel_cloud.rs`. Yet writing the mapping
+/// table by hand into this test would itself make "a second copy that goes stale just like the
+/// document" (the same shape as what #1594 is fixing). So the `panel_xxx::create` in the source is
+/// read as it is.
 ///
-/// 読み取りが壊れたら黙って緩まないよう、呼び出し側で `CATEGORIES` と件数・`id` の並び・
-/// パネルの有無を突き合わせる（[`source_panel_mapping_matches_categories`]）。
+/// So that a broken reading does not silently loosen, the caller matches it against `CATEGORIES`
+/// in count, `id` order, and presence of a panel ([`source_panel_mapping_matches_categories`]).
 fn panel_files_in_source() -> Vec<(String, Option<String>)> {
     let text = read_repo_file(CATEGORY_SRC_REL);
     let start = text
         .find("pub const CATEGORIES")
-        .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} に `pub const CATEGORIES` が無い"));
+        .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} has no `pub const CATEGORIES`"));
     let body = &text[start..];
     let end = body
         .find("\n];")
-        .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} の `CATEGORIES` の終端 `];` が見つからない"));
+        .unwrap_or_else(|| panic!("the end `];` of `CATEGORIES` in {CATEGORY_SRC_REL} is missing"));
 
     let mut out = Vec::new();
     for chunk in body[..end].split("CategorySpec {").skip(1) {
-        // 項目に挟まる `//` コメントは読まない（`panel_xxx` に言及していても拾わないため）。
+        // `//` comments between entries are not read (so that a mention of `panel_xxx` is not
+        // picked up).
         let code: String = chunk
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         let id = between(&code, "id: \"", "\"")
-            .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} の項目から `id` を読めない:\n{code}"))
+            .unwrap_or_else(|| panic!("unreadable `id` in an entry of {CATEGORY_SRC_REL}:\n{code}"))
             .to_string();
         let file = code.contains("make_panel: Some(").then(|| {
             panel_module(&code).unwrap_or_else(|| {
                 panic!(
-                    "{CATEGORY_SRC_REL} の `{id}` から `panel_xxx::` を読めない。\
-                     パネルの呼び出し方を変えたならこのテストの読み取りも追随させる"
+                    "cannot read `panel_xxx::` from `{id}` in {CATEGORY_SRC_REL}. \
+                     If the way the panel is called changed, make this test's reading follow"
                 )
             })
         });
@@ -139,7 +150,7 @@ fn panel_files_in_source() -> Vec<(String, Option<String>)> {
     out
 }
 
-/// コード片に最初に現れる `panel_xxx::` を `panel_xxx.rs` として返す。
+/// Returns the first `panel_xxx::` that appears in the code fragment as `panel_xxx.rs`.
 fn panel_module(code: &str) -> Option<String> {
     let at = code.find("panel_")?;
     let rest = &code[at..];
@@ -156,12 +167,13 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&text[start..start + len])
 }
 
-/// en カタログの `key = value` を読む。値の後続行（複数行メッセージ）は使わないので見ない。
+/// Reads the `key = value` of the en catalog. The continuation lines of a value (multi-line
+/// messages) are not used, so they are not looked at.
 fn en_catalog() -> BTreeMap<String, String> {
     let text = read_repo_file(CATALOG_REL);
     let mut map = BTreeMap::new();
     for line in text.lines() {
-        // 継続行・コメント・空行を落とす。キーは列 0 から始まる。
+        // Drop continuation lines, comments and blank lines. A key starts at column 0.
         if line.starts_with([' ', '\t', '#']) || line.trim().is_empty() {
             continue;
         }
@@ -172,71 +184,72 @@ fn en_catalog() -> BTreeMap<String, String> {
     }
     assert!(
         map.len() > 100,
-        "{CATALOG_REL} から {} 件しか読めなかった。書式が変わっていないか確認する",
+        "only {} could be read from {CATALOG_REL}. Check that the format has not changed",
         map.len()
     );
     map
 }
 
-/// `category/` 配下に実在するパネルファイル。
+/// The panel files that actually exist under `category/`.
 fn panel_files_on_disk() -> BTreeSet<String> {
     let dir = repo_root().join(CATEGORY_DIR_REL);
     let entries =
-        fs::read_dir(&dir).unwrap_or_else(|e| panic!("{} を列挙できない: {e}", dir.display()));
+        fs::read_dir(&dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()));
     let files: BTreeSet<String> = entries
-        .map(|e| e.expect("ディレクトリエントリの取得に失敗").file_name())
+        .map(|e| e.expect("failed to get a directory entry").file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| n.starts_with("panel_") && n.ends_with(".rs"))
         .collect();
     assert!(
         !files.is_empty(),
-        "{CATEGORY_DIR_REL} に panel_*.rs が 1 つも無い。走査に失敗している可能性がある"
+        "{CATEGORY_DIR_REL} has not a single panel_*.rs; the scan may have failed"
     );
     files
 }
 
 // ---------------------------------------------------------------------------
-// 文書側
+// The document side
 // ---------------------------------------------------------------------------
 
-/// ツリー図の 1 行。
+/// One line of the tree diagram.
 struct TreeLine {
     name: String,
     idx: usize,
-    /// 段の深さ（0 = ルート）。図では `│` の数 + 1 が子行の深さになる。
+    /// The depth of the level (0 = root). In the diagram, the number of `│` + 1 is the depth of a
+    /// child line.
     depth: usize,
-    /// 子行の罫線（`├` または `└`）。ルート行は `None`。
+    /// The rule character of a child line (`├` or `└`). `None` for the root line.
     connector: Option<char>,
 }
 
-/// 3.2 の表の 1 行。
+/// One row of the table of 3.2.
 struct TableRow {
     name: String,
     idx: usize,
-    /// ファイル列に書かれた `panel_*.rs`。`None` はパネル無し（`—`）の行。
+    /// The `panel_*.rs` written in the File column. `None` is a row with no panel (`—`).
     file: Option<String>,
-    /// ファイル列の生テキスト（エラーメッセージ用）。
+    /// The raw text of the File column (for error messages).
     file_cell: String,
 }
 
-/// 見出し `heading` の直後から、次の `### ` 見出しの手前までを切り出す。
+/// Cuts out from right after the heading `heading` up to just before the next `### ` heading.
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     let start = text
         .find(heading)
-        .unwrap_or_else(|| panic!("{DOC_REL} に見出し `{heading}` が無い"));
+        .unwrap_or_else(|| panic!("{DOC_REL} has no heading `{heading}`"));
     let body = &text[start + heading.len()..];
     let end = body.find("\n### ").unwrap_or(body.len());
     &body[..end]
 }
 
-/// 3.1 の散文にある「The tree in the left pane consists of N categories」の N。
+/// The N of "The tree in the left pane consists of N categories" in the prose of 3.1.
 fn documented_category_count(section_31: &str) -> usize {
     const PREFIX: &str = "The tree in the left pane consists of ";
     const SUFFIX: &str = " categories";
     let missing = || -> ! {
         panic!(
-            "{DOC_REL} の 3.1 に `{PREFIX}N{SUFFIX}` の形の記述が無い。\
-             文言を変えたなら tests/settings_category_doc_test.rs も追随させる"
+            "{DOC_REL} 3.1 has no statement of the form `{PREFIX}N{SUFFIX}`. \
+             If the wording was changed, make tests/settings_category_doc_test.rs follow"
         )
     };
     let Some(at) = section_31.find(PREFIX) else {
@@ -249,27 +262,28 @@ fn documented_category_count(section_31: &str) -> usize {
     rest[..end]
         .trim()
         .parse()
-        .unwrap_or_else(|_| panic!("`{PREFIX}{}{SUFFIX}` の数字が読めない", &rest[..end]))
+        .unwrap_or_else(|_| panic!("`{PREFIX}{}{SUFFIX}`: unreadable number", &rest[..end]))
 }
 
-/// 3.1 の ```text ブロックをツリー行として読む。
+/// Reads the ```text block of 3.1 as tree lines.
 fn documented_tree(section_31: &str) -> Vec<TreeLine> {
     let fence = section_31
         .find("```text")
-        .unwrap_or_else(|| panic!("{DOC_REL} の 3.1 に ```text のツリー図が無い"));
+        .unwrap_or_else(|| panic!("{DOC_REL} 3.1 has no ```text tree diagram"));
     let body = &section_31[fence + "```text".len()..];
     let end = body
         .find("```")
-        .unwrap_or_else(|| panic!("{DOC_REL} の 3.1 のツリー図が閉じていない"));
+        .unwrap_or_else(|| panic!("the tree diagram of {DOC_REL} 3.1 is not closed"));
 
     let mut lines = Vec::new();
     for raw in body[..end].lines() {
         if raw.trim().is_empty() {
             continue;
         }
-        // 子行は `  ├── ` / `  └── ` で始まり、**さらに 1 段下がるごとに `│` が 1 本増える**
-        // （`  │   ├── `）。ルート行はインデント無し。深さは罫線の数え上げだけで決まるので、
-        // 空白の入れ方が多少ぶれても読み取れる。
+        // A child line starts with `  ├── ` / `  └── `, and **each further level down adds one
+        // `│`** (`  │   ├── `). The root line has no indentation. The depth is decided only by
+        // counting the rule characters, so it can be read even if the way whitespace is put in
+        // varies a little.
         let trimmed = raw.trim_start();
         let bars = trimmed.chars().filter(|c| *c == '│').count();
         let head = trimmed.trim_start_matches(['│', ' ']);
@@ -282,7 +296,7 @@ fn documented_tree(section_31: &str) -> Vec<TreeLine> {
             _ => (raw.trim(), 0, None),
         };
         let (name, idx) = split_suffix(rest, " (idx=", ")").unwrap_or_else(|| {
-            panic!("{DOC_REL} の 3.1 のツリー行 `{raw}` が `名前 (idx=N)` の形になっていない")
+            panic!("the tree line `{raw}` of {DOC_REL} 3.1 is not of the form `name (idx=N)`")
         });
         lines.push(TreeLine {
             name,
@@ -293,15 +307,16 @@ fn documented_tree(section_31: &str) -> Vec<TreeLine> {
     }
     assert!(
         !lines.is_empty(),
-        "{DOC_REL} の 3.1 のツリー図から 1 行も読み取れなかった"
+        "could not read a single line from the tree diagram of {DOC_REL} 3.1"
     );
     lines
 }
 
-/// 3.2 の「カテゴリ | ファイル | …」表を読む。
+/// Reads the "Category | File | …" table of 3.2.
 ///
-/// 直前にある `SettingsPanel` のメソッド表は、1 列目が `名前 (N)` の形にならない
-/// （`container()` のように `(` の前に空白が無く、括弧の中も数字ではない）ので自然に落ちる。
+/// The method table of `SettingsPanel` just before it does not have the form `name (N)` in the
+/// first column (like `container()`, there is no space before the `(` and the contents of the
+/// parentheses are not a number either), so it naturally drops out.
 fn documented_table(section_32: &str) -> Vec<TableRow> {
     let mut rows = Vec::new();
     for line in section_32.lines() {
@@ -320,7 +335,7 @@ fn documented_table(section_32: &str) -> Vec<TableRow> {
         let files = backticked_rs_files(&file_cell);
         assert!(
             files.len() <= 1,
-            "{DOC_REL} の 3.2 の行 `{}` のファイル列に .rs が {} 個ある",
+            "the File column of the row `{}` of {DOC_REL} 3.2 has {} .rs files",
             cells[0],
             files.len()
         );
@@ -333,12 +348,12 @@ fn documented_table(section_32: &str) -> Vec<TableRow> {
     }
     assert!(
         !rows.is_empty(),
-        "{DOC_REL} の 3.2 のパネル表から 1 行も読み取れなかった。書式が変わっていないか確認する"
+        "could not read a single row from the panel table of {DOC_REL} 3.2. Check that the format has not changed"
     );
     rows
 }
 
-/// `名前 (N)` 形の文字列を (名前, N) に割る。数字として読めなければ `None`。
+/// Splits a string of the form `name (N)` into (name, N). `None` if N cannot be read as a number.
 fn split_suffix(text: &str, open: &str, close: &str) -> Option<(String, usize)> {
     let text = text.trim();
     let body = text.strip_suffix(close)?;
@@ -347,7 +362,7 @@ fn split_suffix(text: &str, open: &str, close: &str) -> Option<(String, usize)> 
     Some((body[..at].trim().to_string(), idx))
 }
 
-/// バッククォートで囲まれた `*.rs` をすべて取り出す。
+/// Extracts every `*.rs` enclosed in backticks.
 fn backticked_rs_files(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -364,30 +379,30 @@ fn backticked_rs_files(text: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 照合
+// Matching
 // ---------------------------------------------------------------------------
 
-/// 行を 1 行ずつ突き合わせ、食い違った位置だけを「文書 / 実装」で並べて panic する。
+/// Matches the rows one by one, and panics listing only the mismatched positions as "document /
+/// implementation".
 fn compare_rows(documented: &[String], measured: &[String], what: &str) {
     let mut msg = String::new();
     for i in 0..documented.len().max(measured.len()) {
-        let doc = documented
-            .get(i)
-            .map(String::as_str)
-            .unwrap_or("（行なし）");
-        let src = measured.get(i).map(String::as_str).unwrap_or("（行なし）");
+        let doc = documented.get(i).map(String::as_str).unwrap_or("(no row)");
+        let src = measured.get(i).map(String::as_str).unwrap_or("(no row)");
         if doc != src {
-            msg.push_str(&format!("  [{i}]\n    文書: {doc}\n    実装: {src}\n"));
+            msg.push_str(&format!(
+                "  [{i}]\n    document: {doc}\n    source:   {src}\n"
+            ));
         }
     }
     assert!(
         msg.is_empty(),
-        "{DOC_REL} の {what}が `CATEGORIES` とずれている。\
-         カテゴリを足す・並べ替えるときは文書側も同じ順序・同じ idx へ直す:\n{msg}"
+        "In {DOC_REL}, {what} has drifted from `CATEGORIES`. \
+         When adding or reordering categories, fix the document side to the same order and the same idx:\n{msg}"
     );
 }
 
-/// 3.1 の散文のカテゴリ数が `CATEGORIES` の件数と一致すること。
+/// The category count in the prose of 3.1 matches the number of entries in `CATEGORIES`.
 #[test]
 fn category_count_in_prose_matches_source() {
     let doc = read_repo_file(DOC_REL);
@@ -395,24 +410,29 @@ fn category_count_in_prose_matches_source() {
     assert_eq!(
         written,
         CATEGORIES.len(),
-        "{DOC_REL} の 3.1 が「{written} カテゴリ」と書いているが、`CATEGORIES` は {} 件",
+        "{DOC_REL} 3.1 says \"{written} categories\", but `CATEGORIES` has {} entries",
         CATEGORIES.len()
     );
 }
 
-/// 3.1 のツリー図が `CATEGORIES` の並び順・表示名・idx・親子と一致すること。
+/// The tree diagram of 3.1 matches the order, display names, idx and parent-child relations of
+/// `CATEGORIES`.
 #[test]
 fn tree_diagram_matches_categories() {
     let doc = read_repo_file(DOC_REL);
     let tree = documented_tree(section(&doc, "### 3.1 Overall structure"));
     let measured = measure();
 
-    // ツリー図は「行の並びと段の深さ」だけで親子を表すので、その表現が成り立つ前提を先に
-    // 確かめる。崩れると、図と `CATEGORIES` の行が 1 対 1 で対応していても**図が示す親が
-    // 実装の親と違う**——比較が通ったまま図だけ嘘になるので、比較の前に落とす。
+    // The tree diagram expresses parent-child only by "the order of lines and the depth of levels",
+    // so first confirm the premise on which that expression holds. If it breaks, even when the
+    // lines of the diagram and `CATEGORIES` correspond one to one, **the parent the diagram shows
+    // differs from the implementation's parent** — the comparison would pass while only the
+    // diagram becomes a lie, so fail before the comparison.
     //
-    // 前提: 子は親の直後に連続して並ぶ（図では直前の「1 段浅い行」の下にぶら下がって見える）。
-    // 深さは何段でもよい（#1484 で 3 段目が要った）ので、段ごとに直近の行を控えて突き合わせる。
+    // Premise: children line up consecutively right after their parent (in the diagram they look
+    // like they hang under the nearest line "one level shallower" above). Any number of levels is
+    // fine (a 3rd level was needed at #1484), so note the nearest line of each level and match
+    // against it.
     let mut last_at_depth: Vec<&str> = Vec::new();
     for (i, c) in CATEGORIES.iter().enumerate() {
         let depth = category_depth(c.id);
@@ -420,10 +440,10 @@ fn tree_diagram_matches_categories() {
             assert_eq!(
                 Some(parent),
                 last_at_depth.get(depth - 1).copied(),
-                "`{}`（idx={i}）の親は `{parent}` だが、図の上では直前の `{}` の子に見える。\
-                 子は親の直後に連続して並べる（`CATEGORIES` の並び順がそのままツリーの表示順）",
+                "the parent of `{}` (idx={i}) is `{parent}`, but in the diagram it looks like a child of the preceding `{}`. \
+                 Line children up consecutively right after their parent (the order of `CATEGORIES` is the display order of the tree as it is)",
                 c.id,
-                last_at_depth.get(depth - 1).copied().unwrap_or("（無し）")
+                last_at_depth.get(depth - 1).copied().unwrap_or("(none)")
             );
         }
         last_at_depth.truncate(depth);
@@ -442,16 +462,19 @@ fn tree_diagram_matches_categories() {
             .iter()
             .map(|m| fmt(&m.name, m.idx, m.depth))
             .collect::<Vec<_>>(),
-        "3.1 のツリー図",
+        "the tree diagram of 3.1",
     );
 
-    // 罫線は文書内で閉じた話（実装には現れない）。最後の子だけ `└`、それ以外は `├`。
+    // The rule characters are a matter closed within the document (they do not appear in the
+    // implementation). Only the last child gets `└`, the others get `├`.
     for (i, line) in tree.iter().enumerate() {
         let Some(connector) = line.connector else {
             continue;
         };
-        // 同じ段の兄弟が後ろに続いていなければ最後の子。**孫を挟んでも「続いている」**ので、
-        // 自分より深い行は読み飛ばし、最初に現れた「同じ段以下」の行で決める。
+        // If no sibling of the same level follows, it is the last child. **It still counts as
+        // "following" even with grandchildren in between**, so lines deeper than itself are
+        // skipped, and it is decided by the first line of "the same level or shallower" that
+        // appears.
         let is_last_child = tree[i + 1..]
             .iter()
             .find(|next| next.depth <= line.depth)
@@ -459,19 +482,20 @@ fn tree_diagram_matches_categories() {
         let expected = if is_last_child { '└' } else { '├' };
         assert_eq!(
             connector, expected,
-            "{DOC_REL} の 3.1 のツリー図で `{}` の罫線が `{connector}` になっている。\
-             親の最後の子だけ `└`、それ以外は `├` にする",
+            "in the tree diagram of {DOC_REL} 3.1 the rule character of `{}` is `{connector}`. \
+             Only the last child of a parent gets `└`, the others get `├`",
             line.name
         );
     }
 }
 
-/// `category.rs` から読んだ (id, パネルファイル) が `CATEGORIES` の実体と対応していること。
+/// The (id, panel file) read from `category.rs` corresponds to the substance of `CATEGORIES`.
 ///
-/// 文書との照合はこの読み取りに乗っているので、パーサが黙って空振りすると
-/// **比較そのものが緩む**（例: `panel_xxx::create` の呼び方を変えると全カテゴリが
-/// 「パネルなし」に見え、文書側と一致しなくなるどころか一致してしまう組み合わせもある）。
-/// 件数・`id` の並び・パネルの有無・ファイルの実在をここで押さえる。
+/// The check against the document rides on this reading, so if the parser silently idles,
+/// **the comparison itself loosens** (e.g. if the way `panel_xxx::create` is called changes, every
+/// category looks like "no panel", and there are combinations where that, far from mismatching the
+/// document side, happens to match it). The count, the `id` order, the presence of a panel, and
+/// the existence of the file are pinned here.
 #[test]
 fn source_panel_mapping_matches_categories() {
     let parsed = panel_files_in_source();
@@ -480,35 +504,37 @@ fn source_panel_mapping_matches_categories() {
     assert_eq!(
         parsed.len(),
         CATEGORIES.len(),
-        "{CATEGORY_SRC_REL} から読めた項目が {} 件で、`CATEGORIES` の {} 件と合わない。\
-         `CategorySpec {{` の書式が変わっていないか確認する",
+        "{} entries could be read from {CATEGORY_SRC_REL}, which does not match the {} of `CATEGORIES`. \
+         Check that the format of `CategorySpec {{` has not changed",
         parsed.len(),
         CATEGORIES.len()
     );
     for (i, (c, (id, file))) in CATEGORIES.iter().zip(parsed.iter()).enumerate() {
         assert_eq!(
             c.id, id,
-            "{CATEGORY_SRC_REL} の読み取り {i} 件目の id が `CATEGORIES` と合わない"
+            "the id of the {i}th entry read from {CATEGORY_SRC_REL} does not match `CATEGORIES`"
         );
         assert_eq!(
             c.make_panel.is_some(),
             file.is_some(),
-            "`{id}` のパネルの有無が `CATEGORIES` の値と読み取り結果で食い違う"
+            "the presence of a panel for `{id}` differs between the value of `CATEGORIES` and the reading result"
         );
         if let Some(file) = file {
             assert!(
                 on_disk.contains(file),
-                "`{id}` が呼ぶ `{file}` が {CATEGORY_DIR_REL} に無い"
+                "the `{file}` that `{id}` calls is not in {CATEGORY_DIR_REL}"
             );
         }
     }
 }
 
-/// 3.2 の表が `CATEGORIES` の並び順・表示名・番号・パネルファイル名と一致すること。
+/// The table of 3.2 matches the order, display names, numbers and panel file names of
+/// `CATEGORIES`.
 ///
-/// ファイル名は**行ごとに**突き合わせる。有無だけを見て名前は集合で照合する形にすると、
-/// 文書の 2 行でファイル名を入れ替えても「どちらも実在し集合も一致」で通ってしまい、
-/// 行と実装が食い違ったまま緑になる（PR#1597 のレビュー指摘）。
+/// File names are matched **row by row**. If only the presence were looked at and the names were
+/// checked as a set, swapping the file names of 2 rows of the document would pass as "both exist
+/// and the sets match", and it would stay green with rows and implementation mismatched (the
+/// review finding of PR#1597).
 #[test]
 fn panel_table_matches_categories() {
     let doc = read_repo_file(DOC_REL);
@@ -523,22 +549,22 @@ fn panel_table_matches_categories() {
     compare_rows(
         &rows.iter().map(fmt_doc).collect::<Vec<_>>(),
         &measured.iter().map(fmt_src).collect::<Vec<_>>(),
-        "3.2 のパネル表",
+        "the panel table of 3.2",
     );
 
     for row in &rows {
         match &row.file {
             Some(file) => assert!(
                 on_disk.contains(file),
-                "{DOC_REL} の 3.2 が `{}` に `{file}` を挙げているが {CATEGORY_DIR_REL}/{file} \
-                 は存在しない",
+                "{DOC_REL} 3.2 lists `{file}` for `{}`, but {CATEGORY_DIR_REL}/{file} \
+                 does not exist",
                 row.name
             ),
-            // グルーピング用カテゴリの行。`EmptyPanel` の注記と揃える。
+            // The row of a grouping category. Aligned with the `EmptyPanel` note.
             None => assert!(
                 row.file_cell.starts_with(NO_PANEL),
-                "{DOC_REL} の 3.2 の `{}` はパネルを持たない行なので、ファイル列は \
-                 `{NO_PANEL} （`EmptyPanel`）` の形にする（現在: `{}`）",
+                "`{}` in {DOC_REL} 3.2 is a row with no panel, so the File column should be of the \
+                 form `{NO_PANEL} (`EmptyPanel`)` (currently: `{}`)",
                 row.name,
                 row.file_cell
             ),
@@ -546,11 +572,13 @@ fn panel_table_matches_categories() {
     }
 }
 
-/// `category/` 配下の `panel_*.rs` が漏れなく・重複なく 3.2 の表に出ていること。
+/// The `panel_*.rs` files under `category/` all appear in the table of 3.2, without omission or
+/// duplication.
 ///
-/// #1594 のずれ（`panel_migemo.rs` は在るのに表に無い）はこの形で入る。行の並びだけを見る
-/// 上のテストは、パネル付きカテゴリの**件数が合っていれば**別のファイル名が書かれていても
-/// 気付けないので、ファイル名の集合はここで独立に押さえる。
+/// The drift of #1594 (`panel_migemo.rs` exists but is not in the table) gets in in this shape.
+/// The test above, which looks only at the order of rows, would not notice a different file name
+/// being written **as long as the count** of categories with panels matches, so the set of file
+/// names is pinned here independently.
 #[test]
 fn documented_panel_files_cover_category_directory() {
     let doc = read_repo_file(DOC_REL);
@@ -560,7 +588,7 @@ fn documented_panel_files_cover_category_directory() {
     for file in rows.iter().filter_map(|r| r.file.clone()) {
         assert!(
             documented.insert(file.clone()),
-            "{DOC_REL} の 3.2 に `{file}` の行が 2 つある"
+            "{DOC_REL} 3.2 has 2 rows for `{file}`"
         );
     }
 
@@ -569,41 +597,43 @@ fn documented_panel_files_cover_category_directory() {
     let extra: Vec<_> = documented.difference(&on_disk).cloned().collect();
     let mut msg = String::new();
     for f in &missing {
-        msg.push_str(&format!("  + `{f}`（実在するが表に無い）\n"));
+        msg.push_str(&format!("  + `{f}` (exists but is not in the table)\n"));
     }
     for f in &extra {
-        msg.push_str(&format!("  - `{f}`（表にあるが実在しない）\n"));
+        msg.push_str(&format!("  - `{f}` (is in the table but does not exist)\n"));
     }
     assert!(
         msg.is_empty(),
-        "{DOC_REL} の 3.2 の表と {CATEGORY_DIR_REL} の panel_*.rs が食い違っている:\n{msg}"
+        "the table of {DOC_REL} 3.2 and the panel_*.rs of {CATEGORY_DIR_REL} disagree:\n{msg}"
     );
 }
 
-/// **設定パネルのコントロール id は、パネルをまたいで一意**（#1885）。
+/// **Control ids of settings panels are unique across panels** (#1885).
 ///
-/// 全パネルのコントロールは設定ダイアログ 1 つの子孫として同時に存在する。id を宣言する側は
-/// 「パネルごとに帯を分ける」規約に従っているつもりでも、**帯の幅は 100 番ではなく実際には
-/// 10 番刻みで隣り合っている**ことがある（Google Drive が 800、Box が 810）。自分の帯の続きへ
-/// 素直に足すと、隣のパネルの id に重なる。
+/// The controls of all panels exist at the same time as descendants of the one settings dialog.
+/// Even if the side declaring ids believes it follows the convention of "separate a band per
+/// panel", **the width of a band is not 100 but may in fact be adjacent in steps of 10** (Google
+/// Drive is 800, Box is 810). Simply adding to the continuation of one's own band overlaps the id
+/// of the neighboring panel.
 ///
-/// 重なっても各パネルは自分のコンテナへ `GetDlgItem` するので普段は表に出ない——気付いたのは
-/// #1885 の実機検証で `EnumChildWindows` を回したときで、**同じ id の `STATIC` と `COMBOBOX` が
-/// 1 つのダイアログに並んでいた**。id で子孫を引く道具（自動化・アクセシビリティ・将来の
-/// ダイアログ全体の走査）から見ると、どちらが当たるかは列挙順しだいになる。
+/// Even when they overlap, each panel does `GetDlgItem` against its own container, so it normally
+/// does not show — it was noticed at #1885 when `EnumChildWindows` was run during verification on
+/// a real machine, and **a `STATIC` and a `COMBOBOX` with the same id were lined up in one
+/// dialog**. From a tool that looks up descendants by id (automation, accessibility, a future scan
+/// of the whole dialog), which one is hit depends on the enumeration order.
 ///
-/// 宣言そのものを数えるので、**次に足す帯にもそのまま効く**。
+/// It counts the declarations themselves, so **it works as is on the next band that is added**.
 #[test]
 fn panel_control_ids_are_unique_across_panels() {
     let mut owners: BTreeMap<i32, Vec<String>> = BTreeMap::new();
     let dir = repo_root().join(CATEGORY_DIR_REL);
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()))
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "rs"))
         .collect();
     files.sort();
-    assert!(!files.is_empty(), "{CATEGORY_DIR_REL} に .rs が無い");
+    assert!(!files.is_empty(), "{CATEGORY_DIR_REL} has no .rs");
 
     for path in &files {
         let name = path
@@ -625,15 +655,15 @@ fn panel_control_ids_are_unique_across_panels() {
     }
     assert!(
         msg.is_empty(),
-        "設定パネルのコントロール id が重複している（同じダイアログの子孫として同居する）:\n{msg}\
-         \n空いている帯へ移すこと。"
+        "settings panel control ids are duplicated (they coexist as descendants of the same dialog):\n{msg}\
+         \nMove them to a free band."
     );
 }
 
-/// `pub const ID_...: i32 = 123;` の宣言を `(定数名, 値)` で拾う。
+/// Picks up declarations of `pub const ID_...: i32 = 123;` as `(constant name, value)`.
 ///
-/// **型注釈まで含めて一致させる。** `i32` に絞ることで、レイアウト定数
-/// （`pub const XXX: (i32, i32, i32, i32) = ...`）やスタイルの `u32` を id と数えない。
+/// **It matches including the type annotation.** By narrowing to `i32`, layout constants
+/// (`pub const XXX: (i32, i32, i32, i32) = ...`) and the `u32` of styles are not counted as ids.
 fn declared_control_ids(code: &str) -> Vec<(String, i32)> {
     const DECL: &str = ": i32 = ";
     let mut out = Vec::new();

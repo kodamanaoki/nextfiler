@@ -1,13 +1,17 @@
-//! `docs/user/` がユーザー向けであり続けることと、リポジトリ全体の Markdown のリンクが
-//! 解決することを担保する（#1512）。
-//! 表示用語の表記の検査（#1607）は #2858 で外した（`JA_TERMS` の doc を参照）。
+//! Guarantees that `docs/user/` stays user-facing, and that the Markdown links of the whole
+//! repository resolve (#1512).
+//! The check of the notation of display terms (#1607) was removed at #2858 (see the doc of
+//! `JA_TERMS`).
 //!
-//! どれも「人が書いて人が古くする」種類の性質なので、機械で押さえる。
+//! All of these are properties of the kind that "a person writes and a person makes stale", so
+//! they are pinned by machine.
 //!
-//! **除外は書かない方針**にしてある。この手のテストは除外ルールの塊になりやすく、除外は
-//! *捨てる*操作なので、間違えると検出漏れ（＝黙って通る危険側）へ倒れる（#1544 の教訓）。
-//! そこで「走査した行数 == ファイルの総行数」「分類した件数 == 見つけたリンクの総数」を
-//! 等式で確かめ、後から誰かが `continue` を足しても落ちるようにしている。
+//! **The policy is not to write exclusions.** Tests of this kind easily turn into a heap of
+//! exclusion rules, and an exclusion is an operation that *throws away*, so getting it wrong falls
+//! to the side of missed detection (= the dangerous side where it silently passes; the lesson of
+//! #1544). So "the number of lines scanned == the total number of lines of the files" and "the
+//! number classified == the total number of links found" are checked with equations, so that the
+//! test fails even if someone later adds a `continue`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -18,25 +22,26 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// 走査に入れないディレクトリ。ビルド成果物と、リポジトリに含まれない入れ子の作業領域だけ。
+/// Directories kept out of the scan. Only build artifacts and nested work areas that are not part
+/// of the repository.
 const SKIPPED_DIRS: &[&str] = &["target", ".git", ".claude", "node_modules"];
 
-/// リポジトリ内の `.md` を全部集める。
+/// Collects every `.md` in the repository.
 fn markdown_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     collect(&repo_root(), &mut out);
     out.sort();
     assert!(
         !out.is_empty(),
-        "Markdown が 1 つも見つからない。走査の起点かスキップ規則が壊れている"
+        "not a single Markdown file was found; the starting point of the scan or the skip rule is broken"
     );
     out
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("unreadable {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリエントリを読めない").path();
+        let path = entry.expect("cannot read a directory entry").path();
         if path.is_dir() {
             let name = path
                 .file_name()
@@ -60,23 +65,25 @@ fn rel(path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 1. `docs/user/` に開発者向けの語彙を持ち込まない
+// 1. Do not bring developer vocabulary into `docs/user/`
 // ---------------------------------------------------------------------------
 
-/// そのまま含まれていたら開発者向けと判断する文字列。
+/// Strings judged to be developer-facing if contained as they are.
 const FORBIDDEN_SUBSTRINGS: &[(&str, &str)] = &[
-    ("src/", "実装のディレクトリ"),
-    (".rs", "実装ファイル名"),
-    ("docs/dev/", "開発者向けドキュメントのパス"),
+    ("src/", "implementation directory"),
+    (".rs", "implementation file name"),
+    ("docs/dev/", "path of the developer documentation"),
 ];
 
-/// 単語として含まれていたら落とす語（レイヤー名）。
+/// Words that fail the test if contained as a word (layer names).
 const FORBIDDEN_WORDS: &[&str] = &["domain", "application", "infrastructure", "presentation"];
 
-/// 内部の型・トレイト・定数の名前。ユーザー向けの文章に出る理由が無い。
+/// Names of internal types, traits and constants. There is no reason for them to appear in
+/// user-facing prose.
 ///
-/// 新しい型を文章へ持ち込ませたくないときはここへ足す。網羅ではなく、実際に仕様書へ
-/// 頻出してユーザー向けへ紛れ込みやすいものを並べてある。
+/// Add to this when you want to keep a new type out of the prose. It is not exhaustive; it lines
+/// up those that actually appear frequently in the specifications and easily slip into the
+/// user-facing documents.
 const FORBIDDEN_TYPES: &[&str] = &[
     "AppConfig",
     "AppError",
@@ -96,15 +103,18 @@ const FORBIDDEN_TYPES: &[&str] = &[
     "WritableFileSystem",
 ];
 
-/// `#1512` のような Issue 参照か。
+/// Whether something is an Issue reference like `#1512`.
 ///
-/// 色（`#B3261E`）や見出しへのアンカー（`#設定`）と取り違えないよう、`#` に続く
-/// 英数字を 1 つのトークンとして切り出してから「全部が数字で 2 桁以上」だけを拾う。
+/// So as not to confuse it with a color (`#B3261E`) or an anchor to a heading (`#設定`), the
+/// alphanumerics following the `#` are cut out as one token, and only "all digits, 2 or more
+/// digits" is picked up.
 ///
-/// **ちょうど 6 桁の数字は色として除く。** 英字を含む色（`#B3261E`）は「全部が数字」の条件で
-/// 既に落ちているが、`#353535`（交互行色 #1430 の既定色）のような**全桁が数字の色**はそれを
-/// すり抜けて Issue 参照として誤検出される。6 桁ちょうどという桁数だけで分けているのは、
-/// この追番（現在 4 桁）が 6 桁へ達しないため——達したらこの前提を見直すこと。
+/// **A number of exactly 6 digits is excluded as a color.** A color containing letters
+/// (`#B3261E`) already drops out under the condition "all digits", but a **color whose digits are
+/// all numeric**, like `#353535` (the default of the alternating row color of #1430), slips
+/// through that and is falsely detected as an Issue reference. The split is made by the digit
+/// count of exactly 6 only because this sequence number (currently 4 digits) will not reach 6
+/// digits — revisit this premise if it does.
 fn issue_refs(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let bytes: Vec<char> = line.chars().collect();
@@ -129,11 +139,12 @@ fn issue_refs(line: &str) -> Vec<String> {
     found
 }
 
-/// `issue_refs` が Issue 参照と色を取り違えないこと。
+/// `issue_refs` does not confuse an Issue reference with a color.
 ///
-/// 検出器そのものを測っておかないと、除外を広げすぎたとき（＝**黙って通る危険側**）に
-/// 気付けない。走査の等式（`scanned_lines == total_lines`）は「行を飛ばしていないか」しか
-/// 見ておらず、行の中身の判定がゆるむのは捕まえられない。
+/// Unless the detector itself is measured, we cannot notice when an exclusion is widened too far
+/// (= **the dangerous side where it silently passes**). The scan equation
+/// (`scanned_lines == total_lines`) only looks at "whether lines were skipped", and cannot catch
+/// the judgment of a line's contents getting loose.
 #[test]
 fn issue_refs_tell_issue_numbers_from_colors() {
     let refs = |line: &str| issue_refs(line);
@@ -141,26 +152,35 @@ fn issue_refs_tell_issue_numbers_from_colors() {
     assert_eq!(refs("詳細は #1430 を参照"), vec!["#1430"]);
     assert_eq!(refs("#43 と #1512 の 2 件"), vec!["#43", "#1512"]);
 
-    // 色は拾わない。英字を含むものは「全部が数字」の条件で、全桁が数字のものは桁数で落ちる。
+    // Colors are not picked up. Those with letters drop out under the condition "all digits", and
+    // those whose digits are all numeric drop out by digit count.
     assert!(refs(r##"executable = "#B3261E""##).is_empty());
     assert!(
         refs(r##"alternating_row_dark = "#353535""##).is_empty(),
-        "全桁が数字の色を Issue 参照として拾っている（#1430 で踏んだ穴）"
+        "a color of all-numeric digits is being picked up as an Issue reference (the hole hit at #1430)"
     );
     assert!(refs("#F0F0F0 と #353535").is_empty());
 
-    // 見出しへのアンカーと、1 桁は拾わない（従来どおり）。
+    // Anchors to headings, and 1 digit, are not picked up (as before).
     assert!(refs("[設定](#設定)").is_empty());
     assert!(refs("#1").is_empty());
 
-    // 除外は「6 桁ちょうど」に限る。前後の桁数まで巻き込むと、4 桁の Issue 参照が
-    // 拾えなくなる方向へ広がりやすい。
-    assert_eq!(refs("#999999"), Vec::<String>::new(), "6 桁は色として除く");
-    assert_eq!(refs("#12345"), vec!["#12345"], "5 桁は Issue 参照のまま");
+    // The exclusion is limited to "exactly 6 digits". Pulling in the neighboring digit counts too
+    // tends to spread in the direction where a 4-digit Issue reference can no longer be picked up.
+    assert_eq!(
+        refs("#999999"),
+        Vec::<String>::new(),
+        "6 digits are excluded as a color"
+    );
+    assert_eq!(
+        refs("#12345"),
+        vec!["#12345"],
+        "5 digits stay an Issue reference"
+    );
     assert_eq!(
         refs("#1234567"),
         vec!["#1234567"],
-        "7 桁は Issue 参照のまま"
+        "7 digits stay an Issue reference"
     );
 }
 
@@ -194,22 +214,24 @@ fn user_docs_avoid_developer_vocabulary() {
         .collect();
     assert!(
         files.len() >= 6,
-        "docs/user/ の Markdown が {} 件しか無い。移動や削除で走査から外れていないか",
+        "docs/user/ has only {} Markdown files. Check whether some dropped out of the scan by a move or deletion",
         files.len()
     );
 
     let mut total_lines = 0usize;
     let mut scanned_lines = 0usize;
-    // 除外を足すときはここを増やす。下の 2 つの assert が数を合わせる門になる。
+    // Increase this when adding an exclusion. The 2 asserts below are the gate that makes the
+    // numbers match.
     let skipped_lines = 0usize;
     let mut hits = String::new();
 
     for path in &files {
         let text =
-            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("unreadable {}: {e}", rel(path)));
         for (no, line) in text.lines().enumerate() {
             total_lines += 1;
-            // 除外は 1 つも持たない（持つなら skipped_lines を増やし、下の等式で数を合わせる）。
+            // It has no exclusions at all (if it had, increase skipped_lines and make the numbers
+            // match with the equation below).
             scanned_lines += 1;
 
             for (needle, why) in FORBIDDEN_SUBSTRINGS {
@@ -221,7 +243,7 @@ fn user_docs_avoid_developer_vocabulary() {
                 if contains_word(line, word) {
                     let _ = writeln!(
                         hits,
-                        "{}:{}: レイヤー名 `{word}` — {line}",
+                        "{}:{}: layer name `{word}` — {line}",
                         rel(path),
                         no + 1
                     );
@@ -229,13 +251,18 @@ fn user_docs_avoid_developer_vocabulary() {
             }
             for ty in FORBIDDEN_TYPES {
                 if line.contains(ty) {
-                    let _ = writeln!(hits, "{}:{}: 内部の名前 `{ty}` — {line}", rel(path), no + 1);
+                    let _ = writeln!(
+                        hits,
+                        "{}:{}: internal name `{ty}` — {line}",
+                        rel(path),
+                        no + 1
+                    );
                 }
             }
             for issue in issue_refs(line) {
                 let _ = writeln!(
                     hits,
-                    "{}:{}: Issue 参照 `{issue}` — {line}",
+                    "{}:{}: Issue reference `{issue}` — {line}",
                     rel(path),
                     no + 1
                 );
@@ -246,36 +273,37 @@ fn user_docs_avoid_developer_vocabulary() {
     assert_eq!(
         scanned_lines + skipped_lines,
         total_lines,
-        "走査から外れた行がある。除外を足すときは skipped_lines を数えること"
+        "there are lines left out of the scan. When adding an exclusion, count it in skipped_lines"
     );
     assert_eq!(
         skipped_lines, 0,
-        "このテストは除外を持たない設計。除外を足すなら、その分類ごと明示すること"
+        "this test is designed to have no exclusions. If you add one, spell it out together with its classification"
     );
     assert!(
         hits.is_empty(),
-        "docs/user/ は利用者向けの文書なので、実装の語彙を書かない。\n\
-         実装の都合を説明したくなったら docs/dev/ 側へ書き、ここには利用者から見える\n\
-         振る舞いだけを残すこと。\n\n{hits}"
+        "docs/user/ is documentation for users, so do not write implementation vocabulary in it.\n\
+         If you want to explain an implementation detail, write it on the docs/dev/ side, and leave\n\
+         here only the behavior visible to the user.\n\n{hits}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 2. Markdown の相対リンクが、見出しアンカーまで含めて解決する
+// 2. Markdown relative links resolve, down to the heading anchor
 // ---------------------------------------------------------------------------
 
-/// 1 本のリンクの分類。合計が「見つけたリンクの総数」と一致することを確かめる。
+/// The classification of one link. It is checked that the sum matches "the total number of links
+/// found".
 #[derive(Default)]
 struct LinkTally {
     external: usize,
-    /// 実体が在り、突き合わせる見出しアンカーは無い（アンカー無しのリンク、または
-    /// Markdown 以外への `foo.rs#L10` のような行番号アンカー）。
+    /// The target exists, and there is no heading anchor to match against (a link without an
+    /// anchor, or a line-number anchor like `foo.rs#L10` to something other than Markdown).
     resolved: usize,
-    /// 実体が在り、見出しアンカーも一致した。
+    /// The target exists, and the heading anchor matched too.
     resolved_anchor: usize,
-    /// 実体（ファイル）が見つからない。
+    /// The target (file) is not found.
     broken: usize,
-    /// 実体は在るが、その見出しにアンカーが着地しない（#1608）。
+    /// The target exists, but the anchor does not land on any of its headings (#1608).
     broken_anchor: usize,
 }
 
@@ -285,23 +313,25 @@ impl LinkTally {
     }
 }
 
-/// `open` で始まる並びを、対応する `close` まで読み飛ばして残りを返す。閉じなければ `None`。
+/// Skips a sequence that starts with `open` up to the matching `close` and returns the rest.
+/// `None` if it is not closed.
 ///
-/// 数えるのは 2 つ。入れ子——CommonMark はリンク先の括弧の対応を許すので、最初の `)` で
-/// 切ると `[設定](configuration(v2).md)` の `.md)` が本文側に残る。そして `\` による
-/// 打ち消し——`[設定](foo\)bar)` の `\)` は閉じではなく本文の括弧なので、数に入れると
-/// 途中で切れて `bar)` が残る。
+/// There are 2 things to count. Nesting — CommonMark allows balanced parentheses in the link
+/// destination, so cutting at the first `)` would leave the `.md)` of
+/// `[設定](configuration(v2).md)` on the body side. And escaping with `\` — the `\)` of
+/// `[設定](foo\)bar)` is a parenthesis of the body, not a close, so counting it would cut midway
+/// and leave `bar)`.
 ///
-/// 区切りも `\` も ASCII なので、バイトで走ってよい。多バイト文字の途中のバイトが
-/// これらと一致することは UTF-8 では起きず、切り出すのは区切りの直後だけなので
-/// 文字境界も割らない。
+/// Both the delimiters and `\` are ASCII, so it is fine to run by bytes. A byte in the middle of a
+/// multibyte character never matches these in UTF-8, and only the position right after a
+/// delimiter is cut out, so it does not split a character boundary either.
 fn skip_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            // 打ち消された 1 文字は区切りとして数えない。
+            // An escaped character is not counted as a delimiter.
             b'\\' => {
                 i += 2;
                 continue;
@@ -320,26 +350,29 @@ fn skip_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
     None
 }
 
-/// 見出しのリンクを、表示テキストだけに均す。
+/// Flattens the links in a heading down to only their display text.
 ///
-/// GitHub は**描画後の表示テキスト**からアンカーを作るので、リンク先の文字は入らない。
-/// `` ` `` や `*` と違ってリンク先は英数字を含むため、[`heading_slug`] の文字フィルターでは
-/// 消えない——`## [設定](configuration.md)` が `設定configurationmd` になってしまい、
-/// 正しい `#設定` を赤にする一方で、GitHub では着地しない `#設定configurationmd` を
-/// 通してしまう。参照形の `[設定][ref]` も同じで、ラベルの `ref` が残る。
+/// GitHub builds the anchor from the **display text after rendering**, so the characters of the
+/// link destination do not go in. Unlike `` ` `` and `*`, a link destination contains
+/// alphanumerics, so the character filter of [`heading_slug`] does not remove it —
+/// `## [設定](configuration.md)` would become `設定configurationmd`, turning the correct `#設定`
+/// red while letting through `#設定configurationmd`, which does not land on GitHub. The reference
+/// form `[設定][ref]` is the same, and the label `ref` remains.
 ///
-/// 落とすのは `]` の直後に続くリンク先——`(…)` と `[…]`——だけ。`[表示テキスト]` の角括弧
-/// そのものや `` ` `` `*` は文字フィルター側で消えるので触らない（`_` を巻き込む前処理は一切
-/// 置かない）。定義の無いラベルを GitHub はリンクにせず本文のまま出すが、それは文書側の
-/// 不具合なのでここでは区別しない。
+/// What it drops is only the link destination that follows right after `]` — `(…)` and `[…]`. The
+/// square brackets of `[display text]` themselves, `` ` `` and `*` vanish on the character filter
+/// side, so they are not touched (no preprocessing that pulls in `_` is placed at all). GitHub
+/// does not make a label with no definition into a link and shows it as body text, but that is a
+/// defect on the document side, so it is not distinguished here.
 fn strip_link_destinations(heading: &str) -> String {
     let mut out = String::new();
     let mut rest = heading;
     while let Some(at) = rest.find(']') {
-        // `]` までは表示テキスト側なので残す。
+        // Up to the `]` is the display text side, so keep it.
         let (text, tail) = rest.split_at(at + 1);
         out.push_str(text);
-        // 直後が `(` か `[` ならリンク先。それ以外は本文に出てきただけの角括弧。
+        // If a `(` or `[` follows right after, it is a link destination. Otherwise it is just a
+        // square bracket that appeared in the body.
         rest = match tail.as_bytes().first() {
             Some(b'(') => skip_balanced(tail, b'(', b')').unwrap_or(tail),
             Some(b'[') => skip_balanced(tail, b'[', b']').unwrap_or(tail),
@@ -350,16 +383,17 @@ fn strip_link_destinations(heading: &str) -> String {
     out
 }
 
-/// GitHub が見出しへ振るアンカー（`id`）の綴り。
+/// The spelling of the anchor (`id`) that GitHub assigns to a heading.
 ///
-/// 規則は「リンクを表示テキストへ均す → 前後の空白を落とす → 小文字化 → 英数字と
-/// `-` `_` 以外を捨てる → 空白を `-` へ」。
+/// The rule is "flatten links to their display text → drop surrounding whitespace → lowercase →
+/// discard everything except alphanumerics, `-` and `_` → turn whitespace into `-`".
 ///
-/// **装飾を剥がす前処理はリンク先だけに絞る。** `` ` `` `*` `[` `]` はどれも最後の文字
-/// フィルターで落ちるので触る必要が無く、剥がし用のパターンに `_` を混ぜて
-/// `zip_filename_encoding` のような見出しを壊す事故だけが無くなる（#1598 の調査で、
-/// 正しいアンカー 4 本を「壊れている」と誤検出した原因がこれだった。`_` を落とす実装へ
-/// 変異させると、今の文書では 13 本が赤になる）。`_` は GitHub 側でもそのまま残る。
+/// **The preprocessing that strips decoration is narrowed to link destinations only.** `` ` ``,
+/// `*`, `[` and `]` all drop out at the final character filter, so there is no need to touch
+/// them, and only the accident of mixing `_` into the stripping pattern and breaking a heading
+/// like `zip_filename_encoding` goes away (in the investigation of #1598, this was the cause of
+/// falsely detecting 4 correct anchors as "broken". Mutating to an implementation that drops `_`
+/// turns 13 red in the current documents). `_` remains as it is on the GitHub side too.
 fn heading_slug(heading: &str) -> String {
     let mut out = String::new();
     for c in strip_link_destinations(heading)
@@ -376,15 +410,16 @@ fn heading_slug(heading: &str) -> String {
     out
 }
 
-/// 1 ファイル分の見出しアンカーを集める。
+/// Collects the heading anchors of one file.
 ///
-/// コードブロックの中の `# ...` は見出しではない（`release.md` のシェル例など）ので数えない。
-/// 同じ綴りが 2 度出たら GitHub は 2 つ目以降へ `-1` `-2` を足すので、それも再現する。
+/// A `# ...` inside a code block is not a heading (such as the shell example in `release.md`), so
+/// it is not counted. When the same spelling appears twice, GitHub appends `-1`, `-2` to the
+/// second and later ones, so that is reproduced too.
 fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    // 開いた印を覚えておく。``` のブロックの中に例として書かれた ~~~ で閉じたことにすると、
-    // そこから先の見出しを丸ごと見失う。
+    // Remember the mark that opened it. If a ~~~ written as an example inside a ``` block were
+    // taken as closing it, every heading from there on would be lost sight of.
     let mut fence: Option<&str> = None;
 
     for line in text.lines() {
@@ -411,12 +446,12 @@ fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
         let Some(body) = line[hashes..].strip_prefix([' ', '\t']) else {
             continue;
         };
-        // 閉じの `#`（`## 見出し ##`）は本文ではない。
+        // A closing `#` (`## 見出し ##`) is not body text.
         let body = body.trim_end().trim_end_matches('#').trim_end();
 
-        // 採番は「まだ使われていない綴りに当たるまで進める」。base ごとの回数だけで決めると、
-        // `# foo` `# foo-1` `# foo` の 3 つ目が既にある `foo-1` と衝突して消える
-        // （GitHub は `foo` `foo-1` `foo-2` を振る）。
+        // The numbering "advances until it hits a spelling that is not yet used". If it were
+        // decided by the per-base count alone, the 3rd of `# foo` `# foo-1` `# foo` would collide
+        // with the existing `foo-1` and vanish (GitHub assigns `foo` `foo-1` `foo-2`).
         let base = heading_slug(body);
         let n = seen.entry(base.clone()).or_insert(0);
         let mut slug = base.clone();
@@ -428,24 +463,27 @@ fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
         out.insert(slug);
     }
 
-    // 閉じ忘れたコードブロックがあると、そこから先の見出しが丸ごと数えられず、
-    // アンカー検査が的外れな切れを並べる。数え方が壊れていること自体をここで落とす。
+    // If there is a code block that was never closed, the headings from there on are not counted at
+    // all, and the anchor check lines up off-target breaks. That the counting is broken is itself
+    // made to fail here.
     assert!(
         fence.is_none(),
-        "{path}: コードブロックが閉じていない（開いたままの {}）",
+        "{path}: a code block is not closed (the still-open {})",
         fence.unwrap_or_default()
     );
     out
 }
 
-/// `](path)` 形式のインラインリンクと `[label]: path` 形式の参照定義の両方を集める。
+/// Collects both the inline links of the form `](path)` and the reference definitions of the form
+/// `[label]: path`.
 ///
-/// **両方を見るのが要点。** 参照定義だけを取りこぼすと、docs を動かしたときにその分の
-/// 張り替え漏れが「リンク切れ 0 件」の顔をして通る（#1512 で実際に踏んだ）。
+/// **Looking at both is the point.** If only the reference definitions are missed, the relinking
+/// left undone for them passes with the face of "0 broken links" when docs are moved (actually hit
+/// at #1512).
 fn link_targets(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (no, line) in text.lines().enumerate() {
-        // インライン: ](...)
+        // Inline: ](...)
         let mut from = 0;
         while let Some(at) = line[from..].find("](") {
             let start = from + at + 2;
@@ -460,7 +498,7 @@ fn link_targets(text: &str) -> Vec<(usize, String)> {
                 None => break,
             }
         }
-        // 参照定義: [label]: path
+        // Reference definition: [label]: path
         if line.starts_with('[')
             && let Some(close) = line.find("]: ")
         {
@@ -477,40 +515,45 @@ fn is_external(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:")
 }
 
-/// 実体（ファイル）だけでなく `file.md#見出し` のアンカーまで確かめる（#1608）。
+/// Checks not only the target (file) but also the anchor of `file.md#heading` (#1608).
 ///
-/// アンカーを見ないと、見出しを改名しても参照側の張り替え漏れが「リンク切れ 0 件」の顔で
-/// 通る。#1598 で見出しを 2 本改名したときに手で 336 本を照合したところ、**無関係な既存の
-/// 切れが 1 本出てきた**（`commands.md` → `properties.md` の節番号だけ 2.1 のまま）。
+/// Without looking at anchors, relinking left undone on the referencing side passes with the face
+/// of "0 broken links" even if a heading is renamed. When 336 links were checked by hand as 2
+/// headings were renamed at #1598, **one unrelated existing break turned up** (only the section
+/// number in `commands.md` → `properties.md` was still 2.1).
 ///
-/// 同じファイル内を指す `](#見出し)` も同様に確かめる。目次から本文への参照はこの形なので、
-/// 見出しの改名で最初に切れるのはむしろこちら側になる。
+/// `](#heading)` pointing within the same file is checked likewise. References from a table of
+/// contents to the body are in this form, so what breaks first on a heading rename is rather this
+/// side.
 #[test]
 fn markdown_links_resolve() {
     let files = markdown_files();
 
-    // 参照される側のファイルを何度も読み直さないよう、見出しは先にまとめて集める。
-    // 鍵は canonicalize 済みのパス（リンクは `../` を含む相対形で書かれる）。
+    // So as not to re-read the referenced files many times, the headings are gathered up front.
+    // The key is the canonicalized path (links are written in a relative form containing `../`).
     let mut headings: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for path in &files {
         let text =
-            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("unreadable {}: {e}", rel(path)));
         let key = path
             .canonicalize()
-            .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(path)));
+            .unwrap_or_else(|e| panic!("cannot follow {}: {e}", rel(path)));
         headings.insert(key, heading_slugs(&text, &rel(path)));
     }
 
     let mut tally = LinkTally::default();
     let mut broken = String::new();
     let mut broken_anchors = String::new();
-    // 走査で見つけた総数。分類の合計とこれが一致することが、このテストの本当のガード。
+    // The total found by the scan. That the sum of the classification matches this is the real
+    // guard of this test.
     let mut found = 0usize;
 
     for path in &files {
         let text =
-            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
-        let dir = path.parent().expect("Markdown に親ディレクトリが無い");
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("unreadable {}: {e}", rel(path)));
+        let dir = path
+            .parent()
+            .expect("a Markdown file has no parent directory");
         for (no, target) in link_targets(&text) {
             found += 1;
             if is_external(&target) {
@@ -521,7 +564,7 @@ fn markdown_links_resolve() {
                 Some((file, anchor)) => (file, Some(anchor)),
                 None => (target.as_str(), None),
             };
-            // `#見出し` だけのリンクは、自分自身の見出しを指す。
+            // A link that is only `#heading` points at the file's own heading.
             let entity = if file_part.is_empty() {
                 path.clone()
             } else {
@@ -538,9 +581,10 @@ fn markdown_links_resolve() {
             };
             let key = entity
                 .canonicalize()
-                .unwrap_or_else(|e| panic!("{}:{no} の {target} を辿れない: {e}", rel(path)));
+                .unwrap_or_else(|e| panic!("{}:{no}: cannot follow {target}: {e}", rel(path)));
             match headings.get(&key) {
-                // Markdown 以外に見出しの概念は無い（`foo.rs#L10` など）。実体が在れば足りる。
+                // Outside Markdown there is no notion of headings (`foo.rs#L10` and the like). It
+                // is enough that the target exists.
                 None => tally.resolved += 1,
                 Some(slugs) if slugs.contains(anchor) => tally.resolved_anchor += 1,
                 Some(_) => {
@@ -554,51 +598,54 @@ fn markdown_links_resolve() {
     assert_eq!(
         tally.total(),
         found,
-        "見つけたリンク {found} 本のうち {} 本しか分類されていない。分類を素通りする経路\
-         （`continue` の足し忘れ）があると、その分のリンク切れが黙って通る",
+        "only {} of the {found} links found were classified. If there is a route that bypasses the classification \
+         (a forgotten `continue`), the broken links for it silently pass",
         tally.total()
     );
     assert!(
         tally.resolved > 0,
-        "解決した相対リンクが 0 件。走査そのものが壊れている"
+        "0 relative links resolved. The scan itself is broken"
     );
-    // アンカー付きのリンクが文書から消えると、切れ 0 件で緑になる。空回りはここで落とす。
+    // If links with anchors vanish from the documents, it turns green with 0 breaks. A vacuous
+    // run is made to fail here.
     assert!(
         tally.resolved_anchor > 0,
-        "見出しアンカーを 1 本も突き合わせていない。走査かスラッグ規則が壊れている"
+        "not a single heading anchor was matched. The scan or the slug rule is broken"
     );
     assert!(
         broken.is_empty(),
-        "解決できない Markdown リンクがある（{} 件）。docs を動かしたら、インライン \
-         `](...)` だけでなく参照定義 `[label]: ...` も張り替えること。\n\n{broken}",
+        "there are Markdown links that cannot be resolved ({} of them). When docs are moved, relink not only the inline \
+         `](...)` but also the reference definitions `[label]: ...`.\n\n{broken}",
         tally.broken
     );
     assert!(
         broken_anchors.is_empty(),
-        "リンク先のファイルは在るが、その見出しが無い（{} 件）。見出しを改名したら参照側の\n\
-         アンカーも張り替えること。アンカーの綴りは「小文字化 → 英数字と `-` `_` 以外を捨てる\n\
-         → 空白を `-` へ」で、`_` はそのまま残り、`.` `（）` `` ` `` は消える。日本語は\n\
-         GitHub の URL からコピーした `%E3%81%82` 形ではなく、見出しの文字のまま書く。\n\n\
+        "the target file exists, but its heading does not ({} of them). When a heading is renamed, relink the anchor on the\n\
+         referencing side too. The spelling of an anchor is \"lowercase → discard everything except alphanumerics, `-` and `_`\n\
+         → whitespace to `-`\"; `_` remains as it is, and `.`, `（）` and `` ` `` vanish. Write Japanese as the\n\
+         heading's own characters, not in the `%E3%81%82` form copied from a GitHub URL.\n\n\
          {broken_anchors}",
         tally.broken_anchor
     );
 }
 
-/// スラッグ規則そのものを実例で固定する。
+/// Pins the slug rule itself with real examples.
 ///
-/// 文書側が全部正しく書けている限り [`markdown_links_resolve`] は緑のままなので、規則を
-/// 取り違えて緩めても（＝切れを見逃す側へ倒しても）気付けない。実在の見出しと、その見出しを
-/// 指している実在のリンクの組をここへ直接置く。
+/// As long as the document side is all written correctly, [`markdown_links_resolve`] stays green,
+/// so even if the rule is mistaken and loosened (= tipped toward missing breaks), we cannot notice.
+/// A pair of a real heading and a real link pointing at that heading is placed here directly.
 #[test]
 fn heading_slug_follows_github_rules() {
-    // #1608 の切れの現場（commands.md → properties.md）。`.` と全角括弧は消え、空白は `-` へ。
+    // The site of the break of #1608 (commands.md → properties.md). The `.` and the full-width
+    // parentheses vanish, and whitespace becomes `-`.
     assert_eq!(
         heading_slug("2.2 どの FS で開くか（入口ごと）"),
         "22-どの-fs-で開くか入口ごと"
     );
-    // `_` は残る。ここを装飾扱いで剥がすと、実在するアンカーを壊れていると誤検出する
-    // （#2857 で英訳する前の configuration.md#13-zip_filename_encoding-の初回確定 がこの形。
-    // 英訳後の #13-initial-determination-of-zip_filename_encoding も `_` を残す）。
+    // `_` remains. If it were stripped as decoration, an anchor that really exists would be falsely
+    // detected as broken (`configuration.md#13-zip_filename_encoding-の初回確定`, before the English
+    // translation at #2857, was this form. `#13-initial-determination-of-zip_filename_encoding`
+    // after the translation also keeps the `_`).
     assert_eq!(
         heading_slug("1.3 `zip_filename_encoding` の初回確定"),
         "13-zip_filename_encoding-の初回確定"
@@ -607,35 +654,41 @@ fn heading_slug_follows_github_rules() {
         heading_slug("1.4 更新チェック（update_check）"),
         "14-更新チェックupdate_check"
     );
-    // 長音符 U+30FC は Lm（文字）なので残る。#1598 で揃えた表記がアンカーにも出る。
+    // The long vowel mark U+30FC is Lm (a letter), so it remains. The spelling unified at #1598
+    // also shows in the anchor.
     assert_eq!(heading_slug("フォルダー比較"), "フォルダー比較");
-    // リンクは表示テキストだけが残る。リンク先は英数字なので、文字フィルターでは消えない。
+    // For a link only the display text remains. The destination is alphanumeric, so the character
+    // filter does not remove it.
     assert_eq!(heading_slug("[設定](configuration.md)"), "設定");
     assert_eq!(
         heading_slug("3. [仮想パス](../architecture/virtual_path.md#形) の扱い"),
         "3-仮想パス-の扱い"
     );
-    // リンク先の括弧は対応を数える。最初の `)` で切ると `.md)` が本文側に残る。
+    // The parentheses of the destination are counted in pairs. Cutting at the first `)` would
+    // leave the `.md)` on the body side.
     assert_eq!(heading_slug("[設定](configuration(v2).md)"), "設定");
-    // `\` で打ち消された括弧は区切りではない。数に入れると途中で切れる。
+    // A parenthesis escaped with `\` is not a delimiter. Counting it would cut midway.
     assert_eq!(heading_slug(r"[設定](foo\)bar)"), "設定");
     assert_eq!(heading_slug(r"[設定](foo\(bar)"), "設定");
-    // 参照形もラベルは表示に出ない（ラベル内の打ち消しも同じ）。
+    // In the reference form too the label does not show in the display (the same for an escape
+    // inside the label).
     assert_eq!(heading_slug("[設定][config-ref]"), "設定");
     assert_eq!(heading_slug("[設定][]"), "設定");
     assert_eq!(heading_slug(r"[設定][re\]f]"), "設定");
-    // リンク先が続かない角括弧は表示テキストの一部。閉じないリンク先も本文として残す。
+    // A square bracket not followed by a destination is part of the display text. A destination
+    // that is not closed is also left as body text.
     assert_eq!(
         heading_slug("ユニットテスト (`src/` 内 `#[cfg(test)]`)"),
         "ユニットテスト-src-内-cfgtest"
     );
     assert_eq!(heading_slug("壊れた](リンク"), "壊れたリンク");
     assert_eq!(heading_slug("壊れた][リンク"), "壊れたリンク");
-    // 前後の空白は落ち、間の空白はその数だけ `-` になる。
+    // Surrounding whitespace is dropped, and whitespace in between becomes that many `-`.
     assert_eq!(heading_slug("  a  b  "), "a--b");
 }
 
-/// 見出しの数え方（コードブロック・見出しでない `#`・重複の採番）を固定する。
+/// Pins how headings are counted (code blocks, a `#` that is not a heading, and numbering of
+/// duplicates).
 #[test]
 fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
     let text = r#"# 見出し
@@ -653,24 +706,25 @@ fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
     assert!(slugs.contains("見出し"));
     assert!(
         !slugs.contains("これはシェルのコメント"),
-        "コードブロックの中の `#` を見出しに数えている。\
-         ``` のブロックの中に書かれた ~~~ で閉じたことにしていないか"
+        "a `#` inside a code block is being counted as a heading. \
+         Is a ~~~ written inside a ``` block being taken as closing it?"
     );
     assert!(!slugs.contains("空白が無いので見出しではない"));
     assert!(!slugs.contains("7-個は見出しではない"));
     assert!(slugs.contains("同じ名前"));
     assert!(
         slugs.contains("同じ名前-1"),
-        "2 つ目の同名見出しへ `-1` が振られていない"
+        "`-1` was not assigned to the second heading of the same name"
     );
-    assert_eq!(slugs.len(), 3, "数えた見出し: {slugs:?}");
+    assert_eq!(slugs.len(), 3, "headings counted: {slugs:?}");
 }
 
-/// 採番が、既に `-1` で終わっている見出しとぶつからないこと。
+/// The numbering does not collide with a heading that already ends in `-1`.
 ///
-/// GitHub は生成済みのアンカー全体に対して未使用になるまで番号を進めるので、
-/// `foo` / `foo-1` / `foo` は `foo` / `foo-1` / `foo-2` になる。base ごとの回数だけで
-/// 決めると 3 つ目も `foo-1` を作り、集合の上で消えて `#foo-2` を切れと判定してしまう。
+/// GitHub advances the number against the whole set of generated anchors until it is unused, so
+/// `foo` / `foo-1` / `foo` becomes `foo` / `foo-1` / `foo-2`. If it were decided by the per-base
+/// count alone, the 3rd would also make `foo-1`, vanish in the set, and `#foo-2` would be judged
+/// broken.
 #[test]
 fn heading_slugs_skip_numbers_that_are_already_taken() {
     let text = "# foo\n# foo-1\n# foo\n# foo\n";
@@ -682,7 +736,7 @@ fn heading_slugs_skip_numbers_that_are_already_taken() {
             .into_iter()
             .map(str::to_string)
             .collect::<BTreeSet<_>>(),
-        "数えた見出し: {slugs:?}"
+        "headings counted: {slugs:?}"
     );
 }
 
@@ -697,8 +751,10 @@ fn user_docs_do_not_link_outside_their_folder() {
             continue;
         }
         let text =
-            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(&path)));
-        let dir = path.parent().expect("Markdown に親ディレクトリが無い");
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("unreadable {}: {e}", rel(&path)));
+        let dir = path
+            .parent()
+            .expect("a Markdown file has no parent directory");
         for (no, target) in link_targets(&text) {
             if is_external(&target) || target.starts_with('#') {
                 continue;
@@ -711,8 +767,8 @@ fn user_docs_do_not_link_outside_their_folder() {
             let resolved = dir.join(without_anchor);
             let canonical = resolved
                 .canonicalize()
-                .unwrap_or_else(|e| panic!("{}:{no} の {target} を辿れない: {e}", rel(&path)));
-            if !canonical.starts_with(user_dir.canonicalize().expect("docs/user を辿れない")) {
+                .unwrap_or_else(|e| panic!("{}:{no}: cannot follow {target}: {e}", rel(&path)));
+            if !canonical.starts_with(user_dir.canonicalize().expect("cannot follow docs/user")) {
                 escapes.insert(format!("{}:{no}: {target}", rel(&path)));
             }
         }
@@ -720,31 +776,32 @@ fn user_docs_do_not_link_outside_their_folder() {
 
     assert!(
         checked > 0,
-        "docs/user/ の相対リンクが 0 件。走査が壊れている"
+        "docs/user/ has 0 relative links. The scan is broken"
     );
     assert!(
         escapes.is_empty(),
-        "docs/user/ はそれだけを配布物へ同梱できる状態に保つ。フォルダーの外へ出る相対リンクは\n\
-         リポジトリの URL（https://github.com/...）で書くこと。\n\n{}",
+        "docs/user/ is kept in a state where it alone can be bundled into the distribution. A relative link that leaves the folder\n\
+         must be written with a repository URL (https://github.com/...).\n\n{}",
         escapes.into_iter().collect::<Vec<_>>().join("\n")
     );
 }
 
 // ---------------------------------------------------------------------------
-// 5. 開発者向けドキュメントの索引が漏れない（#2591）
+// 5. The index of the developer documentation has no omissions (#2591)
 // ---------------------------------------------------------------------------
 
-/// `docs/dev/` 配下の文書は、すべて `docs/dev/README.md` の索引から辿れる。
+/// Every document under `docs/dev/` can be reached from the index of `docs/dev/README.md`.
 ///
-/// 索引は文書を足した人が手で書き足すので、足し忘れても何も壊れずに黙って古くなる。
-/// #2591 の監査では `home_view.md` / `popup_menu.md` / `accessibility.md` の 3 本が漏れていた。
-/// リンクが**解決するか**は [`markdown_links_resolve`] が見るので、ここでは**載っているか**だけを見る。
+/// The index is added to by hand by whoever adds a document, so even if it is forgotten nothing
+/// breaks and it silently goes stale. The audit of #2591 found 3 omitted: `home_view.md` /
+/// `popup_menu.md` / `accessibility.md`. **Whether a link resolves** is looked at by
+/// [`markdown_links_resolve`], so here only **whether it is listed** is looked at.
 #[test]
 fn dev_readme_lists_every_dev_doc() {
     let dev = repo_root().join("docs").join("dev");
     let readme = dev.join("README.md");
     let text =
-        fs::read_to_string(&readme).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(&readme)));
+        fs::read_to_string(&readme).unwrap_or_else(|e| panic!("unreadable {}: {e}", rel(&readme)));
 
     let listed: BTreeSet<PathBuf> = link_targets(&text)
         .into_iter()
@@ -762,18 +819,18 @@ fn dev_readme_lists_every_dev_doc() {
     collect(&dev, &mut docs);
     assert!(
         docs.len() > 1,
-        "docs/dev に Markdown が README しか見つからない。走査の起点が壊れている"
+        "only the README was found as Markdown in docs/dev. The starting point of the scan is broken"
     );
 
     let readme_key = readme
         .canonicalize()
-        .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(&readme)));
+        .unwrap_or_else(|e| panic!("cannot follow {}: {e}", rel(&readme)));
     let missing: Vec<String> = docs
         .iter()
         .filter(|path| {
             let key = path
                 .canonicalize()
-                .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(path)));
+                .unwrap_or_else(|e| panic!("cannot follow {}: {e}", rel(path)));
             key != readme_key && !listed.contains(&key)
         })
         .map(|path| rel(path))
@@ -781,8 +838,8 @@ fn dev_readme_lists_every_dev_doc() {
 
     assert!(
         missing.is_empty(),
-        "docs/dev/README.md の索引に載っていない文書がある（{} 件）。docs/dev に文書を足したら、\n\
-         README の該当する節の表へ 1 行足すこと。\n\n{}",
+        "there are documents not listed in the index of docs/dev/README.md ({} of them). When a document is added to docs/dev,\n\
+         add one row to the table of the relevant section of the README.\n\n{}",
         missing.len(),
         missing.join("\n")
     );
