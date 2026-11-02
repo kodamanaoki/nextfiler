@@ -60,7 +60,7 @@ Infrastructure
   repository                   profile JSON + DPAPI token file
 ```
 
-No crate was added for Seafile: the client uses `reqwest` (`json`, `multipart`, `stream`) and
+No crate was added for Seafile: the client uses `reqwest` (`json`, `form`, `multipart`, `stream`) and
 `serde_json`, the same HTTP stack as WebDAV, S3 and the cloud file systems. `hex` encodes the user
 name into the profile ([§2](#2-addresses-and-endpoint-identity)) and `chrono` parses ISO 8601 times.
 
@@ -137,8 +137,9 @@ All entry points end in `ConnectFlow::connect_seafile`:
 
 How these were counted: `ModalDialogKind::SeafileConnect` is built at `NetworkHandler`
 (`command_handler/network.rs`) and at `KeyboardHandler::connect_dialog_for`
-(`keyboard/navigation.rs`; the other matches there are its unit test) and consumed in one place,
-the `Kind::SeafileConnect` arm of the modal-dialog dispatcher (`app_messages.rs`).
+(`keyboard/navigation.rs`) and consumed in one place, the `Kind::SeafileConnect` arm of the
+modal-dialog dispatcher (`app_messages.rs`); production code only — the other matches are the unit
+test of `connect_dialog_for` and the name table of `src/tests/modal_pump.rs`.
 `ConnectFlow::connect_seafile` has two callers, `open_seafile_connect` and `ConnectFlow::connect`,
 and `SeafileConnectDialog::show` has one, `connect_seafile`.
 
@@ -171,7 +172,7 @@ or folder that was typed ([§3.2](#32-flow)). The dialog never fills in the pass
      account uses two-factor authentication, and the dialog reopens with the server, port, user,
      *Use HTTPS*, *Save credentials* **and the password** kept, the focus on the code field;
    - **rejected** (`AuthenticationError` — a wrong password or a wrong code): the error is shown and
-     the dialog reopens with everything kept except the password;
+     the dialog reopens with everything kept except the password and the two-factor code;
    - any other failure (no connection, a redirect, an unexpected response): the error is shown and
      the flow ends.
 
@@ -249,7 +250,8 @@ self-signed development server is reached over `seafilehttp://`.
 
 The origin is `https://host` or `http://host:port`; **the default port of the scheme is left out**
 (`SeafileEndpoint::origin`), so the URLs Seafile builds from the `Host` header agree with the ones
-NextFiler sends. An IPv6 literal is put in brackets in the URL.
+NextFiler sends. `origin` puts an IPv6 literal in brackets, but no entry point can deliver one: the
+address parser and the dialog's server field both split the port at the last `:`.
 
 **Redirects are not followed** (`Policy::none()`). Following a `301` or `302` would turn a `POST`
 into a `GET` and lose the operation silently, and a redirect from `http` to `https` means the
@@ -603,10 +605,13 @@ interface. There is no API that deletes a single item permanently, so:
 
 ### 9.9 Timestamps and attributes
 
-The Web API returns only the modified time (no creation or access time). Seafile cannot set it:
-`update_timestamps` and `set_attributes` fail with `Io(Unsupported)`, the date fields of the
-Properties dialog are disabled ([Properties](../ui/dialogs/properties.md)), and a copied file
-carries the time of the copy. The read-only and encrypted attributes are derived from the
+The Web API returns only the modified time (no creation or access time). NextFiler does not change
+it: `update_timestamps` and `set_attributes` fail with `Io(Unsupported)` (the client calls no API
+that sets the time of an existing item), and the date fields of the Properties dialog are disabled
+([Properties](../ui/dialogs/properties.md)). An upload does not send the source's time either: the
+upload form accepts `last_modify`, but `open_write` does not receive the original time, so a file
+copied in from another file system carries the time of the upload. The time of an item after a
+server-side `fileops` copy or move has not been measured. The read-only and encrypted attributes are derived from the
 permission and the library ([§9.2](#92-libraries)) and cannot be changed.
 
 ### 9.10 Names
@@ -676,12 +681,13 @@ status-based mapping of [§8.2](#82-errors) is meant to survive wording changes,
   and a lost race leaves an item named `x (1)` on the server, reported by name
   ([§9.3](#93-the-server-renames-on-a-conflict)).
 - Overwriting a folder is refused ([§9.7](#97-copy-move-and-duplicate)).
-- Names containing `\` cannot be addressed, and names containing `:` cannot be copied or moved to
-  another folder ([§9.10](#910-names)).
+- Names containing `\` cannot be addressed, and names containing `:` cannot be copied, duplicated or
+  moved on the server (`fileops`); a move within the same folder and a transfer to another file
+  system are not affected ([§9.10](#910-names)).
 - No permanent deletion, no `remove_empty_dir`, and deletions cannot be undone in NextFiler
   ([§9.8](#98-delete)).
-- Timestamps cannot be changed and are not preserved by a copy; there is no creation time
-  ([§9.9](#99-timestamps-and-attributes)).
+- Timestamps cannot be changed, an upload does not keep the source's modified time (`last_modify`
+  is not sent), and there is no creation time ([§9.9](#99-timestamps-and-attributes)).
 - No resume and no retry of a download or upload ([§9.5](#95-writing), [§9.6](#96-reading)).
 - The progress of a native copy or move is counted in items, and it is not recorded for Undo
   ([§9.7](#97-copy-move-and-duplicate)).
@@ -698,7 +704,7 @@ status-based mapping of [§8.2](#82-errors) is meant to survive wording changes,
 | `path_tests` (10) | none | yes | `/<repo_id>/<path>` parsing and building, `\` normalization, parent and name, the library-level refusal, a canonical URL passed by mistake |
 | `error_tests` (10) | none | yes | the three body shapes, status → `AppError`, `name invalid`, `443`, `io::Error` kinds |
 | `client_tests` (37) | `mockito` | yes | sign-in outcomes (code required versus wrong code, the `X-SEAFILE-OTP` header sent only with a code), `Authorization` on API requests, retirement, library de-duplication by id, encrypted flag, time parsing, query encoding, `obj_name`, `fileops` without `sync-batch`, the `:` refusal, links, redirects not followed |
-| `transfer_tests` (16) | `mockito` | yes | multipart body with `replace=1`, length or chunked, empty file, server error and non-array success at `flush`, no `Authorization` on links, drop and cancel without commit, progress, the download check before returning |
+| `transfer_tests` (15) | `mockito` | yes | multipart body with `replace=1`, length or chunked, empty file, server error and non-array success at `flush`, no `Authorization` on links, drop and cancel without commit, progress, the download check before returning |
 | `filesystem_tests` (36) | `mockito` | yes | same-name libraries, attributes, the encrypted refusal, `try_exists` that does not fold `403` into "absent", server-renamed creation and rename, exclusive create, library-level refusals, partial deletion, the self and subtree refusal, conflict choices, overwrite order and its failures, `:` names, same-folder move, duplicate, `browser_url` |
 | `connections_tests` (18), `repository` (2) | `mockito` for the sign-in and `ping` tests, none otherwise | yes | scheme and port, credential keys that do not collide on punctuation, only `ApiToken` accepted, *Save credentials* off deletes the token, re-registration and retirement, `disconnect` and `forget`, resolve with and without a user, ambiguity |
 | `connect_flow` (`test_seafile_reopen_keeps_save_choice_and_clears_password`), `seafile_connect_dialog` (2), `connect_dialog_for`, `virtual_path` (11 Seafile tests) | none | yes | what the dialog keeps on reopening, server and port normalization, routing of an unconnected address, parsing and display |
