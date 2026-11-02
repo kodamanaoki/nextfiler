@@ -93,9 +93,9 @@ automatically.
               (a thread is started for each job that can run), Concurrent goes to a dedicated thread
               (both kinds of thread are STA with COM initialized)
 3. Execution: FileJob::execute() delegates to the target FileSystem implementation. Local uses
-              IFileOperation (Win32 API; only the creating operations create_dir / create_file use
-              std::fs, #1705. Only on access denied does it recreate the item through the shell
-              (NewItem) and elevate, #2344);
+              IFileOperation for copy, move, rename and delete, and std::fs for creation (#1705;
+              the shell's NewItem only to elevate on access denied, #2344); the route of each
+              operation: filesystem/local.md;
               cloud / SFTP / FTP / WebDAV and the like use the transfer code of each implementation
 4. Progress : put the progress in AppMessage::FileOpProgress and PostMessageW it to the main window
               with WM_APP_DISPATCH

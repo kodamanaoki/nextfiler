@@ -777,7 +777,9 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 
 #### local_filesystem submodules (`src/infrastructure/local_filesystem/`)
 
-The implementation of `LocalFileSystem` is split into submodules by responsibility.
+The implementation of `LocalFileSystem` is split into submodules by responsibility. Which Windows API
+each operation goes through, and how it handles the Recycle Bin, elevation and partial failure, is in
+[Local File System Operations](specs/filesystem/local.md).
 
 | Module          | Responsibility                               |
 | --------------- | -------------------------------------------- |

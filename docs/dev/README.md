@@ -77,6 +77,7 @@ Instructions for installing, operating and configuring the application are in th
 | ----------------------------------------------------------- | -------------------------------- |
 | [Path Handling](specs/filesystem/path_handling.md)          | Notation and normalization of `VirtualPath` |
 | [VirtualPath](architecture/virtual_path.md)                 | Design of the path abstraction   |
+| [Local File System Operations](specs/filesystem/local.md)   | The Windows API behind each local operation, the Recycle Bin, elevation, attributes, timestamps and links |
 | [SharePoint](specs/filesystem/sharepoint.md)                | SharePoint Online                |
 | [OneDrive](specs/filesystem/onedrive.md)                    | OneDrive (Business and Personal) |
 | [Google Drive](specs/filesystem/google_drive.md)            | Google Drive                     |
