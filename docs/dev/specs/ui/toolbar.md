@@ -76,7 +76,7 @@ The id, display name, glyph, shortcut notation and enabling condition are held a
 `commands::resolve_layout(config, resolve)` is a pure function that makes a `CommandBarLayout { primary, overflow }` (each column is a sequence of `CommandBarEntry::Command(id)` / `Separator`) by overlaying `[command_bar]` on the default. The old `PRIMARY` / `PRIMARY_GROUP_BREAKS` / `OVERFLOW` constants are **non-public materials of the default configuration** (assembled by `default_layout()`), and the band and "…" do not look at them directly.
 
 - Independently for each column (`primary` / `overflow`), if nothing is written it is the default column, and if `[]` it is empty.
-- Each element is a command name (the same name and aliases as the palette and `[keybindings]`. The separators `-` / `_` and case are ignored), an alias of `[[user_commands]]`, or `"separator"` (a separator line).
+- Each element is a command name (the same name and aliases as the palette and `[keybindings]`. The separators `-` / `_` and case are ignored), an alias of `[[user_commands]]` ([user command specification §4.3](../operations/user_commands.md#43-bindings-follow-reordering)), or `"separator"` (a separator line).
 - Unknown names, commands that do not appear in the command palette (not wired to `WM_COMMAND` = `in_palette == false`) and duplicates (the first wins in the order primary → overflow, across both columns) are ignored with a warning log. Separator lines are, after the acceptance is decided, merged so that consecutive ones become one, and those at the head and the end are removed.
 - The setting is kept as the written string, and is not normalized and written back on save (unknown names do not disappear either).
 

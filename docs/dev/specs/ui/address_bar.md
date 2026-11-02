@@ -340,7 +340,7 @@ the whole band is drawn as **an island that looks the same as the input field** 
 When the string confirmed in `Edit` mode matches the `alias` of `[[user_commands]]` (#1344), that registration is
 launched. It is the equivalent of Total Commander's Alias: typing `np` and pressing `Enter` opens the editor
 (it is confirmed by keystroke rather than chosen from a list. The rules of aliases are in
-[commands.md](../operations/commands.md#user-defined-commands-1344)).
+[user_commands.md](../operations/user_commands.md#4-aliases-1344)).
 
 ### 10.1 Conditions for launching (suppressing misfires)
 

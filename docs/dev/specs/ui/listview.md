@@ -865,7 +865,7 @@ The item ids are the dynamic band `MOUNT_LETTER_CMD_FIRST` (0x7440 and up, 26 sl
 
 ### Listing user commands (#1440)
 
-If `context_menus = ["item"]` / `["background"]` is written in a `[[user_commands]]` registration, it is lined up flat at the end of that right-click menu ([configuration spec 1.7](../operations/configuration.md#17-user-defined-external-commands-user_commands)). A registration that does not write it is, as before, dedicated to the `Ctrl+U` launcher, and the appearance of an existing settings file does not change.
+If `context_menus = ["item"]` / `["background"]` is written in a `[[user_commands]]` registration, it is lined up flat at the end of that right-click menu ([configuration spec 1.7](../operations/configuration.md#17-user-defined-external-commands-user_commands)). A registration that does not write it is, as before, dedicated to the `Ctrl+U` launcher, and the appearance of an existing settings file does not change. What is listed, the narrowing by `patterns` / `when` and the macros are specified in the [user command specification](../operations/user_commands.md#2-where-a-user-command-appears).
 
 The listing is done at **the one merge point after leaving the item / folder branching**. What decides whether to list is only "which menu it is", so writing it into the 2 branches would split the same decision (the same type as #1718). The item ids are the same dynamic band (`USER_CMD_FIRST`) as the launcher's, and **the basis is the display order after narrowing (slot)**. If the band's upper limit (64 slots) is applied before narrowing, a registration that matches the condition becomes unreachable when it is beyond the limit (#1358 / PR #1923 review P3).
 
