@@ -1,20 +1,22 @@
-//! ユーザー定義コマンドのエイリアス層（#1344）。
+//! The alias layer of user-defined commands (#1344).
 //!
-//! `[[user_commands]]`（#867）の各登録に付けた英単語名（`alias`）を、内蔵コマンドと
-//! **同じ語空間**へ載せる。パレット（`:`）の候補として第一級に並び、`[keybindings]` からも
-//! 名指しできる。
+//! Puts the English-word name (`alias`) attached to each registration of `[[user_commands]]`
+//! (#867) into **the same word space** as the built-in commands. It lines up as a first-class
+//! candidate in the palette (`:`) and can also be addressed by name from `[keybindings]`.
 //!
-//! # 採否をここ 1 か所へ寄せる理由
+//! # Why the accept / reject decision is gathered in this one place
 //!
-//! パレットとキー割当が別々に採否を判定すると、「パレットには出るのにキーからは動かない」
-//! 「内蔵に負けたはずの語がキーからだけ効く」というずれが出る。どちらも [`resolve`] を通す。
+//! If the palette and the key bindings decided accept / reject separately, mismatches would
+//! appear such as "it shows in the palette but does not work from the key" and "a word that should
+//! have lost to a built-in works only from the key". Both go through [`resolve`].
 //!
-//! # 内蔵が勝つ
+//! # Built-ins win
 //!
-//! 内蔵コマンドの語空間（コマンド名＋エイリアス、#1355 で全体一意）と衝突するエイリアスは
-//! **採用しない**。逆にユーザー側を勝たせると `copy` や `delete` を黙って外部ツールへ
-//! 差し替えられてしまい、破壊的操作の取り違えが診断できない。落とした語は
-//! [`AliasConflict`] として返し、呼び出し側が `log::warn!` や設定ダイアログの検証に使う。
+//! An alias that collides with the word space of the built-in commands (command names + aliases,
+//! globally unique since #1355) is **not adopted**. If the user side won instead, `copy` or
+//! `delete` could be silently replaced with an external tool, and a mix-up of destructive
+//! operations could not be diagnosed. The dropped word is returned as [`AliasConflict`], and the
+//! caller uses it for `log::warn!` and for the validation in the settings dialog.
 
 use crate::domain::config::{AppConfig, UserCommandConfig};
 use crate::presentation::command_registry::{COMMANDS, is_well_formed_word, normalize_word};
@@ -22,36 +24,42 @@ use crate::presentation::components::menu;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// パレット・キー割当から名指しできるユーザー定義コマンド 1 件。
+/// One user-defined command that can be addressed by name from the palette and the key bindings.
 ///
-/// **並び順 index は「今この設定の中での位置」でしかなく、登録の同一性ではない。** ここから
-/// 実行へ渡すのは常に [`alias`](Self::alias) のほうで、index は採否の判定（帯の上限）と
-/// ランチャーとの突き合わせにしか使わない。
+/// **The order index is merely "the position in the current settings" and is not the identity of
+/// the registration.** What is passed from here to execution is always [`alias`](Self::alias);
+/// the index is used only for the accept / reject decision (the limit of the band) and for
+/// matching against the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserEntry {
-    /// `config.user_commands()`（実行できる登録だけの列）での並び順。
+    /// The order in `config.user_commands()` (the sequence of only the registrations that can be
+    /// run).
     pub index: usize,
-    /// 設定に書かれたままのエイリアス。**登録を指す唯一の安定した識別子**。
+    /// The alias as written in the settings. **The only stable identifier that points at a
+    /// registration.**
     pub alias: String,
-    /// ランチャーにも出る表示名。パレットの行の左側になる。
+    /// The display name that also appears in the launcher. It becomes the left side of a row in
+    /// the palette.
     pub display: String,
 }
 
-/// エイリアスを採用できない理由。
+/// The reason an alias cannot be adopted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AliasProblem {
-    /// 語形が規約（`^[a-z0-9]+(-[a-z0-9]+)*$`）に反する。
+    /// The word form violates the convention (`^[a-z0-9]+(-[a-z0-9]+)*$`).
     Malformed,
-    /// 内蔵コマンドの語空間（コマンド名・エイリアス）と衝突する。
+    /// Collides with the word space of the built-in commands (command names, aliases).
     Builtin,
-    /// 先に出たユーザー定義コマンドのエイリアスと衝突する（先に書いたほうが勝つ）。
+    /// Collides with the alias of a user-defined command that came earlier (the one written
+    /// first wins).
     Duplicate,
-    /// 帯（[`menu::USER_CMD_CAPACITY`]）に載らない位置にあり、そもそも id を振れない。
+    /// It is at a position that does not fit in the band ([`menu::USER_CMD_CAPACITY`]), so an id
+    /// cannot be assigned in the first place.
     OutOfBand,
 }
 
 impl AliasProblem {
-    /// 理由を説明する i18n キー（`user-command-alias-*`）。
+    /// The i18n key that explains the reason (`user-command-alias-*`).
     pub fn message_key(self) -> &'static str {
         match self {
             AliasProblem::Malformed => "user-command-alias-malformed",
@@ -62,26 +70,29 @@ impl AliasProblem {
     }
 }
 
-/// 採用できなかったエイリアス 1 件。
+/// One alias that could not be adopted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasConflict {
-    /// `config.user_commands()`（実行できる登録だけの列）での並び順。
+    /// The order in `config.user_commands()` (the sequence of only the registrations that can be
+    /// run).
     ///
-    /// [`UserEntry::index`] と同じ基準。同じエイリアスが複数行に現れうるので、どの行の話かは
-    /// 文字列ではなくここで特定する（設定ダイアログが「この行は採用されたか」を引くのに使う）。
+    /// The same basis as [`UserEntry::index`]. The same alias can appear on several rows, so which
+    /// row is meant is identified here rather than by the string (the settings dialog uses it to
+    /// look up "was this row adopted").
     pub index: usize,
-    /// 設定に書かれたままのエイリアス。
+    /// The alias as written in the settings.
     pub alias: String,
-    /// その登録の表示名（どの行の話かを利用者へ示すため）。
+    /// The display name of that registration (to show the user which row is meant).
     pub display: String,
-    /// 落とした理由。
+    /// The reason it was dropped.
     pub problem: AliasProblem,
 }
 
-/// 内蔵コマンドの語空間（コマンド名＋エイリアス）を正規化した集合。
+/// The normalized set of the word space of the built-in commands (command names + aliases).
 ///
-/// `COMMANDS` は静的なので 1 度だけ組む。パレットは打鍵のたびに [`resolve`] を呼ぶため、
-/// ここで全語を毎回正規化すると 1 打鍵ごとに同じ確保を繰り返すことになる。
+/// `COMMANDS` is static, so it is built only once. The palette calls [`resolve`] on every
+/// keystroke, so normalizing every word here each time would repeat the same allocation on every
+/// keystroke.
 fn builtin_words() -> &'static HashSet<String> {
     static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
     WORDS.get_or_init(|| {
@@ -93,14 +104,17 @@ fn builtin_words() -> &'static HashSet<String> {
     })
 }
 
-/// 設定から、名指しできる登録と採用できなかったエイリアスを一度に求める（#1344）。
+/// From the settings, obtains in one pass the registrations that can be addressed by name and the
+/// aliases that could not be adopted (#1344).
 ///
-/// 走査するのは `config.user_commands()`——**ランチャーが並べるのと同じ列**で、index も
-/// そこ基準である。別の列（`config.user_commands` の生の配列）を使うと、表示名や実行
-/// ファイルを欠く編集途中の登録が index をずらし、パレットから選んだのと違うコマンドが
-/// 起動する。
+/// What it scans is `config.user_commands()` — **the same sequence the launcher lines up**, and
+/// the index is based on it too. If another sequence (the raw array `config.user_commands`) were
+/// used, a registration in the middle of editing that lacks a display name or an executable
+/// would shift the index, and a different command from the one chosen in the palette would be
+/// launched.
 ///
-/// エイリアスを持たない登録は、採用にも衝突にも数えない（従来どおりランチャー専用）。
+/// A registration without an alias is counted neither as adopted nor as a conflict (launcher-only,
+/// as before).
 pub fn resolve(config: &AppConfig) -> (Vec<UserEntry>, Vec<AliasConflict>) {
     let mut entries: Vec<UserEntry> = Vec::new();
     let mut conflicts: Vec<AliasConflict> = Vec::new();
@@ -143,11 +157,11 @@ pub fn resolve(config: &AppConfig) -> (Vec<UserEntry>, Vec<AliasConflict>) {
     (entries, conflicts)
 }
 
-/// エイリアス 1 件が使えるかを判定し、使えるなら正規化した語を返す。
+/// Decides whether one alias can be used, and if so returns the normalized word.
 ///
-/// `taken` は**既に他の登録が押さえている**正規化済みの語。[`resolve`] と設定ダイアログの
-/// 入力チェックが同じこの関数を通ることで、「ダイアログは通したのにパレットに出ない」
-/// （またはその逆）が起きない。
+/// `taken` is the normalized words **already held by other registrations**. Because [`resolve`]
+/// and the input check of the settings dialog go through this same function, "the dialog accepted
+/// it but it does not show in the palette" (or the reverse) cannot happen.
 fn classify(alias: &str, taken: &HashSet<String>) -> Result<String, AliasProblem> {
     if !is_well_formed_word(alias) {
         return Err(AliasProblem::Malformed);
@@ -162,23 +176,29 @@ fn classify(alias: &str, taken: &HashSet<String>) -> Result<String, AliasProblem
     Ok(word)
 }
 
-/// 編集後の登録を**元の位置へ差し込んだ全体**を [`resolve`] に通し、その行のエイリアスが
-/// 採用されるかを見る（#1344）。使えるなら `None`、駄目ならその理由を返す。
+/// Passes **the whole with the edited registration inserted at its original position** through
+/// [`resolve`] and sees whether that row's alias would be adopted (#1344). Returns `None` if it
+/// can be used, and the reason if not.
 ///
-/// 設定ダイアログの入力チェック用。`entries` は編集前の全登録（`config.user_commands` の
-/// 生の配列）、`editing` は編集中の行の位置（追加なら `None`）、`candidate` は保存しようと
-/// している登録。
+/// For the input check of the settings dialog. `entries` is all the registrations before editing
+/// (the raw array `config.user_commands`), `editing` is the position of the row being edited
+/// (`None` for an addition), and `candidate` is the registration about to be saved.
 ///
-/// **判定を自前で組み立て直さず [`resolve`] を通すのが肝**（PR #1534 レビュー P2 ×2）。
-/// 「他の行の alias を集めて先頭から分類する」形にすると、レジストリの実効列と 3 つずれる:
+/// **The key point is to go through [`resolve`] instead of rebuilding the decision by hand** (PR
+/// #1534 review P2 ×2). A form that "collects the aliases of the other rows and classifies from
+/// the top" would differ from the registry's effective sequence in 3 ways:
 ///
-/// 1. 実行できない行（`program` 欠落など）を数えてしまう——実行時はその行を無視するので、
-///    別の runnable な行が同じ語を使えるのに UI だけが Duplicate として拒む
-/// 2. 重複の**先頭**（実効側で勝っている行）を編集すると、後ろの負けた行を先勝ち扱いして
-///    しまい、内容を変えていないのに保存できなくなる
-/// 3. 帯の上限（[`AliasProblem::OutOfBand`]）を見られない——登録の位置は入力欄の値ではなく
-///    一覧の並びで決まるため。64 件目を越える位置に付けたエイリアスは `resolve` が黙って
-///    捨てるので、UI が受理すると「保存できたのにパレットにもキーにも出てこない」になる
+/// 1. It counts rows that cannot be run (such as a missing `program`) — at run time those rows
+///    are ignored, so another runnable row can use the same word, yet only the UI rejects it as
+///    Duplicate
+/// 2. Editing the **first** of a duplicate pair (the row that wins on the effective side) treats
+///    the losing row behind it as first-wins, so it cannot be saved even though its contents were
+///    not changed
+/// 3. It cannot see the limit of the band ([`AliasProblem::OutOfBand`]) — because the position of
+///    a registration is decided by the order of the list, not by the value of the input field. An
+///    alias attached at a position beyond the 64th is silently dropped by `resolve`, so if the UI
+///    accepted it, it would become "it could be saved but appears neither in the palette nor on
+///    the keys"
 pub fn validate_in_context(
     entries: &[UserCommandConfig],
     editing: Option<usize>,
@@ -186,7 +206,7 @@ pub fn validate_in_context(
 ) -> Option<AliasProblem> {
     let alias = candidate.alias()?;
 
-    // 候補を差し込んだ「保存したらこうなる」全体を作る。
+    // Build the whole "this is what it becomes if saved" with the candidate inserted.
     let mut all = entries.to_vec();
     let pos = match editing.filter(|i| *i < all.len()) {
         Some(i) => {
@@ -199,13 +219,15 @@ pub fn validate_in_context(
         }
     };
 
-    // 候補自身が実行できない登録なら `resolve` の列に載らない。語形と内蔵だけ見ておく
-    // （必須欄の検査が先に走るのでダイアログからは通常ここへ来ない）。
+    // If the candidate itself is a registration that cannot be run, it does not appear in the
+    // sequence of `resolve`. Check only the word form and the built-ins (the check of the
+    // required fields runs first, so normally the dialog does not get here).
     if !all[pos].is_runnable() {
         return classify(alias, &HashSet::new()).err();
     }
 
-    // 実行できる登録だけの列での位置。`resolve` が振る index と同じ基準。
+    // The position in the sequence of only the registrations that can be run. The same basis as
+    // the index `resolve` assigns.
     let runnable_index = all[..pos].iter().filter(|e| e.is_runnable()).count();
     let config = AppConfig {
         user_commands: Some(all),
@@ -221,16 +243,18 @@ pub fn validate_in_context(
         .map(|c| c.problem)
 }
 
-/// 名指しできる登録だけを返す（[`resolve`] の採用ぶん）。
+/// Returns only the registrations that can be addressed by name (the adopted part of [`resolve`]).
 pub fn user_entries(config: &AppConfig) -> Vec<UserEntry> {
     resolve(config).0
 }
 
-/// エイリアスから登録を引く。区切り（`-` / `_`）と大文字小文字は無視する。
+/// Looks up a registration from an alias. Separators (`-` / `_`) and case are ignored.
 ///
-/// キー押下時の解決に使う。**その時点の設定**から引き直すので、設定ダイアログで並べ替えても
-/// 指す先は変わらない。採用されなかったエイリアス（内蔵と衝突・語形不正）は `None`——
-/// パレットに出ないものがキーからだけ動く、という食い違いを作らないため。
+/// Used for resolution when a key is pressed. It looks up again from **the settings at that
+/// moment**, so what it points at does not change even if the order is rearranged in the settings
+/// dialog. An alias that was not adopted (collides with a built-in, malformed word form) gives
+/// `None` — so as not to create the mismatch where something that does not show in the palette
+/// works only from the key.
 pub fn find_by_alias(config: &AppConfig, alias: &str) -> Option<UserEntry> {
     let want = normalize_word(alias);
     (!want.is_empty())
@@ -242,37 +266,43 @@ pub fn find_by_alias(config: &AppConfig, alias: &str) -> Option<UserEntry> {
         .flatten()
 }
 
-/// アドレス欄で確定した文字列が指すユーザー定義コマンド（#1538）。指していなければ `None`
-/// ——呼び出し側は**従来どおりパスとして**解決する。
+/// The user-defined command that the string confirmed in the address field points at (#1538).
+/// `None` if it points at none — the caller resolves it **as a path, as before**.
 ///
-/// Total Commander の Alias 相当で、`np` と打って Enter すればエディターが起動する。エイリアス
-/// を打鍵しただけで任意の外部プロセスが起動する経路なので、判定はここ 1 か所に置く。
+/// The equivalent of Total Commander's Alias: typing `np` and pressing Enter launches the editor.
+/// This is a route where merely typing an alias launches an arbitrary external process, so the
+/// decision is placed in this one place.
 ///
-/// # 誤爆を抑える 3 つの条件
+/// # 3 conditions that suppress misfires
 ///
-/// 1. **語形が規約（[`is_well_formed_word`]）に一致すること。** `\` `/` `:` `.` `%` `~`・空白・
-///    大文字を含む入力は構造的に対象外になる。「パスとして解決できなかったから起動する」
-///    のではなく「**パスの形をしていないから起動する**」——解決の失敗を材料にすると、打ち
-///    間違えたパスがそのまま外部プロセス起動へ落ちる。**渡された文字列をここで整えない**
-///    （前後の空白すら落とさない）のもこの条件の一部で、門の手前で入力を作り変えると
-///    「対象外」の集合が呼び出し側の正規化と食い違う（PR #1647 レビュー P2）
-/// 2. **完全一致だけ。** 引き当ては [`find_by_alias`]＝パレット・`[keybindings]` と同じ規則で、
-///    パレットの前方一致・部分一致スコアリング（[`best_score`]）は通さない
-/// 3. **登録されているエイリアスだけ。** エイリアスを書くこと自体がこの機能への同意になる
-///    （`alias` は任意欄, #1344）。書いていなければ何も起きない
+/// 1. **The word form matches the convention ([`is_well_formed_word`]).** Input that contains
+///    `\` `/` `:` `.` `%` `~`, whitespace or uppercase letters is structurally out of scope. It
+///    does not launch "because it could not be resolved as a path" but "**because it does not
+///    have the shape of a path**" — if the failure of resolution were the material, a mistyped
+///    path would fall straight into launching an external process. That **the given string is not
+///    tidied here** (not even leading or trailing whitespace is dropped) is also part of this
+///    condition: rewriting the input before the gate would make the set of "out of scope" differ
+///    from the caller's normalization (PR #1647 review P2)
+/// 2. **Exact match only.** The lookup is [`find_by_alias`] = the same rule as the palette and
+///    `[keybindings]`, and does not go through the palette's prefix match / substring match
+///    scoring ([`best_score`])
+/// 3. **Only registered aliases.** Writing an alias is itself the consent to this feature
+///    (`alias` is an optional field, #1344). If none is written, nothing happens
 ///
-/// # ファイルシステムを触らない
+/// # It does not touch the file system
 ///
-/// 「同名のフォルダーが実在すればそちらを優先」は判定に**入れない**。実在確認（`Path::exists`
-/// 等）は到達不能なネットワークドライブで UI スレッドを数十秒止める（#881 / #1192 で実測）。
-/// パス優先は形で決める。アドレス欄の Enter は正規化を先に通すため、1 文字の入力は
-/// ドライブレター補完（`n` → `N:\`）が勝ち、ここへ来る時点で語形から外れている。
+/// "If a folder of the same name actually exists, prefer it" is **not included** in the
+/// decision. An existence check (`Path::exists` and the like) stalls the UI thread for tens of
+/// seconds on an unreachable network drive (measured in #881 / #1192). Path priority is decided
+/// by shape. Enter in the address field goes through normalization first, so for a 1-character
+/// input the drive letter completion (`n` → `N:\`) wins, and by the time it gets here it is
+/// already out of the word form.
 ///
-/// # 設定の読み込みを遅らせる
+/// # Delaying the loading of the settings
 ///
-/// `load_config` を**クロージャで**受けるのは、語形の門を設定の読み込みより手前に置くため。
-/// `ConfigRepository::load` はキャッシュを持たず `config.toml` の読み込みと TOML 解析が走る
-/// ので、パスを打つたびにそれを走らせない。
+/// `load_config` is taken **as a closure** so that the gate on the word form sits before the
+/// loading of the settings. `ConfigRepository::load` has no cache and runs the reading of
+/// `config.toml` and the TOML parse, so it is not run every time a path is typed.
 ///
 /// [`best_score`]: crate::presentation::command_registry::best_score
 pub fn address_input_command(
@@ -285,18 +315,20 @@ pub fn address_input_command(
     find_by_alias(&load_config(), input)
 }
 
-/// 内蔵コマンドの列（#1536）の 1 要素を実行できない理由。
+/// The reason one element of the sequence of built-in commands (#1536) cannot be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepProblem {
-    /// 内蔵コマンドの語空間（コマンド名・エイリアス）に無い名前。ユーザーコマンドの
-    /// エイリアスもここに入る——列に書けるのは内蔵コマンドだけである。
+    /// A name that is not in the word space of the built-in commands (command names, aliases).
+    /// The alias of a user command also falls here — what can be written in the sequence is only
+    /// built-in commands.
     Unknown(String),
-    /// 内蔵コマンドだが、名指しで実行できない（パレット非掲載＝`WM_COMMAND` 未配線）。
+    /// A built-in command, but it cannot be run by name (not listed in the palette =
+    /// `WM_COMMAND` not wired).
     NotRunnable(String),
 }
 
 impl StepProblem {
-    /// 理由を説明する i18n キー（`user-command-step-*`）。
+    /// The i18n key that explains the reason (`user-command-step-*`).
     pub fn message_key(&self) -> &'static str {
         match self {
             StepProblem::Unknown(_) => "user-command-step-unknown",
@@ -304,7 +336,7 @@ impl StepProblem {
         }
     }
 
-    /// 問題のあった名前（書かれたまま）。
+    /// The name that had the problem (as written).
     pub fn name(&self) -> &str {
         match self {
             StepProblem::Unknown(name) | StepProblem::NotRunnable(name) => name,
@@ -312,16 +344,18 @@ impl StepProblem {
     }
 }
 
-/// 内蔵コマンドの列（#1536）を、実行する内蔵コマンドへ**一括で**解決する。
+/// Resolves the sequence of built-in commands (#1536) **all at once** into the built-in commands
+/// to run.
 ///
-/// 1 つでも解決できない名前があれば最初のものを返し、列の実行は 1 歩も始めない
-/// （途中まで動いてから止まると、利用者は何が済んだかを画面から辿るしかない）。
-/// 実行時と設定ダイアログの入力チェックが同じこの関数を通る——別々に判定すると
-/// 「保存できたのに動かない」がずれとして出る（[`resolve`] と同じ理由）。
+/// If even one name cannot be resolved, it returns the first such name and does not start a
+/// single step of the sequence (if it ran partway and then stopped, the user would have to trace
+/// from the screen what had been done). The run time and the input check of the settings dialog
+/// go through this same function — deciding separately would show up as the mismatch "it could be
+/// saved but does not work" (the same reason as [`resolve`]).
 ///
-/// 照合は [`by_name`](super::by_name)＝パレット・`[keybindings]` と同じ規則（区切りと
-/// 大小を無視し、エイリアスも引く）。名指しで実行できるのはパレットに掲載された
-/// コマンドだけなので、非掲載は [`StepProblem::NotRunnable`] として拒む。
+/// The matching is [`by_name`](super::by_name) = the same rule as the palette and `[keybindings]`
+/// (ignores separators and case, and also looks up aliases). Only commands listed in the palette
+/// can be run by name, so an unlisted one is rejected as [`StepProblem::NotRunnable`].
 pub fn resolve_steps(steps: &[&str]) -> Result<Vec<&'static super::Command>, StepProblem> {
     steps
         .iter()
@@ -338,34 +372,35 @@ mod tests {
     use super::*;
     use crate::domain::config::UserCommandConfig;
 
-    /// 列（#1536）は内蔵コマンドへ一括で解決する。1 つでも引けなければ最初の名前を返す。
-    /// ユーザーコマンドのエイリアスは内蔵ではないので引けない（再帰させない）。
+    /// The sequence (#1536) is resolved into built-in commands all at once. If even one cannot be
+    /// looked up, it returns the first name. The alias of a user command is not a built-in, so it
+    /// cannot be looked up (no recursion).
     #[test]
     fn resolve_steps_resolves_builtin_names_all_or_nothing() {
         let resolved = resolve_steps(&["select-all", "Clipboard_Copy"]).expect("resolve");
         assert_eq!(
             resolved.iter().map(|c| c.id).collect::<Vec<_>>(),
             vec![menu::IDM_EDIT_SELECT_ALL, menu::IDM_CLIPBOARD_COPY],
-            "区切りと大小は無視する"
+            "separators and case are ignored"
         );
 
         assert_eq!(
             resolve_steps(&["select-all", "win-merge", "no-such"]).err(),
             Some(StepProblem::Unknown("win-merge".to_string())),
-            "最初に引けなかった名前を返す"
+            "returns the first name that could not be looked up"
         );
 
         let hidden = COMMANDS
             .iter()
             .find(|c| !c.in_palette)
-            .expect("パレット非掲載のコマンドがある");
+            .expect("there is a command that is not listed in the palette");
         assert_eq!(
             resolve_steps(&[hidden.name]).err(),
             Some(StepProblem::NotRunnable(hidden.name.to_string()))
         );
     }
 
-    /// エイリアス付きの登録 1 件。
+    /// One registration with an alias.
     fn entry(name: &str, alias: Option<&str>) -> UserCommandConfig {
         UserCommandConfig {
             name: Some(name.to_string()),
@@ -382,7 +417,8 @@ mod tests {
         }
     }
 
-    /// エイリアスを書いた登録だけが名指しの対象になる。index はランチャーの並びと一致する。
+    /// Only registrations that have an alias become addressable by name. The index matches the
+    /// launcher's order.
     #[test]
     fn only_aliased_entries_become_addressable() {
         let config = config_with(vec![
@@ -400,13 +436,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (0, "winmerge"),
-                // エイリアスの無い登録も index は消費する（ランチャーの並びと一致させる）。
+                // A registration without an alias also consumes an index (to match the launcher's
+                // order).
                 (2, "term"),
             ]
         );
     }
 
-    /// アドレス欄に打った語は、登録済みのエイリアスと完全一致したときだけコマンドを指す（#1538）。
+    /// A word typed in the address field points at a command only when it exactly matches a
+    /// registered alias (#1538).
     #[test]
     fn address_input_runs_only_on_a_registered_alias() {
         let config = || config_with(vec![entry("エディター", Some("np"))]);
@@ -415,21 +453,26 @@ mod tests {
             address_input_command("np", config).map(|e| e.alias),
             Some("np".to_string())
         );
-        // 前後の空白は落とさない。ここで整えると、呼び出し側の正規化が「パスの形」と見た
-        // 入力を後から語へ戻すことになる（PR #1647 レビュー P2）。
+        // Leading and trailing whitespace is not dropped. Tidying here would turn input that the
+        // caller's normalization saw as "the shape of a path" back into a word afterwards (PR
+        // #1647 review P2).
         assert!(address_input_command("  np  ", config).is_none());
         assert!(address_input_command("np ", config).is_none());
-        // 区切りの詰め方は `find_by_alias` と同じ（パレット・キー割当と同じ語空間）。
+        // Separators are squeezed the same way as `find_by_alias` (the same word space as the
+        // palette and the key bindings).
         let hyphened = || config_with(vec![entry("差分", Some("win-merge"))]);
         assert!(address_input_command("winmerge", hyphened).is_some());
-        // 登録の無い語はコマンドを指さない＝従来どおりパスとして解決される。
+        // A word with no registration does not point at a command = it is resolved as a path, as
+        // before.
         assert!(address_input_command("zzz", config).is_none());
     }
 
-    /// パスの形をした入力は、エイリアスと一致しうる綴りを含んでいても起動対象にならない（#1538）。
+    /// Input in the shape of a path does not become a launch target even if it contains a
+    /// spelling that could match an alias (#1538).
     ///
-    /// **「パスとして解決できなかったから起動する」ではなく「パスの形をしていないから起動する」。**
-    /// 解決の失敗を材料にすると、打ち間違えたパスがそのまま外部プロセス起動へ落ちる。
+    /// **It launches not "because it could not be resolved as a path" but "because it does not
+    /// have the shape of a path".** If the failure of resolution were the material, a mistyped
+    /// path would fall straight into launching an external process.
     #[test]
     fn path_shaped_input_never_runs_a_command() {
         let config = || {
@@ -460,15 +503,15 @@ mod tests {
         ] {
             assert!(
                 address_input_command(input, config).is_none(),
-                "'{input}' が起動対象になっている"
+                "'{input}' has become a launch target"
             );
         }
     }
 
-    /// 語形の門は設定の読み込みより手前にある（#1538）。
+    /// The gate on the word form sits before the loading of the settings (#1538).
     ///
-    /// `ConfigRepository::load` はキャッシュを持たず `config.toml` の読み込みと TOML 解析が走る。
-    /// パスを打つたびにそれを走らせないことを、呼ばれた回数で固定する。
+    /// `ConfigRepository::load` has no cache and runs the reading of `config.toml` and the TOML
+    /// parse. That it is not run every time a path is typed is pinned by the number of calls.
     #[test]
     fn a_path_shaped_input_does_not_read_the_config() {
         let loads = std::cell::Cell::new(0);
@@ -481,24 +524,26 @@ mod tests {
 
         assert!(load("C:\\Users\\user").is_none());
         assert!(load("gdrive://root:Google%20Drive").is_none());
-        assert_eq!(loads.get(), 0, "パス入力で設定を読んでいる");
+        assert_eq!(loads.get(), 0, "the settings are read for path input");
 
         assert!(load("np").is_some());
         assert_eq!(loads.get(), 1);
     }
 
-    /// パレットに出ないエイリアスは打鍵からも動かない（#1538）。
+    /// An alias that does not show in the palette does not work from keystrokes either (#1538).
     ///
-    /// 引き当てを [`find_by_alias`] に委ねている以上、内蔵と衝突した語・語形不正・帯の上限外は
-    /// ここでも採用されない。別の引き当てを書くと「パレットには無いのにアドレス欄からだけ
-    /// 起動する」語ができる。
+    /// Since the lookup is delegated to [`find_by_alias`], a word that collided with a built-in,
+    /// a malformed word form and one beyond the limit of the band are not adopted here either.
+    /// Writing a separate lookup would create a word that "is not in the palette but launches only
+    /// from the address field".
     #[test]
     fn aliases_the_palette_dropped_do_not_run_from_the_address_bar() {
-        // 内蔵の `copy` と衝突するので採用されない（内蔵が勝つ）。
+        // It collides with the built-in `copy`, so it is not adopted (the built-in wins).
         let shadowing = || config_with(vec![entry("横取り", Some("copy"))]);
         assert!(address_input_command("copy", shadowing).is_none());
 
-        // 重複は先に書いたほうが勝ち、負けた側の表示名では引けない。
+        // For a duplicate, the one written first wins, and it cannot be looked up by the display
+        // name of the loser.
         let duplicated = || {
             config_with(vec![
                 entry("こちら", Some("tool")),
@@ -511,10 +556,12 @@ mod tests {
         );
     }
 
-    /// 実行できない登録（表示名を欠く・実行ファイルと steps のちょうど一方を持たない）は index を消費しない。
+    /// A registration that cannot be run (lacks a display name, or does not have exactly one of an
+    /// executable and steps) does not consume an index.
     ///
-    /// ここが `config.user_commands()` ではなく生の配列を見ていると、編集途中の空行が
-    /// index をずらし「パレットで選んだのと違うコマンドが起動する」形で現れる。
+    /// If this looked at the raw array instead of `config.user_commands()`, an empty row in the
+    /// middle of editing would shift the index and show up as "a different command from the one
+    /// chosen in the palette is launched".
     #[test]
     fn unrunnable_entries_do_not_shift_the_index() {
         let config = config_with(vec![
@@ -532,17 +579,19 @@ mod tests {
         assert_eq!(entries[0].index, 0);
     }
 
-    /// 内蔵コマンドの語空間と衝突するエイリアスは採用しない（内蔵が勝つ）。
+    /// An alias that collides with the word space of the built-in commands is not adopted (the
+    /// built-in wins).
     ///
-    /// コマンド名（`copy`）でもエイリアス（`cp`）でも同じ。照合はハイフンを落とした形なので、
-    /// `newfolder` は `new-folder` と同じ語とみなす（大文字の綴りは語形の段で先に落ちるため、
-    /// ここまで来ない）。
+    /// The same for a command name (`copy`) and an alias (`cp`). The matching uses the form with
+    /// hyphens removed, so `newfolder` is regarded as the same word as `new-folder` (a spelling
+    /// with uppercase letters is dropped earlier at the word form stage, so it does not get
+    /// here).
     #[test]
     fn builtin_words_win() {
         for alias in ["copy", "cp", "newfolder", "new-folder"] {
             let config = config_with(vec![entry("横取り", Some(alias))]);
             let (entries, conflicts) = resolve(&config);
-            assert!(entries.is_empty(), "'{alias}' が採用されている");
+            assert!(entries.is_empty(), "'{alias}' has been adopted");
             assert_eq!(
                 conflicts.iter().map(|c| c.problem).collect::<Vec<_>>(),
                 vec![AliasProblem::Builtin],
@@ -551,12 +600,12 @@ mod tests {
         }
     }
 
-    /// ユーザー定義どうしの重複は先に書いたほうが勝つ。
+    /// For a duplicate between user-defined ones, the one written first wins.
     #[test]
     fn the_first_of_duplicate_aliases_wins() {
         let config = config_with(vec![
             entry("こちら", Some("tool")),
-            // 区切りだけ違う綴りも同じ語。
+            // A spelling that differs only in separators is also the same word.
             entry("あちら", Some("t-o-o-l")),
         ]);
         let (entries, conflicts) = resolve(&config);
@@ -568,7 +617,7 @@ mod tests {
         assert_eq!(conflicts[0].display, "あちら");
     }
 
-    /// 語形が規約に反するエイリアスは採用しない。
+    /// An alias whose word form violates the convention is not adopted.
     #[test]
     fn malformed_aliases_are_rejected() {
         for alias in [
@@ -582,7 +631,7 @@ mod tests {
         ] {
             let config = config_with(vec![entry("登録", Some(alias))]);
             let (entries, conflicts) = resolve(&config);
-            assert!(entries.is_empty(), "'{alias}' が採用されている");
+            assert!(entries.is_empty(), "'{alias}' has been adopted");
             assert_eq!(
                 conflicts.iter().map(|c| c.problem).collect::<Vec<_>>(),
                 vec![AliasProblem::Malformed],
@@ -591,7 +640,8 @@ mod tests {
         }
     }
 
-    /// 帯に載らない位置の登録はエイリアスを持てない（id を振れないため）。
+    /// A registration at a position that does not fit in the band cannot have an alias (because an
+    /// id cannot be assigned).
     #[test]
     fn entries_beyond_the_band_cannot_be_addressed() {
         let mut entries: Vec<UserCommandConfig> = (0..menu::USER_CMD_CAPACITY)
@@ -605,7 +655,7 @@ mod tests {
         assert_eq!(conflicts[0].problem, AliasProblem::OutOfBand);
     }
 
-    /// エイリアスからの引き当ては区切りと大文字小文字を無視し、採用ぶんだけを返す。
+    /// The lookup from an alias ignores separators and case, and returns only the adopted part.
     #[test]
     fn find_by_alias_matches_the_registry_rules() {
         let config = config_with(vec![
@@ -621,20 +671,21 @@ mod tests {
             find_by_alias(&config, "WIN_MERGE").map(|e| e.display),
             Some("差分".to_string())
         );
-        // 内蔵に負けた語はキーからも引けない（パレットとの食い違いを作らない）。
+        // A word that lost to a built-in cannot be looked up from the key either (so as not to
+        // create a mismatch with the palette).
         assert_eq!(find_by_alias(&config, "copy"), None);
         assert_eq!(find_by_alias(&config, ""), None);
         assert_eq!(find_by_alias(&config, "unknown"), None);
     }
 
-    // ===== 設定ダイアログの入力チェック（PR #1534 レビュー P2 ×2）=====
+    // ===== Input check of the settings dialog (PR #1534 review P2 ×2) =====
 
-    /// 追加しようとしている登録 1 件。
+    /// One registration about to be added.
     fn candidate(alias: &str) -> UserCommandConfig {
         entry("候補", Some(alias))
     }
 
-    /// 素の判定（語形・内蔵・重複）は [`resolve`] と一致する。
+    /// The plain decision (word form, built-in, duplicate) agrees with [`resolve`].
     #[test]
     fn validate_in_context_agrees_with_resolve() {
         assert_eq!(
@@ -653,21 +704,22 @@ mod tests {
             validate_in_context(&[entry("既存", Some("t-o-o-l"))], None, &candidate("tool")),
             Some(AliasProblem::Duplicate)
         );
-        // エイリアスを付けない登録は検査そのものが不要。
+        // A registration without an alias needs no check at all.
         assert_eq!(validate_in_context(&[], None, &entry("無名", None)), None);
     }
 
-    /// **実行できない行はその語を押さえない。**
+    /// **A row that cannot be run does not hold its word.**
     ///
-    /// `resolve` が走査するのは `config.user_commands()`（実行できる行だけ）なので、手書きの
-    /// config に `program` を欠いた `alias = "tool"` があっても、実行時は別の runnable な行が
-    /// `tool` を使える。UI だけが Duplicate として拒むと、保存できない理由が実態と食い違う。
+    /// What `resolve` scans is `config.user_commands()` (only the rows that can be run), so even
+    /// if a hand-written config has an `alias = "tool"` that lacks `program`, another runnable row
+    /// can use `tool` at run time. If only the UI rejected it as Duplicate, the reason it cannot be
+    /// saved would differ from the actual state.
     #[test]
     fn an_unrunnable_row_does_not_reserve_its_alias() {
         let broken = UserCommandConfig {
             name: Some("打ちかけ".to_string()),
             alias: Some("tool".to_string()),
-            ..Default::default() // program 無し = 実行できない
+            ..Default::default() // no program = cannot be run
         };
         assert_eq!(
             validate_in_context(&[broken], None, &candidate("tool")),
@@ -675,29 +727,32 @@ mod tests {
         );
     }
 
-    /// **重複の先頭（実効側で勝っている行）は、内容を変えなくても保存できる。**
+    /// **The first of a duplicate pair (the row that wins on the effective side) can be saved
+    /// without changing its contents.**
     ///
-    /// 「自分以外の alias を集める」形だと、後ろの負けた行を先勝ち扱いしてしまい、
-    /// エイリアスを変えずに引数だけ直したときに自分自身の語で拒まれる。
+    /// With a form that "collects the aliases other than its own", the losing row behind it would
+    /// be treated as first-wins, and when only the arguments are fixed without changing the alias,
+    /// it would be rejected by its own word.
     #[test]
     fn the_winning_row_of_a_duplicate_pair_can_still_be_saved() {
         let rows = vec![entry("勝ち", Some("tool")), entry("負け", Some("tool"))];
-        // 先頭（index 0）は実効側で採用されている行。編集しても通る。
+        // The first (index 0) is the row adopted on the effective side. It passes even if edited.
         assert_eq!(
             validate_in_context(&rows, Some(0), &candidate("tool")),
             None
         );
-        // 後ろ（index 1）は元から負けている行。こちらは Duplicate のまま。
+        // The one behind (index 1) is the row that was losing from the start. It stays Duplicate.
         assert_eq!(
             validate_in_context(&rows, Some(1), &candidate("tool")),
             Some(AliasProblem::Duplicate)
         );
     }
 
-    /// **帯の上限もここで弾く。**
+    /// **The limit of the band is also rejected here.**
     ///
-    /// 64 件目を越える位置に付けたエイリアスは `resolve` が `OutOfBand` で捨てるので、UI が
-    /// 受理すると「保存できたのにパレットにもキー割当にも出てこない」になる。
+    /// An alias attached at a position beyond the 64th is dropped by `resolve` as `OutOfBand`, so
+    /// if the UI accepted it, it would become "it could be saved but appears neither in the
+    /// palette nor in the key bindings".
     #[test]
     fn a_row_beyond_the_band_is_rejected_at_input_time() {
         let full: Vec<UserCommandConfig> = (0..menu::USER_CMD_CAPACITY)
@@ -707,14 +762,15 @@ mod tests {
             validate_in_context(&full, None, &candidate("overflow")),
             Some(AliasProblem::OutOfBand)
         );
-        // 1 件少なければちょうど収まる（境界の向きを取り違えていないこと）。
+        // With one fewer it fits exactly (that the direction of the boundary is not mixed up).
         assert_eq!(
             validate_in_context(&full[..full.len() - 1], None, &candidate("overflow")),
             None
         );
     }
 
-    /// 登録が無い設定でも空を返すだけで、問題として数えない。
+    /// Even for settings with no registration it merely returns empty and does not count it as a
+    /// problem.
     #[test]
     fn an_empty_config_yields_nothing() {
         let (entries, conflicts) = resolve(&AppConfig::default());

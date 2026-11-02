@@ -9,29 +9,34 @@ use windows::Win32::Graphics::Gdi::HFONT;
 pub struct AuthenticationOrchestrator;
 
 impl AuthenticationOrchestrator {
-    /// ログイン確認を出し、承諾なら印を立てて認証を起こす（#1957）。
+    /// Shows the sign-in confirmation and, if accepted, sets the mark and starts authentication
+    /// (#1957).
     ///
-    /// [`ModalDialogKind::CloudLoginConfirm`] の配送先。ツリー展開・アドレスバー・履歴・
-    /// コマンドの 4 経路に散っていた同じ写し（未認証か確かめる → 訊く → 印を立てる →
-    /// [`run_login`](Self::run_login)）のうち、**訊く以降**をここへ寄せてある。
+    /// The delivery destination of [`ModalDialogKind::CloudLoginConfirm`]. The same copy that was
+    /// scattered over the 4 routes of tree expansion, address bar, history and command (check
+    /// that the user is not authenticated → ask → set the mark → [`run_login`](Self::run_login))
+    /// has been gathered here from **the asking onward**.
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// The borrow has 3 segments (the same form as `popup_host`):
     ///
-    /// 1. **開く前**——何も取らない。文言も印も投函の時点で確定している。
-    /// 2. **モーダル中**——借用ゼロ。`MessageBoxW` も OS の中で投函済みの `AppMessage` を
-    ///    同じスレッドの `wnd_proc` へ配送するので、ここで借用を持っていると重なる。
-    /// 3. **閉じた後**——[`popup_host::state_of`] で取り直して印と認証を進める。
+    /// 1. **Before opening** — nothing is taken. The wording and the mark are already fixed at the
+    ///    time of posting.
+    /// 2. **During the modal loop** — zero borrows. `MessageBoxW` also delivers the `AppMessage`
+    ///    already posted to the `wnd_proc` of the same thread from inside the OS, so holding a
+    ///    borrow here would overlap.
+    /// 3. **After closing** — re-acquire with [`popup_host::state_of`] and proceed with the mark
+    ///    and authentication.
     ///
-    /// **`AuthService` は投函の前に引かない。** モーダル中も `AppMessage` は配送されるので、
-    /// 閉じるまでに差し替わりうる（`ModalDialogKind::SharepointSite` が `NodeHandle` を
-    /// 載せないのと同じ理由）。
+    /// **Do not look up the `AuthService` before posting.** `AppMessage`s are delivered during the
+    /// modal loop as well, so it can be replaced by the time the dialog closes (the same reason
+    /// `ModalDialogKind::SharepointSite` does not carry a `NodeHandle`).
     ///
     /// [`ModalDialogKind::CloudLoginConfirm`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::CloudLoginConfirm
     /// [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn confirm_and_login(
         window: HWND,
         request: crate::presentation::windows::main_window::app_message::CloudLoginRequest,
@@ -47,16 +52,17 @@ impl AuthenticationOrchestrator {
             log_name,
             pending,
         } = request;
-        // 区間 2。
+        // Segment 2.
         if !DialogHelper::show_login_confirm(window, &label) {
             return;
         }
-        // 区間 3。
+        // Segment 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // 印は認証を起こせると決まってから立てる（起こせないのに予約だけ残すと、次に別の
-        // 経路でログインしたときに身に覚えのない移動が起きる）。
+        // Set the mark only after it is settled that authentication can be started (if only the
+        // reservation were left although it cannot be started, the next sign-in by another route
+        // would cause a navigation the user has no memory of).
         let Some(auth) = state.services.auth_services.get(auth_service) else {
             return;
         };
@@ -76,11 +82,12 @@ impl AuthenticationOrchestrator {
         Self::run_login(window.0 as isize, font, auth, log_name, login_service);
     }
 
-    /// ログイン確認を**投函**する（#1957）。
+    /// **Posts** the sign-in confirmation (#1957).
     ///
-    /// 門番——未認証かどうか、そもそも訊く場面か——は**呼び出し側に残す**。判断まで配送先へ
-    /// 動かすと「何を確かめてから訊いたのか」が経路ごとに散る（#1942 の `confirm_duplicate`
-    /// と同じ作法）。ここは「訊くと決まったもの」を運ぶだけ。
+    /// The gatekeeper — whether the user is unauthenticated, and whether this is a case to ask at
+    /// all — is **left to the caller**. If even the decision were moved to the delivery
+    /// destination, "what was checked before asking" would be scattered per route (the same
+    /// practice as `confirm_duplicate` of #1942). This only carries what has been decided to ask.
     pub fn post_login_confirm(
         window: HWND,
         request: crate::presentation::windows::main_window::app_message::CloudLoginRequest,
@@ -92,13 +99,14 @@ impl AuthenticationOrchestrator {
         );
     }
 
-    /// 認証フロー（ダイアログ表示・スレッド管理・結果通知）を実行する。
+    /// Runs the authentication flow (dialog display, thread management, result notification).
     ///
-    /// - `service`: 対象サービス種別。成功時は [`AppMessage::LoginSuccess`]、失敗時は実際の
-    ///   [`AppError`] を内包した [`AppMessage::LoginError`] を親ウィンドウへ送る (#687)。
-    ///   待機ダイアログの文言（タイトル・説明）にも渡す (#1515)。
+    /// - `service`: the target service kind. On success it sends [`AppMessage::LoginSuccess`] to
+    ///   the parent window, and on failure [`AppMessage::LoginError`] wrapping the actual
+    ///   [`AppError`] (#687). It is also passed to the wording of the wait dialog (title,
+    ///   description) (#1515).
     ///
-    /// キャンセル/タイムアウト時は常に [`AppMessage::AuthDialogClosed`] を送る。
+    /// On cancel / timeout it always sends [`AppMessage::AuthDialogClosed`].
     pub fn run_login(
         hwnd_raw: isize,
         h_font_raw: isize,

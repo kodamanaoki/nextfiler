@@ -14,55 +14,61 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 pub struct ViewHandler;
 
 dispatch_commands! {
-    /// 表示（ペイン構成 / 列 / プレビュー）と設定・ヘルプ。
+    /// View (pane layout / columns / preview) and settings / help.
     ViewHandler(window, state, id_val);
 
     menu::IDM_SETTINGS_OPEN => {
-        // 開くのは投函してから（#1940）。この腕は `&mut WindowState` を握っている最中で、
-        // ダイアログのモーダルループはその借用と重なる。以降のダイアログも同じ。
+        // Open it only after posting (#1940). This arm is holding `&mut WindowState`, and the
+        // dialog's modal loop would overlap that borrow. The same goes for the dialogs below.
         Self::post_modal(window, ModalDialogKind::Settings);
     }
 
     menu::IDM_SETTINGS_EXPORT => {
-        // 設定一式の書き出し（#1504）。設定ダイアログのパネルと同じ流れを共有する。
+        // Exporting the whole set of settings (#1504). It shares the same flow as the panel of the
+        // settings dialog.
         //
-        // **開くのは投函してから**（#1957）。`IFileSaveDialog::Show` も OS の中で投函済みの
-        // `AppMessage` を同じスレッドの `wnd_proc` へ配送するので、この腕が握っている
-        // `&mut WindowState` と重なる（すぐ上の `IDM_SETTINGS_OPEN` と同じ理由）。
+        // **Open it only after posting** (#1957). `IFileSaveDialog::Show` also delivers the
+        // `AppMessage` already posted to the `wnd_proc` of the same thread from inside the OS, so
+        // it would overlap the `&mut WindowState` this arm holds (the same reason as
+        // `IDM_SETTINGS_OPEN` just above).
         Self::post_modal(window, ModalDialogKind::SettingsExport);
     }
 
     menu::IDM_SETTINGS_IMPORT => {
-        // 設定一式の読み込み（#1504）。反映は読み込みが済んでから投函する
-        // （`settings_transfer::run_import` の doc 参照）。開くこと自体も投函する（#1957）。
+        // Importing the whole set of settings (#1504). Applying is posted after the import has
+        // finished (see the doc of `settings_transfer::run_import`). Opening itself is also posted
+        // (#1957).
         Self::post_modal(window, ModalDialogKind::SettingsImport);
     }
 
     menu::IDM_HELP_SHORTCUTS => {
-        // キーボードショートカット一覧（#906、`F1` / ヘルプメニュー / コマンドパレット）。
-        // 中身は束縛テーブルとコマンドレジストリから毎回組み立てるので、開くたびに
-        // 現在の割当（`config.toml` の `[keybindings]` 込み）が出る。
+        // The keyboard shortcut list (#906, `F1` / help menu / command palette). Its contents are
+        // built every time from the binding table and the command registry, so every time it is
+        // opened it shows the current bindings (including `[keybindings]` in `config.toml`).
         Self::post_modal(window, ModalDialogKind::ShortcutHelp);
     }
 
     menu::IDM_TOOLS_NOTIFICATIONS => {
-        // 通知履歴（#1411、ツールメニュー / コマンドパレット）。
+        // The notification history (#1411, tools menu / command palette).
         //
-        // **ここでは開かず投函する**（#1725 と同じ理由）。`dispatch_commands!` は
-        // `&mut WindowState` を各ハンドラーへ渡すので、この中でダイアログのモーダルループを
-        // 回すと、再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と
-        // 重なる。**行を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
-        // 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
+        // **Post it instead of opening it here** (the same reason as #1725). `dispatch_commands!`
+        // passes `&mut WindowState` to each handler, so running a dialog's modal loop inside it
+        // would overlap the `&mut WindowState` that the re-entered `wnd_proc` creates from
+        // `GWLP_USERDATA`. **Even if the rows are copied into values, the outer mutable reference
+        // stays alive**, so copying does not close it. If it is posted, it opens after the
+        // command's processing has finished = by then no borrow is alive.
         Self::post_modal(window, ModalDialogKind::NotificationHistory);
     }
 
     menu::IDM_TOOLS_OPERATION_LOG => {
-        // 操作ログ（#1449、ツールメニュー / コマンドパレット）。開かず投函する理由は
-        // すぐ上の `IDM_TOOLS_NOTIFICATIONS` と同じ（モーダルループを借用の内側で回さない）。
+        // The operation log (#1449, tools menu / command palette). The reason for posting instead
+        // of opening is the same as `IDM_TOOLS_NOTIFICATIONS` just above (do not run a modal loop
+        // inside a borrow).
         //
-        // **記録は書き込みスレッドで読み、読み終えてから投函する。** UI スレッドで読むと
-        // exe が SMB 上にあるとき・保持件数が大きいときに主窓が止まる。待ち行列に積まれた
-        // 直前の完了も先に書かれてから読まれるので、終わったばかりの操作も載る。
+        // **The records are read on the writer thread, and posted after the reading has
+        // finished.** Reading on the UI thread would stall the main window when the exe is on SMB
+        // or the retained count is large. A completion that was queued just before is also written
+        // before the read, so an operation that has just finished is included too.
         let target = window.0 as isize;
         crate::infrastructure::operation_log_repository::OperationLogWriter::global().snapshot_with(
             Box::new(move |entries| {
@@ -75,19 +81,20 @@ dispatch_commands! {
     }
 
     menu::IDM_TOOLS_JOB_LIST => {
-        // ジョブ一覧（#2019、ツールメニュー / コマンドパレット）。
+        // The job list (#2019, tools menu / command palette).
         //
-        // **ここでは開かず投函する**（すぐ上の `IDM_TOOLS_NOTIFICATIONS` と同じ理由）。
-        // 一覧はモードレスなので開くだけなら借用は重ならないが、開く経路を 1 本に揃えて
-        // おかないと、この腕が握っている `&mut WindowState` の中に「窓を作る副作用」が
-        // 残る。投函すればコマンドの処理が終わってから開く。
+        // **Post it instead of opening it here** (the same reason as `IDM_TOOLS_NOTIFICATIONS`
+        // just above). The list is modeless, so merely opening it would not overlap a borrow, but
+        // unless the route for opening is unified into one, a "side effect of creating a window"
+        // would remain inside the `&mut WindowState` this arm holds. If it is posted, it opens
+        // after the command's processing has finished.
         post_app_message(window, AppMessage::ShowJobList);
     }
 
     menu::IDM_HELP_ABOUT => {
-        // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
-        // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。
-        // 同じ抜けは `every_command_id_reaches_a_handler`（#1197）が見張る。
+        // About (#1183, menu only). The id definition, the menu bar placement and the command
+        // registry entry existed but this was missing, so pressing it did nothing. The same
+        // omission is guarded by `every_command_id_reaches_a_handler` (#1197).
         Self::post_modal(window, ModalDialogKind::About);
     }
 
@@ -96,15 +103,16 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_AUTO_UPDATE => {
-        // 自動更新（ディレクトリ監視）の一時停止をトグルする（#1375）。停止/再開に伴う
-        // 監視の張り直しと、再開時の取り込み直しはコントローラー側が担う。
+        // Toggles the pause of auto update (directory watching) (#1375). Re-establishing the
+        // watch on pause / resume and re-importing on resume are handled on the controller side.
         use crate::presentation::windows::window_state::DirWatcherController;
         DirWatcherController::toggle_auto_update(state, window);
     }
 
     menu::IDM_WINDOW_CENTER => {
-        // ウィンドウを主モニターの作業領域中央へ（#1419）。起動時の自動復帰と同じ引き戻し先で、
-        // 「見失ったウィンドウをいつもの場所へ戻す」動作を手で呼べるようにする。
+        // Move the window to the center of the primary monitor's work area (#1419). It is the same
+        // pull-back destination as the automatic recovery at startup, and lets the user invoke by
+        // hand the action "bring a lost window back to the usual place".
         crate::presentation::windows::main_window::placement::center_window_on_primary(window);
     }
 
@@ -114,27 +122,30 @@ dispatch_commands! {
     }
 
     menu::IDM_TOOLS_FIND_EMPTY_FOLDERS => {
-        // 現在フォルダー配下の空フォルダーを検索結果として開く（#941）。条件が固定のため
-        // Omnibar へは入らず、そのまま `search://...?empty=folders` へナビゲートする。
+        // Opens the empty folders under the current folder as search results (#941). The condition
+        // is fixed, so it does not enter the Omnibar and navigates straight to
+        // `search://...?empty=folders`.
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::search_empty_folders(state, window);
     }
 
     menu::IDM_VIEW_FLATTEN_SUBFOLDERS => {
-        // サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させた
-        // `search://...?flatten=1` へ移動する／既に平坦化表示なら元フォルダーへ戻す。
+        // Subfolder flattening toggle (#1424). Moves to `search://...?flatten=1`, which merges all
+        // the items under the current folder into one list / returns to the original folder if the
+        // flattened view is already shown.
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::toggle_flatten(state, window);
     }
 
     menu::IDM_VIEW_GRID => {
-        // アクティブコンテンツペインを詳細 ⇄ グリッド（大アイコン）でトグルし、サムネイル
-        // 生成ゲートを連動させる（#535）。
+        // Toggles the active content pane between details ⇄ grid (large icons), and links the
+        // thumbnail generation gate to it (#535).
         ViewSettingsController::toggle_content_view_mode(state);
     }
 
     menu::IDM_VIEW_ICON_SIZE_MEDIUM => {
-        // グリッドのアイコンサイズを中にする（#883）。詳細表示中ならグリッドへ切り替える。
+        // Sets the grid icon size to medium (#883). If the details view is showing, it switches to
+        // the grid.
         use crate::presentation::itemviews::item_list_view::IconSize;
         ViewSettingsController::set_icon_size(state, IconSize::Medium);
     }
@@ -150,8 +161,9 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_SORT_NAME => {
-        // キーボード・パレットからの並べ替え（#1480）。基準のコマンドは昇降を、昇降のコマンドは
-        // 基準を保つ。適用・永続化・背景ソートは列ヘッダーと同じ `request_sort` へ合流する。
+        // Sorting from the keyboard / palette (#1480). A criterion command keeps the ascending /
+        // descending order, and an order command keeps the criterion. Applying, persisting and the
+        // background sort merge into the same `request_sort` as the column header.
         use crate::application::item_model::SortRole;
         ViewSettingsController::set_sort_role(state, SortRole::Name);
     }
@@ -220,7 +232,7 @@ dispatch_commands! {
         ViewSettingsController::set_sort_descending(state, true);
     }
 
-    // 副キー（#1462）。Ctrl+列ヘッダークリックと同じ `toggle_secondary_sort`。
+    // Secondary key (#1462). The same `toggle_secondary_sort` as Ctrl+click on a column header.
     menu::IDM_VIEW_SORT_THEN_NAME => {
         ViewSettingsController::toggle_secondary_sort(
             state,
@@ -323,12 +335,13 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_GROUP_NONE => {
-        // グループ表示を解除する（#880）。
+        // Clears the group view (#880).
         ViewSettingsController::set_group_role(state, None);
     }
 
     menu::IDM_VIEW_GROUP_NAME => {
-        // 名前（頭文字）でグループ化する（#880）。グループ内の並びは現在のソートのまま。
+        // Groups by name (initial letter) (#880). The order inside a group stays as the current
+        // sort.
         use crate::application::item_model::SortRole;
         ViewSettingsController::set_group_role(state, Some(SortRole::Name));
     }
@@ -344,7 +357,8 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_GROUP_CREATED => {
-        // 作成日時でグループ化する（#1500）。供給しない FS では全件が「不明」の 1 グループになる。
+        // Groups by creation time (#1500). On an FS that does not supply it, all items become one
+        // "Unknown" group.
         use crate::application::item_model::SortRole;
         ViewSettingsController::set_group_role(state, Some(SortRole::CreatedTime));
     }
@@ -391,65 +405,72 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_SHOW_HIDDEN => {
-        // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
+        // Toggles showing hidden files, persists it per folder, and re-enumerates the current
+        // folder (#835).
         ViewSettingsController::toggle_show_hidden(state);
     }
 
     menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE => {
-        // 常時非表示パターン（#1457）の一時解除をトグルし、全ペインと現在フォルダーのツリーノードを取り直す。
+        // Toggles the temporary suspension of the always-hidden patterns (#1457), and re-fetches
+        // all panes and the tree node of the current folder.
         ViewSettingsController::toggle_global_hide(state, window);
     }
 
     menu::IDM_VIEW_APPLY_VIEWPROPS => {
-        // 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485）。
+        // Recursively applies the current folder's view settings to all the subfolders under it
+        // (#485).
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
         FileOperationController::apply_view_props_to_subtree(state, window);
     }
 
     menu::IDM_VIEW_RESET_VIEWPROPS => {
-        // 現在フォルダーの個別ビュー設定を捨てて既定へ戻す（#1492）。反映は再列挙で行う
-        // （隠しファイル表示は項目集合が変わるため、ビューへの書き戻しでは戻せない）。
+        // Discards the current folder's individual view settings and returns to the default
+        // (#1492). It is applied by re-enumeration (showing hidden files changes the item set, so
+        // it cannot be restored by writing back to the view).
         ViewSettingsController::reset_folder_view(state);
     }
 
     menu::IDM_VIEW_PREVIEW => {
-        // プレビューペインの表示をトグルする（#795）。ホスト生成・レイアウト・初回生成投入は
-        // コントローラーに集約する。
+        // Toggles the preview pane (#795). Host creation, layout and submitting the first
+        // generation are consolidated in the controller.
         crate::presentation::windows::window_state::PreviewController::toggle(state, window);
     }
 
     menu::IDM_VIEW_INFO_PANE => {
-        // 詳細ペインの表示をトグルする（#1507）。プレビューと同じ右ドックを詳細タブで開閉する。
+        // Toggles the details pane (#1507). Opens and closes the same right dock as the preview,
+        // with the Details tab.
         crate::presentation::windows::window_state::PreviewController::toggle_info_pane(
             state, window,
         );
     }
 
     menu::IDM_VIEW_PREVIEW_WINDOW => {
-        // サイドペインを別窓 ⇄ 右ドックで切り替える（#1443）。
+        // Switches the side pane between a separate window ⇄ the right dock (#1443).
         crate::presentation::windows::window_state::PreviewController::toggle_window(
             state, window,
         );
     }
 
     menu::IDM_VIEW_PREVIEW_WINDOW_TOPMOST => {
-        // 別窓を常に最前面にするかを切り替える（#1443）。
+        // Switches whether the separate window is always on top (#1443).
         crate::presentation::windows::window_state::PreviewController::toggle_window_topmost(
             state,
         );
     }
 
     menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB => {
-        // 開いているサイドペインのタブだけを入れ替える（#2611）。タブ帯のクリックと同じ本体。
+        // Swaps only the tab of the side pane that is open (#2611). The same body as a click on the
+        // tab bar.
         crate::presentation::windows::window_state::PreviewController::switch_tab(state, window);
     }
 
     menu::IDM_PREVIEW_ENCODING => {
-        // プレビュー中のテキストを別の文字コードで読み直す（#1361）。押した時点の内容で候補の
-        // ポップアップを組み、選ばれた文字コードで保持済みのバイト列を復号し直す。
+        // Re-reads the text being previewed in another character encoding (#1361). Builds the
+        // candidate popup from the contents at the time of pressing, and decodes the retained
+        // bytes again with the chosen encoding.
         //
-        // **開くのは投函してから**（#1725）。ここは `&mut WindowState` を握っている最中で、
-        // ポップアップのモーダルループはその借用と重なる。
+        // **Open it only after posting** (#1725). We are holding `&mut WindowState` here, and the
+        // popup's modal loop would overlap that borrow.
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
             crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
@@ -459,29 +480,32 @@ dispatch_commands! {
     }
 
     menu::IDM_VIEW_GROUP_MENU => {
-        // グループ表示の基準のポップアップ（#2570）。選んだ項目は `WM_COMMAND` で上の
-        // `IDM_VIEW_GROUP_*` の腕へ合流する。開くのは投函してから（`IDM_VIEW_SORT_MENU` と同じ理由）。
+        // The popup for the criterion of the group view (#2570). The chosen item merges into the
+        // `IDM_VIEW_GROUP_*` arms above via `WM_COMMAND`. Open it only after posting (the same
+        // reason as `IDM_VIEW_SORT_MENU`).
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::Group));
     }
 
     menu::IDM_FILTER_PRESET => {
-        // 即時フィルターのプリセット（#1356）。候補は組み込みの固定表なので値は運ばず、
-        // 開く側が日付をその場で解決する。**開くのは投函してから**（#1725）——ここは
-        // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+        // Instant filter presets (#1356). The candidates are a built-in fixed table, so no value is
+        // carried, and the opening side resolves the dates on the spot. **Open it only after
+        // posting** (#1725) — we are holding `&mut WindowState` here, and the popup's modal loop
+        // would overlap that borrow.
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::FilterPreset));
     }
 
     menu::IDM_VIEW_SORT_MENU => {
-        // 並べ替えの基準と昇降のポップアップ（#1480）。選んだ項目は `WM_COMMAND` で上の
-        // `IDM_VIEW_SORT_*` の腕へ合流する。**開くのは投函してから**（#1725、`IDM_FILTER_PRESET`
-        // と同じ理由）——ここは `&mut WindowState` を握っている最中で、ポップアップの
-        // モーダルループはその借用と重なる。
+        // The popup for the sort criterion and the ascending / descending order (#1480). The chosen
+        // item merges into the `IDM_VIEW_SORT_*` arms above via `WM_COMMAND`. **Open it only after
+        // posting** (#1725, the same reason as `IDM_FILTER_PRESET`) — we are holding
+        // `&mut WindowState` here, and the popup's modal loop would overlap that borrow.
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::Sort));
     }
 
     menu::IDM_SEARCH_SAVED_FILTER => {
-        // 保存したフィルターで検索する（#1451）。候補は設定次第なので、開く側で読んで値で
-        // 運ぶ。**開くのは投函してから**（#1725、`IDM_FILTER_PRESET` と同じ理由）。
+        // Searches with a saved filter (#1451). The candidates depend on the settings, so the
+        // opening side reads them and carries them by value. **Open it only after posting**
+        // (#1725, the same reason as `IDM_FILTER_PRESET`).
         use crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose;
         post_app_message(
             window,
@@ -490,18 +514,18 @@ dispatch_commands! {
     }
 
     menu::IDM_FILTER_HOLD => {
-        // 即時フィルターの照合語の保持を切り替える（#1347）。ポップアップを開かないので
-        // 投函は要らない（`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+        // Switches holding of the instant filter's matching word (#1347). No popup is opened, so
+        // posting is not needed (the same reason as `IDM_PREVIEW_LOAD_FULL`).
         crate::presentation::windows::window_state::OmnibarController::toggle_held_filter(
             state, window,
         );
     }
 
     menu::IDM_FILTER_HOLD_SCOPE => {
-        // 保持フィルターを操作にも適用するかの設定を切り替える（#2229）。ポップアップを
-        // 開かないので投函は要らない（`IDM_FILTER_HOLD` と同じ理由）。
-        // `config_repository` 未設定（テスト）なら no-op（`persist_view_mode_for_pane` と
-        // 同じ規約）。
+        // Switches the setting for whether the held filter is also applied to operations (#2229).
+        // No popup is opened, so posting is not needed (the same reason as `IDM_FILTER_HOLD`).
+        // It is a no-op when `config_repository` is unset (tests) (the same convention as
+        // `persist_view_mode_for_pane`).
         if let Some(repo) = &state.services.config_repository {
             let mut config = repo.load();
             let current = config.held_filter_scopes_operations();
@@ -515,21 +539,22 @@ dispatch_commands! {
     }
 
     menu::IDM_PREVIEW_LOAD_FULL => {
-        // プレビュー本文の続きを読み込む（#2002）。読み取りと復号はワーカーで走るので、
-        // ここは要求を投げ直すだけ（ポップアップを開かないので投函は要らない）。
+        // Loads the rest of the preview body (#2002). Reading and decoding run on a worker, so this
+        // only re-submits the request (no popup is opened, so posting is not needed).
         crate::presentation::windows::window_state::PreviewController::load_full_text(state);
     }
 
     menu::IDM_PREVIEW_LOAD_EXCLUDED => {
-        // 除外パターン（#1471）で止めたファイルを読み込む。投函が要らないのは
-        // `IDM_PREVIEW_LOAD_FULL` と同じ理由。
+        // Loads a file that was stopped by the exclude patterns (#1471). Posting is not needed for
+        // the same reason as `IDM_PREVIEW_LOAD_FULL`.
         crate::presentation::windows::window_state::PreviewController::load_excluded(state);
     }
 
-    // 画像プレビューの操作（#1488）。向きを変えるのは表示だけでファイルの中身は書き換えない
-    // （選択が動けば元の向きへ戻る）。対象が無い場合はコントローラーがトーストで返すので、
-    // ここは腕から `PreviewController::image_op` / `copy_image` を呼ぶだけにする
-    // （ポップアップを開かないので投函は要らない。`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+    // Image preview operations (#1488). Changing the orientation affects only the display and does
+    // not rewrite the contents of the file (when the selection moves, it returns to the original
+    // orientation). When there is no target, the controller answers with a toast, so the arm only
+    // calls `PreviewController::image_op` / `copy_image` (no popup is opened, so posting is not
+    // needed. The same reason as `IDM_PREVIEW_LOAD_FULL`).
     menu::IDM_PREVIEW_ROTATE_LEFT => {
         crate::presentation::windows::window_state::PreviewController::image_op(
             state,
@@ -580,9 +605,10 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::copy_text(state, window);
     }
 
-    // プレビューの送り（#1408）。実体は一覧のカーソル移動で、プレビューはカーソルに追随して
-    // 切り替わる。対象が無い（非表示・端）はコントローラーがトーストで返すので、ここは腕から
-    // 呼ぶだけ（ポップアップを開かないので投函は要らない。`IDM_PREVIEW_LOAD_FULL` と同じ理由）。
+    // Preview advance (#1408). The real work is moving the list's cursor, and the preview follows
+    // the cursor and switches. When there is no target (hidden, at an edge), the controller
+    // answers with a toast, so the arm only calls it (no popup is opened, so posting is not
+    // needed. The same reason as `IDM_PREVIEW_LOAD_FULL`).
     menu::IDM_PREVIEW_NEXT => {
         crate::presentation::windows::window_state::PreviewAdvanceController::advance(
             state,
@@ -602,9 +628,11 @@ dispatch_commands! {
     }
 
     menu::IDM_ARCHIVE_ENCODING => {
-        // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
-        // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに
-        // 効かせる。指定は一覧と展開の双方へ同時に効く。投函する理由は上と同じ（#1725）。
+        // Re-reads the file names of an archive in another code page (#1502). Builds the candidate
+        // popup for the target at the time of pressing (the selected archive / the archive being
+        // in), and applies the chosen code page to that archive only. The choice takes effect for
+        // both the listing and the extraction at once. The reason for posting is the same as above
+        // (#1725).
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
             crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
@@ -614,9 +642,9 @@ dispatch_commands! {
     }
 
     menu::IDM_ARCHIVE_PASSWORD => {
-        // 書庫のパスワードを明示的に預ける（#2177）。押した時点の対象（選択中の書庫 / いま
-        // 居る書庫）をここで決めてから投函する——モーダルは `&mut WindowState` を握ったままでは
-        // 開けない（#1725 / #1942）。
+        // Explicitly deposits an archive password (#2177). The target at the time of pressing (the
+        // selected archive / the archive being in) is decided here and then posted — a modal cannot
+        // be opened while holding `&mut WindowState` (#1725 / #1942).
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::windows::window_state::ArchivePasswordController;
         use crate::presentation::windows::window_state::archive_password_controller::PasswordBlocked;
@@ -644,10 +672,12 @@ dispatch_commands! {
         }
     }
 
-    // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
-    // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
-    // Name 列（`IDM_VIEW_COL_NAME`）は必須のため無効項目で掲載し、コマンドを発火しない
-    // ＝ここに分岐が無いのは意図であり、`tests.rs` の allowlist へ理由付きで載せている（#1197）。
+    // Visible columns of the details view (#836): each column item of the column header's
+    // right-click menu. It toggles show / hide and persists it per folder to
+    // `ViewProperties.visible_columns` (the #478 route). The Name column (`IDM_VIEW_COL_NAME`) is
+    // mandatory, so it is listed as a disabled item and does not fire a command = the absence of
+    // a branch here is intentional, and it is put in the allowlist of `tests.rs` with the reason
+    // (#1197).
     menu::IDM_VIEW_COL_SIZE => {
         ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::SIZE);
     }
@@ -661,29 +691,34 @@ dispatch_commands! {
         );
     }
     menu::IDM_VIEW_COL_CREATED => {
-        // 作成日時（#1500）。値は列挙結果から同期で引けるので、解決の投入ゲートは要らない。
+        // Creation time (#1500). The value can be taken synchronously from the enumeration result,
+        // so no submission gate for resolution is needed.
         ViewSettingsController::toggle_column(
             state,
             crate::presentation::itemviews::columns::CREATED,
         );
     }
     menu::IDM_VIEW_COL_STATUS => {
-        // クラウド同期状態（#1105）。ON にすると可視範囲へ解決が投入され始める。
+        // Cloud sync status (#1105). When turned on, resolution starts being submitted for the
+        // visible range.
         ViewSettingsController::toggle_column(
             state,
             crate::presentation::itemviews::columns::STATUS,
         );
     }
     menu::IDM_VIEW_COL_ZONE => {
-        // Zone.Identifier のゾーン（#1373）。ON にすると可視範囲へ解決が投入され始める。
+        // The zone of Zone.Identifier (#1373). When turned on, resolution starts being submitted
+        // for the visible range.
         ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::ZONE);
     }
     menu::IDM_VIEW_COL_TAGS => {
-        // ファイルタグ（#1317）。値は装飾器が同期で埋めるので、解決の投入ゲートは要らない。
+        // File tags (#1317). The value is filled in synchronously by the decorator, so no
+        // submission gate for resolution is needed.
         ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::TAGS);
     }
     menu::IDM_VIEW_COL_DATE_TAKEN => {
-        // 項目メタデータ（#1385）。ON にすると可視範囲へ解決が投入され始める（6 列で共通）。
+        // Item metadata (#1385). When turned on, resolution starts being submitted for the visible
+        // range (common to the 6 columns).
         ViewSettingsController::toggle_column(
             state,
             crate::presentation::itemviews::columns::DATE_TAKEN,
@@ -729,14 +764,14 @@ dispatch_commands! {
             MainWindowLayout::layout(window, state, rect.right - rect.left, rect.bottom - rect.top);
         }
         if state.ui.layout_state.show_tree_view {
-            // ツリー表示 ON: 同一 URL でも強制的に現在パスへ同期する。
+            // Tree display ON: forcibly sync to the current path even if the URL is the same.
             PanelHost::reload(state, window);
         } else {
-            // 消えるツリーの絞り込みを畳む（#1447）。
+            // Fold away the filter of the tree that disappears (#1447).
             crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
                 state, window,
             );
-            // ツリー選択のロックも外す（#1898）。
+            // Also release the tree selection lock (#1898).
             crate::presentation::windows::window_state::TreeController::release_lock_without_realign(
                 state,
             );
@@ -747,72 +782,77 @@ dispatch_commands! {
     }
 
     menu::IDM_TREE_REVEAL_CURRENT => {
-        // ツリーを現在地へ揃え直す（#1752）。`PanelHost::reload` ではなくコントローラーを
-        // 直接呼ぶ——前者はプレビュー等の全パネルを叩き直すので、ツリーだけを揃えたい
-        // この操作には広すぎる。**追随用の `sync_tree_with_current_path` ではない**
-        // ——あちらはセクション見出しを開かないので、「すべて折りたたむ」の直後に呼んでも
-        // 画面上は何も起きない（実機で確認済み）。
+        // Re-aligns the tree to the current location (#1752). It calls the controller directly
+        // rather than `PanelHost::reload` — the latter re-runs every panel such as the preview, so
+        // it is too broad for this operation that wants to align only the tree. **It is not the
+        // following-purpose `sync_tree_with_current_path`** — that one does not open section
+        // headings, so calling it right after "collapse all" does nothing on the screen
+        // (confirmed on a real machine).
         use crate::presentation::windows::window_state::TreeController;
         TreeController::reveal_current_path(state, window);
     }
 
     menu::IDM_TREE_COLLAPSE_ALL => {
-        // ツリーを全部畳む（#1752）。セクション見出しの折りたたみは保存時に
-        // `collect_collapsed_sections` が拾うので、ここで config を触る必要は無い。
+        // Folds the whole tree (#1752). The folding of section headings is picked up by
+        // `collect_collapsed_sections` at save time, so there is no need to touch the config here.
         use crate::presentation::windows::window_state::TreeController;
         TreeController::collapse_all_nodes(state, window);
     }
 
     menu::IDM_TREE_COLLAPSE_OTHERS => {
-        // 現在地へ至る枝以外を畳む（#1468）。全部畳む → 現在地まで開き直す、の合成を
-        // コントローラー側が持つ（ここで 2 つのコマンドを順に呼ぶと、後始末が 2 度走る）。
+        // Folds all branches except the one leading to the current location (#1468). The
+        // controller side holds the composition "fold everything → reopen down to the current
+        // location" (calling the 2 commands in sequence here would run the cleanup twice).
         use crate::presentation::windows::window_state::TreeController;
         TreeController::collapse_to_current_path(state, window);
     }
 
     menu::IDM_TREE_FILTER => {
-        // ツリーの絞り込み入力へ入る（#1447）。ツリーにフォーカスがあるときの `/` と同じモード。
-        // コマンドの出どころ（メニュー・パレット）によらずツリーを絞るので、フォーカスの振り分け
-        // （`activate_for_focus`）は通さず直接入る。
+        // Enters the tree filter input (#1447). The same mode as `/` when the tree has the focus.
+        // It filters the tree regardless of where the command came from (menu, palette), so it
+        // enters directly without going through the focus dispatch (`activate_for_focus`).
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_tree_filter(state, window);
     }
 
     menu::IDM_TREE_LOCK => {
-        // ツリー選択のロックのトグル（#1898）。トーストとステータス更新はコントローラーが持つ。
+        // Toggles the tree selection lock (#1898). The controller handles the toast and the status
+        // update.
         use crate::presentation::windows::window_state::TreeController;
         TreeController::toggle_lock(state, window);
     }
 
-    // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して
-    // `apply_bar_visibility` へ渡すだけにする——帯の高さが変わったことに追随するもの
-    // （Mica の延長量・トーストの下端余白・レイアウト）はすべてそこが持つ。
+    // Switching the display of the toolbar / status bar (#1505). It only flips the state and
+    // hands it to `apply_bar_visibility` — everything that follows the change of a band's height
+    // (the Mica extension amount, the toast's bottom margin, the layout) is held there.
     menu::IDM_VIEW_TOOLBAR => {
         state.ui.layout_state.show_toolbar = !state.ui.layout_state.show_toolbar;
         if !state.ui.layout_state.show_toolbar {
-            // 隠す前にフォーカスが帯に乗っていたら、見えない窓へ残さずコンテンツへ戻す。
-            // `TabCycle` からも抜けるので、そのままだと Tab で脱出できなくなる。
+            // If the focus was on the band before hiding, return it to the content instead of
+            // leaving it on an invisible window. It also leaves `TabCycle`, so left as it is the
+            // user could no longer escape with Tab.
             Self::rescue_focus_from_hidden_bar(state, HiddenBar::Toolbar);
         }
         LayoutController::apply_bar_visibility(state, window);
     }
-    // フォルダーバー（#1431）。ツールバーと同じ形。
+    // Folder bar (#1431). The same form as the toolbar.
     menu::IDM_VIEW_FOLDER_BAR => {
         let show = !state.ui.layout_state.show_folder_bar;
         state.ui.layout_state.show_folder_bar = show;
         if !show {
             Self::rescue_focus_from_hidden_bar(state, HiddenBar::FolderBar);
         }
-        // この 1 キーだけをその場で保存する。設定ダイアログの「登録フォルダー」パネルは
-        // ディスク上の値でチェックを起こし、OK で無条件に書き戻す（`on_settings_changed` が全窓へ
-        // 流す）。保存しないと、メニューで出した後に別のパネルだけ変えて OK したとき、開いた
-        // 時点の古い値でバーが消える（#1431 のセルフレビュー）。
+        // Save just this one key on the spot. The "Bookmarks" panel of the settings dialog sets
+        // its checkbox from the value on disk and writes it back unconditionally on OK
+        // (`on_settings_changed` flows it to all windows). Without saving, if the user shows the
+        // bar from the menu and then changes only another panel and presses OK, the bar disappears
+        // with the stale value from when the dialog was opened (the self-review of #1431).
         if let Some(repo) = &state.services.config_repository {
             let mut config = repo.load();
             if config.window.show_folder_bar != show {
                 config.window.show_folder_bar = show;
                 if let Err(e) = repo.save(&config) {
-                    log::warn!("フォルダーバーの表示状態を保存できませんでした: {e:?}");
+                    log::warn!("Failed to save the display state of the folder bar: {e:?}");
                 }
             }
         }
@@ -824,13 +864,14 @@ dispatch_commands! {
     }
 
     menu::IDM_NAV_UP => {
-        // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
-        // handle_navigation へ戻していたが、コントローラーを直接呼ぶ（合成撤廃・#878）。
+        // Move to the parent folder. It used to synthesize a KeyEvent{VK_BACK} and send it back to
+        // the keyboard's handle_navigation, but now it calls the controller directly (synthesis
+        // removed, #878).
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_up(state, window, active_idx);
     }
 
-    // ===== 表示モード / Omnibar（#878 キーボード束縛）=====
+    // ===== View mode / Omnibar (#878 keyboard bindings) =====
     menu::IDM_VIEW_SINGLE_PANE => {
         LayoutController::set_pane_mode(state, window, false);
     }
@@ -838,33 +879,37 @@ dispatch_commands! {
         LayoutController::set_pane_mode(state, window, true);
     }
     menu::IDM_OMNIBAR_EDIT => {
-        // アドレスバーへフォーカス。既定はパンくずが可視なので、まず編集モードへ
-        // 切り替えて COMBOBOX を出す（#676）。フォーカスと全選択は activate_edit が行う。
+        // Focus the address bar. By default the breadcrumb is visible, so first switch to edit
+        // mode to bring out the COMBOBOX (#676). The focus and select-all are done by
+        // activate_edit.
         crate::presentation::windows::window_state::OmnibarController::activate_edit(state, window);
     }
 }
 
 impl ViewHandler {
-    /// モーダルダイアログの要求を投函する（#1940）。
+    /// Posts a request for a modal dialog (#1940).
     ///
-    /// `dispatch_commands!` の腕は `&mut WindowState` を握っているので、ここで開いてはいけない。
-    /// 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
+    /// The arms of `dispatch_commands!` hold `&mut WindowState`, so a dialog must not be opened
+    /// here. If it is posted, it opens after the command's processing has finished = by then no
+    /// borrow is alive.
     fn post_modal(window: HWND, kind: ModalDialogKind) {
         post_app_message(window, AppMessage::ShowModalDialog(kind));
     }
 
-    /// 設定ダイアログを開く（[`ModalDialogKind::Settings`] の配送先）。
+    /// Opens the settings dialog (the delivery destination of [`ModalDialogKind::Settings`]).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——リポジトリ・フォルダー管理・migemo の `Arc` とフォントを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——何もしない（設定の反映は `SettingsDialog` 自身が保存経由で行う）。
+    /// The borrow has 3 segments (the same form as `popup_host`):
+    /// 1. **Before opening** — take the `Arc`s of the repository, the folder manager and migemo,
+    ///    and the font **by value**.
+    /// 2. **During the modal loop** — zero borrows.
+    /// 3. **After closing** — do nothing (applying the settings is done by `SettingsDialog`
+    ///    itself via saving).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_settings(window: HWND) {
-        // 区間 1。
+        // Segment 1.
         let Some((repo, folders, migemo, ui_font)) = (unsafe { popup_host::state_of(window) })
             .and_then(|state| {
                 let repo = state.services.config_repository.clone()?;
@@ -878,44 +923,46 @@ impl ViewHandler {
         else {
             return;
         };
-        // 区間 2。
+        // Segment 2.
         let _ = SettingsDialog::new(window, repo, folders, migemo).show(ui_font);
     }
 
-    /// 設定一式を書き出す（[`ModalDialogKind::SettingsExport`] の配送先, #1957）。
+    /// Exports the whole set of settings (the delivery destination of
+    /// [`ModalDialogKind::SettingsExport`], #1957).
     ///
-    /// 借用は 1 区間も要らない——`run_export` は `HWND` しか見ない。
+    /// No borrow segment is needed at all — `run_export` looks only at the `HWND`.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_settings_export(window: HWND) {
         crate::presentation::dialogs::settings_transfer::run_export(window);
     }
 
-    /// 設定一式を読み込む（[`ModalDialogKind::SettingsImport`] の配送先, #1957）。
+    /// Imports the whole set of settings (the delivery destination of
+    /// [`ModalDialogKind::SettingsImport`], #1957).
     ///
-    /// 反映（[`AppMessage::SettingsImported`]）は読み込みが済んでから投函する
-    /// （`settings_transfer::run_import` の doc 参照）。**ここでの投函はモーダルを閉じた後**
-    /// なので、借用は 1 つも生きていない。
+    /// Applying ([`AppMessage::SettingsImported`]) is posted after the import has finished (see
+    /// the doc of `settings_transfer::run_import`). **The post here happens after the modal has
+    /// closed**, so no borrow is alive.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_settings_import(window: HWND) {
         if crate::presentation::dialogs::settings_transfer::run_import(window) {
-            // 全窓へ（#798。`SettingsChanged` と同じ理由）。
+            // To all windows (#798. The same reason as `SettingsChanged`).
             crate::presentation::windows::window_registry::broadcast(|| {
                 AppMessage::SettingsImported
             });
         }
     }
 
-    /// ショートカット一覧を開く（[`ModalDialogKind::ShortcutHelp`] の配送先）。
+    /// Opens the shortcut list (the delivery destination of [`ModalDialogKind::ShortcutHelp`]).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_shortcut_help(window: HWND) {
         use crate::presentation::dialogs::shortcut_help_dialog::ShortcutHelpDialog;
 
@@ -925,15 +972,15 @@ impl ViewHandler {
             return;
         };
         if let Err(e) = ShortcutHelpDialog::new(window).show(ui_font) {
-            log::error!("ショートカット一覧ダイアログの表示に失敗: {e}");
+            log::error!("Failed to show the shortcut list dialog: {e}");
         }
     }
 
-    /// バージョン情報を開く（[`ModalDialogKind::About`] の配送先）。
+    /// Opens About (the delivery destination of [`ModalDialogKind::About`]).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_about(window: HWND) {
         use crate::presentation::dialogs::about_dialog::AboutDialog;
 
@@ -943,31 +990,35 @@ impl ViewHandler {
             return;
         };
         if let Err(e) = AboutDialog::new(window).show(ui_font) {
-            log::error!("バージョン情報ダイアログの表示に失敗: {e}");
+            log::error!("Failed to show the About dialog: {e}");
         }
     }
 
-    /// ツールバー（またはフォルダーバー）を隠すときに、帯へ乗っていたフォーカスをコンテンツへ
-    /// 戻す（#1505 / #1431）。
+    /// When hiding the toolbar (or the folder bar), returns the focus that was on the band to the
+    /// content (#1505 / #1431).
     ///
-    /// コマンドバーは自前描画の 1 枚窓で `WS_TABSTOP` を持つ。`ShowWindow(SW_HIDE)` しても
-    /// フォーカスは自動では移らず、見えない窓がキー入力を受け取り続ける（`TabCycle` からは
-    /// 抜けているので `Tab` でも出られない）。パレットや `[keybindings]` から隠したときは
-    /// フォーカスが帯に無いのが普通なので、**乗っているときだけ**戻す。
+    /// The command bar is a self-drawn single window with `WS_TABSTOP`. Even after
+    /// `ShowWindow(SW_HIDE)` the focus does not move automatically, and the invisible window keeps
+    /// receiving key input (it has left `TabCycle`, so `Tab` cannot get out either). When hiding
+    /// from the palette or `[keybindings]`, the focus is normally not on the band, so it is
+    /// returned **only when it is on it**.
     ///
-    /// **見る窓は隠す窓と同じ集合**（[`hidden_bar_windows`]）。DriveBar は帯の
-    /// 兄弟で、クリックすると自分へ `SetFocus` する（`drive_bar/event_handler.rs`）ので、
-    /// 帯本体だけを照合すると「DriveBar を触ってから隠した」ときに救出が漏れる（レビュー指摘）。
-    /// 2 つの集合を別々に書かないことで、片方だけ増える事故を消してある。
+    /// **The windows it looks at are the same set as the windows it hides**
+    /// ([`hidden_bar_windows`]). The DriveBar is a sibling of the band and calls `SetFocus` on
+    /// itself when clicked (`drive_bar/event_handler.rs`), so checking only the band body would
+    /// miss the rescue when "hiding after touching the DriveBar" (pointed out in review). By not
+    /// writing the 2 sets separately, the accident of only one of them growing is eliminated.
     ///
-    /// フォルダーバー（#1431）も同じ理由で同じ救出が要る。ただし**照合するのは隠すほうのバーの
-    /// 窓だけ**（`hidden`）——表示されたまま残るほうのバーにフォーカスがあるときに奪わない。
+    /// The folder bar (#1431) needs the same rescue for the same reason. However, **only the
+    /// windows of the bar being hidden are checked** (`hidden`) — the focus is not taken away when
+    /// it is on the bar that remains displayed.
     fn rescue_focus_from_hidden_bar(state: &WindowState, hidden: HiddenBar) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
         let focus = unsafe { GetFocus() };
         if focus.is_invalid() {
-            // このスレッドにフォーカスが無い（別アプリが前面）。戻す先も無い。
+            // This thread has no focus (another application is in front). There is nowhere to
+            // return it to either.
             return;
         }
         if hidden_bar_windows(state, hidden).contains(&Some(focus)) {
@@ -976,16 +1027,18 @@ impl ViewHandler {
     }
 }
 
-/// 表示を切り替えて隠すバー（[`ViewHandler::rescue_focus_from_hidden_bar`] の照合対象）。
+/// The bar that is hidden by switching the display (the target of the check in
+/// [`ViewHandler::rescue_focus_from_hidden_bar`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HiddenBar {
-    /// コマンドバー（と、その兄弟の DriveBar）。
+    /// The command bar (and its sibling, the DriveBar).
     Toolbar,
-    /// フォルダーバー（#1431）。
+    /// The folder bar (#1431).
     FolderBar,
 }
 
-/// 隠すバーの窓。ツールバーは [`MainWindowLayout::band_windows`]（隠す窓と同じ集合）。
+/// The windows of the bar being hidden. For the toolbar, [`MainWindowLayout::band_windows`] (the
+/// same set as the windows to hide).
 ///
 /// [`MainWindowLayout::band_windows`]: crate::presentation::windows::main_window_layout::MainWindowLayout::band_windows
 fn hidden_bar_windows(state: &WindowState, hidden: HiddenBar) -> Vec<Option<HWND>> {
