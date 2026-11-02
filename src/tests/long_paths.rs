@@ -1,18 +1,21 @@
-//! `MAX_PATH`(260) を超えるパスの材料づくり（#1327）。
+//! Building the material for paths longer than `MAX_PATH`(260) (#1327).
 //!
-//! 長パスの検査は 1 モジュールに閉じない——ローカル FS の列挙・属性・日時、監視、書庫、
-//! Authenticode の実体照会がそれぞれ別の Win32 呼び出し口を持つ。材料の作り方をここに 1 つ
-//! 置いて、検査は**被テスト単位のそばに**置く。
+//! Long-path checks do not close within one module — the local FS enumeration, attributes and
+//! timestamps, watching, archives, and the Authenticode entity query each have their own Win32
+//! call site. The way to build the material is put here once, and the checks are placed **next to
+//! the unit under test**.
 
 use std::path::{Path, PathBuf};
 
-/// `MAX_PATH` を超えるまで掘った実在ディレクトリを作って返す。
+/// Creates and returns a real directory dug down until it exceeds `MAX_PATH`.
 ///
-/// 返すのは**通常形式**のパス（`\\?\` は付けない）。アプリが持つのはこの形で、変換は Win32 の
-/// 呼び出し口の中だけで起きるという前提そのものを材料にしている。
+/// What is returned is a path in the **ordinary form** (`\\?\` is not attached). This is the form
+/// the app holds, and it makes the premise itself, that the conversion happens only inside the
+/// Win32 call sites, into the material.
 ///
-/// 1 階層ずつ掘るのは、各段が `MAX_PATH` 内なら通常の API でも作れるから（`std::fs` は内部で
-/// verbatim 化するので実際はどちらでも作れるが、材料づくりを検査対象と独立させておく）。
+/// It digs one level at a time because each step can be created even with an ordinary API as long
+/// as it is within `MAX_PATH` (`std::fs` makes it verbatim internally, so in fact either works,
+/// but the building of the material is kept independent of the check target).
 pub fn deep_dir(root: &Path) -> PathBuf {
     let mut deep = root.to_path_buf();
     let seg = "s".repeat(40);
@@ -22,7 +25,7 @@ pub fn deep_dir(root: &Path) -> PathBuf {
     }
     assert!(
         deep.to_string_lossy().chars().count() > 260,
-        "前提: MAX_PATH 超（{} 文字）",
+        "premise: over MAX_PATH ({} characters)",
         deep.to_string_lossy().chars().count()
     );
     deep

@@ -1,59 +1,68 @@
-//! モーダルダイアログの「投函 → 配送」を、テストからウィンドウ無しで同期に回す（#1942）。
+//! Runs the modal dialog "post -> deliver" synchronously from tests, without a window (#1942).
 //!
-//! # なぜ要るか
+//! # Why it is needed
 //!
-//! `DialogService` 越しのモーダルを開いていた各操作は、`&mut WindowState` を握ったまま
-//! `run_modal_loop` へ入らないよう [`AppMessage::ShowModalDialog`] の投函へ倒した
-//! （`tests/modal_dialog_borrow_test.rs` の規約）。配送先は `&mut WindowState` を**引数に
-//! 取らず** [`popup_host::state_of`] で借用を取り直すので、`GWLP_USERDATA` に `WindowState`
-//! を載せた本物のウィンドウが要る。
+//! Every operation that used to open a modal through `DialogService` was turned into a post of
+//! [`AppMessage::ShowModalDialog`], so that it does not enter `run_modal_loop` while holding
+//! `&mut WindowState` (the convention of `tests/modal_dialog_borrow_test.rs`). The delivery
+//! target does **not take** `&mut WindowState` **as an argument** and takes the borrow again
+//! through [`popup_host::state_of`], so it needs a real window that carries the `WindowState` in
+//! `GWLP_USERDATA`.
 //!
-//! テストは `HWND(null)` で回っており、そこへ投函しても `PostMessageW` は失敗して何も起き
-//! ない——つまり、そのままでは「入口を叩いて結末を見る」テストが全部素通りになる。
-//! **ウィンドウを作って解決しない**のは、ユニットテストで Win32 ウィンドウを作る前例が無く、
-//! ヘッドレスや並列実行での挙動を新たに抱え込むため。代わりに、経路の両端——投函の口
-//! （[`post_app_message`]）と取り直しの口（[`popup_host::state_of`]）——に継ぎ目を置く。
-//! `send_key_event_via` が同じ理由で持っている継ぎ目と同じ考え方。
+//! The tests run with `HWND(null)`, and posting to it makes `PostMessageW` fail and nothing
+//! happens — so as it stands, every test of the form "hit the entry point and look at the
+//! outcome" would pass through without checking anything. The reason for **not creating a window
+//! to solve this** is that unit tests have no precedent for creating a Win32 window, and doing so
+//! would take on new behavior under headless and parallel runs. Instead, a seam is placed at both
+//! ends of the route — the post slot ([`post_app_message`]) and the re-borrow slot
+//! ([`popup_host::state_of`]). It is the same idea as the seam that `send_key_event_via` has for
+//! the same reason.
 //!
-//! # 何を保つか
+//! # What it preserves
 //!
-//! テストが通るのは**製品と同じ経路**（入口が投函 → 配送先が取り直して 3 区間へ割る）で、
-//! 「投函したこと」だけを見る薄い検査へ退化しない。差し替えるのは
+//! The tests go through **the same route as the product** (the entry point posts -> the delivery
+//! target re-borrows and splits the work into 3 stages), so they do not degrade into a thin check
+//! that only looks at "it was posted". What is swapped is only
 //!
-//! - `state_of` が借用を作る**出どころ**（`GWLP_USERDATA` → 載せておいた生ポインタ）
-//! - `ShowModalDialog` の**運び方**（メッセージキュー → この場のキュー）
+//! - the **source** from which `state_of` makes the borrow (`GWLP_USERDATA` -> the raw pointer
+//!   that was installed)
+//! - the **carrier** of `ShowModalDialog` (the message queue -> the queue in this place)
 //!
-//! の 2 点だけで、区間の割り方も配送先の中身も製品のものがそのまま走る。
+//! and both the way the stages are split and the contents of the delivery target are the
+//! product's own, running as they are.
 //!
-//! # なぜ `#[cfg(test)]` でないのか
+//! # Why it is not `#[cfg(test)]`
 //!
-//! `tests/` 配下の統合テスト（`window_state_test.rs` の削除経路など）も入口を直に叩く。
-//! そこから見えるのは**ライブラリとしてビルドされた** `nextfiler` なので、`#[cfg(test)]` の
-//! ものは 1 つも入っていない。この足場を `#[cfg(test)]` にすると、統合テスト側だけが投函の
-//! 先を見られず素通りする——`MockDialogService` / `MockFileSystem` がこの `crate::tests` に
-//! 置かれて**製品にも入っている**のと同じ理由で、ここへ置く。
+//! The integration tests under `tests/` (such as the deletion route in `window_state_test.rs`)
+//! also hit the entry points directly. What they see is `nextfiler` **built as a library**, so
+//! nothing marked `#[cfg(test)]` is in it. If this scaffold were `#[cfg(test)]`, only the
+//! integration tests could not see where a post goes, and would pass through — it is put here for
+//! the same reason that `MockDialogService` / `MockFileSystem` are placed in this `crate::tests`
+//! and are **shipped in the product too**.
 //!
-//! 製品の経路が負うのは、[`installed_state`] の thread-local を 1 回読むことだけ。載せるのは
-//! [`with_modal_pump`] だけで、既定は null——載っていなければ `state_of` も `post_app_message`
-//! も従来どおりに動く。
+//! All that the product route bears is reading the thread-local of [`installed_state`] once. Only
+//! [`with_modal_pump`] installs anything, and the default is null — when nothing is installed,
+//! `state_of` and `post_app_message` both behave as before.
 //!
-//! # 効く範囲
+//! # Scope
 //!
-//! 捕まえるのは [`AppMessage::ShowModalDialog`] と [`AppMessage::NotifyUser`]（#1957）の
-//! **2 つだけ**。他のメッセージはこれまでどおり `PostMessageW` へ流す（`HWND(null)` なら
-//! 失敗して落ちる）ので、投函の成否を見ている側の挙動は変わらない。
+//! It captures **only two**: [`AppMessage::ShowModalDialog`] and [`AppMessage::NotifyUser`]
+//! (#1957). Other messages flow to `PostMessageW` as before (and fail with `HWND(null)`), so the
+//! behavior seen by the side that checks whether a post succeeded does not change.
 //!
-//! # 回してよい投函／いけない投函
+//! # Posts that may be pumped / must not be pumped
 //!
-//! 配送先は**製品のものがそのまま走る**。差し替えられるのは `DialogService` を通るものだけ
-//! （`MockDialogService` が答えを返す）で、それ以外——生の `MessageBoxW`・`IFileDialog`・
-//! 自前のウィンドウを作るダイアログ——は**本物の窓が出る**。テストから回すと CI で人が
-//! 閉じるまで止まる（#1922 と同じ事故）。
+//! The delivery target **runs as the product's own**. What can be swapped is only what goes
+//! through `DialogService` (`MockDialogService` returns the answer); everything else — a raw
+//! `MessageBoxW`, `IFileDialog`, a dialog that creates its own window — **shows a real window**.
+//! Pumping it from a test makes CI stop until a person closes it (the same accident as #1922).
 //!
-//! **どちらかは [`cannot_pump`] の網羅 `match` が決める**（散文の注意書きでは守れない。
-//! 回せない側を回すと [`drain`] が panic するので、ハングではなく赤で気づける）。
-//! 回せない配送先を通る入口は、投函の材料を組む純関数の側で固定すること
-//! （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` がその形）。
+//! **Which side a post is on is decided by the exhaustive `match` of [`cannot_pump`]** (a prose
+//! warning cannot protect it. Pumping the side that cannot be pumped makes [`drain`] panic, so
+//! it shows up as red instead of a hang). An entry point that goes through a delivery target that
+//! cannot be pumped must be pinned on the side of the pure function that builds the material of
+//! the post (`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` is that
+//! form).
 //!
 //! [`popup_host::state_of`]: crate::presentation::windows::window_state::popup_host::state_of
 //! [`AppMessage::ShowModalDialog`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowModalDialog
@@ -67,37 +76,39 @@ use crate::presentation::windows::main_window::app_message::{AppMessage, ModalDi
 use crate::presentation::windows::window_state::WindowState;
 
 thread_local! {
-    /// [`with_modal_pump`] が載せた `WindowState`。載っていない間は null で、そのときは
-    /// `state_of` も `post_app_message` も製品の経路のままになる。
+    /// The `WindowState` that [`with_modal_pump`] installed. While nothing is installed it is
+    /// null, and then `state_of` and `post_app_message` both stay on the product's route.
     static STATE: Cell<*mut WindowState> = const { Cell::new(std::ptr::null_mut()) };
-    /// 捕まえた投函のキュー。2 つ目は内蔵コマンドの列（#1536）が数えた投函か——製品で
-    /// `WPARAM` に付ける印の代わりで、配送したら数を戻す。
+    /// The queue of captured posts. The second element says whether the post was counted by the
+    /// built-in command sequence (#1536) — it stands in for the mark the product puts on `WPARAM`,
+    /// and the count is reverted once the post is delivered.
     static PENDING: RefCell<Vec<(AppMessage, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 配送を 1 回の [`with_modal_pump`] で回す上限。
+/// The upper limit of deliveries that one [`with_modal_pump`] runs.
 ///
-/// 配送先がまた投函する形（確認 → 実行のように 2 段になるもの）が
-/// あるので 1 巡では足りない。無限ループはテストが固まって原因が読めなくなるため、
-/// 越えたら panic する。
+/// A delivery target may post again (something with two steps, such as confirm -> execute), so
+/// one round is not enough. An infinite loop would hang the test and make the cause unreadable,
+/// so exceeding the limit panics.
 const MAX_ROUNDS: usize = 8;
 
-/// テストが載せた `WindowState`（載っていなければ `None`）。
+/// The `WindowState` that the test installed (`None` if nothing is installed).
 ///
-/// `popup_host::state_of` がこれを先に見る。
+/// `popup_host::state_of` looks at this first.
 pub fn installed_state() -> Option<*mut WindowState> {
     let ptr = STATE.with(|s| s.get());
     (!ptr.is_null()).then_some(ptr)
 }
 
-/// 捕まえる対象の投函（`ShowModalDialog` / `NotifyUser`）を捕まえる。対象外か、足場が載って
-/// いなければ**そのまま返す**（呼び出し元が製品の経路へ
-/// 流し直せるよう、値を落とさない）。
+/// Captures a post that is a capture target (`ShowModalDialog` / `NotifyUser`). If it is not a
+/// target, or no scaffold is installed, it **returns it as is** (the value is not dropped, so
+/// that the caller can send it again to the product's route).
 ///
-/// `post_app_message` がこれを先に見る。
-// `AppMessage` は大きい（バリアントが対象や FS を抱える）が、`Box` に包むと
-// 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
-// なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
+/// `post_app_message` looks at this first.
+// `AppMessage` is large (a variant carries a target or a file system), but boxing it would add
+// one extra allocation on the side that does not capture — the product's route. What is returned
+// is "the original value that was not posted", so it is handed back as is and the caller sends it
+// to `PostMessageW`.
 #[allow(clippy::result_large_err)]
 pub fn capture(msg: AppMessage, counted: bool) -> Result<(), AppMessage> {
     if !matches!(
@@ -111,43 +122,45 @@ pub fn capture(msg: AppMessage, counted: bool) -> Result<(), AppMessage> {
     Ok(())
 }
 
-/// `state` を載せて `f` を呼び、そこで投函されたモーダル / 通知を配送先へ流す。
+/// Installs `state`, calls `f`, and sends the modals / notifications posted in it to their
+/// delivery targets.
 ///
-/// テストからはこう使う——`f` は**これまでどおりの入口の呼び出し**で、投函されたモーダルは
-/// 戻る前に配送まで済む:
+/// A test uses it like this — `f` is **the entry-point call as before**, and the posted modal is
+/// delivered before it returns:
 ///
 /// ```ignore
 /// with_modal_pump(&mut state, |s, w| FileOperationController::handle_delete_paths(s, w));
 /// ```
 ///
-/// `f` には `HWND(null)` が渡る。配送先は `state_of` からここに載せた `state` を得るので、
-/// ウィンドウは要らない。
+/// `f` receives `HWND(null)`. The delivery target gets the `state` installed here from
+/// `state_of`, so no window is needed.
 ///
-/// 入れ子は禁止（panic）。載せた生ポインタが二重になると、どちらが生きているか分からなく
-/// なるため。
+/// Nesting is forbidden (panic). If the installed raw pointer were doubled, it would become
+/// unclear which of them is alive.
 pub fn with_modal_pump<R>(
     state: &mut WindowState,
     f: impl FnOnce(&mut WindowState, HWND) -> R,
 ) -> R {
     assert!(
         installed_state().is_none(),
-        "`with_modal_pump` は入れ子にできない"
+        "`with_modal_pump` cannot be nested"
     );
     assert!(
         PENDING.with(|q| q.borrow().is_empty()),
-        "前回の配送が残っている。`with_modal_pump` の外で `capture` を呼んでいる"
+        "the previous delivery is left over. `capture` is called outside `with_modal_pump`"
     );
 
     let window = HWND(std::ptr::null_mut());
     let ptr: *mut WindowState = state;
     STATE.with(|s| s.set(ptr));
-    // 載せている間の panic でも必ず降ろす——降ろし損ねると、後続のテストが**別のテストの**
-    // `WindowState` を掴む（スレッドローカルはテストスレッドごとに使い回される）。
-    // `f` へも**生ポインタから作り直して**渡す。`state` を直に渡すと、そこで作られる `&mut` が
-    // 上で取った `ptr` のタグを潰し（Stacked Borrows）、続く `drain` / `state_of` が
-    // 無効になったポインタを使う形になる。作り直せば親子関係が揃う。
+    // Always uninstall it, even on a panic while it is installed — if the uninstall were missed,
+    // a following test would grab **another test's** `WindowState` (thread-locals are reused per
+    // test thread). `f` is also given a reference **rebuilt from the raw pointer**. If `state`
+    // were passed directly, the `&mut` created there would invalidate the tag of the `ptr` taken
+    // above (Stacked Borrows), and the following `drain` / `state_of` would end up using an
+    // invalidated pointer. Rebuilding it lines up the parent-child relation.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: `ptr` は直前に `&mut WindowState` から作ったもので、この呼び出しの間だけ使う。
+        // SAFETY: `ptr` was just made from `&mut WindowState`, and is used only during this call.
         let value = f(unsafe { &mut *ptr }, window);
         drain(window, ptr);
         value
@@ -160,20 +173,22 @@ pub fn with_modal_pump<R>(
     }
 }
 
-/// この配送先を足場から回せないなら、そのバリアント名を返す（#1957）。
+/// If this delivery target cannot be pumped from the scaffold, returns its variant name (#1957).
 ///
-/// 回せるのは**ダイアログを `DialogService` 越しに開くもの**だけ。テストでは
-/// `MockDialogService` が答えを返すので窓は出ない。生の `MessageBoxW`・`IFileDialog::Show`・
-/// 自前のウィンドウを作るダイアログは、足場から回すと**本物が出て CI が人の操作待ちで
-/// 止まる**（#1922 と同型の事故）。
+/// Only **what opens a dialog through `DialogService`** can be pumped. In tests
+/// `MockDialogService` returns the answer, so no window appears. A raw `MessageBoxW`,
+/// `IFileDialog::Show`, and a dialog that creates its own window **show a real one when pumped
+/// from the scaffold, and CI stops waiting for a person's operation** (the same kind of accident
+/// as #1922).
 ///
-/// **網羅 `match` にしてあるのは、バリアントを足した人にどちら側かを決めさせるため。**
-/// 一覧から漏らすと、次に入口を `with_modal_pump` で包んだ人が「テストが返ってこない」で
-/// 気づくことになる——散文の注意書きでは守れない。
+/// **The `match` is exhaustive so that whoever adds a variant must decide which side it is on.**
+/// If a variant were left out of the list, the next person to wrap an entry point in
+/// `with_modal_pump` would find out as "the test never returns" — a prose warning cannot protect
+/// it.
 fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
     use ModalDialogKind as K;
     match kind {
-        // --- `DialogService` 越し（モックが答える）。回してよい。---
+        // --- Through `DialogService` (the mock answers). May be pumped. ---
         K::ExitConfirm { .. }
         | K::ApplyViewPropsConfirm { .. }
         | K::UnblockConfirm { .. }
@@ -186,7 +201,8 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::DuplicateName { .. }
         | K::DuplicateResult { .. }
         | K::DuplicateOptions
-        // オプションダイアログも保存先の選択も `DialogService` 越し（#1366）。
+        // Both the options dialog and the choice of the save destination go through
+        // `DialogService` (#1366).
         | K::ExportList { .. }
         | K::TransferDestination { .. }
         | K::CreateLinks { .. }
@@ -196,7 +212,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::BatchRename { .. }
         | K::CreateDir { .. }
         | K::ExcludeTransfer { .. }
-        // 自動仕分けのプレビュー（#1368）も `DialogService` 越し。
+        // The preview of automatic sorting (#1368) also goes through `DialogService`.
         | K::SimilarSort { .. }
         | K::Compress { .. }
         | K::Extract { .. }
@@ -206,32 +222,35 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::ArchivePasswordEntry { .. }
         | K::SyncPreview { .. }
         | K::FileVerify { .. }
-        // チェックサムの作成ダイアログ・検証結果も `DialogService` 越し（#1391）。
+        // The checksum creation dialog and the verification result also go through
+        // `DialogService` (#1391).
         | K::ChecksumCreate { .. }
         | K::ChecksumVerify { .. }
         | K::TextConvert { .. }
-        // 画像の再エンコードの確認（#2016）も `show_confirm_dialog` 越し。
+        // The confirmation of image re-encoding (#2016) also goes through `show_confirm_dialog`.
         | K::ImageReencodeConfirm { .. }
-        // ファイル一括作成（#2678）も `DialogService` 越し。
+        // Batch file creation (#2678) also goes through `DialogService`.
         | K::BulkCreateFiles { .. }
         | K::FolderCompare
-        // タブセットの保存（入力+上書き確認）・削除確認（#1396）も `DialogService` 越し。
+        // Saving a tab set (input + overwrite confirmation) and the delete confirmation (#1396)
+        // also go through `DialogService`.
         | K::TabSetSave
         | K::TabSetDelete(_)
-        // タブ名の変更（#1437）も `show_input_dialog` 越し。
+        // Renaming a tab (#1437) also goes through `show_input_dialog`.
         | K::TabRename { .. }
-        // 強制切断の確認（#1378）も `show_confirm_dialog` 越し。
+        // The confirmation of a forced disconnect (#1378) also goes through
+        // `show_confirm_dialog`.
         | K::ConfirmForceDisconnect { .. } => None,
 
-        // --- 生の `MessageBoxW`（#1957 で投函へ倒した 2 つ）。---
+        // --- A raw `MessageBoxW` (the 2 that #1957 turned into posts). ---
         K::CloudLoginConfirm(_) => Some("CloudLoginConfirm"),
         K::TagSweepConfirm { .. } => Some("TagSweepConfirm"),
 
-        // --- `IFileDialog::Show`（#1957）。---
+        // --- `IFileDialog::Show` (#1957). ---
         K::SettingsExport => Some("SettingsExport"),
         K::SettingsImport => Some("SettingsImport"),
 
-        // --- 自前のウィンドウを作るダイアログ（`run_modal_loop` を持つ側）。---
+        // --- A dialog that creates its own window (the side that has `run_modal_loop`). ---
         K::Settings => Some("Settings"),
         K::ShortcutHelp => Some("ShortcutHelp"),
         K::About => Some("About"),
@@ -245,7 +264,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::GoTo => Some("GoTo"),
         K::SmbConnect { .. } => Some("SmbConnect"),
         K::SmbConnections => Some("SmbConnections"),
-        // OS 標準のネットワークドライブ割り当てダイアログ（`WNetConnectionDialog1W`, #1378）。
+        // The OS standard network drive assignment dialog (`WNetConnectionDialog1W`, #1378).
         K::MapNetworkDrive { .. } => Some("MapNetworkDrive"),
         K::SftpConnect { .. } => Some("SftpConnect"),
         K::FtpConnect { .. } => Some("FtpConnect"),
@@ -260,20 +279,21 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::AttributeChange { .. } => Some("AttributeChange"),
         K::TimestampChange { .. } => Some("TimestampChange"),
 
-        // --- 自前ポップアップ（`popup_menu::session` のモーダルループ, #1359）。---
+        // --- A custom pop-up (the modal loop of `popup_menu::session`, #1359). ---
         K::TransferCascadeMenu { .. } => Some("TransferCascadeMenu"),
     }
 }
 
-/// 溜まった投函を**その場で**配送する（#1961）。
+/// Delivers the accumulated posts **on the spot** (#1961).
 ///
-/// 製品のモーダルループは `GetMessageW` / `DispatchMessageW` を回すので、**モーダルを開いて
-/// いる間に届いた投函はその場で配送される**（`DialogHelper::run_modal_loop`）。この足場の
-/// [`drain`] は `f` が戻ってからしか回らないため、そのままでは「1 件目が終わってから 2 件目が
-/// 届く」逐次の形しか再現できない。同時に積まれた 2 件（#1961 の実測はこちら）を書くテストは、
-/// `MockDialogService` の表示中フックからこれを呼ぶ。
+/// The product's modal loop runs `GetMessageW` / `DispatchMessageW`, so **a post that arrives
+/// while a modal is open is delivered on the spot** (`DialogHelper::run_modal_loop`). The
+/// [`drain`] of this scaffold runs only after `f` returns, so as it stands it can reproduce only
+/// the sequential form where "the second arrives after the first is finished". A test that
+/// writes two posts stacked at the same time (this is what #1961 measured) calls this from the
+/// while-shown hook of `MockDialogService`.
 ///
-/// 足場が載っていなければ何もしない。
+/// Does nothing if no scaffold is installed.
 pub fn deliver_pending() {
     let Some(state_ptr) = installed_state() else {
         return;
@@ -281,7 +301,7 @@ pub fn deliver_pending() {
     drain(HWND(std::ptr::null_mut()), state_ptr);
 }
 
-/// 溜まった投函を、新しく積まれなくなるまで配送する。
+/// Delivers the accumulated posts until no new ones are stacked.
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {
         let batch: Vec<(AppMessage, bool)> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
@@ -290,25 +310,28 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
         }
         for (msg, counted) in batch {
             use crate::presentation::windows::window_state::CommandSequenceController;
-            // 製品の配送（`app_messages::handle`）と同じく、数えた投函は配送の前に比べる値を
-            // 控え、配送の後で数を戻して列を見直させる。
+            // As in the product's delivery (`app_messages::handle`), a counted post notes the value
+            // to compare before the delivery, and after the delivery reverts the count and has
+            // the sequence reviewed.
             let mark = counted.then(|| unsafe {
                 CommandSequenceController::on_counted_modal_opening(window, state_ptr)
             });
-            // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
-            // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
+            // SAFETY: `state_ptr` comes from the `&mut WindowState` that `with_modal_pump`
+            // received, and is valid only during this call. As in the product, the delivery
+            // target holds the borrow in small pieces by itself.
             unsafe {
                 use crate::presentation::windows::main_window::app_messages;
                 match msg {
                     AppMessage::ShowModalDialog(kind) => {
                         if let Some(name) = cannot_pump(&kind) {
                             panic!(
-                                "`ModalDialogKind::{name}` は `with_modal_pump` で回せない。\
-                                 配送先が本物の窓（生の `MessageBoxW` / `IFileDialog` / 自前の\
-                                 ダイアログ）を出すので、回すとテストが人の操作待ちで止まる。\
-                                 投函の材料を組む純関数の側で固定すること\
-                                 （`treeview_notify_handler::tests::the_login_request_keeps_the_business_split`\
-                                 がその形）"
+                                "`ModalDialogKind::{name}` cannot be pumped by `with_modal_pump`. \
+                                 The delivery target shows a real window (a raw `MessageBoxW` / \
+                                 `IFileDialog` / a custom dialog), so pumping it makes the test \
+                                 stop waiting for a person's operation. Pin it on the side of the \
+                                 pure function that builds the material of the post \
+                                 (`treeview_notify_handler::tests::the_login_request_keeps_the_business_split` \
+                                 is that form)"
                             );
                         }
                         app_messages::open_modal_dialog(window, state_ptr, kind)
@@ -316,7 +339,7 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
                     AppMessage::NotifyUser(notification) => {
                         app_messages::notify_user(window, state_ptr, notification)
                     }
-                    _ => unreachable!("`capture` が受け付けないバリアントがキューに入っている"),
+                    _ => unreachable!("a variant that `capture` does not accept is in the queue"),
                 }
                 if let Some(mark) = mark {
                     CommandSequenceController::on_counted_modal_delivered(window, state_ptr, mark);
@@ -324,5 +347,5 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
             }
         }
     }
-    panic!("投函の配送が {MAX_ROUNDS} 巡で終わらない。配送先が投函を繰り返している");
+    panic!("delivery of posts does not finish in {MAX_ROUNDS} rounds. A target keeps posting");
 }

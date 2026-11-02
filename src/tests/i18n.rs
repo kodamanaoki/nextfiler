@@ -1,26 +1,28 @@
-//! テストの i18n 初期化の共通補助（#2404）。
+//! A common helper for i18n initialization in tests (#2404).
 //!
-//! 未初期化の `fl!` / `tr` は**メッセージキーをそのまま返す**。登録名・件数の差し込みや
-//! 訳文の中身を検証するテストは、先頭で [`init_i18n`] を呼ぶこと。呼ばないと、同じテスト
-//! バイナリの他のテストが先に初期化した順でだけ通る実行順依存になり、単独実行で落ちる
-//! （#2401）。
+//! An uninitialized `fl!` / `tr` **returns the message key as it is**. A test that verifies the
+//! interpolation of a bookmark name or a count, or the contents of a translation, must call
+//! [`init_i18n`] at the start. If it does not, the test becomes order-dependent, passing only in
+//! the order where another test of the same test binary initialized it first, and fails when run
+//! alone (#2401).
 //!
-//! 期待値にキーを直書きしない規約（`tests/i18n_key_expectation_test.rs`）は、これを呼ぶ
-//! テストにもそのまま掛かる。
+//! The convention of not writing keys directly into expected values
+//! (`tests/i18n_key_expectation_test.rs`) applies as it is to the tests that call this.
 
 use std::sync::Once;
 
 static INIT: Once = Once::new();
 
-/// i18n ローダーを初期化する（何度呼んでもよい）。
+/// Initializes the i18n loader (it may be called any number of times).
 ///
-/// - 言語は常に `None`（OS ロケール）。テストからロケールを切り替えない。`LOADER` は
-///   プロセス全体で 1 つなので、切り替えると並行に走る他のテストへ波及する
-///   （`presentation/dialogs/layout_constants.rs` の `ftl_message` の注意と同じ理由）。
-///   言語ごとの値が要るなら ftl を直接読む。
-/// - `i18n::init` は 2 回目以降 `Err`（既に初期化済み）を返すが、それはローダーが入って
-///   いる状態なので無害として捨てる。`Once` は同時呼び出しを完了まで待たせるので、戻った
-///   時点で初期化済みが保証される。
+/// - The language is always `None` (the OS locale). Tests do not switch the locale. `LOADER` is
+///   one for the whole process, so switching it spills over to other tests running in parallel
+///   (the same reason as the note on `ftl_message` in
+///   `presentation/dialogs/layout_constants.rs`). If a value per language is needed, read the ftl
+///   directly.
+/// - `i18n::init` returns `Err` (already initialized) from the second time on, but that is a
+///   state where the loader is in, so it is discarded as harmless. `Once` makes concurrent calls
+///   wait until completion, so being initialized is guaranteed at the time it returns.
 pub fn init_i18n() {
     INIT.call_once(|| {
         let _ = crate::infrastructure::i18n::init(None);
@@ -30,7 +32,7 @@ pub fn init_i18n() {
             .read()
             .expect("i18n LOADER lock poisoned")
             .is_some(),
-        "init_i18n の後は i18n ローダーが初期化済みでなければならない"
+        "after init_i18n the i18n loader must be initialized"
     );
 }
 
@@ -38,16 +40,21 @@ pub fn init_i18n() {
 mod tests {
     use super::*;
 
-    /// 解決結果と比べる、ftl に実在する引数なしキー。解決も比較もこの 1 つから引く。
+    /// A key without arguments that really exists in the ftl, compared against the resolved
+    /// result. Both the resolution and the comparison draw from this one.
     const PROBE_KEY: &str = "common-ok";
 
-    /// 2 回呼んでも壊れず、呼んだ後は実際に訳文が返る（キーのままではない）。
-    /// ローダーが入っていることは `init_i18n` 自身が assert するので、ここが見るのは解決結果。
+    /// It does not break when called twice, and after the call a translation is actually returned
+    /// (not the key as it is). That the loader is in is asserted by `init_i18n` itself, so what
+    /// this looks at is the resolved result.
     #[test]
     fn init_i18n_leaves_the_loader_initialized() {
         init_i18n();
         init_i18n();
         let resolved = crate::infrastructure::i18n::tr(PROBE_KEY);
-        assert_ne!(resolved, PROBE_KEY, "キーのままなら未初期化");
+        assert_ne!(
+            resolved, PROBE_KEY,
+            "if it is still the key, it is uninitialized"
+        );
     }
 }

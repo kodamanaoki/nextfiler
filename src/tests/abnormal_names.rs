@@ -1,58 +1,63 @@
-//! 異常名（末尾ピリオド / スペース・裸の予約デバイス名）の材料づくり（#1706）。
+//! Building the material for abnormal names (a trailing period / space, a bare reserved device
+//! name) (#1706).
 //!
-//! # `std::fs` に通常形式のパスを渡して作ってはいけない
+//! # Do not create them by passing an ordinary-form path to `std::fs`
 //!
-//! `File::create(r"C:\dir\dot.")` は**成功する**が、できるのは `dot.` ではなく `dot` である
-//! （実測。通常名前空間が末尾のピリオドを落とす）。同じ形で「作った」つもりのテストは、
-//! 異常名を 1 つも扱わないまま緑になる。ここで作るときは必ず
-//! [`win32_path::exact_path`](crate::infrastructure::win32_path::exact_path) を通し、
-//! **できた名前が実表記でその名前であること**を作成直後に確かめる。
+//! `File::create(r"C:\dir\dot.")` **succeeds**, but what gets created is `dot`, not `dot.`
+//! (measured. The ordinary namespace drops the trailing period). A test that thinks it "created"
+//! something in that form turns green without handling a single abnormal name. When creating them
+//! here, always go through
+//! [`win32_path::exact_path`](crate::infrastructure::win32_path::exact_path), and check right
+//! after creation that **the name that came out is that name in its real spelling**.
 //!
-//! 予約デバイス名（`CON` など）だけは通常形式でも実体が作られる（フルパスならデバイスに
-//! 化けない。実測）が、経路を 2 通り持つ理由が無いので同じ入口に揃えてある。
+//! Only reserved device names (such as `CON`) get a real entity even in the ordinary form (with a
+//! full path it does not turn into the device. Measured), but there is no reason to have two
+//! routes, so they are aligned to the same entry point.
 //!
-//! # 後始末は `TempDir` に任せてよい
+//! # Cleanup can be left to `TempDir`
 //!
-//! 親ディレクトリへの `remove_dir_all` は、中に `dot.` や `space ` が居ても丸ごと消せる
-//! （実測。std の再帰削除は親のハンドルからの相対名で降りるため、通常名前空間の正規化を
-//! 経由しない）。材料を作ったテストが `%TEMP%` に残骸を残すことはない（#1708）。
+//! `remove_dir_all` on the parent directory can delete everything even if `dot.` or `space ` is
+//! inside (measured. The recursive deletion of std descends by names relative to the parent's
+//! handle, so it does not pass through the normalization of the ordinary namespace). A test that
+//! built the material never leaves leftovers in `%TEMP%` (#1708).
 
 use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 
-/// 異常名のファイルを作り、**通常形式の**パスを返す。
+/// Creates a file with an abnormal name and returns the path in the **ordinary form**.
 ///
-/// 返すのはアプリが一覧（`FindFirstFileW`）から受け取るのと同じ形。`\\?\` は
-/// Win32 の呼び出し口の中だけで付く、というアプリの前提をそのまま材料にする。
+/// What is returned has the same form that the app receives from a listing (`FindFirstFileW`).
+/// It makes the app's premise that `\\?\` is attached only inside the Win32 call sites into the
+/// material as it is.
 pub fn create_file(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::File::create(win32_path::exact_path(&path))
-        .unwrap_or_else(|e| panic!("{path:?} を作れない: {e}"));
+        .unwrap_or_else(|e| panic!("cannot create {path:?}: {e}"));
     assert_named(dir, name);
     path
 }
 
-/// 異常名のディレクトリを作り、**通常形式の**パスを返す。
+/// Creates a directory with an abnormal name and returns the path in the **ordinary form**.
 pub fn create_dir(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::create_dir(win32_path::exact_path(&path))
-        .unwrap_or_else(|e| panic!("{path:?} を作れない: {e}"));
+        .unwrap_or_else(|e| panic!("cannot create {path:?}: {e}"));
     assert_named(dir, name);
     path
 }
 
-/// その名前の実体が在るか。名前そのものを指す形で照会する。
+/// Whether an entity with that name exists. It queries in a form that points at the name itself.
 ///
-/// `Path::exists()` / `std::fs::metadata` は通常名前空間で解決するので使えない——`dot.` の
-/// 照会が `dot` に化け、**別の項目の有無**を答えてしまう。
+/// `Path::exists()` / `std::fs::metadata` resolve in the ordinary namespace, so they cannot be
+/// used — a query for `dot.` turns into `dot` and answers **whether a different item exists**.
 pub fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(win32_path::exact_path(path)).is_ok()
 }
 
-/// ディレクトリに実在する名前を（実表記のまま）並べる。
+/// Lists the names that really exist in a directory (in their real spelling).
 pub fn real_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(win32_path::exact_path(dir))
-        .unwrap_or_else(|e| panic!("{dir:?} を列挙できない: {e}"))
+        .unwrap_or_else(|e| panic!("cannot enumerate {dir:?}: {e}"))
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
@@ -60,11 +65,12 @@ pub fn real_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// 作ったものが**その名前で**在ることを確かめる（正規化に黙って化けていないこと）。
+/// Checks that what was created exists **under that name** (that it did not silently turn into
+/// something else through normalization).
 fn assert_named(dir: &Path, name: &str) {
     let names = real_names(dir);
     assert!(
         names.iter().any(|n| n == name),
-        "{name:?} という名前で作れていない（実在するのは {names:?}）"
+        "not created under the name {name:?} (what exists is {names:?})"
     );
 }

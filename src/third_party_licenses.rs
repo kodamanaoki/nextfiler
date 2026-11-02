@@ -1,30 +1,31 @@
-//! リリース成果物へ同梱するサードパーティーのライセンス告知（#1513）。
+//! The third-party license notices bundled with the release artifacts (#1513).
 //!
-//! **アプリ本体は使わない。** リリースの梱包（`packaging/package_release.ps1`）が
-//! [`gen_third_party_licenses`] を通して呼び、`THIRD-PARTY-LICENSES.md` を書き出す。
-//! ライブラリーに置いてあるのは、同じ判定を `tests/publishing_test.rs`（#1837 の
-//! コピーレフト検査）と `tests/third_party_licenses_test.rs`（本文の網羅）が引くため——
-//! **SPDX の読み取りと許可リストを 2 か所に持つと、片方を緩めたときにもう片方が黙って
-//! 通る**（#1625 と同じ形）。
+//! **The app itself does not use it.** The release packaging (`packaging/package_release.ps1`)
+//! calls it through [`gen_third_party_licenses`] and writes out `THIRD-PARTY-LICENSES.md`.
+//! It is placed in the library because `tests/publishing_test.rs` (the copyleft check of #1837)
+//! and `tests/third_party_licenses_test.rs` (the coverage of the texts) call the same decisions —
+//! **if the SPDX reading and the allow list were kept in 2 places, loosening one would let the
+//! other silently pass** (the same form as #1625).
 //!
 //! [`gen_third_party_licenses`]: ../../src/bin/gen_third_party_licenses.rs
 //!
-//! # なぜ告知が要るか
+//! # Why the notices are needed
 //!
-//! MIT / BSD / ISC / Zlib はいずれも「著作権表示と許諾表示を複製物に含めること」を求める。
-//! ソースを公開しているかどうかとは無関係で、**バイナリーを配る側の義務**になる。
-//! 独自条項を持つもの（UnRAR）と全文掲載が要るものは [`THIRD-PARTY-NOTICES.md`] が
-//! 手で扱い、**クレートごとの著作権表示はここが機械生成する**。
+//! MIT / BSD / ISC / Zlib all require "including the copyright notice and the permission notice
+//! in copies". This has nothing to do with whether the source is published, and it becomes **the
+//! obligation of whoever distributes the binary**. Those with their own terms (UnRAR) and those
+//! that need the full text reproduced are handled by hand in [`THIRD-PARTY-NOTICES.md`], and
+//! **the copyright notice of each crate is machine-generated here**.
 //!
 //! [`THIRD-PARTY-NOTICES.md`]: ../../THIRD-PARTY-NOTICES.md
 //!
-//! # 本文をどこから取るか
+//! # Where the texts are taken from
 //!
-//! クレートのソース（`cargo metadata` の `manifest_path` の隣）に置かれた `LICENSE*` /
-//! `COPYING*` / `NOTICE*` を読む。**2026-08-24 時点で 437 クレート中 25 個はライセンス
-//! ファイルを同梱していない**ので、その分だけ SPDX の正文（[`SPDX_TEXTS`]）で埋め、
-//! 埋めたことを一覧の冒頭に出す——黙って埋めると「著作権者が誰か分からないまま配った」
-//! ことが誰にも見えなくなる。
+//! It reads the `LICENSE*` / `COPYING*` / `NOTICE*` placed in the crate's source (next to the
+//! `manifest_path` of `cargo metadata`). **As of 2026-08-24, 25 of 437 crates do not ship a
+//! license file**, so just those are filled in with the SPDX canonical text ([`SPDX_TEXTS`]),
+//! and the fact that they were filled in is put at the top of the list — filling in silently would
+//! hide from everyone that "it was distributed without knowing who the copyright holder is".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -33,30 +34,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // ---------------------------------------------------------------------------
-// SPDX の読み取り
+// Reading SPDX
 // ---------------------------------------------------------------------------
 
-/// バイナリーを配っても**配布物全体へコピーレフトが伝播しない**と判断した SPDX 識別子。
+/// The SPDX identifiers judged **not to propagate copyleft to the whole distribution** even when
+/// the binary is distributed.
 ///
-/// # なぜ許可リストなのか（拒否リストにしない）
+/// # Why an allow list (and not a deny list)
 ///
-/// 「コピーレフトの綴りを並べて、それ以外を通す」形にすると、**表に無い識別子が黙って
-/// 通る**——`CECILL-2.1` のような強いコピーレフトを引いても緑のままになる。表から漏れる
-/// ことは必ず起きるので、漏れたときにどちらへ倒れるかで形を選ぶ。**知らないものは失敗側**
-/// へ倒す（#1544 の教訓）。
+/// With the form "list the spellings of copyleft and let everything else through", **an
+/// identifier that is not in the table passes silently** — even if a strong copyleft such as
+/// `CECILL-2.1` were pulled in, it would stay green. Omissions from the table are bound to
+/// happen, so the form is chosen by which way it falls when one is omitted. **What is not known
+/// falls to the failing side** (the lesson of #1544).
 ///
-/// 未知の識別子に出会ったら、それが何かを判断してこの表に足す（または足さずに依存を
-/// 見送る）。**判断を人がしたことが差分に残る**のが、この形のもう 1 つの狙い。
+/// When an unknown identifier is met, decide what it is and add it to this table (or pass on the
+/// dependency without adding it). That **a person made the decision remains in the diff** is the
+/// other aim of this form.
 ///
-/// `MPL-2.0` を入れているのは意図的な受け入れ。ファイル単位のコピーレフトで、当該ファイル
-/// 自体を改変しない限りリンクしただけの成果物へは伝播しない（`option-ext` が該当し、
-/// [`THIRD-PARTY-NOTICES.md`] で告知している）。**同じ理屈が通りそうな `EPL` / `CDDL` は
-/// あえて入れていない**——実際に引いたときに人が判断すればよく、先回りして通すと
-/// 「判断が差分に残る」性質が消える。
+/// `MPL-2.0` is included as a deliberate acceptance. It is a file-level copyleft, and unless the
+/// file itself is modified it does not propagate to an artifact that merely links it
+/// (`option-ext` is the case, and it is noticed in [`THIRD-PARTY-NOTICES.md`]). **`EPL` / `CDDL`,
+/// for which the same reasoning might hold, are deliberately not included** — a person can decide
+/// when one is actually pulled in, and letting them through in advance would erase the property
+/// that "the decision remains in the diff".
 ///
 /// [`THIRD-PARTY-NOTICES.md`]: ../../THIRD-PARTY-NOTICES.md
 pub const PERMISSIVE_LICENSES: &[&str] = &[
-    // 現にランタイム依存に出てくるもの。
+    // Those that actually appear in the runtime dependencies.
     "0BSD",
     "Apache-2.0",
     "BSD-1-Clause",
@@ -72,44 +77,48 @@ pub const PERMISSIVE_LICENSES: &[&str] = &[
     "Unlicense",
     "Zlib",
     "bzip2-1.0.6",
-    // ファイル単位のコピーレフト。上の doc コメントのとおり意図して受け入れている。
+    // File-level copyleft. Deliberately accepted, as the doc comment above says.
     "MPL-2.0",
 ];
 
-/// `OR` で選べるときに、どれを選ぶか。前にあるものほど優先する。
+/// Which one to choose when there is a choice with `OR`. The earlier, the higher the priority.
 ///
-/// [`THIRD-PARTY-NOTICES.md`] の「複数のライセンスから選べるものは、いずれも MIT または
-/// Apache-2.0 を選択します」がここの綴り。**MIT を先に置いている**のは、MIT の本文が
-/// 著作権者ごとに違うため、選ぶと一覧に著作権者が並ぶから——Apache-2.0 を選ぶと本文は
-/// 1 つに畳まれる代わりに、誰の著作物かが一覧から消える。
+/// "For those that can choose among several licenses, MIT or Apache-2.0 is chosen in every case"
+/// in [`THIRD-PARTY-NOTICES.md`] is the wording of this. **MIT is placed first** because the text
+/// of MIT differs per copyright holder, so choosing it lines the copyright holders up in the
+/// list — choosing Apache-2.0 folds the text into one, but in exchange whose work it is
+/// disappears from the list.
 ///
-/// `MIT-0` が入っているのは [`THIRD-PARTY-NOTICES.md`] が `ppmd-rust`
-/// （`CC0-1.0 OR MIT-0`）について「MIT-0 を選択」と書いているため。**あの表とここが
-/// 食い違うと、告知の文書と告知そのものが別のことを言う。**
+/// `MIT-0` is included because [`THIRD-PARTY-NOTICES.md`] writes "MIT-0 is chosen" about
+/// `ppmd-rust` (`CC0-1.0 OR MIT-0`). **If that table and this disagree, the notice document and
+/// the notice itself say different things.**
 ///
 /// [`THIRD-PARTY-NOTICES.md`]: ../../THIRD-PARTY-NOTICES.md
 pub const PREFERRED_LICENSES: &[&str] = &["MIT", "MIT-0", "Apache-2.0"];
 
-/// 選択肢が組み合わせ爆発していないことの上限。
+/// The upper limit that guards against the choices exploding combinatorially.
 ///
-/// `AND` は直積になるので、理屈のうえでは式の長さに対して指数で増える。実在する式は
-/// 最大 4 通り（`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` など）なので、
-/// これを超えたら式のほうが異常——黙って重い計算に入るより落ちるほうがよい。
+/// `AND` is a Cartesian product, so in theory it grows exponentially with the length of the
+/// expression. The expressions that exist have at most 4 alternatives
+/// (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` and the like), so beyond this the
+/// expression is the anomaly — failing is better than silently entering a heavy computation.
 const MAX_ALTERNATIVES: usize = 64;
 
-/// SPDX のライセンス式に現れる要素。
+/// An element that appears in an SPDX license expression.
 #[derive(Debug, PartialEq)]
 enum Token {
     Or,
     And,
-    /// `<ライセンス> WITH <例外>`。例外側は伝播の有無を変えないので、後段で捨てる。
+    /// `<license> WITH <exception>`. The exception side does not change whether it propagates, so
+    /// it is discarded in a later stage.
     With,
     Open,
     Close,
     Id(String),
 }
 
-/// SPDX 式を字句へ割る。`/` は旧記法の OR（`MIT/Apache-2.0` がツリーに 17 件ある）。
+/// Splits an SPDX expression into tokens. `/` is the OR of the old notation (`MIT/Apache-2.0`
+/// appears 17 times in the tree).
 fn tokenize(expression: &str) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -143,20 +152,21 @@ fn tokenize(expression: &str) -> Result<Vec<Token>, String> {
             }
             c if c.is_whitespace() => flush(&mut word, &mut tokens),
             c if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '+' => word.push(c),
-            other => return Err(format!("読めない文字 `{other}`")),
+            other => return Err(format!("unreadable character `{other}`")),
         }
     }
     flush(&mut word, &mut tokens);
 
-    // `WITH <例外>` を畳む。`GPL-2.0 WITH Classpath-exception-2.0` は例外が付いても
-    // コピーレフトのままなので、例外側を落として左辺だけを残す（安全側）。
+    // Fold `WITH <exception>`. `GPL-2.0 WITH Classpath-exception-2.0` stays copyleft even with the
+    // exception attached, so the exception side is dropped and only the left side is kept (the
+    // safe side).
     let mut folded = Vec::with_capacity(tokens.len());
     let mut rest = tokens.into_iter();
     while let Some(token) = rest.next() {
         if token == Token::With {
             match rest.next() {
                 Some(Token::Id(_)) => continue,
-                _ => return Err("`WITH` の後ろに例外の名前が無い".to_string()),
+                _ => return Err("no exception name after `WITH`".to_string()),
             }
         }
         folded.push(token);
@@ -164,14 +174,16 @@ fn tokenize(expression: &str) -> Result<Vec<Token>, String> {
     Ok(folded)
 }
 
-/// 1 つの SPDX 識別子が許可リストに載っていれば、**表の綴り**を返す。
+/// If one SPDX identifier is on the allow list, returns **the spelling in the table**.
 ///
-/// 大小は無視する（`Unlicense` と `UNLICENSE` を別物にしない）。`GPL-2.0+` のような旧い
-/// 「以降」表記の `+` は落として比べる——落とさないと表に載らず、`+` 付きだけが未知として
-/// 挙がる。どのみち許可リストに `GPL` 系は無いので、判定は変わらない。
+/// Case is ignored (`Unlicense` and `UNLICENSE` are not made different things). The `+` of the old
+/// "or later" notation such as `GPL-2.0+` is dropped for the comparison — if it were not dropped,
+/// it would not be in the table, and only the ones with `+` would be listed as unknown. The allow
+/// list has no `GPL` family anyway, so the decision does not change.
 ///
-/// 返すのが表の綴りなのは、後段（本文の割り当て）が識別子で突き合わせるため。`mit` と
-/// `MIT` が別のキーになると、同じライセンスの本文が 2 通りに分かれる。
+/// What is returned is the spelling in the table because the later stage (the assignment of the
+/// texts) matches by identifier. If `mit` and `MIT` became different keys, the text of the same
+/// license would split into 2.
 fn permissive_spelling(id: &str) -> Option<&'static str> {
     let id = id.strip_suffix('+').unwrap_or(id);
     PERMISSIVE_LICENSES
@@ -180,41 +192,43 @@ fn permissive_spelling(id: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(id))
 }
 
-/// SPDX 式を読んだ結果。
+/// The result of reading an SPDX expression.
 pub struct LicenseVerdict {
-    /// 許可リストだけで満たせる選択肢のうち、[`PREFERRED_LICENSES`] で最も優先されるもの。
-    /// 綴りは [`PERMISSIVE_LICENSES`] のものへ揃えてある。無ければ `None`。
+    /// Among the choices that the allow list alone can satisfy, the one given the highest priority
+    /// by [`PREFERRED_LICENSES`]. The spellings are aligned to those of [`PERMISSIVE_LICENSES`].
+    /// `None` if there is none.
     pub chosen: Option<Vec<&'static str>>,
-    /// 式の中に出てきた、許可リストに無い識別子。`chosen` があっても入りうる
-    /// （`MIT OR CECILL-2.1` は MIT を選べるので通るが、見慣れない綴りは記録する）。
+    /// Identifiers that appeared in the expression and are not on the allow list. They can be
+    /// included even if `chosen` exists (`MIT OR CECILL-2.1` passes because MIT can be chosen,
+    /// but the unfamiliar spelling is recorded).
     pub unknown: Vec<String>,
 }
 
 impl LicenseVerdict {
-    /// 許可リストだけで満たせる選択肢が 1 つ以上あるか。
+    /// Whether there is at least one choice that the allow list alone can satisfy.
     pub fn permissive(&self) -> bool {
         self.chosen.is_some()
     }
 }
 
-/// 1 つの選択肢（`AND` で結ばれた識別子の組）。
+/// One choice (a set of identifiers joined by `AND`).
 ///
-/// `None` が 1 つでも混じっていれば、その選択肢は許可リストだけでは満たせない。
+/// If even one `None` is mixed in, that choice cannot be satisfied by the allow list alone.
 type Alternative = Vec<Option<&'static str>>;
 
-/// SPDX 式を読み、**どの選択肢に従うか**を決める。
+/// Reads an SPDX expression and decides **which choice to follow**.
 ///
-/// `OR` は選べるので、片方が許容的なら義務は生じない（`self_cell` の
-/// `Apache-2.0 OR GPL-2.0-only` がこれ）。`AND` は両方に従う必要があるので逃げ道に
-/// ならない。解釈できない式は `Err` を返す——**読めなかったものを黙って通すと、検査は
-/// 危険側へ倒れる**。
+/// `OR` can be chosen, so if one side is permissive no obligation arises (`self_cell`'s
+/// `Apache-2.0 OR GPL-2.0-only` is this). `AND` requires following both, so it is not an escape.
+/// An expression that cannot be interpreted returns `Err` — **if what could not be read were
+/// passed silently, the check would fall to the dangerous side**.
 pub fn read_license(expression: &str) -> Result<LicenseVerdict, String> {
     let tokens = tokenize(expression)?;
     let mut position = 0;
     let mut unknown = Vec::new();
     let alternatives = parse_or(&tokens, &mut position, &mut unknown)?;
     if position != tokens.len() {
-        return Err(format!("{position} 番目より後ろが余っている"));
+        return Err(format!("leftover tokens after position {position}"));
     }
     Ok(LicenseVerdict {
         chosen: choose(&alternatives),
@@ -222,10 +236,12 @@ pub fn read_license(expression: &str) -> Result<LicenseVerdict, String> {
     })
 }
 
-/// 許容的な選択肢のうち、[`PREFERRED_LICENSES`] で最も優先されるものを選ぶ。
+/// Among the permissive choices, picks the one given the highest priority by
+/// [`PREFERRED_LICENSES`].
 ///
-/// 優先度が並んだら**式に現れた順**で決める。どちらでもよいときに順序が揺れると、
-/// 依存を足しただけで無関係なクレートの本文が入れ替わる。
+/// When the priorities tie, it is decided by **the order of appearance in the expression**. If
+/// the order wobbled when either would do, merely adding a dependency would swap the texts of
+/// unrelated crates.
 fn choose(alternatives: &[Alternative]) -> Option<Vec<&'static str>> {
     alternatives
         .iter()
@@ -238,7 +254,7 @@ fn choose(alternatives: &[Alternative]) -> Option<Vec<&'static str>> {
         .map(|(_, _, ids)| ids)
 }
 
-/// 選択肢の優先度。小さいほど優先する。
+/// The priority of a choice. The smaller, the higher the priority.
 fn rank(ids: &[&'static str]) -> usize {
     ids.iter()
         .filter_map(|id| PREFERRED_LICENSES.iter().position(|p| p == id))
@@ -254,7 +270,8 @@ fn parse_or(
     let mut value = parse_and(tokens, position, unknown)?;
     while tokens.get(*position) == Some(&Token::Or) {
         *position += 1;
-        // 右辺も必ず読む——短絡すると右辺の未知の識別子を記録し損ねる。
+        // Always read the right side too — short-circuiting would fail to record the unknown
+        // identifiers on the right side.
         let right = parse_and(tokens, position, unknown)?;
         value.extend(right);
         limit(&value)?;
@@ -271,7 +288,8 @@ fn parse_and(
     while tokens.get(*position) == Some(&Token::And) {
         *position += 1;
         let right = parse_atom(tokens, position, unknown)?;
-        // `AND` は直積。`(A OR B) AND C` は `A AND C` / `B AND C` の 2 通りになる。
+        // `AND` is a Cartesian product. `(A OR B) AND C` becomes the 2 alternatives `A AND C` /
+        // `B AND C`.
         value = value
             .iter()
             .flat_map(|left| {
@@ -297,7 +315,7 @@ fn parse_atom(
             *position += 1;
             let value = parse_or(tokens, position, unknown)?;
             if tokens.get(*position) != Some(&Token::Close) {
-                return Err("閉じ括弧が無い".to_string());
+                return Err("no closing parenthesis".to_string());
             }
             *position += 1;
             Ok(value)
@@ -310,15 +328,15 @@ fn parse_atom(
             *position += 1;
             Ok(vec![vec![known]])
         }
-        Some(other) => Err(format!("ライセンス名のあるべき位置に {other:?} がある")),
-        None => Err("式が途中で終わっている".to_string()),
+        Some(other) => Err(format!("{other:?} is where a license name should be")),
+        None => Err("the expression ends midway".to_string()),
     }
 }
 
 fn limit(alternatives: &[Alternative]) -> Result<(), String> {
     if alternatives.len() > MAX_ALTERNATIVES {
         return Err(format!(
-            "選択肢が {} 通りある（上限 {MAX_ALTERNATIVES}）",
+            "there are {} alternatives (the limit is {MAX_ALTERNATIVES})",
             alternatives.len()
         ));
     }
@@ -326,72 +344,75 @@ fn limit(alternatives: &[Alternative]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// ランタイム依存の列挙
+// Enumerating the runtime dependencies
 // ---------------------------------------------------------------------------
 
-/// ランタイム依存 1 件。
+/// One runtime dependency.
 #[derive(Clone)]
 pub struct RuntimeCrate {
     pub name: String,
     pub version: String,
-    /// `Cargo.toml` の `license`。無いものは**通さない**（`tests/publishing_test.rs`）。
+    /// The `license` of `Cargo.toml`. One without it is **not let through**
+    /// (`tests/publishing_test.rs`).
     pub license: Option<String>,
-    /// `Cargo.toml` の `authors`。ライセンスファイルを同梱していないクレートで、
-    /// 著作権者の代わりに出す唯一の手がかりになる。
+    /// The `authors` of `Cargo.toml`. For a crate that does not ship a license file, it is the
+    /// only clue shown in place of the copyright holder.
     pub authors: Vec<String>,
     pub repository: Option<String>,
-    /// `Cargo.toml` のあるディレクトリ。ライセンスファイルはこの直下にある。
+    /// The directory that has `Cargo.toml`. The license files are directly under it.
     pub source_dir: PathBuf,
 }
 
-/// `cargo metadata` を起動し、ランタイム依存（`dev-dependencies` と
-/// `build-dependencies` を除いた到達集合）を返す。
+/// Launches `cargo metadata` and returns the runtime dependencies (the reachable set excluding
+/// `dev-dependencies` and `build-dependencies`).
 ///
-/// # なぜ `Cargo.lock` を直接読まないか
+/// # Why `Cargo.lock` is not read directly
 ///
-/// `Cargo.lock` には**依存の種別が入っていない**。dev / build がまざったまま数えると、
-/// 配布物に入らないクレート（`mockito` など）のライセンスで赤になる。`cargo metadata`
-/// の `resolve.nodes[].deps[].dep_kinds` だけが種別を持つ。`kind` が `null` の項が
-/// 1 つでもあれば通常依存——ターゲット限定の通常依存もここに入る。
+/// `Cargo.lock` **does not contain the kind of the dependency**. Counting with dev / build mixed
+/// in would turn red over the license of a crate that does not go into the distribution (such as
+/// `mockito`). Only `resolve.nodes[].deps[].dep_kinds` of `cargo metadata` has the kind. If even
+/// one entry has a `kind` of `null`, it is a normal dependency — a target-specific normal
+/// dependency also falls in here.
 ///
-/// 入れ子の `cargo` 起動になるが、`cargo metadata` はビルドを伴わずロックも取り合わない
-/// （実測 265ms）。`--locked` を付けるのは、この呼び出しが `Cargo.lock` を書き換えない
-/// ため。
+/// It is a nested `cargo` launch, but `cargo metadata` involves no build and does not contend for
+/// the lock (measured 265ms). `--locked` is attached so that this call does not rewrite
+/// `Cargo.lock`.
 pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, String> {
-    // `CARGO` はこのクレートを cargo がコンパイルしたときにだけ入る。生成器は必ず cargo
-    // 経由で作られるので実際には常に入っているが、無くても PATH の cargo で動かす。
+    // `CARGO` is set only when cargo compiled this crate. The generator is always built through
+    // cargo, so in practice it is always set, but it works with the cargo on the PATH even if it
+    // is not.
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let output = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--locked"])
         .current_dir(repo_root)
         .output()
-        .map_err(|why| format!("cargo metadata を起動できない: {why}"))?;
+        .map_err(|why| format!("cannot launch cargo metadata: {why}"))?;
     if !output.status.success() {
         return Err(format!(
-            "cargo metadata が失敗した（{}）:\n{}",
+            "cargo metadata failed ({}):\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         ));
     }
 
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|why| format!("cargo metadata の出力を解釈できない: {why}"))?;
+        .map_err(|why| format!("cannot interpret the output of cargo metadata: {why}"))?;
 
     let packages: HashMap<&str, &serde_json::Value> = metadata["packages"]
         .as_array()
-        .ok_or("packages が配列でない")?
+        .ok_or("packages is not an array")?
         .iter()
         .map(|package| (package["id"].as_str().unwrap_or_default(), package))
         .collect();
     let nodes: HashMap<&str, &serde_json::Value> = metadata["resolve"]["nodes"]
         .as_array()
-        .ok_or("resolve.nodes が配列でない")?
+        .ok_or("resolve.nodes is not an array")?
         .iter()
         .map(|node| (node["id"].as_str().unwrap_or_default(), node))
         .collect();
     let root = metadata["resolve"]["root"]
         .as_str()
-        .ok_or("resolve.root が無い（ワークスペースのルートを取れない）")?;
+        .ok_or("resolve.root is missing (cannot get the workspace root)")?;
 
     let mut seen = HashSet::new();
     let mut stack = vec![root];
@@ -399,15 +420,17 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
         if !seen.insert(current) {
             continue;
         }
-        let node = nodes.get(current).ok_or("resolve.nodes に無い id がある")?;
-        for dep in node["deps"].as_array().ok_or("deps が配列でない")? {
+        let node = nodes
+            .get(current)
+            .ok_or("there is an id not in resolve.nodes")?;
+        for dep in node["deps"].as_array().ok_or("deps is not an array")? {
             let normal = dep["dep_kinds"]
                 .as_array()
-                .ok_or("dep_kinds が配列でない")?
+                .ok_or("dep_kinds is not an array")?
                 .iter()
                 .any(|kind| kind["kind"].is_null());
             if normal {
-                stack.push(dep["pkg"].as_str().ok_or("pkg が無い")?);
+                stack.push(dep["pkg"].as_str().ok_or("pkg is missing")?);
             }
         }
     }
@@ -444,28 +467,31 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
 }
 
 // ---------------------------------------------------------------------------
-// ライセンス本文の割り当て
+// Assigning the license texts
 // ---------------------------------------------------------------------------
 
-/// ライセンス本文が置かれたファイルの名前（大小と区切りを無視して見る）。
+/// The names of the files where the license text is placed (looked at ignoring case and
+/// separators).
 const LICENSE_FILE_PREFIXES: &[&str] = &["LICENCE", "LICENSE", "COPYING", "NOTICE", "UNLICENSE"];
 
-/// ファイル名から読み取れるライセンス識別子。**長い綴りを先に**置く。
+/// The license identifiers that can be read from file names. **Longer spellings are placed
+/// first.**
 ///
-/// `MIT0` を `MIT` より前に、`0BSD` を `BSD` より前に置かないと、短いほうが先に当たって
-/// 別のライセンスとして数えられる。ここに載っていない名前（`LICENSE` / `LICENSE-WHATWG`
-/// など）は「どのライセンスの本文か名前からは分からない」として扱い、捨てずに載せる。
+/// Unless `MIT0` is placed before `MIT` and `0BSD` before `BSD`, the shorter one matches first and
+/// is counted as a different license. Names not listed here (`LICENSE` / `LICENSE-WHATWG` and the
+/// like) are treated as "the name does not tell which license the text is of", and are included
+/// rather than thrown away.
 ///
-/// コピーレフトの綴り（`GPL` / `LGPL`）を持っているのは、**それらを「名前から分からない
-/// ファイル」に落とさない**ため。`self_cell` は `LICENSE-APACHE` と `LICENSE-GPLv2` を
-/// 同梱していて、今は前者が選択と一致するので後者は使われない。だが将来 `LICENSE-APACHE`
-/// が `LICENSE` へ改名されると、選んだ Apache-2.0 に一致するファイルが無くなり
-/// [`texts_for`] は「名前から分からないファイル」を全部載せる側へ回る——そこに GPL の
-/// 全文が混じると、何に従って配っているのかが読めなくなる。
+/// The copyleft spellings (`GPL` / `LGPL`) are held so as **not to drop them into the "files
+/// whose name does not tell"**. `self_cell` ships `LICENSE-APACHE` and `LICENSE-GPLv2`, and now
+/// the former matches the choice, so the latter is not used. But if `LICENSE-APACHE` is renamed
+/// to `LICENSE` in the future, no file matches the chosen Apache-2.0, and [`texts_for`] turns to
+/// the side that includes all the "files whose name does not tell" — if the full text of the GPL
+/// gets mixed in there, it becomes unreadable what the distribution follows.
 ///
-/// この行が効いているかは `tests/third_party_licenses_test.rs` の
-/// `license_ids_are_read_from_file_names` が直に測る（今のツリーでは
-/// `no_copyleft_text_reaches_the_output` のほうは、消しても緑のままになる）。
+/// Whether this line is effective is measured directly by `license_ids_are_read_from_file_names`
+/// in `tests/third_party_licenses_test.rs` (in the current tree,
+/// `no_copyleft_text_reaches_the_output` stays green even if it is deleted).
 const FILE_NAME_LICENSES: &[(&str, &str)] = &[
     ("APACHE", "Apache-2.0"),
     ("MIT0", "MIT-0"),
@@ -480,20 +506,21 @@ const FILE_NAME_LICENSES: &[(&str, &str)] = &[
     ("0BSD", "0BSD"),
     ("BSD", "BSD"),
     ("CC0", "CC0-1.0"),
-    // `Unlicense` はここに要らない。ファイル名が `UNLICENSE` そのもので、下の
-    // 「接頭辞を消してから探す」で残りが空になるため、この表では当たらない——当たらない
-    // ものを載せると、効いているつもりの行が黙って増える。`Unlicense` を選んだクレートは
-    // 「名前から分からないファイル」として本文を拾う。
+    // `Unlicense` is not needed here. The file name is `UNLICENSE` itself, and the remainder is
+    // empty after the "erase the prefix and then search" below, so this table does not match it —
+    // listing something that does not match silently increases the lines that are supposed to be
+    // effective. A crate that chose `Unlicense` picks up the text as a "file whose name does not
+    // tell".
     ("BSL", "BSL-1.0"),
     ("BOOST", "BSL-1.0"),
     ("BZIP2", "bzip2-1.0.6"),
     ("CDLA", "CDLA-Permissive-2.0"),
 ];
 
-/// ライセンスファイルを 1 つも同梱していないクレートのために持っている SPDX の正文。
+/// The SPDX canonical texts held for crates that ship no license file at all.
 ///
-/// **ここに無い識別子が要るようになったら生成は失敗する。** 黙って本文抜きで配るより、
-/// リリースを止めて正文を足すほうがよい。
+/// **If an identifier not here becomes necessary, the generation fails.** Stopping the release
+/// and adding the canonical text is better than silently distributing without the text.
 const SPDX_TEXTS: &[(&str, &str)] = &[
     ("MIT", include_str!("../packaging/spdx/MIT.txt")),
     (
@@ -502,35 +529,36 @@ const SPDX_TEXTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// [`SPDX_TEXTS`] の `MIT` にある差し替え対象。ここを著作権者で置き換える。
+/// The replacement target in the `MIT` of [`SPDX_TEXTS`]. This is replaced with the copyright
+/// holder.
 const MIT_COPYRIGHT_PLACEHOLDER: &str = "Copyright (c) [year] [fullname]";
 
-/// 1 つのライセンス本文。
+/// One license text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LicenseText {
-    /// 由来（ファイル名、または SPDX の識別子）。
+    /// The origin (a file name, or an SPDX identifier).
     pub label: String,
     pub body: String,
-    /// クレートが同梱していた本文ではなく、[`SPDX_TEXTS`] で埋めたものか。
+    /// Whether it is not a text the crate shipped but one filled in with [`SPDX_TEXTS`].
     pub synthesized: bool,
 }
 
-/// 1 クレートぶんの告知。
+/// The notice for one crate.
 pub struct CrateNotice {
     pub package: RuntimeCrate,
-    /// 申告された SPDX 式のうち、実際に従う識別子。
+    /// Among the declared SPDX expression, the identifiers actually followed.
     pub chosen: Vec<&'static str>,
     pub texts: Vec<LicenseText>,
 }
 
 impl CrateNotice {
-    /// 本文をクレートが同梱しておらず、SPDX の正文で埋めたか。
+    /// Whether the crate did not ship the text and it was filled in with the SPDX canonical text.
     pub fn synthesized(&self) -> bool {
         self.texts.iter().any(|text| text.synthesized)
     }
 }
 
-/// ファイル名がライセンス本文のものか。
+/// Whether the file name is that of a license text.
 fn is_license_file_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     LICENSE_FILE_PREFIXES
@@ -538,15 +566,16 @@ fn is_license_file_name(name: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
-/// ファイル名から読み取れるライセンス識別子。読み取れなければ `None`。
+/// The license identifier that can be read from a file name. `None` if it cannot be read.
 pub fn license_id_from_file_name(name: &str) -> Option<&'static str> {
     let squashed: String = name
         .to_ascii_uppercase()
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
-    // 接頭辞そのもの（`LICENSE` / `COPYING`）を消してから探す。消さないと、`LICENSE` の
-    // `IS` のような部分列で当たりうる綴りを足したときに黙って誤判定へ倒れる。
+    // Erase the prefix itself (`LICENSE` / `COPYING`) before searching. If it were not erased,
+    // adding a spelling that could match a subsequence such as the `IS` of `LICENSE` would
+    // silently fall to a wrong decision.
     let stem = LICENSE_FILE_PREFIXES
         .iter()
         .find(|prefix| squashed.starts_with(*prefix))
@@ -558,10 +587,10 @@ pub fn license_id_from_file_name(name: &str) -> Option<&'static str> {
         .map(|(_, id)| *id)
 }
 
-/// クレートのソースに置かれたライセンスファイルを、名前順で集める。
+/// Collects the license files placed in the crate's source, in name order.
 ///
-/// `LICENSES/` のようなディレクトリは 1 段だけ降りる（`crc-catalog` が REUSE 方式で
-/// `LICENSES/MIT.txt` を置いている）。
+/// A directory such as `LICENSES/` is descended into by only one level (`crc-catalog` places
+/// `LICENSES/MIT.txt` in the REUSE way).
 fn license_files(source_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(source_dir) else {
@@ -590,23 +619,24 @@ fn license_files(source_dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// 1 クレートぶんの本文を決める。
+/// Decides the texts for one crate.
 ///
-/// # 割り当ての規則
+/// # Assignment rules
 ///
-/// 1. 選んだ識別子と**名前が一致する**ファイルがあれば、それを使う。
-/// 2. 名前の一致しない識別子が 1 つでも残ったら、**どのライセンスか名前からは分からない**
-///    ファイル（`LICENSE` / `LICENSE-WHATWG` など）を全部足す。`ring` の `LICENSE` /
-///    `LICENSE-BoringSSL` / `LICENSE-other-bits` がこれで、3 つとも要る。
-/// 3. 名前の分からないファイルも無ければ [`SPDX_TEXTS`] で埋める（25 クレートが該当）。
+/// 1. If there is a file whose **name matches** a chosen identifier, use it.
+/// 2. If even one identifier whose name does not match remains, add all the files **whose name
+///    does not tell which license they are** (`LICENSE` / `LICENSE-WHATWG` and the like). `ring`'s
+///    `LICENSE` / `LICENSE-BoringSSL` / `LICENSE-other-bits` are this, and all 3 are needed.
+/// 3. If there are no files whose name does not tell either, fill in with [`SPDX_TEXTS`] (25
+///    crates fall under this).
 ///
-/// **判定は「残った識別子があるか」で行う。**「本文が 1 つでも取れたか」で切ると、
-/// `AND` の片方だけ名前が一致したときに残りが黙って落ちる——`encoding_rs`
-/// （`(Apache-2.0 OR MIT) AND BSD-3-Clause`）は `LICENSE-MIT` が当たった時点で
-/// `LICENSE-WHATWG`（BSD-3-Clause の本文）が消えていた。
+/// **The decision is made by "whether an identifier remains".** If it were cut by "whether even
+/// one text was obtained", the rest would silently drop when only one side of an `AND` matched by
+/// name — for `encoding_rs` (`(Apache-2.0 OR MIT) AND BSD-3-Clause`), `LICENSE-WHATWG` (the text
+/// of BSD-3-Clause) had vanished as soon as `LICENSE-MIT` matched.
 ///
-/// **選ばなかった識別子のファイルは落とす。** `self_cell` の `LICENSE-GPLv2` を配ると、
-/// Apache-2.0 を選んだという判断が読めなくなる。
+/// **The files of identifiers that were not chosen are dropped.** Distributing `self_cell`'s
+/// `LICENSE-GPLv2` would make the decision that Apache-2.0 was chosen unreadable.
 fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<LicenseText>, String> {
     let files = license_files(&package.source_dir);
     let mut texts = Vec::new();
@@ -642,8 +672,9 @@ fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<Lice
                     .map(|(_, text)| *text)
                     .ok_or_else(|| {
                         format!(
-                            "{} {} は `{id}` の本文を同梱しておらず、SPDX の正文も持っていない。\
-                             `packaging/spdx/{id}.txt` を足して SPDX_TEXTS へ登録すること",
+                            "{} {} does not ship the text of `{id}` and there is no SPDX canonical \
+                             text for it. Add `packaging/spdx/{id}.txt` and register it in \
+                             SPDX_TEXTS",
                             package.name, package.version
                         )
                     })?;
@@ -666,7 +697,7 @@ fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<Lice
 
     if texts.is_empty() {
         return Err(format!(
-            "{} {} の本文が 1 つも決まらなかった（選択: {}）",
+            "no text was decided for {} {} (chosen: {})",
             package.name,
             package.version,
             chosen.join(" AND ")
@@ -675,23 +706,24 @@ fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<Lice
     Ok(texts)
 }
 
-/// SPDX の正文にある著作権表示のプレースホルダーを、クレートの `authors` で埋める。
+/// Fills the copyright notice placeholder in the SPDX canonical text with the crate's `authors`.
 ///
-/// 埋められたことを確かめてから返す——プレースホルダーの綴りが変わると、`[year]
-/// [fullname]` のままの本文を配ることになる。
+/// It returns after checking that it was filled — if the spelling of the placeholder changed, a
+/// text with `[year] [fullname]` left as it is would be distributed.
 fn fill_copyright(id: &str, text: &str, package: &RuntimeCrate) -> Result<String, String> {
     if id != "MIT" {
         return Ok(text.to_string());
     }
     if !text.contains(MIT_COPYRIGHT_PLACEHOLDER) {
         return Err(format!(
-            "packaging/spdx/MIT.txt に `{MIT_COPYRIGHT_PLACEHOLDER}` が無い。\
-             著作権表示を埋められない"
+            "packaging/spdx/MIT.txt does not contain `{MIT_COPYRIGHT_PLACEHOLDER}`. \
+             The copyright notice cannot be filled in"
         ));
     }
-    // 差し込む先は英文の許諾条項なので、埋める側も英語にする。`authors` すら無いクレートが
-    // 5 件あり、そこは「著作権者が分からない」ことをそのまま書く——空欄で配ると、
-    // 著作権表示が無いのか埋め忘れたのかが読めない。
+    // The place it is inserted into is an English permission clause, so the filling side is also
+    // made English. There are 5 crates that do not even have `authors`, and there it is written
+    // as it is that "the copyright holder is unknown" — if distributed with a blank, it cannot be
+    // read whether there is no copyright notice or it was forgotten to be filled in.
     let holder = if package.authors.is_empty() {
         format!(
             "the authors of {} (the crate declares no copyright holder)",
@@ -707,31 +739,32 @@ fn fill_copyright(id: &str, text: &str, package: &RuntimeCrate) -> Result<String
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|why| format!("{} を読めない: {why}", path.display()))?;
-    // ライセンス本文は ASCII が基本だが、著作権者の名前に非 ASCII が入ることがある。
-    // 読めないバイトで止めるより、置換して載せるほうが告知としては正しい。
+    let raw = fs::read(path).map_err(|why| format!("cannot read {}: {why}", path.display()))?;
+    // License texts are basically ASCII, but the name of a copyright holder may contain non-ASCII.
+    // Replacing the unreadable bytes and including the text is more correct as a notice than
+    // stopping at them.
     Ok(String::from_utf8_lossy(&raw).replace("\r\n", "\n"))
 }
 
-/// ランタイム依存ぜんぶの告知を組む。
+/// Builds the notices for all the runtime dependencies.
 pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
     let mut notices = Vec::new();
     for package in runtime_dependencies(repo_root)? {
         let expression = package.license.clone().ok_or_else(|| {
             format!(
-                "{} {} は `license` を申告していない。同梱物を目視で確かめること",
+                "{} {} does not declare `license`. Check the bundled files by eye",
                 package.name, package.version
             )
         })?;
         let verdict = read_license(&expression).map_err(|why| {
             format!(
-                "{} {} のライセンス式を解釈できない（{expression}）: {why}",
+                "cannot interpret the license expression of {} {} ({expression}): {why}",
                 package.name, package.version
             )
         })?;
         let chosen = verdict.chosen.ok_or_else(|| {
             format!(
-                "{} {} :: {expression} に許容的な選択肢が無い（#1837）",
+                "{} {} :: {expression} has no permissive alternative (#1837)",
                 package.name, package.version
             )
         })?;
@@ -746,20 +779,21 @@ pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 出力
+// Output
 // ---------------------------------------------------------------------------
 
-/// 本文を囲む柵。ライセンス本文に ``` が現れても壊れないよう 4 本にする。
+/// The fence that surrounds a text. It is 4 backticks so that it does not break even if ```
+/// appears in a license text.
 const FENCE: &str = "````";
 
-/// 告知を Markdown へ組む。
+/// Builds the notices into Markdown.
 ///
-/// 本文は**内容が同じものを 1 つに畳む**。Apache-2.0 は 263 クレートが同じ 11 KB の
-/// 本文を同梱しているので、畳まないと出力が 4 MB に届く。
+/// Texts with **the same content are folded into one**. 263 crates ship the same 11 KB text for
+/// Apache-2.0, so without folding the output reaches 4 MB.
 pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<String, String> {
-    // 本文 → 使っているクレート。挿入順を保つため、鍵は本文の通し番号にする。
-    // 引き当ては本文そのものをハッシュで引く——線形に舐めると 437 クレート × 239 種の
-    // 全文比較になり、入力が増えるほど二乗で効いてくる。
+    // Text -> the crates that use it. To keep the insertion order, the key is the serial number of
+    // the text. The lookup finds the text itself by hash — scanning linearly would be a full-text
+    // comparison of 437 crates x 239 kinds, which grows quadratically as the input increases.
     let mut order: BTreeMap<usize, (LicenseText, BTreeSet<String>)> = BTreeMap::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
 
@@ -771,7 +805,7 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         }
         order
             .get_mut(&index)
-            .expect("直前に入れた項目が無い")
+            .expect("the item just inserted is missing")
             .1
             .insert(who.to_string());
         index
@@ -890,7 +924,7 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         writeln!(out).map_err(|why| why.to_string())?;
         if text.body.contains(FENCE) {
             return Err(format!(
-                "本文 {index}（{}）に ```` が含まれる。柵が閉じられない",
+                "text {index} ({}) contains ````. The fence cannot be closed",
                 text.label
             ));
         }
@@ -903,7 +937,7 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
     Ok(out)
 }
 
-/// 表のセルへ入れる文字列。`|` が入ると列が割れる。
+/// A string to put into a table cell. A `|` in it splits the column.
 fn escape_cell(value: &str) -> String {
     value.replace('|', "\\|")
 }

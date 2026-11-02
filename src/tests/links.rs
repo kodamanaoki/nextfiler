@@ -1,26 +1,30 @@
-//! リパースポイント（ジャンクション / シンボリックリンク）をテストから作る補助（#1402 / #1516）。
+//! A helper that creates reparse points (junctions / symbolic links) from tests (#1402 / #1516).
 //!
-//! リンクを辿ってしまう実装は**リンク先の実データを壊す**か、**junction cycle で終わらなくなる**。
-//! どちらも「本物のリンク」でしか再現できない——ローカル FS はジャンクションを
-//! `FileType::Directory` + `FILE_ATTRIBUTE_REPARSE_POINT` として返すので、モックで属性ビットだけ
-//! 立てても「列挙が本当にそう返すか」は確かめられないためである。
+//! An implementation that follows a link either **destroys the real data at the link target** or
+//! **never terminates because of a junction cycle**. Both can be reproduced only with a "real
+//! link" — the local file system returns a junction as `FileType::Directory` +
+//! `FILE_ATTRIBUTE_REPARSE_POINT`, so even setting only the attribute bit in a mock cannot
+//! confirm that "the enumeration really returns it that way".
 //!
-//! リンクの作り方で 2 段構えになっている点に注意：
+//! Note that there are two stages depending on how the link is made:
 //!
-//! - **ジャンクション** は特権を必要としないため CI でも必ず作れる。作成失敗は環境不備なので
-//!   panic させる（スキップにすると、テストが 1 つも実体を検証しないまま緑になる）。
-//! - **シンボリックリンク** は `SeCreateSymbolicLinkPrivilege`（管理者権限か開発者モード）が要る。
-//!   作成できない環境ではスキップする。ジャンクション側が必ず走るので、スキップだけで
-//!   全体が緑になることはない。
+//! - **Junctions** need no privilege, so they can always be created even in CI. A creation
+//!   failure is a broken environment, so it panics (if it were a skip, the tests would turn green
+//!   without verifying any real entity).
+//! - **Symbolic links** need `SeCreateSymbolicLinkPrivilege` (administrator rights or developer
+//!   mode). In an environment where they cannot be created, they are skipped. The junction side
+//!   always runs, so the whole suite cannot turn green by skipping alone.
 //!
-//! 破壊的操作の安全性検証（`infrastructure::local_filesystem::reparse_point_tests`）と、クロス FS
-//! コピーの走査ガード（`application::job_manager_test::cross_fs_reparse_tests`）が同じリンクを
-//! 材料にできるよう、`zip_fixtures` と同じくここへ置いている。
+//! It is placed here, as with `zip_fixtures`, so that the safety verification of destructive
+//! operations (`infrastructure::local_filesystem::reparse_point_tests`) and the scan guard of a
+//! cross-FS copy (`application::job_manager_test::cross_fs_reparse_tests`) can use the same links
+//! as material.
 
 use std::path::Path;
 use std::process::Command;
 
-/// ディレクトリジャンクションを作る。特権不要なので、作れない場合は環境不備として panic する。
+/// Creates a directory junction. It needs no privilege, so failing to create it panics as a
+/// broken environment.
 pub fn make_junction(link: &Path, target: &Path) {
     let out = Command::new("cmd")
         .args([
@@ -31,10 +35,10 @@ pub fn make_junction(link: &Path, target: &Path) {
             &target.to_string_lossy(),
         ])
         .output()
-        .expect("mklink /J の起動に失敗");
+        .expect("failed to launch mklink /J");
     assert!(
         is_reparse_point(link),
-        "ジャンクションを作成できなかった（特権不要のはずなので環境不備）: {} status={} stdout={} stderr={}",
+        "could not create the junction (it needs no privilege, so the environment is broken): {} status={} stdout={} stderr={}",
         link.display(),
         out.status,
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -42,29 +46,29 @@ pub fn make_junction(link: &Path, target: &Path) {
     );
 }
 
-/// ディレクトリシンボリックリンクを作る。特権が無ければ `false`（スキップ）。
+/// Creates a directory symbolic link. Returns `false` (skip) if the privilege is missing.
 pub fn try_dir_symlink(link: &Path, target: &Path) -> bool {
     match std::os::windows::fs::symlink_dir(target, link) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("skip: ディレクトリシンボリックリンクを作成できない環境 ({e})");
+            eprintln!("skip: an environment that cannot create directory symbolic links ({e})");
             false
         }
     }
 }
 
-/// ファイルシンボリックリンクを作る。特権が無ければ `false`（スキップ）。
+/// Creates a file symbolic link. Returns `false` (skip) if the privilege is missing.
 pub fn try_file_symlink(link: &Path, target: &Path) -> bool {
     match std::os::windows::fs::symlink_file(target, link) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("skip: ファイルシンボリックリンクを作成できない環境 ({e})");
+            eprintln!("skip: an environment that cannot create file symbolic links ({e})");
             false
         }
     }
 }
 
-/// パス自身がリパースポイントか（辿らずに判定する）。
+/// Whether the path itself is a reparse point (decided without following it).
 pub fn is_reparse_point(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| {
@@ -75,29 +79,33 @@ pub fn is_reparse_point(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// リンク自体が消えたか（`exists()` はリンクを辿るので、辿らない `symlink_metadata` で見る）。
+/// Whether the link itself is gone (`exists()` follows the link, so look with `symlink_metadata`,
+/// which does not).
 pub fn link_is_gone(link: &Path) -> bool {
     std::fs::symlink_metadata(link).is_err()
 }
 
-/// ファイル、または**空の**フォルダーへ、指定の reparse tag を持つ**合成の** reparse point を
-/// 張る（#2402）。
+/// Sets a **synthetic** reparse point with the given reparse tag on a file or an **empty**
+/// folder (#2402).
 ///
-/// フォルダーへ張るときは空でなければならない（`FSCTL_SET_REPARSE_POINT` は中身のある
-/// フォルダーを `ERROR_DIR_NOT_EMPTY`（145）で拒む）。張った後に中身を作ることもできない
-/// （担当フィルターが無いので列挙も作成も 1920 になる。いずれも 2026-10-04 に DFS tag で
-/// 実測）。フォルダーへの実例は #2409 の
-/// `folder_size_job_skips_synthetic_opaque_reparse_folders`（DFS link・HSM のフォルダー）。
+/// When setting it on a folder, the folder must be empty (`FSCTL_SET_REPARSE_POINT` rejects a
+/// folder with contents with `ERROR_DIR_NOT_EMPTY` (145)). Contents cannot be created after
+/// setting it either (there is no responsible filter, so both enumeration and creation give
+/// 1920; both measured on 2026-10-04 with a DFS tag). Real examples for folders are
+/// `folder_size_job_skips_synthetic_opaque_reparse_folders` of #2409 (DFS link, HSM folders).
 ///
-/// 重複除去（`0x8000_0013`）や AF_UNIX（`0x8000_0023`）など、Microsoft tag の見え方を
-/// `list_directory` / `get_item` で測るための材料。バッファは tag・データ長・予約・データ 16 バイト
-/// （Microsoft tag は GUID 無しの形式）。非管理者で張れる。失敗は環境不備として panic する。
+/// Material for measuring how Microsoft tags such as deduplication (`0x8000_0013`) and AF_UNIX
+/// (`0x8000_0023`) look through `list_directory` / `get_item`. The buffer is the tag, the data
+/// length, reserved, and 16 bytes of data (a Microsoft tag has the form without a GUID). It can
+/// be set without administrator rights. A failure panics as a broken environment.
 ///
-/// **合成 tag のファイルは担当フィルターが無いので、中身を読むと `ERROR_REPARSE_TAG_MISMATCH`
-/// 等（1920）で失敗する。読まないこと。** 後始末は置き場の temp の削除で足りる（非 cloud tag は消せる）。
+/// **A file with a synthetic tag has no responsible filter, so reading its contents fails with
+/// `ERROR_REPARSE_TAG_MISMATCH` and the like (1920). Do not read it.** Cleanup is done by
+/// deleting the temp of the location (a non-cloud tag can be deleted).
 ///
-/// **Cloud Files の tag（`0x9000xxxA` 系）は張らない。** sync root 外でも cldflt が開くこと
-/// 自体を 363 で拒み、非管理者では消せず `%TEMP%` に残骸が残る（実測）。
+/// **Do not set a Cloud Files tag (the `0x9000xxxA` family).** Even outside a sync root, cldflt
+/// itself rejects opening it with 363, and without administrator rights it cannot be deleted,
+/// so leftovers remain in `%TEMP%` (measured).
 pub fn set_reparse_tag(path: &Path, tag: u32) {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
@@ -127,7 +135,7 @@ pub fn set_reparse_tag(path: &Path, tag: u32) {
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
-        .unwrap_or_else(|e| panic!("reparse tag を張る対象を開けない: {} ({e})", path.display()));
+        .unwrap_or_else(|e| panic!("cannot open reparse tag target: {} ({e})", path.display()));
         let result = DeviceIoControl(
             handle,
             FSCTL_SET_REPARSE_POINT,
@@ -141,7 +149,7 @@ pub fn set_reparse_tag(path: &Path, tag: u32) {
         let _ = CloseHandle(handle);
         result.unwrap_or_else(|e| {
             panic!(
-                "FSCTL_SET_REPARSE_POINT({tag:#x}) に失敗: {} ({e})",
+                "FSCTL_SET_REPARSE_POINT({tag:#x}) failed: {} ({e})",
                 path.display()
             )
         });
