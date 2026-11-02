@@ -41,6 +41,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 一時タグ | temporary tag | `cmd-new-temporary-tag` | | Discarded on exit. |
 | マーク | mark | `cmd-mark-invert` | | Not the same as the selection (選択, *selection*): marks persist while the cursor moves. |
 | ジョブ | job | `cmd-job-list` | | A file operation running in the background. |
+| ジョブ一覧 | Job List | `job-list-title` | | The window that lists running, queued and completed jobs (#2019). |
+| 注意喚起 | attention | `dialog-settings-category-file-operations-attention` | | Flashing the taskbar button or restoring a minimized window when a window's jobs end or a job waits for input (#2669). The concept is the *attention request*. |
 | ごみ箱 | Recycle Bin | `shell-recycle-bin` | trash can, wastebasket | The Windows Recycle Bin, a proper name. A cloud service's own bin is that service's *trash*. |
 | 仮想ごみ箱 | Virtual Trash | `virtual-trash-title` | | NextFiler's own bin for locations without a Recycle Bin. |
 | 完全に削除 | permanently delete | `op-discard-virtual-trash-title` | | |
@@ -219,6 +221,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | スプリング遷移 | spring transition | | Entering a folder by holding a drag over it. |
 | 据え直す | relocate | | Moving open tabs to the new path of the same place, such as a UNC path after its drive letter is removed. |
 | 孤児 | orphan | `finish_action::Ledger` | A window destroyed while it was still processing; its remaining jobs can no longer be counted, so the finish action is withdrawn. |
+| 完了時アクション | finish action | `FinishAction` | A power operation (sleep, hibernate, shut down) reserved to run once every window has settled (#1460). |
 | 地色ベール | background-color veil | `inactive_dim_alpha` | The translucent layer that dims the inactive pane. |
 | 副キー | secondary key | | A later key of a multi-level sort, used when the earlier keys are equal. |
 | スプリングローディング | spring-loaded navigation | `SPRING_TIMER_ID` | Holding a drag over a folder until it opens: the tree expands the node (#590) and the list makes a *spring transition* into the folder (#902). |

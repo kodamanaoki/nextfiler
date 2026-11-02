@@ -107,10 +107,10 @@ automatically.
 - The progress of a file operation is shown in the progress dialog
 - The Cancel button interrupts the operation
 - Whether a progress dialog appears is decided by `op_type`, not by the lane (read-type work shows none)
-- Detailed specification: [progress.md](ui/dialogs/progress.md) / [file operation jobs and JobManager](../architecture/file_operation_jobs.md)
-- Finish action (#1460): the "When done" combo of the progress dialog can schedule sleep / hibernate / shutdown, which runs only once after a 60-second countdown that can be canceled, when the jobs of all windows have finished (the schedule is not saved). For details see [progress.md §12](ui/dialogs/progress.md)
+- Detailed specification: [progress.md](ui/dialogs/progress.md) / [Job Management](operations/jobs.md) / [file operation jobs and JobManager](../architecture/file_operation_jobs.md)
+- Finish action (#1460): the "When done" combo of the progress dialog can schedule sleep / hibernate / shutdown, which runs only once after a 60-second countdown that can be canceled, when the jobs of all windows have finished (the schedule is not saved). For details see [Job Management §6](operations/jobs.md#6-finish-action)
 - Attention (#2669): when a job completes, and when an operation stops midway waiting for an answer (an overwrite confirmation, an archive password and so on), the taskbar button flashes if the window is not in front, and the window is restored to its previous size if it is minimized. Each is enabled separately with `attention_flash_taskbar` / `attention_restore_minimized` in the `[file_operations]` settings (both are off by default). For details see [Configuration 1.18](operations/configuration.md#118-copy--move-behavior-file_operations)
-- Job list and completion history (#2019 / #2020): the command `jobs` (Tools menu) lists the running and waiting jobs and cancels each one individually, and lets you look back at the results and error text of finished jobs for the length of the session. For details see [progress.md](ui/dialogs/progress.md)
+- Job list and completion history (#2019 / #2020): the command `jobs` (Tools menu) lists the running and waiting jobs and cancels each one individually, and lets you look back at the results and error text of finished jobs for the length of the session. For details see [Job Management §3–§4](operations/jobs.md#3-job-list)
 - The progress dialog appears once per job, and the second and later ones are cascaded (#2021).
 - Items that failed or were skipped in a transfer are listed together on completion, and you can retry from that list (#1904; a retry is submitted with unattended mode removed). For details see the [command specification](operations/commands.md#copy)
 

@@ -43,6 +43,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Dedicated Command Icons](development/command_icons.md)      | SVGs for commands Fluent cannot express: their origin and license, and how to add one |
 | [Bookmarks](specs/operations/registered_folders.md)       | Registering and recalling bookmarks |
 | [UAC Elevation](specs/operations/elevation.md)            | Writing to places that require administrator rights |
+| [Job Management](specs/operations/jobs.md)                | Job states, the Job List, completed jobs, the attention request and the finish action |
 | [Settings and Configuration](specs/operations/configuration.md) | Config structure, persistence, the settings dialog |
 | [Config Migration](development/config_migration.md)       | Migration when the settings schema changes |
 
