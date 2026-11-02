@@ -551,22 +551,24 @@ Implementation: `src/application/launch_rules.rs` (the dispatch table; shared wi
 
 ### 1.7 User-defined external commands (user_commands)
 
-The registration of external commands listed in the `Ctrl+U` launcher (#867). The **order of the
-array is the order of the launcher**, and it is edited in "External apps > User commands" of the
-settings dialog.
+The registration of user commands (#867). The **order of the array is the order of the launcher**,
+and it is edited in "External apps > User commands" of the settings dialog. This section is the
+reference of the keys and of how `config.toml` is read; what each key does — where a registration is
+listed, the macros, how it launches and when it does not — is specified in the
+[user command specification](user_commands.md).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `name` | `Option<String>` | The display name shown in the launcher. A registration with it blank is not listed |
-| `alias` | `Option<String>` | An English word name for naming the command from the command palette and `[keybindings]` (#1344). Unset means launcher only |
+| `alias` | `Option<String>` | An English word name for naming the command from the command palette, `[keybindings]` and the other binding tables (#1344). Unset means launcher and right-click menus only. See [user_commands.md §4](user_commands.md#4-aliases-1344) |
 | `program` | `Option<String>` | The path of the executable, or a name on PATH. Exactly one of this and `steps` (#1536); a registration with both empty or both present is not listed |
-| `args` | `Option<String>` | The argument template (macros and `%NAME%` environment variables can be used; for the list see [the command specification](commands.md#user-commands)). Unset or blank means "no arguments" |
+| `args` | `Option<String>` | The argument template (macros and `%NAME%` environment variables, [user_commands.md §5](user_commands.md#5-the-argument-template)). Unset or blank means "no arguments" |
 | `working_dir` | `Option<String>` | The template of the working directory (macros and environment variables can be used). Unset or blank is the same as NextFiler's |
 | `patterns` | `Option<String>` | The file name pattern of the targets for which this registration is listed (#1358). Unset or blank means always listed. It is written the same way as `patterns` of `[[viewer.rules]]` |
 | `when` | `Option<String>` | The condition of the targets for which this registration is listed (#1736). The search token grammar of `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` and so on). A separate field from `patterns`, combined with AND. Unset or blank means always listed |
-| `context_menus` | `Option<Vec<String>>` | The right-click menus in which this registration is listed (#1440 / #1735). `"item"` (on an item of the list) / `"background"` (the blank area of the list) / `"tree"` (the folder tree). Unset or an empty array means launcher only |
-| `per_item` | `Option<bool>` | Launch once for each checked item (#1345). Unset or `false` launches only once, as before |
-| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequences of Built-in Commands (#1536)" section of the command specification](commands.md#sequences-of-built-in-commands-1536) |
+| `context_menus` | `Option<Vec<String>>` | The right-click menus in which this registration is listed (#1440 / #1735 / #1734). `"item"` (on an item of the list) / `"background"` (the blank area of the list) / `"tree"` (the folder tree) / `"tab"` (a tab). Unset or an empty array means launcher only |
+| `per_item` | `Option<bool>` | Launch once for each checked item (#1345). Unset or `false` launches only once |
+| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. See [user_commands.md §8](user_commands.md#8-sequences-of-built-in-commands-1536) |
 
 ```toml
 [[user_commands]]
@@ -589,101 +591,37 @@ args = "$F"
 when = "type:image size:<10MB"
 ```
 
+How the keys are read:
+
 - **NextFiler does all the quoting.** Both the executable and the paths inserted by macros are
   enclosed as one argument, so there is no need to enclose them yourself like `args = '"$F"'`
-  (doing so causes double quoting). The literal parts of the template are not enclosed, so a spelling
-  such as `--input=$F` does not break either. The convention differs from the viewer
+  (doing so causes double quoting). The convention differs from the viewer
   ([1.6](#16-viewer-viewer)), which is "one prefix, quoting is the user's responsibility".
-- For the macros that can be used, see [the "User commands" section of the command specification](commands.md#user-commands).
-  `$$` is `$` itself, and an unknown spelling (such as `$JAVA_HOME`) passes through as a literal.
 - A registration without a display name, and a registration that does not have exactly one of an
   executable and `steps` (`is_runnable`), are dropped by `AppConfig::user_commands()` (the settings
-  dialog saves a registration that is half typed as it is, so the judgment is gathered in one place).
+  dialog keeps a half-typed registration while editing, so the judgment is gathered in one place).
 - Deleting everything in the settings dialog saves `user_commands = []` (because deleting the key
   itself would leave the old value).
-- A registration that has an `alias` is listed in the command palette (`:`) alongside the built-in
-  commands, and a key can be assigned to it from `[keybindings]` (#1344). For the convention of the
-  word form, the priority when it collides with a built-in command, and the mechanism by which key
-  bindings follow reordering, see
-  [the "User-Defined Commands (#1344)" section of the command specification](commands.md#user-defined-commands-1344).
-  A value whose word form is outside the convention, or one that collides with a built-in, is not
-  adopted and falls to `log::warn!` (the settings dialog gives the reason when typing and refuses
-  it).
-- A registration that has `context_menus` is placed flat at the end of the right-click menu
-  (#1440 / #1735). The spellings are `"item"` (on an item of the list), `"background"` (the blank
-  area of the list) and `"tree"` (the folder tree), and case and leading/trailing whitespace are ignored. **An
-  unknown spelling drops only that one entry, and the parsing of the settings does not fail** — if it
-  were made a `Vec<ContextMenuScope>` and left to serde to judge, a single misspelling would drop the
+- An `alias` whose word form is outside the convention, or one that collides with a built-in
+  command or an earlier registration, is not adopted and falls to `log::warn!` (the settings dialog
+  gives the reason when typing and refuses it). The registration itself stays usable from the
+  launcher.
+- The spellings of `context_menus` ignore case and leading/trailing whitespace. **An unknown
+  spelling drops only that one entry, and the parsing of the settings does not fail** — if it were
+  made a `Vec<ContextMenuScope>` and left to serde to judge, a single misspelling would drop the
   whole `config.toml` to the default and erase the original at the next save
-  ([backup before saving](#backup-before-saving-configtomlbak)). Because it is a field that decides
-  only whether to list, non-local and missing macro values are **not looked at at listing time**
-  (it is listed, and the existing toast says the reason at run time).
-- A registration that has `patterns` is placed in the launcher and the right-click menu **only when
-  the target file name matches** (#1358). It is written with the same `NameMatcher` as the dispatch
-  ([1.6](#16-viewer-viewer)): `m/.../` is a regular expression (#1444), one containing `*` / `?`
-  is a whole-name mask, `;` separates alternatives combined with OR, and anything else is a partial
-  match. The target is the cursor row / pressed row for `Ctrl+U` and for a right-click in the list,
-  and the pressed node for a right-click in the tree. **It is not listed where the target is not
-  determined (the blank area of the list).**
-  - **This field is the only one looked at at listing time.** The "because it is a field that decides
-    only whether to list, non-local and missing macro values are not looked at at listing time"
-    above is about circumstances **on the environment side**, and `patterns` is handled differently
-    because it is a condition the user explicitly wrote as "list this only for this name".
-  - **A launch named by an alias or a key binding is not narrowed.** Since the user is naming that
-    registration, silently doing nothing because of the target's name would be harder to explain.
-  - A pattern that cannot be read (whitespace only) is treated as **no narrowing**. If it were
-    dropped here, the registration would vanish from everywhere the moment it is mistyped and there
-    would be no clue to fix it (the same leniency as the unknown spelling of `context_menus`).
-  - When there are 0 registrations and when there are some but none matches, a toast is shown with
-    **different wording** (the place to go to fix it is different).
-- A registration that has `when` is placed in the launcher and the right-click menu **only when the
-  target matches the condition** (#1736). It is written in the search token grammar of
-  `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` / name masks and so on), in
-  a separate field from `patterns`, combined with **AND**.
-  - On an item of the list and in the launcher (the same selection set as `$MF`), it is listed
-    **only when all the selected items match**. For the tree and tabs, the pressed node / tab is
-    matched as a name and a folder, and a `when` containing a condition whose reading needs extra
-    access to the file system, such as size / date / attr, is not listed there (the kind is always
-    seen as a folder, so even a tab that opened the root of an archive does not match `type:archive`).
-    It is not listed where the target is not determined (the blank area of the list).
-  - `content:` / `empty:` / `tag:` / `in:` / `exclude:` cannot be read by `ItemCondition::parse` and
-    are dropped (`dropped`). When the condition becomes empty as a result of dropping (only these
-    tokens were written), it is treated as no narrowing.
-  - **A launch named by an alias or a key binding is not narrowed** (handled the same as
-    `patterns`).
-- Only when launched from `"tree"`, **the target of the macros is the right-clicked node, not the
-  list** (#1735). For details see [the "User commands" section of the command specification](commands.md#user-commands).
-- A registration that has `per_item` is launched **once for each checked item** (#1345). In each run
-  `$F` / `$N` / `$MF` point to that one item only, and `$D` / `$O` are kept fixed (the opposite-pane
-  item macros of the `$OF` family, `$MO`, `$I` and `$~` are also kept fixed, #1537). It is meant for
-  passing to external tools that assume 1 file = 1 process (conversion and upload kinds), and it is
-  passed differently from `$MF` (all items to one process).
-  - **Only a registration that uses a macro tied to the item (`$F` / `$N` / `$MF`) is repeated.**
-    Launching N times a registration that uses only `$D` would merely line up N processes with the
-    same arguments, each unrelated to the item (the external tool succeeds, so it becomes an accident
-    in a form that does not look like one). "Judging by the macros actually used" is the same rule as
-    the judgment of whether it can be launched.
-  - The launch order is the **mark order** (= the order of the list). **However, "serial" applies
-    only to the order of launching, and the end of the previous process is not waited for** —
-    waiting would stop the UI thread for the running time of the external tool. A form that waits for
-    completion and then starts the next belongs to #1536 (the sequence of built-in commands).
-  - Even if one in the middle cannot be launched, **the rest continue**. What the user asked for is
-    "to run this on this sequence", and the decision to give up is not ours to make (the same as the
-    multiple launch of `E`). The toast notifies **only the first failure** — only one can be shown, so
-    stacking N would make the first reason unreadable.
-  - When launched from a right-click in the tree, the target is one node, so the launch is once even
-    if `per_item` is written.
-  - A runaway with a large number of marks is stopped by `[user_command] confirm_threshold`
-    ([1.27](#127-settings-for-user-commands-as-a-whole-user_command)).
+  ([backup before saving](#backup-before-saving-configtomlbak)).
+- A `patterns` that cannot be read (whitespace only) is treated as **no narrowing**, so a typo does
+  not make the registration vanish from everywhere with no clue left.
+- `when` is parsed with `ItemCondition::parse_for_listing` when the menu is built, not when the
+  settings are read, so a mistyped `when` does not fail the whole `config.toml`. `content:` /
+  `empty:` / `tag:` / `in:` / `exclude:` cannot be judged at listing time and are dropped; when
+  nothing is left, it is treated as no narrowing.
+- `[user_command] confirm_threshold` ([1.27](#127-settings-for-user-commands-as-a-whole-user_command))
+  is a separate section because `[[user_commands]]` is an array with no place for a value that
+  applies to every registration.
 
-Implementation: `src/domain/user_command.rs` (the macro definitions, the template parsing, and the
-scope of the right-click menu),
-`src/infrastructure/user_command_launch.rs` (inserting values, quoting, and launching),
-`src/infrastructure/process_launch.rs` (`CreateProcessW` and the shared part of the Win32 quoting rules),
-`src/presentation/command_registry/user_entries.rs` (judging whether an alias is adopted; #1344),
-`src/presentation/windows/window_state/user_command_controller.rs` (the launcher and judging the target),
-`src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`, and
-`src/presentation/dialogs/user_command_edit_dialog.rs` (the settings UI).
+Implementation: see [user_commands.md §10](user_commands.md#10-implementation-files).
 
 ---
 
