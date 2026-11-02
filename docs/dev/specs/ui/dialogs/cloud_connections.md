@@ -128,30 +128,34 @@ The URL is checked by the list dialog, **after** the form has closed:
 **all of them keep the changes**. There is no way to discard the edits made in the dialog other than
 reversing them by hand.
 
-When the dialog closes after at least one Add, Edit or Delete was accepted, `open_cloud_manage`:
+When the dialog closes, it applies the Add, Edit and Delete operations it accepted, in order, to the
+manager's **current** list (`RegisteredFolderManager::apply_edits`, #2947). It does not replace the
+list with the copy, so a bookmark added, removed or renamed elsewhere while the dialog was open — in
+another main window, or by a SharePoint site registration — survives. Each operation names its
+bookmark by path:
 
-1. applies the dialog's accepted operations, in order, to the manager's **current** list
-   (`RegisteredFolderManager::apply_edits`, #2947). It does not replace the list with the copy, so a
-   bookmark added, removed or renamed elsewhere while the dialog was open — in another main window,
-   or by a SharePoint site registration — survives. Each operation names its bookmark by path:
-   - *Add* appends the path unless it is already a bookmark,
-   - *Edit* finds the bookmark by the path it had when the dialog showed it and replaces its `path`
-     and `label` in place; it is skipped if that bookmark has since been removed, or if the new path
-     has since become another bookmark,
-   - *Delete* removes the bookmark with that path, if it is still there,
-2. writes the config file (`LayoutController::save_config`),
-3. broadcasts `CloudBookmarksChanged` to every main window, and each one resets the cloud roots of
+- *Add* appends the path unless it is already a bookmark,
+- *Edit* finds the bookmark by the path it had when the dialog showed it and replaces its `path` and
+  `label` in place; it is skipped if that bookmark has since been removed, or if the new path has
+  since become another bookmark,
+- *Delete* removes the bookmark with that path, if it is still there.
+
+If that changed the list, `open_cloud_manage` then:
+
+1. writes the config file (`LayoutController::save_config`),
+2. broadcasts `CloudBookmarksChanged` to every main window, and each one resets the cloud roots of
    its tree (`TreeController::refresh_cloud_roots`): the SharePoint, Google Drive, Box and pCloud
    roots and the OneDrive root are collapsed back to unloaded, so their children are rebuilt on the
    next expansion,
-4. broadcasts `RegisteredFoldersChanged` to every main window so that each folder bar is rebuilt
+3. broadcasts `RegisteredFoldersChanged` to every main window so that each folder bar is rebuilt
    (`FolderBarController::notify_changed`).
 
-"Accepted" is not "different": the dialog sets a flag, it does not compare the lists. An Add or Edit
-rejected as invalid or as a duplicate does not set it, but an Edit confirmed with OK and nothing
-changed does, and so does an Add that is deleted again; in those cases the config is rewritten with
-the same contents and the tree and folder bars are rebuilt. Focus returns to the active pane in
-every case.
+"Changed" is decided by comparing the list before and after the operations are applied, not by
+whether any operation was accepted. An Edit confirmed with OK and nothing changed, an Add that is
+deleted again, or operations that were all skipped because the list changed elsewhere leave the
+list as it was: nothing is saved and no tree or folder bar is touched. A Delete followed by an Add
+of the same path is a change, because the re-added bookmark loses its `cascade` and `alias`. Focus
+returns to the active pane in every case.
 
 ---
 
@@ -192,7 +196,7 @@ to Home (`FsInvalidationController::invalidate_logged_out`; see
 
 - **The list is not refreshed while the dialog is open.** It shows the bookmarks as they were when
   it opened; a change made elsewhere in the meantime appears the next time it is opened (it is kept,
-  §4.4 step 1).
+  §4.4).
 - **Silent rejections.** A duplicate on Add or Edit gives no feedback, and an invalid URL loses the
   form's input.
 - **The empty-URL message names SharePoint** and uses the *Add Connection* title in Edit mode.

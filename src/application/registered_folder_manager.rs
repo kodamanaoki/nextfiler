@@ -248,12 +248,9 @@ impl RegisteredFolderManager {
     /// only then.
     pub fn apply_edits(&self, edits: &[BookmarkEdit]) -> bool {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
-        // Only `path` and `label` are touched, so comparing those two is enough to tell a real
-        // change (an Add that is removed again is none).
-        let before: Vec<(String, Option<String>)> = folders
-            .iter()
-            .map(|f| (f.path.clone(), f.label.clone()))
-            .collect();
+        // Compared as a whole afterwards: an Add removed again is no change, while a Remove
+        // followed by an Add of the same path is one (the row loses its `cascade` and `alias`).
+        let before = folders.clone();
         for edit in edits {
             match edit {
                 BookmarkEdit::Add { path, label } => {
@@ -276,11 +273,7 @@ impl RegisteredFolderManager {
                 BookmarkEdit::Remove { path } => folders.retain(|f| &f.path != path),
             }
         }
-        let changed = folders.len() != before.len()
-            || folders
-                .iter()
-                .zip(&before)
-                .any(|(f, (path, label))| &f.path != path || &f.label != label);
+        let changed = *folders != before;
         if changed {
             self.bump();
         }
@@ -508,6 +501,28 @@ mod tests {
         assert_eq!(m.generation(), g);
         assert!(!m.apply_edits(&[]));
         assert_eq!(m.generation(), g);
+    }
+
+    /// Delete then Add of the same path in the dialog drops the row's `cascade` and `alias`; that
+    /// is a change, even though path and label end up the same.
+    #[test]
+    fn apply_edits_remove_then_add_reports_lost_attributes() {
+        let m = RegisteredFolderManager::new();
+        m.add_with_label("A".into(), Some("a".into()));
+        m.set_cascade(0, true);
+        m.set_alias(0, Some("ay".into())).unwrap();
+        let g = m.generation();
+        assert!(m.apply_edits(&[
+            BookmarkEdit::Remove { path: "A".into() },
+            BookmarkEdit::Add {
+                path: "A".into(),
+                label: Some("a".into()),
+            },
+        ]));
+        assert!(m.generation() > g);
+        let folder = &m.get()[0];
+        assert!(!folder.cascade);
+        assert_eq!(folder.alias, None);
     }
 
     /// A call that changes nothing does not advance the generation (no needless rebuild).

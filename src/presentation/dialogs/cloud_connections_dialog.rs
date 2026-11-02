@@ -628,7 +628,8 @@ impl CloudConnectionsDialog {
     /// When it closes, the accepted Add / Edit / Delete operations are applied to the manager's
     /// current list with `manager.apply_edits()` — not by replacing the list with the copy, which
     /// would undo bookmark changes made elsewhere while the dialog was open (#2947). Returns
-    /// whether any operation was accepted.
+    /// whether that changed the list; operations that cancel out, or that were all skipped
+    /// because the list changed elsewhere, return `false`.
     pub fn show(parent: HWND, h_font: HFONT, manager: &RegisteredFolderManager) -> bool {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -664,11 +665,7 @@ impl CloudConnectionsDialog {
                 DialogHelper::run_modal_loop(parent, hwnd);
                 let state = unsafe { Rc::from_raw(state_ptr) };
                 let st = state.borrow();
-                if st.edits.is_empty() {
-                    return false;
-                }
-                manager.apply_edits(&st.edits);
-                true
+                manager.apply_edits(&st.edits)
             }
             Err(e) => {
                 log::error!("CloudConnectionsDialog: failed to create window: {}", e);
