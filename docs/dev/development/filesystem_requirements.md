@@ -119,17 +119,9 @@ both make the column `----`, so they cannot be told apart from the code alone.
 `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2`, and attaching it raw makes `FileItem::is_hidden()` / `is_reparse_point()` misjudge. In fact, because `ShellFileSystem` attached SFGAO
 as is, every item in the Recycle Bin was judged to be a "hidden file", and with the hidden-files-off filter (#835) the list always had 0 items (#1564). Conversion is the responsibility of each FS implementation.
 
-**An FS that takes the real attributes from another route collides with the namespace side's answer** (#1571). `ShellFileSystem` takes
-the size, modification time and real file attributes from `IShellItem2::GetPropertyStore(GPS_FASTPROPERTIESONLY)` +
-`PKEY_Size` / `PKEY_DateModified` / `PKEY_FileAttributes`, but it must not attach the real attributes
-as they are. The real attributes of a volume root are hidden + system (`C:` is `0x16` by measurement), and attaching them makes drives disappear from This PC when hidden
-files are off. A drive for which retrieval failed returns `0xFFFFFFFF`
-(`INVALID_FILE_ATTRIBUTES`), and attaching it sets every bit. For `DIRECTORY` / `HIDDEN` / `SYSTEM`,
-the namespace side's (`SFGAO_*`) answer is authoritative, and from the real attributes it takes only the bits that `SFGAO_*` cannot express, such as `READONLY` and `REPARSE_POINT`.
-
-> Do not choose `GPS_DEFAULT`. For an item that has no value it goes to query the real object, and
-> a single unreachable network drive blocked for **513ms** (measured). `get_item` is also called from the UI
-> thread.
+**An FS that takes the real attributes from another route collides with the namespace side's answer** (#1571). Such an FS must not
+attach the real attributes as they are: which bits come from the namespace side and which from the real attributes is decided per FS. For
+`ShellFileSystem`, see [Shell Namespace](../specs/filesystem/shell.md) §5.
 
 ### 3.2 Methods with defaults that are often overridden
 
