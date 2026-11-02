@@ -22,7 +22,7 @@ The controls inside dialogs belong to `src/presentation/dialogs/` and are not co
 | HomeView (#681) | `components/home_view.rs` | [home_view.md](home_view.md) | Own `NextFilerHomeView` (`WS_CHILD` / `WS_VSCROLL`) | None (held directly by the pane) |
 | StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | System `STATUSCLASSNAMEW` (`CCS_NORESIZE`) | `StatusBarOperation` |
 | CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | No window class of its own (draws directly into the status bar's owner-draw part) + `TOOLTIPS_CLASS` | None |
-| PreviewHost (#795. The [Details \| Preview] tab, #1507, is `preview_host/info_view.rs`) | `components/preview_host.rs` | [preview_pane.md](preview_pane.md) | Own `NextFilerPreviewHost` (`WS_CHILD`) | None |
+| PreviewHost (#795. The [Details \| Preview] tab, #1507, is `preview_host/info_view.rs`) | `components/preview_host.rs` | [preview_pane.md](preview_pane.md), [info_pane.md](info_pane.md) | Own `NextFilerPreviewHost` (`WS_CHILD`) | None |
 | PreviewWindow (#1443) | `components/preview_window.rs` | [preview_pane.md](preview_pane.md) §10 | Own `NextFilerPreviewWindow` (an owned `WS_POPUP` with a caption and a sizing frame) | None |
 | ToastNotification | `components/toast_notification.rs` | [toast_notification.md](toast_notification.md) | Own `NextFilerToast` (`WS_POPUP` ×N) | None |
 | InfoTip (#896) | `components/info_tip.rs` | — | Own `NextFilerInfoTip` (`WS_POPUP`) | None |

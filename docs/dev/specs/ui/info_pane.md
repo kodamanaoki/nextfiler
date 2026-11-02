@@ -1,0 +1,300 @@
+# Details Pane
+
+The **Details** tab of the side pane (#1507): a heading, a two-column list of label / value rows for
+what the active pane has selected, and the tags of that selection as chips. It shares the window,
+the width, the divider and the [Details | Preview] tab band with the
+[preview pane](preview_pane.md); this document covers what the Details tab shows and how it is
+operated. Code and commands call it the *info pane* (`toggle-info-pane`, `IDM_VIEW_INFO_PANE`,
+`info_view.rs`); the UI and the [glossary](../../glossary.md) call it the *details pane*.
+
+Implementation:
+
+| Layer | Files |
+| --- | --- |
+| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
+| presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, `NFPV_CHIP_*`), `preview_host/accessible.rs` (#2612) |
+| state | `InfoShown` / `InfoShape` / `InfoKey` and the `info_*` fields in `window_state/layout_state.rs` |
+| job | `InfoMetadataJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` |
+| messages | `AppMessage::InfoMetadataReady`, `AppMessage::InfoPaneAction` (`main_window/app_message.rs`, handled in `app_messages.rs`) |
+| keys | `presentation/keyboard/handlers/preview.rs` (`PreviewBodyState::chips` / `chip_removable`) |
+
+Related documents: opening, closing, the width and the floating window in
+[preview_pane.md](preview_pane.md) (§2, §10); what tags mean, rules and the quick assignment popup
+in [tags.md](tags.md); the metadata resolver shared with the list columns in
+[columns_and_roles.md](../../development/columns_and_roles.md); the MSAA tree in
+[accessibility.md](../../development/accessibility.md); the user-facing summary in
+[features.md](../features.md).
+
+---
+
+## 1. Structure
+
+The Details tab owns no window. It is a display mode of `PreviewHost`: the host draws the tab band
+at its top edge, and while `HostState::tab == SidePaneTab::Details` it draws the `InfoView` it was
+handed into the body instead of a preview.
+
+- `InfoView` holds only strings that are already localized (`title`, `rows: Vec<(label, value)>`)
+  and an optional `InfoTagSection`. The host draws what it receives and does not depend on i18n.
+- The rows are drawn by the same `draw_details` as the preview's detail strip: the title on one line
+  with an end ellipsis, then a label column one third of the width wide and the value to its right.
+- The tab band is split into two halves, [Details] on the left. The selected tab is **bold and
+  underlined** (at least 2 px, scaled with DPI), not only a different shade, so it stays
+  distinguishable in high contrast (#905).
+- Drawing and hit testing of the band (`tab_rects`) and of the chips (`tag_chip_layout`) each come
+  from one pure function, so the drawn element and the element that answers a click cannot drift
+  apart.
+
+## 2. Opening and switching
+
+| Entry | Effect |
+| --- | --- |
+| `toggle-info-pane` / View menu "Details Pane" (no default key) | Opens the pane on Details, or closes it if it is already open on Details |
+| `F3` (`toggle-preview`) | Opens the pane on Preview, or closes it if it is already open on Preview |
+| Click on the tab band | Switches tabs while open (`InfoPaneAction::SelectTab`) |
+| `switch-side-pane-tab` (#2611, no default key) | Swaps the tab while open; does nothing while closed |
+
+The open / close rule is `side_pane_command` (test: `side_pane_command_table`, all 8 combinations):
+open on the command's tab, unless the pane is already open on that tab, in which case close it and
+keep the tab. The tab is saved as `window.side_pane_tab` (`"details"` / `"preview"`, default
+`"preview"`), so the pane reopens on the same tab after a restart.
+
+Switching goes through `PreviewController::select_tab` → `apply_tab`, which first drops both shown
+identities (`preview_shown`, `info_shown`) so the new tab is always rebuilt, then:
+
+- **to Details**: stops the slideshow, cancels the preview job (and advances its generation), drops
+  a request held back by an exclusion pattern, and releases what the host held (handler, EDIT,
+  search band, image).
+- **to Preview**: cancels the metadata read (§5), drops the metadata already read and the last
+  `InfoView`, and empties the host's Details content.
+
+Closing the pane (`hide`) also cancels the metadata read and drops `info_shown`.
+
+## 3. Choosing the target
+
+`update_for_selection` sends every caller (cursor move, folder navigation, re-listing) to
+`show_info` while the Details tab is active, before any preview code runs (test:
+`details_tab_does_not_submit_preview_job`). `show_info` reads the target with the same
+`selection_target` as the Preview tab:
+
+| Selection | Shape | Shown |
+| --- | --- | --- |
+| 2 or more marks | `Multi` | The marked set, counted by `selection_summary` — the same count and size as the status bar ([status_bar.md](status_bar.md)) |
+| 0–1 marks, cursor on a file or folder | `Item` | The cursor row. With one mark elsewhere, the cursor row is still shown (the mark does not pin the pane) |
+| Cursor on `..`, or no cursor | `Folder` | The current folder |
+
+- **Advance landing row** (#2430): while the cursor stays on the row that `preview-next` /
+  `preview-prev` / the slideshow landed on, the summary is reset, so that row is shown as `Item`
+  even if 2 or more marks remain (test: `details_tab_follows_advance_landing`).
+- **Search results** (`search://`): the base of "Location" and the `Folder` title come from the
+  search's origin, not from the search URL (`location_base`; test:
+  `search_result_details_show_the_base_not_the_search_url`).
+- Everything is built from values the list already holds. `show_info` performs no I/O on the UI
+  thread (`Path::exists()` and similar calls block for tens of seconds on a NAS); the only read
+  that touches the file is the metadata job (§5).
+
+## 4. Rows
+
+`build_info` turns the target into the heading and the rows:
+
+| Shape | Heading | Rows, in order |
+| --- | --- | --- |
+| `Item` | The item name (`safe_title`) | Type, Location, Size, Created, Modified, Attributes, then the metadata rows |
+| `Multi` | `info-title-multi` ("N items selected") | Items, Total size |
+| `Folder` | The folder name (`safe_title`) | Location |
+
+Rows of `Item`:
+
+| Row | Value | Omitted when |
+| --- | --- | --- |
+| Type | `file-type-dir` for a folder, `file-type-file` with the upper-cased extension, or `file-type-file-generic` without one (the same rule as the "Type" column) | — |
+| Location | See below | — |
+| Size | `format_size(item.size)` | The item is a folder (the list's size of a folder is 0) |
+| Created | Local time, `%Y/%m/%d %H:%M` | The FS or item has no creation time (the row is dropped rather than showing "Unknown"; test: `info_rows_omit_missing_created`) |
+| Modified | Local time, `%Y/%m/%d %H:%M`; `file-date-unknown` without a value | — |
+| Attributes | Read-only, Hidden, System joined with ", "; `preview-attr-none` ("—") when none is set, including the 0 that cloud and archive items carry | — |
+| Metadata | See §5 | The field has no value |
+
+**Location.** For a plain listing, the current folder's display text, built like the address bar
+(`address_bar_view`) but without the Shell display-name query, which is I/O. For an item that the
+enumeration placed in a subfolder (search results, flattened listings), the item's
+`relative_dir` is joined onto that base with `/` if the base contains `://` and `\` otherwise,
+without doubling a trailing separator (`joined_location`). A `relative_dir` that has its own root
+(lists with no origin, such as the cross-location tag view, #1772) is the whole location and is not
+joined. `item.path.parent()` is never used: for flat-ID file systems (Google Drive, Box) the path
+does not describe where the item is.
+
+**Text safety.** The title goes through `safe_title` and every value that comes from a name or from
+inside a file (Location, metadata, tag names) through `display_safe`, so control characters and
+bidirectional overrides cannot rearrange the pane (see
+[configuration.md, visualizing bidirectional control characters](../operations/configuration.md#visualizing-bidirectional-control-characters-1987)).
+
+**Overflow.** The pane does not scroll. Rows that do not fit above the bottom edge are not drawn;
+the tag section starts below the last row that was drawn (`details_end_y`).
+
+The heading is also the title of the floating window (#1443) while the pane is floating
+(`set_window_title`).
+
+## 5. Asynchronous metadata
+
+For a single file, the rows after Attributes come from the same metadata resolver as the list's
+metadata columns (`RoleKind::Metadata`, #1385). They are read in a job, not on the UI thread.
+
+**What is read.** `info_metadata_target` accepts only an `Item` that is not a directory and whose
+`RoleItem` is not virtual. "Virtual" is the list columns' rule (`resolves_as_virtual`): URL-shaped
+cloud paths, relative paths that are not shell parsing names (remote and in-archive items), WSL
+distribution roots, and paths with a component the shell cannot address. A local path or a UNC path
+on an SMB share is read. `Multi` and `Folder` read nothing.
+
+**Rows.** For each field of `MetadataField::ALL` in order — Date taken, Dimensions, Title, Artist,
+Album, Pages — a row is added **only if that field has a value** (decided per field, not per item;
+test: `info_rows_skip_missing_fields`). The label is the column heading (`label-col-*`) and the
+value is the column's cell text (`metadata_cell_text`): `%Y/%m/%d %H:%M` for the date, `W × H`,
+artists joined with "; ", the page count as a number.
+
+**Submission and staleness.** `sync_info_metadata` is the only place that submits:
+
+1. The identity is `InfoKey` (current folder URL, path, size, modified time). If the metadata held
+   or the read in flight is for the same key, nothing is submitted (test:
+   `same_item_does_not_resubmit_info_metadata`).
+2. Otherwise the job in flight is cancelled, `info_generation` is advanced, the key is recorded in
+   `info_pending`, and `request_info_metadata` submits an `InfoMetadataJob` on the Concurrent lane
+   (test: `details_tab_submits_info_metadata_for_local_file`).
+3. With no target, the job in flight is cancelled and the held metadata is dropped.
+
+The job checks its cancellation token before and after the read and then posts
+`AppMessage::InfoMetadataReady { job_id, target, metadata }`. Its completion route is **Dedicated**
+(test: `info_metadata_completion_route_is_dedicated`): on the generic route each completion would
+re-fetch the list, reset the selection and submit again. A panic in the job is released as the same
+message with `metadata: None` (`release_info_metadata`; test: `panic_releases_info_metadata`).
+
+`handle_info_metadata_ready` adopts a result only if `target` equals the current
+`info_generation` (test: `stale_info_metadata_is_discarded`). An empty result is stored as an empty
+`ItemMetadata`, meaning "read, nothing found"; storing nothing would make every redraw miss the key
+and submit again. Adopting calls `refresh_info`. Leaving the Details tab or closing the pane cancels
+the read (test: `leaving_details_cancels_info_metadata`).
+
+Until the result arrives, the rows up to Attributes are shown without the metadata rows.
+
+## 6. Rebuilding
+
+`show_info` compares an `InfoShown` value with the one last shown and returns without doing
+anything if they are equal (test: `info_pane_skips_rebuild_when_nothing_changed`). The key is the
+pane index, the view id of its active tab, the current folder URL and the shape:
+
+- `Item`: path, size, modified time, attributes, created time and the mark generation
+  (`mark_epoch`). Attributes and created time are included because changing an attribute does not
+  move the modified time. The mark generation is included because whether the tag section is shown
+  depends on where the one mark is (§7).
+- `Multi`: the mark generation only, so moving the cursor while several items are marked neither
+  scans the marked rows nor recomputes the common tags.
+- `Folder`: nothing more.
+
+When the content changes while the selection does not, the caller goes through
+`PreviewController::refresh_info`, which drops `info_shown` and rebuilds if the Details tab is
+showing:
+
+| Caller | Why |
+| --- | --- |
+| `handle_info_metadata_ready` | Metadata arrived (§5) |
+| `TagController::refresh_tag_views` | A tag was assigned or removed by any route; every `persist_and_refresh` ends here (test: `tag_change_refreshes_info_pane`) |
+| `LayoutController::apply_theme_all` | The tag color table was rebuilt; chip colors are baked into the `InfoView` |
+| `MetadataSortController::handle_scanned` | Scanned metadata made a tag rule start to match (#2578) |
+| `PreviewController::reapply_locale` | Locale switch (#1667); also re-applies the tab labels |
+
+## 7. Tag section
+
+Below the rows, `build_info_tags` adds a "Tags" heading and one chip per tag, followed by "+". If
+there is no tag, `info-tags-none` ("No tags") is drawn in the dimmed color in front of "+".
+
+**Targets** (`TagController::details_targets`). The section is omitted entirely (`tags: None`)
+when the list is empty:
+
+| Situation | Targets |
+| --- | --- |
+| Tags are unavailable (`tags.is_active()` is false) or the current folder is the Recycle Bin | None |
+| 2 or more marks | All marked items — unless the cursor is on the advance landing row, then none (the shown row and the operated rows would differ) |
+| 0 marks, cursor on an item | The cursor row |
+| 1 mark on the cursor row | That row |
+| 1 mark on another row | None: the pane shows the cursor row, but "+" would operate on the marked row (test: `single_mark_away_from_the_cursor_hides_the_tag_section`) |
+| Cursor on `..`, or no cursor | None |
+
+Targets are built by the same `targets_from_items` / `target_for_item` as the tag menu, so the key
+and scope of each item are derived the same way.
+
+**Which tags.** With several targets, **only the tags every target has** (test:
+`multi_selection_shows_common_tags_only`). Tags from rules count, using the scanned metadata of each
+row. A chip gets "×" only when the tag menu would show it checked and enabled — that is, removing
+the manual assignment would change what is seen. A tag that only a rule grants has no "×" (test:
+`rule_only_tag_has_no_remove_button`). The meaning of these states is in [tags.md](tags.md).
+
+**Layout** (`tag_chip_layout`). Each chip is the color dot (omitted in high contrast or when tag
+colors are off), the name and, if removable, a "×" area on its right; the whole chip has a 1 px
+`border` frame. Chips wrap to the next row when the width runs out. Rows that do not fit above the
+bottom edge are dropped (not drawn, not hit, not selectable). **"+" is always kept**: if it was cut
+off, it is placed after the last chip that fit, dropping chips from the end of that row until it
+fits, so a tag can always be added. Nothing is laid out only when not even one chip row fits.
+
+## 8. Operations
+
+**Mouse.** The host has no `WindowState`, so a click is turned into `AppMessage::InfoPaneAction` and
+posted to the top-level window:
+
+| Click | Action | Handled by |
+| --- | --- | --- |
+| The other tab | `SelectTab(tab)` | `PreviewController::select_tab` |
+| Chip body | `OpenTag(id)` | `TagController::open_tag`: the active pane navigates to `tag://{id}` (test: `open_tag_navigates_to_tag_query`) |
+| "×" | `RemoveTag(id)` | `TagController::handle_unassign_tag`: removes the manual assignment from **all** targets; not recorded in the undo history (test: `remove_tag_unassigns_from_all_targets`) |
+| "+" | `AddTag { screen_x, screen_y }` | `TagController::open_quick_popup_at`, anchored at the bottom-left of "+" |
+
+The quick assignment popup runs a modal loop, so the handler opens it **before** it creates a
+`&mut WindowState` (#1725); the other three run with the state borrowed. Clicking a chip also moves
+the keyboard selection to it.
+
+**Keyboard** (#2611). The pane is a stop in the `Tab` cycle (see
+[preview_pane.md §11](preview_pane.md#11-keyboard-focus-and-mouse)). While the host has focus on the
+Details tab and chips are laid out, the unmodified keys below are consumed; otherwise they fall
+through (`←` / `→` then step through files as on the Preview tab, test:
+`chips_take_the_arrows_before_the_advance`):
+
+| Key | Message | Effect |
+| --- | --- | --- |
+| `←` `→` `Home` `End` | `NFPV_CHIP_STEP` | Move the selection; stops at both ends (`step_chip_focus`) |
+| `Enter` | `NFPV_CHIP_ACTIVATE` | Press the selected chip (open the tag, or open the popup on "+") |
+| `Delete` | `NFPV_CHIP_REMOVE` | Press "×" of the selected chip; consumed only when it has one |
+
+The selectable stops (`chip_stops`) are the chip bodies and "+", in layout order; "×" is not a
+separate stop. The selection index survives `set_info` (after a removal the same index is the next
+chip) and returns to the first chip on a tab switch (`set_tab`). The selected chip gets a 2 px frame
+in the `text` color only while the host has focus, so it differs from the 1 px `border` frame by
+thickness even in high contrast. Pressing by key and by mouse both end in `post_info_pane_chip`.
+
+## 9. Theme, DPI and accessibility
+
+- Colors and DPI come through the host's `apply_theme` / `update_dpi`, shared with the Preview tab.
+  Chip colors are resolved when the `InfoView` is built (`TagState::color_for`), which is why a
+  theme change calls `refresh_info` (§6).
+- MSAA (#2612): the host exposes its own tree **only on the Details tab** — the two tabs, then per
+  tag the chip and its "×", then "+", in declaration order. A chip that dropped out of the layout is
+  `OFFSCREEN` but can still be invoked. The pane's accessible name follows the tab
+  (`acc-name-info-pane` / `acc-name-preview-pane`, #2618). Details are in
+  [accessibility.md](../../development/accessibility.md).
+
+## 10. Limitations
+
+- No scrolling: rows and chip rows that do not fit are not shown (§4, §7).
+- Metadata is read only for a single local or SMB file (§5); a multiple selection shows no
+  metadata and no common values other than the count, total size and tags.
+- The values are those the list holds; a change on disk shows up when the listing is refreshed
+  (file watching, `F5`), not by polling.
+- Tags are not shown in the Recycle Bin or for `..` / the current folder.
+
+## 11. Tests
+
+| Area | Where |
+| --- | --- |
+| Open / close rule, no preview job on Details, target shapes, rows, identity, advance landing, search base | `presentation/windows/window_state/preview_controller.rs` tests (`side_pane_command_table`, `details_tab_does_not_submit_preview_job`, `info_view_shapes_follow_the_target`, `info_rows_omit_missing_created`, `info_rows_skip_missing_fields`, `info_pane_skips_rebuild_when_nothing_changed`, `details_tab_follows_advance_landing`, `search_result_details_show_the_base_not_the_search_url`) |
+| Metadata submission and staleness | `preview_controller.rs` (`details_tab_submits_info_metadata_for_local_file`, `same_item_does_not_resubmit_info_metadata`, `stale_info_metadata_is_discarded`, `leaving_details_cancels_info_metadata`), `application/job_manager_test/metadata_scan_tests.rs` (`info_metadata_job_notifies_with_generation`, `info_metadata_completion_route_is_dedicated`, `a_cancelled_info_metadata_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_metadata`) |
+| Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
+| Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
+| Chip keys | `presentation/keyboard/handlers/preview.rs` (`chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |
+| MSAA | `preview_host/accessible.rs` |

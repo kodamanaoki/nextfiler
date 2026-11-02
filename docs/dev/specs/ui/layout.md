@@ -239,7 +239,8 @@ and both the layout and the hit test draw from it.
   (formerly the Quick Look popup (#40) laid the same host in a separate top-level window, but #1531 unified it into this).
 - At the top edge of the pane there is a [Details | Preview] tab band (#1507). It is not a separate window but a display mode
   of `PreviewHost`, so the width, the divider, the theme, the DPI, the `Tab` cycle and the focus return when hiding are common to both tabs.
-  The open / close rule and the tab switching are in [preview_pane.md §2](preview_pane.md#2-showing-and-hiding).
+  The open / close rule and the tab switching are in [preview_pane.md §2](preview_pane.md#2-showing-and-hiding), and
+  what the Details tab shows in [info_pane.md](info_pane.md).
 - The side pane can be moved to a floating separate window (#1443, `toggle-preview-window`. No default key). While it is
   floating the dock takes no width ([preview_pane.md §10](preview_pane.md#10-floating-window-1443)).
 - The content follows the active pane's selection, and redraws only when what is shown changes, so a re-enumeration of the same

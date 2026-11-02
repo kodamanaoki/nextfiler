@@ -211,7 +211,7 @@ in the order `2i` / `2i+1`. The definition of the mapping is the single `item_ki
 both counting (`snapshot`) and execution (`do_default_action`) go through it. If only one is fixed, a flyout opens
 when "navigate" was intended.
 
-**The details pane (#2612) is drawn on the same HWND as the preview host**, so it returns its own provider
+**The details pane (#2612, [specification](../specs/ui/info_pane.md)) is drawn on the same HWND as the preview host**, so it returns its own provider
 **only while the [Details] tab is shown**. The host of the [Preview] tab has the body EDIT, the search bar, and the
 handler's holder as child windows, and if it returned `OBJID_CLIENT` itself they would vanish from the MSAA tree. If it appended children itself,
 a query to the holder owned by a worker thread would run on the UI thread, and if the handler froze the UI would stop too (the isolation of #1363 would break). So during [Preview] it leaves it to

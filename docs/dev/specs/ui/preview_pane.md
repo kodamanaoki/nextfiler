@@ -4,6 +4,7 @@ The side pane that shows the contents of the file under the cursor (`F3`). It de
 WIC, shows text after detecting its encoding, and hands every other format to the operating
 system's `IPreviewHandler` (PDF, Office documents and so on). The same pane carries the
 [Details | Preview] tab band; this document covers the **Preview** tab and what both tabs share.
+The Details tab is specified in [info_pane.md](info_pane.md).
 
 Implementation:
 
@@ -71,7 +72,8 @@ both go through `PreviewController::select_tab` → `apply_tab`, which on switch
 cancels the job in flight (and advances the generation), stops the slideshow, drops a request held
 back by an exclusion pattern, and releases what the host was holding (handler, EDIT, search band,
 image). Switching back to Preview clears the shown identity, so the same file is generated again.
-What the Details tab shows is out of scope for this document.
+What the Details tab shows, and what it cancels when left, is in
+[info_pane.md §2](info_pane.md#2-opening-and-switching).
 
 On startup, `PreviewController::restore_after_init` creates the host if `preview_visible` was
 saved as `true` and submits the first content.
