@@ -219,11 +219,11 @@ pub(super) enum DblClickAction {
 /// [`binding::double_click_command`](crate::presentation::keyboard::binding::double_click_command)
 /// (replaced in tests).
 ///
-/// - On a row (`Some(index)`) with **one or more modifier keys held** and an assignment in
+/// - On a row (`Some(index)`) with **one or more modifier keys held** and a binding in
 ///   `lookup(mods)` → [`DblClickAction::Command`] (#1737. In the `WM_LBUTTONDOWN` of the first
 ///   click, Ctrl has already toggled the selection and Shift has already extended the range, so
 ///   [`ItemListController::on_modifier_dblclick_command`] realigns the target)
-/// - On a row with no modifier key, or with no assignment → `Notify(ILVN_ITEM_ACTIVATED)` (enter
+/// - On a row with no modifier key, or with no binding → `Notify(ILVN_ITEM_ACTIVATED)` (enter
 ///   the folder / run. As before)
 /// - The margin of the list (`None`) → `Notify(ILVN_BLANK_DBLCLK)` (move to the parent folder
 ///   #1506. Whether it is allowed is decided by the parent from the settings). Modifier keys are
@@ -316,7 +316,7 @@ pub(super) fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, se
 /// Converts a virtual key code into a keyboard operation and reflects it in the selection state.
 ///
 /// **The key handling inside this view is a foothold for the Phase D demo verification**, and the
-/// assignments match the [keyboard](crate::presentation::keyboard) layer of the current app
+/// bindings match the [keyboard](crate::presentation::keyboard) layer of the current app
 /// (`Home` = toggle all checks, `Ctrl+A` is reserved for incremental search = not handled here). In
 /// the integration into the real app (#494 Phase G), the view will not grab the keys directly;
 /// instead the keyboard layer will call the primitives.
@@ -544,7 +544,7 @@ fn grid_group_nav(
 /// The parent can use it for "go to the parent folder" only in scenes where it has no other use:
 /// ←/→ in the grid is horizontal movement, in the tree it is expand / collapse, and in the group
 /// display ←/→ collapses a heading (#1292). With Shift / Ctrl it is not sent, because it may be
-/// used for range selection or user assignments.
+/// used for range selection or user bindings.
 pub(super) fn side_arrow_notification(
     vk: u16,
     mode: ViewMode,
@@ -911,10 +911,10 @@ mod tests {
         );
     }
 
-    /// A double click with a modifier key that has an assignment runs the command on a single row
+    /// A double click with a modifier key that has a binding runs the command on a single row
     /// (#1737).
     ///
-    /// **Fails when**: it returns `Notify(ILVN_ITEM_ACTIVATED)` despite the assignment (= ignores
+    /// **Fails when**: it returns `Notify(ILVN_ITEM_ACTIVATED)` despite the binding (= ignores
     /// the modifier and activates as before).
     #[test]
     fn modifier_dblclick_on_row_runs_assigned_command() {
@@ -927,14 +927,14 @@ mod tests {
             assert_eq!(
                 dblclick_action(mode, false, Some(5), ctrl, |m| (m == ctrl).then_some(42)),
                 Some(DblClickAction::Command { index: 5, id: 42 }),
-                "{mode:?}: with an assignment the command runs"
+                "{mode:?}: with a binding the command runs"
             );
         }
     }
 
-    /// If a modifier key is held but the table has no assignment, it activates as before (#1737).
+    /// If a modifier key is held but the table has no binding, it activates as before (#1737).
     ///
-    /// **Fails when**: it returns `Command` despite no assignment, or returns `None`.
+    /// **Fails when**: it returns `Command` despite no binding, or returns `None`.
     #[test]
     fn unassigned_modifier_falls_back_to_activation() {
         let alt = Modifiers {
@@ -965,7 +965,7 @@ mod tests {
     /// Even with a modifier key held, the results for the margin, the column header band and the
     /// tree do not change (#1737).
     ///
-    /// **Fails when**: given a `lookup` that always returns an assignment, `Command` is returned
+    /// **Fails when**: given a `lookup` that always returns a binding, `Command` is returned
     /// for the margin, the header or the tree (the modifier key decision has spread beyond rows).
     #[test]
     fn modifier_on_blank_or_header_or_tree_unchanged() {

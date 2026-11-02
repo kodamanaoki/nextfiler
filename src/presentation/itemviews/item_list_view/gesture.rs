@@ -53,7 +53,7 @@ impl Pending {
 pub(super) enum Release {
     /// Run the assigned command.
     Command(usize),
-    /// There is a direction sequence but no assignment. Do nothing (no menu either).
+    /// There is a direction sequence but no binding. Do nothing (no menu either).
     Unassigned,
     /// No stroke was established. Treated as an ordinary right click.
     Click {
@@ -89,7 +89,7 @@ pub(super) enum Press {
 }
 
 /// Dispatches a press. `candidate` is whether the press position is a drag candidate row,
-/// `enabled` is whether the gestures have even one assignment, and `on_items` is whether
+/// `enabled` is whether the gestures have even one binding, and `on_items` is whether
 /// `on_items = "gesture"`.
 ///
 /// **On a row, the default is the right drag.** The gesture takes priority only with
@@ -317,7 +317,7 @@ mod tests {
         // even if gestures are enabled.
         assert_eq!(route_press(true, true, false), Press::RightDrag);
         assert_eq!(route_press(true, false, false), Press::RightDrag);
-        // With no assignment at all, it stays a right drag even with on_items = "gesture".
+        // With no binding at all, it stays a right drag even with on_items = "gesture".
         assert_eq!(route_press(true, false, true), Press::RightDrag);
         assert_eq!(route_press(true, true, true), Press::Gesture);
     }

@@ -1142,7 +1142,7 @@ struct ViewState {
     /// The selection state noted just before a row click with a modifier key, and the version of
     /// the order at that time ([`SelectionManager::structure_epoch`]) (#1737).
     ///
-    /// `WM_LBUTTONDOWN` sets it only when `[navigation.double_click]` has an assignment for that
+    /// `WM_LBUTTONDOWN` sets it only when `[navigation.double_click]` has a binding for that
     /// modifier combination, and the following `WM_LBUTTONDBLCLK` takes it out (it is also dropped
     /// by the next press). The modifier click of the first strike rewrites even the checks (#600),
     /// so if it proceeds to a command, the selection is returned here before the target is aligned
@@ -3437,9 +3437,9 @@ unsafe extern "system" fn dispatch(
                 }
                 if let Some(state) = state_mut(hwnd) {
                     // A modifier click rewrites even the checks (#600). If this modifier
-                    // combination has a double-click assignment, note the state so that it can be
+                    // combination has a double-click binding, note the state so that it can be
                     // restored when the second strike proceeds to the command (#1737). If there is
-                    // no assignment, the second strike is the usual activation as before, so
+                    // no binding, the second strike is the usual activation as before, so
                     // nothing is noted.
                     if state.mode != ViewMode::Tree && (ctrl || shift) {
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -3654,7 +3654,7 @@ unsafe extern "system" fn dispatch(
                 // A double-click in the content pane (List/Grid, #535) notifies the parent of
                 // activation if over a row, or of "go up" (#1506) if over a blank area. **If a
                 // modifier key (Ctrl/Shift/Alt) is pressed and `[navigation.double_click]` has an
-                // assignment, that command is executed instead of activation (#1737)**. In the
+                // binding, that command is executed instead of activation (#1737)**. In the
                 // first strike's `WM_LBUTTONDOWN`, Ctrl (selection toggle) and Shift (range
                 // selection) have rewritten even the checks, so the target is aligned again (the
                 // rule is in `ItemListController::on_modifier_dblclick_command`). The Enter

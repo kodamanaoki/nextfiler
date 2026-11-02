@@ -115,7 +115,7 @@ pub enum FocusedPane {
 
 impl FocusedPane {
     /// The scope of the binding table (#1351). Used to look up a focus-independent command from an
-    /// input field by the assignment of the pane it returns to ([`focus_independent_command_for`]).
+    /// input field by the bindings of the pane it returns to ([`focus_independent_command_for`]).
     ///
     /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
     pub fn binding_scope(self) -> crate::presentation::keyboard::binding::Scope {

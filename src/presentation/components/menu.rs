@@ -1825,7 +1825,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_DISCONNECT_NETWORK_DRIVE),
             MenuNode::Separator,
             // Split and join (#868). They have no default key binding, so this is the only
-            // permanent entry point (the others are arbitrary assignment in the command palette and
+            // permanent entry point (the others are the command palette and an arbitrary binding in
             // `[keybindings]`). The less frequent an operation, the less the keys are remembered,
             // so it is put where it can be found from the menu.
             MenuNode::Item(IDM_FILE_SPLIT),
@@ -1842,8 +1842,8 @@ const MENUBAR: &[MenuSection] = &[
             // Notification history (#1411). It is neither Help (the explanation of how to use the
             // app) nor the View menu (the band of toggles for window parts and display modes), so
             // it is put here, the band of practical dialogs that open once. It has no default key,
-            // so the menu is the only permanent entry point (the others are arbitrary assignment in
-            // the palette and `[keybindings]`).
+            // so the menu is the only permanent entry point (the others are the palette and an
+            // arbitrary binding in `[keybindings]`).
             MenuNode::Item(IDM_TOOLS_NOTIFICATIONS),
             // Job list (#2019). Placed in the same "practical dialogs that open once" band as the
             // notification history. It has no default key, so the menu is the only permanent entry
