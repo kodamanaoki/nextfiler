@@ -182,7 +182,7 @@ toast-user-command-unknown-alias = The user command bound to this key no longer 
 # Built-in command sequences (#1536). Toasts wrap (up to 8 lines), but keep these short enough to read through
 toast-command-sequence-stopped = Stopped the running steps
 toast-command-sequence-failed = Stopped: { $step } failed
-toast-command-sequence-cancelled = Stopped: { $step } was cancelled
+toast-command-sequence-cancelled = Stopped: { $step } was canceled
 toast-command-sequence-after-dialog = Stopped after the { $step } dialog
 toast-command-sequence-disabled = { $step } is not available now
 user-commands-truncated = { $count } more not shown
@@ -251,7 +251,7 @@ toast-compare-synthetic-view = Only real folders can be compared
 toast-compare-marked = Marked {$count} matching item(s)
 toast-compare-unreadable = Could not read {$count} file(s) to compare contents
 toast-compare-view-changed = The view changed during the comparison, so nothing was marked
-toast-compare-cancelled = Content comparison was cancelled, so nothing was marked
+toast-compare-cancelled = Content comparison was canceled, so nothing was marked
 menu-file-new-window = New Window(&N)
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
@@ -1270,9 +1270,9 @@ error-volume-label-ambiguous = Several drives have the volume label "{$label}" (
 error-alias-subpath-unsupported = The target of the alias "{$alias}" cannot take a sub path.
 error-location-alias-not-found = No folder alias named "{$alias}" was found.
 error-location-alias-not-found-root-hint = No folder alias named "{$alias}" was found. To point at the root of the drive, start the path with "\".
-error-operation-cancelled = Operation cancelled.
+error-operation-cancelled = Operation canceled.
 error-authentication = Authentication error: {$message}
-error-authentication-cancelled = Authentication cancelled.
+error-authentication-cancelled = Authentication canceled.
 # The token is invalid or expired (#1652). This used to reuse error-authentication with the
 # literal "Unauthorized" substituted in, which leaked English into the Japanese catalogue.
 error-unauthorized = Your sign-in is no longer valid. Please sign in again.
@@ -1300,7 +1300,7 @@ auth-callback-success-title = Authentication complete
 auth-callback-success-message = You can return to NextFiler.
 # Consent declined by the user. Not a failure — the wording stays neutral and does not suggest
 # a retry, because declining is what they chose to do.
-auth-callback-denied-title = Authentication cancelled
+auth-callback-denied-title = Authentication canceled
 auth-callback-denied-message = You are not signed in. You can return to NextFiler.
 # The callback arrived but carried no authorization code (a provider-side error, or a request we
 # could not read).
@@ -1547,7 +1547,7 @@ label-overwrite-button = Overwrite button
 label-skip-button = Skip button
 
 progress-dialog-title-default = File Operation
-progress-dialog-cancelling = Cancelling...
+progress-dialog-cancelling = Canceling...
 # Transfer speed / time remaining in the progress dialog (#904). Speed is shown only for
 # transfers whose byte totals are known.
 progress-speed = {$size}/s
@@ -3013,7 +3013,7 @@ notification-kind-warning = Warning
 notification-kind-error = Error
 
 # Finish action (#1460). Chosen in the progress dialog; runs once after every file operation job
-# in every window has finished, after a countdown that can be cancelled.
+# in every window has finished, after a countdown that can be canceled.
 finish-action-label = When done:
 finish-action-none = Do nothing
 finish-action-sleep = Sleep
@@ -3028,9 +3028,9 @@ finish-action-countdown-paused =
     "{ $action }" will run { $seconds } seconds after it is closed.
 finish-action-execute-now = Run now
 finish-action-failed = Could not run "{ $action }": { $detail }
-finish-action-orphaned = A window was closed while its jobs were still running, so the finish action was cancelled (NextFiler can no longer tell when those jobs end).
+finish-action-orphaned = A window was closed while its jobs were still running, so the finish action was canceled (NextFiler can no longer tell when those jobs end).
 finish-action-unavailable = The finish action cannot be set because a window was closed while its jobs were still running. Restart NextFiler to use it again.
-finish-action-cancelled-window-closed = The window showing the countdown was closed, so "{ $action }" was cancelled.
+finish-action-cancelled-window-closed = The window showing the countdown was closed, so "{ $action }" was canceled.
 
 # Job list (#2019). Lists running and queued file operation jobs in submission order and
 # cancels the selected one. It is modeless, so it keeps updating while it stays open.
@@ -3039,12 +3039,12 @@ job-list-col-operation = Operation
 job-list-col-target = Target
 job-list-col-submitted = Submitted
 job-list-col-status = Status
-# Finished jobs are removed from the registry (#450) and never appear here. "Cancelling" is a
-# separate axis from the two states: a cancelled job stays queued until the worker picks it up,
+# Finished jobs are removed from the registry (#450) and never appear here. "Canceling" is a
+# separate axis from the two states: a canceled job stays queued until the worker picks it up,
 # so without it the cancel button would look like it did nothing (#2019).
 job-list-status-queued = Queued
 job-list-status-running = Running
-job-list-status-cancelling = Cancelling
+job-list-status-cancelling = Canceling
 job-list-summary = { $count } job(s) running or waiting.
 # An empty list gets its own wording rather than a count of zero (same call as the history).
 job-list-empty = No jobs are running or waiting.
@@ -3057,7 +3057,7 @@ job-list-completed-empty = No jobs have completed in this session yet.
 job-list-outcome-succeeded = Succeeded
 job-list-outcome-incomplete = Incomplete
 job-list-outcome-failed = Failed
-job-list-outcome-cancelled = Cancelled
+job-list-outcome-cancelled = Canceled
 job-list-detail-unfinished = Items not transferred ({ $count }):
 job-list-detail-unfinished-verify = Items with copy or verification problems ({ $count }):
 job-list-detail-unfinished-verify-move = Items with move or verification problems ({ $count }):

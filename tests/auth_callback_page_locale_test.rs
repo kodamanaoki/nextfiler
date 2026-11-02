@@ -38,7 +38,7 @@ fn cases() -> Vec<(CallbackOutcome, &'static str, &'static str)> {
         ),
         (
             CallbackOutcome::Denied,
-            "Authentication cancelled",
+            "Authentication canceled",
             "認証をキャンセルしました",
         ),
         (

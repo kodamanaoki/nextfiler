@@ -314,13 +314,13 @@ fn cascade(window: HWND, slot: usize, dpi: u32) {
 }
 
 /// Posts the cancellation of the transfer to the parent and replaces the item text with
-/// "Cancelling...".
+/// "Canceling...".
 ///
 /// **There are two entry points by which the user reaches the cancel** — the "Cancel" button
 /// (`on_command`) and the X of the title bar / Alt+F4 (`WM_CLOSE` → `on_close`, #2037) — and both
 /// fall here. The window is not closed here. The only thing that closes it is
 /// `close_progress_dialog` → [`close`] on receiving the completion notification, and whether the
-/// cancel took effect can be seen from the "Cancelling..." window remaining until that
+/// cancel took effect can be seen from the "Canceling..." window remaining until that
 /// notification arrives.
 ///
 /// [`close`]: MultiFileProgressDialog::close
@@ -1448,7 +1448,7 @@ mod tests {
     /// The default `on_close` only destroys the window, and the transfer keeps running unseen (the
     /// Issue has a measurement of a 23GB copy that ran to completion). Three points are protected —
     /// the cancel is **posted**, the window **remains** (what closes it is the completion
-    /// notification), and the item text becomes "Cancelling...". Removing the override of
+    /// notification), and the item text becomes "Canceling...". Removing the override of
     /// `on_close` makes all three fail.
     #[test]
     fn closing_from_the_title_bar_requests_cancel_and_keeps_the_window_open() {
@@ -1476,12 +1476,12 @@ mod tests {
         assert!(
             dialog.live().is_some(),
             "the window was destroyed on X. Closing is the job of the completion notification \
-             (`close()`), and until the cancel takes effect it stays, still showing \"Cancelling...\""
+             (`close()`), and until the cancel takes effect it stays, still showing \"Canceling...\""
         );
         assert_eq!(
             window_text(live.item_text),
             crate::fl!("progress-dialog-cancelling"),
-            "the item text did not become \"Cancelling...\" on X"
+            "the item text did not become \"Canceling...\" on X"
         );
 
         // The window is specified to remain, so as cleanup of the verification it is destroyed

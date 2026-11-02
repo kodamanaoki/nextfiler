@@ -1306,7 +1306,7 @@ pub struct JobDescriptor {
     /// and if set, completes as `Cancelled` without running). If a 1-hour transfer is running at the
     /// head, a job for which a cancel was requested sits there as `Queued` for that 1 hour.
     ///
-    /// The list looks at this flag and shows "Cancelling". Without it, a cancel on a waiting row
+    /// The list looks at this flag and shows "Canceling". Without it, a cancel on a waiting row
     /// would become **a button that does nothing when pressed** (the same way of breaking as #1183;
     /// it actually looked that way in the in-app verification of 2026-09-09). The same holds for a
     /// running job: the flag is set right after the cancel button of the progress dialog is

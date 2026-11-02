@@ -164,7 +164,7 @@ What was decided in the implementation (#2019):
   includes even `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW`. The narrowing is
   decided only by `completion_route(op_type) != Dedicated`, and **the op kinds are not enumerated**—
   enumerating would silently drop the op added next, which falls into neither classification
-- **The state column has 3 values.** In addition to "Queued / Running", it shows "Cancelling".
+- **The state column has 3 values.** In addition to "Queued / Running", it shows "Canceling".
   `request_cancel` only raises the token and does not change the registry, and **a waiting job stays
   `Queued` until the worker takes it**, so drawing by `JobStatus` alone would leave the row unchanged
   even when cancel is pressed—if a one-hour transfer is running at the head, it stays that way for one

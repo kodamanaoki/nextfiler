@@ -337,7 +337,7 @@ When the cancel button is pressed, the following is done.
 
 **The X of the title bar / Alt+F4 / "Close" of the system menu mean the same** (#2037). These are
 folded into `WM_CLOSE` on the Win32 side, and `DialogHandler::on_close` does 1 to 2 above. **The window is not
-destroyed here**—only the completion notification of §8 closes it, and until the cancel takes effect a "Cancelling..." window
+destroyed here**—only the completion notification of §8 closes it, and until the cancel takes effect a "Canceling..." window
 remains (the same meaning as Explorer's progress window. Formerly the default `on_close` merely destroyed the window, and
 the transfer ran to completion unseen).
 
@@ -386,7 +386,7 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 | Key | Japanese (gloss) | English |
 | ---- | ------ | ---- |
 | `progress-dialog-title-default` | "File operation" | File Operation |
-| `progress-dialog-cancelling` | "Cancel in progress..." | Cancelling... |
+| `progress-dialog-cancelling` | "Cancel in progress..." | Canceling... |
 | `progress-remaining-jobs` | {" "}(remaining {$count}) in full-width parentheses (a half-width space at the head, because it is concatenated to the operation label as it is) | `{" "}({$count} queued)` |
 | `progress-speed` | {$size}/sec | {$size}/s |
 | `progress-eta` | remaining {$time} | {$time} left |

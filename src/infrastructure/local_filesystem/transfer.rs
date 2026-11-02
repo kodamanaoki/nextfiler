@@ -957,7 +957,7 @@ fn transfer_items(
                     // | The user pressed [Cancel] in the overwrite confirmation | **`Err`** | true | `COPYENGINE_E_USER_CANCELLED` |
                     //
                     // Because this was uniformly made `OperationCancelled`, **even a transfer in
-                    // which the user themselves chose [Skip] became "Operation cancelled."**
+                    // which the user themselves chose [Skip] became "Operation canceled."**
                     // (although the other items were carried). A single exclusively locked item
                     // gave the same result.
                     //
@@ -1670,7 +1670,7 @@ fn query_lock_holders(
 ///   before it.
 /// - #1904: **even an explainable abort must not be made a failure**. The abort mark is raised
 ///   even when just one item is skipped / failed, so treating it uniformly as a cancel makes
-///   **even a transfer in which the user themselves chose [Skip] become "Operation cancelled."**
+///   **even a transfer in which the user themselves chose [Skip] become "Operation canceled."**
 ///   (measurement).
 ///
 /// So it is divided by "is there, on the item side, an outcome that can explain the abort":
@@ -3156,7 +3156,7 @@ mod tests {
 
     /// **If a skip explains the abort, it is not made a cancel** (the side fixed by #1904). If
     /// this goes back to `Some`, a transfer in which the user themselves chose [Skip] becomes
-    /// "Operation cancelled." — although the other items were carried.
+    /// "Operation canceled." — although the other items were carried.
     #[test]
     fn an_abort_explained_by_a_skip_is_not_a_cancellation() {
         let folded = vec![ev(
