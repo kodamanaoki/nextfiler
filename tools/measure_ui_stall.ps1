@@ -1,37 +1,39 @@
 <#
 .SYNOPSIS
-    NextFiler の UI スレッドが応答しなくなる時間を計測する (#1198)。
+    Measures how long the UI thread of NextFiler stops responding (#1198).
 
 .DESCRIPTION
-    メインウィンドウへ `SendMessageTimeoutW(WM_NULL)` を一定間隔で投げ、返るまでの時間を測る。
-    `WM_NULL` はウィンドウプロシージャが何もしないメッセージなので、往復にかかった時間は
-    そのまま「UI スレッドが他の仕事で塞がっていた時間」になる。
+    Throws `SendMessageTimeoutW(WM_NULL)` at the main window at a fixed interval and measures the
+    time until it returns. `WM_NULL` is a message for which the window procedure does nothing, so
+    the time a round trip takes is, as it is, "the time the UI thread was blocked by other work".
 
-    ネットワークドライブを表示している間、UI スレッドが周期的に 4 秒以上止まる不具合 (#1198) の
-    再現・検証手順として使う。詳細は docs/dev/development/ui_thread_stall_measurement.md。
+    Used as the reproduction and verification procedure for the bug (#1198) in which, while a
+    network drive is displayed, the UI thread periodically stops for 4 seconds or more. For
+    details see docs/dev/development/ui_thread_stall_measurement.md.
 
 .PARAMETER Exe
-    計測対象の実行ファイル。既定は target/debug/nextfiler.exe。
+    The executable to measure. The default is target/debug/nextfiler.exe.
 
 .PARAMETER StartPath
-    起動時に開くフォルダー。ネットワークドライブを指定すると #1198 が再現する。
-    対照として C:\Windows を指定すると停止が出ないことを確認できる。
+    The folder to open at startup. Specifying a network drive reproduces #1198. As a control,
+    specifying C:\Windows lets you confirm that no stall appears.
 
 .PARAMETER DurationSec
-    ウィンドウが出てから計測を続ける秒数。既定 60。
+    The number of seconds to keep measuring after the window appears. The default is 60.
 
 .PARAMETER IntervalMs
-    ping の間隔。既定 120。
+    The interval of the ping. The default is 120.
 
 .PARAMETER TimeoutMs
-    1 回の ping を諦めるまでの時間。これを超えた ping は「返らなかった」として数える。既定 4000。
+    The time before giving up on one ping. A ping that exceeds it is counted as "did not return".
+    The default is 4000.
 
 .PARAMETER AttachPid
-    既に起動しているプロセスへ接続して計測する。指定すると起動もプロセス終了も行わない
-    （起動時間は測れない）。
+    Attaches to an already running process and measures it. When specified, it neither starts
+    nor terminates the process (the startup time cannot be measured).
 
 .PARAMETER Csv
-    各サンプルを CSV へ書き出す先。
+    Where to write each sample as CSV.
 
 .EXAMPLE
     pwsh -NoProfile -File tools/measure_ui_stall.ps1 -StartPath L:\pic
@@ -61,15 +63,16 @@ Add-Type -Namespace NfStall -Name Win32 -MemberDefinition @'
     public static extern bool IsWindow(IntPtr hWnd);
 '@
 
-# 「他のインスタンスがいないか」を数えるための共通処理。単一インスタンス IPC (#487) により
-# 2 個目の起動は引数を先行インスタンスへ転送して即座に終了するため、計測中に他セッションの
-# NextFiler が現れると「起動したのに窓が出ない」「別プロセスの窓を測る」が起きる。
+# Common code for counting "whether there are other instances". Because of the single-instance
+# IPC (#487), a second launch forwards its arguments to the earlier instance and exits at once,
+# so if a NextFiler of another session appears during the measurement, "it was launched but no
+# window appears" and "the window of another process is measured" happen.
 function Get-NextFilerProcesses {
     @(Get-Process -Name nextfiler -ErrorAction SilentlyContinue)
 }
 
-# 指定 PID のトップレベルウィンドウを待つ。タイトルではなく PID で引くので、他セッションの
-# NextFiler の窓を掴むことがない。
+# Wait for the top-level window of the given PID. It is looked up by PID, not by title, so it never
+# grabs the window of a NextFiler of another session.
 function Wait-MainWindow {
     param([int]$ProcessId, [int]$TimeoutSec = 30)
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
@@ -97,13 +100,14 @@ if ($AttachPid -eq 0) {
                'Wait for it, or measure it with -AttachPid.')
     }
 
-    # `StartPath` は自分で引用しない（PR#1204 レビュー指摘）。`Start-Process -ArgumentList` は
-    # **生のコマンドライン文字列**を取り何もエスケープしないため、素で渡すと `L:\Team Share` が
-    # 2 引数に割れ、素朴に引用すると `"L:\"` の末尾バックスラッシュが閉じ引用符をエスケープして
-    # ドライブルートが壊れる。どちらも「指定フォルダーを開かないまま結果だけ取れる」＝誤った
-    # A/B を採用しうる。`ProcessStartInfo.ArgumentList` は要素ごとに Win32 の引用規則を適用する
-    # ので両方とも `CommandLineToArgvW`（Rust の `env::args`）まで無傷で届く。
-    # run-nextfiler の driver.ps1 と同じ形。
+    # Do not quote `StartPath` yourself (pointed out in the PR#1204 review). `Start-Process
+    # -ArgumentList` takes a **raw command-line string** and escapes nothing, so passing it bare
+    # splits `L:\Team Share` into 2 arguments, and quoting it naively makes the trailing backslash
+    # of `"L:\"` escape the closing quote and breaks the drive root. In both cases "a result can
+    # be obtained without the specified folder being opened" = a wrong A/B could be adopted.
+    # `ProcessStartInfo.ArgumentList` applies the Win32 quoting rules per element, so both reach
+    # `CommandLineToArgvW` (Rust's `env::args`) intact.
+    # The same form as driver.ps1 of run-nextfiler.
     $psi = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $Exe).ProviderPath)
     $psi.UseShellExecute = $false
     if ($StartPath) {
@@ -136,15 +140,16 @@ while ([DateTime]::UtcNow -lt $deadline) {
         Write-Host 'window disappeared; stopping'
         break
     }
-    # 毎サンプルで他インスタンスの不在を確かめる。単一インスタンス IPC の転送が挟まると
-    # 「自分が起動したのではないプロセス」を測ることになり、計測が汚染される (#1198)。
+    # Confirm the absence of other instances at every sample. If the forwarding of the
+    # single-instance IPC comes in between, "a process that I did not launch" gets measured and
+    # the measurement is contaminated (#1198).
     $others = @(Get-NextFilerProcesses | Where-Object { $_.Id -ne $targetPid })
 
     $atMs = $origin.Elapsed.TotalMilliseconds
     $result = [IntPtr]::Zero
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    # fuFlags=0 (SMTO_NORMAL)。SMTO_ABORTIFHUNG を付けると「ハングしている」と判断された
-    # 時点で早期に返ってしまい、**測りたいものが測れなくなる**。
+    # fuFlags=0 (SMTO_NORMAL). With SMTO_ABORTIFHUNG it returns early the moment the window is
+    # judged to be "hung", and **what we want to measure can no longer be measured**.
     $ret = [NfStall.Win32]::SendMessageTimeout($hwnd, 0, [IntPtr]::Zero, [IntPtr]::Zero, 0, $TimeoutMs, [ref]$result)
     $sw.Stop()
 
@@ -160,7 +165,8 @@ while ([DateTime]::UtcNow -lt $deadline) {
 }
 
 if ($launched) {
-    # 起動した PID だけを止める。名前で止めると並行 worktree の別セッションのアプリを落とす。
+    # Stop only the PID that was launched. Stopping by name would take down the app of another
+    # session in a parallel worktree.
     try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch {}
 }
 
