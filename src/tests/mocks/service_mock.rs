@@ -129,7 +129,7 @@ impl CapturingFileOperationNotifier {
                     let panics = self.job_panics.lock().unwrap();
                     assert!(
                         panics.is_empty(),
-                        "ジョブが panic した（run_job が Err の完了に変えた）: {panics:?}"
+                        "a job panicked (run_job turned it into an Err completion): {panics:?}"
                     );
                 }
                 done

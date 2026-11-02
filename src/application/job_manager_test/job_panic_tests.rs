@@ -253,7 +253,7 @@ fn literal_panic_message_is_carried() {
 /// fails in the wait. A gate so that an `assert!` inside a job or a mock's guard `panic!` is not
 /// mistaken for an "expected failure".
 #[test]
-#[should_panic(expected = "ジョブが panic した")]
+#[should_panic(expected = "a job panicked")]
 fn unexpected_job_panic_fails_the_wait() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let manager = JobManager::new(notifier.clone());
