@@ -67,7 +67,7 @@ The queue cannot be reordered, paused or resumed; the reasons are recorded in
 
 ### 1.4 Canceling
 
-There are three entry points, and all of them post `AppMessage::FileOpCancel { job_id }` to the
+There are two places to cancel from, and both post `AppMessage::FileOpCancel { job_id }` to the
 window, which meets at `FileOperationController::handle_file_op_cancel`:
 
 - the progress dialog's Cancel button, and the title bar's close button, Alt+F4 or the system menu's
@@ -262,7 +262,8 @@ default, under **Jobs > Attention** in the settings dialog:
   sequence (#1536) or among parallel jobs it does not fire; it fires once, when the last one ends.
 - **Waiting for input**: right before a job's overwrite confirmation or archive password prompt is
   shown (`Win32JobUiDelegate::ask_overwrite` / `ask_archive_password`, the only routes by which a job
-  asks the user). While the job waits at the gate for job-originated modals it has not asked yet.
+  asks the user). The request is made inside the gate for job-originated modals, after the job has
+  passed it: while the job is still waiting at the gate, it has not asked yet.
 - Confirmations the UI shows before submitting a job (such as the delete confirmation) are not
   triggers: the user is operating at that moment.
 
@@ -291,7 +292,7 @@ next step of a sequence), nothing happens and the completion of that job fires i
   bring the window to the foreground, so it flashes after a restore too. The condition is
   `flash_enabled && (foreground != ThisWindow || iconic)` (`attention::decide`): **a minimized window
   flashes even if it appears to be the foreground**, because the user cannot see it.
-- A window hidden in the notification area by tray residency (`IsWindowVisible` is false; it has no
+- A window stored in the system tray by resident operation (`[resident]`; `IsWindowVisible` is false; it has no
   taskbar button) gets neither.
 - Each decision is logged as `attention: reason=… iconic=… foreground=… restore=… flash=…`.
 
@@ -411,7 +412,11 @@ The design of the log is in
 | `src/presentation/windows/window_state/file_operation_controller.rs` | `handle_file_op_complete` (the recording point of the history) |
 | `src/presentation/windows/window_state/file_operation_controller/operations.rs` | `handle_file_op_cancel` (the cancel merge point) |
 | `src/presentation/windows/attention.rs` | The attention request |
+| `src/presentation/windows/window_state/op_label.rs` | `OpLabel`, the operation label and the target summary noted at submission |
 | `src/presentation/windows/finish_action.rs` / `src/presentation/dialogs/finish_action_countdown_dialog.rs` | The finish action ledger and the countdown |
+| `src/domain/finish_action.rs` | `FinishAction` and `FinishAction::ALL` |
+| `src/infrastructure/power.rs` | Availability (`is_available`) and execution of the power operations, `NEXTFILER_FINISH_ACTION_LIVE` |
 
-i18n keys: `job-list-*`, `menu-job-list`, `cmd-job-list`, `status-processing`, `finish-action-*`,
-`settings-attention-*`.
+i18n keys: `job-list-*`, `menu-job-list`, `cmd-job-list`, `status-processing`, `progress-remaining-jobs`,
+`progress-dialog-cancelling`, `error-detail-job-panicked`, `finish-action-*`, `settings-attention-*`,
+`dialog-settings-category-jobs`, `dialog-settings-category-file-operations-attention`.

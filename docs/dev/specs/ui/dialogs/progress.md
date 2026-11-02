@@ -431,7 +431,7 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 | [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | The definition and carrying of `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` |
 | [src/domain/finish_action.rs](../../../../../src/domain/finish_action.rs) | `FinishAction` (do nothing / sleep / hibernate / shut down) and `FinishAction::ALL` |
 | [src/presentation/windows/finish_action.rs](../../../../../src/presentation/windows/finish_action.rs) | Reservation of the finish action, the ledger of "processing" across all windows, syncing the combo, `tick_decision` (#1460) |
-| [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | The judgment `decide` and application of the attention request (taskbar flash, restoring from minimized) (#2669, §13) |
+| [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | The judgment `decide` and application of the attention request (taskbar flash, restoring from minimized) (#2669, [Job Management §5](../../operations/jobs.md#5-attention-request)) |
 | [src/presentation/dialogs/finish_action_countdown_dialog.rs](../../../../../src/presentation/dialogs/finish_action_countdown_dialog.rs) | The countdown window (`NextFilerFinishActionWindow`) |
 | [src/infrastructure/power.rs](../../../../../src/infrastructure/power.rs) | Availability of power operations (`is_available`) and execution (`execute`) |
 
