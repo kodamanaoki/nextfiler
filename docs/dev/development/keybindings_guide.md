@@ -284,7 +284,7 @@ For a keyboard-only command that is not shown in menus or the palette, register 
 
 > **The key notation of command bar tooltips and the "…" overflow menu is derived automatically from the effective binding table
 > (#2372, `command_registry::shortcut_label`).** Even if you move a key, there is no need to maintain the notation,
-> and it follows reassignment in `[keybindings]` too (a leftover like when `V` was given up in #855 does not
+> and it follows changes to the bindings in `[keybindings]` too (a leftover like when `V` was given up in #855 does not
 > occur). Only keys that take effect without going through the binding table (`Backspace` of `IDM_NAV_UP`) are
 > listed with a reason in `KEYS_OUTSIDE_TABLE` of `command_registry`.
 

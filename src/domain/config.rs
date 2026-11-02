@@ -2483,7 +2483,7 @@ impl MigemoConfig {
 ///
 /// The value is a non-empty combination of `Ctrl`/`Alt`/`Shift` (case-insensitive, any order,
 /// `Control` allowed as an alias, the same modifier tokens as the chord strings of
-/// `[keybindings]`), or `"none"`/`""` meaning no binding. **It is held as a string, not an
+/// `[keybindings]`), or `"none"`/`""` meaning disabled. **It is held as a string, not an
 /// enum** — even a misspelling makes only that value fall to the default and does not drag the
 /// deserialization of the whole `AppConfig` down with it (the same reason as #1446).
 /// Interpretation is done by
