@@ -151,8 +151,8 @@ impl KeyboardHandler {
             // equivalent of TC's Alias). The judgment is placed in one spot, in
             // `user_entries::address_input_command`, and here it only "starts it when told so".
             // **The only entry point that allows immediate execution on a keystroke is here (the
-            // Omnibar's `Edit`)**, and the goto dialog ([`open_goto`]), argv / IPC, and the history
-            // dropdown do not go through it — because they are entry points that receive a
+            // Omnibar's `Edit`)**, and the go-to dialog ([`open_goto`]), argv / IPC, and the
+            // history dropdown do not go through it — because they are entry points that receive a
             // "place", and when an entry point is added, falling in the direction that does not
             // start anything is the safe side.
             //
@@ -309,13 +309,13 @@ impl KeyboardHandler {
     /// `Physical`, `FileSystemRouter` would dispatch it to `LocalFileSystem`, enumerate the
     /// archive file as a directory, and fail with `ERROR_DIRECTORY_INVALID`.
     ///
-    /// The address bar Enter (#1212) and the goto dialog (#1217) are both entry points that "go to
+    /// The address bar Enter (#1212) and the go-to dialog (#1217) are both entry points that "go to
     /// that place", so they use [`VirtualPath::from_physical_entering_archives`], which enters the
     /// archive's content root even when the end is the archive file itself (this is the only
     /// difference from the argv / IPC route that selects it as one item from the list). The
     /// judgment of a component is by the real entity, not the extension
     /// ([`Navigator::is_archive_file`](crate::application::navigator::Navigator::is_archive_file)),
-    /// so a directory named `foo.zip` is not elevated.
+    /// so a directory named `foo.zip` is not promoted.
     ///
     /// Anything other than `Physical` (a canonical `archive://` URL, cloud, remote) is returned
     /// as is.
@@ -703,7 +703,7 @@ impl KeyboardHandler {
         true
     }
 
-    /// Normalizes the input of the goto dialog before passing it to resolution.
+    /// Normalizes the input of the go-to dialog before passing it to resolution.
     ///
     /// Trims the surrounding whitespace ([`Self::trim_location_input`], #1894) and completes a
     /// lone drive letter. Unlike the address bar ([`Self::normalize_address_input`]), trailing
@@ -717,7 +717,7 @@ impl KeyboardHandler {
     /// Expands the folder alias (#1461) of a normalized place input. If it is not an alias, the
     /// input is returned as is.
     ///
-    /// The 2 entry points, the address field and the goto dialog, call it **right after the
+    /// The 2 entry points, the address field and the go-to dialog, call it **right after the
     /// normalization**. What is passed is the value on the side resolved as a place (the second of
     /// [`Self::address_bar_inputs`] / the result of [`Self::normalize_goto_input`]), and the
     /// surrounding whitespace has been trimmed. Volumes are enumerated (I/O) only for `/$label`.
@@ -732,8 +732,8 @@ impl KeyboardHandler {
         })
     }
 
-    /// Whether the input of the goto dialog may be `join`ed as the **name of a child of the current
-    /// location** (#1892).
+    /// Whether the input of the go-to dialog may be `join`ed as the **name of a child of the
+    /// current location** (#1892).
     ///
     /// It must not be decided by `Path::is_relative()` alone. On Windows that says only "it is
     /// neither a drive letter nor UNC", and **it answers relative even for a URL with a scheme
@@ -773,7 +773,7 @@ impl KeyboardHandler {
     }
 
     /// `L` ([`menu::IDM_NAV_GOTO`](crate::presentation::components::menu::IDM_NAV_GOTO)):
-    /// Opens the goto dialog and navigates to the input path. To share the SMB connection check of
+    /// Opens the go-to dialog and navigates to the input path. To share the SMB connection check of
     /// UNC and the reverse resolution of cloud display paths with [`Self::handle_return_key`]
     /// (Enter), it is left on the keyboard module side and called from the `WM_COMMAND` route
     /// (#878).
@@ -796,7 +796,7 @@ impl KeyboardHandler {
     /// seafile(http) / mega) is not connected, returns the connection dialog to open, filled with
     /// the values of the input (#2720).
     ///
-    /// Shared by the 2 entry points, Enter in the address field and the goto dialog. Whether it is
+    /// Shared by the 2 entry points, Enter in the address field and the go-to dialog. Whether it is
     /// connected is left to `is_connected`, and **the kind of the resolution error is not looked
     /// at** — if `resolve` returns `Err`, it guides no matter what it is (so that the guidance
     /// does not break even if the variant that represents unregistered is swapped).
@@ -941,7 +941,7 @@ impl KeyboardHandler {
         }
     }
 
-    /// Opens the goto dialog (the delivery destination of [`ModalDialogKind::GoTo`], #1940).
+    /// Opens the go-to dialog (the delivery destination of [`ModalDialogKind::GoTo`], #1940).
     ///
     /// The borrow has 3 segments (the same form as `popup_host`):
     /// 1. **Before opening** — take the current location string, history, folder management, and
@@ -1765,7 +1765,7 @@ mod tests {
     ///
     /// The guidance does not look at the kind of the resolution error (it opens if `is_connected`
     /// is false). This pins down that when the variant that represents unregistered is swapped
-    /// from `CredentialsNotConfigured`, the guidance from the address field and the goto dialog
+    /// from `CredentialsNotConfigured`, the guidance from the address field and the go-to dialog
     /// does not break.
     #[test]
     fn connect_dialog_for_routes_each_unconnected_scheme_to_its_dialog() {
@@ -2463,7 +2463,7 @@ mod tests {
     }
 
     /// The dividing line of **inputs that may be `join`ed as the name of a child of the current
-    /// location** in the goto dialog (#1892).
+    /// location** in the go-to dialog (#1892).
     ///
     /// If a URL with a scheme is read as a relative name, the absolute URL becomes an item name
     /// under the current location (`…/home/folder1/https%3A%2F%2F…`), and the current location's FS
@@ -2571,7 +2571,7 @@ mod tests {
         }
     }
 
-    /// In the goto dialog, a **URL with whitespace before or after it** does not slip through the
+    /// In the go-to dialog, a **URL with whitespace before or after it** does not slip through the
     /// gate of #1892 (#1894).
     ///
     /// The order is measured as "normalization -> judgment", the same as production (`open_goto`).
@@ -2956,7 +2956,7 @@ mod tests {
         assert_eq!(expanded("c"), "C:\\");
     }
 
-    /// In the goto dialog, the expanded result becomes an absolute place and does not fall to the
+    /// In the go-to dialog, the expanded result becomes an absolute place and does not fall to the
     /// `join` of a relative name. A non-matching `/foo` stays treated as relative as before (=
     /// relative to the root of the current drive).
     #[test]
