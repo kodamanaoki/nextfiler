@@ -16,46 +16,51 @@ pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
 pub const KEY_2: u16 = 0x32;
 pub const KEY_3: u16 = 0x33;
-/// `4`。#1526 でアドレスバーへのフォーカスの既定割当を手放して**空きキー**になった
-/// （`1`〜`3` の表示モード切替と意味が揃わないため。#1379 の棚卸し）。定数は残す——
-/// 既定表へ戻っていないこと・グローバル段が横取りしないことを固定するテストが名前で参照する。
+/// `4`. In #1526 it gave up its default binding of focusing the address bar and became a **free
+/// key** (it did not line up in meaning with the display-mode switches on `1` to `3`; the
+/// inventory of #1379). The constant stays — tests that pin that it has not returned to the default
+/// table and that the global tier does not intercept it refer to it by name.
 pub const KEY_4: u16 = 0x34;
 pub const KEY_X: u16 = 0x58;
 pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 pub const KEY_F: u16 = 0x46;
-/// `G`。パターン一括マーク（Omnibar の Mark モード）の起動キー（#860）。
-/// Norton 系ファイラーの "select **G**roup" に由来する。
+/// `G`. The launch key of pattern bulk marking (the Mark mode of the Omnibar) (#860).
+/// It comes from "select **G**roup" in Norton-style file managers.
 pub const KEY_G: u16 = 0x47;
-/// `V`。パス（`V`）/ 名前（`Shift+V`）のクリップボードコピー（#863）。
+/// `V`. Clipboard copy of the path (`V`) / the name (`Shift+V`) (#863).
 pub const KEY_V: u16 = 0x56;
-/// `W`。#861 でフォルダー比較マークの起動キーだったが、#1525 で既定割当を手放して**空きキー**に
-/// なった（あふw の同名ファイル比較マークに揃えていた）。定数は残す——束縛を持たない英字の
-/// 振る舞い（リストでは消費のみ・ツリーでは素通し）を固定するテストが名前で参照するため。
+/// `W`. It was the launch key of the folder comparison mark in #861, but in #1525 it gave up its
+/// default binding and became a **free key** (it had been aligned with the same-name file
+/// comparison mark of AFxW). The constant stays — tests that pin the behavior of a letter without a
+/// binding (consume only in the list, pass through in the tree) refer to it by name.
 pub const KEY_W: u16 = 0x57;
-/// `J`。既定では単押しも `Ctrl` 併用も束縛を持たない（#2587 で `Ctrl+F`（検索モード）・`Ctrl+W`
-/// （タブを閉じる）が束縛を得たあと、両方が空いている英字の代表）。未割当の `Ctrl`+英字が
-/// 素の英字へ落ちず何もしないことを固定するテストが名前で参照する。
+/// `J`. By default it has no binding either as a plain press or with `Ctrl` (after #2587 gave
+/// `Ctrl+F` (search mode) and `Ctrl+W` (close tab) bindings, the representative of the letters
+/// for which both are free). Tests that pin that an unassigned `Ctrl`+letter does not fall to the
+/// plain letter and does nothing refer to it by name.
 pub const KEY_J: u16 = 0x4A;
-/// `S`。Omnibar 検索モード（Search モード）の起動キー（#649）。
+/// `S`. The launch key of the Omnibar search mode (the Search mode) (#649).
 pub const KEY_S: u16 = 0x53;
-/// `O`。2 ペインのパス同期（`O` = 逆ペインへ / `Ctrl+O` = 自ペインへ）の起動キー（#869）。
+/// `O`. The launch key of the two-pane path sync (`O` = to the opposite pane / `Ctrl+O` = to this
+/// pane) (#869).
 pub const KEY_O: u16 = 0x4F;
 pub const KEY_Q: u16 = 0x51;
 pub const KEY_Y: u16 = 0x59;
 pub const KEY_Z: u16 = 0x5A;
-/// `/`（VK_OEM_2）。即時フィルターモードの起動キー（#642）。
+/// `/` (VK_OEM_2). The launch key of the instant filter mode (#642).
 pub const KEY_SLASH: u16 = 0xBF;
-/// `:`（VK_OEM_1）。コマンドパレット（Command モード）の起動キー（#42）。
-/// JIS では `:` キー、ANSI では同じ物理キーが `;`。どちらも修飾なし単独キーで押せる。
+/// `:` (VK_OEM_1). The launch key of the command palette (the Command mode) (#42).
+/// It is the `:` key on JIS, and the same physical key is `;` on ANSI. Either can be pressed alone
+/// without a modifier.
 pub const KEY_COLON: u16 = 0xBA;
-/// `^`（VK_OEM_7）。ピン留めトグルの起動キー（#657）。日本語キーボードの専用キーで
-/// 修飾なし単独押下できる（登録フォルダーの `Q` と対になるコマンドキー）。
-/// US 配列では同じ仮想キーが `'`（ホーム段）になるため、US の既定はピン留めを
-/// [`KEY_EQUAL`] へ載せ替える（#1529）。
+/// `^` (VK_OEM_7). The launch key of the Pinned toggle (#657). It is a dedicated key on Japanese
+/// keyboards and can be pressed alone without a modifier (the command key paired with `Q` of the
+/// bookmarks). On the US layout the same virtual key is `'` (home row), so the US default moves
+/// the Pinned toggle over to [`KEY_EQUAL`] (#1529).
 pub const KEY_CARET: u16 = 0xDE;
-/// `=`（VK_OEM_PLUS）。US 配列でのピン留めトグルの既定キー（#1529）。JIS の `^` キーと
-/// **同じ物理位置**（上段・`-` の右、スキャンコード 0x0D）にある。JIS 配列では同じ仮想キーが
-/// `;` キー（ホーム段）になる。
+/// `=` (VK_OEM_PLUS). The default key of the Pinned toggle on the US layout (#1529). It is at the
+/// **same physical position** as the `^` key of JIS (top row, right of `-`, scan code 0x0D). On the
+/// JIS layout the same virtual key is the `;` key (home row).
 pub const KEY_EQUAL: u16 = 0xBB;

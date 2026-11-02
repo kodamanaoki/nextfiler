@@ -1,8 +1,9 @@
-//! 内蔵コマンドの列（#1536）を入口から通すテスト。
+//! Tests that run a sequence of built-in commands (#1536) from its entry point.
 //!
-//! 入口（`CommandSequenceController::start` / `run_entry`）から通し、製品と同じ経路で
-//! ステップを実行する。見直し（`AdvanceCommandSequence`）はテストでは投函が配送されない
-//! ので、配送の代わりに `advance` を直に呼ぶ。
+//! The sequence is run from the entry points (`CommandSequenceController::start` / `run_entry`) and
+//! executes its steps through the same route as the product. The review
+//! (`AdvanceCommandSequence`) is posted but never dispatched in tests, so `advance` is called
+//! directly in place of the dispatch.
 
 use super::*;
 use crate::application::job_manager::{JobId, file_op};
@@ -28,7 +29,7 @@ fn steps_entry(steps: &[&str]) -> UserCommandConfig {
     }
 }
 
-/// 削除の確認に答えるモックを据えた `TestSetup`。
+/// A `TestSetup` with a mock installed that answers the delete confirmation.
 fn setup_with_dialogs() -> (TestSetup, Arc<MockDialogService>) {
     let mut setup = TestSetup::new();
     let dialogs = Arc::new(MockDialogService::new());
@@ -36,10 +37,11 @@ fn setup_with_dialogs() -> (TestSetup, Arc<MockDialogService>) {
     (setup, dialogs)
 }
 
-/// 一覧に 2 件を据え、カーソルを先頭に置く。全選択が走ったかを見るための呼び出し記録を返す。
+/// Puts 2 items in the listing and places the cursor on the first. Returns the call record used to
+/// see whether select-all ran.
 ///
-/// ジョブマネージャーを据える（`attach_job_manager_*`）なら**その後で**呼ぶ——据えるときの
-/// 再列挙が一覧を差し替えうる。
+/// If a job manager is installed (`attach_job_manager_*`), call this **after** that — the
+/// re-enumeration at install time can replace the listing.
 fn seed(setup: &mut TestSetup) -> Calls {
     use crate::presentation::windows::window_state::FocusedPane;
 
@@ -76,18 +78,23 @@ fn advance_pumped(setup: &mut TestSetup) {
     });
 }
 
-/// `["delete", "select-all"]` の削除ステップを確認の承認まで進め、待たれている削除ジョブの
-/// id を返す。
+/// Advances the delete step of `["delete", "select-all"]` through the approval of the confirmation
+/// and returns the id of the delete job being waited on.
 fn run_approved_delete(setup: &mut TestSetup, dialogs: &MockDialogService) -> JobId {
     dialogs.push_delete_confirm_result(true);
     start(setup, &["delete", "select-all"]);
     advance_pumped(setup);
     let jobs = CommandSequenceController::awaited_jobs_for_test(&setup.state);
-    assert_eq!(jobs.len(), 1, "承認した削除がジョブとして待たれていない");
+    assert_eq!(
+        jobs.len(),
+        1,
+        "the approved delete is not being waited on as a job"
+    );
     jobs[0]
 }
 
-/// 完了通知（`FileOpComplete`）の配送先を、製品と同じ関数で呼ぶ。
+/// Calls the dispatch target of the completion notification (`FileOpComplete`) with the same
+/// function as the product.
 fn complete(setup: &mut TestSetup, job_id: JobId, result: Result<(), AppError>) {
     FileOperationController::handle_file_op_complete(
         &mut setup.state,
@@ -113,27 +120,27 @@ fn relisting(setup: &TestSetup) -> bool {
         .any(|p| p.active_tab().in_flight_listing.is_some())
 }
 
-/// 裏で走っているジョブ（実物の削除・再列挙）が全部終わるまで待つ。
+/// Waits until all jobs running in the background (the real delete and re-enumeration) finish.
 fn drain_jobs(setup: &TestSetup) {
     let jm = setup
         .state
         .services
         .job_manager
         .as_ref()
-        .expect("ジョブマネージャーを据えてある");
-    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "裏のジョブの完了");
+        .expect("a job manager is installed");
+    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "background jobs completed");
 }
 
-/// 再列挙の完了（`ListDirComplete`）の代わりに、列挙中の印を外す。
+/// Clears the enumerating mark in place of the re-enumeration completion (`ListDirComplete`).
 fn finish_listings(setup: &mut TestSetup) {
     for pane in &mut setup.state.ui.pane_manager.panes {
         pane.active_tab_mut().in_flight_listing = None;
     }
 }
 
-/// **規則①**: モーダル（削除の確認）を開いたステップが、ジョブを起こさずに閉じたら列を
-/// 止める。キャンセルした削除の後で次のステップへ進むと、`["copy", "delete"]` で宛先を
-/// 選ばなかったのに出所が消える形になる。
+/// **Rule ①**: if a step that opened a modal (the delete confirmation) closes it without starting a
+/// job, the sequence stops. Moving on to the next step after a canceled delete would, with
+/// `["copy", "delete"]`, delete the source even though the destination was never chosen.
 #[test]
 fn a_modal_closed_without_a_job_stops_the_sequence() {
     let (mut setup, dialogs) = setup_with_dialogs();
@@ -144,34 +151,39 @@ fn a_modal_closed_without_a_job_stops_the_sequence() {
     advance_pumped(&mut setup);
     assert!(
         !dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-        "削除のステップが確認ダイアログまで届いていない"
+        "the delete step did not reach the confirmation dialog"
     );
     advance(&mut setup);
 
-    assert!(setup.state.ui.command_sequence.is_none(), "列が残った");
+    assert!(
+        setup.state.ui.command_sequence.is_none(),
+        "the sequence remained"
+    );
     assert!(
         !selected_all(&calls),
-        "キャンセルされた削除の後で全選択が走った"
+        "select-all ran after the canceled delete"
     );
 }
 
-/// **ジョブの後で開いた確認**をキャンセルしても止める（PR #2662 レビュー P1）。
+/// Canceling **a confirmation opened after a job** also stops the sequence (PR #2662 review P1).
 ///
-/// 条件付き削除（`delete-filtered`）は、走査ジョブ → 完了 → 削除確認の順に進む。ステップ全体で
-/// 「ジョブが一度でも起きたか」を見ると、走査のぶんで起きた扱いになり、確認をキャンセルしても
-/// 後続のステップ（通常の削除など）がキャンセルした対象へ進む。判定はモーダル 1 つの配送ごとに
-/// 行う。
+/// The conditional delete (`delete-filtered`) proceeds in the order scan job → completion → delete
+/// confirmation. If "did a job ever start" were looked at for the whole step, the scan would
+/// count as having started one, and even when the confirmation is canceled the following steps
+/// (such as a plain delete) would proceed onto the canceled target. The check is made per
+/// dispatch of each modal.
 ///
-/// ステップの起点は、パレットからは選べない保存フィルターのポップアップ（足場では回せない）なので、
-/// 1 歩目を走らせてから、そのステップの中で走査ジョブの投入と完了・確認の投函を製品と同じ関数で
-/// 起こす。
+/// The origin of the step is the saved-filter popup, which cannot be chosen from the palette (the
+/// scaffold cannot drive it), so the first step is run and then, within that step, the submission
+/// of the scan job and the posting of its completion and of the confirmation are triggered with
+/// the same functions as the product.
 #[test]
 fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
     use crate::application::job_manager::FilteredDeleteScan;
     use crate::domain::file_system::TransferSource;
     use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
 
-    for (approve, desc) in [(false, "キャンセル"), (true, "承認")] {
+    for (approve, desc) in [(false, "cancel"), (true, "approve")] {
         let (mut setup, dialogs) = setup_with_dialogs();
         let _job_manager = setup.attach_job_manager_capturing();
         let calls = seed(&mut setup);
@@ -185,14 +197,15 @@ fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
         };
         start(&mut setup, &["select-all", "select-all"]);
         advance(&mut setup);
-        assert_eq!(count(&calls), 1, "{desc}: 1 歩目が走っていない");
+        assert_eq!(count(&calls), 1, "{desc}: the first step did not run");
 
-        // 走査ジョブが投入されて成功した（汎用経路の記帳を通る）。
+        // The scan job was submitted and succeeded (it goes through the bookkeeping of the generic
+        // route).
         let scan = JobId::from_raw(1_000_000);
         CommandSequenceController::on_job_submitted(&mut setup.state, scan);
         CommandSequenceController::on_job_complete(&mut setup.state, scan, &Ok(()));
 
-        // 走査の完了で削除確認が投函され、利用者が答える。
+        // The delete confirmation is posted on completion of the scan, and the user answers it.
         dialogs.push_delete_confirm_result(approve);
         let sources = TransferSource::all_from(
             vec![std::path::PathBuf::from(r"C:\test_dir\a.log")],
@@ -212,13 +225,13 @@ fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
         });
         assert!(
             !dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-            "{desc}: 削除確認が出ていない"
+            "{desc}: the delete confirmation did not appear"
         );
 
         drain_jobs(&setup);
         finish_listings(&mut setup);
         if approve {
-            // 承認した削除のジョブを完了させる。
+            // Complete the job of the approved delete.
             for job in CommandSequenceController::awaited_jobs_for_test(&setup.state) {
                 complete(&mut setup, job, Ok(()));
             }
@@ -228,24 +241,25 @@ fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
             assert_eq!(
                 count(&calls),
                 2,
-                "{desc}: 確認の後でジョブが起きたのに止まった"
+                "{desc}: stopped although a job started after the confirmation"
             );
         } else {
             advance(&mut setup);
             assert!(
                 setup.state.ui.command_sequence.is_none(),
-                "{desc}: 列が残った"
+                "{desc}: the sequence remained"
             );
             assert_eq!(
                 count(&calls),
                 1,
-                "{desc}: ジョブの後の確認をキャンセルしたのに次のステップが走った"
+                "{desc}: the next step ran although the confirmation after the job was canceled"
             );
         }
     }
 }
 
-/// ジョブを起こしたステップは、その完了と再列挙を待ってから次へ進む。
+/// A step that started a job waits for its completion and the re-enumeration before moving on to
+/// the next.
 #[test]
 fn the_next_step_waits_for_the_job_and_the_relisting() {
     let (mut setup, dialogs) = setup_with_dialogs();
@@ -256,7 +270,7 @@ fn the_next_step_waits_for_the_job_and_the_relisting() {
     advance(&mut setup);
     assert!(
         !selected_all(&calls),
-        "削除ジョブの完了前に次のステップが走った"
+        "the next step ran before the delete job completed"
     );
 
     complete(&mut setup, job, Ok(()));
@@ -264,33 +278,34 @@ fn the_next_step_waits_for_the_job_and_the_relisting() {
         advance(&mut setup);
         assert!(
             !selected_all(&calls),
-            "再列挙の完了前に次のステップが走った"
+            "the next step ran before the re-enumeration completed"
         );
         finish_listings(&mut setup);
     }
-    // 手で組んだ完了通知とは別に、実物の削除ジョブと再列挙ジョブが裏で走っている。
-    // ステップの開始後に採番されたジョブが残っている間は待つ（それ自体が守る挙動）ので、
-    // 終わるのを待ってから見直す。
+    // Apart from the hand-built completion notification, the real delete job and re-enumeration job
+    // are running in the background. The sequence waits while a job numbered after the start of the
+    // step remains (that behavior is itself what is being protected), so wait for them to finish
+    // before the review.
     drain_jobs(&setup);
 
     advance(&mut setup);
     assert!(
         selected_all(&calls),
-        "落ち着いた後で次のステップが走っていない"
+        "the next step did not run after everything settled"
     );
     advance(&mut setup);
     assert!(
         setup.state.ui.command_sequence.is_none(),
-        "最後のステップの後も列が残った"
+        "the sequence remained after the last step"
     );
 }
 
-/// ステップのジョブが失敗・キャンセルされたら、残りのステップは走らせない。
+/// If the job of a step fails or is canceled, the remaining steps are not run.
 #[test]
 fn a_failed_or_cancelled_job_stops_the_remaining_steps() {
     for (result, desc) in [
-        (Err(AppError::PathNotFound(r"C:\a.txt".into())), "失敗"),
-        (Err(AppError::OperationCancelled), "キャンセル"),
+        (Err(AppError::PathNotFound(r"C:\a.txt".into())), "failure"),
+        (Err(AppError::OperationCancelled), "cancel"),
     ] {
         let (mut setup, dialogs) = setup_with_dialogs();
         let _job_manager = setup.attach_job_manager_capturing();
@@ -303,16 +318,16 @@ fn a_failed_or_cancelled_job_stops_the_remaining_steps() {
 
         assert!(
             setup.state.ui.command_sequence.is_none(),
-            "{desc}: 列が残った"
+            "{desc}: the sequence remained"
         );
         assert!(
             !selected_all(&calls),
-            "{desc}: ジョブの後で次のステップが走った"
+            "{desc}: the next step ran after the job"
         );
     }
 }
 
-/// 名前を 1 つでも引けなければ、1 歩も始めない。
+/// If even one name cannot be looked up, not a single step is started.
 #[test]
 fn an_unknown_step_name_rejects_the_whole_sequence() {
     let (mut setup, _) = setup_with_dialogs();
@@ -320,10 +335,14 @@ fn an_unknown_step_name_rejects_the_whole_sequence() {
     start(&mut setup, &["select-all", "no-such-command"]);
     assert!(setup.state.ui.command_sequence.is_none());
     advance(&mut setup);
-    assert!(!selected_all(&calls), "引けない名前を含む列の先頭が走った");
+    assert!(
+        !selected_all(&calls),
+        "the head of a sequence containing an unknown name ran"
+    );
 }
 
-/// 実行する直前に無効なステップ（対象の無い削除）は実行せずに止める。
+/// A step that is disabled just before it would run (a delete with no target) is not run; the
+/// sequence stops.
 #[test]
 fn a_disabled_step_stops_before_running() {
     let (mut setup, dialogs) = setup_with_dialogs();
@@ -334,12 +353,13 @@ fn a_disabled_step_stops_before_running() {
     assert!(setup.state.ui.command_sequence.is_none());
     assert!(
         dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-        "無効なステップを実行した"
+        "a disabled step was run"
     );
 }
 
-/// 走っている列があるときの起動は、新しい列を始めずに**走っている列を止める**。待ちが
-/// 解けない列を利用者が外す唯一の手段で、止めないと以後どの steps 登録も起動できない。
+/// A start while a sequence is running does not begin a new one but **stops the running one**.
+/// It is the only way for the user to remove a sequence whose wait never resolves; without it no
+/// steps entry could be started afterwards.
 #[test]
 fn a_second_start_stops_the_running_sequence_without_starting_another() {
     let (mut setup, dialogs) = setup_with_dialogs();
@@ -348,18 +368,18 @@ fn a_second_start_stops_the_running_sequence_without_starting_another() {
     start(&mut setup, &["delete"]);
     assert!(
         setup.state.ui.command_sequence.is_none(),
-        "走っている列が残った、または後の列が始まった"
+        "the running sequence remained, or a later one started"
     );
 
     advance_pumped(&mut setup);
-    assert!(!selected_all(&calls), "止めた列のステップが走った");
+    assert!(!selected_all(&calls), "a step of the stopped sequence ran");
     assert!(
         dialogs.delete_confirm_names.lock().unwrap().is_empty(),
-        "止めるための起動が新しい列を始めた"
+        "the start that stops the sequence began a new one"
     );
 }
 
-/// 完了を止めておけるジョブ。`release` を受け取るまで戻らない。
+/// A job whose completion can be held back. It does not return until `release` is received.
 struct HeldJob(std::sync::mpsc::Receiver<()>);
 
 impl crate::application::job_manager::FileJob for HeldJob {
@@ -381,10 +401,12 @@ impl crate::application::job_manager::FileJob for HeldJob {
     }
 }
 
-/// **汎用経路の記帳を通らないジョブ**（結果を専用メッセージで運ぶ `Dedicated`）も、ステップの
-/// 開始後に採番されたものは完了まで待つ（セルフレビュー high）。`duplicate` は複製名の解決を
-/// 済ませてから複製を投入するので、解決中に次のステップへ進むと、まだ複製していない元を
-/// 次のステップ（削除など）が触る。
+/// **A job that does not go through the bookkeeping of the generic route** (`Dedicated`, which
+/// carries its result in a dedicated message) is also waited for until completion if it was
+/// numbered after the start of the step (self-review high). `duplicate` finishes resolving the
+/// duplicate name before it submits the duplication, so moving on to the next step during the
+/// resolution would let that step (a delete, for example) touch a source that has not been
+/// duplicated yet.
 #[test]
 fn the_next_step_waits_for_a_job_outside_the_ledger() {
     let (mut setup, _) = setup_with_dialogs();
@@ -400,40 +422,47 @@ fn the_next_step_waits_for_a_job_outside_the_ledger() {
     };
     start(&mut setup, &["select-all", "select-all"]);
     advance(&mut setup);
-    assert_eq!(count(&calls), 1, "1 歩目が走っていない");
+    assert_eq!(count(&calls), 1, "the first step did not run");
 
-    // 1 歩目が `Dedicated` のジョブを投げた形を作る（`duplicate` の名前解決と同じ経路）。
+    // Build the situation where the first step submitted a `Dedicated` job (the same route as the
+    // name resolution of `duplicate`).
     let (release, held) = std::sync::mpsc::channel();
     setup
         .state
         .services
         .job_manager
         .as_ref()
-        .expect("ジョブマネージャーを据えてある")
+        .expect("a job manager is installed")
         .submit_for_test(Box::new(HeldJob(held)));
     advance(&mut setup);
     assert_eq!(
         count(&calls),
         1,
-        "記帳を通らないジョブの完了前に 2 歩目が走った"
+        "the second step ran before the job outside the bookkeeping completed"
     );
 
     release.send(()).unwrap();
     notifier.wait_for_completion(file_op::RESOLVE_DUPLICATE_NAME);
     advance(&mut setup);
-    assert_eq!(count(&calls), 2, "ジョブの完了後に 2 歩目が走っていない");
+    assert_eq!(
+        count(&calls),
+        2,
+        "the second step did not run after the job completed"
+    );
 }
 
-/// 複製数を指定した複製（#2677）は、名前入力を確定すると連番の名前解決を**汎用経路の記帳を
-/// 通らずに**投入する。それを列へ知らせないと、確定したのに配送の前後で何も起きていない
-/// ように見え、キャンセル扱いで後続のステップが止まる（PR #2693 レビュー P2）。対照として、
-/// 名前入力を閉じたときは従来どおり止まること。
+/// When a duplicate with a specified count (#2677) confirms the name input, it submits the
+/// counter-based name resolution **without going through the bookkeeping of the generic route**.
+/// If the sequence is not told about it, nothing appears to have happened before and after the
+/// dispatch even though the input was confirmed, and the following steps stop as if canceled
+/// (PR #2693 review P2). As a control, closing the name input still stops the sequence as before.
 ///
-/// ステップの起点は 1 歩目（`select-all`）にして、そのステップの中で名前解決の結果の配送を
-/// 製品と同じ関数で起こす（`a_confirmation_cancelled_after_a_job_still_stops_the_sequence` と同じ形）。
+/// The origin of the step is the first step (`select-all`), and within that step the dispatch of
+/// the name-resolution result is triggered with the same function as the product (the same form as
+/// `a_confirmation_cancelled_after_a_job_still_stops_the_sequence`).
 #[test]
 fn a_duplicate_series_confirmed_in_a_step_continues_the_sequence() {
-    for (confirm, desc) in [(true, "複製数 3 で確定"), (false, "名前入力を閉じた")] {
+    for (confirm, desc) in [(true, "count 3 confirmed"), (false, "name input closed")] {
         let (mut setup, dialogs) = setup_with_dialogs();
         let (notifier, _rx) = setup.attach_job_manager_capturing();
         let calls = seed(&mut setup);
@@ -447,7 +476,7 @@ fn a_duplicate_series_confirmed_in_a_step_continues_the_sequence() {
         };
         start(&mut setup, &["select-all", "select-all"]);
         advance(&mut setup);
-        assert_eq!(count(&calls), 1, "{desc}: 1 歩目が走っていない");
+        assert_eq!(count(&calls), 1, "{desc}: the first step did not run");
 
         dialogs.push_input_result(confirm.then(|| "a~1.txt".to_string()));
         dialogs
@@ -476,7 +505,7 @@ fn a_duplicate_series_confirmed_in_a_step_continues_the_sequence() {
         assert_eq!(
             dialogs.input_calls.lock().unwrap().len(),
             1,
-            "{desc}: 名前入力が開いていない"
+            "{desc}: the name input did not open"
         );
 
         if confirm {
@@ -487,20 +516,24 @@ fn a_duplicate_series_confirmed_in_a_step_continues_the_sequence() {
             assert_eq!(
                 count(&calls),
                 2,
-                "{desc}: 確定して連番の解決を起こしたのに止まった"
+                "{desc}: stopped although the confirmation started the counter resolution"
             );
         } else {
             advance(&mut setup);
             assert!(
                 setup.state.ui.command_sequence.is_none(),
-                "{desc}: 列が残った"
+                "{desc}: the sequence remained"
             );
-            assert_eq!(count(&calls), 1, "{desc}: 閉じたのに次のステップが走った");
+            assert_eq!(
+                count(&calls),
+                1,
+                "{desc}: the next step ran although the input was closed"
+            );
         }
     }
 }
 
-/// `steps` を持つ登録は、ユーザーコマンドの入口（`run_entry`）から列として始まる。
+/// An entry with `steps` starts as a sequence from the user-command entry point (`run_entry`).
 #[test]
 fn run_entry_starts_a_sequence_for_a_steps_entry() {
     let (mut setup, _) = setup_with_dialogs();

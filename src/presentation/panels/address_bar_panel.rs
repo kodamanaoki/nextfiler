@@ -1,14 +1,14 @@
-//! アドレスバー（＋ドライブバー）の URL 追従を担う [`Panel`] 実装。
+//! The [`Panel`] implementation in charge of making the address bar (+ drive bar) follow the URL.
 //!
-//! Dolphin 同様、アドレスバーはサイドバーのドックウィジェットではないが、Issue #483 の課題
-//! では「アクティブ URL の追従」を独自実装している要素として挙げられているため、共通の
-//! [`Panel`] 抽象へ載せる。
+//! As in Dolphin, the address bar is not a dock widget of the side-pane Panel area, but Issue #483
+//! lists it as an element that implements the "following of the active URL" on its own, so it is
+//! put on the common [`Panel`] abstraction.
 
 use super::{Panel, PanelContext};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::StatusUiController;
 
-/// アドレスバー文字列とドライブバー選択をアクティブ URL に追従させる Panel。
+/// A Panel that makes the address bar string and the drive bar selection follow the active URL.
 #[derive(Default)]
 pub struct AddressBarPanel {
     url: Option<VirtualPath>,
@@ -30,8 +30,9 @@ impl Panel for AddressBarPanel {
     }
 
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool {
-        // URL が実際に変わったときだけ呼ばれる（Push/Back/Forward）。アドレスバー入力中の
-        // フォーカスでも表示名・ドライブバーを確実に同期するため force=true で更新する (#531)。
+        // Called only when the URL actually changes (Push/Back/Forward). Update with force=true so
+        // that the display name and the drive bar are reliably synced even when the focus is in the
+        // address bar being typed into (#531).
         StatusUiController::refresh_address_drive_bar(ctx.state, true);
         true
     }

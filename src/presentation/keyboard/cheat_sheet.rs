@@ -1,28 +1,32 @@
-//! ショートカット一覧（チートシート）の内容モデル（#906）。
+//! The content model of the shortcut list (cheat sheet) (#906).
 //!
-//! `F1`（[`IDM_HELP_SHORTCUTS`](crate::presentation::components::menu::IDM_HELP_SHORTCUTS)）で開くダイアログ
-//! （[`shortcut_help_dialog`](crate::presentation::dialogs::shortcut_help_dialog)）へ渡す
-//! 「カテゴリ → 行」の並びをここで組み立てる。Win32 に一切触れない純粋なデータ生成なので、
-//! 内容そのものをユニットテストで固定できる。
+//! This builds the "category → row" sequence that is passed to the dialog opened with `F1`
+//! ([`IDM_HELP_SHORTCUTS`](crate::presentation::components::menu::IDM_HELP_SHORTCUTS))
+//! ([`shortcut_help_dialog`](crate::presentation::dialogs::shortcut_help_dialog)). It is pure
+//! data generation that touches Win32 not at all, so the content itself can be pinned by unit
+//! tests.
 //!
-//! ## 出どころを分ける理由
+//! ## Why the sources are separated
 //!
-//! 行の出どころは 3 つある。
+//! The rows come from 3 sources.
 //!
-//! 1. **束縛テーブル**（[`binding::effective`]）— chord → Command ID。キー表記はここから
-//!    機械的に導くので、既定の割当を変えても `config.toml` の `[keybindings]`（#41）で
-//!    再割当しても、一覧は何もせずに追随する。表示名は Command ID から
-//!    [`command_registry`] を引く（#876 の単一レジストリ）。
-//! 2. **[`SPECIAL_KEYS`]**（手書き）— 束縛テーブルに載らないキー。`/` `:` `S` のモード起動、
-//!    `Enter` / `Esc` / `Tab` / `Backspace`、ツリー自身の既定である `↑` `↓` `←` `→`
-//!    （[`GlobalKeyHandler`](super::handlers::global) が固定で処理していた `Shift+Q` は #2585 で撤去）。**どこにも表として
-//!    存在しない**ため、ここが唯一の掲載元になる。
-//! 3. **インクリメンタルサーチの行**（[`isearch_entries`]）— 起動修飾が `[incremental_search]`
-//!    （#1380）で変わるので、手書きせず実効値から組み立てる。
+//! 1. **The binding table** ([`binding::effective`]) — chord → Command ID. The key notation is
+//!    derived from it mechanically, so whether the default binding changes or it is
+//!    re-assigned in `[keybindings]` of `config.toml` (#41), the list follows without any
+//!    work. The display name is looked up in [`command_registry`] from the Command ID (the
+//!    single registry of #876).
+//! 2. **[`SPECIAL_KEYS`]** (hand-written) — keys that are not in the binding table: the mode
+//!    launches `/` `:` `S`, `Enter` / `Esc` / `Tab` / `Backspace`, and `↑` `↓` `←` `→`, which are
+//!    the tree's own defaults (the `Shift+Q` that the
+//!    [`GlobalKeyHandler`](super::handlers::global) used to handle with a fixed action was removed
+//!    in #2585). **They exist as a table nowhere**, so this is the only place that lists them.
+//! 3. **The rows of the incremental search** ([`isearch_entries`]) — the launch modifiers change
+//!    with `[incremental_search]` (#1380), so they are built from the effective values, not
+//!    written by hand.
 //!
-//! 手書き側が古くなる危険はテスト `special_keys_never_shadow_the_binding_table` が塞ぐ。
-//! 掲載した chord が「予約キーでもなく束縛テーブルからも引ける」状態になったら
-//! （＝二重掲載になったら）落ちる。
+//! The danger of the hand-written side going stale is closed by the test
+//! `special_keys_never_shadow_the_binding_table`. It fails when a listed chord comes to be "not a
+//! reserved key and also resolvable from the binding table" (i.e. when it is listed twice).
 //!
 //! [`command_registry`]: crate::presentation::command_registry
 
@@ -34,23 +38,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 
-/// 一覧 1 行。
+/// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutEntry {
-    /// キー表記。複数割当は [`parse::KEY_SEPARATOR`] で連結する。
+    /// The key notation. Multiple bindings are joined with [`parse::KEY_SEPARATOR`].
     pub keys: String,
-    /// 動作の表示名（i18n 解決済み）。
+    /// The display name of the action (already resolved through i18n).
     pub description: String,
-    /// 「どこにフォーカスがあるとき効くか」の注記。フォーカス非依存なら `None`。
+    /// A note on "where the focus must be for it to work". `None` if focus-independent.
     pub note: Option<String>,
 }
 
 impl ShortcutEntry {
-    /// 動作列に出す文字列。注記があれば括弧書きで添える。
+    /// The string to show in the action column. If there is a note, it is added in parentheses.
     ///
-    /// **括弧は組版ごと i18n へ出す。** ここで `（）` を直書きすると英語 UI でも全角括弧が出る
-    /// （約物は言語ごとに違う）。合成そのものを Fluent のメッセージにして、日本語は `（）`、
-    /// 英語は半角括弧 + 前スペースを各ロケールが決める。
+    /// **The parentheses are put out to i18n together with the typesetting.** If `（）` were
+    /// hard-coded here, full-width parentheses would appear in the English UI too (punctuation
+    /// differs per language). The composition itself is made a Fluent message, and each locale
+    /// decides: Japanese uses `（）`, English uses half-width parentheses with a preceding space.
     pub fn description_with_note(&self) -> String {
         match &self.note {
             Some(note) => tr_args(
@@ -65,28 +70,29 @@ impl ShortcutEntry {
     }
 }
 
-/// 見出し 1 つとその配下の行。
+/// One heading and the rows under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutCategory {
     pub category: Category,
-    /// 見出し（i18n 解決済み）。
+    /// The heading (already resolved through i18n).
     pub title: String,
     pub entries: Vec<ShortcutEntry>,
 }
 
-/// 束縛テーブルに載らないキー 1 件（[`SPECIAL_KEYS`] の要素）。
+/// One key that is not in the binding table (an element of [`SPECIAL_KEYS`]).
 struct SpecialKey {
     category: Category,
-    /// キー表記。束縛テーブルを経由しないキーなので、ここが正典になる。
+    /// The key notation. The key does not go through the binding table, so this is canonical.
     keys: &'static str,
-    /// 動作の i18n キー。
+    /// The i18n key of the action.
     label_key: &'static str,
-    /// フォーカス注記の i18n キー（`shortcut-scope-*`）。不要なら `None`。
+    /// The i18n key of the focus note (`shortcut-scope-*`). `None` if not needed.
     note_key: Option<&'static str>,
-    /// この行が表す chord。表示には使わず、2 か所が読む:
+    /// The chords this row stands for. They are not used for display, and 2 places read them:
     ///
-    /// - `special_keys_never_shadow_the_binding_table` — 二重掲載の検出。
-    /// - [`build_with`] — インクリメンタルサーチの起動修飾（#1380）に重なった行を出さない判定。
+    /// - `special_keys_never_shadow_the_binding_table` — detecting a double listing.
+    /// - [`build_with`] — the check that leaves out a row that overlaps a launch modifier of the
+    ///   incremental search (#1380).
     guards: &'static [Chord],
 }
 
@@ -106,8 +112,8 @@ const fn sk(
     }
 }
 
-/// [`SPECIAL_KEYS`] の `guards` を組み立てる補助（`Chord` のコンストラクタは
-/// [`binding`](super::binding) 内の私有関数なので、ここでは構造体リテラルで作る）。
+/// A helper that builds the `guards` of [`SPECIAL_KEYS`] (the constructors of `Chord` are private
+/// functions inside [`binding`](super::binding), so a struct literal is used here).
 const fn g(key: u16, ctrl: bool, shift: bool) -> Chord {
     Chord {
         key,
@@ -117,27 +123,27 @@ const fn g(key: u16, ctrl: bool, shift: bool) -> Chord {
     }
 }
 
-/// ツリーにフォーカスがあるときだけの注記。
+/// A note only for when the tree has focus.
 const NOTE_TREE: Option<&str> = Some("shortcut-scope-tree");
-/// アドレスバー（Omnibar）で入力しているときだけの注記。
+/// A note only for when typing in the address bar (Omnibar).
 const NOTE_ADDRESS_BAR: Option<&str> = Some("shortcut-scope-address-bar");
-/// 一覧をグループ表示している（#880）ときだけの注記。
+/// A note only for when the list is shown grouped (#880).
 const NOTE_LIST_GROUP: Option<&str> = Some("shortcut-scope-list-group");
-/// プレビューペイン（本文）にフォーカスがあるときだけの注記（#1362）。
+/// A note only for when the preview pane (body) has focus (#1362).
 const NOTE_PREVIEW: Option<&str> = Some("shortcut-scope-preview");
-/// プレビューの検索バーで入力しているときだけの注記（#1362）。
+/// A note only for when typing in the find bar of the preview (#1362).
 const NOTE_PREVIEW_FIND: Option<&str> = Some("shortcut-scope-preview-find");
-/// プレビューが画像を映しているときだけの注記（#1488）。
+/// A note only for when the preview shows an image (#1488).
 const NOTE_PREVIEW_IMAGE: Option<&str> = Some("shortcut-scope-preview-image");
 
-/// 束縛テーブルに載らないキーの正典（#906）。
+/// The canonical source of the keys that are not in the binding table (#906).
 ///
-/// 出典は `docs/dev/specs/operations/keyboard.md` と [`binding`](super::binding) 冒頭の
-/// 「テーブルに載せないキー（特殊段）」。ここへ足すときは、その chord が
-/// [`parse::is_reserved`] か未束縛のどちらかであること（＝束縛テーブル側と二重にならないこと）を
-/// 確かめる。テストが機械的に見張る。
+/// The sources are `docs/dev/specs/operations/keyboard.md` and "keys not put in the table
+/// (special tier)" at the head of [`binding`](super::binding). When adding one here, make sure
+/// that its chord is either [`parse::is_reserved`] or unbound (i.e. that it does not double up
+/// with the binding table side). A test watches for it mechanically.
 const SPECIAL_KEYS: &[SpecialKey] = &[
-    // ---- ナビゲーション ----
+    // ---- Navigation ----
     sk(
         Category::Navigation,
         "Enter",
@@ -157,8 +163,8 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         "Tab / Shift+Tab",
         "shortcut-special-cycle-focus",
         None,
-        // `Tab` は修飾に依らず予約（`parse::is_reserved`）。`Shift+Tab` は逆回り（#1532）なので、
-        // 一覧にも衝突検出にも両方を載せる。
+        // `Tab` is reserved regardless of modifiers (`parse::is_reserved`). `Shift+Tab` goes the
+        // other way around (#1532), so both are put in the list and in the collision detection.
         &[g(VK_TAB.0, false, false), g(VK_TAB.0, false, true)],
     ),
     sk(
@@ -182,9 +188,10 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         NOTE_TREE,
         &[g(VK_LEFT.0, false, false)],
     ),
-    // ---- 表示 ----
-    // グループ見出しの折りたたみ/展開（#1292）。ツリーの ←/→ と同じ chord だが、効くフォーカスが
-    // 違う（あちらはツリー、こちらはグループ表示中の一覧）ので別の行として出す。
+    // ---- View ----
+    // Collapsing / expanding a group heading (#1292). It is the same chord as ←/→ of the tree, but
+    // the focus where it works differs (that one is the tree, this one is the list while shown
+    // grouped), so it is put out as a separate row.
     sk(
         Category::View,
         "←",
@@ -199,8 +206,9 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         NOTE_LIST_GROUP,
         &[g(VK_RIGHT.0, false, false)],
     ),
-    // プレビュー本文内検索（#1362）。`/` と `Enter` は上の行と同じ chord だが、効くフォーカスが
-    // 違う（あちらは一覧、こちらはプレビュー）ので別の行として出す——グループ表示の ←/→ と同じ扱い。
+    // In-body search of the preview (#1362). `/` and `Enter` are the same chords as the rows
+    // above, but the focus where they work differs (those are the list, these are the preview), so
+    // they are put out as separate rows — handled the same as ←/→ of the grouped display.
     sk(
         Category::View,
         "/",
@@ -215,9 +223,10 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         NOTE_PREVIEW_FIND,
         &[g(VK_RETURN.0, false, false), g(VK_RETURN.0, false, true)],
     ),
-    // 画像の回転（#1488）。`[` / `]` は `parse::key_to_vk` が chord として受けない記号なので、
-    // `[keybindings]` へ書くことができない＝束縛テーブルと恒久に衝突しない。だからここへ
-    // 載せても、利用者が割り当てられるキーは 1 つも減らない。
+    // Rotating an image (#1488). `[` / `]` are symbols that `parse::key_to_vk` does not accept as
+    // a chord, so they cannot be written in `[keybindings]` = they never collide with the binding
+    // table permanently. So even if they are listed here, not a single key the user can assign is
+    // lost.
     sk(
         Category::View,
         "[ / ]",
@@ -225,7 +234,7 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         NOTE_PREVIEW_IMAGE,
         &[g(VK_OEM_4.0, false, false), g(VK_OEM_6.0, false, false)],
     ),
-    // ---- その他（入力モード・ヘルプ）----
+    // ---- Other (input modes, help) ----
     sk(
         Category::Misc,
         "/",
@@ -233,8 +242,8 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         None,
         &[g(KEY_SLASH, false, false)],
     ),
-    // 即時フィルターの照合語の保持（#1347）。入力中の Shift+Enter で今の照合語を保持へ移す
-    // （入力を空にして押すと解除）。
+    // Holding the matching word of the instant filter (#1347). Shift+Enter while typing moves the
+    // current matching word into the held filter (pressing it with the input empty clears it).
     sk(
         Category::Misc,
         "Shift+Enter",
@@ -256,8 +265,9 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         None,
         &[g(KEY_COLON, false, false)],
     ),
-    // インクリメンタルサーチの 2 行はここに置かない。起動修飾が設定で変わる（#1380）ので、
-    // 表記を [`isearch_entries`] が実効値から組み立て、この直後（`:` の行の後）へ差し込む。
+    // The 2 rows of the incremental search are not placed here. The launch modifiers change with
+    // the settings (#1380), so [`isearch_entries`] builds the notation from the effective values
+    // and inserts it right after this point (after the `:` row).
     sk(
         Category::Misc,
         "Escape",
@@ -274,16 +284,18 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
     ),
 ];
 
-/// インクリメンタルサーチの行を差し込む位置（この i18n キーの行の直後）。
+/// The position where the rows of the incremental search are inserted (right after the row of
+/// this i18n key).
 const ISEARCH_ROWS_AFTER: &str = "shortcut-special-palette";
 
-/// 一覧の全内容を組み立てる。空になったカテゴリは落とす（設定で全解除された場合）。
+/// Builds the whole content of the list. A category that became empty is dropped (when all of
+/// it was cleared in the settings).
 pub fn build() -> Vec<ShortcutCategory> {
     build_with(binding::isearch_keys())
 }
 
-/// [`build`] の本体。インクリメンタルサーチの起動修飾を引数で受け取る（#1380。グローバルは
-/// テストから差し替えられない）。
+/// The body of [`build`]. It takes the launch modifiers of the incremental search as an argument
+/// (#1380. The global cannot be swapped from a test).
 fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
     Category::ALL
         .iter()
@@ -294,8 +306,9 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
                 .flat_map(bound_entries)
                 .collect();
             for s in SPECIAL_KEYS.iter().filter(|s| s.category == category) {
-                // 起動修飾がこのキーに重なる設定（`guards` に挙げた chord が起動キーになる設定）では、
-                // そのキーを押すとサーチが始まるので行を出さない。
+                // With a setting where a launch modifier overlaps this key (a chord listed in
+                // `guards` becomes a launch key), pressing that key starts the search, so the row
+                // is not put out.
                 if s.guards
                     .iter()
                     .any(|&chord| keys.direction(chord).is_some())
@@ -323,8 +336,8 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
         .collect()
 }
 
-/// インクリメンタルサーチの行（#1380）。起動修飾の実効値から `Alt+A 〜 Alt+Z` のように組み、
-/// 割り当てなしの方向は行ごと出さない。
+/// The rows of the incremental search (#1380). Built from the effective values of the launch
+/// modifiers as in `Alt+A 〜 Alt+Z`, and a direction with no binding is left out with its row.
 fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
     let range = |m: Modifiers| {
         let at = |key| {
@@ -350,8 +363,9 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
         })
     })
     .collect();
-    // 検索中だけ効く操作（#2293）。束縛表の外（`keyboard/search.rs` のモーダル層）で固定なので
-    // 表記も固定。どちらの方向も割り当てなしならサーチ自体が始まらないので出さない。
+    // Operations that work only during a search (#2293). They are fixed outside the binding table
+    // (the modal layer of `keyboard/search.rs`), so the notation is fixed too. If neither
+    // direction has a binding, the search itself never starts, so they are not put out.
     if !entries.is_empty() {
         entries.extend(
             ISEARCH_OPS_ROWS
@@ -366,7 +380,8 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
     entries
 }
 
-/// インクリメンタルサーチ中だけ効く操作の行（#2293）。`(表記, i18n キー)`。
+/// The rows of the operations that work only during an incremental search (#2293).
+/// `(notation, i18n key)`.
 const ISEARCH_OPS_ROWS: &[(&str, &str)] = &[
     ("↑ / ↓", "shortcut-special-isearch-move"),
     ("Ctrl+Space", "shortcut-special-isearch-mark-all"),
@@ -374,26 +389,29 @@ const ISEARCH_OPS_ROWS: &[(&str, &str)] = &[
     ("Shift+Space", "shortcut-special-isearch-marked-only"),
 ];
 
-/// インクリメンタルサーチ中だけの注記（#2293）。
+/// The note only for during an incremental search (#2293).
 const NOTE_ISEARCH: &str = "shortcut-scope-isearch";
 
-/// `[keybindings]` がユーザー定義コマンドを名指しした束縛の行（#1344）。
+/// The rows of the bindings where `[keybindings]` names a user-defined command (#1344).
 ///
-/// これを出さないと、`K` を `win-merge` へ割り当てた利用者の一覧から `K` の行が**丸ごと
-/// 消える**（既定の「新しいフォルダー」は解除済み、名指し先は
-/// [`command_registry`] に無い専用 id 帯）。実際には効くキーが「割り当て無し」に見えるので、
-/// 一覧としては嘘になる。内蔵コマンドの側は [`bound_entries`] が拾うのでここでは扱わない。
+/// Without these, for a user who assigned `K` to `win-merge`, the `K` row would **disappear
+/// entirely** from the list (the default "New Folder" is cleared, and the named target is in a
+/// dedicated id band that is not in [`command_registry`]). A key that actually works would look
+/// like "no binding", so the list would be lying. The built-in commands side is picked up by
+/// [`bound_entries`], so it is not handled here.
 ///
-/// 出す文言はエイリアスそのものにする。表示名（「差分を取る」）は設定を読まないと分からず、
-/// 一覧の生成は Win32 にも I/O にも触れない純粋関数に保ちたいため。エイリアスはパレットの
-/// 行にも併記される名前なので、それだけで登録は特定できる。
+/// The text put out is the alias itself. The display name ("Take diff") cannot be known without
+/// reading the settings, and the generation of the list is to be kept a pure function that
+/// touches neither Win32 nor I/O. The alias is a name that is also shown alongside the row in the
+/// palette, so it alone identifies the registration.
 fn user_command_entries() -> Vec<ShortcutEntry> {
     let mut rows: Vec<(String, Vec<String>)> = Vec::new();
     for b in binding::effective().iter() {
         let Some(alias) = binding::user_command_alias(b.command) else {
             continue;
         };
-        // 同じエイリアスへ複数の chord を割り当てられる（slot は 1 つ）。1 行にまとめる。
+        // Multiple chords can be assigned to the same alias (there is one slot). Put them in one
+        // row.
         match rows.iter_mut().find(|(a, _)| *a == alias) {
             Some((_, keys)) => keys.push(parse::display_sequence(b.chord, b.then)),
             None => rows.push((alias, vec![parse::display_sequence(b.chord, b.then)])),
@@ -408,22 +426,24 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
         .collect()
 }
 
-/// 束縛テーブル由来の行。キーが 1 つも割り当たっていなければ空。
+/// The rows that come from the binding table. Empty if no key is assigned at all.
 ///
-/// **既定キーを持たないコマンドはここで落ちる**——`copy-path` や `toggle-hidden` のように
-/// メニュー / パレット専用のコマンドは、利用者が `[keybindings]` で割り当てた時点から
-/// 一覧へ現れる（#1530）。`config.toml` で `""` を割り当てて無効化した場合も同じ。
+/// **A command with no default key drops out here** — a menu / palette-only command such as
+/// `copy-path` or `toggle-hidden` appears in the list from the moment the user assigns it in
+/// `[keybindings]` (#1530). The same holds when it was disabled by assigning `""` in
+/// `config.toml`.
 ///
-/// コマンドを指す束縛は**すべて**出す。`[keybindings.list]` / `[keybindings.tree]`（#1351）では
-/// `Any` のコマンドが片方の文脈専用の束縛を持ちうるので、コマンドの scope ではなく**束縛側の
-/// scope** で行を分け、注記もそこから出す（束縛の scope が同じものは 1 行にまとめる）。
-/// 二段ストローク（`X K`）は 2 打を空白で連結した表記で出る。
+/// **All** bindings that point at a command are put out. In `[keybindings.list]` /
+/// `[keybindings.tree]` (#1351), an `Any` command can have a binding specific to one context, so
+/// the rows are split by the **scope of the binding**, not by the command's scope, and the note
+/// is put out from there too (bindings with the same scope are put in one row). A two-stroke
+/// sequence (`X K`) is put out in a notation that joins the 2 strokes with a space.
 fn bound_entries(command: &command_registry::Command) -> Vec<ShortcutEntry> {
     bound_entries_in(&binding::effective(), command)
 }
 
-/// [`bound_entries`] の本体。引く束縛表を明示的に受け取る（テストがグローバルの実効表を
-/// 触らずに、割り当て後の一覧を確かめられるようにするため）。
+/// The body of [`bound_entries`]. It takes the binding table to look up explicitly (so that a
+/// test can check the list after a binding without touching the global effective table).
 fn bound_entries_in(
     table: &[binding::Binding],
     command: &command_registry::Command,
@@ -445,7 +465,7 @@ fn bound_entries_in(
         .collect()
 }
 
-/// フォーカス文脈の注記。`Any` は「どこでも効く」ので付けない。
+/// The note of the focus context. `Any` "works anywhere", so none is attached.
 fn scope_note(scope: Scope) -> Option<String> {
     match scope {
         Scope::Any => None,
@@ -462,12 +482,13 @@ mod tests {
     use crate::presentation::keyboard::binding::merge;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F1};
 
-    /// コマンド 1 つの行（単一 scope の束縛なら高々 1 行）。既定表の検査用。
+    /// The row of one command (at most 1 row for a single-scope binding). For checking the default
+    /// table.
     fn bound_entry(command: &command_registry::Command) -> Option<ShortcutEntry> {
         bound_entries(command).into_iter().next()
     }
 
-    /// 実効表を config から作る（グローバルの実効表を触らない）。
+    /// Builds the effective table from a config (without touching the global effective table).
     fn effective_table(flat: &[(&str, &str)], tree: &[(&str, &str)]) -> Vec<binding::Binding> {
         use crate::domain::config::{AppConfig, KeybindingEntry};
         let mut map: std::collections::BTreeMap<String, KeybindingEntry> = flat
@@ -491,20 +512,23 @@ mod tests {
         .table
     }
 
-    /// 二段ストロークは 2 打を空白で連結した表記で出る。`bound_entries_in` が `then` を
-    /// 落とすと `X` だけが出て、実際には効かない単打に見える。
+    /// A two-stroke sequence is put out in a notation that joins the 2 strokes with a space. If
+    /// `bound_entries_in` dropped `then`, only `X` would be put out, and it would look like a
+    /// single stroke that does not actually work.
     #[test]
     fn sequence_binding_is_listed_as_two_strokes() {
         let table = effective_table(&[("X K", "new-folder")], &[]);
         let cmd = binding::command_for_name("new-folder").expect("new-folder");
         let entries = bound_entries_in(&table, cmd);
         assert_eq!(entries.len(), 1);
-        // 既定の単打 K も同じコマンド。二段と並んで同じ行に出る。
+        // The default single stroke K is the same command too. It appears in the same row,
+        // alongside the two-stroke sequence.
         assert_eq!(entries[0].keys, "K / X K");
     }
 
-    /// `[keybindings.tree]` で `Any` のコマンドをツリー専用に割り当てると、束縛側の scope で
-    /// 注記が付く（コマンド側の scope は `Any` なので注記が消える、という退行を防ぐ）。
+    /// When an `Any` command is assigned to the tree only in `[keybindings.tree]`, the note is
+    /// attached by the scope of the binding (this prevents the regression where the note
+    /// disappears because the command's scope is `Any`).
     #[test]
     fn scoped_user_binding_appears_with_its_note() {
         let table = effective_table(&[], &[("F", "refresh")]);
@@ -512,12 +536,12 @@ mod tests {
         let tree_row = bound_entries_in(&table, cmd)
             .into_iter()
             .find(|e| e.keys.split(parse::KEY_SEPARATOR).any(|k| k == "F"))
-            .expect("F の行が出る");
+            .expect("the F row appears");
         assert_eq!(tree_row.note, scope_note(Scope::Tree));
         assert!(tree_row.note.is_some());
     }
 
-    /// 一覧が参照する i18n キーの全列挙（翻訳漏れ検査用）。
+    /// Enumerates all the i18n keys the list references (for checking missed translations).
     fn all_message_keys() -> Vec<&'static str> {
         let mut keys: Vec<&'static str> = Category::ALL.iter().map(|c| c.title_key()).collect();
         keys.extend([
@@ -525,7 +549,8 @@ mod tests {
             "shortcut-scope-list",
             "shortcut-scope-tree",
             "shortcut-scope-address-bar",
-            // インクリメンタルサーチの行（#1380）は SPECIAL_KEYS に載らないので別に挙げる。
+            // The rows of the incremental search (#1380) are not in SPECIAL_KEYS, so list them
+            // separately.
             "shortcut-special-incremental-search",
             "shortcut-special-incremental-search-back",
             NOTE_ISEARCH,
@@ -545,29 +570,32 @@ mod tests {
         keys
     }
 
-    /// 一覧に出しうる全コマンドが表示名の i18n キーを持つ（#906 / #1530）。
+    /// Every command that can appear in the list has an i18n key for its display name (#906 /
+    /// #1530).
     ///
-    /// 形式が崩れていると [`bound_entries`] が `tr()` に未定義キーを渡し、実機では
-    /// `No localization for id: "…"` が行に出る。#906 着手時点ではレジストリ未登録が 15 件
-    /// あった。**割当可能なコマンドがレジストリ全件になった（#1530）ので、走査先も
-    /// カタログからレジストリへ広げる**——非掲載だった 49 件も割り当てられた瞬間に一覧へ出る。
+    /// If the format is broken, [`bound_entries`] passes an undefined key to `tr()`, and on a real
+    /// machine `No localization for id: "…"` appears in the row. At the start of #906 there were 15
+    /// commands not registered in the registry. **Now that every command in the registry can be
+    /// assigned (#1530), the scan target is also widened from the catalog to the registry** — the
+    /// 49 that were not listed also appear in the list the moment they are assigned.
     #[test]
     fn every_command_has_a_display_name() {
         for c in command_registry::COMMANDS {
             assert!(
                 c.name_key.starts_with("cmd-") || c.name_key.starts_with("menu-"),
-                "'{}' の name_key '{}' が表示名キーの形式でない",
+                "'{}' has name_key '{}', which is not in the format of a display name key",
                 c.name,
                 c.name_key
             );
         }
     }
 
-    /// 既定の束縛はすべて一覧のどこかに出る（#906）。
+    /// Every default binding appears somewhere in the list (#906).
     ///
-    /// カテゴリ振り分けの取りこぼし（`Category::ALL` への載せ忘れなど）で、束縛はあるのに
-    /// 一覧から消えるのを防ぐ。i18n 未初期化の単体テストでは説明文がキーそのものになるため、
-    /// 突き合わせはキー表記だけで行う。
+    /// This prevents a binding from disappearing from the list although it exists, through a
+    /// miss in the category dispatch (such as forgetting to put it in `Category::ALL`). In a unit
+    /// test where i18n is not initialized the description becomes the key itself, so the matching
+    /// is done on the key notation only.
     #[test]
     fn every_default_binding_appears_in_the_sheet() {
         let sheet = build();
@@ -580,16 +608,16 @@ mod tests {
             let keys = parse::display_chord(bnd.chord);
             assert!(
                 shown.contains(&keys.as_str()),
-                "既定束縛 {keys} が一覧に出ていない"
+                "the default binding {keys} does not appear in the list"
             );
         }
     }
 
-    /// 手書きの [`SPECIAL_KEYS`] が束縛テーブルと二重掲載にならない（#906）。
+    /// The hand-written [`SPECIAL_KEYS`] never double up with the binding table (#906).
     ///
-    /// 掲載してよいのは「予約キー（束縛テーブルへ到達しない）」か「未束縛」のどちらかだけ。
-    /// 将来どれかを実束縛へ格上げしたとき（`F5` が #1044 でそうなったように）、ここが落ちて
-    /// 手書き側の削除を促す。
+    /// What may be listed is only either a "reserved key (never reaches the binding table)" or an
+    /// "unbound" one. When one of them is promoted to a real binding in the future (as `F5` was
+    /// in #1044), this fails and prompts the removal of the hand-written side.
     #[test]
     fn special_keys_never_shadow_the_binding_table() {
         for s in SPECIAL_KEYS {
@@ -600,17 +628,21 @@ mod tests {
                     .all(|&scope| binding::command_for(chord, scope).is_none());
                 assert!(
                     reserved || unbound,
-                    "特殊キー '{}' の {chord:?} は束縛テーブルからも引ける（二重掲載）",
+                    "{chord:?} of special key '{}' can also be looked up from the binding table \
+                     (double listing)",
                     s.keys
                 );
             }
         }
     }
 
-    /// インクリメンタルサーチの行は起動修飾の実効値に追随する（#1380）。
+    /// The rows of the incremental search follow the effective values of the launch modifiers
+    /// (#1380).
     ///
-    /// 既定（#2585 から正方向 `Shift`）、`Alt` / `Alt+Shift` ではその表記、割り当てなしの方向は
-    /// 行ごと消える。かつての `Shift+Q`（クラウド管理）の行は #2585 で撤去したので、どの設定でも出ない。
+    /// With the default (the forward direction is `Shift` since #2585) and with `Alt` /
+    /// `Alt+Shift`, that notation appears, and a direction with no binding disappears with its
+    /// row. The former `Shift+Q` (Cloud Management) row was removed in #2585, so it appears under
+    /// no setting.
     #[test]
     fn isearch_rows_follow_settings() {
         crate::tests::i18n::init_i18n();
@@ -639,9 +671,10 @@ mod tests {
                 .iter()
                 .flat_map(|c| c.entries.iter())
                 .all(|e| e.keys != "Shift+Q"),
-            "Shift+Q（クラウド管理）の行は #2585 で撤去した"
+            "the Shift+Q (Cloud Management) row was removed in #2585"
         );
-        // 検索中だけの操作（#2293）。`keyboard/search.rs` の `search_ops_action` と同じ chord。
+        // Operations only during a search (#2293). The same chords as `search_ops_action` in
+        // `keyboard/search.rs`.
         assert_eq!(keys_of(&sheet, MARK_ALL), ["Ctrl+Space"]);
         assert_eq!(keys_of(&sheet, MATCH_MODE), ["Tab"]);
         assert_eq!(keys_of(&sheet, MARKED_ONLY), ["Shift+Space"]);
@@ -662,10 +695,11 @@ mod tests {
         assert!(keys_of(&sheet, BACK).is_empty());
         assert!(
             keys_of(&sheet, MARK_ALL).is_empty(),
-            "サーチが始まらない設定では検索中の操作の行も出さない（#2293）"
+            "with a setting where the search never starts, the rows of the operations during a \
+             search are not put out either (#2293)"
         );
 
-        // `forward = "Ctrl"` を明示した利用者（#2585 より前の既定）。
+        // A user who explicitly set `forward = "Ctrl"` (the default before #2585).
         let sheet = build_with(IncrementalSearchKeys {
             forward: m(true, false, false),
             backward: None,
@@ -674,23 +708,24 @@ mod tests {
         assert!(keys_of(&sheet, BACK).is_empty());
     }
 
-    /// [`SPECIAL_KEYS`] のカテゴリはすべて [`Category::ALL`] に載っている（＝行が消えない）。
+    /// Every category of [`SPECIAL_KEYS`] is in [`Category::ALL`] (= no row disappears).
     #[test]
     fn special_key_categories_are_all_listed() {
         for s in SPECIAL_KEYS {
             assert!(
                 Category::ALL.contains(&s.category),
-                "特殊キー '{}' のカテゴリ {:?} が Category::ALL に無い",
+                "special key '{}' has category {:?}, which is not in Category::ALL",
                 s.keys,
                 s.category
             );
         }
     }
 
-    /// 一覧が使う i18n キーが日本語・英語の両方に存在する（#906 の受け入れ条件「日英両対応」）。
+    /// The i18n keys the list uses exist in both Japanese and English (the acceptance condition of
+    /// #906, "both Japanese and English supported").
     ///
-    /// `include_str!` はこのソースからの相対パスでコンパイル時に解決される。片方だけ翻訳を
-    /// 足した状態でマージされるのを防ぐ。
+    /// `include_str!` is resolved at compile time relative to this source. This prevents a merge
+    /// with the translation added to only one of them.
     #[test]
     fn every_message_key_is_translated_in_both_locales() {
         let ja = include_str!("../../../assets/i18n/ja/nextfiler.ftl");
@@ -701,14 +736,15 @@ mod tests {
                     src.lines().any(|l| l
                         .strip_prefix(key)
                         .is_some_and(|rest| rest.starts_with(" ="))),
-                    "i18n キー '{key}' が {lang} に無い"
+                    "i18n key '{key}' is missing from {lang}"
                 );
             }
         }
     }
 
-    /// 矢印は記号で表示する（ツールチップの表記も同じ関数を通る）。
-    /// それ以外は `format_chord` の正規形そのままで、往復性を壊していないことも押さえる。
+    /// Arrows are displayed as symbols (the notation of tooltips goes through the same function).
+    /// Everything else is exactly the canonical form of `format_chord`, and this also checks that
+    /// the round trip is not broken.
     #[test]
     fn arrows_are_displayed_as_symbols() {
         let alt = |key| Chord {
@@ -730,42 +766,46 @@ mod tests {
         );
     }
 
-    /// 複数キーを持つコマンドは 1 行にまとめる（削除 = `D / Delete`）。
+    /// A command with several keys is put in one row (delete = `D / Delete`).
     #[test]
     fn multiple_chords_share_one_row() {
-        let delete = binding::command_for_name("delete").expect("delete はレジストリにある");
-        let entry = bound_entry(delete).expect("既定キーがある");
+        let delete = binding::command_for_name("delete").expect("delete is in the registry");
+        let entry = bound_entry(delete).expect("it has a default key");
         assert_eq!(entry.keys, "D / Delete");
-        assert_eq!(entry.note, None, "フォーカス非依存に注記は付けない");
+        assert_eq!(
+            entry.note, None,
+            "no note is attached to a focus-independent one"
+        );
     }
 
-    /// フォーカス依存のコマンドには注記が付く。`I` はリスト版とツリー版が別行で並ぶ。
+    /// A focus-dependent command carries a note. `I` has the list version and the tree version
+    /// side by side in separate rows.
     #[test]
     fn focus_scoped_commands_carry_a_note() {
         let by_name = |name: &str| {
             binding::command_for_name(name)
                 .and_then(bound_entry)
-                .unwrap_or_else(|| panic!("'{name}' の行が作れない"))
+                .unwrap_or_else(|| panic!("a row for '{name}' cannot be built"))
         };
         let list = by_name("information");
         let tree = by_name("folder-information");
         assert_eq!(list.keys, "I");
         assert_eq!(tree.keys, "I");
-        assert!(list.note.is_some(), "リスト専用には注記が要る");
-        assert!(tree.note.is_some(), "ツリー専用には注記が要る");
-        assert_ne!(list.note, tree.note, "注記でどちらの文脈かが分かる");
+        assert!(list.note.is_some(), "a list-only command needs a note");
+        assert!(tree.note.is_some(), "a tree-only command needs a note");
+        assert_ne!(list.note, tree.note, "the note tells which context it is");
     }
 
-    /// `F1`（本 Issue の入口）自身が「その他」カテゴリに出る。
+    /// `F1` (the entry point of this Issue) itself appears in the "Other" category.
     #[test]
     fn the_help_key_itself_is_listed() {
         let misc = build()
             .into_iter()
             .find(|c| c.category == Category::Misc)
-            .expect("その他カテゴリがある");
+            .expect("the Other category exists");
         assert!(
             misc.entries.iter().any(|e| e.keys == "F1"),
-            "F1 自身が一覧に出ていない"
+            "F1 itself does not appear in the list"
         );
         assert_eq!(
             binding::command_for(g(VK_F1.0, false, false), Scope::List),
@@ -773,11 +813,16 @@ mod tests {
         );
     }
 
-    /// 空のカテゴリは見出しごと落とす（設定で全部解除されたとき見出しだけが残らない）。
+    /// An empty category is dropped together with its heading (so that when everything was cleared
+    /// in the settings, the heading alone does not remain).
     #[test]
     fn built_categories_are_never_empty() {
         for c in build() {
-            assert!(!c.entries.is_empty(), "見出し '{}' の中身が空", c.title);
+            assert!(
+                !c.entries.is_empty(),
+                "the heading '{}' has no content",
+                c.title
+            );
         }
     }
 }

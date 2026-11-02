@@ -13,7 +13,7 @@ pub struct ControlEventHandler;
 
 impl ControlEventHandler {
     pub fn handle(window: HWND, state: &mut WindowState, id: u32, code: u32) -> Option<LRESULT> {
-        // AddressBar ID (1), DriveBar ID (2) - constants::id に合わせる
+        // AddressBar ID (1), DriveBar ID (2) - match constants::id
         const ID_ADDRESSBAR: u32 = 1;
         const ID_DRIVEBAR: u32 = 2;
 
@@ -28,47 +28,51 @@ impl ControlEventHandler {
                 if state.ui.search_state.is_searching {
                     SearchController::end_search(state, window);
                 }
-                // ドライブバーでの選択はドライブへの入場（#1350）。記憶の照会・退避印の付与は
-                // `navigate_to_drive` に一本化する。
+                // Selecting in the drive bar is entering the drive (#1350). The lookup of the
+                // remembered location and the placing of the set-aside mark are unified into
+                // `navigate_to_drive`.
                 NavigationController::navigate_to_drive(state, window, active_idx, vpath);
             }
             return Some(LRESULT(0));
         }
 
         if id == ID_ADDRESSBAR {
-            // フィルターモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
+            // While in filter mode (#644), the COMBOBOX means "matching-word input".
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
-            // ツリー絞り込み（#1447）中は COMBOBOX の意味が「ツリーの照合語入力」になる。
+            // While in tree filter (#1447), the COMBOBOX means "matching-word input for the tree".
             let tree_filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::TreeFilter;
-            // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
+            // While in the command palette (#42), the COMBOBOX means "command matching-word input".
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
-            // 検索モード（#649）中は COMBOBOX の意味が「検索語入力」になる。
+            // While in search mode (#649), the COMBOBOX means "search word input".
             let search_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Search;
-            // タブ一覧（#1392）中は COMBOBOX の意味が「タブの照合語入力」になる。
+            // While in the tab list (#1392), the COMBOBOX means "matching-word input for tabs".
             let tabs_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs;
-            // 場所へ移動（#1425）中は COMBOBOX の意味が「場所の照合語入力」になる。
+            // While in Go to place (#1425), the COMBOBOX means "matching-word input for places".
             let go_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Go;
 
-            // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
+            // Command mode: the input filters the command candidates, and a list confirmation
+            // (click / Enter-in-list) executes.
             if command_mode {
                 match code {
                     CBN_EDITCHANGE => {
                         OmnibarController::on_command_query_changed(state);
                         return Some(LRESULT(0));
                     }
-                    // リスト項目の確定（マウスクリック等）。矢印での選択変更（CBN_SELCHANGE）は
-                    // 実行せず素通しし、確定シグナルの CBN_SELENDOK でのみ実行する。
+                    // Confirmation of a list item (mouse click, etc.). A selection change with
+                    // the arrows (CBN_SELCHANGE) is passed through without executing, and only the
+                    // confirmation signal CBN_SELENDOK executes.
                     CBN_SELENDOK => {
                         OmnibarController::execute_selected_command(state, window);
                         return Some(LRESULT(0));
                     }
-                    // 選択変更・フォーカスは飲み込む（下の履歴ナビゲート経路に落とさない）。
+                    // Swallow selection changes and focus (do not let them fall into the history
+                    // navigation route below).
                     CBN_SELCHANGE | CBN_SETFOCUS => return Some(LRESULT(0)),
                     _ => {}
                 }
             }
 
-            // タブ一覧（#1392）: コマンドモードと同じ通知の割り当て。
+            // Tab list (#1392): the same notification mapping as command mode.
             if tabs_mode {
                 match code {
                     CBN_EDITCHANGE => {
@@ -84,7 +88,7 @@ impl ControlEventHandler {
                 }
             }
 
-            // 場所へ移動（#1425）: タブ一覧と同じ通知の割り当て。
+            // Go to place (#1425): the same notification mapping as the tab list.
             if go_mode {
                 match code {
                     CBN_EDITCHANGE => {
@@ -100,9 +104,10 @@ impl ControlEventHandler {
                 }
             }
 
-            // パス編集（#1377）: 入力の変化でサブフォルダー補完の候補を出す。候補を並べている間の
-            // リスト選択は「候補を選んだ」であって履歴への移動ではないので、下の履歴ナビゲート
-            // （`CBN_SELCHANGE`）へ落とさない。クリックでの確定（`CBN_SELENDOK`）は `Tab` と同じ。
+            // Path editing (#1377): a change of the input shows subfolder completion candidates.
+            // While the candidates are listed, a list selection means "a candidate was chosen", not
+            // a move through the history, so it is not let fall into the history navigation below
+            // (`CBN_SELCHANGE`). Confirming by click (`CBN_SELENDOK`) is the same as `Tab`.
             if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
                 match code {
                     CBN_EDITCHANGE => {
@@ -120,21 +125,22 @@ impl ControlEventHandler {
                 }
             }
 
-            // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
-            // 検索モード（#649）の入力は Enter 確定まで何もしない。
+            // A change of the input filters the list being shown (a change of the COMBOBOX's EDIT
+            // part is CBN_EDITCHANGE). The input of search mode (#649) does nothing until Enter
+            // confirms it.
             if filter_mode && code == CBN_EDITCHANGE {
                 OmnibarController::on_query_changed(state);
                 return Some(LRESULT(0));
             }
 
-            // ツリー絞り込み（#1447）: 打鍵のたびにツリーへ照合語を適用する。
+            // Tree filter (#1447): applies the matching word to the tree at every keystroke.
             if tree_filter_mode && code == CBN_EDITCHANGE {
                 OmnibarController::on_tree_query_changed(state);
                 return Some(LRESULT(0));
             }
 
-            // フィルター/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
-            // 意味衝突を避ける）。
+            // While filtering / searching, the history dropdown is suppressed (to avoid a clash of
+            // meaning between the input of the matching / search word and the path history).
             if (filter_mode || tree_filter_mode || search_mode)
                 && code == CBN_DROPDOWN
                 && let Some(ab) = &state.ui.ui_components.address_bar
@@ -147,21 +153,23 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 編集モード（#676）でフォーカスを失ったらパンくずへ戻す。フィルター/コマンド/
-            // 検索は各モードの解除経路（Esc・確定）を持つため、ここでは畳まない。
-            // `on_edit_focus_lost` は mode==Edit 以外では何もしない。
+            // Losing the focus in edit mode (#676) returns to the breadcrumb. Filter / command /
+            // search have their own exit routes per mode (Esc, confirmation), so they are not
+            // folded away here. `on_edit_focus_lost` does nothing unless mode == Edit.
             if code == CBN_KILLFOCUS {
                 OmnibarController::on_edit_focus_lost(state, window);
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートは編集モードのみ（フィルター/コマンド/検索/マーク中は
-            // 対象外）。パンくずモードでは COMBOBOX 自体が隠れているため通知が来ない（#676）。
+            // Navigation by selecting from the history applies only in edit mode (not while in
+            // filter / command / search / mark). In breadcrumb mode the COMBOBOX itself is hidden,
+            // so no notification arrives (#676).
             //
-            // **除外を並べるのではなく、許す姿を書く**（#1487）。モードを足すたびにここへ
-            // `!xxx_mode` を書き足す形だと、書き忘れた新モードのドロップダウンが「選んだら
-            // どこかへ移動する」帯になる——マークモードは、キーでは開けないものの帯には
-            // 履歴が載ったままで、実際にその状態で残っていた。
+            // **Write the form that is allowed, not a list of exclusions** (#1487). If the form
+            // were to add `!xxx_mode` here every time a mode is added, the dropdown of a new mode
+            // where it was forgotten would become an address bar where "choosing moves somewhere" —
+            // mark mode could not open the dropdown with a key, but the address bar still held the
+            // history, and it actually remained in that state.
             if code == CBN_SELCHANGE
                 && matches!(
                     state.ui.ui_components.omnibar_mode,
@@ -174,7 +182,7 @@ impl ControlEventHandler {
                     let active_idx = state.ui.pane_manager.active_pane_index();
                     let vpath = crate::domain::virtual_path::VirtualPath::from_string(&history);
 
-                    // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
+                    // Google Drive: when not signed in, show the sign-in confirmation dialog
                     if matches!(
                         vpath,
                         crate::domain::virtual_path::VirtualPath::GoogleDrive { .. }
@@ -202,7 +210,7 @@ impl ControlEventHandler {
                         return Some(LRESULT(0));
                     }
 
-                    // Box: 未ログイン時はログイン確認ダイアログを表示する
+                    // Box: when not signed in, show the sign-in confirmation dialog
                     if matches!(vpath, crate::domain::virtual_path::VirtualPath::Box { .. })
                         && state.services.cloud_fs.box_storage().is_none()
                         && state.services.auth_services.get(ServiceType::Box).is_some()
@@ -224,7 +232,7 @@ impl ControlEventHandler {
                         return Some(LRESULT(0));
                     }
 
-                    // pCloud: 未ログイン時はログイン確認ダイアログを表示する
+                    // pCloud: when not signed in, show the sign-in confirmation dialog
                     if matches!(
                         vpath,
                         crate::domain::virtual_path::VirtualPath::PCloud { .. }

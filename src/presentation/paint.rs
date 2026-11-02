@@ -1,16 +1,17 @@
-//! GDI の半透明合成ヘルパー。
+//! Translucent compositing helpers for GDI.
 //!
-//! GDI の `FillRect` は不透明塗りしかできないため、半透明で塗りたい箇所は「単色で埋めた
-//! メモリ DC を `AlphaBlend` で乗せる」ことになる。この手順はラバーバンドの矩形（#838）・
-//! 非アクティブペインの減光（#1429）のように複数のビューが同じ形で必要とするので、
-//! ここへ 1 本だけ置く。
+//! GDI's `FillRect` can only do opaque fills, so where a translucent fill is wanted, "a memory DC
+//! filled with a single color is laid on with `AlphaBlend`". Several views need this procedure in
+//! the same form, such as the rubber band rectangle (#838) and the dimming of the inactive pane
+//! (#1429), so only one copy is placed here.
 //!
-//! Mica 延長フレーム上の子ウィンドウは対象外（アルファを書く必要があるため
-//! [`GlassBuffer`](crate::presentation::glass_buffer::GlassBuffer) を使う）。ここが相手に
-//! するのは、不透明なバックバッファへ描いてから `BitBlt` する通常の子ウィンドウだけ。
+//! Child windows on the Mica extended frame are out of scope (they need to write alpha, so they use
+//! [`GlassBuffer`](crate::presentation::glass_buffer::GlassBuffer)). What this deals with is only
+//! ordinary child windows that draw into an opaque back buffer and then `BitBlt`.
 //!
-//! サムネイル `HBITMAP` の拡縮描画（[`blit_bitmap`]）も同じ理由でここに置く。グリッドのセル
-//! （#535）とインフォチップの画像（#1435）が同じ合成規則で描く。
+//! The scaled drawing of a thumbnail `HBITMAP` ([`blit_bitmap`]) is placed here for the same
+//! reason. The grid cells (#535) and the image of the info chip (#1435) draw with the same
+//! compositing rules.
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -19,7 +20,8 @@ use windows::Win32::Graphics::Gdi::{
     HDC, SRCCOPY, STRETCH_HALFTONE, SelectObject, SetStretchBltMode, StretchBlt,
 };
 
-/// 生の `HBITMAP` ハンドル値の画素寸法 `(幅, 高さ)`。取れない・空なら `None`。
+/// The pixel dimensions `(width, height)` of a raw `HBITMAP` handle value. `None` if it cannot be
+/// obtained or is empty.
 pub fn bitmap_size(raw: isize) -> Option<(i32, i32)> {
     bitmap_info(raw).map(|bm| (bm.bmWidth, bm.bmHeight))
 }
@@ -40,9 +42,10 @@ fn bitmap_info(raw: isize) -> Option<BITMAP> {
     Some(bm)
 }
 
-/// 生の `HBITMAP` ハンドル値を `dst` へ全面拡縮して描く。32bpp は事前乗算アルファとして
-/// `AlphaBlend`、それ以外は `StretchBlt`（HALFTONE）。アスペクト比の調整は呼び出し側が `dst` で
-/// 済ませておく。寸法が取れなければ何もせず `false`。
+/// Draws a raw `HBITMAP` handle value into `dst`, scaled to fill it entirely. 32bpp uses
+/// `AlphaBlend` as premultiplied alpha, and everything else uses `StretchBlt` (HALFTONE). The
+/// caller finishes the adjustment of the aspect ratio in `dst`. If the dimensions cannot be
+/// obtained, it does nothing and returns `false`.
 pub fn blit_bitmap(hdc: HDC, raw: isize, dst: RECT) -> bool {
     let Some(bm) = bitmap_info(raw) else {
         return false;
@@ -89,10 +92,11 @@ pub fn blit_bitmap(hdc: HDC, raw: isize, dst: RECT) -> bool {
     true
 }
 
-/// 矩形を `color` で `alpha`（0〜255）合成して塗る。`alpha` が 0 なら何もしない。
+/// Paints a rectangle by compositing `color` with `alpha` (0 to 255). Does nothing if `alpha` is 0.
 ///
-/// 幅・高さが 0 以下の矩形、DC / ビットマップの確保失敗はいずれも何もせず返る（描画は
-/// 諦めても呼び出し側の処理は続けたいため、失敗を伝播させない）。
+/// A rectangle whose width or height is 0 or less, and a failure to allocate the DC / bitmap, both
+/// return without doing anything (the failure is not propagated, because the caller's processing
+/// should continue even if the drawing is given up).
 pub fn fill_translucent(hdc: HDC, rect: RECT, color: COLORREF, alpha: u8) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 || alpha == 0 {

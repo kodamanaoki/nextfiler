@@ -1,12 +1,13 @@
-//! キーボードハンドラー群（#895）のテスト共有ヘルパ。
+//! Shared test helpers for the keyboard handlers (#895).
 //!
-//! 各 [`KeyHandler`](super::KeyHandler) 実装は「キー 1 打を消費したか（戻り値 `bool`）」と
-//! 「メインウィンドウへ何を送ったか（[`KeyboardStateProvider::send_message`]）」の 2 つで
-//! 観測できる。ここには全ハンドラーのテストで共通に要る記録型プロバイダーと `MSG` 組み立てを置き、
-//! 個々のファイルは自分の関心軸（どの chord がどう振り分けられるか）の表だけを持つ。
+//! Each [`KeyHandler`](super::KeyHandler) implementation can be observed through two things:
+//! whether it consumed a keystroke (the `bool` return value) and what it sent to the main window
+//! ([`KeyboardStateProvider::send_message`]). This file holds the recording provider and the `MSG`
+//! construction that the tests of all the handlers need in common, and each individual file keeps
+//! only the table of its own axis of interest (which chord is dispatched how).
 //!
-//! [`key_event_filter`](crate::presentation::key_event_filter) のテストも同じモックを使う
-//! （かつては同型のモックを私有で持っていた）。
+//! The tests of [`key_event_filter`](crate::presentation::key_event_filter) use the same mock
+//! (it used to keep a private mock of the same shape).
 
 #![allow(dead_code)]
 
@@ -19,13 +20,14 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_COMMAND, WM_KEYDOWN};
 
-/// テスト用の非 NULL な擬似 HWND。`id` が異なれば別ウィンドウとして扱われる（実体は無い）。
+/// A non-NULL fake HWND for tests. Different `id`s are treated as different windows (there is no
+/// real window behind it).
 pub(crate) fn test_hwnd(id: usize) -> HWND {
     HWND(null_mut::<c_void>().wrapping_add(id))
 }
 
-/// `WM_KEYDOWN` の `MSG` を組み立てる。`wParam` に仮想キーコードを載せる
-/// （ハンドラーは転送時に引数の `vkey` ではなく `message.wParam` を読む）。
+/// Builds a `MSG` for `WM_KEYDOWN`, carrying the virtual-key code in `wParam` (when forwarding,
+/// a handler reads `message.wParam`, not the `vkey` argument).
 pub(crate) fn key_msg(hwnd: HWND, vkey: u16) -> MSG {
     MSG {
         hwnd,
@@ -37,27 +39,29 @@ pub(crate) fn key_msg(hwnd: HWND, vkey: u16) -> MSG {
     }
 }
 
-/// ハンドラーがメインウィンドウへ送ったメッセージ 1 件（デコード済み）。
+/// One message a handler sent to the main window (already decoded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
+    /// The `WM_APP_DISPATCH` + [`AppMessage::KeyEvent`] that
     /// [`send_key_event_via`](crate::presentation::windows::main_window::app_message::send_key_event_via)
-    /// が送る `WM_APP_DISPATCH` + [`AppMessage::KeyEvent`]。載っている仮想キーコードを持つ。
+    /// sends. It holds the virtual-key code it carries.
     KeyEvent(u16),
-    /// `WM_COMMAND`。`WPARAM` の Command ID（`IDM_*`）を持つ。
+    /// `WM_COMMAND`. It holds the Command ID (`IDM_*`) in `WPARAM`.
     Command(usize),
-    /// 上記以外のメッセージ。メッセージ ID と `WPARAM` を持つ。
+    /// Any other message. It holds the message ID and `WPARAM`.
     ///
-    /// **`WPARAM` まで載せる**のは、私有メッセージが「どれを」の情報をそこへ積むため
-    /// （#1488 の画像操作は左回転と右回転が同じメッセージ ID で `WPARAM` だけ違う）。
-    /// 捨てると、向きを取り違えた実装がテスト緑のまま通る。
+    /// It carries **even the `WPARAM`** because private messages pile the "which one" information
+    /// there (the image operations of #1488 use the same message ID for rotating left and right,
+    /// and only `WPARAM` differs). If it were dropped, an implementation that mixed up the
+    /// direction would pass with the tests green.
     Other(u32, usize),
 }
 
-/// 記録されたままの生メッセージ。`WM_APP_DISPATCH` の `LPARAM` は
-/// `Box::into_raw(Box<AppMessage>)` の生ポインタなので、回収は [`Inner::drain`] に一本化する。
+/// A raw message exactly as recorded. The `LPARAM` of `WM_APP_DISPATCH` is the raw pointer of
+/// `Box::into_raw(Box<AppMessage>)`, so reclaiming it is centralized in [`Inner::drain`].
 ///
-/// 宛先 `HWND` は保持しない。各ハンドラーは構築時に受け取った `main_hwnd` へしか送らないため、
-/// 記録しても検証力が増えない。
+/// The destination `HWND` is not kept. Each handler sends only to the `main_hwnd` it received at
+/// construction, so recording it would add no verification power.
 struct RawMessage {
     msg: u32,
     wparam: usize,
@@ -68,25 +72,28 @@ struct RawMessage {
 struct Inner {
     focus: Mutex<isize>,
     key_states: Mutex<HashMap<i32, i16>>,
-    /// 子 → 親。`is_child` はここを親方向へ辿る（Win32 の `IsChild` と同じく再帰的）。
+    /// Child → parent. `is_child` walks up through it toward the parent (recursively, like
+    /// Win32's `IsChild`).
     parents: Mutex<HashMap<isize, isize>>,
     window_long_ptrs: Mutex<HashMap<(isize, i32), isize>>,
     sent: Mutex<Vec<RawMessage>>,
 }
 
 impl Inner {
-    /// 記録を空にし、`WM_APP_DISPATCH` に載った `Box<AppMessage>` を回収しながらデコードする。
-    /// 搬送 1 件につきちょうど 1 回だけ `Box::from_raw` するため、回収はこの関数に集約する。
+    /// Empties the record and decodes it, reclaiming the `Box<AppMessage>` carried by
+    /// `WM_APP_DISPATCH`. `Box::from_raw` must run exactly once per carried message, so the
+    /// reclaiming is concentrated in this function.
     fn drain(&self) -> Vec<Sent> {
-        // Drop からも呼ぶため、ロック汚染で二重 panic（＝abort）にならないようにする。
-        // abort するとアサート失敗の本当の原因が見えなくなる。
+        // It is also called from Drop, so a poisoned lock must not cause a double panic (= abort).
+        // An abort would hide the real cause of an assertion failure.
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
         let raw: Vec<RawMessage> = std::mem::take(&mut *sent);
         drop(sent);
         raw.into_iter()
             .map(|m| {
                 if m.msg == WM_APP_DISPATCH {
-                    // 送信側が Box::into_raw で載せたポインタ。ここで所有権を回収して解放する。
+                    // The pointer the sender put there with Box::into_raw. Reclaim the ownership
+                    // here and free it.
                     let app = unsafe { *Box::from_raw(m.lparam as *mut AppMessage) };
                     match app {
                         AppMessage::KeyEvent { vkey } => Sent::KeyEvent(vkey),
@@ -104,16 +111,17 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // 検査されなかった記録も、載っている Box を解放してから捨てる（テストのリーク防止）。
+        // Records that were never inspected are also dropped only after the Box they carry is
+        // freed (to prevent leaks in tests).
         let _ = self.drain();
     }
 }
 
-/// [`KeyboardStateProvider`] の記録型モック。
+/// A recording mock of [`KeyboardStateProvider`].
 ///
-/// `Clone` は内部状態を**共有**する（`MockDriveBar` / `MockAddressBar` と同じ流儀）。
-/// `Box<dyn KeyboardStateProvider>` へ入れた後は中を覗けないので、差し込む前に観測用の
-/// クローンを取っておく。
+/// `Clone` **shares** the internal state (the same convention as `MockDriveBar` /
+/// `MockAddressBar`). Once it is put into a `Box<dyn KeyboardStateProvider>` the inside cannot be
+/// peeked at, so take a clone for observation before plugging it in.
 #[derive(Clone, Default)]
 pub(crate) struct RecordingProvider {
     inner: Arc<Inner>,
@@ -132,13 +140,13 @@ impl RecordingProvider {
         self.inner.key_states.lock().unwrap().insert(vkey, state);
     }
 
-    /// `Shift` を押下状態にする（`get_key_state` が負を返す）。
+    /// Puts `Shift` in the pressed state (`get_key_state` returns a negative value).
     pub(crate) fn press_shift(&self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
         self.set_key_state(VK_SHIFT.0 as i32, -1);
     }
 
-    /// `Ctrl` を押下状態にする。
+    /// Puts `Ctrl` in the pressed state.
     pub(crate) fn press_ctrl(&self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
         self.set_key_state(VK_CONTROL.0 as i32, -1);
@@ -160,7 +168,7 @@ impl RecordingProvider {
             .insert((hwnd.0 as isize, index), value);
     }
 
-    /// 記録を取り出して空にする。2 度目の呼び出しは空を返す。
+    /// Takes out the record and empties it. A second call returns an empty list.
     pub(crate) fn take_sent(&self) -> Vec<Sent> {
         self.inner.drain()
     }
@@ -181,13 +189,13 @@ impl KeyboardStateProvider for RecordingProvider {
             .unwrap_or(&0)
     }
 
-    /// Win32 の `IsChild` と同じく**子孫**なら真。孫（インラインリネームの EDIT は
-    /// メインウィンドウ → リストビュー → EDIT の 2 段下）も含める。
+    /// True for a **descendant**, like Win32's `IsChild`. Grandchildren are included too (the
+    /// EDIT of the inline rename is two levels down: main window → list view → EDIT).
     fn is_child(&self, parent: HWND, child: HWND) -> bool {
         let parents = self.inner.parents.lock().unwrap();
         let target = parent.0 as isize;
         let mut cur = child.0 as isize;
-        // 循環したリンクを張られても止まるよう、辿る段数に上限を設ける。
+        // Cap the number of levels walked, so that it stops even if a cyclic link was set up.
         for _ in 0..16 {
             match parents.get(&cur) {
                 Some(&p) if p == target => return true,
@@ -230,27 +238,29 @@ impl KeyboardStateProvider for RecordingProvider {
     }
 }
 
-/// キー 1 打をハンドラーへ通した結果。全ハンドラー共通の判定軸。
+/// The result of passing one keystroke through a handler. The axis of judgment common to all
+/// handlers.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// 消費せず、コントロールの既定処理へ素通しする（`handle` が `false`）。
+    /// Not consumed; passes through to the control's default handling (`handle` returns `false`).
     PassThrough,
-    /// 消費し、メインウィンドウへ `KeyEvent(vkey)` を転送する。
+    /// Consumed; `KeyEvent(vkey)` is forwarded to the main window.
     Forward(u16),
-    /// 消費し、メインウィンドウへ `WM_COMMAND(id)` を送る。
+    /// Consumed; `WM_COMMAND(id)` is sent to the main window.
     Command(usize),
-    /// 消費するが何も送らない（握り潰し）。
+    /// Consumed but nothing is sent (swallowed).
     Swallow,
 }
 
-/// `handle` の戻り値と送信記録から [`Outcome`] を組み立てる。
+/// Builds an [`Outcome`] from the return value of `handle` and the record of what was sent.
 pub(crate) fn outcome_of(consumed: bool, sent: Vec<Sent>) -> Outcome {
     match (consumed, sent.as_slice()) {
         (false, []) => Outcome::PassThrough,
         (true, []) => Outcome::Swallow,
         (true, [Sent::KeyEvent(vkey)]) => Outcome::Forward(*vkey),
         (true, [Sent::Command(id)]) => Outcome::Command(*id),
-        // 素通しなのに送信した / 複数送った、は仕様外。表の期待値と必ず食い違わせて落とす。
-        other => panic!("想定外の結果: consumed={:?}, sent={:?}", other.0, sent),
+        // Sending although passing through, or sending several, is out of spec. Make it differ
+        // from the table's expectation without fail, so the test fails.
+        other => panic!("unexpected result: consumed={:?}, sent={:?}", other.0, sent),
     }
 }

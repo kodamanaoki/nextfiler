@@ -1,19 +1,21 @@
-//! テストスレッドのキー状態を整えるテスト共通ヘルパー（#2688, #2690）。
+//! Shared test helpers that set up the key state of a test thread (#2688, #2690).
 //!
-//! 受け手のウィンドウプロシージャは `WM_KEYDOWN` の処理中に `GetKeyState` で修飾キーを読む。
-//! スレッドのキー状態は**生まれた瞬間の物理キー状態を引き継ぎ**、メッセージを汲まないテストでは
-//! 離しが反映されないので、libtest がワーカースレッドを作った瞬間に机上で修飾キーが押されていると、
-//! そのテストの間ずっと修飾キーが残る（実測: 外から Ctrl を 300ms 押す間の `text_body` 全件で
-//! 18 回中 2 回、`End` が `Ctrl+End` として末尾へ）。
-//! 逆に `SetKeyboardState` で自スレッドの修飾キーを立てられるので、修飾キー付きの実キー経路も
-//! テストから表明できる。キー状態はスレッドごとなので、どちらも他のテストには漏れない。
+//! The receiving window procedure reads the modifier keys with `GetKeyState` while it handles
+//! `WM_KEYDOWN`. A thread's key state **inherits the physical key state at the moment the thread
+//! is born**, and a test that does not pump messages never sees a key release, so if a modifier
+//! key is physically held at the moment libtest creates the worker thread, the modifier stays
+//! down for that whole test (measured: while Ctrl was held from outside for 300 ms, across all
+//! the `text_body` tests, `End` went to the end of the text as `Ctrl+End` in 2 of 18 runs).
+//! Conversely, `SetKeyboardState` can raise the modifier keys of the own thread, so the real-key
+//! route with a modifier key can also be asserted from a test. The key state is per thread, so
+//! neither direction leaks into other tests.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardState, SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL,
     VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 
-/// このスレッドのキー状態で `vks` の押下を一括で書き換える。
+/// Rewrites the pressed state of `vks` in this thread's key state in one go.
 unsafe fn set_keys_down(vks: &[VIRTUAL_KEY], down: bool) {
     let mut keys = [0u8; 256];
     unsafe {
@@ -25,9 +27,10 @@ unsafe fn set_keys_down(vks: &[VIRTUAL_KEY], down: bool) {
     }
 }
 
-/// このスレッドのキー状態から修飾キー（Ctrl / Shift / Alt / Win）を下ろす。
+/// Releases the modifier keys (Ctrl / Shift / Alt / Win) in this thread's key state.
 ///
-/// キーを送る直前に呼ぶ。下ろすのが送る直前なので、修飾キーがどの経路で立っていても効く。
+/// Call it right before sending a key. Because the release happens right before the send, it
+/// works however the modifier keys came to be down.
 pub(crate) unsafe fn release_modifier_keys() {
     unsafe {
         set_keys_down(
@@ -49,23 +52,24 @@ pub(crate) unsafe fn release_modifier_keys() {
         for vk in [VK_CONTROL, VK_SHIFT, VK_MENU] {
             assert!(
                 GetKeyState(vk.0 as i32) >= 0,
-                "前提: このスレッドの修飾キー {} が下りている",
+                "premise: modifier key {} of this thread is released",
                 vk.0
             );
         }
     }
 }
 
-/// このスレッドのキー状態を「修飾キーは Shift だけが立っている」にする（Shift 付きの実キー
-/// 経路を表明するため）。机上から引き継いだ Ctrl / Alt を先に下ろすので、Ctrl も読む経路
-/// （←→ の通知判定など）で使っても Ctrl+Shift にならない。
+/// Sets this thread's key state to "only Shift is down among the modifier keys" (to assert the
+/// real-key route with Shift). It first releases any Ctrl / Alt inherited from the physical
+/// keyboard, so using it on a route that also reads Ctrl (such as the notification check of
+/// ←→) does not yield Ctrl+Shift.
 pub(crate) unsafe fn hold_shift() {
     unsafe {
         release_modifier_keys();
         set_keys_down(&[VK_SHIFT, VK_LSHIFT], true);
         assert!(
             GetKeyState(VK_SHIFT.0 as i32) < 0,
-            "前提: このスレッドの Shift が立っている"
+            "premise: Shift of this thread is down"
         );
     }
 }

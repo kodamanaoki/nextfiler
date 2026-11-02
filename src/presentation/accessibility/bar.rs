@@ -1,37 +1,41 @@
-//! 自前描画バーの項目を支援技術へ公開する共通プロバイダー（#1222）。
+//! A shared provider that exposes the items of custom-drawn bars to assistive technology (#1222).
 //!
-//! コマンドバー・タブバー・パンくず・ドライブバーはいずれも 1 枚の HWND に項目を自前描画して
-//! おり、子ウィンドウを持たない。#802 で帯そのものには名前が付いたが、そこに**どんなボタンが
-//! あるか・今どのタブが選ばれているか**は支援技術から見えないままだった。ここで
-//! `WM_GETOBJECT` に応答して項目を要素として公開する。
+//! The command bar, tab bar, breadcrumb and drive bar each draw their items themselves on a
+//! single HWND and have no child windows. #802 gave the bar itself a name, but **what buttons are
+//! there and which tab is currently selected** remained invisible to assistive technology. Here
+//! we respond to `WM_GETOBJECT` and expose the items as elements.
 //!
-//! # なぜ 4 バーで実装を共有するのか
+//! # Why the 4 bars share one implementation
 //!
-//! 技術は 4 つとも同じ（`WM_GETOBJECT` → `IAccessible`、子は child id、変化は `NotifyWinEvent`）
-//! で、違うのは「項目をどこから取るか」だけ。COM の作法（`VARIANT` の組み立て・`IDispatch` の
-//! 空実装・寿命の扱い）を 4 回書き写すと、直しも 4 箇所へ散る。ここではバー側から
-//! [`BarSnapshot`] を受け取る形にして、各バーには「現在の項目を数え上げる関数」だけを書かせる。
+//! The technique is the same for all four (`WM_GETOBJECT` → `IAccessible`, children are child
+//! ids, changes go through `NotifyWinEvent`), and the only difference is "where the items are
+//! taken from". If the COM conventions (building a `VARIANT`, the empty implementation of
+//! `IDispatch`, the handling of lifetime) were copied four times, fixes would also be scattered
+//! over four places. Here the bar side hands over a [`BarSnapshot`], and each bar is made to
+//! write only "a function that enumerates the current items".
 //!
-//! # なぜスナップショットを毎回作るのか
+//! # Why a snapshot is built every time
 //!
-//! [`ItemListView`](crate::presentation::itemviews::item_list_view) は数万件を全件 materialize
-//! しない仮想ビューなので、`ViewState` を直接読む形になっている。対してバーの項目は多くて
-//! 20 個程度で、呼び出しのたびに [`BarItem`] の `Vec` を作っても割に合う。COM オブジェクトへ
-//! 状態の借用を渡さずに済むぶん、再入（WinEvent フックがインプロセスで走り、クライアントが
-//! バーを読み返す）で借用が競合する余地が消える。
+//! [`ItemListView`](crate::presentation::itemviews::item_list_view) is a virtual view that does
+//! not materialize tens of thousands of entries in full, so it reads `ViewState` directly. The
+//! items of a bar, on the other hand, are about 20 at most, and building a `Vec` of [`BarItem`]
+//! on every call is affordable. Since no borrow of state has to be handed to the COM object, the
+//! room for borrow conflicts on re-entry (a WinEvent hook runs in-process and the client reads
+//! the bar back) disappears.
 //!
-//! # child id の規約
+//! # The child id convention
 //!
-//! `CHILDID_SELF`（0）はバー自身（コンテナ）。項目は **表示順インデックス + 1**。
-//! [`target_of`] / [`child_id_of`] が単一の定義元で、両方向の写像を突き合わせてテストしている。
+//! `CHILDID_SELF` (0) is the bar itself (the container). An item is **display-order index + 1**.
+//! [`target_of`] / [`child_id_of`] are the single source of definition, and the mappings in both
+//! directions are tested against each other.
 //!
-//! # 寿命
+//! # Lifetime
 //!
-//! 公開する COM オブジェクトは **HWND と関数ポインタだけ**を持つ。バーが破棄されたあとに
-//! 生き残ったオブジェクトを呼ばれても、スナップショット関数が「そのクラスの生きたウィンドウ
-//! ではない」と判定して `None` を返すので `E_FAIL` で応じられる。クラス名の照合は
-//! [`is_class`] が担う（破棄済みの HWND は**値が別のウィンドウへ再利用される**ため、
-//! `GWLP_USERDATA` を読む前に必ずクラスを確かめる）。
+//! The exposed COM object holds **only an HWND and function pointers**. Even if a surviving
+//! object is called after the bar has been destroyed, the snapshot function decides "this is not
+//! a living window of that class" and returns `None`, so it can be answered with `E_FAIL`. The
+//! check of the class name is done by [`is_class`] (the **value of a destroyed HWND can be
+//! reused for another window**, so always check the class before reading `GWLP_USERDATA`).
 
 use std::hash::{Hash, Hasher};
 use windows::Win32::Foundation::{
@@ -48,10 +52,10 @@ use windows::Win32::UI::Accessibility::{
     NotifyWinEvent, SELFLAG_ADDSELECTION, SELFLAG_EXTENDSELECTION, SELFLAG_REMOVESELECTION,
     SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
 };
-// `STATE_SYSTEM_FOCUSABLE` / `_INVISIBLE` / `_OFFSCREEN` / `_PRESSED` / `_UNAVAILABLE` は
-// windows-rs のメタデータ上 `COMBOBOXINFO_BUTTON_STATE` 型として `UI::Controls` に置かれている
-// （値は winuser.h の STATE_SYSTEM_* と同一で、コンボボックス専用ではない）。素の u32 として
-// 使うため `.0` を取る。
+// `STATE_SYSTEM_FOCUSABLE` / `_INVISIBLE` / `_OFFSCREEN` / `_PRESSED` / `_UNAVAILABLE` are
+// placed in `UI::Controls` as the `COMBOBOXINFO_BUTTON_STATE` type in the metadata of windows-rs
+// (the values are the same as STATE_SYSTEM_* of winuser.h, and are not specific to combo
+// boxes). `.0` is taken to use them as a plain u32.
 use windows::Win32::UI::Controls::{
     STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_PRESSED,
     STATE_SYSTEM_UNAVAILABLE,
@@ -65,87 +69,93 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, GUID, Interface, PCWSTR, implement};
 
 // ============================================================
-// バー側が渡す現在値
+// The current values that the bar side hands over
 // ============================================================
 
-/// 支援技術へ見せる項目 1 つ。
+/// One item shown to assistive technology.
 pub(crate) struct BarItem {
-    /// 読み上げられる名前。
+    /// The name that is read aloud.
     pub name: String,
-    /// `ROLE_SYSTEM_*`。
+    /// `ROLE_SYSTEM_*`.
     pub role: u32,
-    /// `STATE_SYSTEM_*` の組。[`item_state`] で組み立てる。
+    /// A combination of `STATE_SYSTEM_*`. Built with [`item_state`].
     pub state: u32,
-    /// **バーのクライアント座標**での矩形。画面に出ていない項目（幅不足で落ちたボタン、
-    /// 閉じたドロップダウンの中身、溢れて省略されたセグメント）は `None`。
+    /// The rectangle in **the client coordinates of the bar**. `None` for an item that is not on
+    /// the screen (a button dropped for lack of width, the contents of a closed drop-down, a
+    /// segment omitted because of overflow).
     pub rect: Option<RECT>,
-    /// 既定アクションの名前（「押す」「移動」など）。持たない項目は `None`。
+    /// The name of the default action ("Press", "Go", etc.). `None` for an item that has none.
     pub action: Option<String>,
 }
 
-/// バー 1 本の現在の中身。
+/// The current contents of one bar.
 pub(crate) struct BarSnapshot {
-    /// コンテナ自身のロール（`ROLE_SYSTEM_TOOLBAR` など）。
+    /// The role of the container itself (`ROLE_SYSTEM_TOOLBAR`, etc.).
     pub role: u32,
-    /// コンテナ自身の**追加**状態。フォーカス・可視は [`container_state`] が共通で足すので、
-    /// ここにはバー固有のもの（`STATE_SYSTEM_HASPOPUP` など）だけを入れる。
+    /// The **additional** state of the container itself. Focus and visibility are added in common
+    /// by [`container_state`], so only what is specific to the bar (`STATE_SYSTEM_HASPOPUP`,
+    /// etc.) goes here.
     pub extra_state: u32,
-    /// 「このバーがキーボードフォーカスを持っているか」の判断をバー側が引き取るか。
+    /// Whether the bar side takes over the decision of "does this bar have the keyboard focus".
     ///
-    /// `None` なら Win32 のフォーカス（[`has_focus`] = `GetFocus() == hwnd`）に従う。帯は
-    /// クリックでフォーカスを受け取るのでこれで足りる。
+    /// With `None`, it follows the Win32 focus ([`has_focus`] = `GetFocus() == hwnd`). A bar
+    /// receives the focus by a click, so that is enough.
     ///
-    /// `Some(_)` は **`WS_EX_NOACTIVATE` で Win32 のフォーカスを取らないまま入力を受ける**
-    /// 自前ポップアップメニュー（#853）のためにある。そこでは `GetFocus()` が永久に一致せず、
-    /// 項目側だけ `STATE_SYSTEM_FOCUSED` を主張してもコンテナの状態と [`accFocus`] が
-    /// 食い違い、支援技術は通知を受けても現在項目を問い合わせ直せない。**フォーカスの権威を
-    /// 1 か所に揃える**ための口。
+    /// `Some(_)` exists for the custom popup menu (#853), which **receives input without taking
+    /// the Win32 focus, through `WS_EX_NOACTIVATE`**. There `GetFocus()` never matches, and even
+    /// if only the items claim `STATE_SYSTEM_FOCUSED`, the state of the container and
+    /// [`accFocus`] disagree, and assistive technology cannot re-query the current item even
+    /// after receiving a notification. It is the hook for **aligning the authority of the focus
+    /// in one place**.
     ///
     /// [`accFocus`]: IAccessible
     pub focus_authority: Option<bool>,
-    /// 表示順の項目。child id はこの並びの添字 + 1。
+    /// The items in display order. The child id is the index in this sequence + 1.
     pub items: Vec<BarItem>,
 }
 
 impl BarSnapshot {
-    /// このバーがキーボードフォーカスを持っているか。[`focus_authority`](Self::focus_authority)
-    /// があればそれ、無ければ Win32 のフォーカス。
+    /// Whether this bar has the keyboard focus. If there is a
+    /// [`focus_authority`](Self::focus_authority) it is that, otherwise the Win32 focus.
     fn bar_focused(&self, hwnd: HWND) -> bool {
         self.focus_authority.unwrap_or_else(|| has_focus(hwnd))
     }
 }
 
-/// バーごとの実装を挿す口。関数ポインタなので、公開するオブジェクトは状態を持たずに済む。
+/// The hook that plugs in the per-bar implementation. It is a function pointer, so the exposed
+/// object can do without holding state.
 #[derive(Copy, Clone)]
 pub(crate) struct BarAccess {
-    /// 現在の中身を数え上げる。バーが既に無ければ `None`。
+    /// Enumerates the current contents. `None` if the bar is already gone.
     pub snapshot: fn(HWND) -> Option<BarSnapshot>,
-    /// 表示順 `index` の項目の既定アクションを実行する。成功したら `true`。
+    /// Executes the default action of the item at display order `index`. `true` on success.
     pub invoke: fn(HWND, usize) -> bool,
-    /// 表示順 `index` の項目へ、バーの中のキーボードフォーカス（選択位置）を移す。移せない項目
-    /// なら `false`（`accSelect(TAKEFOCUS)` は `E_INVALIDARG` で応じる）。
+    /// Moves the keyboard focus inside the bar (the selection position) to the item at display
+    /// order `index`. `false` for an item it cannot move to (`accSelect(TAKEFOCUS)` answers with
+    /// `E_INVALIDARG`).
     ///
-    /// 項目単位のフォーカスを持たないバー（タブ・ドライブ・コマンドバー等）は `None` で、
-    /// `TAKEFOCUS` はバーへフォーカスを移すところまで。項目単位の選択位置を持つバー
-    /// （詳細ペインのタグチップ, #2612）は、これが無いと支援技術が別の項目へ `TAKEFOCUS` を
-    /// 送って成功が返っても `accFocus` は元の項目のままになり、Enter／Delete も元の項目に効く。
+    /// A bar that has no per-item focus (tabs, drives, the command bar, etc.) has `None`, and
+    /// `TAKEFOCUS` goes only as far as moving the focus to the bar. For a bar that has a per-item
+    /// selection position (the tag chips of the details pane, #2612), without this, even if
+    /// assistive technology sends `TAKEFOCUS` to another item and success is returned,
+    /// `accFocus` stays at the original item, and Enter / Delete also act on the original item.
     pub focus_item: Option<fn(HWND, usize) -> bool>,
 }
 
 // ============================================================
-// 純粋ロジック（HWND を要らない部分。単体テストの対象）
+// Pure logic (the part that does not need an HWND. The target of unit tests)
 // ============================================================
 
-/// `IAccessible` のメソッドが受け取る `varChild` の指す先。
+/// What the `varChild` received by a method of `IAccessible` points at.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Target {
-    /// バー自身（`CHILDID_SELF`）。
+    /// The bar itself (`CHILDID_SELF`).
     Container,
-    /// 表示順 `index` の項目。
+    /// The item at display order `index`.
     Item(usize),
 }
 
-/// child id を [`Target`] へ写す。負値は不正（`None`）。
+/// Maps a child id to a [`Target`]. A negative value is invalid (`None`).
 pub(crate) fn target_of(child_id: i32) -> Option<Target> {
     match child_id {
         0 => Some(Target::Container),
@@ -154,42 +164,42 @@ pub(crate) fn target_of(child_id: i32) -> Option<Target> {
     }
 }
 
-/// 表示順インデックスを child id へ写す（[`target_of`] の逆）。
+/// Maps a display order index to a child id (the inverse of [`target_of`]).
 pub(crate) fn child_id_of(index: usize) -> i32 {
     index as i32 + 1
 }
 
-/// 項目の状態ビットを組み立てる材料。
+/// The material for building the state bits of an item.
 ///
-/// バーの各所から集めた値をここへ集約してから [`item_state`] へ渡す（純粋関数にして
-/// テスト可能にするため）。
+/// The values gathered from various places in the bar are consolidated here before being passed
+/// to [`item_state`] (to make it a pure function and testable).
 #[derive(Copy, Clone, Default, Debug)]
 pub(crate) struct ItemStateInput {
-    /// 選択できる項目か（タブ・ドライブ）。ボタンでは立てない。
+    /// Whether the item is selectable (tabs, drives). Not set for buttons.
     pub selectable: bool,
-    /// 選択されているか。
+    /// Whether it is selected.
     pub selected: bool,
-    /// キーボードフォーカスを受け取り得る項目か。
+    /// Whether the item can receive the keyboard focus.
     pub focusable: bool,
-    /// バーの中でフォーカスされている項目か。
+    /// Whether the item is the focused one in the bar.
     pub focused: bool,
-    /// バー自身がキーボードフォーカスを持っているか。
+    /// Whether the bar itself has the keyboard focus.
     pub bar_focused: bool,
-    /// 実行できるか。false で `UNAVAILABLE`（グレーアウト）。
+    /// Whether it can be executed. With false, `UNAVAILABLE` (grayed out).
     pub available: bool,
-    /// 押下中か。
+    /// Whether it is pressed.
     pub pressed: bool,
-    /// 現在の配置で画面に出ているか（矩形を持つか）。
+    /// Whether it is on the screen in the current layout (whether it has a rectangle).
     pub on_screen: bool,
-    /// バー自身が可視か。
+    /// Whether the bar itself is visible.
     pub bar_visible: bool,
 }
 
-/// 項目の状態ビット。
+/// The state bits of an item.
 ///
-/// `FOCUSED` は「バー自身がフォーカスを持ち、かつその項目がフォーカス項目」のときだけ立てる。
-/// バーが非アクティブなのに項目が `FOCUSED` を主張すると、支援技術が実際のキーボードフォーカス
-/// 位置を見失う（#802 の行と同じ規約）。
+/// `FOCUSED` is set only when "the bar itself has the focus and that item is the focused item".
+/// If an item claims `FOCUSED` while the bar is inactive, assistive technology loses track of
+/// the actual keyboard focus position (the same convention as the rows of #802).
 pub(crate) fn item_state(input: ItemStateInput) -> u32 {
     let mut state = 0u32;
     if input.focusable {
@@ -211,17 +221,18 @@ pub(crate) fn item_state(input: ItemStateInput) -> u32 {
         state |= STATE_SYSTEM_PRESSED.0;
     }
     if !input.bar_visible {
-        // バーごと隠れている（パンくずは編集モードで丸ごと非表示になる）。
+        // The whole bar is hidden (the breadcrumb is hidden entirely in edit mode).
         state |= STATE_SYSTEM_INVISIBLE.0;
     } else if !input.on_screen {
-        // バーは見えているが、この項目だけが画面に出ていない。`INVISIBLE` とは意味が違い、
-        // 「操作すれば辿り着ける（オーバーフローメニュー・ドロップダウンの中身）」を表す。
+        // The bar is visible, but only this item is not on the screen. The meaning differs from
+        // `INVISIBLE`; it expresses "it can be reached by operating (the overflow menu, the
+        // contents of a drop-down)".
         state |= STATE_SYSTEM_OFFSCREEN.0;
     }
     state
 }
 
-/// コンテナ自身の状態ビット。バー固有の `extra` に共通分を足す。
+/// The state bits of the container itself. Adds the common part to the bar-specific `extra`.
 pub(crate) fn container_state(extra: u32, bar_focused: bool, visible: bool) -> u32 {
     let mut state = extra | STATE_SYSTEM_FOCUSABLE.0;
     if bar_focused {
@@ -233,56 +244,65 @@ pub(crate) fn container_state(extra: u32, bar_focused: bool, visible: bool) -> u
     state
 }
 
-/// [`events_for`] が前回送出時の値として覚えるスナップショット。
+/// The snapshot that [`events_for`] remembers as the value of the previous emission.
 ///
-/// これ自体は「何を変化とみなすか」の定義で、比較は [`BarSignature::events_since`] が担う。
+/// This itself is the definition of "what counts as a change", and the comparison is done by
+/// [`BarSignature::events_since`].
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct BarSignature {
-    /// 項目の**並び**の版数。[`digest`] が「child id の指す先」を決める値の列から作る
-    /// （名前、またはコマンドバーのようにコマンド id）。
+    /// The version of the **order** of the items. [`digest`] builds it from the sequence of
+    /// values that decide "what a child id points at" (the name, or a command id as in the
+    /// command bar).
     ///
-    /// **件数ではなく並び**を見る。件数が同じでも並べ替え・別フォルダーへの移動・コマンドの
-    /// 入れ替えで child id の指す先は変わり、件数比較だとそれを取りこぼす（#802 のレビュー
-    /// 指摘と同じ）。バーの項目は高々 20 個なので、列のハッシュで十分に安い。
+    /// It looks at **the order, not the count**. Even with the same count, sorting, moving to
+    /// another folder or swapping commands changes what a child id points at, and a count
+    /// comparison would miss that (the same as the review finding of #802). The items of a bar
+    /// are 20 at most, so a hash of the sequence is cheap enough.
     pub structure: u64,
-    /// 読み上げに影響する**状態**の版数。[`digest`] が可否の並びから作る。
+    /// The version of the **state** that affects reading aloud. [`digest`] builds it from the
+    /// sequence of availability.
     ///
-    /// コマンドバーのボタンは選択に応じて可否が入れ替わる。名前も並びも変わらないので
-    /// [`Self::structure`] では捉えられず、通知しないとクライアントが古い可否を保持したままに
-    /// なる（「押せます」と言われて押しても何も起きない）。
+    /// The buttons of the command bar swap their availability depending on the selection. Neither
+    /// the names nor the order change, so [`Self::structure`] cannot catch it, and without a
+    /// notification the client keeps the old availability ("it can be pressed" is announced, and
+    /// pressing it does nothing).
     pub states: u64,
-    /// 現在の項目数。可否が変わったときに、どの child id まで通知するかを決めるのに使う。
+    /// The current item count. Used to decide up to which child id to notify when availability
+    /// changes.
     pub item_count: usize,
-    /// バーの中でフォーカスされている項目。
+    /// The item that is focused in the bar.
     pub focused: Option<usize>,
-    /// 選択されている項目。
+    /// The selected item.
     pub selected: Option<usize>,
-    /// バー自身がキーボードフォーカスを持っているか。
+    /// Whether the bar itself has the keyboard focus.
     pub bar_focused: bool,
 }
 
-/// 送出すべき WinEvent。
+/// The WinEvents that should be emitted.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct PendingEvents {
-    /// 項目の並びが変わった＝child id の指す先が変わった（`EVENT_OBJECT_REORDER`）。
+    /// The order of the items changed = what a child id points at changed
+    /// (`EVENT_OBJECT_REORDER`).
     pub reorder: bool,
-    /// 項目の可否が変わった（`EVENT_OBJECT_STATECHANGE`）。値は**送出対象の項目数**で、
-    /// child id 1..=count のそれぞれへ送る。
+    /// The availability of the items changed (`EVENT_OBJECT_STATECHANGE`). The value is **the
+    /// number of items to emit for**, and it is sent to each of child ids 1..=count.
     ///
-    /// どの項目が変わったかまでは持たない。[`BarSignature::states`] は並び全体の版数なので
-    /// 特定できず、特定するにはビットマスクにして「項目は 64 個まで」という前提を作ることに
-    /// なる。バーの項目は高々 20 個程度なので、変化時に全項目へ送るほうが前提を増やさずに済む。
+    /// It does not carry which item changed. [`BarSignature::states`] is the version of the whole
+    /// sequence, so it cannot be pinpointed, and pinpointing would mean making it a bit mask and
+    /// creating the premise "up to 64 items". The items of a bar are about 20 at most, so sending
+    /// to all items on a change avoids adding a premise.
     pub state_change: Option<usize>,
-    /// 選択が移った（`EVENT_OBJECT_SELECTION`）。値は通知対象の child id。
+    /// The selection moved (`EVENT_OBJECT_SELECTION`). The value is the child id to notify.
     pub selection: Option<i32>,
-    /// フォーカス項目が動いた、またはバーがフォーカスを得た（`EVENT_OBJECT_FOCUS`）。
+    /// The focused item moved, or the bar gained the focus (`EVENT_OBJECT_FOCUS`).
     pub focus: Option<i32>,
 }
 
-/// 値の**並び**から版数を作る。順序が変われば値も変わる。
+/// Builds a version from the **sequence** of values. If the order changes, the value changes.
 ///
-/// 名前列から [`BarSignature::structure`] を、可否の列から [`BarSignature::states`] を作るのに
-/// 使う。件数も混ぜるので、空文字や `false` が増減しただけの並びも取りこぼさない。
+/// Used to build [`BarSignature::structure`] from the sequence of names and
+/// [`BarSignature::states`] from the sequence of availability. The count is also mixed in, so a
+/// sequence in which only empty strings or `false` values were added or removed is not missed.
 pub(crate) fn digest<T: Hash>(values: impl Iterator<Item = T>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut count = 0usize;
@@ -295,14 +315,16 @@ pub(crate) fn digest<T: Hash>(values: impl Iterator<Item = T>) -> u64 {
 }
 
 impl BarSignature {
-    /// `prev` から `self` への変化に対して送るべきイベントを求める。
+    /// Finds the events that should be sent for the change from `prev` to `self`.
     ///
-    /// フォーカス通知は「項目が動いたとき」だけでなく「バーがフォーカスを得たとき」も要る
-    /// （フォーカスが他のコントロールから移ってきた場合、項目は同じままフォーカスだけ移る）。
-    /// 逆にフォーカスを失ったときは送らない（フォーカス先のコントロールが自分で送る）。
+    /// The focus notification is needed not only "when an item moved" but also "when the bar
+    /// gained the focus" (when the focus moved over from another control, the item stays the same
+    /// and only the focus moves). Conversely, nothing is sent when the focus is lost (the control
+    /// that receives the focus sends it itself).
     ///
-    /// 選択は**フォーカスと独立**に送る。タブやドライブはキーボードフォーカスがバーに無くても
-    /// 選択が動く（別ペインの操作でタブが切り替わる、ナビゲーションでドライブが追随する）。
+    /// The selection is sent **independently of the focus**. For tabs and drives, the selection
+    /// moves even when the bar does not have the keyboard focus (a tab is switched by an
+    /// operation in the other pane, the drive follows by navigation).
     pub(crate) fn events_since(&self, prev: &BarSignature) -> PendingEvents {
         let reorder = self.structure != prev.structure;
         let state_change = (self.states != prev.states).then_some(self.item_count);
@@ -321,23 +343,25 @@ impl BarSignature {
     }
 }
 
-/// `accSelect` の `flagsSelect` を解釈した結果。
+/// The result of interpreting the `flagsSelect` of `accSelect`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum SelectRequest {
-    /// この項目を選ぶ（＝既定アクションの実行）。
+    /// Choose this item (= execute the default action).
     Take,
-    /// バーへキーボードフォーカスを移すだけ。
+    /// Only move the keyboard focus to the bar.
     Focus,
 }
 
-/// `accSelect` のフラグを [`SelectRequest`] へ解釈する。扱えない組み合わせは `None`。
+/// Interprets the flags of `accSelect` into a [`SelectRequest`]. `None` for a combination it
+/// cannot handle.
 ///
-/// バーの項目は**単一選択**（タブ・ドライブ）かボタン（選択の概念なし）で、範囲選択も
-/// 選択の積み上げも持たない。`ADDSELECTION` / `REMOVESELECTION` / `EXTENDSELECTION` を
-/// 「近いもの」へ丸めると利用者の意図と違う操作になるため、素直に拒否する。
+/// The items of a bar are **single-select** (tabs, drives) or buttons (no concept of selection),
+/// and have neither range selection nor accumulating a selection. Rounding `ADDSELECTION` /
+/// `REMOVESELECTION` / `EXTENDSELECTION` to "something close" would give an operation different
+/// from the user's intent, so they are plainly rejected.
 ///
-/// `TAKEFOCUS` は**バーへフォーカスを移す**。項目単位の選択位置を持つバーは、その前に
-/// [`BarAccess::focus_item`] で選択位置を指定の項目へ移す。
+/// `TAKEFOCUS` **moves the focus to the bar**. A bar that has a per-item selection position first
+/// moves the selection position to the specified item with [`BarAccess::focus_item`].
 pub(crate) fn resolve_select(flags: u32) -> Option<SelectRequest> {
     if flags & (SELFLAG_ADDSELECTION | SELFLAG_REMOVESELECTION | SELFLAG_EXTENDSELECTION) != 0 {
         return None;
@@ -348,19 +372,20 @@ pub(crate) fn resolve_select(flags: u32) -> Option<SelectRequest> {
     if flags & SELFLAG_TAKEFOCUS != 0 {
         return Some(SelectRequest::Focus);
     }
-    // `SELFLAG_NONE`（何も要求しない）は操作にならない。
+    // `SELFLAG_NONE` (requests nothing) does not amount to an operation.
     None
 }
 
 // ============================================================
-// HWND 依存のヘルパー
+// HWND-dependent helpers
 // ============================================================
 
-/// `hwnd` がウィンドウクラス `class` か。
+/// Whether `hwnd` is of the window class `class`.
 ///
-/// バーの外から受け取った `HWND` の `GWLP_USERDATA` を自分の状態として読む前に必ず使う。
-/// 破棄済みの `HWND` は値が別のウィンドウへ再利用され得るため、クラスを確かめずに読むと
-/// 別クラスが同じ場所に置いた状態を誤って解釈する（#802 のセルフレビュー指摘と同じ罠）。
+/// Always use it before reading the `GWLP_USERDATA` of an `HWND` received from outside the bar as
+/// your own state. The value of a destroyed `HWND` can be reused for another window, so reading
+/// without checking the class would misinterpret the state that another class placed in the same
+/// spot (the same trap as the self-review finding of #802).
 pub(crate) fn is_class(hwnd: HWND, class: PCWSTR) -> bool {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -371,21 +396,21 @@ pub(crate) fn is_class(hwnd: HWND, class: PCWSTR) -> bool {
     expected == &buf[..len as usize]
 }
 
-/// このバーがキーボードフォーカスを持っているか。
+/// Whether this bar has the keyboard focus.
 pub(crate) fn has_focus(hwnd: HWND) -> bool {
     unsafe { GetFocus() == hwnd }
 }
 
-/// このバーが可視か。
+/// Whether this bar is visible.
 pub(crate) fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }
 
 // ============================================================
-// VARIANT ヘルパー
+// VARIANT helpers
 // ============================================================
 
-/// `VT_I4` の `VARIANT` を作る。
+/// Builds a `VARIANT` of `VT_I4`.
 fn variant_i4(value: i32) -> VARIANT {
     let mut variant = VARIANT::default();
     unsafe {
@@ -396,14 +421,15 @@ fn variant_i4(value: i32) -> VARIANT {
     variant
 }
 
-/// `VT_EMPTY` の `VARIANT`（「該当なし」）。
+/// A `VARIANT` of `VT_EMPTY` ("not applicable").
 fn variant_empty() -> VARIANT {
     VARIANT::default()
 }
 
-/// `varChild` から child id を取り出す。
+/// Extracts the child id from `varChild`.
 ///
-/// 規約上は `VT_I4` だが、`VT_EMPTY` を「自身」の意味で送るクライアントがあるため受け付ける。
+/// By convention it is `VT_I4`, but some clients send `VT_EMPTY` to mean "itself", so it is
+/// accepted.
 fn child_id_from(variant: &VARIANT) -> Option<i32> {
     unsafe {
         let inner = &*variant.Anonymous.Anonymous;
@@ -415,7 +441,8 @@ fn child_id_from(variant: &VARIANT) -> Option<i32> {
     }
 }
 
-/// `varChild` を [`Target`] へ解決する。不正な型・負値は `E_INVALIDARG`。
+/// Resolves `varChild` to a [`Target`]. An invalid type or a negative value gives
+/// `E_INVALIDARG`.
 fn target_from(variant: &VARIANT) -> windows::core::Result<Target> {
     child_id_from(variant)
         .and_then(target_of)
@@ -423,13 +450,14 @@ fn target_from(variant: &VARIANT) -> windows::core::Result<Target> {
 }
 
 // ============================================================
-// IAccessible 実装
+// The IAccessible implementation
 // ============================================================
 
-/// バー 1 本に対応する MSAA プロバイダー。
+/// The MSAA provider that corresponds to one bar.
 ///
-/// 状態は持たず HWND と関数ポインタだけを握る（モジュール冒頭「寿命」）。`WM_GETOBJECT` の
-/// たびに新しく作られ、クライアントが手放した時点で解放される。
+/// It holds no state and keeps only an HWND and function pointers ("Lifetime" at the top of the
+/// module). It is newly created on every `WM_GETOBJECT` and released when the client lets go of
+/// it.
 #[implement(IAccessible)]
 struct BarAccessible {
     hwnd: HWND,
@@ -437,16 +465,18 @@ struct BarAccessible {
 }
 
 impl BarAccessible {
-    /// 現在の中身を取る。バーが既に無ければ `E_FAIL`。
+    /// Takes the current contents. `E_FAIL` if the bar is already gone.
     fn snapshot(&self) -> windows::core::Result<BarSnapshot> {
         (self.access.snapshot)(self.hwnd).ok_or_else(|| windows::core::Error::from(E_FAIL))
     }
 }
 
-/// スナップショットから表示順 `index` の項目を取り出す。範囲外は `E_INVALIDARG`。
+/// Takes the item at display order `index` out of the snapshot. Out of range gives
+/// `E_INVALIDARG`.
 ///
-/// `#[implement]` が生成する `BarAccessible_Impl` は本体型を Deref で見せるだけで関連関数まで
-/// 引き継がないため、インヘレントメソッドではなく自由関数にしてある。
+/// The `BarAccessible_Impl` that `#[implement]` generates only shows the body type through Deref
+/// and does not carry over associated functions, so this is a free function rather than an
+/// inherent method.
 fn item_at(snapshot: &BarSnapshot, index: usize) -> windows::core::Result<&BarItem> {
     snapshot
         .items
@@ -454,9 +484,9 @@ fn item_at(snapshot: &BarSnapshot, index: usize) -> windows::core::Result<&BarIt
         .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
 }
 
-// `IAccessible` は `IDispatch` を継承するため実装が要る。MSAA クライアントは `IAccessible` の
-// vtable を直接叩き、後期バインド（`Invoke`）は使わないため、ここは規約どおり `E_NOTIMPL` を
-// 返す（型情報を持たないことの表明）。
+// `IAccessible` inherits `IDispatch`, so an implementation is required. MSAA clients hit the
+// vtable of `IAccessible` directly and do not use late binding (`Invoke`), so here `E_NOTIMPL` is
+// returned by convention (a declaration that it has no type information).
 impl IDispatch_Impl for BarAccessible_Impl {
     fn GetTypeInfoCount(&self) -> windows::core::Result<u32> {
         Ok(0)
@@ -499,7 +529,8 @@ impl IDispatch_Impl for BarAccessible_Impl {
 }
 
 impl IAccessible_Impl for BarAccessible_Impl {
-    /// 親はウィンドウオブジェクト（`OBJID_WINDOW`）。標準実装をそのまま返す。
+    /// The parent is the window object (`OBJID_WINDOW`). The standard implementation is returned
+    /// as it is.
     fn accParent(&self) -> windows::core::Result<IDispatch> {
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -509,8 +540,9 @@ impl IAccessible_Impl for BarAccessible_Impl {
                 &IDispatch::IID,
                 &mut ptr,
             )?;
-            // 要求した IID がそのまま入って返る。成功時に null は来ない契約だが、
-            // `from_raw` は null を渡すと未定義動作なので念のため弾く。
+            // The requested IID comes back as it is. The contract is that null does not come on
+            // success, but `from_raw` has undefined behavior when given null, so reject it just in
+            // case.
             if ptr.is_null() {
                 return Err(windows::core::Error::from(E_FAIL));
             }
@@ -522,13 +554,15 @@ impl IAccessible_Impl for BarAccessible_Impl {
         Ok(self.snapshot()?.items.len() as i32)
     }
 
-    /// 項目はすべて「単純要素」（自前の `IDispatch` を持たない child id）なので、規約どおり
-    /// `S_FALSE` を返す。クライアントは親 + child id の組で項目を扱う。
+    /// All items are "simple elements" (child ids that have no `IDispatch` of their own), so
+    /// `S_FALSE` is returned by convention. The client handles an item as a pair of the parent +
+    /// the child id.
     fn get_accChild(&self, _varchild: &VARIANT) -> windows::core::Result<IDispatch> {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// コンテナはウィンドウテキスト（#802 で載せた i18n 名）、項目は [`BarItem::name`]。
+    /// The container is the window text (the i18n name attached in #802), and an item is
+    /// [`BarItem::name`].
     fn get_accName(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         match target_from(varchild)? {
             Target::Container => Ok(BSTR::from(window_text(self.hwnd))),
@@ -539,12 +573,12 @@ impl IAccessible_Impl for BarAccessible_Impl {
         }
     }
 
-    /// 値は持たない（名前がすべて）。
+    /// It has no value (the name is everything).
     fn get_accValue(&self, _varchild: &VARIANT) -> windows::core::Result<BSTR> {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// 補足説明は持たない。バーの項目は名前だけで用が足りる。
+    /// It has no supplementary description. The name alone is enough for the items of a bar.
     fn get_accDescription(&self, _varchild: &VARIANT) -> windows::core::Result<BSTR> {
         Err(windows::core::Error::from(S_FALSE))
     }
@@ -589,25 +623,27 @@ impl IAccessible_Impl for BarAccessible_Impl {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// キーボードフォーカスのある項目。バー自身にフォーカスが無ければ「該当なし」。
+    /// The item that has the keyboard focus. "Not applicable" if the bar itself has no focus.
     fn accFocus(&self) -> windows::core::Result<VARIANT> {
         let snapshot = self.snapshot()?;
-        // フォーカスの権威は項目状態（`item_state` の `bar_focused`）と同じものを使う。
-        // ここを `has_focus` に固定すると、`WS_EX_NOACTIVATE` のポップアップメニュー（#853）で
-        // 項目だけ FOCUSED を主張して `accFocus` が空になる（`BarSnapshot::focus_authority`）。
+        // The authority of the focus uses the same thing as the item state (the `bar_focused` of
+        // `item_state`). If this were fixed to `has_focus`, in a `WS_EX_NOACTIVATE` popup menu
+        // (#853) only the item would claim FOCUSED and `accFocus` would be empty
+        // (`BarSnapshot::focus_authority`).
         if !snapshot.bar_focused(self.hwnd) {
             return Ok(variant_empty());
         }
         Ok(focused_index(&snapshot).map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
     }
 
-    /// 選択されている項目。バーの項目は単一選択なので `VT_I4` か `VT_EMPTY` にしかならない。
+    /// The selected item. The items of a bar are single-select, so it can only be `VT_I4` or
+    /// `VT_EMPTY`.
     fn accSelection(&self) -> windows::core::Result<VARIANT> {
         let snapshot = self.snapshot()?;
         Ok(selected_index(&snapshot).map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
     }
 
-    /// 項目の既定アクション（「押す」「移動」など）。コンテナは持たない。
+    /// The default action of an item ("Press", "Go", etc.). The container has none.
     fn get_accDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         let Target::Item(index) = target_from(varchild)? else {
             return Err(windows::core::Error::from(S_FALSE));
@@ -620,11 +656,12 @@ impl IAccessible_Impl for BarAccessible_Impl {
             .ok_or_else(|| windows::core::Error::from(S_FALSE))
     }
 
-    /// 支援技術からの選択操作。
+    /// A selection operation from assistive technology.
     ///
-    /// 選択できる項目（タブ・ドライブ）への `TAKESELECTION` は既定アクションと同じ意味なので
-    /// そこへ流す。選択の概念を持たないボタンに対しては拒否する（「押した」ことにしてしまうと、
-    /// 読み上げのために選択を辿るクライアントがコマンドを実行してしまう）。
+    /// `TAKESELECTION` on a selectable item (a tab or a drive) means the same as the default
+    /// action, so it is routed there. For a button that has no concept of selection, it is
+    /// rejected (if it were treated as "pressed", a client that walks the selection in order to
+    /// read aloud would execute the command).
     fn accSelect(&self, flagsselect: i32, varchild: &VARIANT) -> windows::core::Result<()> {
         let Target::Item(index) = target_from(varchild)? else {
             return Err(windows::core::Error::from(E_INVALIDARG));
@@ -633,8 +670,9 @@ impl IAccessible_Impl for BarAccessible_Impl {
             .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
         match request {
             SelectRequest::Focus => {
-                // 選択位置を先に移してからフォーカスを渡す。逆にすると `WM_SETFOCUS` の後の
-                // 通知が元の項目を指してから、指定の項目へもう一度送ることになる。
+                // Move the selection position first, then hand over the focus. In the reverse
+                // order, the notification after `WM_SETFOCUS` points at the original item, and
+                // then it would have to be sent again to the specified item.
                 if let Some(focus_item) = self.access.focus_item
                     && !focus_item(self.hwnd, index)
                 {
@@ -653,8 +691,8 @@ impl IAccessible_Impl for BarAccessible_Impl {
                 if !selectable {
                     return Err(windows::core::Error::from(E_INVALIDARG));
                 }
-                // スナップショットを手放してから実行する。実行は親へ同期送信し、親はこのバーを
-                // 読み返す。
+                // Release the snapshot before executing. The execution is sent synchronously to the
+                // parent, and the parent reads this bar back.
                 if (self.access.invoke)(self.hwnd, index) {
                     Ok(())
                 } else {
@@ -664,11 +702,13 @@ impl IAccessible_Impl for BarAccessible_Impl {
         }
     }
 
-    /// スクリーン座標での位置。コンテナはクライアント矩形、項目は [`BarItem::rect`]。
+    /// The position in screen coordinates. The container is the client rectangle, and an item is
+    /// [`BarItem::rect`].
     ///
-    /// 画面に出ていない項目は矩形を持たないため、バーのクライアント矩形を返す（`OFFSCREEN` を
-    /// 立てたうえで「どこにあるか」を尋ねられたときの慣例。空矩形を返すと、クライアントに
-    /// よっては画面左上に置かれたものとして扱われる）。
+    /// An item that is not on the screen has no rectangle, so the client rectangle of the bar is
+    /// returned (the convention when asked "where is it" with `OFFSCREEN` set. If an empty
+    /// rectangle were returned, some clients would treat it as placed at the top left of the
+    /// screen).
     fn accLocation(
         &self,
         pxleft: *mut i32,
@@ -701,7 +741,7 @@ impl IAccessible_Impl for BarAccessible_Impl {
         Ok(())
     }
 
-    /// 空間・論理ナビゲーション。項目は 1 次元の並びとして扱う。
+    /// Spatial and logical navigation. The items are treated as a one-dimensional sequence.
     fn accNavigate(&self, navdir: i32, varstart: &VARIANT) -> windows::core::Result<VARIANT> {
         let start = target_from(varstart)?;
         let count = self.snapshot()?.items.len();
@@ -715,11 +755,13 @@ impl IAccessible_Impl for BarAccessible_Impl {
             (Target::Item(i), NAVDIR_PREVIOUS | NAVDIR_UP | NAVDIR_LEFT) if i > 0 => Some(i - 1),
             _ => None,
         };
-        // 行き先が無いときは `VT_EMPTY` を S_OK で返す（クライアントは「これ以上無い」と読む）。
+        // When there is no destination, return `VT_EMPTY` with S_OK (the client reads it as
+        // "there is nothing further").
         Ok(next.map_or_else(variant_empty, |i| variant_i4(child_id_of(i))))
     }
 
-    /// スクリーン座標のヒットテスト。項目の上なら child id、バー内の余白なら自身、外なら該当なし。
+    /// A hit test in screen coordinates. The child id if it is over an item, the bar itself if it
+    /// is in the margin inside the bar, and "not applicable" if it is outside.
     fn accHitTest(&self, xleft: i32, ytop: i32) -> windows::core::Result<VARIANT> {
         let mut point = POINT { x: xleft, y: ytop };
         unsafe {
@@ -741,12 +783,12 @@ impl IAccessible_Impl for BarAccessible_Impl {
         ))
     }
 
-    /// 既定アクションの実行。
+    /// Executes the default action.
     fn accDoDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<()> {
         let Target::Item(index) = target_from(varchild)? else {
             return Err(windows::core::Error::from(S_FALSE));
         };
-        // アクションを持たない項目（無効なボタン）は実行しない。
+        // An item that has no action (a disabled button) is not executed.
         let has_action = {
             let snapshot = self.snapshot()?;
             item_at(&snapshot, index)?.action.is_some()
@@ -754,7 +796,8 @@ impl IAccessible_Impl for BarAccessible_Impl {
         if !has_action {
             return Err(windows::core::Error::from(S_FALSE));
         }
-        // スナップショットを手放してから実行する（実行は親へ同期送信し、親はこのバーを読み返す）。
+        // Release the snapshot before executing (the execution is sent synchronously to the
+        // parent, and the parent reads this bar back).
         if (self.access.invoke)(self.hwnd, index) {
             Ok(())
         } else {
@@ -775,7 +818,7 @@ impl IAccessible_Impl for BarAccessible_Impl {
     }
 }
 
-/// スナップショットのうち `FOCUSED` が立っている項目。
+/// The item in the snapshot that has `FOCUSED` set.
 fn focused_index(snapshot: &BarSnapshot) -> Option<usize> {
     snapshot
         .items
@@ -783,7 +826,7 @@ fn focused_index(snapshot: &BarSnapshot) -> Option<usize> {
         .position(|i| i.state & STATE_SYSTEM_FOCUSED != 0)
 }
 
-/// スナップショットのうち `SELECTED` が立っている項目。
+/// The item in the snapshot that has `SELECTED` set.
 fn selected_index(snapshot: &BarSnapshot) -> Option<usize> {
     snapshot
         .items
@@ -791,7 +834,8 @@ fn selected_index(snapshot: &BarSnapshot) -> Option<usize> {
         .position(|i| i.state & STATE_SYSTEM_SELECTED != 0)
 }
 
-/// バーのアクセシブル名。#802 が `SetWindowTextW` で載せた i18n 名を読む。
+/// The accessible name of the bar. Reads the i18n name that #802 attached with
+/// `SetWindowTextW`.
 fn window_text(hwnd: HWND) -> String {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
     unsafe {
@@ -806,37 +850,41 @@ fn window_text(hwnd: HWND) -> String {
 }
 
 // ============================================================
-// バーからの入口
+// Entry points from the bar
 // ============================================================
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。クライアント以外の object id は呼び出し側で弾く。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`). An object id other than the client is
+/// rejected by the caller.
 pub(crate) fn on_get_object(hwnd: HWND, wparam: WPARAM, access: BarAccess) -> LRESULT {
     let accessible: IAccessible = BarAccessible { hwnd, access }.into();
     unsafe { LresultFromObject(&IAccessible::IID, wparam, &accessible) }
 }
 
-/// 現在の署名と前回値を比べ、送るべきイベントを求めて前回値を更新する。
+/// Compares the current signature with the previous value, finds the events that should be sent,
+/// and updates the previous value.
 ///
-/// 送出は [`emit`] が別に行う。**バーの状態を借用したまま送らない**ため 2 段に分けている
-/// （WinEvent フックはインプロセスで同期的に走り得るので、その中でクライアントがバーを
-/// 読み返すと借用が競合する）。
+/// The emission is done separately by [`emit`]. It is split into 2 steps so that **nothing is
+/// sent while the state of the bar is borrowed** (a WinEvent hook can run synchronously
+/// in-process, so if the client reads the bar back inside it, the borrows conflict).
 pub(crate) fn events_for(current: BarSignature, last: &mut BarSignature) -> PendingEvents {
     let events = current.events_since(last);
     *last = current;
     events
 }
 
-/// [`events_for`] が求めたイベントを送る。バーの状態を借用していない場所から呼ぶ。
+/// Sends the events that [`events_for`] found. Call it from a place that is not borrowing the
+/// state of the bar.
 pub(crate) fn emit(hwnd: HWND, events: PendingEvents) {
     let client = OBJID_CLIENT.0;
     unsafe {
         if events.reorder {
             NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, client, CHILDID_SELF as i32);
         }
-        // 状態が変わったのは**子項目**なので、`CHILDID_SELF` ではなく child id ごとに送る。
-        // コンテナを指して送ると、クライアントが読み直すのもコンテナ（`get_accState` に項目の
-        // 可否は含まれない）で、既に子の状態をキャッシュしたスクリーンリーダーには古い
-        // 「押せる／押せない」が残る。
+        // It is the **child items** whose state changed, so send per child id rather than to
+        // `CHILDID_SELF`. If it were sent pointing at the container, what the client re-reads is
+        // also the container (the availability of items is not included in `get_accState`), and
+        // a screen reader that has already cached the state of the children keeps the old
+        // "can be pressed / cannot be pressed".
         if let Some(count) = events.state_change {
             for index in 0..count {
                 NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, child_id_of(index));
@@ -851,9 +899,9 @@ pub(crate) fn emit(hwnd: HWND, events: PendingEvents) {
     }
 }
 
-/// `WM_GETOBJECT` の `lparam` がクライアントオブジェクトへの問い合わせか。
+/// Whether the `lparam` of `WM_GETOBJECT` is a query for the client object.
 ///
-/// ウィンドウ枠（`OBJID_WINDOW`）やキャレットは既定の標準オブジェクトに任せる。
+/// The window frame (`OBJID_WINDOW`) and the caret are left to the default standard objects.
 pub(crate) fn is_client_object(lparam: LPARAM) -> bool {
     lparam.0 as i32 == OBJID_CLIENT.0
 }
@@ -862,7 +910,7 @@ pub(crate) fn is_client_object(lparam: LPARAM) -> bool {
 mod tests {
     use super::*;
 
-    /// 項目を持たない検査用スナップショット。
+    /// A snapshot for testing that has no items.
     fn snapshot(focus_authority: Option<bool>) -> BarSnapshot {
         BarSnapshot {
             role: 0,
@@ -874,13 +922,15 @@ mod tests {
 
     #[test]
     fn focus_authority_overrides_the_win32_focus() {
-        // `WS_EX_NOACTIVATE` のポップアップメニュー（#853）は Win32 のフォーカスを取らない。
-        // `bar_focused` がここで `GetFocus()` を見に行ってしまうと、項目だけ FOCUSED を主張して
-        // `accFocus` とコンテナ状態が永久に非 focused になる（＝支援技術が現在項目を
-        // 問い合わせ直せない）。**指定があるときは HWND を見ない**ことを固定する。
+        // A `WS_EX_NOACTIVATE` popup menu (#853) does not take the Win32 focus. If `bar_focused`
+        // went to look at `GetFocus()` here, only the items would claim FOCUSED, and `accFocus`
+        // and the container state would be permanently non-focused (= assistive technology could
+        // not re-query the current item). This pins down that **the HWND is not looked at when
+        // there is a specification**.
         //
-        // フォーカスを持たないスレッドから呼ぶので、`GetFocus()` は NULL を返す。`None` の側は
-        // その NULL と突き合わせる素の経路なので、ここでは指定ありの 2 通りだけを見る。
+        // It is called from a thread that has no focus, so `GetFocus()` returns NULL. The `None`
+        // side is the plain route that compares against that NULL, so here only the two cases
+        // with a specification are checked.
         let stale = HWND(usize::MAX as *mut std::ffi::c_void);
         assert!(snapshot(Some(true)).bar_focused(stale));
         assert!(!snapshot(Some(false)).bar_focused(stale));
@@ -901,7 +951,7 @@ mod tests {
         assert_eq!(target_of(i32::MIN), None);
     }
 
-    /// 既定の材料（可視・バーにフォーカスあり・画面に出ている・実行可能）。
+    /// The default material (visible, the bar has the focus, on the screen, executable).
     fn base_input() -> ItemStateInput {
         ItemStateInput {
             focusable: true,
@@ -920,7 +970,7 @@ mod tests {
             ..base_input()
         });
         assert_ne!(active & STATE_SYSTEM_FOCUSED, 0);
-        // バーが非アクティブなら、フォーカス項目でも FOCUSED は立てない。
+        // If the bar is inactive, FOCUSED is not set even for the focused item.
         let inactive = item_state(ItemStateInput {
             focused: true,
             bar_focused: false,
@@ -941,15 +991,15 @@ mod tests {
 
     #[test]
     fn offscreen_and_invisible_are_distinct() {
-        // 幅不足で落ちたボタン・閉じたドロップダウンの中身＝OFFSCREEN のみ
-        // （「操作すれば辿り着ける」）。
+        // A button dropped for lack of width, or the contents of a closed drop-down = OFFSCREEN
+        // only ("it can be reached by operating").
         let dropped = item_state(ItemStateInput {
             on_screen: false,
             ..base_input()
         });
         assert_ne!(dropped & STATE_SYSTEM_OFFSCREEN.0, 0);
         assert_eq!(dropped & STATE_SYSTEM_INVISIBLE.0, 0);
-        // バーごと非表示＝INVISIBLE のみ（OFFSCREEN は重ねない）。
+        // The whole bar hidden = INVISIBLE only (OFFSCREEN is not stacked on top).
         let hidden_bar = item_state(ItemStateInput {
             on_screen: false,
             bar_visible: false,
@@ -976,7 +1026,7 @@ mod tests {
     fn container_reports_focus_and_visibility_on_top_of_the_bar_specific_bits() {
         let extra = windows::Win32::UI::Accessibility::STATE_SYSTEM_HASPOPUP;
         let focused = container_state(extra, true, true);
-        assert_ne!(focused & extra, 0, "バー固有のビットは残る");
+        assert_ne!(focused & extra, 0, "the bar-specific bit remains");
         assert_ne!(focused & STATE_SYSTEM_FOCUSED, 0);
         assert_ne!(focused & STATE_SYSTEM_FOCUSABLE.0, 0);
         assert_eq!(focused & STATE_SYSTEM_INVISIBLE.0, 0);
@@ -988,11 +1038,12 @@ mod tests {
 
     #[test]
     fn variant_round_trips_the_child_id() {
-        // `VARIANT` の組み立てと読み取りは unsafe な共用体操作なので、両方向を突き合わせる。
+        // Building and reading a `VARIANT` are unsafe union operations, so both directions are
+        // matched against each other.
         for id in [0i32, 1, 42, i32::MAX] {
             assert_eq!(child_id_from(&variant_i4(id)), Some(id), "child id {id}");
         }
-        // 一部のクライアントは「自身」を VT_EMPTY で送る。
+        // Some clients send "itself" as VT_EMPTY.
         assert_eq!(child_id_from(&variant_empty()), Some(CHILDID_SELF as i32));
     }
 
@@ -1003,29 +1054,32 @@ mod tests {
         let reordered = digest(["コピー", "切り取り", "貼り付け"].into_iter());
         let renamed = digest(["切り取り", "コピー", "削除"].into_iter());
         assert_eq!(a, same);
-        // 件数が同じでも並びが変われば版数は変わる（件数比較では取りこぼす）。
+        // Even with the same count, the version changes if the order changes (a count comparison
+        // would miss it).
         assert_ne!(a, reordered);
         assert_ne!(a, renamed);
     }
 
     #[test]
     fn digest_distinguishes_empty_values_from_absence() {
-        // 名前が空の項目が増えても、件数を混ぜているぶん版数が変わる。
+        // Even when items with an empty name are added, the version changes because the count is
+        // mixed in.
         assert_ne!(digest(["", ""].into_iter()), digest([""].into_iter()));
         assert_ne!(digest::<&str>([].into_iter()), digest([""].into_iter()));
     }
 
     #[test]
     fn digest_tracks_which_item_changed_availability() {
-        // 可否は項目ごとに別の版数になる。件数だけ数えていると「2 個が有効」のまま
-        // 入れ替わった場合を取りこぼす。
+        // Availability gives a different version per item. If only the count were counted, a case
+        // where the availability is swapped while staying "2 are enabled" would be missed.
         let a = digest([true, false, true].into_iter());
         assert_eq!(a, digest([true, false, true].into_iter()));
         assert_ne!(a, digest([false, true, true].into_iter()));
         assert_ne!(a, digest([true, true, true].into_iter()));
     }
 
-    /// テスト用の署名。可否の版数は既定のまま（変化させたいテストが上書きする）。
+    /// A signature for tests. The availability version stays at its default (a test that wants
+    /// to change it overrides it).
     fn sig(
         structure: u64,
         focused: Option<usize>,
@@ -1059,7 +1113,8 @@ mod tests {
 
     #[test]
     fn gaining_focus_emits_even_when_the_item_did_not_move() {
-        // 他のコントロールからフォーカスが移ってくると、項目は同じままフォーカスだけ動く。
+        // When the focus moves over from another control, the item stays the same and only the
+        // focus moves.
         let prev = sig(100, Some(1), None, false);
         let next = sig(100, Some(1), None, true);
         assert_eq!(next.events_since(&prev).focus, Some(child_id_of(1)));
@@ -1067,7 +1122,8 @@ mod tests {
 
     #[test]
     fn losing_focus_emits_nothing() {
-        // フォーカス先のコントロールが自分で送るため、失った側は黙る。
+        // The control that receives the focus sends it itself, so the side that lost it stays
+        // silent.
         let prev = sig(100, Some(1), None, true);
         let next = sig(100, Some(1), None, false);
         assert_eq!(next.events_since(&prev).focus, None);
@@ -1075,8 +1131,8 @@ mod tests {
 
     #[test]
     fn selection_is_reported_even_while_the_bar_is_not_focused() {
-        // タブは別ペインの操作でも切り替わり、ドライブはナビゲーションに追随する。
-        // フォーカスと連動させると、その変化が無音になる。
+        // A tab is switched even by an operation in the other pane, and the drive follows
+        // navigation. If it were tied to the focus, that change would go silent.
         let prev = sig(100, None, Some(0), false);
         let next = sig(100, None, Some(1), false);
         let events = next.events_since(&prev);
@@ -1106,8 +1162,9 @@ mod tests {
 
     #[test]
     fn availability_change_maps_to_state_change_not_reorder() {
-        // 可否が入れ替わっても名前も並びも変わらない。REORDER で伝えると「項目が並び替わった」
-        // という別の意味になるため、専用のイベントで送る。
+        // Even when the availability is swapped, neither the names nor the order change. Conveying
+        // it with REORDER would carry a different meaning, "the items were rearranged", so it is
+        // sent with a dedicated event.
         let prev = sig(100, None, None, false);
         let next = BarSignature { states: 7, ..prev };
         let events = next.events_since(&prev);
@@ -1118,9 +1175,10 @@ mod tests {
 
     #[test]
     fn state_change_carries_every_item_not_the_container() {
-        // 状態が変わったのは子項目なので、通知先は child id 1..=count。コンテナ
-        // （`CHILDID_SELF`）を指すと、クライアントが読み直すのもコンテナで、その
-        // `get_accState` に項目の可否は入っていない＝古い可否がキャッシュに残る。
+        // It is the child items whose state changed, so the notification targets are child ids
+        // 1..=count. If it pointed at the container (`CHILDID_SELF`), what the client re-reads
+        // is also the container, and its `get_accState` does not contain the availability of
+        // items = the old availability remains in the cache.
         let prev = BarSignature {
             item_count: 5,
             ..sig(100, None, None, false)
@@ -1131,7 +1189,8 @@ mod tests {
 
     #[test]
     fn an_empty_bar_has_nothing_to_notify_about() {
-        // 項目が 1 つも無いバーでは、可否の版数が動いても送り先が無い。
+        // For a bar with no items at all, there is no destination even if the availability
+        // version moves.
         let prev = BarSignature {
             item_count: 0,
             ..sig(100, None, None, false)
@@ -1146,7 +1205,8 @@ mod tests {
         let current = sig(1, Some(0), Some(0), true);
         assert!(events_for(current, &mut last).reorder);
         assert_eq!(last, current);
-        // 2 回目は差分が無いので何も出ない（呼び過ぎても無害）。
+        // The second time there is no difference, so nothing comes out (calling too often is
+        // harmless).
         assert_eq!(events_for(current, &mut last), PendingEvents::default());
     }
 
@@ -1160,7 +1220,8 @@ mod tests {
             resolve_select(SELFLAG_TAKEFOCUS),
             Some(SelectRequest::Focus)
         );
-        // 選択とフォーカスを同時に要求されたら選択が優先（フォーカスは実行に伴って動く）。
+        // If selection and focus are requested at the same time, selection takes priority (the
+        // focus moves along with the execution).
         assert_eq!(
             resolve_select(SELFLAG_TAKESELECTION | SELFLAG_TAKEFOCUS),
             Some(SelectRequest::Take)
@@ -1169,12 +1230,13 @@ mod tests {
 
     #[test]
     fn multi_selection_flags_are_rejected_rather_than_rounded() {
-        // バーの項目は単一選択。近いものへ丸めると利用者の意図と違う操作になる。
+        // The items of a bar are single-select. Rounding to something close would give an
+        // operation different from the user's intent.
         assert!(resolve_select(SELFLAG_ADDSELECTION).is_none());
         assert!(resolve_select(SELFLAG_REMOVESELECTION).is_none());
         assert!(resolve_select(SELFLAG_EXTENDSELECTION).is_none());
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_ADDSELECTION).is_none());
-        // SELFLAG_NONE（何も要求しない）は操作にならない。
+        // SELFLAG_NONE (requests nothing) does not amount to an operation.
         assert!(resolve_select(0).is_none());
     }
 }

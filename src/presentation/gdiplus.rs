@@ -1,12 +1,14 @@
-//! GDI+ による角丸のアンチエイリアス描画（#675）。
+//! Anti-aliased drawing of rounded corners with GDI+ (#675).
 //!
-//! GDI の `RoundRect` / `CreateRoundRectRgn` は角がジャギーになり、Fluent の 4px 角丸だと
-//! 階段が目立つ。GDI+ は同じ HDC へアンチエイリアス付きで描けるため、既存のダブルバッファ
-//! 構成（`CreateCompatibleDC` + `CreateCompatibleBitmap`）をそのまま使って差し替えられる。
+//! The corners of GDI's `RoundRect` / `CreateRoundRectRgn` are jagged, and with Fluent's 4px
+//! corner radius the staircase is noticeable. GDI+ can draw to the same HDC with anti-aliasing, so
+//! it can be swapped in while keeping the existing double-buffer setup (`CreateCompatibleDC` +
+//! `CreateCompatibleBitmap`) as it is.
 //!
-//! GDI+ はプロセス単位の初期化が要る。[`startup`] を UI スレッドの起動時に一度だけ呼び、
-//! 終了時に [`shutdown`] で対称に解放する（`main_window` の `OleInitialize` / `OleUninitialize`
-//! と同じ位置）。初期化前に描画 API を呼んでも落ちはせず、単に描画されない。
+//! GDI+ needs per-process initialization. Call [`startup`] once when the UI thread starts, and
+//! release it symmetrically with [`shutdown`] at exit (the same positions as `OleInitialize` /
+//! `OleUninitialize` in `main_window`). Calling a drawing API before initialization does not
+//! crash, it simply draws nothing.
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::HDC;
@@ -19,12 +21,13 @@ use windows::Win32::Graphics::GdiPlus::{
     SmoothingModeAntiAlias, Status, UnitPixel,
 };
 
-/// `GdiplusStartup` が返すトークン。[`shutdown`] へ渡す。
+/// The token that `GdiplusStartup` returns. Pass it to [`shutdown`].
 pub struct GdiplusToken(usize);
 
-/// GDI+ をプロセスに初期化する。UI スレッドの起動時に一度だけ呼ぶ。
+/// Initializes GDI+ for the process. Call once when the UI thread starts.
 ///
-/// 失敗しても致命的ではない（角丸描画が効かないだけ）ため `Option` を返す。
+/// A failure is not fatal (only the rounded-corner drawing stops working), so it returns an
+/// `Option`.
 pub fn startup() -> Option<GdiplusToken> {
     let input = GdiplusStartupInput {
         GdiplusVersion: 1,
@@ -40,17 +43,17 @@ pub fn startup() -> Option<GdiplusToken> {
     }
 }
 
-/// [`startup`] と対称に GDI+ を解放する。初期化した同じスレッドから呼ぶ。
+/// Releases GDI+ symmetrically with [`startup`]. Call from the same thread that initialized it.
 pub fn shutdown(token: GdiplusToken) {
     unsafe { GdiplusShutdown(token.0) };
 }
 
-/// COLORREF (0x00BBGGRR) を GDI+ の不透明 ARGB へ変換する。
+/// Converts a COLORREF (0x00BBGGRR) to an opaque GDI+ ARGB.
 fn to_argb(color: COLORREF) -> u32 {
     to_argb_alpha(color, 0xFF)
 }
 
-/// COLORREF (0x00BBGGRR) を指定アルファの GDI+ ARGB へ変換する。
+/// Converts a COLORREF (0x00BBGGRR) to a GDI+ ARGB with the given alpha.
 fn to_argb_alpha(color: COLORREF, alpha: u8) -> u32 {
     let r = color.0 & 0xFF;
     let g = (color.0 >> 8) & 0xFF;
@@ -58,16 +61,16 @@ fn to_argb_alpha(color: COLORREF, alpha: u8) -> u32 {
     ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
 }
 
-/// HDC に紐づくアンチエイリアス描画面。
+/// An anti-aliased drawing surface bound to an HDC.
 ///
-/// HDC のクリップ領域は生成時点のものを引き継ぐため、クリップを設定したあとに作ること。
-/// 1 回の `WM_PAINT` につき 1 つ作って使い回す（行ごとに作ると生成コストが乗る）。
+/// The HDC's clip region is inherited as of creation time, so create it after setting the clip.
+/// Create one per `WM_PAINT` and reuse it (creating one per row adds creation cost).
 pub struct AaCanvas {
     graphics: *mut GpGraphics,
 }
 
 impl AaCanvas {
-    /// 失敗時は `None`（GDI+ 未初期化など）。呼び出し元は GDI 描画へフォールバックする。
+    /// `None` on failure (GDI+ not initialized, etc.). The caller falls back to GDI drawing.
     pub fn new(hdc: HDC) -> Option<Self> {
         let mut graphics: *mut GpGraphics = std::ptr::null_mut();
         let status = unsafe { GdipCreateFromHDC(hdc, &mut graphics) };
@@ -76,16 +79,17 @@ impl AaCanvas {
         }
         unsafe {
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            // GDI+ の既定（`PixelOffsetModeNone`）はピクセル**中心**が整数座標にあるため、
-            // 0.5 インセットした 1px 線がピクセル境界へ落ち、2 ピクセルに滲んで濁る。
-            // `PixelOffsetModeHalf` で中心を (0.5, 0.5) にすると、整数境界の塗りと
-            // 半整数中心の 1px 線がどちらもピクセルへぴったり載る。
+            // GDI+'s default (`PixelOffsetModeNone`) puts the pixel **center** at integer
+            // coordinates, so a 1px line inset by 0.5 falls on a pixel boundary and bleeds into 2
+            // pixels, looking muddy. With `PixelOffsetModeHalf` the center is at (0.5, 0.5), and
+            // both the fill at integer boundaries and the 1px line at half-integer centers sit
+            // exactly on pixels.
             GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
         }
         Some(Self { graphics })
     }
 
-    /// 角丸矩形の塗り。`radius` は半径（px）。
+    /// Fills a rounded rectangle. `radius` is the radius (px).
     pub fn fill_round_rect(&self, rect: RECT, radius: i32, color: COLORREF) {
         let Some(path) = RoundPath::new(rect, radius, 0.0) else {
             return;
@@ -99,14 +103,16 @@ impl AaCanvas {
         }
     }
 
-    /// 角丸矩形をアルファ付きで塗る（#682）。`alpha` は 0（透明）..=255（不透明）。
+    /// Fills a rounded rectangle with alpha (#682). `alpha` is 0 (transparent)..=255 (opaque).
     ///
-    /// 地の色が分かっている面では [`lerp_color`](crate::presentation::motion::lerp_color) で
-    /// 補間した不透明色を [`fill_round_rect`](Self::fill_round_rect) へ渡せば足りる。こちらは
-    /// **地が無い面**（Mica 帯上のコマンドバーは背景を塗らずグラスを透かす, #822）で hover を
-    /// フェードさせるために要る。GDI+ が既にバッファへ入っている画素と合成するので、
-    /// 32bpp DIB（[`GlassBuffer`](crate::presentation::glass_buffer::GlassBuffer)）でも
-    /// 従来の DDB でも同じ呼び方で使える。
+    /// On a surface whose background color is known, passing the opaque color interpolated with
+    /// [`lerp_color`](crate::presentation::motion::lerp_color) to
+    /// [`fill_round_rect`](Self::fill_round_rect) is enough. This one is needed to fade the hover
+    /// on a **surface with no background** (the command bar on the Mica band does not paint a
+    /// background and lets the glass show through, #822). GDI+ composites with the pixels already
+    /// in the buffer, so it can be used the same way with a 32bpp DIB
+    /// ([`GlassBuffer`](crate::presentation::glass_buffer::GlassBuffer)) and with a conventional
+    /// DDB.
     pub fn fill_round_rect_alpha(&self, rect: RECT, radius: i32, color: COLORREF, alpha: u8) {
         if alpha == 0 {
             return;
@@ -125,10 +131,12 @@ impl AaCanvas {
         }
     }
 
-    /// `rect` に内接する楕円の円弧。`start` / `sweep` は度（GDI+ の規約: 3 時方向が 0 度、
-    /// 正の値で**時計回り**）。両端は丸めた線端で描く（#679 の進行リング）。
+    /// An arc of the ellipse inscribed in `rect`. `start` / `sweep` are in degrees (GDI+
+    /// convention: the 3 o'clock direction is 0 degrees, and a positive value is **clockwise**).
+    /// Both ends are drawn with rounded line caps (the progress ring of #679).
     ///
-    /// [`frame_round_rect`] と同じく、線幅の半分だけ矩形を内側へ寄せて中心をピクセルへ合わせる。
+    /// As with [`frame_round_rect`], the rectangle is moved inward by half the line width so that
+    /// the center lands on the pixel.
     pub fn draw_arc(&self, rect: RECT, color: COLORREF, width: f32, start: f32, sweep: f32) {
         let inset = width / 2.0;
         let x = rect.left as f32 + inset;
@@ -152,10 +160,11 @@ impl AaCanvas {
         }
     }
 
-    /// 角丸矩形の枠線。`width` は線幅（px）。
+    /// The outline of a rounded rectangle. `width` is the line width (px).
     ///
-    /// GDI+ の線はパス中心に太さが乗るため、1px 線が矩形の内外へ半分ずつはみ出さないよう
-    /// パスを内側へ `width / 2` インセットして中心をピクセル中心に合わせる。
+    /// A GDI+ line puts its thickness on the center of the path, so to keep a 1px line from
+    /// sticking out half inside and half outside the rectangle, the path is inset inward by
+    /// `width / 2` and the center is aligned to the pixel center.
     pub fn frame_round_rect(&self, rect: RECT, radius: i32, color: COLORREF, width: f32) {
         let Some(path) = RoundPath::new(rect, radius, width / 2.0) else {
             return;
@@ -178,11 +187,12 @@ impl Drop for AaCanvas {
     }
 }
 
-/// 角丸矩形のパス。Drop で解放する。
+/// The path of a rounded rectangle. Released on Drop.
 struct RoundPath(*mut GpPath);
 
 impl RoundPath {
-    /// `inset` は矩形を内側へ縮める量（枠線のピクセル中心合わせ用）。
+    /// `inset` is the amount by which the rectangle is shrunk inward (for aligning an outline to
+    /// the pixel center).
     fn new(rect: RECT, radius: i32, inset: f32) -> Option<Self> {
         let left = rect.left as f32 + inset;
         let top = rect.top as f32 + inset;
@@ -193,7 +203,7 @@ impl RoundPath {
         if w <= 0.0 || h <= 0.0 {
             return None;
         }
-        // 半径が辺の半分を超えるとアークが破綻するのでクランプする。
+        // A radius over half a side breaks the arc, so clamp it.
         let r = (radius as f32).min(w / 2.0).min(h / 2.0).max(0.0);
         let d = r * 2.0;
 
@@ -208,7 +218,7 @@ impl RoundPath {
                 let _ = GdipAddPathArc(path, right - d, bottom - d, d, d, 0.0, 90.0);
                 let _ = GdipAddPathArc(path, left, bottom - d, d, d, 90.0, 90.0);
             } else {
-                // 半径 0 はアークが描けないので直線 4 辺で組む。
+                // Radius 0 cannot draw an arc, so build it from 4 straight sides.
                 use windows::Win32::Graphics::GdiPlus::GdipAddPathLine;
                 let _ = GdipAddPathLine(path, left, top, right, top);
                 let _ = GdipAddPathLine(path, right, top, right, bottom);
@@ -233,7 +243,7 @@ mod tests {
 
     #[test]
     fn to_argb_swaps_colorref_byte_order() {
-        // COLORREF は 0x00BBGGRR、GDI+ は 0xAARRGGBB。
+        // COLORREF is 0x00BBGGRR, GDI+ is 0xAARRGGBB.
         assert_eq!(to_argb(COLORREF(0x00E8F3E5)), 0xFFE5F3E8);
         assert_eq!(to_argb(COLORREF(0x00FFE8CC)), 0xFFCCE8FF);
     }
@@ -246,7 +256,8 @@ mod tests {
 
     #[test]
     fn to_argb_alpha_keeps_the_color_and_only_changes_the_alpha_byte() {
-        // 同じ COLORREF なら下位 24bit は不透明版と一致し、上位 8bit だけが差し替わる。
+        // For the same COLORREF the low 24 bits match the opaque version, and only the high 8 bits
+        // are swapped.
         let color = COLORREF(0x00E8F3E5);
         assert_eq!(to_argb_alpha(color, 0xFF), to_argb(color));
         assert_eq!(to_argb_alpha(color, 0x80), 0x80E5F3E8);

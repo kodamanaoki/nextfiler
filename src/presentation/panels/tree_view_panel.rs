@@ -1,13 +1,14 @@
-//! 左サイドバーのツリービューの URL 追従を担う [`Panel`] 実装。
+//! The [`Panel`] implementation in charge of making the tree view in the left side-pane Panel area
+//! follow the URL.
 //!
-//! Dolphin の Folders パネル相当。アクティブ URL の変更時にツリーの展開・選択を
-//! 現在パスへ同期する。
+//! The equivalent of Dolphin's Folders panel. When the active URL changes, it syncs the tree's
+//! expansion and selection to the current path.
 
 use super::{Panel, PanelContext};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::TreeController;
 
-/// ツリービューの展開・選択をアクティブ URL に追従させる Panel。
+/// A Panel that makes the tree view's expansion and selection follow the active URL.
 #[derive(Default)]
 pub struct TreeViewPanel {
     url: Option<VirtualPath>,
@@ -29,9 +30,10 @@ impl Panel for TreeViewPanel {
     }
 
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool {
-        // ツリー選択のロック中（#1898）は追随しない。追随するとペインの移動のたびに
-        // ロックした選択が現在地へ引き戻され、ロックの意味が無くなる。保持値（`url`）は
-        // `set_url` が更新済みで、解除時は `TreeController::set_locked` が現在地へ揃え直す。
+        // While the tree selection is locked (#1898), do not follow. If it followed, the locked
+        // selection would be pulled back to the current location on every pane move, and the lock
+        // would be meaningless. The held value (`url`) has already been updated by `set_url`, and
+        // on unlock `TreeController::set_locked` re-aligns it to the current location.
         if TreeController::is_locked(ctx.state) {
             return true;
         }
@@ -39,7 +41,8 @@ impl Panel for TreeViewPanel {
         true
     }
 
-    /// フォルダー内容は URL と独立に変わり得る（ファイル操作後など）ため、強制再同期に応答する。
+    /// Folder content can change independently of the URL (after a file operation, etc.), so it
+    /// responds to the forced resync.
     fn supports_forced_reload(&self) -> bool {
         true
     }

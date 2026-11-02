@@ -1,20 +1,23 @@
-//! chord 文字列（`"Ctrl+Shift+N"` / `"Delete"` / `"\\"` 等）と [`Chord`] の相互変換（#41）。
+//! Conversion between chord strings (`"Ctrl+Shift+N"` / `"Delete"` / `"\\"`, etc.) and [`Chord`]
+//! (#41).
 //!
-//! 設定ファイル `[keybindings]` のキーはこの文字列表現で書く。パーサは
-//! 「`Ctrl+` / `Alt+` / `Shift+`（大小無視）の修飾子 + キートークン」を解釈する。
-//! `Alt` は履歴移動（`Alt+Left` / `Alt+Right`、#1037）で使う。`Meta` / `Win` 等は未対応
-//! （明示的にエラーにする）。
+//! The keys of the `[keybindings]` section of the config file are written in this string form. The
+//! parser reads "modifiers (`Ctrl+` / `Alt+` / `Shift+`, case-insensitive) + a key token".
+//! `Alt` is used for history navigation (`Alt+Left` / `Alt+Right`, #1037). `Meta` / `Win` etc. are
+//! not supported (they are explicitly an error).
 //!
-//! ## 物理配列の注意
+//! ## Note on the physical layout
 //!
-//! `:`（[`KEY_COLON`] = `VK_OEM_1`）・`^`（[`KEY_CARET`] = `VK_OEM_7`）・
-//! `\`（[`KEY_BACKSLASH`] = `VK_OEM_5`）は **JIS 物理配列前提の刻印**。同じ仮想キーコードは
-//! ANSI 配列では別の刻印（例 `VK_OEM_1` は ANSI で `;`）になるため、ここで受け付ける記号は
-//! 「仮想キーコードに対応する JIS 刻印」であることに注意（[`binding`](super) 冒頭の設計メモ参照）。
+//! `:` ([`KEY_COLON`] = `VK_OEM_1`), `^` ([`KEY_CARET`] = `VK_OEM_7`) and
+//! `\` ([`KEY_BACKSLASH`] = `VK_OEM_5`) are **key-cap labels that assume the JIS physical layout**.
+//! The same virtual key code has a different label on the ANSI layout (for example `VK_OEM_1` is
+//! `;` on ANSI), so note that the symbols accepted here are "the JIS key-cap labels that correspond
+//! to the virtual key codes" (see the design note at the top of [`binding`](super)).
 //!
-//! 例外は `=`（[`KEY_EQUAL`] = `VK_OEM_PLUS`）で、これは **US 刻印**で名付けている。US 配列の
-//! ピン留めの既定（#1529）を書き表すために加えたキーで、JIS では同じ仮想キーが `;` キーになる
-//! （JIS の `;` と書くと ANSI の `VK_OEM_1` の刻印と紛らわしいため `=` を名前にした）。
+//! The exception is `=` ([`KEY_EQUAL`] = `VK_OEM_PLUS`), which is named by its **US key-cap
+//! label**. It is a key added to write the default pin key of the US layout (#1529); on JIS the
+//! same virtual key is the `;` key (writing the JIS `;` would be easy to confuse with the ANSI
+//! label of `VK_OEM_1`, so `=` was made the name).
 
 use super::{Chord, Modifiers};
 use crate::presentation::keyboard::constants::*;
@@ -23,7 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
-/// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
+/// Named keys (multi-character tokens) -> virtual key code. Matched in lower case. Includes
+/// aliases.
 const NAMED_KEYS: &[(&str, u16)] = &[
     ("space", VK_SPACE.0),
     ("delete", VK_DELETE.0),
@@ -56,7 +60,7 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("equals", KEY_EQUAL),
 ];
 
-/// キートークン（修飾子を除いた末尾セグメント）→ 仮想キーコード。
+/// Key token (the last segment, without the modifiers) -> virtual key code.
 fn key_to_vk(token: &str) -> Option<u16> {
     let t = token.trim();
     let chars: Vec<char> = t.chars().collect();
@@ -66,7 +70,7 @@ fn key_to_vk(token: &str) -> Option<u16> {
             return Some(ch.to_ascii_uppercase() as u16);
         }
         if ch.is_ascii_digit() {
-            // '0'..'9'(0x30..0x39) はそのまま数字キーの仮想キーコード。
+            // '0'..'9' (0x30..0x39) are the virtual key codes of the digit keys as they are.
             return Some(ch as u16);
         }
         return match ch {
@@ -79,7 +83,7 @@ fn key_to_vk(token: &str) -> Option<u16> {
         };
     }
     let lower = t.to_ascii_lowercase();
-    // F1..F24。
+    // F1..F24.
     if let Some(rest) = lower.strip_prefix('f')
         && let Ok(n) = rest.parse::<u16>()
         && (1..=24).contains(&n)
@@ -92,22 +96,24 @@ fn key_to_vk(token: &str) -> Option<u16> {
         .map(|(_, vk)| *vk)
 }
 
-/// chord 文字列を [`Chord`] へパースする。失敗時は警告に使う説明メッセージを返す。
+/// Parses a chord string into a [`Chord`]. On failure, returns a descriptive message used for the
+/// warning.
 ///
-/// 受理例: `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Alt+Left"` / `"Delete"` / `"F2"` /
-/// `"\\"` / `":"`。修飾子は `Ctrl` / `Alt` / `Shift`（大小無視）のみ。`Meta` / `Win` 等は
-/// 未対応でエラー。
+/// Accepted examples: `"K"` / `"Shift+C"` / `"Ctrl+Insert"` / `"Alt+Left"` / `"Delete"` / `"F2"` /
+/// `"\\"` / `":"`. The only modifiers are `Ctrl` / `Alt` / `Shift` (case-insensitive). `Meta` /
+/// `Win` etc. are not supported and are an error.
 pub fn parse_chord(s: &str) -> Result<Chord, String> {
     let mut ctrl = false;
     let mut shift = false;
     let mut alt = false;
-    // 注意: `+` を区切りにして「修飾子 + キー」を分離する。現行の対応キー集合（英数字・
-    // F1-24・named/symbol キー `\` `:` `^` `/` `=`）は `+` を含まないため安全だが、将来 `+`
-    // （`VK_OEM_PLUS` の Shift 刻印。同じキーはいま `=` と書く）や `;`（ANSI 配列での
-    // `VK_OEM_1` 刻印）のように `+` を含む／紛らわしい
-    // 記号キーを対応表へ加える場合は、このトークン化（末尾セグメント＝キー）の見直しが必要。
+    // Note: `+` is the delimiter that separates "modifiers + key". The current set of supported
+    // keys (alphanumerics, F1-24, and the named/symbol keys `\` `:` `^` `/` `=`) contains no `+`,
+    // so this is safe, but if a symbol key that contains `+` or is confusable with it is added to
+    // the table later, such as `+` (the Shift label of `VK_OEM_PLUS`; that same key is now written
+    // `=`) or `;` (the `VK_OEM_1` label on the ANSI layout), this tokenization (last segment = the
+    // key) has to be revisited.
     let parts: Vec<&str> = s.split('+').collect();
-    // 末尾セグメントがキー、それ以外が修飾子。
+    // The last segment is the key; the others are modifiers.
     let (mods, key_seg) = parts.split_at(parts.len() - 1);
     let key_tok = key_seg[0].trim();
     for m in mods {
@@ -115,14 +121,14 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
             "ctrl" | "control" => ctrl = true,
             "shift" => shift = true,
             "alt" => alt = true,
-            "" => return Err(format!("空の修飾子があります: '{s}'")),
+            "" => return Err(format!("empty modifier: '{s}'")),
             "meta" | "win" | "super" | "cmd" => {
-                return Err(format!("未対応の修飾子 '{}': '{s}'", m.trim()));
+                return Err(format!("unsupported modifier '{}': '{s}'", m.trim()));
             }
-            other => return Err(format!("不明な修飾子 '{other}': '{s}'")),
+            other => return Err(format!("unknown modifier '{other}': '{s}'")),
         }
     }
-    let key = key_to_vk(key_tok).ok_or_else(|| format!("不明なキー名 '{key_tok}': '{s}'"))?;
+    let key = key_to_vk(key_tok).ok_or_else(|| format!("unknown key name '{key_tok}': '{s}'"))?;
     Ok(Chord {
         key,
         ctrl,
@@ -131,16 +137,19 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
     })
 }
 
-/// 二段ストローク（`"X K"`、#1351）を含みうる chord 文字列を `(1 打目, 2 打目)` へパースする。
+/// Parses a chord string that may contain a two-stroke sequence (`"X K"`, #1351) into
+/// `(first stroke, second stroke)`.
 ///
-/// 空白区切りで 2 打まで（連続空白・前後空白は 1 区切り扱い）。各打は [`parse_chord`] で解釈する。
-/// 空白が無ければ `(chord, None)`。3 打以上・空文字列はエラー。[`parse_chord`] 自体は変えない
-/// （`global_hotkey` が共有する）。
+/// Strokes are separated by whitespace, up to 2 strokes (runs of whitespace and leading or trailing
+/// whitespace count as one separator). Each stroke is interpreted by [`parse_chord`]. With no
+/// whitespace the result is `(chord, None)`. Three or more strokes, or an empty string, is an
+/// error. [`parse_chord`] itself is unchanged (`global_hotkey` shares it).
 ///
-/// **`+` に接する空白は打の区切りにしない。** [`parse_chord`] は `+` で割った各トークンを trim
-/// するので、#1351 以前は `"Ctrl + Insert"` のような書き方も通っていた。空白で素直に割ると
-/// これが 3 打（`Ctrl` / `+` / `Insert`）になって黙って無視される（警告はログにしか出ない）ため、
-/// 前の語が `+` で終わるか次の語が `+` で始まるときは同じ打へ繋ぐ。
+/// **Whitespace next to a `+` is not a stroke separator.** [`parse_chord`] trims each token it
+/// splits on `+`, so before #1351 a spelling such as `"Ctrl + Insert"` also worked. Splitting
+/// plainly on whitespace would turn it into 3 strokes (`Ctrl` / `+` / `Insert`) that are silently
+/// ignored (the warning goes only to the log), so when the previous word ends with `+` or the next
+/// word starts with `+`, the words are joined into the same stroke.
 pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
     let mut words: Vec<String> = Vec::new();
     for word in s.split_whitespace() {
@@ -151,7 +160,7 @@ pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
     }
     let mut strokes = words.iter();
     let Some(first) = strokes.next() else {
-        return Err(format!("空のキー指定です: '{s}'"));
+        return Err(format!("empty key specification: '{s}'"));
     };
     let first = parse_chord(first)?;
     let Some(second) = strokes.next() else {
@@ -160,18 +169,19 @@ pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
     let second = parse_chord(second)?;
     if strokes.next().is_some() {
         return Err(format!(
-            "3 打以上のキー列は指定できません（2 打まで）: '{s}'"
+            "a key sequence of 3 or more strokes cannot be specified (2 strokes at most): '{s}'"
         ));
     }
     Ok((first, Some(second)))
 }
 
-/// 修飾子だけの文字列（インクリメンタルサーチの起動修飾、#1380）を解釈する。
+/// Interprets a modifiers-only string (the trigger modifiers of the incremental search, #1380).
 ///
-/// [`parse_chord`] と同じ修飾子トークン（`Ctrl`/`Control`/`Shift`/`Alt`、大小無視・順不同）を
-/// 受理するが、キーは含まない。`"none"`（大小無視・前後空白は trim）または空文字は
-/// 「割り当てなし」＝`Ok(None)`。`Meta`/`Win` 等・キートークンを含む文字列（`"Ctrl+K"` 等）・
-/// 空の修飾子（`"Ctrl+"`）はエラー。
+/// It accepts the same modifier tokens as [`parse_chord`] (`Ctrl`/`Control`/`Shift`/`Alt`,
+/// case-insensitive, in any order) but contains no key. `"none"` (case-insensitive, leading and
+/// trailing whitespace trimmed) or an empty string means "no binding", i.e. `Ok(None)`.
+/// `Meta`/`Win` etc., a string that contains a key token (`"Ctrl+K"` etc.), and an empty modifier
+/// (`"Ctrl+"`) are errors.
 pub fn parse_modifiers(s: &str) -> Result<Option<Modifiers>, String> {
     let trimmed = s.trim();
     if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
@@ -185,25 +195,27 @@ pub fn parse_modifiers(s: &str) -> Result<Option<Modifiers>, String> {
             "ctrl" | "control" => ctrl = true,
             "shift" => shift = true,
             "alt" => alt = true,
-            "" => return Err(format!("空の修飾子があります: '{s}'")),
-            other => return Err(format!("不明な修飾子 '{other}': '{s}'")),
+            "" => return Err(format!("empty modifier: '{s}'")),
+            other => return Err(format!("unknown modifier '{other}': '{s}'")),
         }
     }
     Ok(Some(Modifiers { ctrl, shift, alt }))
 }
 
-/// 仮想キーコード → 表示用のキー名（正規形）。[`format_chord`] と往復するための逆引き。
+/// Virtual key code -> key name for display (canonical form). The reverse lookup that round-trips
+/// with [`format_chord`].
 ///
-/// **[`parse_chord`] と往復できる表記であることが不変条件**（`round_trips_via_format` が固定）。
-/// 画面に出す表記は [`display_key`] がこれを土台に矢印だけ記号へ置き換えたもので、往復性は
-/// ここが担う。モジュール外の読者は [`format_chord`] / [`display_chord`] のどちらかを使うので、
-/// この関数自体は私有でよい。
+/// **The invariant is that the notation round-trips with [`parse_chord`]** (pinned by
+/// `round_trips_via_format`). The notation shown on screen is [`display_key`], which takes this as
+/// its base and replaces only the arrows with symbols; the round-trip property is carried here.
+/// Readers outside the module use either [`format_chord`] or [`display_chord`], so this function
+/// itself can stay private.
 fn vk_to_name(vk: u16) -> String {
-    // 英字（0x41..0x5A）/ 数字（0x30..0x39）はそのまま 1 文字。
+    // Letters (0x41..0x5A) / digits (0x30..0x39) are the single character as they are.
     if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
         return char::from(vk as u8).to_string();
     }
-    // F1..F24。
+    // F1..F24.
     if (VK_F1.0..=VK_F1.0 + 23).contains(&vk) {
         return format!("F{}", vk - VK_F1.0 + 1);
     }
@@ -232,8 +244,8 @@ fn vk_to_name(vk: u16) -> String {
     }
 }
 
-/// [`Chord`] を正規形の chord 文字列へ。`Ctrl+` → `Alt+` → `Shift+` → キー名の順で連結する
-/// （Windows の慣習的な並び）。
+/// [`Chord`] to the canonical chord string. Joins in the order `Ctrl+` -> `Alt+` -> `Shift+` ->
+/// key name (the conventional Windows order).
 pub fn format_chord(chord: Chord) -> String {
     let mut s = String::new();
     if chord.ctrl {
@@ -249,18 +261,21 @@ pub fn format_chord(chord: Chord) -> String {
     s
 }
 
-/// [`Chord`] を**人が読む表記**へ。[`format_chord`] と同じ連結順で、矢印キーだけを記号へ
-/// 置き換える。
+/// [`Chord`] to a **human-readable notation**. It joins in the same order as [`format_chord`] and
+/// replaces only the arrow keys with symbols.
 ///
-/// 往復可能な正規形は [`format_chord`] の責務で、そちらは変えない（`Left` ⇄ `←` の往復は
-/// [`parse_chord`] が受けないため）。こちらは画面に出す表記の単一ソースで、読者は 2 人いる:
+/// The round-trippable canonical form is the responsibility of [`format_chord`], which is left
+/// unchanged (the `Left` <-> `←` round trip is not accepted by [`parse_chord`]). This is the single
+/// source of the notation shown on screen, and it has two readers:
 ///
-/// - ショートカット一覧（#906、[`cheat_sheet`](super::super::cheat_sheet)）— 表示そのもの。
-/// - ツールバーのツールチップと「…」オーバーフローメニューの表記（#2372、
-///   [`command_registry::shortcut_label`](crate::presentation::command_registry::shortcut_label)）
-///   — 実効束縛表から導いた表記。
+/// - The keyboard shortcut list (#906, [`cheat_sheet`](super::super::cheat_sheet)) — the display
+///   itself.
+/// - The notation of the toolbar tooltips and the "…" overflow menu (#2372,
+///   [`command_registry::shortcut_label`](crate::presentation::command_registry::shortcut_label))
+///   — a notation derived from the effective binding table.
 ///
-/// 矢印は記号（`Alt+←`）で出す。ここを変えると両方が同時に動くので、片方だけ古くなることが無い。
+/// Arrows are shown as symbols (`Alt+←`). Changing this moves both at once, so one of them never
+/// goes stale on its own.
 pub fn display_chord(chord: Chord) -> String {
     let mut s = String::new();
     if chord.ctrl {
@@ -276,12 +291,13 @@ pub fn display_chord(chord: Chord) -> String {
     s
 }
 
-/// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。ショートカット一覧
-/// （#906）とツールチップ・「…」の表記（#2372）が共用する。
+/// The separator used when a command has several keys assigned (`D / Delete`). Shared by the
+/// keyboard shortcut list (#906) and the tooltip / "…" notation (#2372).
 pub const KEY_SEPARATOR: &str = " / ";
 
-/// 二段ストローク（[`parse_key_sequence`] の戻り値）を**人が読む表記**へ。各打を
-/// [`display_chord`] で整形して空白で連結する。単打なら [`display_chord`] と同じ。
+/// A two-stroke sequence (the return value of [`parse_key_sequence`]) to a **human-readable
+/// notation**. Each stroke is formatted by [`display_chord`] and joined with a space. For a single
+/// stroke it is the same as [`display_chord`].
 pub fn display_sequence(first: Chord, then: Option<Chord>) -> String {
     match then {
         Some(then) => format!("{} {}", display_chord(first), display_chord(then)),
@@ -289,11 +305,12 @@ pub fn display_sequence(first: Chord, then: Option<Chord>) -> String {
     }
 }
 
-/// キー名の表示表記。矢印だけ記号にする（それ以外は [`vk_to_name`] の正規形そのまま）。
+/// Display notation of a key name. Only the arrows become symbols (everything else is the canonical
+/// form of [`vk_to_name`] as it is).
 ///
-/// 外へ出すのは chord 単位の [`display_chord`] だけ（キー単体の表記を必要とする呼び出し元が
-/// 無い）。`lib.rs` を持つこのクレートでは未使用の `pub fn` が `dead_code` に掛からないため、
-/// 呼び出し元ができるまで私有のままにする。
+/// Only the per-chord [`display_chord`] is exposed (no caller needs the notation of a bare key).
+/// In this crate, which has a `lib.rs`, an unused `pub fn` is not caught by `dead_code`, so it
+/// stays private until a caller appears.
 fn display_key(vk: u16) -> String {
     match vk {
         x if x == VK_LEFT.0 => "←".into(),
@@ -304,59 +321,69 @@ fn display_key(vk: u16) -> String {
     }
 }
 
-/// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
+/// Whether this chord is a reserved key that "never reaches the binding table and so has no
+/// effect" (#41).
 ///
-/// [`isearch_keys()`](super::isearch_keys) が返す実効のインクリメンタルサーチ起動修飾を使う
-/// [`is_reserved_with`] への委譲。押下時の実判定と同じ実効値を使うのはこちらだけで、
-/// [`merge::build_effective`](super::merge::build_effective) はグローバル初期化前に走るため
-/// 別途 `config` から作った値で [`is_reserved_with`] を直接呼ぶ。
+/// Delegates to [`is_reserved_with`], using the effective incremental-search trigger modifiers
+/// returned by [`isearch_keys()`](super::isearch_keys). This is the only one that uses the same
+/// effective value as the real check at key press;
+/// [`merge::build_effective`](super::merge::build_effective) runs before the globals are
+/// initialized, so it calls [`is_reserved_with`] directly with a value built separately from
+/// `config`.
 pub fn is_reserved(chord: Chord) -> bool {
     is_reserved_with(chord, super::isearch_keys())
 }
 
-/// この chord が「束縛テーブルへ到達せず効かない」予約キーか、`keys`（インクリメンタルサーチの
-/// 実効起動修飾、#1380）を明示して判定する（#41）。
+/// Whether this chord is a reserved key that "never reaches the binding table and so has no
+/// effect", decided with `keys` (the effective incremental-search trigger modifiers, #1380) given
+/// explicitly (#41).
 ///
-/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある
-/// （かつての B は #2585 で消えた。見出しの文字は他所の参照のため振り直さない）:
+/// Assigning such a chord would not make it work as a command, so it is the target of a warning
+/// and a skip at merge time. There are 3 groups (the former B was removed in #2585; the heading
+/// letters are not renumbered because other places refer to them):
 ///
-/// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
-/// - 単独（非 `Ctrl`）の `/`（即時フィルター）・`:`（コマンドパレット）・`S`（検索モード）
-/// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
-/// - `keys.forward` / `keys.backward` の組み合わせ + 英字（インクリメンタルサーチ。既定は
-///   `Shift`+英字 / `Ctrl+Shift`+英字。#2585 より前は `Ctrl`+英字 / `Ctrl+Shift`+英字）。
-///   割り当てなし（`None`）の側は予約しない。
+/// **A. The special tier of `dispatch` consumes it first** ([`dispatch`](super::super::handler)):
+/// - A bare (non-`Ctrl`) `/` (instant filter), `:` (command palette) and `S` (search mode)
+/// - `Enter` / `Esc` / `Tab` / `Backspace` (mode transitions and text consumption; regardless of
+///   modifiers)
+/// - The combinations of `keys.forward` / `keys.backward` + a letter (incremental search. The
+///   default is `Shift`+letter / `Ctrl+Shift`+letter; before #2585 it was `Ctrl`+letter /
+///   `Ctrl+Shift`+letter). A side with no binding (`None`) is not reserved.
 ///
-/// **B.（撤去済み）[`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず
-/// 固定コマンドを送るキー**。最後まで残っていた `Shift+Q`（クラウド管理）は、#2585 で `Shift`+英字を
-/// インクリメンタルサーチへ明け渡したときに直書きごと撤去した。その前の `F11`（プレビュー切替）は
-/// #1531 の一本化で `F3` の通常束縛になり予約から外れた（当時の判定は修飾を見なかったため
-/// `Shift+F11` / `Ctrl+F11` も塞いでいた）。
+/// **B. (Removed) Keys for which [`GlobalKeyHandler`](super::super::handlers::global) sends a
+/// fixed command without going through the table.** The last one remaining, `Shift+Q` (cloud
+/// management), was removed together with its hard-coded handling in #2585, when `Shift`+letter
+/// was handed over to the incremental search. Before that, `F11` (preview toggle) became an
+/// ordinary binding of `F3` with the unification in #1531 and left the reserved set (the check at
+/// the time did not look at modifiers, so it also blocked `Shift+F11` / `Ctrl+F11`).
 ///
-/// **C. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
-/// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
-///   効かなくなるため、[`KeyEventFilter`](crate::presentation::key_event_filter) は
-///   既定処理へ委ねる。
+/// **C. `Alt` combinations that the OS uses for window operations** (#1037):
+/// - `Alt+F4` (close the window) and `Alt+Space` (system menu). Intercepting them would make them
+///   stop working, so [`KeyEventFilter`](crate::presentation::key_event_filter) leaves them to the
+///   default processing.
 ///
-/// **D. `Ctrl+Alt`+英字（AltGr）は設定に依らず常に予約**（#1380）。国際配列の AltGr 入力が
-/// 素の英字コマンドへ化けるのを防ぐ既存の仕組み（#1037）を、起動修飾のカスタマイズが空けて
-/// しまわないようにする——ここを外すと `WM_KEYDOWN` の横取りレーンに載らず「設定上は割当できる
-/// のに実際には効かない」状態になる。
+/// **D. `Ctrl+Alt`+letter (AltGr) is always reserved regardless of settings** (#1380). The
+/// existing mechanism (#1037) that keeps AltGr input on international layouts from turning into
+/// bare-letter commands must not be opened up by customizing the trigger modifiers — if this is
+/// dropped, it would not ride the `WM_KEYDOWN` intercept lane and would end up "assignable in the
+/// settings but not actually working".
 ///
-/// # かつてあったカテゴリ「per-control ハンドラーが素通しするキー」（#1575 で解消）
+/// # Former category "keys that per-control handlers pass through" (resolved in #1575)
 ///
-/// 単独の `PageUp` / `PageDown` はここで予約していた。素通し集合のキー（矢印 / `PageUp` /
-/// `PageDown` / `F10`）は
-/// [`intercept_exact_in_view`](super::intercept_exact_in_view) の完全一致レーンで割り当てられる
-/// ようになったので、**予約ではなく通常の割当対象**になった。#878 の「単独押下のページ移動を温存」は
-/// 未束縛なら素通しという形で維持されている。
+/// A bare `PageUp` / `PageDown` used to be reserved here. The keys of the pass-through set (arrows
+/// / `PageUp` / `PageDown` / `F10`) can now be assigned in the exact-match lane of
+/// [`intercept_exact_in_view`](super::intercept_exact_in_view), so they are **ordinary binding
+/// targets, not reserved**. The "keep page navigation on a bare press" of #878 is preserved in the
+/// form of passing through when unbound.
 ///
-/// なお矢印と `F10` は当時**このカテゴリにも載っていなかった**（＝設定に書けるのに警告も出ず
-/// 効かない）。網羅漏れを予約側で塞ぐか経路を通すかの二択で、後者を採ったのが #1575。
+/// Note that the arrows and `F10` were **not listed in this category either** at the time (i.e.
+/// they could be written in the settings but did nothing, with no warning). It was a choice between
+/// closing the coverage gap on the reserved side or letting them take the route; #1575 took the
+/// latter.
 pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> bool {
     let k = chord.key;
     let is_alpha = (0x41..=0x5A).contains(&k);
-    // A. 特殊段。
+    // A. The special tier.
     if !chord.ctrl && matches!(k, KEY_SLASH | KEY_COLON | KEY_S) {
         return true;
     }
@@ -366,11 +393,11 @@ pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> boo
     if keys.direction(chord).is_some() {
         return true;
     }
-    // C. OS がウィンドウ操作に使う Alt 併用キー。
+    // C. `Alt` combinations that the OS uses for window operations.
     if chord.alt && (k == VK_F4.0 || k == VK_SPACE.0) {
         return true;
     }
-    // D. Ctrl+Alt+英字（AltGr）は設定に依らず常に予約（Shift の有無は問わない）。
+    // D. Ctrl+Alt+letter (AltGr) is always reserved regardless of settings (with or without Shift).
     if is_alpha && chord.ctrl && chord.alt {
         return true;
     }
@@ -381,15 +408,15 @@ pub fn is_reserved_with(chord: Chord, keys: super::IncrementalSearchKeys) -> boo
 mod tests {
     use super::*;
 
-    /// インクリメンタルサーチの起動修飾（#1380）。7 通りの非空組み合わせ・`none`/空文字・
-    /// 順不同・大小無視・不正値を確かめる。
+    /// The trigger modifiers of the incremental search (#1380). Checks the 7 non-empty
+    /// combinations, `none` / the empty string, any order, case-insensitivity and invalid values.
     #[test]
     fn parses_modifier_only_strings() {
         fn m(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
             Modifiers { ctrl, shift, alt }
         }
 
-        // 7 通りの非空組み合わせ。
+        // The 7 non-empty combinations.
         assert_eq!(
             parse_modifiers("Ctrl").unwrap(),
             Some(m(true, false, false))
@@ -416,13 +443,13 @@ mod tests {
             Some(m(true, true, true))
         );
 
-        // 割り当てなし。
+        // No binding.
         assert_eq!(parse_modifiers("none").unwrap(), None);
         assert_eq!(parse_modifiers("").unwrap(), None);
         assert_eq!(parse_modifiers(" None ").unwrap(), None);
         assert_eq!(parse_modifiers("NONE").unwrap(), None);
 
-        // 順不同・大小無視・別名（control）。
+        // Any order, case-insensitive, alias (control).
         assert_eq!(
             parse_modifiers("shift+control").unwrap(),
             Some(m(true, true, false))
@@ -432,7 +459,7 @@ mod tests {
             Some(m(true, true, false))
         );
 
-        // 不正値。
+        // Invalid values.
         assert!(parse_modifiers("Win").is_err());
         assert!(parse_modifiers("Ctrl+K").is_err());
         assert!(parse_modifiers("Ctrl+").is_err());
@@ -443,7 +470,7 @@ mod tests {
     fn parses_plain_alpha() {
         let c = parse_chord("K").unwrap();
         assert_eq!(c, Chord::plain(KEY_K));
-        // 小文字も受理し大文字へ正規化。
+        // Lower case is also accepted and normalized to upper case.
         assert_eq!(parse_chord("k").unwrap(), Chord::plain(KEY_K));
     }
 
@@ -451,7 +478,7 @@ mod tests {
     fn parses_modifiers() {
         assert_eq!(parse_chord("Shift+C").unwrap(), Chord::shift(KEY_C));
         assert_eq!(parse_chord("Ctrl+Insert").unwrap(), Chord::ctrl(KEY_INSERT));
-        // 大小・別名・順不同の修飾子。
+        // Modifiers with different case, aliases and any order.
         assert_eq!(
             parse_chord("control+shift+n").unwrap(),
             Chord {
@@ -478,7 +505,7 @@ mod tests {
             parse_chord("Backslash").unwrap(),
             Chord::plain(KEY_BACKSLASH)
         );
-        // #1529: US 配列のピン留めの既定キー。名前でも書ける。
+        // #1529: the default pin key of the US layout. It can also be written by name.
         assert_eq!(parse_chord("=").unwrap(), Chord::plain(KEY_EQUAL));
         assert_eq!(parse_chord("Equal").unwrap(), Chord::plain(KEY_EQUAL));
         assert_eq!(
@@ -500,7 +527,8 @@ mod tests {
         assert!(parse_chord("Win+L").is_err());
     }
 
-    /// `Alt` 修飾と矢印キー名（#1037）。順不同・大小無視は他の修飾子と同じ。
+    /// The `Alt` modifier and arrow key names (#1037). Any order and case-insensitivity work as
+    /// with the other modifiers.
     #[test]
     fn parses_alt_and_arrow_keys() {
         assert_eq!(parse_chord("Alt+Left").unwrap(), Chord::alt(VK_LEFT.0));
@@ -544,8 +572,8 @@ mod tests {
         ] {
             let chord = parse_chord(s).unwrap();
             let back = format_chord(chord);
-            assert_eq!(back, s, "'{s}' の往復が一致しない (got '{back}')");
-            // 逆方向: format 出力を再パースしても同じ chord。
+            assert_eq!(back, s, "'{s}' does not round-trip (got '{back}')");
+            // The reverse direction: re-parsing the format output gives the same chord.
             assert_eq!(parse_chord(&back).unwrap(), chord);
         }
     }
@@ -572,7 +600,8 @@ mod tests {
         assert!(parse_key_sequence("X Bogus").is_err());
     }
 
-    /// `+` の前後の空白は打の区切りにならない（#1351 以前から通っていた書き方の互換）。
+    /// Whitespace around a `+` is not a stroke separator (compatibility with the spelling that
+    /// already worked before #1351).
     #[test]
     fn spaces_around_plus_stay_within_one_stroke() {
         let ctrl_k = parse_chord("Ctrl+K").unwrap();
@@ -591,7 +620,8 @@ mod tests {
 
     #[test]
     fn display_sequence_round_trips() {
-        // 矢印は display で記号になり parse できないので除く（`round_trips_via_format` と同じ方針）。
+        // Arrows become symbols in display and cannot be parsed, so they are left out (the same
+        // policy as `round_trips_via_format`).
         for s in [
             "K",
             "X K",
@@ -608,25 +638,26 @@ mod tests {
 
     #[test]
     fn reserved_keys_detected() {
-        // 単独の '/' ':' 'S'。
+        // A bare '/' ':' 'S'.
         assert!(is_reserved(Chord::plain(KEY_SLASH)));
         assert!(is_reserved(Chord::plain(KEY_COLON)));
         assert!(is_reserved(Chord::plain(KEY_S)));
-        // Shift+S も予約（S は shift を見ない）。
+        // Shift+S is also reserved (S does not look at shift).
         assert!(is_reserved(Chord::shift(KEY_S)));
-        // Shift+英字 / Ctrl+Shift+英字（インクリメンタルサーチの既定、#2585）。
+        // Shift+letter / Ctrl+Shift+letter (the incremental search default, #2585).
         assert!(is_reserved(Chord::shift(KEY_F)));
         assert!(is_reserved(Chord::ctrl_shift(KEY_F)));
-        // Ctrl+英字は #2585 で予約を外れた（既定束縛の帯になった）。
+        // Ctrl+letter left the reserved set in #2585 (it became the band of default bindings).
         assert!(!is_reserved(Chord::ctrl(KEY_F)));
-        // Enter/Esc/Tab/Backspace。
+        // Enter/Esc/Tab/Backspace.
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
         assert!(is_reserved(Chord::plain(VK_RETURN.0)));
         assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
         assert!(is_reserved(Chord::plain(VK_TAB.0)));
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
-        // Shift+Q はクラウド管理の直書き（旧カテゴリ B）が #2585 で消えた。予約なのは
-        // インクリメンタルサーチの起動キーとしてで、起動修飾を変えれば空く。
+        // The hard-coded cloud management on Shift+Q (the former category B) was removed in #2585.
+        // It is reserved as a trigger key of the incremental search, and frees up if the trigger
+        // modifiers are changed.
         let alt_keys = super::super::IncrementalSearchKeys {
             forward: Some(super::super::Modifiers {
                 ctrl: false,
@@ -636,30 +667,33 @@ mod tests {
             backward: None,
         };
         assert!(!is_reserved_with(Chord::shift(KEY_Q), alt_keys));
-        // F11 は #1531 でここから外れた（プレビューは F3 の通常束縛へ一本化）。修飾を見ない
-        // 判定だったので Ctrl+F11 / Shift+F11 も巻き添えで塞がっていた——3 chord とも空く。
+        // F11 left the set in #1531 (the preview was unified into the ordinary binding of F3). The
+        // check did not look at modifiers, so Ctrl+F11 / Shift+F11 were blocked as collateral —
+        // all 3 chords are free.
         assert!(!is_reserved(Chord::plain(VK_F11.0)));
         assert!(!is_reserved(Chord::ctrl(VK_F11.0)));
         assert!(!is_reserved(Chord::shift(VK_F11.0)));
-        // OS がウィンドウ操作に使う Alt 併用キー（#1037）。
+        // `Alt` combinations that the OS uses for window operations (#1037).
         assert!(is_reserved(Chord::alt(VK_F4.0)));
         assert!(is_reserved(Chord::alt(VK_SPACE.0)));
-        // Alt なしの F4 / Space は従来どおり（Ctrl+F4 はタブを閉じる実束縛、Space は選択トグル）。
+        // F4 / Space without Alt are as before (Ctrl+F4 is the real binding that closes the tab,
+        // Space is the selection toggle).
         assert!(!is_reserved(Chord::ctrl(VK_F4.0)));
         assert!(!is_reserved(Chord::plain(VK_SPACE.0)));
     }
 
-    /// 素通し集合のキーは**予約でない**（#1575）。
+    /// Keys of the pass-through set are **not reserved** (#1575).
     ///
-    /// 矢印 / `F10` はかつて「予約表に載らないのに割り当てても効かない」状態で、単独の
-    /// `PageUp` / `PageDown` は予約だった。完全一致レーン
-    /// （[`intercept_exact_in_view`](super::super::intercept_exact_in_view)）を通したので、
-    /// **どれも普通に割り当てられる**。ここが落ちるのは予約カテゴリを復活させたとき——その場合は
-    /// レーン側も一緒に戻さないと「書けるのに効かない」へ逆戻りする。
+    /// The arrows / `F10` used to be in the state "not on the reserved list, yet assigning them
+    /// has no effect", and a bare `PageUp` / `PageDown` was reserved. Since they now go through the
+    /// exact-match lane
+    /// ([`intercept_exact_in_view`](super::super::intercept_exact_in_view)), **all of them can be
+    /// assigned normally**. This fails when the reserved category is revived — in that case the
+    /// lane side has to be reverted too, or it goes back to "can be written but has no effect".
     ///
-    /// `Alt+PageUp` / `Alt+PageDown` も含めるのは、旧カテゴリ B の条件が `!chord.ctrl` だけで
-    /// **`Alt` 併用まで巻き込んで予約していた**ため（`Alt` レーンは当時から生きていたので、
-    /// 効くはずの chord を警告付きで捨てていた）。
+    /// `Alt+PageUp` / `Alt+PageDown` are included because the condition of the former category B
+    /// was only `!chord.ctrl`, so it **reserved even the `Alt` combinations** (the `Alt` lane had
+    /// been alive since then, so chords that should work were discarded with a warning).
     #[test]
     fn pass_through_keys_are_not_reserved() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -667,7 +701,7 @@ mod tests {
         };
         for key in [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0, VK_F10.0] {
             for chord in [Chord::plain(key), Chord::shift(key), Chord::ctrl(key)] {
-                assert!(!is_reserved(chord), "{chord:?} は予約であってはいけない");
+                assert!(!is_reserved(chord), "{chord:?} must not be reserved");
             }
         }
         for key in [VK_PRIOR.0, VK_NEXT.0] {
@@ -677,7 +711,7 @@ mod tests {
                 Chord::ctrl(key),
                 Chord::alt(key),
             ] {
-                assert!(!is_reserved(chord), "{chord:?} は予約であってはいけない");
+                assert!(!is_reserved(chord), "{chord:?} must not be reserved");
             }
         }
     }
@@ -685,8 +719,9 @@ mod tests {
     #[test]
     fn non_reserved_defaults_pass() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_NEXT, VK_PRIOR};
-        // 既定で使う通常のコマンドキーは予約に該当しない。
-        // Ctrl+PageUp/PageDown（タブ操作の実束縛）と単独 Q（登録フォルダートグル）も予約しない。
+        // The ordinary command keys used by default do not count as reserved.
+        // Ctrl+PageUp/PageDown (the real bindings of tab operations) and a bare Q (the bookmark
+        // toggle) are not reserved either.
         for c in [
             Chord::plain(KEY_K),
             Chord::plain(KEY_D),
@@ -695,24 +730,26 @@ mod tests {
             Chord::ctrl(VK_PRIOR.0),
             Chord::ctrl(VK_NEXT.0),
             Chord::plain(KEY_Q),
-            // 履歴移動の既定（#1037）。
+            // The defaults of history navigation (#1037).
             Chord::alt(VK_LEFT.0),
             Chord::alt(VK_RIGHT.0),
-            // 更新の既定（#1044）。かつては予約だったが実束縛になった。Ctrl 併用も
-            // 修飾フォールバックで更新へ落ちるため予約しない。
+            // The default of refresh (#1044). It used to be reserved but became a real binding.
+            // The Ctrl combination also falls back to refresh through the modifier fallback, so it
+            // is not reserved.
             Chord::plain(VK_F5.0),
             Chord::ctrl(VK_F5.0),
         ] {
-            assert!(!is_reserved(c), "{c:?} を予約扱いしてはいけない");
+            assert!(!is_reserved(c), "{c:?} must not be treated as reserved");
         }
     }
 
-    /// #1380: `is_reserved_with` の予約帯が `IncrementalSearchKeys` に正確に追随する。
+    /// #1380: the reserved band of `is_reserved_with` follows `IncrementalSearchKeys` exactly.
     ///
-    /// 設定ごとに A〜Z × 修飾 8 通り（ctrl/shift/alt の全組み合わせ）を総当たりし、予約が
-    /// 「forward 完全一致 + backward 完全一致 + Ctrl+Alt 帯（AltGr、Shift 有無を問わず） +
-    /// 既存の固定予約（`!ctrl && S`）」のどれかに一致することだけを確かめる
-    /// （実装をなぞらず、band の集合として独立に再計算する）。
+    /// For each setting, it brute-forces A-Z x 8 modifier combinations (every combination of
+    /// ctrl/shift/alt) and checks only that the reservation matches one of "forward exact match +
+    /// backward exact match + the Ctrl+Alt band (AltGr, with or without Shift) + the existing fixed
+    /// reservation (`!ctrl && S`)" (it does not retrace the implementation; it recomputes
+    /// independently as a set of bands).
     #[test]
     fn reserved_band_follows_isearch_keys() {
         use super::super::{AppConfig, IncrementalSearchKeys};
@@ -730,11 +767,11 @@ mod tests {
         }
 
         let configs: &[(&str, AppConfig)] = &[
-            ("既定", AppConfig::default()),
+            ("default", AppConfig::default()),
             ("Alt/Alt+Shift", cfg(Some("Alt"), Some("Alt+Shift"))),
-            ("Shift/既定backward", cfg(Some("Shift"), None)),
+            ("Shift/default backward", cfg(Some("Shift"), None)),
             ("none/none", cfg(Some("none"), Some("none"))),
-            ("Ctrl+Shift のみ", cfg(Some("none"), Some("Ctrl+Shift"))),
+            ("Ctrl+Shift only", cfg(Some("none"), Some("Ctrl+Shift"))),
         ];
 
         for (desc, config) in configs {
@@ -758,7 +795,7 @@ mod tests {
                             assert_eq!(
                                 is_reserved_with(chord, keys),
                                 expected,
-                                "設定 '{desc}' の {chord:?}: 期待={expected}"
+                                "setting '{desc}', {chord:?}: expected={expected}"
                             );
                         }
                     }

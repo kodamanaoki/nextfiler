@@ -1,16 +1,17 @@
-//! コマンドパレット（#42 / Omnibar `Command` モード）とタブ一覧（#1392 / `Tabs` モード）で
-//! Omnibar（COMBOBOX）にフォーカスがある間のキー処理。両モードは器も打鍵の意味も同じなので
-//! 1 つのハンドラーを共用する。
+//! Key handling while the Omnibar (a COMBOBOX) has focus in the command palette (#42 / Omnibar
+//! `Command` mode) and in the tab list (#1392 / `Tabs` mode). The two modes share the same
+//! container and the same meaning of the keystrokes, so they share one handler.
 //!
-//! 文字入力は COMBOBOX の EDIT 部へ素通しし（`CBN_EDITCHANGE` で候補を絞り込む）、`Escape`
-//! （パレット解除）と `Enter`（選択コマンド実行）だけを横取りしてメインウィンドウへ
-//! `AppMessage::KeyEvent` として転送する。処理は
-//! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
-//! `handle_escape_key` / `handle_return_key` が行う。
+//! Character input passes through to the EDIT part of the COMBOBOX (`CBN_EDITCHANGE` filters the
+//! candidates); only `Escape` (dismiss the palette) and `Enter` (run the selected command) are
+//! intercepted and forwarded to the main window as `AppMessage::KeyEvent`. They are handled by
+//! `handle_escape_key` / `handle_return_key` of
+//! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler).
 //!
-//! フィルターモードと違い `↑` / `↓` は**握り潰さず素通し**する。候補ドロップダウンを開いた状態で
-//! 上下キーにより候補を選択できるようにするため（選択変更は `CBN_SELCHANGE`。EDIT の
-//! テキスト入力ではないので候補の再絞り込みは起きない）。
+//! Unlike the filter mode, `↑` / `↓` are **passed through, not swallowed**, so that the up and
+//! down keys can select a candidate while the candidate dropdown is open (the selection change is
+//! `CBN_SELCHANGE`, which is not text input in the EDIT part, so the candidates are not filtered
+//! again).
 
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
@@ -38,12 +39,13 @@ impl KeyHandler for CommandInputKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // Esc（解除）/ Enter（実行）はアプリ側で処理する。
+        // Esc (dismiss) / Enter (run) are handled on the application side.
         if vkey == VK_ESCAPE.0 || vkey == VK_RETURN.0 {
             send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
-        // それ以外（文字入力・↑ / ↓ による候補選択）は COMBOBOX へ素通しする。
+        // Everything else (character input, candidate selection with ↑ / ↓) passes through to the
+        // COMBOBOX.
         false
     }
 }
@@ -69,60 +71,60 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// コマンドパレットモードの Omnibar 上での振り分け表（#895）。
-    /// フィルターモードと違い `↑` / `↓` / `F4` を握り潰さないことが要点。
+    /// The dispatch table on the Omnibar in command palette mode (#895).
+    /// The point is that, unlike the filter mode, it does not swallow `↑` / `↓` / `F4`.
     #[test]
     fn command_input_key_routing_table() {
-        // (vkey, ctrl, 期待, 説明)
+        // (vkey, ctrl, expected, description)
         let cases: &[(u16, bool, Outcome, &str)] = &[
             (
                 VK_ESCAPE.0,
                 false,
                 Outcome::Forward(VK_ESCAPE.0),
-                "Esc = パレット解除（アプリ側で処理）",
+                "Esc = dismiss the palette (handled on the application side)",
             ),
             (
                 VK_RETURN.0,
                 false,
                 Outcome::Forward(VK_RETURN.0),
-                "Enter = 選択コマンドの実行（アプリ側で処理）",
+                "Enter = run the selected command (handled on the application side)",
             ),
             (
                 VK_UP.0,
                 false,
                 Outcome::PassThrough,
-                "↑ は候補選択のため素通し（フィルターモードは握り潰す）",
+                "↑ passes through for candidate selection (filter mode swallows it)",
             ),
-            (VK_DOWN.0, false, Outcome::PassThrough, "↓ も同様"),
+            (VK_DOWN.0, false, Outcome::PassThrough, "↓ likewise"),
             (
                 VK_F4.0,
                 false,
                 Outcome::PassThrough,
-                "F4 も握り潰さない（フィルターモードとの差）",
+                "F4 is not swallowed either (the difference from filter mode)",
             ),
             (
                 KEY_A,
                 false,
                 Outcome::PassThrough,
-                "文字は EDIT 部へ素通し（候補の絞り込み）",
+                "characters pass through to the EDIT part (filtering the candidates)",
             ),
             (
                 KEY_COLON,
                 false,
                 Outcome::PassThrough,
-                "起動キーの : もパレット中は文字として入る",
+                "the launch key : is also typed as a character while in the palette",
             ),
             (
                 VK_BACK.0,
                 false,
                 Outcome::PassThrough,
-                "Backspace は EDIT の文字削除へ",
+                "Backspace goes to the character deletion of the EDIT part",
             ),
             (
                 KEY_A,
                 true,
                 Outcome::PassThrough,
-                "Ctrl 併用も素通し（本ハンドラーは ctrl を見ない）",
+                "with Ctrl it also passes through (this handler ignores ctrl)",
             ),
         ];
 

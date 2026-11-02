@@ -1,4 +1,4 @@
-//! プレゼンテーション層のユーティリティ
+//! Utilities of the presentation layer
 
 use crate::application::job_manager::WindowHandle;
 use crate::application::transfer_rate::TransferRate;
@@ -7,31 +7,32 @@ use crate::domain::virtual_path::VirtualPath;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
-/// Win32 の `HWND` を application 境界の [`WindowHandle`] へ変換する。JobManager の
-/// `request_*` にウィンドウを渡す際、presentation 側でこの変換を通して windows crate 型を
-/// application へ露出させない（#694）。
+/// Converts a Win32 `HWND` into the [`WindowHandle`] at the application boundary. When passing a
+/// window to the `request_*` of the JobManager, the presentation side goes through this
+/// conversion so that the windows crate type is not exposed to the application (#694).
 impl From<HWND> for WindowHandle {
     fn from(hwnd: HWND) -> Self {
         WindowHandle(hwnd.0 as isize)
     }
 }
 
-/// ホームノードの**アイコン**に流用する UsersFiles シェルフォルダーの parsing name（#656）。
+/// The parsing name of the UsersFiles shell folder that is reused for the **icon** of the Home
+/// node (#656).
 ///
-/// #681 でホームの行き先は `home://` 疑似ルートへ移ったが、ツリー上の見た目を変えないため
-/// アイコンだけは引き続きこのシェルフォルダーから引く
-/// （[`section_header_icon`](crate::presentation::icon_helper::section_header_icon)）。
+/// In #681 the destination of Home moved to the `home://` pseudo root, but so as not to change
+/// the appearance in the tree, only the icon is still taken from this shell folder
+/// ([`section_header_icon`](crate::presentation::icon_helper::section_header_icon)).
 pub const HOME_PARSING_NAME: &str = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
 
-/// ツリーのホーム/セクションノード（#656）の固定ローカライズ表示名。
+/// The fixed localized display name of the Home / section nodes of the tree (#656).
 ///
-/// ツリー・タブ・アドレスバーで同じ名前を出すための単一ソース。ホーム（`home://`）を含む
-/// セクション見出しはすべて scheme レジストリから引く（配線集約 #664 / #681）。
-/// 該当しないパスは `None`。
+/// The single source for showing the same name in the tree, the tabs and the address bar. All
+/// section headers, including Home (`home://`), are taken from the scheme registry (wiring
+/// aggregation #664 / #681). `None` for any other path.
 pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     match vpath {
-        // セクション見出し（`home://` / `pinned://` / `drives://` / `cloud://` / `wsl://`）の
-        // 表示名は scheme レジストリを単一ソースとして引く。
+        // The display name of a section header (`home://` / `pinned://` / `drives://` /
+        // `cloud://` / `wsl://`) is taken from the scheme registry as the single source.
         VirtualPath::Physical(p) => {
             crate::application::navigator::section_spec_for(&p.to_string_lossy())
                 .map(|spec| (spec.display_name)())
@@ -40,18 +41,20 @@ pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     }
 }
 
-/// 履歴ドロップダウン等でロケーションを表示する名前（#656）。
-/// ホーム/セクションノードは固定ローカライズ名、それ以外は `address_bar_path()`。
+/// The name that shows a location in the history drop-down and the like (#656).
+/// The Home / section nodes use the fixed localized name, and anything else uses
+/// `address_bar_path()`.
 pub fn display_path(vpath: &VirtualPath) -> String {
     section_display_name(vpath).unwrap_or_else(|| vpath.address_bar_path())
 }
 
-/// 実体（バイトストリーム）を持たない合成コンテナ項目のパスか（#656）。
+/// Whether the path is a synthetic container item that has no real entity (byte stream) (#656).
 ///
-/// クラウドセクションのサービスルート（SharePoint 等）、SharePoint サイトノード、
-/// OneDrive ログインプレースホルダーはいずれも `open_read` できず、ドラッグ元にできない
-/// （遅延レンダリング `IDataObject` に載せると空/エラードロップになる）。ドラッグ開始の
-/// 抑止判定に使う。実フォルダー（`gdrive://{id}` の実 ID・実 SharePoint URL 等）は含めない。
+/// The service roots of the cloud section (SharePoint etc.), the SharePoint site nodes and the
+/// OneDrive sign-in placeholders cannot be `open_read`, so they cannot be a drag source (putting
+/// them in a lazily rendered `IDataObject` would result in an empty / error drop). It is used for
+/// the decision to suppress starting a drag. Real folders (the real ID of `gdrive://{id}`, a real
+/// SharePoint URL, etc.) are not included.
 pub fn is_synthetic_container_path(path: &str) -> bool {
     crate::application::navigator::service_svg_id(path).is_some()
         || path
@@ -60,7 +63,7 @@ pub fn is_synthetic_container_path(path: &str) -> bool {
         || path == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_BUSINESS_PATH
 }
 
-/// 「ピン留め」セクション見出し（`pinned://`, #657）か。
+/// Whether this is the "Pinned" section header (`pinned://`, #657).
 pub fn is_pinned_root(vpath: &VirtualPath) -> bool {
     matches!(
         vpath,
@@ -70,7 +73,7 @@ pub fn is_pinned_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// 「同期フォルダー」セクション見出し（`sync://`, #1508）か。
+/// Whether this is the "Synced folders" section header (`sync://`, #1508).
 pub fn is_synced_root(vpath: &VirtualPath) -> bool {
     matches!(
         vpath,
@@ -80,11 +83,12 @@ pub fn is_synced_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// 「タグ」セクション見出し（`tag://`, #1318）か。
+/// Whether this is the "Tags" section header (`tag://`, #1318).
 ///
-/// **集約ロケーション（`tag://{id}`）は偽。** あちらは `VirtualPath::TagQuery` で、判定は
-/// [`VirtualPath::is_tag_query`] が持つ。見出しの子はタグ、集約の子は実体、と扱いが正反対
-/// なので、1 つの述語で兼ねてはいけない。
+/// **The aggregated location (`tag://{id}`) is false.** That is a `VirtualPath::TagQuery`, and
+/// [`VirtualPath::is_tag_query`] holds its decision. The children of the header are tags, while
+/// the children of the aggregate are real entities — the treatment is the exact opposite, so one
+/// predicate must not serve both.
 pub fn is_tag_root(vpath: &VirtualPath) -> bool {
     matches!(
         vpath,
@@ -94,19 +98,22 @@ pub fn is_tag_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// セクション見出しの一覧（`cloud://` / `tag://`）で、**行アイコンへ直接当てる** SVG
-/// リソース（該当なしは `None`, #656 / #1318）。
+/// In the listing of a section header (`cloud://` / `tag://`), the SVG resource to **apply
+/// directly to the row icon** (`None` if there is none, #656 / #1318).
 ///
-/// これらの行は疑似パスを持つのでロール解決に回すと汎用フォルダーアイコンへ落ちる。そこで
-/// 一覧表示側は SVG を直接設定し（`apply_section_listing_icons`）、解決層は同じ行を対象から
-/// 外す（`build_role_item`）。**その 2 つが同じ答えを見るための単一ソース**——別々に書くと、
-/// 片方だけ足した日に「SVG を当てた直後にロール解決がフォルダーアイコンで上書きする」
-/// （あるいはその逆で、当たらないまま解決からも外れて空アイコンになる）。
+/// These rows have pseudo paths, so sending them to role resolution would land them on the
+/// generic folder icon. So the listing side sets the SVG directly
+/// (`apply_section_listing_icons`), and the resolution layer excludes the same rows from its
+/// targets (`build_role_item`). **This is the single source so that those two see the same
+/// answer** — if they were written separately, on the day only one is added, "role resolution
+/// overwrites with the folder icon right after the SVG is applied" (or the reverse: it is not
+/// applied and is also excluded from resolution, so it ends up with an empty icon).
 ///
-/// タグ（`tag://`）は行ごとの出し分けが無く、すべての行が同じ値札 SVG になる。**色だけが
-/// 行ごとに違う**ので、それは [`section_listing_icon`] が別の軸として足す——この関数は
-/// テーマや設定に依らない静的な対応表のままにしておく。解決層の除外判定（`build_role_item`）が
-/// 引くのはこちらで、除外するかどうかは色を出せるかとは無関係だからである。
+/// Tags (`tag://`) have no per-row differentiation, and every row gets the same price tag SVG.
+/// **Only the color differs per row**, so [`section_listing_icon`] adds that as a separate axis —
+/// this function is kept as a static table that depends on neither the theme nor the settings.
+/// The exclusion decision of the resolution layer (`build_role_item`) consults this one, because
+/// whether to exclude has nothing to do with whether a color can be produced.
 pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<u16> {
     if is_cloud_root(current) {
         return crate::application::navigator::service_svg_id(item_path);
@@ -117,29 +124,32 @@ pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<
     None
 }
 
-/// セクション見出しの行／ノードへ当てるアイコン 1 個の指定（#656 / #1318 / #1771）。
+/// The specification of one icon applied to a row / node of a section header (#656 / #1318 /
+/// #1771).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SectionListingIcon {
-    /// 焼く SVG リソース。
+    /// The SVG resource to bake.
     pub res_id: u16,
-    /// 焼き付ける色（`0xRRGGBB`）。`None` は SVG の元色のまま。
+    /// The color to burn in (`0xRRGGBB`). `None` keeps the original color of the SVG.
     pub tint: Option<u32>,
 }
 
-/// セクション見出しの行／ノードのアイコンを決める**唯一の点**（#1771）。
+/// The **single point** that decides the icon of a row / node of a section header (#1771).
 ///
-/// 通るのは 3 つ——ツリーの「タグ」節の初期構築（`build_tree_roots`）、その作り直し
-/// （`TreeController::refresh_tag_section`）、`tag://` / `cloud://` の一覧
-/// （`apply_section_listing_icons`）。ツリーからは親（`tag://`）を `current` に渡す。
-/// **3 つが同じ関数を通ることが要件そのもの**——Issue #1771 は「ツリーと一覧が同じ規則で
-/// 色を決めること」を範囲に含んでおり、片方だけで色を導くと、タグを 1 色足した日に
-/// ツリーと一覧で違う絵が出る。
+/// Three paths go through it — the initial construction of the "Tags" section of the tree
+/// (`build_tree_roots`), its rebuild (`TreeController::refresh_tag_section`), and the listing of
+/// `tag://` / `cloud://` (`apply_section_listing_icons`). From the tree, the parent (`tag://`)
+/// is passed as `current`. **That the three go through the same function is the requirement
+/// itself** — Issue #1771 includes "the tree and the listing decide the color by the same rule"
+/// in its scope, and if the color were derived in only one of them, on the day a tag color is
+/// added the tree and the listing would show different pictures.
 ///
-/// [`res_id`](SectionListingIcon::res_id) は静的な対応表 [`section_listing_svg_id`] から、
-/// [`tint`](SectionListingIcon::tint) はテーマと設定を織り込んだ
-/// [`TagState::icon_tint_for_location`](crate::presentation::itemviews::tag_badges::TagState::icon_tint_for_location)
-/// から引く。**クラウドの行は `tint` が `None` になる**（`tag://` 以外のパスは色を持たない）
-/// ので、多色のブランドロゴを単色へ潰すことはない。
+/// [`res_id`](SectionListingIcon::res_id) is taken from the static table
+/// [`section_listing_svg_id`], and [`tint`](SectionListingIcon::tint) from
+/// [`TagState::icon_tint_for_location`](crate::presentation::itemviews::tag_badges::TagState::icon_tint_for_location),
+/// which takes the theme and the settings into account. **A cloud row has `tint` as `None`**
+/// (a path other than `tag://` has no color), so a multicolor brand logo is never flattened to
+/// a single color.
 pub fn section_listing_icon(
     current: &VirtualPath,
     item_path: &str,
@@ -152,17 +162,20 @@ pub fn section_listing_icon(
     })
 }
 
-/// その一覧が [`section_listing_svg_id`] の対象になりうるか（**行を見ずにカレントだけで決まる**）。
+/// Whether that listing can be a target of [`section_listing_svg_id`] (**decided by the current
+/// location alone, without looking at the rows**).
 ///
-/// 行ごとの判定より前に 1 度だけ引くための入口。通常のフォルダーでは偽になるので、10 万件の
-/// 一覧で全行を舐めずに済む（アイコン適用は列挙のたびに走るホットパス, #1266）。
+/// The entry point to consult once, before the per-row decision. It is false for ordinary
+/// folders, so a listing of 100,000 items does not need to be swept over all rows (applying the
+/// icons is a hot path that runs on every enumeration, #1266).
 ///
-/// 定義を [`section_listing_svg_id`] と**同じ述語の組**から導くので、片方だけ増えることはない。
+/// Its definition is derived from the **same set of predicates** as [`section_listing_svg_id`],
+/// so only one of them can never grow.
 pub fn is_section_listing(current: &VirtualPath) -> bool {
     is_cloud_root(current) || is_tag_root(current)
 }
 
-/// 「ドライブ」セクション見出し（`drives://`, #656）か。
+/// Whether this is the "Drives" section header (`drives://`, #656).
 pub fn is_drives_root(vpath: &VirtualPath) -> bool {
     matches!(
         vpath,
@@ -172,7 +185,7 @@ pub fn is_drives_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// 「クラウドドライブ」セクション見出し（`cloud://`, #656）か。
+/// Whether this is the "Cloud Drives" section header (`cloud://`, #656).
 pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
     matches!(
         vpath,
@@ -182,45 +195,55 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
     )
 }
 
-/// **実体のフォルダーでない一覧**か——別の場所にある実体を並べて見せているだけで、そこに
-/// 物を置けず、配下も同じ `FileSystem` では列挙できない場所（#2289）。
+/// Whether this is a **listing that is not a real folder** — a place that merely lines up and
+/// shows real entities located elsewhere, where nothing can be placed and whose descendants
+/// cannot be enumerated by the same `FileSystem` (#2289).
 ///
-/// 「その一覧を 1 つのフォルダーの木として扱う」操作は、ここが真の場所を**どちら側にも**
-/// 据えられない。利用者は 3 つあり、除外集合を食い違わせないためにこの 1 つを見る:
-/// - サブツリー一括適用（#485・[`supports_apply_view_props`]）: 走査は開始時の `FileSystem`
-///   を子孫にも使い続けるため、ルート以外を `PathNotFound` にする疑似 FS を起点にすると直下で
-///   破綻し、子孫を全置換だけしてサブツリーには適用しない不整合が起きる。
-/// - フォルダーの同期（#940 / #2256）: 同期元にすると配下が列挙できずコピーが必ず失敗するのに、
-///   ミラーの削除（実行は削除が先）だけは同期先で成立する（`pinned://` で実測）。
-/// - フォルダー比較マーク（#861 / #2283）: 相手を名前で引くが、並んでいる名前は別々の場所の
-///   ものなので突き合わせに意味が無い（同名は索引で 1 件に畳まれる）。
+/// An operation that "treats that listing as the tree of one folder" cannot put the true
+/// location on **either side** here. There are 3 users, and they all consult this one so that
+/// the exclusion sets do not diverge:
+/// - Subtree bulk application (#485, [`supports_apply_view_props`]): the scan keeps using the
+///   `FileSystem` from the start for the descendants too, so starting from a pseudo file system
+///   that makes everything except the root a `PathNotFound` breaks down right below it, and
+///   causes an inconsistency where the descendants are all replaced but the subtree is not
+///   applied.
+/// - Folder sync (#940 / #2256): making it the sync source means the descendants cannot be
+///   enumerated and the copy always fails, yet only the deletion of the mirror (the deletion is
+///   executed first) succeeds on the sync destination (measured with `pinned://`).
+/// - Folder comparison marks (#861 / #2283): the counterpart is looked up by name, but the names
+///   lined up there come from separate locations, so matching them is meaningless (the same
+///   name is folded into one entry by the index).
 ///
-/// 対象:
-/// - 合成ビュー（`search://` / `tag://{id}`、[`VirtualPath::is_synthetic_view`]）。
-/// - セクション見出し（`home://` / `pinned://` / `tag://` / `drives://` / `cloud://` / `wsl://`）:
-///   `SectionRootFileSystem` はルート以外を `PathNotFound` にする。判定はスキームレジストリ
-///   （`is_section_root`）へ委ねるので、セクションが増えてもここは変更不要（#658）。
-/// - 合成ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://{url}` /
-///   各クラウドサービスルート・OneDrive ログインプレースホルダー）: 子で実 FS へ切り替わるため、
-///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
-/// - ごみ箱（Shell の RecycleBin）: 元の場所がばらばらの削除済み項目を並べた一覧。
-/// - ファイルシステムでない Shell 名前空間（PC・コントロールパネル・ネットワーク・ライブラリ、
-///   `SFGAO_FILESYSTEM` を持たないもの。#2298）: 並ぶのはドライブやアプレットで、その名前を
-///   実フォルダーの名前と突き合わせる意味が無く、一括適用は子（`C:\` 等）から全ドライブを走査する。
-///   `shell:SendTo` のように実フォルダーへ解決する Shell は含まない。判定は COM を 1 回呼ぶ
-///   （[`shell_location_is_filesystem`](crate::infrastructure::shell_filesystem::shell_location_is_filesystem)、
-///   解決できなければ含む側）。
+/// Targets:
+/// - Synthetic views (`search://` / `tag://{id}`, [`VirtualPath::is_synthetic_view`]).
+/// - Section headers (`home://` / `pinned://` / `tag://` / `drives://` / `cloud://` /
+///   `wsl://`): `SectionRootFileSystem` makes everything except the root a `PathNotFound`. The
+///   decision is delegated to the scheme registry (`is_section_root`), so this needs no change
+///   when sections are added (#658).
+/// - Synthetic roots (`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://{url}` /
+///   each cloud service root and the OneDrive sign-in placeholders): the children switch to a
+///   real file system, so the pseudo file system at the start cannot enumerate anything other
+///   than the root / site (the real drive / library URLs).
+/// - The Recycle Bin (the Shell's RecycleBin): a listing of deleted items whose original
+///   locations are scattered.
+/// - Shell namespaces that are not file systems (This PC, Control Panel, Network, Libraries,
+///   those without `SFGAO_FILESYSTEM`; #2298): what is lined up there are drives and applets,
+///   matching their names against the names of real folders is meaningless, and bulk
+///   application would scan all drives from the children (`C:\` etc.). A Shell that resolves to
+///   a real folder, such as `shell:SendTo`, is not included. The decision calls COM once
+///   ([`shell_location_is_filesystem`](crate::infrastructure::shell_filesystem::shell_location_is_filesystem);
+///   if it cannot be resolved, it falls to the including side).
 ///
-/// セクションや合成ルートの**配下の実体**（`C:\`・`\\wsl.localhost\Ubuntu`・実クラウド
-/// フォルダー）は含まない。貼り付け・作成の宛先ガードはこちらでなく
-/// [`VirtualPath::is_synthetic_view`] を見る（セクション見出しは `as_writable()` が `None`
-/// なので通常の書き込みガードが受け持つ）。
+/// **The real entities under** a section or a synthetic root (`C:\`,
+/// `\\wsl.localhost\Ubuntu`, real cloud folders) are not included. The destination guard for
+/// paste and create looks at [`VirtualPath::is_synthetic_view`] rather than this (a section
+/// header has `None` for `as_writable()`, so the ordinary write guard takes care of it).
 pub fn is_non_folder_listing(vpath: &VirtualPath) -> bool {
     if vpath.is_synthetic_view() {
         return true;
     }
-    // セクション見出しと、合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも
-    // `VirtualPath::Physical` の疑似パス文字列で表現される。
+    // Section headers and synthetic roots (pseudo file systems whose children switch to a real
+    // file system). Both are represented by pseudo path strings of `VirtualPath::Physical`.
     if let VirtualPath::Physical(p) = vpath {
         let s = p.to_string_lossy();
         if crate::application::navigator::is_section_root(&s)
@@ -242,15 +265,17 @@ pub fn is_non_folder_listing(vpath: &VirtualPath) -> bool {
     }
 }
 
-/// 現在フォルダーがサブツリー一括適用（#485・`ApplyViewPropsJob`）の対象にできる
-/// 「実ディレクトリツリー」か。対象外の集合と理由は [`is_non_folder_listing`] が持つ。
+/// Whether the current folder is a "real directory tree" that can be a target of subtree bulk
+/// application (#485, `ApplyViewPropsJob`). The set of exclusions and the reasons are held by
+/// [`is_non_folder_listing`].
 pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     !is_non_folder_listing(vpath)
 }
 
-/// 操作対象（マーク、無ければカーソル行。#2424）の要約（#680）。`..` を除く件数、ファイルのみの
-/// サイズ合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
-/// しない）。
+/// A summary of the operation targets (the marks, or the cursor row if there are none; #2424)
+/// (#680). The count excluding `..`, the total size of files only, and whether it contains at
+/// least one file. Folders are not included in the size (following Explorer; no recursive
+/// calculation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectionSummary {
     pub count: usize,
@@ -258,10 +283,12 @@ pub struct SelectionSummary {
     pub has_file: bool,
 }
 
-/// 選択項目の参照列から要約を集計する（#680）。`..`（ParentDir）は件数にもサイズにも含めない。
+/// Aggregates a summary from a sequence of references to the selected items (#680). `..`
+/// (ParentDir) is included in neither the count nor the size.
 ///
-/// ステータスバーは選択が変わるたびにこれを呼ぶため、`FileItem` を複製せず参照のまま畳み込む。
-/// 呼び出し側（ビュー）はモデル上の参照をそのまま渡せる。
+/// The status bar calls this every time the selection changes, so it folds over the references
+/// as they are without cloning the `FileItem`. The caller (the view) can pass the references on
+/// the model as they are.
 pub fn summarize_selection<'a>(items: impl Iterator<Item = &'a FileItem>) -> SelectionSummary {
     let mut s = SelectionSummary::default();
     for item in items {
@@ -277,8 +304,9 @@ pub fn summarize_selection<'a>(items: impl Iterator<Item = &'a FileItem>) -> Sel
     s
 }
 
-/// バイト数を人間可読な文字列へ整形する（ステータスバーの選択サイズ・ディスク容量、
-/// プレビューのメタ行で共有 #680）。1024 進で B/KB/MB/GB/TB、B のみ整数、他は小数第1位。
+/// Formats a byte count into a human-readable string (shared by the selection size and disk
+/// capacity of the status bar and the meta line of the preview, #680). Base 1024 with
+/// B/KB/MB/GB/TB; only B is an integer, and the others have one decimal place.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -294,9 +322,10 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// 進捗ダイアログに出す「速度・残り時間」の 1 行を組み立てる（#904）。
+/// Builds the one "speed / time remaining" line shown in the progress dialog (#904).
 ///
-/// 残りバイト数が分からないジョブ（複数項目のクロス FS 転送など）は速度だけになる。
+/// A job whose remaining byte count is unknown (such as a multi-item cross-FS transfer) shows
+/// only the speed.
 pub fn format_transfer_rate(rate: &TransferRate) -> String {
     let speed = crate::fl!("progress-speed", size = format_size(speed_bytes(rate)));
     match rate.eta {
@@ -308,8 +337,9 @@ pub fn format_transfer_rate(rate: &TransferRate) -> String {
     }
 }
 
-/// 速度をバイト毎秒の整数へ落とす。NaN / 負値 / 無限大は 0 として扱う
-/// （`as u64` は NaN を 0、範囲外を飽和させるが、意図を明示しておく）。
+/// Reduces the speed to an integer of bytes per second. NaN / negative / infinite values are
+/// treated as 0 (`as u64` turns NaN into 0 and saturates out-of-range values, but the intent is
+/// made explicit).
 pub fn speed_bytes(rate: &TransferRate) -> u64 {
     if rate.bytes_per_sec.is_finite() && rate.bytes_per_sec > 0.0 {
         rate.bytes_per_sec as u64
@@ -318,7 +348,8 @@ pub fn speed_bytes(rate: &TransferRate) -> u64 {
     }
 }
 
-/// 表示用に丸めたあとの残り時間の内訳（#904）。どのカタログキーを引くかもこれで決まる。
+/// The breakdown of the time remaining after rounding for display (#904). Which catalog key to
+/// look up is also decided by this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurationParts {
     Seconds(u64),
@@ -327,13 +358,15 @@ pub enum DurationParts {
     HoursMinutes(u64, u64),
 }
 
-/// 残り時間を表示用の粒度へ丸める（#904）。
+/// Rounds the time remaining to a granularity for display (#904).
 ///
-/// **秒は 5 秒刻みに切り上げる**。移動平均の推定にそれ以上の精度は無く、1 秒ずつ
-/// 減る表示は目で追いづらい。0 秒は出さない（下限 5 秒）。
+/// **Seconds are rounded up in steps of 5 seconds.** The estimate from a moving average has no
+/// more precision than that, and a display that decreases one second at a time is hard to follow
+/// by eye. 0 seconds is never shown (the lower limit is 5 seconds).
 ///
-/// **丸めてから単位を決める**のが要点。先に単位を決めると、丸めが次の単位ちょうどへ
-/// 届いたときに「約 60 秒」「3 分 60 秒」「約 60 分」が出てしまう。
+/// The point is to **decide the unit after rounding**. If the unit were decided first, when the
+/// rounding reaches exactly the next unit, "about 60 seconds", "3 minutes 60 seconds" and "about
+/// 60 minutes" would come out.
 pub fn duration_parts(remaining: std::time::Duration) -> DurationParts {
     let total = (remaining.as_secs_f64().ceil() as u64).div_ceil(5).max(1) * 5;
     if total < 60 {
@@ -349,7 +382,8 @@ pub fn duration_parts(remaining: std::time::Duration) -> DurationParts {
     DurationParts::HoursMinutes(total / 3600, (total % 3600) / 60)
 }
 
-/// 残り時間を表示用に整形する（#904）。丸め規則は [`duration_parts`] が持つ。
+/// Formats the time remaining for display (#904). The rounding rule is held by
+/// [`duration_parts`].
 pub fn format_duration(remaining: std::time::Duration) -> String {
     match duration_parts(remaining) {
         DurationParts::Seconds(s) => crate::fl!("duration-seconds", seconds = s),
@@ -363,12 +397,14 @@ pub fn format_duration(remaining: std::time::Duration) -> String {
     }
 }
 
-/// `GetDiskFreeSpaceExW` で空き/総容量を問い合わせられるローカルディスクパスなら、その物理
-/// パスを返す（ステータスバーのドライブ空き容量表示 #680）。
+/// If this is a local disk path whose free / total capacity can be queried with
+/// `GetDiskFreeSpaceExW`, returns that physical path (the drive free space display of the status
+/// bar, #680).
 ///
-/// 対象はドライブレター配下（`C:\...` の [`std::path::Prefix::Disk`] / `VerbatimDisk`）のみ。
-/// UNC（`\\server\share`）・クラウド・アーカイブ内・疑似 FS セクションは `None`（`as_physical_path`
-/// が `Physical` のみ `Some` を返すため、Disk 接頭辞判定と併せて非ディスクを弾く）。
+/// Only paths under a drive letter (`C:\...`, [`std::path::Prefix::Disk`] / `VerbatimDisk`) are
+/// targets. UNC (`\\server\share`), cloud, archive-internal and pseudo file system sections give
+/// `None` (`as_physical_path` returns `Some` only for `Physical`, so together with the Disk
+/// prefix check non-disks are rejected).
 pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
     use std::path::{Component, Prefix};
     let path = vpath.as_physical_path()?;
@@ -382,23 +418,25 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
     }
 }
 
-/// `GetDiskFreeSpaceExW` で `(空き, 総容量)` バイトを問い合わせる（#680 / #881）。取得失敗は `None`。
-/// 空きは呼び出し元に割り当て可能な量（クォータ反映）を使う。
+/// Queries `(free, total)` bytes with `GetDiskFreeSpaceExW` (#680 / #881). `None` on failure.
+/// The free amount uses the amount that can be allocated to the caller (reflecting quotas).
 ///
-/// ステータスバー（#680）とドライブバー（#881）の単一ソース。**同期呼び出しなので UI スレッド
-/// から直接呼ばない** — 遅いドライブでは秒単位で返らない（[`spawn_disk_free_total`] を通すこと）。
-/// 常時ポーリングもせず、ナビゲーション・ドロップダウンを開く・hover 開始といった**節目でのみ**
-/// 起こす。未準備メディアや切断済みマップドライブを含み得る問い合わせは
+/// The single source of the status bar (#680) and the drive bar (#881). **It is a synchronous
+/// call, so do not call it directly from the UI thread** — on a slow drive it does not return
+/// for seconds (go through [`spawn_disk_free_total`]). It also does not poll continuously; it is
+/// triggered **only at milestones** such as navigation, opening the drop-down and the start of a
+/// hover. A query that may involve unready media or a disconnected network drive is wrapped in
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
-/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
+/// (without wrapping, a "Please insert a disk" dialog appears / it blocks for a long time).
 pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::core::PCWSTR;
 
-    // 問い合わせ先はドライブルートへ丸めず**現在パスそのもの**なので、`MAX_PATH`(260) 超の
-    // フォルダーを開いているとここへ長パスが来る。実測: 300 文字の実在ディレクトリで通常形式は
-    // `ERROR_PATH_NOT_FOUND`、`\\?\` 付きは成功（#1327）。失敗すると容量表示が黙って消える。
-    // 異常名のフォルダーでも同じ症状になるので `existing_item_wide` を通す（#1719）。
+    // The query target is **the current path itself**, not rounded to the drive root, so when a
+    // folder beyond `MAX_PATH` (260) is open, a long path arrives here. Measured: for a real
+    // 300-character directory, the ordinary form gives `ERROR_PATH_NOT_FOUND` and the `\\?\`
+    // form succeeds (#1327). On failure the capacity display silently disappears. A folder with
+    // an abnormal name causes the same symptom, so it goes through `existing_item_wide` (#1719).
     let wide = crate::infrastructure::win32_path::existing_item_wide(path);
     let mut free_to_caller = 0u64;
     let mut total = 0u64;
@@ -414,24 +452,27 @@ pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((free_to_caller, total))
 }
 
-/// [`disk_free_total`] を背景スレッドで呼び、結果を `on_done` へ渡す（#881 / #1192）。
-/// スレッドを起こせなかったときは `false`（`on_done` は呼ばれない）。
+/// Calls [`disk_free_total`] on a background thread and passes the result to `on_done` (#881 /
+/// #1192). `false` if the thread could not be started (`on_done` is not called).
 ///
-/// **UI スレッドからディスク容量を問い合わせる唯一の入口。** `GetDiskFreeSpaceExW` は速いとは
-/// 限らず、実機のマップネットワークドライブでは接続中かつコールドのとき 5,841ms を計測している
-/// （ウォームは 1ms、ローカル固定ディスクは 0ms）。同期で呼ぶとその間アプリが固まるため、
-/// ドライブバーのドロップダウン（#881）もステータスバー（#1192）もここを通す。
+/// **The only entry for querying disk capacity from the UI thread.** `GetDiskFreeSpaceExW` is
+/// not necessarily fast; on a real mapped network drive it was measured at 5,841ms when
+/// connected and cold (1ms when warm, 0ms for a local fixed disk). Calling it synchronously
+/// freezes the app for that time, so both the drop-down of the drive bar (#881) and the status
+/// bar (#1192) go through here.
 ///
-/// この関数が一手に引き受ける約束は 3 つ:
+/// This function takes on 3 promises in one place:
 ///
-/// - [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
-///   で包む。包まないと未準備メディアで「ディスクを挿入してください」ダイアログが出て、
-///   切断済みマップドライブでは何十秒も返らない。エラーモードは**スレッドごと**の設定なので、
-///   呼び出し元で包んでも効かない — ワーカーの中で包む必要がある。
-/// - `thread::Builder` を使う。`thread::spawn` は生成に失敗すると panic するため、UI スレッド
-///   （wnd_proc）から呼ぶ経路ではプロセスごと落ちる。
-/// - 打ち切りは呼び出し元に任せる。ここは待たない（待つかどうかは呼び出し元の文脈次第で、
-///   ドロップダウンだけが予算付きで待つ）。
+/// - It wraps in
+///   [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors).
+///   Without wrapping, a "Please insert a disk" dialog appears for unready media, and for a
+///   disconnected network drive it does not return for tens of seconds. The error mode is a
+///   **per-thread** setting, so wrapping at the caller has no effect — it must be wrapped inside
+///   the worker.
+/// - It uses `thread::Builder`. `thread::spawn` panics if creation fails, so on a route called
+///   from the UI thread (wnd_proc) the whole process would go down.
+/// - The cut-off is left to the caller. This does not wait (whether to wait depends on the
+///   caller's context, and only the drop-down waits, with a budget).
 pub fn spawn_disk_free_total(
     path: PathBuf,
     on_done: impl FnOnce(Option<(u64, u64)>) + Send + 'static,
@@ -448,52 +489,65 @@ pub fn spawn_disk_free_total(
         .is_ok()
 }
 
-/// パスが在るかの 3 値（#1198）と、その `GetFileAttributesW` 版の探針。
+/// The three values of whether a path exists (#1198), and its `GetFileAttributesW` probe.
 ///
-/// 定義は [`infrastructure::local_filesystem::query`](crate::infrastructure::local_filesystem::query)
-/// 側（#2140 で移設）。`LocalFileSystem::try_exists` が同じ振り分けを使うので、infrastructure →
-/// presentation の依存を作らないよう実体をあちらへ置き、ここは名前だけ残している。
+/// The definition is on the
+/// [`infrastructure::local_filesystem::query`](crate::infrastructure::local_filesystem::query)
+/// side (moved there in #2140). `LocalFileSystem::try_exists` uses the same dispatch, so the
+/// body is placed over there so as not to create an infrastructure → presentation dependency,
+/// and only the name is left here.
 pub use crate::infrastructure::local_filesystem::query::{PathPresence, path_presence};
 
-/// ファイルシステム呼び出しの失敗を [`PathPresence`] へ振り分ける（#1310）。
+/// Dispatches a failure of a file system call to [`PathPresence`] (#1310).
 ///
-/// [`presence_from_error`](crate::infrastructure::local_filesystem::query::presence_from_error)
-/// のクラウド／接続型 FS 版。あちらが Win32 の失敗コードを見るのに対し、
-/// こちらは [`AppError`] のバリアントを見る。判定の重み（`Missing` は後戻りできない動作に繋がる）
-/// も安全側の倒し方も同じで、**確かに無いと分かったときだけ** `Missing` にする。
+/// The cloud / connection file system version of
+/// [`presence_from_error`](crate::infrastructure::local_filesystem::query::presence_from_error).
+/// Whereas that one looks at Win32 failure codes, this one looks at the variants of
+/// [`AppError`]. The weight of the decision (`Missing` leads to an action that cannot be taken
+/// back) and the way it falls to the safe side are the same, and it gives `Missing` **only when
+/// it is certain that it does not exist**.
 ///
-/// `Missing` は [`AppError::PathNotFound`] だけ。クラウドの「無い」は各 FS が HTTP 404 や
-/// SFTP の `NoSuchFile` からこのバリアントへ落としており、ここはその表明をそのまま受ける
-/// （振り分けを FS ごとに散らさない）。
+/// `Missing` is only [`AppError::PathNotFound`]. Each FS lowers the cloud's "does not exist" to
+/// this variant from HTTP 404 or the SFTP `NoSuchFile`, and this takes that assertion as it is
+/// (the dispatch is not scattered per FS).
 ///
-/// 残りはすべて `Unknown` ＝**在る側**。とくに [`AppError::Unauthorized`] /
-/// [`AppError::AuthenticationError`] は「見えないだけで在る」典型で、認証が切れた瞬間に表示中
-/// フォルダーから飛ばされては困る。通信断（`Io` / 各サービスのエラー文字列）も同じ。
+/// Everything else is `Unknown` = **the existing side**. In particular
+/// [`AppError::Unauthorized`] / [`AppError::AuthenticationError`] are the typical "it exists but
+/// just cannot be seen", and being thrown out of the displayed folder the moment authentication
+/// lapses would be a problem. A communication cut (`Io` / the error strings of each service) is
+/// the same.
 pub fn presence_from_app_error(err: &crate::domain::error::AppError) -> PathPresence {
     use crate::domain::error::AppError;
-    // 「解決を経ずに掴んでいた」という包み（#1802）は素性であって理由ではない。剥がしてから
-    // 振り分けないと、同じ失敗がタブ経由のときだけ「判定不能」に化ける。
+    // The wrapper "it was grabbed without going through resolution" (#1802) is a description of
+    // the target, not a reason. If it is not stripped before dispatching, the same failure turns
+    // into "undeterminable" only when it comes via a tab.
     match err.root_cause() {
         AppError::PathNotFound(_) => PathPresence::Missing,
         _ => PathPresence::Unknown,
     }
 }
 
-/// `fs` にとって `path` が在るか（#1310）。[`path_presence`] のファイルシステム版。
+/// Whether `path` exists as far as `fs` is concerned (#1310). The file system version of
+/// [`path_presence`].
 ///
-/// 判定は [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists) に
-/// 寄せる（#2164）。「確かに無い」を決める規則——`PathNotFound` だけを `Ok(false)` にし、
-/// 通信断・認証切れは `Err` で上げる——は #2139 で各 FS の `try_exists` に集約されており、
-/// `get_item` の失敗をここで振り分け直すと同じ規則の写しが 2 か所になる（Dropbox の 409
-/// `path/not_found`・FTP 550 の慣用句のような判別を足すたびに、もう片方へ効いているかを
-/// 別に数えることになる）。`Ok(false)` が `Missing`、`Err` は [`presence_from_app_error`] で
-/// 振り分ける（`Unresolved` 剥がしを含めて `Missing` は `PathNotFound` だけ）。
+/// The decision is delegated to
+/// [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists) (#2164). The
+/// rule that decides "certainly does not exist" — only `PathNotFound` becomes `Ok(false)`, and
+/// a communication cut or lapsed authentication is raised as `Err` — was consolidated into the
+/// `try_exists` of each FS in #2139, and if the failure of `get_item` were dispatched again here,
+/// there would be two copies of the same rule (every time a discrimination such as Dropbox's 409
+/// `path/not_found` or the FTP 550 idiom is added, whether it also takes effect in the other
+/// would have to be counted separately). `Ok(false)` is `Missing`, and `Err` is dispatched with
+/// [`presence_from_app_error`] (including the `Unresolved` stripping, `Missing` is only
+/// `PathNotFound`).
 ///
-/// `get_item` と違い、`search://` は基底フォルダーの、`tag://{id}` はタグ定義の、書庫内は
-/// provider の `exists` の答えになる——どれも「その場所自身が必ず在る」ではなく実在を測る。
+/// Unlike `get_item`, the answer is that of the base folder for `search://`, of the tag
+/// definition for `tag://{id}`, and of the `exists` of the provider inside an archive — each
+/// measures real existence, not "that location itself always exists".
 ///
-/// **ネットワーク往復を伴うので UI スレッドから呼ばないこと。** クラウド FS の `try_exists` は
-/// `block_on_async` で同期 HTTP になる（#1198 / #1206 で潰した禁じ手そのもの）。
+/// **Do not call it from the UI thread, because it involves a network round trip.** The
+/// `try_exists` of a cloud FS becomes synchronous HTTP through `block_on_async` (the very
+/// forbidden move that was eliminated in #1198 / #1206).
 pub fn fs_path_presence(
     fs: &dyn crate::domain::file_system::FileSystem,
     path: &crate::domain::virtual_path::VirtualPath,
@@ -505,17 +559,19 @@ pub fn fs_path_presence(
     }
 }
 
-/// [`path_presence`] が `Present` を返すか。`Unknown`（判定不能）も在る側として扱う。
+/// Whether [`path_presence`] returns `Present`. `Unknown` (undeterminable) is also treated as
+/// the existing side.
 ///
-/// 「消えていたら畳む」以外の用途——起動時の復元パスの足切りなど——はこちらを使う。
+/// For uses other than "fold if it has vanished" — such as the cut-off of restored paths at
+/// startup — use this.
 pub fn path_probably_exists(path: &std::path::Path) -> bool {
     !path_presence(path).is_missing()
 }
 
-/// `(空き, 総容量)` を「空き 120.5 GB / 全体 465.8 GB」へ整形する（#680 / #881）。
+/// Formats `(free, total)` into the "Free 120.5 GB / 465.8 GB" form (#680 / #881).
 ///
-/// ステータスバーのディスクセグメントとドライブバー（ドロップダウン項目・ツールチップ）で
-/// 文言を共有するための単一ソース。
+/// The single source for sharing the wording between the disk segment of the status bar and the
+/// drive bar (drop-down items and tooltips).
 pub fn format_disk_free_total(free: u64, total: u64) -> String {
     crate::fl!(
         "status-disk",
@@ -533,7 +589,8 @@ mod tests {
     #[test]
     fn duration_parts_rounds_seconds_up_to_five() {
         use std::time::Duration;
-        // 1 秒ずつ減る表示を避けるため 5 秒刻みへ切り上げる。0 秒は出さない。
+        // Round up in steps of 5 seconds to avoid a display that decreases one second at a time.
+        // 0 seconds is never shown.
         assert_eq!(
             duration_parts(Duration::from_millis(1)),
             DurationParts::Seconds(5)
@@ -546,7 +603,8 @@ mod tests {
             duration_parts(Duration::from_secs(6)),
             DurationParts::Seconds(10)
         );
-        // 59 秒は 60 へ切り上がるが「約 60 秒」ではなく分表記へ寄せる。
+        // 59 seconds rounds up to 60, but it is moved to the minutes notation rather than "about
+        // 60 seconds".
         assert_eq!(
             duration_parts(Duration::from_secs(59)),
             DurationParts::Minutes(1)
@@ -556,7 +614,7 @@ mod tests {
     #[test]
     fn duration_parts_carries_rounded_seconds_into_minutes() {
         use std::time::Duration;
-        // 「3 分 60 秒」を出さない。58 秒は 60 へ切り上がるので 1 分繰り上げる。
+        // Never show "3 minutes 60 seconds". 58 seconds rounds up to 60, so carry 1 minute.
         assert_eq!(
             duration_parts(Duration::from_secs(3 * 60 + 58)),
             DurationParts::Minutes(4)
@@ -574,7 +632,8 @@ mod tests {
     #[test]
     fn duration_parts_switches_to_hours_at_one_hour() {
         use std::time::Duration;
-        // 3599 秒は 3600 へ切り上がるので「約 60 分」ではなく時間表記になる。
+        // 3599 seconds rounds up to 3600, so it becomes the hours notation rather than "about 60
+        // minutes".
         assert_eq!(
             duration_parts(Duration::from_secs(3599)),
             DurationParts::HoursMinutes(1, 0)
@@ -591,7 +650,8 @@ mod tests {
 
     #[test]
     fn speed_bytes_rejects_non_finite_and_negative() {
-        // 速度 0 のときの ETA は推定器側で落とすが、表示側でも NaN/∞ を通さない。
+        // The ETA at speed 0 is dropped on the estimator side, but the display side also does not
+        // let NaN/∞ through.
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
             let rate = TransferRate {
                 bytes_per_sec: bad,
@@ -606,8 +666,8 @@ mod tests {
         assert_eq!(speed_bytes(&rate), 1536);
     }
 
-    /// クラウド／接続型 FS 側の振り分け（#1310）。`Missing` は
-    /// [`AppError::PathNotFound`] だけ＝各 FS が「確かに無い」と表明したときだけ。
+    /// The dispatch on the cloud / connection file system side (#1310). `Missing` is only
+    /// [`AppError::PathNotFound`] = only when each FS asserts "certainly does not exist".
     #[test]
     fn presence_from_app_error_reports_missing_only_for_path_not_found() {
         use crate::domain::error::AppError;
@@ -617,8 +677,9 @@ mod tests {
         );
     }
 
-    /// 認証切れ・通信断・サービス側のエラーは **在る側**。ここを `Missing` に倒すと、トークンが
-    /// 切れた瞬間や電波が途切れた瞬間に、表示中フォルダーから勝手に飛ばされる。
+    /// Lapsed authentication, a communication cut and errors on the service side are **the
+    /// existing side**. If these fall to `Missing`, the moment a token expires or the signal
+    /// drops, the user is thrown out of the displayed folder on their own.
     #[test]
     fn presence_from_app_error_keeps_auth_and_network_failures_unknown() {
         use crate::domain::error::AppError;
@@ -637,10 +698,12 @@ mod tests {
         }
     }
 
-    /// 「解決を経ずに掴んでいた」包み（#1802）は素性であって理由ではない。剥がしてから
-    /// 振り分けないと、**同じ失敗がタブ経由のときだけ別の分岐へ行く**——`PathNotFound` が
-    /// 「判定不能」に化けて祖先へのフォールバックが効かなくなる側と、未ログインが「消えた」に
-    /// 化けて表示中フォルダーから飛ばされる側の、両方が起こりうる。
+    /// The wrapper "it was grabbed without going through resolution" (#1802) is a description of
+    /// the target, not a reason. If it is not stripped before dispatching, **the same failure
+    /// goes to a different branch only when it comes via a tab** — both can happen: the side
+    /// where `PathNotFound` turns into "undeterminable" and the fallback to an ancestor stops
+    /// working, and the side where not being signed in turns into "vanished" and the user is
+    /// thrown out of the displayed folder.
     #[test]
     fn presence_from_app_error_looks_through_the_unresolved_wrapper() {
         use crate::domain::error::AppError;
@@ -660,8 +723,8 @@ mod tests {
         );
     }
 
-    /// `try_exists` と `get_item` の答えを別々に差し替えられる最小の FS（#2164）。
-    /// 片方だけを見ていることを固定するために両方を持つ。
+    /// The smallest FS whose `try_exists` and `get_item` answers can be swapped separately
+    /// (#2164). It has both in order to pin down that only one of them is looked at.
     struct SplitFs {
         try_exists: fn() -> Result<bool, crate::domain::error::AppError>,
         get_item: fn() -> Result<FileItem, crate::domain::error::AppError>,
@@ -703,9 +766,10 @@ mod tests {
         ))
     }
 
-    /// 判定は `try_exists` の答えで、`get_item` の成否ではない（#2164）。`search://` の
-    /// `get_item` は無条件に成功し、書庫内の無いエントリは `ArchiveError` になる——`get_item`
-    /// を見る形へ戻す変異は、前者を `Present`、後者を `Unknown` にしてここで落ちる。
+    /// The decision is the answer of `try_exists`, not the success or failure of `get_item`
+    /// (#2164). The `get_item` of `search://` succeeds unconditionally, and a missing entry
+    /// inside an archive becomes an `ArchiveError` — a mutation that reverts to looking at
+    /// `get_item` makes the former `Present` and the latter `Unknown`, and fails here.
     #[test]
     fn fs_path_presence_follows_try_exists_not_get_item() {
         use crate::domain::error::AppError;
@@ -730,8 +794,9 @@ mod tests {
         );
     }
 
-    /// `try_exists` の `Err` は「分からない」＝在る側（#2164）。`Err` を `Missing` に畳む変異と、
-    /// `exists()`（`Err` を `false` に畳む互換形）へ戻す変異の両方で落ちる。
+    /// An `Err` of `try_exists` is "unknown" = the existing side (#2164). It fails on both a
+    /// mutation that folds `Err` into `Missing` and a mutation that reverts to `exists()` (the
+    /// compatibility form that folds `Err` into `false`).
     #[test]
     fn fs_path_presence_keeps_try_exists_failures_unknown() {
         use crate::domain::error::AppError;
@@ -753,9 +818,10 @@ mod tests {
         }
     }
 
-    /// `try_exists` が理由ごと `Err` で返す包み（`UnresolvedFileSystem`、#2163）も
-    /// `presence_from_app_error` と同じく剥がして振り分ける（#1802）。剥がしを落とす変異は
-    /// 前半（`PathNotFound` 由来が `Unknown` に化ける）で落ちる。
+    /// The wrapper that `try_exists` returns as an `Err` together with the reason
+    /// (`UnresolvedFileSystem`, #2163) is also stripped and dispatched, the same as
+    /// `presence_from_app_error` (#1802). A mutation that drops the stripping fails in the first
+    /// half (the one derived from `PathNotFound` turns into `Unknown`).
     #[test]
     fn fs_path_presence_looks_through_the_unresolved_wrapper() {
         use crate::domain::error::AppError;
@@ -789,40 +855,48 @@ mod tests {
         );
     }
 
-    /// `MAX_PATH`(260) を超える実在フォルダーを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    /// A real folder beyond `MAX_PATH` (260) must not be misjudged as "vanished" (a PR#1204
+    /// review finding).
     ///
-    /// 通常形式のまま `GetFileAttributesW` へ渡すと 327 文字の実在ディレクトリで
-    /// `ERROR_PATH_NOT_FOUND` が返る（実測）。それは `Missing` に振り分けられるコードなので、
-    /// **健在なフォルダーから勝手に祖先へ飛ぶ**回帰になる。
+    /// Passing it to `GetFileAttributesW` in the ordinary form returns `ERROR_PATH_NOT_FOUND` for
+    /// a real 327-character directory (measured). That is a code that is dispatched to
+    /// `Missing`, so it would be a regression where **the user is thrown to an ancestor from a
+    /// folder that is perfectly alive**.
     ///
-    /// **この検査は環境に肩代わりされる。** 開発機のように `LongPathsEnabled=1` の機械では
-    /// マニフェストの `longPathAware` だけで通ってしまうため、変換そのものの門番は
-    /// `win32_path::paths_longer_than_max_path_are_always_converted` に置いてある（#1327）。
+    /// **This check is taken over by the environment.** On a machine with `LongPathsEnabled=1`,
+    /// such as the development machine, it passes with the `longPathAware` of the manifest alone,
+    /// so the gatekeeper of the conversion itself is placed in
+    /// `win32_path::paths_longer_than_max_path_are_always_converted` (#1327).
     #[test]
     fn path_presence_handles_paths_longer_than_max_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut deep = tmp.path().to_path_buf();
         let seg = "s".repeat(40);
-        // 1 階層ずつなら各段は MAX_PATH 内なので、通常の API でも作れる。
+        // One level at a time, each step is within MAX_PATH, so the ordinary API can create it.
         while deep.to_string_lossy().len() < 320 {
             deep.push(&seg);
             std::fs::create_dir(&deep).expect("create_dir");
         }
-        assert!(deep.to_string_lossy().len() > 260, "前提: MAX_PATH 超");
+        assert!(
+            deep.to_string_lossy().len() > 260,
+            "premise: beyond MAX_PATH"
+        );
 
         assert_eq!(path_presence(&deep), PathPresence::Present);
         assert!(path_probably_exists(&deep));
 
-        // 同じ長さでも実在しないものは Missing のまま（変換で判定が甘くなっていない）。
+        // Even at the same length, something that does not exist stays Missing (the conversion
+        // has not made the decision lenient).
         let gone = deep.join("no-such-child");
         assert_eq!(path_presence(&gone), PathPresence::Missing);
     }
 
-    /// `MAX_PATH` 超のフォルダーを開いていても容量を問い合わせられること（#1327）。
+    /// Capacity can be queried even while a folder beyond `MAX_PATH` is open (#1327).
     ///
-    /// 問い合わせ先はドライブルートへ丸めず**現在パスそのもの**なので、深いフォルダーへ
-    /// 移動しただけでここへ長パスが来る。実測では通常形式が `ERROR_PATH_NOT_FOUND` を返し、
-    /// 失敗は `None` ＝ **ステータスバーの容量表示が黙って消える**（エラーは出ない）。
+    /// The query target is **the current path itself**, not rounded to the drive root, so merely
+    /// moving into a deep folder brings a long path here. In measurement the ordinary form
+    /// returns `ERROR_PATH_NOT_FOUND`, and the failure is `None` = **the capacity display of the
+    /// status bar silently disappears** (no error is shown).
     #[test]
     fn disk_free_total_answers_for_paths_longer_than_max_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -831,20 +905,22 @@ mod tests {
         let deep_answer = disk_free_total(&deep);
         assert!(
             deep_answer.is_some(),
-            "長いフォルダーで容量を問い合わせられること"
+            "capacity can be queried for a long folder"
         );
-        // 同じボリュームなので総容量は浅いパスと一致する（別のものを測っていない）。
-        let shallow_answer = disk_free_total(tmp.path()).expect("浅いパスは従来どおり答える");
+        // It is the same volume, so the total capacity matches the shallow path (it is not
+        // measuring something else).
+        let shallow_answer =
+            disk_free_total(tmp.path()).expect("a shallow path answers as it always did");
         assert_eq!(
             deep_answer.expect("deep").1,
             shallow_answer.1,
-            "同じボリュームの総容量が一致すること"
+            "the total capacity of the same volume must match"
         );
     }
 
     #[test]
     fn path_presence_reports_real_paths() {
-        // 実在するローカルディレクトリは Present、明らかに無い名前は Missing。
+        // A real local directory is Present, and an obviously non-existent name is Missing.
         let tmp = std::env::temp_dir();
         assert_eq!(path_presence(&tmp), PathPresence::Present);
         assert!(path_probably_exists(&tmp));
@@ -856,7 +932,7 @@ mod tests {
 
     #[test]
     fn test_supports_apply_view_props_allows_real_directories() {
-        // 実ローカルフォルダー・UNC・実クラウドフォルダーは対象。
+        // A real local folder, UNC and a real cloud folder are targets.
         assert!(supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(r"C:\Users\foo\Documents")
         )));
@@ -868,14 +944,15 @@ mod tests {
         }));
     }
 
-    /// セクション疑似ルートは SectionRootFileSystem がルートしか列挙できず走査が破綻するため
-    /// 対象外（#485 レビュー P1）。判定はレジストリ駆動なので、**登録済みの全セクション**を
-    /// 総なめして 1 つも取りこぼしていないことを確かめる（#658 で `wsl://` を追加した際、
-    /// 個別列挙のままだと追加漏れに気づけなかった）。
+    /// A section pseudo root is not a target because SectionRootFileSystem can enumerate only the
+    /// root and the scan breaks down (#485 review P1). The decision is registry-driven, so this
+    /// sweeps **all registered sections** to confirm that none is missed (when `wsl://` was added
+    /// in #658, an omission would not have been noticed if they had stayed individually
+    /// enumerated).
     #[test]
     fn test_supports_apply_view_props_rejects_section_roots() {
         let sections = crate::application::navigator::section_specs();
-        assert!(!sections.is_empty(), "セクションが 1 つも登録されていない");
+        assert!(!sections.is_empty(), "no section is registered");
         for spec in sections {
             assert!(
                 !supports_apply_view_props(&VirtualPath::from_physical(PathBuf::from(
@@ -887,8 +964,9 @@ mod tests {
         }
     }
 
-    /// WSL の**実体**（`\\wsl.localhost\Ubuntu`）は UNC の実ディレクトリなので対象に含める。
-    /// セクション見出し `wsl://` を弾く判定が、配下の実パスまで巻き込まないことの確認（#658）。
+    /// The **real entity** of WSL (`\\wsl.localhost\Ubuntu`) is a real UNC directory, so it is
+    /// included as a target. This confirms that the decision that rejects the section header
+    /// `wsl://` does not drag in the real paths under it (#658).
     #[test]
     fn test_supports_apply_view_props_allows_wsl_distribution_paths() {
         assert!(supports_apply_view_props(&VirtualPath::from_physical(
@@ -901,16 +979,17 @@ mod tests {
 
     #[test]
     fn test_supports_apply_view_props_rejects_synthetic_roots() {
-        // 合成ルート（子で実 FS へ切り替わる疑似 FS）も対象外（#485 レビュー P1 再指摘）。
-        // OneDriveRootFileSystem / SharePointRootFileSystem は root/site 以外を PathNotFound に
-        // するため、起点にすると走査が直下で止まり実ドライブ/ライブラリを全置換してしまう。
+        // A synthetic root (a pseudo file system whose children switch to a real FS) is also not a
+        // target (raised again in #485 review P1). OneDriveRootFileSystem /
+        // SharePointRootFileSystem make everything except root/site a PathNotFound, so starting
+        // from it stops the scan right below and replaces the real drives / libraries wholesale.
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH)
         )));
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH)
         )));
-        // sharepoint-site://{site_url} サイトノード（接頭辞一致）。
+        // The sharepoint-site://{site_url} site node (prefix match).
         let site = format!(
             "{}https://contoso.sharepoint.com/sites/Team",
             crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX
@@ -918,13 +997,13 @@ mod tests {
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(site)
         )));
-        // OneDrive ログインプレースホルダー。
+        // The OneDrive sign-in placeholder.
         assert!(!supports_apply_view_props(&VirtualPath::from_physical(
             PathBuf::from(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH)
         )));
     }
 
-    // ─── 選択サマリ（#680） ─────────────────────────────────────────────────
+    // ─── Selection summary (#680) ───────────────────────────────────────────
 
     fn file_item(name: &str, size: u64) -> FileItem {
         FileItem::new(
@@ -959,7 +1038,8 @@ mod tests {
         )
     }
 
-    /// サイズはファイルのみ合算し、フォルダーは件数には入るがサイズには効かないこと。
+    /// The size sums files only, and a folder is counted in the count but does not affect the
+    /// size.
     #[test]
     fn test_summarize_selection_sums_files_only() {
         let items = [
@@ -976,7 +1056,8 @@ mod tests {
         assert!(sel.has_file);
     }
 
-    /// フォルダーだけの選択は `has_file=false`（サイズを出さない側へ倒す）。
+    /// A selection of only folders gives `has_file=false` (falls to the side that does not show
+    /// the size).
     #[test]
     fn test_summarize_selection_folders_only_reports_no_file() {
         let items = [folder_item("a"), folder_item("b")];
@@ -986,7 +1067,7 @@ mod tests {
         assert!(!sel.has_file);
     }
 
-    /// `..`（ParentDir）は件数にもサイズにも含めない。
+    /// `..` (ParentDir) is included in neither the count nor the size.
     #[test]
     fn test_summarize_selection_excludes_parent_dir() {
         let items = [parent_item(), file_item("a.txt", 10)];
@@ -995,7 +1076,7 @@ mod tests {
         assert_eq!(sel.size, 10);
     }
 
-    /// 選択なしは空要約（セグメントを出さない側へ倒す）。
+    /// No selection gives an empty summary (falls to the side that does not show the segment).
     #[test]
     fn test_summarize_selection_empty() {
         let sel = summarize_selection([].iter());
@@ -1014,7 +1095,8 @@ mod tests {
 
     #[test]
     fn test_local_disk_query_path_accepts_drive_letters() {
-        // ドライブレター配下は物理パスをそのまま返す（空き容量問い合わせ対象）。
+        // A path under a drive letter returns the physical path as it is (a target of the free
+        // capacity query).
         assert_eq!(
             local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(r"C:\Users\foo"))),
             Some(PathBuf::from(r"C:\Users\foo"))
@@ -1027,21 +1109,23 @@ mod tests {
 
     #[test]
     fn test_local_disk_query_path_rejects_unc_and_non_physical() {
-        // UNC（\\server\share）は取得対象外（受け入れ条件: 非対応FSでは出ない）。
+        // UNC (\\server\share) is not a target of retrieval (acceptance criterion: not shown on
+        // an unsupported FS).
         assert_eq!(
             local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(
                 r"\\server\share\dir"
             ))),
             None
         );
-        // クラウド（非 Physical）は対象外。
+        // Cloud (non-Physical) is not a target.
         assert_eq!(
             local_disk_query_path(&VirtualPath::GoogleDrive {
                 segments: vec![("root".into(), "Google Drive".into())],
             }),
             None
         );
-        // 疑似 FS セクション見出しは Physical だがドライブレターを持たないため対象外。
+        // A pseudo file system section header is Physical but has no drive letter, so it is not a
+        // target.
         assert_eq!(
             local_disk_query_path(&VirtualPath::from_physical(PathBuf::from(
                 crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH
@@ -1052,14 +1136,15 @@ mod tests {
 
     #[test]
     fn test_disk_free_total_reads_a_real_local_drive() {
-        // CI（windows-latest）でも開発機でも `C:\` は必ず存在する。値そのものは環境依存なので
-        // 「取れること」と自明な不変条件（総容量 > 0・空き <= 総容量）だけを見る。
-        let (free, total) =
-            disk_free_total(std::path::Path::new("C:\\")).expect("C:\\ の容量は取得できるはず");
-        assert!(total > 0, "総容量が 0: free={free} total={total}");
+        // `C:\` always exists on CI (windows-latest) and on the development machine. The values
+        // themselves depend on the environment, so only "it can be obtained" and the self-evident
+        // invariants (total capacity > 0, free <= total capacity) are checked.
+        let (free, total) = disk_free_total(std::path::Path::new("C:\\"))
+            .expect("the capacity of C:\\ should be obtainable");
+        assert!(total > 0, "total capacity is 0: free={free} total={total}");
         assert!(
             free <= total,
-            "空きが総容量を超えた: free={free} total={total}"
+            "free exceeds the total capacity: free={free} total={total}"
         );
     }
 
@@ -1067,17 +1152,25 @@ mod tests {
     fn test_format_disk_free_total_interpolates_both_sizes() {
         crate::tests::i18n::init_i18n();
 
-        // 実行環境の言語（en/ja）で語順・語彙が変わるため、文面ではなく**両方の整形済みサイズが
-        // 現れること**を見る。
+        // The word order and vocabulary change with the language of the runtime environment
+        // (en/ja), so rather than the wording it checks that **both formatted sizes appear**.
         let text = format_disk_free_total(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
-        assert!(text.contains("1.0 GB"), "空きが落ちている: {text}");
-        assert!(text.contains("4.0 GB"), "総容量が落ちている: {text}");
+        assert!(
+            text.contains("1.0 GB"),
+            "the free amount is missing: {text}"
+        );
+        assert!(
+            text.contains("4.0 GB"),
+            "the total capacity is missing: {text}"
+        );
     }
 
-    /// 同期・比較マーク・一括適用が共有する「実体のフォルダーでない一覧」（#2289）。上の
-    /// `supports_apply_view_props` の各テストはこの述語の否定を見ているので、ここはそちらに
-    /// 無い形——タグ集約と、配下の実体（ドライブルート・UNC）——と、同期・比較で新たに効く
-    /// 代表（ピン留め・ごみ箱）を、2 つの述語が将来分かれても残るようこちらでも確かめる。
+    /// The "listing that is not a real folder" shared by sync, comparison marks and bulk
+    /// application (#2289). The tests of `supports_apply_view_props` above look at the negation
+    /// of this predicate, so here the forms they do not have — the tag aggregate and the real
+    /// entities under it (a drive root, UNC) — and the representatives that newly take effect in
+    /// sync and comparison (Pinned, the Recycle Bin) are also confirmed on this side, so that they
+    /// remain even if the two predicates diverge in the future.
     #[test]
     fn test_is_non_folder_listing_covers_tag_views_but_not_real_children() {
         assert!(is_non_folder_listing(&VirtualPath::TagQuery {
@@ -1086,12 +1179,14 @@ mod tests {
         assert!(is_non_folder_listing(&VirtualPath::from_string(
             crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
         )));
-        // ごみ箱は同期・比較でも断る側（元の場所がばらばらの項目を並べた一覧）。
+        // The Recycle Bin is also on the refusing side for sync and comparison (a listing of items
+        // whose original locations are scattered).
         assert!(is_non_folder_listing(&VirtualPath::Shell(
             crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
         )));
-        // ファイルシステムでない Shell（PC・コントロールパネル）は断り、実フォルダーへ解決する
-        // Shell（`shell:SendTo`）は受け付ける（#2298）。Shell を一律に断る形でも、見ない形でも落ちる。
+        // A Shell that is not a file system (This PC, Control Panel) is refused, and a Shell that
+        // resolves to a real folder (`shell:SendTo`) is accepted (#2298). It fails both on a form
+        // that refuses every Shell and on a form that does not look at it.
         assert!(is_non_folder_listing(&VirtualPath::Shell(
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()
         )));
@@ -1101,7 +1196,8 @@ mod tests {
         let send_to = VirtualPath::from_string("shell:SendTo");
         assert!(send_to.is_shell());
         assert!(!is_non_folder_listing(&send_to));
-        // セクション「ドライブ」の子（`C:\`）や実フォルダーは一覧でなく実体。
+        // A child of the "Drives" section (`C:\`) or a real folder is a real entity, not a
+        // listing.
         assert!(!is_non_folder_listing(&VirtualPath::from_physical(
             PathBuf::from(r"C:\")
         )));
@@ -1112,19 +1208,20 @@ mod tests {
 
     #[test]
     fn test_supports_apply_view_props_rejects_search_and_recycle_bin() {
-        // 検索結果（一時ビュー）は対象外。
+        // Search results (a temporary view) are not a target.
         let search = VirtualPath::Search {
             base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\data"))),
             query: Box::new(SearchQuery::new("report")),
         };
         assert!(!supports_apply_view_props(&search));
-        // ごみ箱（Shell の RecycleBin GUID）は対象外。
+        // The Recycle Bin (the Shell's RecycleBin GUID) is not a target.
         let recycle = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
         assert!(!supports_apply_view_props(&recycle));
     }
 
-    /// 一括適用は PC（子が `C:\` 等の実ドライブになり全ドライブを走査する）では出さず、実フォルダーへ
-    /// 解決する Shell（`shell:Personal`）では出す（#2298）。
+    /// Bulk application is not offered for This PC (whose children are real drives such as `C:\`
+    /// and would scan all drives), and is offered for a Shell that resolves to a real folder
+    /// (`shell:Personal`) (#2298).
     #[test]
     fn test_supports_apply_view_props_rejects_non_filesystem_shell_but_allows_real_shell_folders() {
         assert!(!supports_apply_view_props(&VirtualPath::Shell(
@@ -1135,7 +1232,7 @@ mod tests {
         )));
     }
 
-    // ===== セクション見出しの行アイコン（#656 / #1318 / #1771） =====
+    // ===== Row icons of section headers (#656 / #1318 / #1771) =====
 
     fn tag_root() -> VirtualPath {
         VirtualPath::Physical(PathBuf::from(
@@ -1149,7 +1246,8 @@ mod tests {
         ))
     }
 
-    /// 赤と青のタグを定義し、ライトテーマの色表を組んだ [`TagState`] を返す。
+    /// Defines a red and a blue tag and returns a [`TagState`] with the color table of the light
+    /// theme built.
     fn tag_state_with_red_and_blue() -> (
         crate::presentation::itemviews::tag_badges::TagState,
         crate::domain::tag::TagId,
@@ -1172,31 +1270,35 @@ mod tests {
         (state, red, blue)
     }
 
-    /// タグの行は**同じ SVG を色違いで**焼く。res_id が同じで色が違う、という形でないと、
-    /// 7 色ぶんの SVG を抱えるか、別タグが同じ絵になるかのどちらかになる（#1771）。
+    /// Tag rows bake **the same SVG in different colors**. Unless the form is "the same res_id
+    /// and different colors", it ends up either holding SVGs for 7 colors or giving different
+    /// tags the same picture (#1771).
     #[test]
     fn tag_rows_share_res_id_but_differ_in_tint() {
         let (tags, red, blue) = tag_state_with_red_and_blue();
         let a = section_listing_icon(&tag_root(), &format!("tag://{red}"), &tags)
-            .expect("タグの行はアイコンを持つ");
+            .expect("a tag row has an icon");
         let b = section_listing_icon(&tag_root(), &format!("tag://{blue}"), &tags)
-            .expect("タグの行はアイコンを持つ");
+            .expect("a tag row has an icon");
         assert_eq!(
             a.res_id,
             crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID
         );
-        assert_eq!(a.res_id, b.res_id, "値札の絵は 1 枚を共有する");
+        assert_eq!(
+            a.res_id, b.res_id,
+            "the price tag picture is shared as a single one"
+        );
         assert!(a.tint.is_some() && b.tint.is_some());
-        assert_ne!(a.tint, b.tint, "別タグが同じ色を引いている");
+        assert_ne!(a.tint, b.tint, "different tags are drawing the same color");
     }
 
-    /// クラウドのブランドロゴは**単色に潰さない**。`tag://` 以外のパスは色を持たないので、
-    /// 同じ決定点を通しても `tint` が付かない。
+    /// A cloud brand logo is **not flattened to a single color**. A path other than `tag://` has
+    /// no color, so even through the same decision point no `tint` is attached.
     #[test]
     fn cloud_rows_have_no_tint() {
         let (tags, _red, _blue) = tag_state_with_red_and_blue();
         let icon = section_listing_icon(&cloud_root(), "gdrive://root", &tags)
-            .expect("クラウドの行はアイコンを持つ");
+            .expect("a cloud row has an icon");
         assert_eq!(icon.tint, None);
         assert_eq!(
             Some(icon.res_id),
@@ -1204,7 +1306,8 @@ mod tests {
         );
     }
 
-    /// 対象外の一覧（通常のフォルダー）は行を見るまでもなく `None`。
+    /// A listing that is not a target (an ordinary folder) is `None` without even looking at the
+    /// row.
     #[test]
     fn ordinary_listings_have_no_section_icon() {
         let (tags, red, _blue) = tag_state_with_red_and_blue();

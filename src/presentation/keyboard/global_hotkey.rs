@@ -1,25 +1,30 @@
-//! グローバルホットキー（#1441）の chord の解釈・検証と、Win32 の 2 つの表現との変換。
+//! Interpretation and validation of the chord of the global hotkey (#1441), and the conversion
+//! to and from its two Win32 representations.
 //!
-//! 前面化のホットキーは `RegisterHotKey` で OS に登録するため、**アプリのどの窓より手前**で
-//! 奪われる——`WM_KEYDOWN` として届く前に `WM_HOTKEY` へ化けるので、同じ chord を
-//! `[keybindings]` に書いていてもそちらは影に入る。だから受け付ける集合は
-//! `[keybindings]` と同じパーサ（[`parse_chord`]）と同じ予約述語（[`is_reserved`]）で決め、
-//! さらに「`Ctrl` か `Alt` を含む」ことを要求する（修飾なしの `F12` や `Shift+A` を OS 全体
-//! から奪うと、他のアプリで `F12` や大文字の `A` が打てなくなる。設定パネルの hotkey
-//! コントロールも `HKCOMB_NONE | HKCOMB_S` で同じ 2 形を拒む）。加えて、chord は config に
-//! **書けて読み戻せる**名前を持たなければならない——hotkey コントロールはテンキーや OEM 記号
-//! も受けるが、`format_chord` がそれらを `VK_0x..` と書き、`parse_chord` はその形を受けない。
-//! 例外は `VK_OEM_PLUS` で、#1529 で `=` という名前を持ったので通る（JIS 配列では `;` キーを
-//! 押しても config には `=` と書かれる。名前が US 刻印なのは `parse` 冒頭の注記のとおり）。
+//! The foreground hotkey is registered with the OS through `RegisterHotKey`, so it is taken
+//! **in front of every window of the app** — it turns into `WM_HOTKEY` before it can arrive as
+//! `WM_KEYDOWN`, so even if the same chord is written in `[keybindings]`, that one is shadowed.
+//! The accepted set is therefore decided by the same parser ([`parse_chord`]) and the same
+//! reserved predicate ([`is_reserved`]) as `[keybindings]`, and in addition it requires that the
+//! chord "contains `Ctrl` or `Alt`" (taking an unmodified `F12` or `Shift+A` from the whole OS
+//! would make it impossible to type `F12` or a capital `A` in other apps. The hotkey control of
+//! the settings panel also rejects the same two forms with `HKCOMB_NONE | HKCOMB_S`). Besides
+//! that, the chord must have a name that can be **written to the config and read back** — the
+//! hotkey control also accepts the numeric keypad and OEM symbols, but `format_chord` writes them
+//! as `VK_0x..` and `parse_chord` does not accept that form. The exception is `VK_OEM_PLUS`, which
+//! passes because it got the name `=` in #1529 (on the JIS layout, pressing the `;` key is also
+//! written as `=` in the config. That the name follows the US keycap is as the note at the top of
+//! `parse` says).
 //!
-//! 入口は 2 つ——config の手書き値（`[resident] hotkey`、起動時と設定変更時に
-//! [`parse_global_hotkey`]）と、設定パネルの hotkey コントロール（`msctls_hotkey32`、
-//! [`from_hotkey_control`] → [`validate_global_hotkey`]）——で、判定はどちらも
-//! [`validate_global_hotkey`] 1 か所を通る。
+//! There are two entry points — a hand-written config value (`[resident] hotkey`, through
+//! [`parse_global_hotkey`] at startup and when the settings change) and the hotkey control of the
+//! settings panel (`msctls_hotkey32`, [`from_hotkey_control`] → [`validate_global_hotkey`]) — and
+//! both pass the decision through the single place [`validate_global_hotkey`].
 //!
-//! `Win` 修飾は受け付けない。パーサが `Win+` をエラーにする（`[keybindings]` と同じ）のと、
-//! hotkey コントロールが `HOTKEYF_*` に `Win` を持たないのが揃っているので、ここだけ広げると
-//! 設定パネルで入れられない値が config にだけ書ける非対称になる。
+//! The `Win` modifier is not accepted. The parser makes `Win+` an error (the same as
+//! `[keybindings]`), and the hotkey control has no `Win` in `HOTKEYF_*`, so the two agree; widening
+//! it only here would create an asymmetry where a value that cannot be entered in the settings
+//! panel can be written only in the config.
 
 use crate::presentation::keyboard::binding::Chord;
 use crate::presentation::keyboard::binding::parse::{format_chord, is_reserved, parse_chord};
@@ -28,31 +33,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 
-/// グローバルホットキーとして受け付けられない理由。
+/// The reason a chord cannot be accepted as the global hotkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyRejection {
-    /// chord 文字列を解釈できない（[`parse_chord`] の説明メッセージ）。hotkey コントロール
-    /// 由来の chord では「config に書ける名前を持たないキー」（テンキー・OEM 記号等）。
+    /// The chord string cannot be interpreted (the explanatory message of [`parse_chord`]). For a
+    /// chord that comes from the hotkey control, it is a "key without a name that can be written
+    /// to the config" (numeric keypad, OEM symbols, etc.).
     Unparsable(String),
-    /// `Ctrl` も `Alt` も無い。OS 全体からその素のキー（`Shift` だけなら大文字や記号）を
-    /// 奪うことになる。
+    /// Neither `Ctrl` nor `Alt` is present. It would take that bare key (a capital letter or a
+    /// symbol if only `Shift`) from the whole OS.
     NoModifier,
-    /// `[keybindings]` でも予約されている chord（インクリメンタルサーチの起動修飾+英字＝既定は
-    /// `Shift`+英字、`Alt+F4` / `Alt+Space` など）。
+    /// A chord that is also reserved in `[keybindings]` (the launch modifier + letter of the
+    /// incremental search = `Shift`+letter by default, `Alt+F4` / `Alt+Space`, etc.).
     Reserved,
 }
 
-/// chord がグローバルホットキーとして登録できるか。
+/// Whether the chord can be registered as the global hotkey.
 ///
-/// 予約の判定は `[keybindings]` の [`is_reserved`] をそのまま使う。**ここで独自の集合を
-/// 持たない**——修飾+英字の予約帯（#1379 原則 2）が `[keybindings]` 側で広がったり
-/// 狭まったり、起動修飾の設定（`[incremental_search]`、#1380）で動いたりしたとき、こちらだけ
-/// 古い集合を見続けないため。
+/// The reserved check uses [`is_reserved`] of `[keybindings]` as it is. **It does not keep a set of
+/// its own here** — so that this side does not keep looking at a stale set when the reserved band
+/// of modifier + letter (#1379 principle 2) widens or narrows on the `[keybindings]` side, or moves
+/// with the launch modifier setting (`[incremental_search]`, #1380).
 ///
-/// その帰結として、#2585 で起動修飾の既定が `Ctrl` から `Shift` へ移ったとき、`Ctrl`+英字
-/// （`Ctrl+E` など）も登録できるようになった——`Alt`+英字が以前から登録できたのと同じ扱いで、
-/// どの chord を OS 全体から奪うかは利用者が選ぶ。`[keybindings]` の既定（`Ctrl+K` など）と
-/// 重ねれば、冒頭の注記どおりそちらが影に入る。
+/// As a consequence, when #2585 moved the default launch modifier from `Ctrl` to `Shift`,
+/// `Ctrl`+letter (such as `Ctrl+E`) became registrable too — treated the same way as `Alt`+letter,
+/// which could be registered before; the user chooses which chord to take from the whole OS. If it
+/// overlaps a default of `[keybindings]` (such as `Ctrl+K`), that one is shadowed, as the note at
+/// the top says.
 pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
     if !(chord.ctrl || chord.alt) {
         return Err(HotkeyRejection::NoModifier);
@@ -60,24 +67,25 @@ pub fn validate_global_hotkey(chord: Chord) -> Result<(), HotkeyRejection> {
     if is_reserved(chord) {
         return Err(HotkeyRejection::Reserved);
     }
-    // config を往復できるか。`[keybindings]` のキー名表に無い仮想キーは `VK_0x..` と書かれ、
-    // 次の起動で `Unparsable` になる（設定パネルで通したのに効かない）。
+    // Whether it round-trips through the config. A virtual key that is not in the key name table
+    // of `[keybindings]` is written as `VK_0x..` and becomes `Unparsable` at the next startup (it
+    // passed in the settings panel but has no effect).
     if let Err(reason) = parse_chord(&format_chord(chord)) {
         return Err(HotkeyRejection::Unparsable(reason));
     }
     Ok(())
 }
 
-/// config の文字列（`[resident] hotkey`）を検証済みの [`Chord`] へ。
+/// Turns a config string (`[resident] hotkey`) into a validated [`Chord`].
 pub fn parse_global_hotkey(s: &str) -> Result<Chord, HotkeyRejection> {
     let chord = parse_chord(s).map_err(HotkeyRejection::Unparsable)?;
     validate_global_hotkey(chord)?;
     Ok(chord)
 }
 
-/// `RegisterHotKey` に渡す（修飾, 仮想キー）。`MOD_NOREPEAT` を付けて長押しの自動繰り返しで
-/// `WM_HOTKEY` が連打されないようにする（前面化を繰り返しても害は無いが、無駄な再描画を
-/// 起こさない）。
+/// The (modifiers, virtual key) to pass to `RegisterHotKey`. `MOD_NOREPEAT` is added so that the
+/// auto-repeat of a held key does not fire `WM_HOTKEY` repeatedly (bringing the window to the
+/// front repeatedly would do no harm, but this avoids useless redraws).
 pub fn to_register_args(chord: Chord) -> (HOT_KEY_MODIFIERS, u32) {
     let mut modifiers = MOD_NOREPEAT;
     if chord.ctrl {
@@ -92,11 +100,12 @@ pub fn to_register_args(chord: Chord) -> (HOT_KEY_MODIFIERS, u32) {
     (modifiers, chord.key as u32)
 }
 
-/// hotkey コントロール（`HKM_GETHOTKEY` の戻り値）→ [`Chord`]。下位バイトが仮想キー、
-/// 上位バイトが `HOTKEYF_*`。仮想キーが 0（未入力）なら `None`。
+/// Hotkey control (the return value of `HKM_GETHOTKEY`) → [`Chord`]. The low byte is the virtual
+/// key and the high byte is `HOTKEYF_*`. `None` if the virtual key is 0 (nothing entered).
 ///
-/// `HOTKEYF_EXT`（拡張キー。テンキーの `Enter` と本体の `Enter` を区別する印）は捨てる
-/// ——`RegisterHotKey` は仮想キーで登録するので、どちらの `Enter` でも同じ chord になる。
+/// `HOTKEYF_EXT` (extended key; the mark that tells the `Enter` of the numeric keypad from the
+/// `Enter` of the main block) is dropped — `RegisterHotKey` registers by virtual key, so either
+/// `Enter` gives the same chord.
 pub fn from_hotkey_control(word: u16) -> Option<Chord> {
     let vk = word & 0xFF;
     if vk == 0 {
@@ -111,7 +120,7 @@ pub fn from_hotkey_control(word: u16) -> Option<Chord> {
     })
 }
 
-/// [`Chord`] → hotkey コントロールへ入れる語（`HKM_SETHOTKEY` の `wParam`）。
+/// [`Chord`] → the word to put into the hotkey control (the `wParam` of `HKM_SETHOTKEY`).
 pub fn to_hotkey_control(chord: Chord) -> u16 {
     let mut flags: u32 = 0;
     if chord.ctrl {
@@ -133,8 +142,9 @@ mod tests {
     use windows::Win32::UI::Controls::HOTKEYF_EXT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F12, VK_HOME, VK_RETURN};
 
-    /// 修飾なし・`Shift` だけのキーは OS 全体から素のキー（大文字・記号）を奪うので登録しない
-    /// （設定パネルの `HKCOMB_NONE | HKCOMB_S` と同じ 2 形）。
+    /// A key with no modifier or only `Shift` would take the bare key (capital letters, symbols)
+    /// from the whole OS, so it is not registered (the same two forms as `HKCOMB_NONE | HKCOMB_S`
+    /// of the settings panel).
     #[test]
     fn a_global_hotkey_needs_ctrl_or_alt() {
         for text in ["F12", "Home", "Shift+F12", "Shift+A", "Shift+1"] {
@@ -146,8 +156,8 @@ mod tests {
         }
     }
 
-    /// config に書けない名前のキー（テンキー・OEM 記号）は、hotkey コントロールが受けても
-    /// 登録しない——書いても次の起動で読めない。
+    /// A key whose name cannot be written to the config (numeric keypad, OEM symbols) is not
+    /// registered even if the hotkey control accepts it — it could not be read at the next startup.
     #[test]
     fn keys_without_a_config_name_are_rejected() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD0, VK_OEM_MINUS};
@@ -168,28 +178,32 @@ mod tests {
         }
     }
 
-    /// 予約の集合は `[keybindings]` の `is_reserved` と同一で、独自に持たない。
-    /// 既定の起動修飾では `Shift`+英字・`Ctrl+Shift`+英字（インクリメンタルサーチ）と
-    /// `Ctrl+Alt`+英字（AltGr、設定に依らず予約）が予約になる。`Ctrl`+英字は予約でなく
-    /// 通る（#2585 より前は予約だった）。
+    /// The reserved set is identical to `is_reserved` of `[keybindings]` and is not kept
+    /// separately. With the default launch modifier, `Shift`+letter and `Ctrl+Shift`+letter
+    /// (incremental search) and `Ctrl+Alt`+letter (AltGr, reserved regardless of settings) are
+    /// reserved.
+    /// `Ctrl`+letter is not reserved and passes (before #2585 it was reserved).
     #[test]
     fn reserved_chords_are_rejected_with_the_same_predicate_as_keybindings() {
         for text in ["Ctrl+Alt+E", "Ctrl+Shift+Q", "Alt+F4", "Alt+Space"] {
             let chord = parse_chord(text).unwrap();
-            assert!(is_reserved(chord), "{text} は [keybindings] でも予約のはず");
+            assert!(
+                is_reserved(chord),
+                "{text} should be reserved in [keybindings] too"
+            );
             assert_eq!(
                 parse_global_hotkey(text),
                 Err(HotkeyRejection::Reserved),
                 "{text}"
             );
         }
-        // `Ctrl`+英字は既定の起動修飾では予約でない。
+        // `Ctrl`+letter is not reserved with the default launch modifier.
         assert!(!is_reserved(parse_chord("Ctrl+E").unwrap()));
         assert!(parse_global_hotkey("Ctrl+E").is_ok());
     }
 
-    /// keyboard.md「既定で空いているキー」の帯（ファンクション段・名前付きキー）に修飾を
-    /// 足した chord は通る。
+    /// A chord made by adding modifiers to the band of "keys free by default" in keyboard.md
+    /// (the function tier and named keys) passes.
     #[test]
     fn free_chords_are_accepted() {
         for text in [
@@ -199,7 +213,7 @@ mod tests {
             "Ctrl+Alt+4",
         ] {
             let chord = parse_global_hotkey(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
-            assert_eq!(format_chord(chord), text, "正規形で往復する");
+            assert_eq!(format_chord(chord), text, "round-trips in canonical form");
         }
     }
 
@@ -219,7 +233,8 @@ mod tests {
         ));
     }
 
-    /// hotkey コントロールの語と `Chord` は往復し、`HOTKEYF_EXT` は捨てる。未入力（vk=0）は `None`。
+    /// The hotkey control word and `Chord` round-trip, and `HOTKEYF_EXT` is dropped. Nothing
+    /// entered (vk=0) gives `None`.
     #[test]
     fn hotkey_control_word_round_trips() {
         let chord = Chord {
@@ -236,7 +251,7 @@ mod tests {
         assert_eq!(
             from_hotkey_control(with_ext),
             Some(chord),
-            "拡張キーの印は chord に載らない"
+            "the extended-key mark does not carry into the chord"
         );
 
         let all = Chord {
@@ -251,11 +266,11 @@ mod tests {
         assert_eq!(
             from_hotkey_control((HOTKEYF_CONTROL as u16) << 8),
             None,
-            "修飾だけで仮想キーが無い語は未入力"
+            "a word with only modifiers and no virtual key is nothing entered"
         );
     }
 
-    /// `RegisterHotKey` の引数には修飾と `MOD_NOREPEAT` が載る。
+    /// The arguments of `RegisterHotKey` carry the modifiers and `MOD_NOREPEAT`.
     #[test]
     fn register_args_carry_modifiers_and_norepeat() {
         let chord = parse_global_hotkey("Ctrl+Shift+F9").unwrap();
@@ -265,10 +280,10 @@ mod tests {
         assert_eq!(
             modifiers & MOD_ALT,
             HOT_KEY_MODIFIERS(0),
-            "押していない修飾は載らない"
+            "a modifier that is not pressed does not carry"
         );
 
-        // 予約側でも変換自体は純粋（検証は呼び出し側）。
+        // Even for a reserved one the conversion itself is pure (validation is the caller's job).
         let enter = Chord {
             key: VK_RETURN.0,
             ctrl: false,

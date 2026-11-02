@@ -6,16 +6,17 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows::core::PCWSTR;
 
-/// SVG をラスタライズして BGRA 画素列（乗算済みアルファ）を返す。
+/// Rasterizes an SVG and returns a BGRA pixel array (premultiplied alpha).
 ///
-/// `tint` が `None` のときは SVG 自身の色をそのまま使う（クラウドのブランドロゴなど、
-/// 多色を保つ必要がある場合はこちら）。`Some(0xRRGGBB)` のときは、その色で塗り替える
-/// （`COLORREF` の `0x00BBGGRR` 順ではなく、素直な RGB 順であることに注意）。
+/// When `tint` is `None` the SVG's own colors are used as they are (use this when multiple colors
+/// must be kept, such as a cloud's brand logo). When it is `Some(0xRRGGBB)`, the SVG is repainted
+/// in that color (note that it is in plain RGB order, not the `0x00BBGGRR` order of `COLORREF`).
 ///
-/// `tiny_skia::Pixmap` のデータは**乗算済みアルファ**（B・G・R が A で乗算済み）なので、
-/// `tint` を書き込むときも同じ乗算をかける。乗算を忘れると `DrawIconEx` で輪郭が光る。
-/// **アルファには一切触らない。** `tag.svg` の穴は evenodd で抜いた透明部分で、そこを
-/// 塗ると小さいサイズ（16px）で穴が潰れて見える。
+/// The data of `tiny_skia::Pixmap` is **premultiplied alpha** (B, G and R are premultiplied by A),
+/// so the same multiplication is applied when writing `tint`. If the multiplication is forgotten,
+/// the outline glows in `DrawIconEx`. **The alpha is not touched at all.** The hole of `tag.svg`
+/// is a transparent part cut out with evenodd, and painting it makes the hole look crushed at a
+/// small size (16px).
 pub(crate) fn svg_to_bgra(
     svg: &[u8],
     width: u32,
@@ -67,10 +68,10 @@ pub(crate) fn svg_to_bgra(
 pub struct ImageLoader;
 
 impl ImageLoader {
-    /// SVG リソースを `width`×`height` の `HICON` としてラスタライズする。
+    /// Rasterizes an SVG resource as an `HICON` of `width`×`height`.
     ///
-    /// `tint` は [`svg_to_bgra`] にそのまま渡す（`None` は SVG の元色のまま、
-    /// `Some(0xRRGGBB)` はその色で塗り替える。`COLORREF` の `0x00BBGGRR` 順ではない）。
+    /// `tint` is passed to [`svg_to_bgra`] as it is (`None` keeps the SVG's original colors,
+    /// `Some(0xRRGGBB)` repaints it in that color; not in the `0x00BBGGRR` order of `COLORREF`).
     pub fn load_svg_as_hicon(
         resource_id: u16,
         width: u32,
@@ -150,14 +151,14 @@ impl ImageLoader {
 mod tests {
     use super::*;
 
-    /// 16×16 の単色（`fill="#4A90D9"`）の値札。穴は evenodd で抜かれている。
+    /// A 16×16 single-color (`fill="#4A90D9"`) price tag. The hole is cut out with evenodd.
     const TAG_SVG: &[u8] = include_bytes!("../../assets/icons/tag.svg");
 
-    /// `tint == None` は SVG 自身の色のまま。クラウドの多色ロゴを単色化してしまうと
-    /// ブランドが判別できなくなるので、色なし経路はここで固定する。
+    /// `tint == None` keeps the SVG's own colors. Turning a cloud's multicolor logo into a single
+    /// color would make the brand unrecognizable, so the route without a color is pinned here.
     #[test]
     fn untinted_keeps_source_color() {
-        let bgra = svg_to_bgra(TAG_SVG, 16, 16, None).expect("ラスタライズに失敗");
+        let bgra = svg_to_bgra(TAG_SVG, 16, 16, None).expect("rasterization failed");
         let found = bgra
             .as_chunks::<4>()
             .0
@@ -165,22 +166,22 @@ mod tests {
             .any(|px| px[3] == 255 && (px[0], px[1], px[2]) == (0xD9, 0x90, 0x4A));
         assert!(
             found,
-            "色なし経路で SVG 本来の色（#4A90D9）の画素が見つからない"
+            "no pixel of the SVG's original color (#4A90D9) is found on the route without a color"
         );
     }
 
-    /// 色を塗り替えてもアルファ（＝形・穴）は変わらないこと。塗り替えた領域は
-    /// 指定色になっていること。
+    /// Repainting the color does not change the alpha (i.e. the shape and the hole). The repainted
+    /// area is in the specified color.
     #[test]
     fn tint_replaces_color_without_changing_coverage() {
-        let untinted = svg_to_bgra(TAG_SVG, 16, 16, None).expect("ラスタライズに失敗");
-        let tinted = svg_to_bgra(TAG_SVG, 16, 16, Some(0xB3261E)).expect("ラスタライズに失敗");
+        let untinted = svg_to_bgra(TAG_SVG, 16, 16, None).expect("rasterization failed");
+        let tinted = svg_to_bgra(TAG_SVG, 16, 16, Some(0xB3261E)).expect("rasterization failed");
 
         let untinted_alpha: Vec<u8> = untinted.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
         let tinted_alpha: Vec<u8> = tinted.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
         assert_eq!(
             untinted_alpha, tinted_alpha,
-            "色を塗り替えるとアルファ（形・穴）まで変わっている"
+            "repainting the color also changed the alpha (shape and hole)"
         );
 
         for px in tinted.as_chunks::<4>().0 {
@@ -188,23 +189,23 @@ mod tests {
                 assert_eq!(
                     (px[0], px[1], px[2]),
                     (0x1E, 0x26, 0xB3),
-                    "不透明画素が指定色（#B3261E）に置き換わっていない"
+                    "an opaque pixel was not replaced by the specified color (#B3261E)"
                 );
             }
         }
     }
 
-    /// `tiny_skia::Pixmap` は乗算済みアルファなので、塗り替えた色も乗算済みで
-    /// 書き込まれていること（各チャンネルはアルファ以下）。忘れると半透明の縁が
-    /// 白飛び・黒縁になる。
+    /// `tiny_skia::Pixmap` is premultiplied alpha, so the repainted color must also be written
+    /// premultiplied (each channel is at most the alpha). If forgotten, the semi-transparent edge
+    /// blows out to white or gets a black fringe.
     #[test]
     fn tint_keeps_premultiplied_alpha() {
-        let tinted = svg_to_bgra(TAG_SVG, 16, 16, Some(0xB3261E)).expect("ラスタライズに失敗");
+        let tinted = svg_to_bgra(TAG_SVG, 16, 16, Some(0xB3261E)).expect("rasterization failed");
         for px in tinted.as_chunks::<4>().0 {
             let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
             assert!(
                 b <= a && g <= a && r <= a,
-                "乗算済みアルファになっていない画素がある（B={b}, G={g}, R={r}, A={a}）"
+                "a pixel is not premultiplied alpha (B={b}, G={g}, R={r}, A={a})"
             );
         }
     }

@@ -1,25 +1,31 @@
-//! キーバインド編集パネル（#1409）の編集状態を持つ、Win32 非依存の純粋モデル。
+//! A Win32-independent pure model that holds the editing state of the key bindings editing panel
+//! (#1409).
 //!
-//! [`KeymapDraft`] は「いま効いている束縛表」（[`merge::build_effective`] の結果）を
-//! [`DraftBinding`] の列として複製し、利用者の編集（割当・削除・既定へ戻す）をその列へ当てる。
-//! UI は表示・入力の受け口だけを持ち、衝突の判定と置き換えはすべてここが決める。
+//! [`KeymapDraft`] copies "the binding table in effect now" (the result of
+//! [`merge::build_effective`]) as a list of [`DraftBinding`] and applies the user's edits
+//! (assign, delete, reset to default) to that list. The UI holds only the receivers for display and
+//! input; collision detection and replacement are all decided here.
 //!
-//! ## 符号化（`config.toml` の `[keybindings]` へ書き戻す方式）
+//! ## Encoding (how it is written back to `[keybindings]` in `config.toml`)
 //!
-//! 保存するのは**既定表との差分だけ**（[`KeymapDraft::to_entries`]）。既定は
-//! `keybindings = None` にした設定から [`merge::build_effective`] で作る（`keyboard_layout` の載せ替えと
-//! インクリメンタルサーチ予約の除去が当たったもの）ので、US 配列の既定は差分にならない。
-//! 差分は (1 打目, 2 打目) ごとに、既定側の束縛集合 D と draft 側 E を比べて作る。違うグループは
-//! 次の候補を順に試し、**merge と同じ手順（平らな値 → list → tree）をそのグループで模擬**した結果が
-//! E と一致した最初のものを採る:
-//! 平らな `""`（E が空）／平らな名前（E が固有 scope・非 strict の 1 件）／節だけ／
-//! 平らな名前＋節／平らな `""`＋節。どれも一致しなければ警告して最後を採る（draft は
-//! [`assign`](KeymapDraft::assign) で衝突を残さないので通常は起きない）。
+//! What is saved is **only the difference from the default table** ([`KeymapDraft::to_entries`]).
+//! The default is built by [`merge::build_effective`] from a config with `keybindings = None` (with
+//! the `keyboard_layout` remapping and the removal of the incremental search reservations applied),
+//! so the defaults of the US layout do not become a difference. The difference is built per
+//! (first stroke, second stroke) by comparing the default side's set of bindings D with the draft
+//! side's E. For a group that differs, the following candidates are tried in order, and the first
+//! one whose result, **simulating on that group the same procedure as merge (flat value -> list ->
+//! tree)**, matches E is taken: a flat `""` (E is empty) / a flat name (E is one non-strict binding
+//! with the command's intrinsic scope) / sections only / a flat name + sections / a flat `""` +
+//! sections. If none matches, a warning is logged and the last one is taken (the draft leaves no
+//! collisions through [`assign`](KeymapDraft::assign), so this normally does not happen).
 //!
-//! - **無変更なら書き戻さない**: 呼び出し側は [`KeymapDraft::is_dirty`] が偽なら `config.toml` へ
-//!   何も書かない（手書きの `[keybindings]` を整形し直して壊さないため）。
-//! - **変更時は、効いていなかった手書きエントリは残らない**: 不明なコマンド名・予約キーへの割当など
-//!   merge が無視していたエントリは、draft に載らないので書き戻しで消える。
+//! - **No write-back when nothing changed**: if [`KeymapDraft::is_dirty`] is false, the caller
+//!   writes nothing to `config.toml` (so that a hand-written `[keybindings]` is not reformatted and
+//!   broken).
+//! - **On a change, hand-written entries that were not in effect do not survive**: entries that
+//!   merge ignored, such as an unknown command name or a binding to a reserved key, are not in
+//!   the draft, so they disappear on write-back.
 
 use super::merge::{self, Effective};
 use super::{Chord, IncrementalSearchKeys, Scope, parse};
@@ -29,17 +35,17 @@ use crate::presentation::components::menu;
 use std::collections::BTreeMap;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
-/// 束縛の割当先コマンド。
+/// The command a binding is assigned to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// 内蔵コマンド（`menu::IDM_*`）。
+    /// A built-in command (`menu::IDM_*`).
     Builtin(usize),
-    /// ユーザー定義コマンド（エイリアス。登録の並び順 index は同一性でない、#1344）。
+    /// A user-defined command (an alias; the registration order index is not an identity, #1344).
     User(String),
 }
 
 impl Target {
-    /// `[keybindings]` に書く値。Builtin はコマンド名、User はエイリアス。
+    /// The value written to `[keybindings]`. The command name for Builtin, the alias for User.
     pub fn config_name(&self) -> String {
         match self {
             Self::Builtin(id) => command_registry::by_id(*id)
@@ -49,7 +55,7 @@ impl Target {
         }
     }
 
-    /// コマンド固有の scope。Builtin は `Command::scope`、User は `Any`。
+    /// The command's intrinsic scope. `Command::scope` for Builtin, `Any` for User.
     pub fn intrinsic_scope(&self) -> Scope {
         match self {
             Self::Builtin(id) => command_registry::by_id(*id).map_or(Scope::Any, |c| c.scope),
@@ -58,7 +64,7 @@ impl Target {
     }
 }
 
-/// 1 打または 2 打のキー列（二段ストローク、#1351）。
+/// A key sequence of 1 or 2 strokes (two-stroke sequence, #1351).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySeq {
     pub first: Chord,
@@ -66,7 +72,8 @@ pub struct KeySeq {
 }
 
 impl KeySeq {
-    /// `[keybindings]` のキー文字列。[`parse::format_chord`] で正規化し、二段は半角空白 1 つで連結。
+    /// The key string of `[keybindings]`. Normalized by [`parse::format_chord`]; the two strokes
+    /// are joined with a single half-width space.
     pub fn to_config_key(&self) -> String {
         match self.then {
             Some(then) => format!(
@@ -78,24 +85,25 @@ impl KeySeq {
         }
     }
 
-    /// 画面表示用の表記。
+    /// The notation for display on screen.
     pub fn display(&self) -> String {
         parse::display_sequence(self.first, self.then)
     }
 }
 
-/// 割当時の scope の選び方。
+/// How the scope is chosen at binding time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeChoice {
-    /// 平らな節（コマンドの固有 scope・`strict_scope = false`）。そのキーを全文脈で再定義する。
+    /// The flat section (the command's intrinsic scope, `strict_scope = false`). Redefines that key
+    /// in every context.
     Both,
-    /// `[keybindings.list]` 節（`strict_scope = true`）。
+    /// The `[keybindings.list]` section (`strict_scope = true`).
     List,
-    /// `[keybindings.tree]` 節（`strict_scope = true`）。
+    /// The `[keybindings.tree]` section (`strict_scope = true`).
     Tree,
 }
 
-/// draft 上の 1 束縛（`Binding` のコマンドを [`Target`] に置き換えたもの）。
+/// One binding in the draft (a `Binding` with its command replaced by a [`Target`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftBinding {
     pub seq: KeySeq,
@@ -104,26 +112,29 @@ pub struct DraftBinding {
     pub target: Target,
 }
 
-/// 割当を受け付けない理由。
+/// Why a binding is not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
-    /// 1 打目が予約キー（インクリメンタルサーチの起動修飾を含む）。
+    /// The first stroke is a reserved key (including the trigger modifiers of the incremental
+    /// search).
     Reserved,
-    /// 2 打目が `Esc`（取消に使う）。
+    /// The second stroke is `Esc` (used for canceling).
     EscapeAsSecond,
-    /// そのコマンドに選べない scope（反対側専用のコマンドを節へ割り当てる等）。
+    /// A scope that cannot be chosen for that command (assigning a command dedicated to the
+    /// opposite side to a section, etc.).
     ScopeNotAllowed,
 }
 
-/// [`KeymapDraft::check`] の結果。
+/// The result of [`KeymapDraft::check`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AssignCheck {
     pub rejection: Option<Rejection>,
-    /// 割当によって除去・付け替えられる既存の束縛（UI の「置き換えます」警告用）。
+    /// Existing bindings that the new binding removes or re-points (for the UI's "this will
+    /// replace" warning).
     pub displaced: Vec<DraftBinding>,
 }
 
-/// 編集中のキー束縛表。
+/// The key binding table being edited.
 #[derive(Clone, Debug)]
 pub struct KeymapDraft {
     bindings: Vec<DraftBinding>,
@@ -133,8 +144,8 @@ pub struct KeymapDraft {
 }
 
 impl KeymapDraft {
-    /// 設定から作る。`bindings` は [`merge::build_effective`] の実効表、`defaults` は
-    /// `[keybindings]` を外した設定の実効表。
+    /// Builds it from the config. `bindings` is the effective table of [`merge::build_effective`],
+    /// and `defaults` is the effective table of the config with `[keybindings]` removed.
     pub fn from_config(config: &AppConfig) -> Self {
         let bindings = drafts_from(&merge::build_effective(config));
         let mut bare = config.clone();
@@ -168,7 +179,8 @@ impl KeymapDraft {
             .collect()
     }
 
-    /// そのコマンドに選べる scope。固有 scope が `Any` なら 3 通り、`List` / `Tree` 専用は平らな節だけ。
+    /// The scopes that can be chosen for that command. 3 choices if the intrinsic scope is `Any`;
+    /// a `List`- or `Tree`-only command gets just the flat section.
     pub fn allowed_choices(target: &Target) -> &'static [ScopeChoice] {
         match target.intrinsic_scope() {
             Scope::Any => &[ScopeChoice::Both, ScopeChoice::List, ScopeChoice::Tree],
@@ -176,7 +188,8 @@ impl KeymapDraft {
         }
     }
 
-    /// 割当の可否と、置き換えられる既存束縛を調べる（draft は変えない）。
+    /// Checks whether the binding is allowed and which existing bindings it replaces (the draft
+    /// is not changed).
     pub fn check(&self, seq: KeySeq, choice: ScopeChoice, target: &Target) -> AssignCheck {
         if let Some(rejection) = self.reject(seq, choice, target) {
             return AssignCheck {
@@ -196,7 +209,8 @@ impl KeymapDraft {
         }
     }
 
-    /// 割り当てる。新しい割当が勝ち、同じキーの既存束縛とプレフィックス衝突は除去・付け替える。
+    /// Assigns. The new binding wins; existing bindings of the same key and prefix collisions
+    /// are removed or re-pointed.
     pub fn assign(
         &mut self,
         seq: KeySeq,
@@ -214,15 +228,15 @@ impl KeymapDraft {
         Ok(())
     }
 
-    /// 完全一致の 1 件を除去する。
+    /// Removes the one exactly matching binding.
     pub fn remove(&mut self, binding: &DraftBinding) {
         if let Some(i) = self.bindings.iter().position(|b| b == binding) {
             self.bindings.remove(i);
         }
     }
 
-    /// そのコマンドの束縛を既定へ戻す。既定の各束縛は scope / strict のまま、他コマンドとの衝突を
-    /// 除去してから足す。
+    /// Resets that command's bindings to the default. Each default binding keeps its scope /
+    /// strict, and is added after removing its collisions with other commands.
     pub fn reset_command(&mut self, target: &Target) {
         self.bindings.retain(|b| &b.target != target);
         for d in self.defaults_for(target) {
@@ -234,12 +248,13 @@ impl KeymapDraft {
         self.bindings = self.defaults.clone();
     }
 
-    /// 開いた時点から（順序を無視して）変わったか。
+    /// Whether it changed since it was opened (ignoring order).
     pub fn is_dirty(&self) -> bool {
         !same_multiset(&self.bindings, &self.initial)
     }
 
-    /// 既定との差分から `[keybindings]` を作る。差分が無ければ `None`（節ごと書かない）。
+    /// Builds `[keybindings]` from the difference from the default. `None` if there is no
+    /// difference (the section is not written at all).
     pub fn to_entries(&self) -> Option<BTreeMap<String, KeybindingEntry>> {
         let mut seqs: Vec<KeySeq> = Vec::new();
         for b in self.defaults.iter().chain(&self.bindings) {
@@ -305,7 +320,8 @@ impl KeymapDraft {
     }
 }
 
-/// 実効表を draft の列へ。名指し帯の id はエイリアスへ引き直す。
+/// Turns the effective table into the draft's list. Ids in the named band are re-resolved to
+/// aliases.
 fn drafts_from(eff: &Effective) -> Vec<DraftBinding> {
     eff.table
         .iter()
@@ -341,9 +357,10 @@ fn new_binding(seq: KeySeq, choice: ScopeChoice, target: &Target) -> DraftBindin
     }
 }
 
-/// `hits` に当たる束縛のうち `scope` と重なるものを除去する。`scope` が `Any` なら全 scope。
-/// `List` / `Tree` なら、その scope を除去し、`Any` は反対側へ strict で付け替える
-/// （[`merge::remove_scope_binding`] と同じ規則）。除去・付け替えた元の束縛を `displaced` へ積む。
+/// Removes the bindings that match `hits` and overlap `scope`. If `scope` is `Any`, every scope.
+/// For `List` / `Tree`, that scope is removed, and an `Any` binding is re-pointed to the opposite
+/// side as strict (the same rule as [`merge::remove_scope_binding`]). The original bindings that
+/// were removed or re-pointed are pushed to `displaced`.
 fn remove_overlapping(
     bindings: &mut Vec<DraftBinding>,
     scope: Scope,
@@ -368,23 +385,24 @@ fn remove_overlapping(
     *bindings = kept;
 }
 
-/// 新しい束縛を置く。同じキーの既存と二段のプレフィックス衝突を除いてから追加する。
-/// `flat_all` が真なら同じキーを全 scope 除去する（平らな節の意味）。除去・付け替えた束縛を返す
-/// （新しい束縛と同じ target・キー・scope のものは除く）。
+/// Places a new binding. It is added after removing existing bindings of the same key and
+/// two-stroke prefix collisions. If `flat_all` is true, the same key is removed from every scope
+/// (the meaning of the flat section). Returns the bindings that were removed or re-pointed
+/// (excluding those with the same target, key and scope as the new binding).
 fn place(bindings: &mut Vec<DraftBinding>, new: DraftBinding, flat_all: bool) -> Vec<DraftBinding> {
     let mut displaced = Vec::new();
     let seq = new.seq;
     let same_scope = if flat_all { Scope::Any } else { new.scope };
     remove_overlapping(bindings, same_scope, |s| *s == seq, &mut displaced);
     match seq.then {
-        // 二段: 1 打目と同じ chord の単打を外す。
+        // Two strokes: drop the single stroke with the same chord as the first stroke.
         Some(_) => remove_overlapping(
             bindings,
             new.scope,
             |s| s.then.is_none() && s.first == seq.first,
             &mut displaced,
         ),
-        // 単打: それを 1 打目に持つ二段を外す。
+        // Single stroke: drop the two-stroke sequences that have it as the first stroke.
         None => remove_overlapping(
             bindings,
             new.scope,
@@ -417,15 +435,16 @@ fn same_multiset(a: &[DraftBinding], b: &[DraftBinding]) -> bool {
     true
 }
 
-/// 1 つのキーに書く値。
+/// The value written for one key.
 #[derive(Clone, Debug)]
 enum Val {
-    /// 空文字列（無効化）。
+    /// The empty string (disabling).
     Disable,
     Set(Target),
 }
 
-/// 1 グループ（同じキー列）の書き方。`None` はその節に書かない。
+/// How one group (the same key sequence) is written. `None` means nothing is written to that
+/// section.
 #[derive(Clone, Debug, Default)]
 struct Plan {
     flat: Option<Val>,
@@ -433,7 +452,8 @@ struct Plan {
     tree: Option<Val>,
 }
 
-/// merge がこのグループへ当てる手順（平らな値 → list → tree）を既定側 `d` から模擬する。
+/// Simulates, starting from the default side `d`, the procedure that merge applies to this group
+/// (flat value -> list -> tree).
 fn simulate(d: &[DraftBinding], seq: KeySeq, plan: &Plan) -> Vec<DraftBinding> {
     let mut state = d.to_vec();
     match &plan.flat {
@@ -455,7 +475,8 @@ fn simulate(d: &[DraftBinding], seq: KeySeq, plan: &Plan) -> Vec<DraftBinding> {
             Some(Val::Disable) => remove_overlapping(&mut state, section, |_| true, &mut sink),
             Some(Val::Set(t)) => {
                 let scope = t.intrinsic_scope();
-                // merge は反対側専用のコマンドを節へ割り当てない（警告して無視）。
+                // merge does not assign a command dedicated to the opposite side to a section (it
+                // warns and ignores it).
                 if scope != Scope::Any && scope != section {
                     continue;
                 }
@@ -473,21 +494,22 @@ fn simulate(d: &[DraftBinding], seq: KeySeq, plan: &Plan) -> Vec<DraftBinding> {
     state
 }
 
-/// 候補を順に試し、模擬結果が `e` と一致した最初の書き方を返す。
+/// Tries the candidates in order and returns the first way of writing whose simulated result
+/// matches `e`.
 fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
     let strict_at = |scope: Scope| e.iter().find(|b| b.strict && b.scope == scope);
     let non_strict: Vec<&DraftBinding> = e.iter().filter(|b| !b.strict).collect();
     let set_of = |b: Option<&DraftBinding>| b.map(|b| Val::Set(b.target.clone()));
 
     let mut candidates: Vec<Plan> = Vec::new();
-    // 1) 平らな ""。
+    // 1) A flat "".
     if e.is_empty() {
         candidates.push(Plan {
             flat: Some(Val::Disable),
             ..Plan::default()
         });
     }
-    // 2) 平らな名前。
+    // 2) A flat name.
     if let [only] = e
         && !only.strict
         && only.scope == only.target.intrinsic_scope()
@@ -497,7 +519,8 @@ fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
             ..Plan::default()
         });
     }
-    // 3) 節だけ。strict な束縛は節へ、既定にあって無くなった scope は節 ""。
+    // 3) Sections only. A strict binding goes to its section; a scope that was in the default and
+    // is gone gets "" in its section.
     let section_only = |scope: Scope| match strict_at(scope) {
         Some(b) if d.contains(b) => None,
         Some(b) => Some(Val::Set(b.target.clone())),
@@ -511,7 +534,7 @@ fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
         list: section_only(Scope::List),
         tree: section_only(Scope::Tree),
     });
-    // 4) 平らな名前（非 strict の 1 件）＋節。
+    // 4) A flat name (one non-strict binding) + sections.
     if let [one] = non_strict.as_slice() {
         candidates.push(Plan {
             flat: Some(Val::Set(one.target.clone())),
@@ -519,7 +542,7 @@ fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
             tree: set_of(strict_at(Scope::Tree)),
         });
     }
-    // 5) 平らな ""＋節。
+    // 5) A flat "" + sections.
     let fallback = Plan {
         flat: Some(Val::Disable),
         list: set_of(strict_at(Scope::List)),
@@ -533,7 +556,7 @@ fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
         }
     }
     log::warn!(
-        "keymap_draft: '{}' の束縛を [keybindings] へ符号化できませんでした。近似で書き出します。",
+        "keymap_draft: could not encode the binding of '{}' into [keybindings]; writing an approximation.",
         seq.display()
     );
     fallback
@@ -546,7 +569,7 @@ mod tests {
     use crate::presentation::keyboard::constants::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F2, VK_F5};
 
-    /// `J` は既定未割当（constants に定数が無い）。
+    /// `J` has no default binding (there is no constant for it in constants).
     const KEY_J: u16 = b'J' as u16;
 
     fn one(chord: Chord) -> KeySeq {
@@ -567,7 +590,7 @@ mod tests {
         Target::Builtin(id)
     }
 
-    /// 既定に無い手書きの `[keybindings]` を持つ設定。
+    /// A config with a hand-written `[keybindings]` that is not in the defaults.
     fn hand_written_config() -> AppConfig {
         let mut map = BTreeMap::new();
         map.insert(
@@ -600,7 +623,7 @@ mod tests {
         }
     }
 
-    /// draft の `to_entries` を設定へ入れて読み直した draft。
+    /// The draft re-read after putting the draft's `to_entries` into the config.
     fn reload(config: &AppConfig, draft: &KeymapDraft) -> KeymapDraft {
         let mut c = config.clone();
         c.keybindings = draft.to_entries();
@@ -611,13 +634,14 @@ mod tests {
         let back = reload(config, draft);
         assert!(
             same_multiset(draft.bindings(), back.bindings()),
-            "{label}: 往復で束縛が変わった\n draft={:#?}\n back={:#?}",
+            "{label}: the bindings changed in the round trip\n draft={:#?}\n back={:#?}",
             draft.bindings(),
             back.bindings()
         );
     }
 
-    /// 符号化の取り違え（平らな値と節の選択・Any の分割・二段・ユーザーエイリアス・配列別既定）で落ちる。
+    /// Fails on an encoding mix-up (the choice between a flat value and a section, splitting `Any`,
+    /// two strokes, user aliases, per-layout defaults).
     #[test]
     fn round_trips_through_build_effective() {
         let mut configs: Vec<(&str, AppConfig)> = vec![
@@ -687,7 +711,7 @@ mod tests {
                 .unwrap();
             }),
             ("section over scoped default", |d| {
-                // I は List（IDM_FILE_INFO）と Tree（IDM_TREE_INFO）に別々の既定がある。
+                // I has separate defaults for List (IDM_FILE_INFO) and Tree (IDM_TREE_INFO).
                 d.assign(
                     one(Chord::plain(KEY_I)),
                     ScopeChoice::List,
@@ -742,7 +766,7 @@ mod tests {
                 .unwrap();
             }),
             ("remove default", |d| {
-                // 手書き設定が F2 を無効化済みなら何もしない。
+                // Do nothing if the hand-written config has already disabled F2.
                 if let Some(b) = d
                     .bindings_for(&builtin(menu::IDM_EDIT_RENAME_INLINE))
                     .first()
@@ -811,7 +835,8 @@ mod tests {
 
         for (cname, config) in &configs {
             for (oname, op) in &ops {
-                // 既定の alias が無い設定では User の割当は reject されないが読み直しで消えるので除く。
+                // In a config with no default alias, a User binding is not rejected but vanishes
+                // on re-read, so it is skipped.
                 if oname.starts_with("user") && !cname.contains("user") {
                     continue;
                 }
@@ -822,7 +847,8 @@ mod tests {
         }
     }
 
-    /// 無操作で dirty になる（初期化で既定と初期を取り違える）と落ちる。手書きの keybindings があっても同じ。
+    /// Fails if an untouched draft becomes dirty (initialization mixing up the defaults and the
+    /// initial state). The same holds when there are hand-written keybindings.
     #[test]
     fn untouched_draft_is_not_dirty() {
         assert!(!KeymapDraft::from_config(&AppConfig::default()).is_dirty());
@@ -830,7 +856,8 @@ mod tests {
         assert!(!KeymapDraft::from_config(&us_config()).is_dirty());
     }
 
-    /// 割当で dirty になり、同じ内容へ戻すと（順序が変わっても）dirty でなくなる。
+    /// A binding makes it dirty, and returning to the same content (even in a different order)
+    /// makes it not dirty again.
     #[test]
     fn dirty_follows_content_not_order() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -845,16 +872,19 @@ mod tests {
         assert!(!d.is_dirty());
     }
 
-    /// reset_all が手書きの上書きを残す（既定へ戻さない）と落ちる。
+    /// Fails if reset_all keeps the hand-written overrides (does not return to the defaults).
     #[test]
     fn reset_all_yields_no_entries() {
         let mut d = KeymapDraft::from_config(&hand_written_config());
-        assert!(d.to_entries().is_some(), "手書き入りは既定との差分がある");
+        assert!(
+            d.to_entries().is_some(),
+            "a config with hand-written entries differs from the defaults"
+        );
         d.reset_all();
         assert!(d.to_entries().is_none());
     }
 
-    /// US 配列の載せ替え済み既定が差分として書き出されると落ちる。
+    /// Fails if the already-remapped defaults of the US layout are written out as a difference.
     #[test]
     fn us_layout_default_produces_no_diff() {
         assert!(
@@ -864,7 +894,8 @@ mod tests {
         );
     }
 
-    /// 割当が既存を置き換えず、または置き換えを報告しないと落ちる。
+    /// Fails if a binding does not replace the existing binding, or does not report the
+    /// replacement.
     #[test]
     fn assign_replaces_and_reports_displaced() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -876,7 +907,7 @@ mod tests {
         assert_eq!(check.displaced[0].target, rename);
         assert!(
             !d.bindings_for(&rename).is_empty(),
-            "check は draft を変えない"
+            "check does not change the draft"
         );
 
         d.assign(f2, ScopeChoice::Both, builtin(menu::IDM_FILE_NEW))
@@ -889,7 +920,8 @@ mod tests {
         );
     }
 
-    /// 単打を既存プレフィックス上へ置いても二段が残る（プレフィックス勝ちの逆）と落ちる。
+    /// Fails if the two-stroke sequence remains after a single stroke is placed on an existing
+    /// prefix (the reverse of the prefix winning).
     #[test]
     fn single_on_a_prefix_removes_the_sequence() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -911,7 +943,8 @@ mod tests {
         assert!(d.bindings().iter().all(|b| b.seq != seq2));
     }
 
-    /// 二段を既存の単打の上へ置いても単打が残ると落ちる。
+    /// Fails if the single stroke remains after a two-stroke sequence is placed over an existing
+    /// single stroke.
     #[test]
     fn sequence_removes_the_single_on_its_prefix() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -926,7 +959,8 @@ mod tests {
         assert!(d.bindings().iter().all(|b| b.seq != k));
     }
 
-    /// Any の既定キーを片側の節で奪ったとき、元コマンドが反対側へ strict で残らないと落ちる。
+    /// Fails if, when the default key of an `Any` binding is taken by a one-sided section, the
+    /// original command does not remain on the opposite side as strict.
     #[test]
     fn scoped_assign_splits_any() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -948,7 +982,7 @@ mod tests {
         );
     }
 
-    /// 予約キー・2 打目 Esc を受け付けてしまうと落ちる。
+    /// Fails if a reserved key or an `Esc` second stroke is accepted.
     #[test]
     fn reserved_and_escape_second_are_rejected() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -973,7 +1007,7 @@ mod tests {
         assert!(!d.is_dirty());
     }
 
-    /// List 専用コマンドへ Tree の選択を許すと落ちる。
+    /// Fails if a Tree choice is allowed for a List-only command.
     #[test]
     fn list_only_command_cannot_take_tree_choice() {
         let mut d = KeymapDraft::from_config(&AppConfig::default());
@@ -989,7 +1023,8 @@ mod tests {
         );
     }
 
-    /// 文字列化が parse と往復しない、または二段の連結が空白 1 つでないと落ちる。
+    /// Fails if the stringification does not round-trip with parse, or the two strokes are not
+    /// joined by a single space.
     #[test]
     fn key_seq_config_key_round_trips() {
         let s = two(Chord::ctrl(KEY_X), Chord::shift(KEY_K));

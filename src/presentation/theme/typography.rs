@@ -1,10 +1,10 @@
-//! Windows 11 タイプランプ（Segoe UI Variable）準拠のタイポグラフィ。
+//! Typography that follows the Windows 11 type ramp (Segoe UI Variable).
 //!
-//! GDI は可変フォントの軸（ウェイト・オプティカルサイズ）を直接制御できないため、
-//! 名前付きインスタンス（`Segoe UI Variable Text` / `Segoe UI Variable Small`）を
-//! フェイス名で指定する。これらが搭載されない環境（Windows 10 等）では従来の
-//! `Segoe UI`（メトリクスほぼ互換）へフォールバックする。日本語グリフは GDI の
-//! フォントリンクにより Yu Gothic UI へ自動フォールバックする（`DEFAULT_CHARSET` 指定）。
+//! GDI cannot directly control the axes of a variable font (weight, optical size), so the named
+//! instances (`Segoe UI Variable Text` / `Segoe UI Variable Small`) are specified by face name.
+//! In environments where these are not installed (Windows 10, etc.) it falls back to the
+//! conventional `Segoe UI` (metrics almost compatible). Japanese glyphs automatically fall back
+//! to Yu Gothic UI through GDI's font linking (by specifying `DEFAULT_CHARSET`).
 
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Gdi::{
@@ -14,19 +14,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::PCWSTR;
 
-/// タイプランプの役割。96 DPI 基準の px サイズと太さ（ウェイト）を規定する。
+/// A role of the type ramp. Specifies the px size and the weight at 96 DPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyle {
-    /// 補助情報・ステータスバー（12px）。
+    /// Auxiliary information and the status bar (12px).
     Caption,
-    /// リスト・ツリー・本文（14px）。
+    /// List, tree and body text (14px).
     Body,
-    /// 見出し（14px SemiBold）。強調は Bold ではなく SemiBold・Italic 不使用が公式ガイダンス。
+    /// Headings (14px SemiBold). The official guidance is to emphasize with SemiBold rather than
+    /// Bold, and not to use Italic.
     BodyStrong,
 }
 
 impl TextStyle {
-    /// 96 DPI 基準の文字サイズ（px）。
+    /// Character size (px) at 96 DPI.
     const fn size_px(self) -> i32 {
         match self {
             TextStyle::Caption => 12,
@@ -34,7 +35,7 @@ impl TextStyle {
         }
     }
 
-    /// Segoe UI Variable の名前付きインスタンス面。
+    /// The named-instance face of Segoe UI Variable.
     const fn variable_face(self) -> &'static str {
         match self {
             TextStyle::Caption => "Segoe UI Variable Small",
@@ -42,7 +43,7 @@ impl TextStyle {
         }
     }
 
-    /// GDI の太さ値（`FW_*`）。
+    /// The GDI weight value (`FW_*`).
     fn weight(self) -> i32 {
         match self {
             TextStyle::BodyStrong => FW_SEMIBOLD.0 as i32,
@@ -51,17 +52,18 @@ impl TextStyle {
     }
 }
 
-/// Windows 10 以前・フォント欠如時のフォールバック面。
+/// The fallback face for Windows 10 and earlier, or when the font is missing.
 const FALLBACK_FACE: &str = "Segoe UI";
 
-/// `Segoe UI Variable` が搭載されているか（プロセス内で一度だけ判定してキャッシュ）。
+/// Whether `Segoe UI Variable` is installed (decided only once in the process and cached).
 fn variable_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| face_installed("Segoe UI Variable Text"))
 }
 
-/// `face` を要求したとき GDI が同名を返すか（＝実搭載か）を判定する。
-/// `glyph_icon` の面検出と同じく、フォント選択後の `GetTextFaceW` で差し替えを見抜く。
+/// Determines whether GDI returns the same name when `face` is requested (= whether it is really
+/// installed). As with the face detection of `glyph_icon`, a substitution is detected with
+/// `GetTextFaceW` after selecting the font.
 fn face_installed(face: &str) -> bool {
     unsafe {
         let hdc = GetDC(None);
@@ -92,20 +94,21 @@ fn face_installed(face: &str) -> bool {
         let _ = DeleteObject(HGDIOBJ(font.0));
         ReleaseDC(None, hdc);
 
-        // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
+        // n is the number of characters including the terminating NUL. If the requested font is
+        // returned as is, it is installed.
         let end = n.saturating_sub(1).min(name.len());
         String::from_utf16_lossy(&name[..end]) == face
     }
 }
 
-/// タイプランプに沿ったフォントを生成する。
+/// Creates a font that follows the type ramp.
 ///
-/// - `user_family` / `user_size_pt`: ユーザー設定。指定時はそれを尊重する
-///   （family は面名、size は pt）。未指定時はタイプランプの既定
-///   （Segoe UI Variable 面・px サイズ）を用いる。
-/// - 太さは常に `style` から決まる（BodyStrong は SemiBold）。
+/// - `user_family` / `user_size_pt`: the user settings. When specified they are respected
+///   (family is a face name, size is in pt). When unspecified, the type ramp's defaults
+///   (the Segoe UI Variable face and the px size) are used.
+/// - The weight is always decided by `style` (BodyStrong is SemiBold).
 ///
-/// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+/// The caller is responsible for releasing a font that is no longer needed with `DeleteObject`.
 pub fn create_font(
     style: TextStyle,
     dpi: u32,
@@ -121,8 +124,9 @@ pub fn create_font(
     });
     let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
 
-    // ユーザー指定 size は pt（-pt*dpi/72）、既定はタイプランプ px（-px*dpi/96）。
-    // 負値 = 文字セル高（ディセンダ込み）をピクセル指定。
+    // A user-specified size is in pt (-pt*dpi/72), and the default is the type ramp's px
+    // (-px*dpi/96). A negative value = specifies the character cell height (including the
+    // descender) in pixels.
     let height = match user_size_pt {
         Some(pt) => -((pt * dpi as i32) / 72),
         None => -((style.size_px() * dpi as i32) / 96),
@@ -154,7 +158,7 @@ mod tests {
 
     #[test]
     fn type_ramp_sizes_follow_windows11_ramp() {
-        // Caption 12px / Body・Body Strong 14px（96 DPI 基準）。
+        // Caption 12px / Body and Body Strong 14px (at 96 DPI).
         assert_eq!(TextStyle::Caption.size_px(), 12);
         assert_eq!(TextStyle::Body.size_px(), 14);
         assert_eq!(TextStyle::BodyStrong.size_px(), 14);
@@ -162,7 +166,7 @@ mod tests {
 
     #[test]
     fn body_strong_is_semibold_not_bold() {
-        // 見出しの強調は Bold ではなく SemiBold が公式ガイダンス。
+        // The official guidance is to emphasize headings with SemiBold rather than Bold.
         assert_eq!(TextStyle::BodyStrong.weight(), FW_SEMIBOLD.0 as i32);
         assert_eq!(TextStyle::Body.weight(), FW_NORMAL.0 as i32);
         assert_eq!(TextStyle::Caption.weight(), FW_NORMAL.0 as i32);

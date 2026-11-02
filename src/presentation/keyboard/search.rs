@@ -7,35 +7,38 @@ use crate::presentation::windows::window_state::{
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_SPACE, VK_TAB, VK_UP};
 
-/// `handle_search` が chord から取るべき振る舞い（#1380 / #2293）。
+/// The behavior that `handle_search` should take from a chord (#1380 / #2293).
 ///
-/// 起動修飾は [`IncrementalSearchKeys`] で設定から決まるため、`Ctrl` を直に見ていた頃の分岐
-/// （正方向 / 逆方向 / 文字追加 / 対象外）を、実効値を引数に取る純関数へ切り出した
-/// （テストからグローバル [`binding::isearch_keys`] を差し替えられないため）。
+/// The start modifier is decided from the settings by [`IncrementalSearchKeys`], so the branches
+/// from when `Ctrl` was looked at directly (forward / backward / append a character / not a
+/// target) were cut out into a pure function that takes the effective value as an argument
+/// (because the global [`binding::isearch_keys`] cannot be swapped from tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IsearchAction {
-    /// 次候補（正方向）のサーチ起動。
+    /// Start the search for the next candidate (forward).
     Forward,
-    /// 前候補（逆方向）のサーチ起動。
+    /// Start the search for the previous candidate (backward).
     Backward,
-    /// 検索中の照合語への文字追加。
+    /// Append a character to the matching word during a search.
     Append,
-    /// 該当する行を全マーク（`Ctrl+Space`、#2293）。
+    /// Mark all the rows that are hits (`Ctrl+Space`, #2293).
     MarkAll,
-    /// 次の該当へ移動（`↓`、#2293）。
+    /// Move to the next hit (`↓`, #2293).
     NextHit,
-    /// 前の該当へ移動（`↑`、#2293）。
+    /// Move to the previous hit (`↑`, #2293).
     PrevHit,
-    /// 一致方式のトグル（`Tab`、#2293）。
+    /// Toggle the match mode (`Tab`, #2293).
     ToggleMatchMode,
-    /// マークサーチのトグル（`Shift+Space`、#2293）。
+    /// Toggle the mark search (`Shift+Space`, #2293).
     ToggleMarkedOnly,
-    /// インクリメンタルサーチ対象外（`handler.rs` の検索終了処理へ委ねる）。
+    /// Not a target of the incremental search (left to the search end processing of
+    /// `handler.rs`).
     None,
 }
 
-/// 検索中だけ効く操作（#2293、上表）の chord 判定。修飾が完全に一致したときだけ返す
-/// （例えば `Ctrl+Shift+Space` はどちらの操作とも一致せず `None`）。
+/// The chord judgment of the operations that work only during a search (#2293, the table above).
+/// It returns a result only when the modifiers match exactly (for example `Ctrl+Shift+Space`
+/// matches neither operation and gives `None`).
 fn search_ops_action(chord: Chord) -> Option<IsearchAction> {
     match chord.key {
         k if k == VK_SPACE.0 => {
@@ -60,25 +63,28 @@ fn search_ops_action(chord: Chord) -> Option<IsearchAction> {
     }
 }
 
-/// 検索中、`ListViewKeyHandler` の素通し集合（矢印キー等）のうち、コントロール既定より
-/// 検索の該当移動（`↑`/`↓`）を優先してメインウィンドウへ転送すべきキーか（#2293）。
+/// Whether, during a search, among the pass-through set of `ListViewKeyHandler` (arrow keys,
+/// etc.), the key should be forwarded to the main window so that the search's hit movement
+/// (`↑`/`↓`) takes priority over the control default (#2293).
 ///
-/// 修飾なしの `VK_UP` / `VK_DOWN` だけが対象——`Shift+↓`（範囲選択）は従来どおりリストの
-/// 既定へ素通しする。
+/// Only `VK_UP` / `VK_DOWN` without modifiers are targets — `Shift+↓` (range selection) passes
+/// through to the list's default as before.
 pub fn forwards_during_search(vkey: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
     (vkey == VK_UP.0 || vkey == VK_DOWN.0) && !ctrl && !shift && !alt
 }
 
-/// `chord` と実効起動修飾 `keys`・検索中かどうか `is_searching`・一覧/ツリーにフォーカスが
-/// あるか `in_view_focus` から [`IsearchAction`] を返す。
+/// Returns an [`IsearchAction`] from `chord`, the effective start modifier `keys`, whether a
+/// search is in progress `is_searching`, and whether the list/tree has focus `in_view_focus`.
 ///
-/// 検索中かつ `in_view_focus` のときは、上表の検索専用操作（`Ctrl+Space` 等）を A〜Z の判定より
-/// 先に見る——これらは英字ではないため、先に絞ると必ず `None` に落ちてしまう。
+/// When a search is in progress and `in_view_focus` holds, the search-only operations of the
+/// table above (`Ctrl+Space`, etc.) are checked before the A-Z judgment — these are not letters,
+/// so if the letter check came first, they would always fall to `None`.
 ///
-/// それ以外は従来どおり: A〜Z 以外は常に `None`。起動キー（`keys.direction` が `Some`）なら
-/// その方向。起動キーでなければ、検索中かつ `Ctrl`/`Alt` を伴わない打鍵（修飾なし or `Shift`
-/// だけ）だけを文字追加として扱う——`Ctrl` や `Alt` を伴う非起動 chord（例: `Ctrl+Alt+K`）は
-/// 検索中でも追加しない。
+/// Otherwise as before: anything other than A-Z is always `None`. If it is a start key
+/// (`keys.direction` is `Some`), that direction. If it is not a start key, only a keystroke
+/// during a search without `Ctrl`/`Alt` (no modifier, or `Shift` only) is treated as appending a
+/// character — a non-start chord with `Ctrl` or `Alt` (for example `Ctrl+Alt+K`) is not appended
+/// even during a search.
 fn isearch_action(
     chord: Chord,
     keys: IncrementalSearchKeys,
@@ -125,43 +131,46 @@ impl KeyboardHandler {
             in_view_focus,
         ) {
             IsearchAction::None => None,
-            // 該当する行を全マーク（`Ctrl+Space`、#2293）。
+            // Mark all the rows that are hits (`Ctrl+Space`, #2293).
             IsearchAction::MarkAll => {
                 let hits = Self::mark_all_hits(state);
                 if hits == 0 {
                     Self::show_isearch_toast(state, crate::fl!("toast-isearch-mark-none"));
                 } else {
-                    // マークの変化へコマンド可否（`update_command_states`）を追随させる。Part 0 は
-                    // 検索中なら合成が検索表示を返すので、ここで書き戻す必要は無い（#2315）。
+                    // Make whether commands are available (`update_command_states`) follow the
+                    // change of the marks. Part 0 needs no write-back here, because during a
+                    // search the composition returns the search display (#2315).
                     StatusUiController::update_status_bar(state);
                 }
                 SearchController::restart_timer(window);
                 Some(LRESULT(0))
             }
-            // 次の該当へ移動（`↓`、#2293）。既存の次項目サーチと同じ `last_match_index` 基準・
-            // ラップアラウンド。
+            // Move to the next hit (`↓`, #2293). The same `last_match_index` basis and wraparound
+            // as the existing next-item search.
             IsearchAction::NextHit => {
                 state.ui.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump(state, true);
                 SearchController::restart_timer(window);
                 Some(LRESULT(0))
             }
-            // 前の該当へ移動（`↑`、#2293）。
+            // Move to the previous hit (`↑`, #2293).
             IsearchAction::PrevHit => {
                 state.ui.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump_backward(state, true);
                 SearchController::restart_timer(window);
                 Some(LRESULT(0))
             }
-            // 一致方式のトグル（`Tab`、#2293）。その検索の間だけの一時切り替え。
+            // Toggle the match mode (`Tab`, #2293). A temporary switch only for the duration of
+            // that search.
             IsearchAction::ToggleMatchMode => {
                 state.ui.search_state.toggle_match_mode();
                 Self::reconcile_search_cursor_after_toggle(state);
                 SearchController::restart_timer(window);
                 Some(LRESULT(0))
             }
-            // マークサーチのトグル（`Shift+Space`、#2293）。オンにしようとした時点でマークが
-            // 1 つも無ければ断り、切り替えない（オフへ戻すのは常に可）。
+            // Toggle the mark search (`Shift+Space`, #2293). If there is not a single mark
+            // at the moment of trying to turn it on, it is refused and not switched (turning it
+            // back off is always allowed).
             IsearchAction::ToggleMarkedOnly => {
                 if state.ui.search_state.marked_only() {
                     state.ui.search_state.set_marked_only(false);
@@ -179,18 +188,19 @@ impl KeyboardHandler {
                 Self::handle_search_input(state, window, c);
                 Some(LRESULT(0))
             }
-            // 逆方向サーチの起動キー（既定 Ctrl+Shift）。
+            // The start key of the backward search (default Ctrl+Shift).
             IsearchAction::Backward => {
                 let c_lower = c.to_ascii_lowercase();
                 if state.ui.search_state.is_searching
                     && state.ui.search_state.query().ends_with(c_lower)
                 {
-                    // 前項目サーチ: 現在位置より前のマッチへ移動
+                    // Previous-item search: move to a match before the current position
                     state.ui.search_state.last_input = std::time::Instant::now();
                     Self::perform_search_and_jump_backward(state, true);
                     SearchController::restart_timer(window);
                 } else {
-                    // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
+                    // New backward search: search in reverse order from the one before the
+                    // current cursor position
                     let current_focused_index = {
                         let active_pane =
                             &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
@@ -207,7 +217,8 @@ impl KeyboardHandler {
                 }
                 Some(LRESULT(0))
             }
-            // 正方向サーチの起動キー（既定 Ctrl）: 常に検索入力として処理（新規開始または追加）。
+            // The start key of the forward search (default Ctrl): always processed as search input
+            // (a new start or an append).
             IsearchAction::Forward => {
                 let c_lower = c.to_ascii_lowercase();
                 if state.ui.search_state.is_searching
@@ -215,14 +226,16 @@ impl KeyboardHandler {
                 {
                     state.ui.search_state.last_input = std::time::Instant::now();
                     Self::perform_search_and_jump(state, true);
-                    // タイマーリセットのために再設定
+                    // Set again in order to reset the timer
                     SearchController::restart_timer(window);
                 } else {
-                    // 現在の項目が既に新しいクエリへ該当するなら、その**次**のマッチへ飛ぶ。
+                    // If the current item already matches the new query, jump to the **next**
+                    // match after it.
                     //
-                    // 判定は `start_search` で照合器を組んだ**後**に行う（#864）。ここで
-                    // `starts_with` を直に書くと、走査側が migemo で当てる名前をこちらだけが
-                    // 見落とし、同じキーを押しているのに 1 回目だけ現在位置に留まる。
+                    // The judgment is made **after** the matcher is built by `start_search`
+                    // (#864). If `starts_with` were written directly here, only this side would
+                    // miss the names that the scan side hits with migemo, and although the same
+                    // key is pressed, only the first time would stay at the current position.
                     SearchController::start_search(state, window, c);
 
                     let current_focused_index = {
@@ -258,14 +271,17 @@ impl KeyboardHandler {
         }
     }
 
-    /// migemo 辞書の読み込みが終わった（#864、`AppMessage::MigemoDictionaryLoaded`）。
+    /// The loading of the migemo dictionary has finished (#864,
+    /// `AppMessage::MigemoDictionaryLoaded`).
     ///
-    /// 読み込み中に打たれた分は、該当が無いたびにクエリが末尾 1 文字へリセットされている
-    /// （その挙動は従来どおりで正しい）。辞書が届いた今なら、**打鍵列そのもの**で当たる
-    /// 可能性があるので、そちらで評価し直して当たれば採用する。
+    /// For what was typed during the loading, the query has been reset to the last 1 character
+    /// every time there was no hit (that behavior is correct, as before). Now that the dictionary
+    /// has arrived, the **keystroke sequence itself** may hit, so it is evaluated again with that,
+    /// and adopted if it hits.
     ///
-    /// 当たらなければ現在のクエリへ戻す——打鍵列が単なる打ち間違いだった場合に、画面の
-    /// クエリ表示だけが勝手に伸びるのを避ける。
+    /// If it does not hit, return to the current query — to avoid, in the case where the
+    /// keystroke sequence was a mere typo, only the query display on the screen growing on its
+    /// own.
     pub fn on_migemo_dictionary_loaded(state: &mut WindowState) {
         if !state.ui.search_state.is_searching {
             return;
@@ -273,7 +289,7 @@ impl KeyboardHandler {
         let dict = state.ui.migemo.dictionary();
         let typed = state.ui.search_state.typed().to_string();
         if typed == state.ui.search_state.query() {
-            // 打った内容がそのままクエリ。走査のやり直しだけで足りる。
+            // What was typed is the query as it is. Redoing the scan is enough.
             Self::perform_search_and_jump(state, false);
             return;
         }
@@ -288,16 +304,18 @@ impl KeyboardHandler {
                 .ui
                 .search_state
                 .reset_query_keeping_typed(fallback, dict);
-            // 走査をやり直さない唯一の分岐（クエリを戻しただけ）。他の 3 か所と同じく、
-            // 照合器が変わり得た以上ここでもハイライトを追随させる（#1469 M2）。
+            // The only branch that does not redo the scan (it merely put the query back). As in
+            // the other 3 places, since the matcher may have changed, the highlight is made to
+            // follow here too (#1469 M2).
             SearchController::sync_highlight(state);
         }
     }
 
     pub fn perform_search_and_jump_backward(state: &mut WindowState, find_prev: bool) {
-        // 辞書の読み込みが背景で終わっていたら、走査の前に照合器を追随させる（#864）。
-        // 次項目・前項目サーチは `set_query` を通らないので、ここで拾わないと
-        // 「読み込み完了後も、その検索だけ日本語名に当たらない」が残る。
+        // If the loading of the dictionary has finished in the background, make the matcher follow
+        // it before the scan (#864). The next-item and previous-item searches do not go through
+        // `set_query`, so if it is not picked up here, "even after the loading completes, only
+        // that search does not hit Japanese names" remains.
         let dict = state.ui.migemo.dictionary();
         state.ui.search_state.sync_matcher(dict);
 
@@ -316,7 +334,7 @@ impl KeyboardHandler {
     }
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
-        // 逆方向と同じく、走査の前に辞書の差し替えへ追随する（#864）。
+        // As with the backward direction, follow the swap of the dictionary before the scan (#864).
         let dict = state.ui.migemo.dictionary();
         state.ui.search_state.sync_matcher(dict);
 
@@ -334,13 +352,15 @@ impl KeyboardHandler {
         SearchController::sync_highlight(state);
     }
 
-    /// ジャンプ先へカーソルを移す（ハイライト選択・可視化・ロール解決の投入・
-    /// `last_match_index` の更新、#2293）。前方 / 後方の走査ジャンプと、検索専用操作
-    /// （一致方式・マークサーチのトグル後の移動）が共通で使う。
+    /// Moves the cursor to the jump destination (highlighted selection, making it visible, posting
+    /// the role resolution, and updating `last_match_index`, #2293). Used in common by the
+    /// forward / backward scan jumps and the search-only operations (the move after toggling the
+    /// match mode or the mark search).
     ///
-    /// **ビューの借用を手放した後に** [`RolesController::update_roles_viewport_for_active_tab`]
-    /// を呼ぶこと——`ensure_visible` はスクロールを親へ通知しないため、現れた行のロール解決
-    /// （アイコン／サムネイル）をここで明示的に投入する必要がある（#1116）。
+    /// Call [`RolesController::update_roles_viewport_for_active_tab`] **after releasing the borrow
+    /// of the view** — `ensure_visible` does not notify the parent of the scroll, so the role
+    /// resolution (icons / thumbnails) of the rows that came into view must be posted explicitly
+    /// here (#1116).
     fn apply_jump(state: &mut WindowState, index: i32) {
         let pane_index = state.ui.pane_manager.active_pane_index();
         if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
@@ -355,16 +375,16 @@ impl KeyboardHandler {
         state.ui.search_state.last_match_index = Some(index);
     }
 
-    /// アクティブペインの一覧で、現在の該当条件（`SearchController::is_hit`）に該当する行を
-    /// 全マークする（`Ctrl+Space`、#2293）。既存のチェックは保持したまま加算する（`..` は
-    /// [`ItemListController::on_mark_indices`] が除外）。
+    /// Marks all the rows of the active pane's list that match the current hit condition
+    /// (`SearchController::is_hit`) (`Ctrl+Space`, #2293). Existing checks are kept and added to
+    /// (`..` is excluded by [`ItemListController::on_mark_indices`]).
     ///
-    /// **判定は行（表示順インデックス）で行う**——名前で照合すると、`search://` のように
-    /// 複数フォルダーを平坦化するビューでは同名の非該当行までマークされる
-    /// （[`specs.rs`](crate::presentation::components::specs) の規約: 同一ペイン内の照合を
-    /// 名前でやらない）。
+    /// **The judgment is made per row (display-order index)** — if it were checked by name, in a
+    /// view that flattens multiple folders like `search://`, even non-hit rows with the same name
+    /// would be marked (the convention of [`specs.rs`](crate::presentation::components::specs):
+    /// do not check by name within the same pane).
     ///
-    /// 戻り値は該当した行数（0 なら呼び出し側がトーストで断る）。
+    /// The return value is the number of rows that hit (if 0, the caller refuses with a toast).
     ///
     /// [`ItemListController::on_mark_indices`]:
     ///     crate::presentation::itemviews::controller::ItemListController::on_mark_indices
@@ -388,8 +408,8 @@ impl KeyboardHandler {
         lv.mark_indices(&indices)
     }
 
-    /// アクティブペインの一覧にチェック済みの行が 1 つでもあるか（`Shift+Space` を
-    /// オンにできるかの判定、#2293）。
+    /// Whether the active pane's list has even one checked row (the judgment of whether
+    /// `Shift+Space` can be turned on, #2293).
     fn active_list_has_any_marks(state: &WindowState) -> bool {
         state
             .ui
@@ -400,12 +420,13 @@ impl KeyboardHandler {
             .is_some_and(|lv| lv.has_any_checked())
     }
 
-    /// 一致方式・マークサーチのトグル後にカーソルを合わせ直す（#2293）。
+    /// Realigns the cursor after toggling the match mode or the mark search (#2293).
     ///
-    /// カーソル行（[`get_focused_item_index`](crate::presentation::components::specs::ListViewOperation::get_focused_item_index)）
-    /// が新条件でも該当するなら動かさず `last_match_index` だけそこへ揃える。該当しなければ
-    /// カーソルの次から順方向に探して移動する。どれも該当しなければ動かさない
-    /// （クエリは保つ・1 文字リセットしない）。最後に状態バー表示とハイライトを追随させる。
+    /// If the cursor row ([`get_focused_item_index`](crate::presentation::components::specs::ListViewOperation::get_focused_item_index))
+    /// is still a hit under the new condition, it is not moved and only `last_match_index` is
+    /// aligned to it. If it is not a hit, search forward from after the cursor and move. If
+    /// nothing is a hit, do not move (the query is kept, not reset to 1 character). Finally, the
+    /// status bar display and the highlight are made to follow.
     fn reconcile_search_cursor_after_toggle(state: &mut WindowState) {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let cursor_index = state.ui.pane_manager.panes[pane_index]
@@ -430,13 +451,13 @@ impl KeyboardHandler {
         } else if let Some(index) = SearchController::find_matching_item_from(state, cursor_index) {
             Self::apply_jump(state, index);
         }
-        // どれも該当しなければ動かさない（クエリは保つ）。
+        // If nothing is a hit, do not move (the query is kept).
 
         StatusUiController::update_status_info(state);
         SearchController::sync_highlight(state);
     }
 
-    /// 検索中の操作を断ったときのトースト表示（#2293）。
+    /// The toast shown when an operation during a search is refused (#2293).
     fn show_isearch_toast(state: &mut WindowState, message: String) {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::info(message));
@@ -450,19 +471,23 @@ impl KeyboardHandler {
     ) {
         let c_lower = c.to_ascii_lowercase();
 
-        // タイマーリセット
+        // Reset the timer
         SearchController::restart_timer(window);
 
-        // 辞書は `Arc` で取り出してから渡す（`search_state` の可変借用と同居させるため）。
+        // Take the dictionary out as an `Arc` and then pass it (so that it can coexist with the
+        // mutable borrow of `search_state`).
         let dict = state.ui.migemo.dictionary();
         state.ui.search_state.extend_query(c_lower, dict.clone());
 
-        // 拡張したクエリに該当が無ければ、入力した 1 文字だけのクエリへ置き換えて検索し直す。
+        // If the extended query has no hit, replace it with a query of only the 1 character just
+        // typed and search again.
         //
-        // **この挙動は辞書の有無・読み込み状態にかかわらず一定**（#864）。読み込み中だけ
-        // リセットを止めると、そのあいだ ASCII 前方一致の当たり方が従来と変わってしまう
-        // （`nice.txt` へ飛べなくなる）。打った内容は `SearchState::typed` が別に保つので、
-        // 辞書が遅れて届いたときはそちらで評価し直せばよい（[`on_migemo_dictionary_loaded`]）。
+        // **This behavior is constant regardless of whether a dictionary exists or its loading
+        // state** (#864). If the reset were stopped only during the loading, the way ASCII
+        // prefix matching hits would change from before during that time (it would become
+        // impossible to jump to `nice.txt`). What was typed is kept separately by
+        // `SearchState::typed`, so when the dictionary arrives late, it can simply be evaluated
+        // again with that ([`on_migemo_dictionary_loaded`]).
         //
         // [`on_migemo_dictionary_loaded`]: Self::on_migemo_dictionary_loaded
         if SearchController::find_matching_item_from(state, None).is_none() {
@@ -479,12 +504,14 @@ impl KeyboardHandler {
 
 #[cfg(test)]
 mod migemo_wiring_tests {
-    //! migemo（#864）が**インクリメンタルサーチの 3 つの入口すべて**へ届いていること。
+    //! That migemo (#864) reaches **all 3 entry points of the incremental search**.
     //!
-    //! 該当判定は元々、順方向の走査・逆方向の走査・検索開始時の「現在の項目が既に該当するか」
-    //! の 3 か所に `starts_with` が直接書かれていた。判定を [`SearchState::matches`] へ寄せた
-    //! のはそのためだが、**寄せたことと 3 つの入口が実際にそこを通ることは別**（#708）。
-    //! ここは後者を見る——1 つでも直書きに戻れば、日本語名がその経路でだけ当たらなくなる。
+    //! The hit judgment originally had `starts_with` written directly in 3 places: the forward
+    //! scan, the backward scan, and "whether the current item is already a hit" at the start of a
+    //! search. The judgment was gathered into [`SearchState::matches`] for that reason, but
+    //! **gathering it and the 3 entry points actually passing through it are different things**
+    //! (#708). This looks at the latter — if even one goes back to a direct write, Japanese names
+    //! stop hitting only on that route.
 
     use super::*;
     use crate::application::migemo::MigemoDictionary;
@@ -507,8 +534,8 @@ mod migemo_wiring_tests {
         )
     }
 
-    /// 「決算資料.xlsx」を 3 番目に置いた一覧。前後は英字名なので、ASCII 前方一致では
-    /// `kessan` はどれにも当たらない（＝当たったなら migemo が効いている）。
+    /// A list with `決算資料.xlsx` placed third. The neighbors have alphabetic names, so with ASCII
+    /// prefix matching `kessan` hits none of them (i.e. if it hits, migemo is working).
     fn state_with_japanese_names() -> WindowState {
         let mut state = create_test_state();
         seed_list_with_viewport(
@@ -528,7 +555,7 @@ mod migemo_wiring_tests {
         state
     }
 
-    /// 入口 1: 順方向の走査（`Shift+[A-Z]` の初回ジャンプ・次項目サーチ）。
+    /// Entry point 1: the forward scan (the first jump of `Shift+[A-Z]`, the next-item search).
     #[test]
     fn forward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
@@ -538,11 +565,11 @@ mod migemo_wiring_tests {
         assert_eq!(
             SearchController::find_matching_item_from(&state, None),
             Some(2),
-            "順方向の走査がローマ字で日本語名へ当たる"
+            "the forward scan hits a Japanese name by romaji"
         );
     }
 
-    /// 入口 2: 逆方向の走査（`Ctrl+Shift+[A-Z]`）。
+    /// Entry point 2: the backward scan (`Ctrl+Shift+[A-Z]`).
     #[test]
     fn backward_scan_finds_japanese_name_by_romaji() {
         let mut state = state_with_japanese_names();
@@ -552,19 +579,20 @@ mod migemo_wiring_tests {
         assert_eq!(
             SearchController::find_matching_item_before(&state, None),
             Some(2),
-            "逆方向の走査も同じ規則で当たる"
+            "the backward scan hits by the same rule"
         );
     }
 
-    /// 入口 3: 検索開始時の「現在の項目が既に該当するか」。
+    /// Entry point 3: "whether the current item is already a hit" at the start of a search.
     ///
-    /// 該当していれば**次**のマッチへ進む。ここだけ `starts_with` のままだと、
-    /// カーソルが既に「決算資料.xlsx」にある状態で `Shift+K` を押しても先頭から探し直し、
-    /// 同じ行に留まる（同じキーをもう一度押して初めて動く）。
+    /// If it is a hit, proceed to the **next** match. If only this place stayed `starts_with`,
+    /// even pressing `Shift+K` with the cursor already on `決算資料.xlsx` would search again from
+    /// the top and stay on the same row (it moves only after pressing the same key once more).
     ///
-    /// 該当を **2 件**置いて 1 件目にカーソルを乗せるのがこのテストの肝。1 件しか無いと
-    /// 「現在項目から次へ」も「先頭から」もラップアラウンドで同じ行に着き、判定が
-    /// どちらに転んでも結果が変わらない＝入口 3 を見張れないテストになる。
+    /// The crux of this test is to place **2** hits and put the cursor on the first. With only
+    /// one, both "from the current item to the next" and "from the top" land on the same row by
+    /// wraparound, so the result does not change whichever way the judgment goes = a test that
+    /// cannot watch over entry point 3.
     #[test]
     fn start_search_sees_the_current_item_through_the_same_rule() {
         let mut state = create_test_state();
@@ -583,15 +611,15 @@ mod migemo_wiring_tests {
             .migemo
             .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
 
-        // 1 件目の該当（index 1）にカーソルを置く。
+        // Put the cursor on the first hit (index 1).
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("there is a list")
             .set_selected_item(1);
 
-        // `Shift+K`。`k` は「決算(けっさん)」の読みの 1 文字目。
+        // `Shift+K`. `k` is the first character of the reading of `決算` (`けっさん`).
         KeyboardHandler::handle_search(
             &mut state,
             HWND::default(),
@@ -607,16 +635,16 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(3),
-            "現在の項目が該当と判定され、その次の該当（index 3）へ進んでいる。\
-             index 1 に留まったなら現在項目チェックが migemo を見ていない"
+            "the current item is judged to be a hit and it has advanced to the next hit (index 3). \
+             If it stayed at index 1, the current-item check is not looking at migemo"
         );
         assert!(
             state.ui.search_state.has_migemo_candidates(),
-            "検索開始時点で migemo の候補が組まれている"
+            "the migemo candidates are built at the start of the search"
         );
     }
 
-    /// 通常のキー入力経路で `Shift+K` → `essan` と打つ。
+    /// Types `Shift+K` -> `essan` through the normal key input route.
     fn type_kessan(state: &mut WindowState) {
         KeyboardHandler::handle_search(
             state,
@@ -644,19 +672,22 @@ mod migemo_wiring_tests {
         }
     }
 
-    /// 日本語名しか無い一覧を、辞書の読み込み中に**通常のキー入力経路で**打ち切る。
+    /// Types all the way through, **via the normal key input route**, into a list that has only
+    /// Japanese names while the dictionary is loading.
     ///
-    /// レビュー（PR#1321）で 2 度指摘された end-to-end の穴。`handle_search_input` は
-    /// 拡張したクエリに該当が無いと末尾 1 文字へリセットするので、辞書が届く前は 1 文字ごとに
-    /// 空振りし、`kessan` が `n` まで潰れる。照合器だけ組み直しても**元の入力が残っていない**。
+    /// An end-to-end hole pointed out twice in the review (PR#1321). `handle_search_input` resets
+    /// to the last 1 character when the extended query has no hit, so before the dictionary
+    /// arrives it misses on every character, and `kessan` collapses down to `n`. Even if only the
+    /// matcher is rebuilt, **the original input does not remain**.
     ///
-    /// リセット自体は従来どおり起こる（止めると下の ASCII fallback が壊れる）。打鍵列を
-    /// `SearchState::typed` が別に保ち、辞書が届いた時点でそちらを使う。
+    /// The reset itself happens as before (stopping it would break the ASCII fallback below).
+    /// `SearchState::typed` keeps the keystroke sequence separately, and uses it at the point the
+    /// dictionary arrives.
     #[test]
     fn typed_input_survives_the_reset_and_is_used_once_the_dictionary_arrives() {
         let mut state = create_test_state();
-        // 英字名を置かない。置くと途中のクエリが偶然当たってリセットを免れ、
-        // 打鍵列を保っていなくてもテストが通ってしまう。
+        // Do not place alphabetic names. If placed, an intermediate query would hit by chance and
+        // escape the reset, and the test would pass even without keeping the keystroke sequence.
         seed_list_with_viewport(
             &mut state,
             vec![item("決算資料.xlsx"), item("報告書.docx")],
@@ -669,15 +700,15 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.query(),
             "n",
-            "クエリは従来どおり末尾 1 文字へリセットされる"
+            "the query is reset to the last 1 character as before"
         );
         assert_eq!(
             state.ui.search_state.typed(),
             "kessan",
-            "打鍵列はリセットの影響を受けず残る"
+            "the keystroke sequence remains unaffected by the reset"
         );
 
-        // 読み込み完了 → 完了通知の処理。
+        // Loading completes -> processing of the completion notification.
         state
             .ui
             .migemo
@@ -687,20 +718,21 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.query(),
             "kessan",
-            "打鍵列で当たったのでクエリもそちらへ戻る"
+            "it hit with the keystroke sequence, so the query also goes back to that"
         );
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(0),
-            "「決算資料.xlsx」へ飛ぶ"
+            "jumps to `決算資料.xlsx`"
         );
     }
 
-    /// **読み込み中でも ASCII 前方一致の当たり方は従来どおり。**
+    /// **Even during the loading, the way ASCII prefix matching hits is as before.**
     ///
-    /// レビューで指摘された退行。読み込み中だけリセットを止めていた版では、この一覧で
-    /// `kessan` と打つとクエリが `kessan` のまま何も選ばれなかった。辞書の状態に関わらず
-    /// `n` へリセットして `nice.txt` へ飛ぶのが従来の挙動。
+    /// A regression pointed out in the review. In the version that stopped the reset only during
+    /// the loading, typing `kessan` in this list left the query as `kessan` with nothing
+    /// selected. Regardless of the dictionary state, resetting to `n` and jumping to `nice.txt`
+    /// is the behavior as before.
     #[test]
     fn ascii_fallback_is_unchanged_while_the_dictionary_is_loading() {
         let mut state = create_test_state();
@@ -712,21 +744,21 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.query(),
             "n",
-            "読み込み中でも末尾 1 文字へリセットする"
+            "resets to the last 1 character even during the loading"
         );
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(1),
-            "`n` で `nice.txt` に当たる（従来どおり）"
+            "`n` hits `nice.txt` (as before)"
         );
     }
 
-    /// 辞書を使わない構成でも同じ（対照）。
+    /// The same in a configuration that does not use a dictionary (control).
     #[test]
     fn ascii_fallback_is_unchanged_without_a_dictionary() {
         let mut state = create_test_state();
         seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("nice.txt")], 10);
-        // 辞書は無効（`Disabled`）のまま。
+        // The dictionary stays disabled (`Disabled`).
 
         type_kessan(&mut state);
 
@@ -734,10 +766,10 @@ mod migemo_wiring_tests {
         assert_eq!(state.ui.search_state.last_match_index, Some(1));
     }
 
-    /// 打鍵列でも当たらないなら、クエリ表示は勝手に伸びない。
+    /// If the keystroke sequence does not hit either, the query display does not grow on its own.
     ///
-    /// 打ち間違いで終わった検索に辞書が届いたとき、画面のクエリだけが `kessan` へ伸びて
-    /// 何も選ばれない、という状態を作らない。
+    /// When the dictionary arrives for a search that ended in a typo, this avoids creating a state
+    /// where only the query on the screen grows to `kessan` and nothing is selected.
     #[test]
     fn dictionary_arrival_keeps_the_query_when_the_typed_input_still_misses() {
         let mut state = create_test_state();
@@ -748,10 +780,10 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.query(),
             "n",
-            "前提: `n` へリセット済み"
+            "premise: already reset to `n`"
         );
 
-        // 「けっさん」を引けない辞書が届く。
+        // A dictionary that cannot look up `けっさん` arrives.
         state
             .ui
             .migemo
@@ -761,17 +793,19 @@ mod migemo_wiring_tests {
         assert_eq!(
             state.ui.search_state.query(),
             "n",
-            "打鍵列でも当たらないのでクエリは戻さない"
+            "the keystroke sequence does not hit either, so the query is not restored"
         );
         assert_eq!(state.ui.search_state.last_match_index, Some(1));
     }
 
-    /// 検索の途中で辞書の読み込みが終わったら、次のジャンプから migemo が効く。
+    /// If the loading of the dictionary finishes in the middle of a search, migemo takes effect
+    /// from the next jump.
     ///
-    /// 起動直後は辞書が背景で読み込まれており、その間に打ったクエリは ASCII の照合器で
-    /// 固定される。**次項目サーチは `set_query` を通らない**ので、走査の入口で辞書へ
-    /// 追随していないと「読み込みが終わっているのに、その検索だけ日本語名に当たらない」
-    /// が残る。ここは走査の入口（`perform_search_and_jump`）がそれを拾うことを見る。
+    /// Right after startup the dictionary is loaded in the background, and a query typed in the
+    /// meantime is fixed to the ASCII matcher. **The next-item search does not go through
+    /// `set_query`**, so unless the entry of the scan follows the dictionary, "although the loading
+    /// has finished, only that search does not hit Japanese names" remains. This checks that the
+    /// entry of the scan (`perform_search_and_jump`) picks it up.
     #[test]
     fn jump_picks_up_a_dictionary_that_finished_loading_mid_search() {
         let mut state = create_test_state();
@@ -781,30 +815,30 @@ mod migemo_wiring_tests {
             10,
         );
 
-        // 読み込み中に `kessan` まで打った状態（辞書はまだ無い）。
+        // The state where `kessan` was typed during the loading (there is no dictionary yet).
         state.ui.search_state.set_query("kessan", None);
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert_eq!(
             state.ui.search_state.last_match_index, None,
-            "前提: 辞書が無いうちは日本語名に当たらない"
+            "premise: without a dictionary, Japanese names are not hit"
         );
 
-        // ここで読み込みが完了する。
+        // The loading completes here.
         state
             .ui
             .migemo
             .set_dictionary_for_test(MigemoDictionary::parse("けっさん\t決算\n"));
 
-        // 次項目サーチ（`set_query` を通らない経路）でも当たる。
+        // It hits even with the next-item search (the route that does not go through `set_query`).
         KeyboardHandler::perform_search_and_jump(&mut state, true);
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(2),
-            "読み込み完了後は同じクエリのまま日本語名へ飛ぶ"
+            "after the loading completes, it jumps to the Japanese name with the same query"
         );
     }
 
-    /// 逆方向の走査も同じく辞書へ追随する。
+    /// The backward scan also follows the dictionary in the same way.
     #[test]
     fn backward_jump_picks_up_a_dictionary_that_finished_loading() {
         let mut state = create_test_state();
@@ -824,7 +858,7 @@ mod migemo_wiring_tests {
         assert_eq!(state.ui.search_state.last_match_index, Some(2));
     }
 
-    /// 辞書が無ければ 3 つの入口すべてが従来どおり（受け入れ基準の 2 つ目）。
+    /// Without a dictionary, all 3 entry points are as before (the second acceptance criterion).
     #[test]
     fn without_dictionary_all_entry_points_keep_ascii_behaviour() {
         let mut state = create_test_state();
@@ -838,23 +872,23 @@ mod migemo_wiring_tests {
         assert_eq!(
             SearchController::find_matching_item_from(&state, None),
             Some(2),
-            "辞書が無ければ ASCII 前方一致の `kessan.txt` だけに当たる"
+            "without a dictionary, only `kessan.txt` hits by ASCII prefix matching"
         );
         assert_eq!(
             SearchController::find_matching_item_before(&state, None),
             Some(2),
-            "逆方向も同じ"
+            "the backward direction is the same"
         );
         assert!(
             !state.ui.search_state.has_migemo_candidates(),
-            "候補集合を持たない"
+            "it has no candidate set"
         );
     }
 }
 
-/// 一致範囲ハイライト（#1469 M2）の配線。`SearchController::sync_highlight` の呼び出しが
-/// 4 か所（前方/後方ジャンプ・`end_search`・migemo fallback 分岐）のどれか 1 つでも欠けると
-/// 落ちる。
+/// The wiring of the match-range highlight (#1469 M2). Fails if even one of the 4 call sites of
+/// `SearchController::sync_highlight` (forward/backward jump, `end_search`, the migemo fallback
+/// branch) is missing.
 #[cfg(test)]
 mod search_highlight_wiring_tests {
     use super::*;
@@ -884,8 +918,8 @@ mod search_highlight_wiring_tests {
         )
     }
 
-    /// `pane_idx`/`tab_index` へ観測可能な `MockListView` を差し込み、`set_search_highlight` で
-    /// 配られた値を覗くハンドルを返す。
+    /// Plugs an observable `MockListView` into `pane_idx`/`tab_index`, and returns a handle for
+    /// peeking at the value handed out by `set_search_highlight`.
     fn attach_highlight_mock(
         state: &mut WindowState,
         pane_idx: usize,
@@ -921,7 +955,7 @@ mod search_highlight_wiring_tests {
         (state, handle)
     }
 
-    /// 検索していない間はハイライトが配られない（前提の確認）。
+    /// No highlight is handed out while not searching (a check of the premise).
     #[test]
     fn no_highlight_before_searching() {
         let (state, handle) = state_with_names();
@@ -929,67 +963,70 @@ mod search_highlight_wiring_tests {
         assert!(current(&handle).is_none());
     }
 
-    /// 開始・追加入力・次項目・Backspace 相当・辞書読み込み完了(fallback) のいずれの後も
-    /// アクティブビューのハイライトが現在の照合器と一致し、`end_search` で外れること。
+    /// After any of the start, additional input, next item, Backspace equivalent, and dictionary
+    /// loading completion (fallback), the active view's highlight matches the current matcher, and
+    /// it is removed by `end_search`.
     #[test]
     fn highlight_follows_every_entry() {
         let (mut state, handle) = state_with_names();
         let window = HWND::default();
 
-        // 入口 1: 検索開始（`start_search` 経由）。
+        // Entry point 1: the start of a search (via `start_search`).
         SearchController::start_search(&mut state, window, 'a');
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert!(state.ui.search_state.is_searching);
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("開始後はハイライトが付く"),
+                &current(&handle).expect("the highlight is attached after the start"),
                 state.ui.search_state.matcher()
             ),
-            "開始直後、ハイライトの照合器が現在の照合器と一致しない"
+            "right after the start, the highlight's matcher does not match the current matcher"
         );
 
-        // 入口 2: 追加入力（`handle_search_input`）。
+        // Entry point 2: additional input (`handle_search_input`).
         KeyboardHandler::handle_search_input(&mut state, window, 'l');
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("追加入力後もハイライトが付く"),
+                &current(&handle).expect("the highlight is also attached after additional input"),
                 state.ui.search_state.matcher()
             ),
-            "追加入力後、ハイライトの照合器が追随していない"
+            "after additional input, the highlight's matcher has not followed"
         );
 
-        // 入口 3: 次項目サーチ。
+        // Entry point 3: the next-item search.
         KeyboardHandler::perform_search_and_jump(&mut state, true);
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("次項目サーチ後もハイライトが付く"),
+                &current(&handle)
+                    .expect("the highlight is also attached after the next-item search"),
                 state.ui.search_state.matcher()
             ),
-            "次項目サーチ後、ハイライトの照合器が追随していない"
+            "after the next-item search, the highlight's matcher has not followed"
         );
 
-        // 入口 4: Backspace 相当（`pop_char` + `perform_search_and_jump`）。
+        // Entry point 4: the Backspace equivalent (`pop_char` + `perform_search_and_jump`).
         let dict = state.ui.migemo.dictionary();
         state.ui.search_state.pop_char(dict);
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("Backspace 相当のあともハイライトが付く"),
+                &current(&handle)
+                    .expect("the highlight is also attached after the Backspace equivalent"),
                 state.ui.search_state.matcher()
             ),
-            "Backspace 相当のあと、ハイライトの照合器が追随していない"
+            "after the Backspace equivalent, the highlight's matcher has not followed"
         );
 
-        // `end_search` でハイライトが外れる。
+        // The highlight is removed by `end_search`.
         SearchController::end_search(&mut state, window);
         assert!(
             current(&handle).is_none(),
-            "end_search 後もハイライトが残っている"
+            "the highlight remains even after end_search"
         );
     }
 
-    /// `on_migemo_dictionary_loaded` の fallback 分岐（走査をやり直さない唯一の経路）でも
-    /// ハイライトが追随すること。
+    /// The highlight also follows in the fallback branch of `on_migemo_dictionary_loaded` (the
+    /// only route that does not redo the scan).
     #[test]
     fn highlight_follows_the_migemo_fallback_branch() {
         let mut state = create_test_state();
@@ -1002,11 +1039,15 @@ mod search_highlight_wiring_tests {
         for c in ['e', 's', 's', 'a', 'n'] {
             KeyboardHandler::handle_search_input(&mut state, window, c);
         }
-        // 読み込み中はどの候補にも当たらず `n` へ潰れているはず（前提）。
+        // During the loading it should hit no candidate and collapse to `n` (premise).
         assert_eq!(state.ui.search_state.query(), "n");
-        assert!(current(&handle).is_some(), "前提: 検索中はハイライトが付く");
+        assert!(
+            current(&handle).is_some(),
+            "premise: the highlight is attached during a search"
+        );
 
-        // 「けっさん」を引けない辞書が届く → fallback 分岐（当たらないので `reset_query_keeping_typed`）。
+        // A dictionary that cannot look up `けっさん` arrives -> the fallback branch (it does not
+        // hit, so `reset_query_keeping_typed`).
         state
             .ui
             .migemo
@@ -1015,18 +1056,18 @@ mod search_highlight_wiring_tests {
 
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("fallback 後もハイライトが付く"),
+                &current(&handle).expect("the highlight is also attached after the fallback"),
                 state.ui.search_state.matcher()
             ),
-            "migemo fallback 分岐のあと、ハイライトの照合器が追随していない"
+            "after the migemo fallback branch, the highlight's matcher has not followed"
         );
     }
 
-    /// アクティブペインのアクティブタブだけがハイライトを受け取る。
+    /// Only the active tab of the active pane receives the highlight.
     #[test]
     fn only_active_tab_gets_highlight() {
         let mut state = create_test_state();
-        // 2 つ目のタブを同じペインへ足す（非アクティブタブ）。
+        // Add a second tab to the same pane (an inactive tab).
         let second_tab = state.ui.pane_manager.panes[0].add_tab(
             crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\")),
         );
@@ -1042,7 +1083,7 @@ mod search_highlight_wiring_tests {
         )
         .expect("apply_items_to_pane should succeed");
 
-        // 2 つ目のペインも足す（非アクティブペイン）。
+        // Add a second pane too (an inactive pane).
         crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
         let other_pane_handle = attach_highlight_mock(&mut state, 1, 0);
 
@@ -1052,19 +1093,19 @@ mod search_highlight_wiring_tests {
 
         assert!(
             current(&active_handle).is_some(),
-            "アクティブペイン・アクティブタブはハイライトを受け取る"
+            "the active tab of the active pane receives the highlight"
         );
         assert!(
             current(&other_tab_handle).is_none(),
-            "同じペインの非アクティブタブはハイライトを受け取らない"
+            "an inactive tab of the same pane does not receive the highlight"
         );
         assert!(
             current(&other_pane_handle).is_none(),
-            "非アクティブペインはハイライトを受け取らない"
+            "an inactive pane does not receive the highlight"
         );
     }
 
-    /// 検索中のペイン 0 と、非アクティブなペイン 1 を持つ状態。
+    /// A state with pane 0 searching and an inactive pane 1.
     fn searching_with_second_pane() -> (WindowState, HighlightHandle) {
         let (mut state, handle) = state_with_names();
         crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
@@ -1073,13 +1114,14 @@ mod search_highlight_wiring_tests {
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert!(
             current(&handle).is_some(),
-            "前提: 検索元にハイライトが付いている"
+            "premise: the highlight is attached to the search origin"
         );
         (state, handle)
     }
 
-    /// マウスでのペイン切り替え（`url_changed` へ合流する）で検索が終わり、検索元の
-    /// ハイライトが外れる（#2296）。`url_changed` からの呼び出しが欠けると落ちる。
+    /// Switching panes with the mouse (which joins `url_changed`) ends the search, and the
+    /// highlight of the search origin is removed (#2296). Fails if the call from `url_changed` is
+    /// missing.
     #[test]
     fn search_ends_when_active_pane_switches() {
         let (mut state, handle) = searching_with_second_pane();
@@ -1087,12 +1129,15 @@ mod search_highlight_wiring_tests {
         crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
         assert!(
             !state.ui.search_state.is_searching,
-            "ペイン切り替えで検索が終わる"
+            "switching panes ends the search"
         );
-        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+        assert!(
+            current(&handle).is_none(),
+            "the highlight remains on the search origin"
+        );
     }
 
-    /// 同じペイン内のタブ切り替えでも検索が終わる（#2296）。
+    /// Switching tabs within the same pane also ends the search (#2296).
     #[test]
     fn search_ends_when_active_tab_switches() {
         let (mut state, handle) = state_with_names();
@@ -1104,39 +1149,44 @@ mod search_highlight_wiring_tests {
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert!(
             current(&handle).is_some(),
-            "前提: 検索元にハイライトが付いている"
+            "premise: the highlight is attached to the search origin"
         );
 
         state.ui.pane_manager.panes[0].set_active_tab_index(second_tab);
         crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
         assert!(
             !state.ui.search_state.is_searching,
-            "タブ切り替えで検索が終わる"
+            "switching tabs ends the search"
         );
-        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+        assert!(
+            current(&handle).is_none(),
+            "the highlight remains on the search origin"
+        );
     }
 
-    /// ビューが変わらない `url_changed`（同じビューの再列挙の完了など）では検索を続ける
-    /// （#2296）。判定を「呼ばれたら終える」にすると落ちる。
+    /// The search continues on a `url_changed` where the view does not change (such as the
+    /// completion of a re-enumeration of the same view) (#2296). Fails if the judgment is made
+    /// "end it when called".
     #[test]
     fn search_survives_url_changed_on_the_same_view() {
         let (mut state, handle) = searching_with_second_pane();
         crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
         assert!(
             state.ui.search_state.is_searching,
-            "同じビューでは検索を続ける"
+            "the search continues on the same view"
         );
         assert!(
             Arc::ptr_eq(
-                &current(&handle).expect("ハイライトは残る"),
+                &current(&handle).expect("the highlight remains"),
                 state.ui.search_state.matcher()
             ),
-            "ハイライトの照合器が現在の照合器と一致しない"
+            "the highlight's matcher does not match the current matcher"
         );
     }
 
-    /// 検索元が分からない（`start_search` を通らずに検索中になった）ときは、ビューが
-    /// 変わっても判定を見送る（#2296）。見送りを外すと `None` との比較で終わってしまい落ちる。
+    /// When the search origin is unknown (the search began without going through
+    /// `start_search`), the judgment is skipped even if the view changes (#2296). Fails if the
+    /// skip is removed, because the search would end through a comparison with `None`.
     #[test]
     fn search_without_origin_is_left_alone_on_url_changed() {
         let (mut state, _handle) = state_with_names();
@@ -1144,19 +1194,19 @@ mod search_highlight_wiring_tests {
         state.ui.search_state.is_searching = true;
         assert!(
             state.ui.search_state.origin_view.is_none(),
-            "前提: 検索元が不明"
+            "premise: the search origin is unknown"
         );
 
         state.ui.pane_manager.set_active_pane_index(1);
         crate::presentation::panels::PanelHost::url_changed(&mut state, HWND::default());
         assert!(
             state.ui.search_state.is_searching,
-            "検索元が不明なら切り替えでも検索を続ける"
+            "if the search origin is unknown, the search continues even on a switch"
         );
     }
 
-    /// 別ペインのホームビューがフォーカスを得た（`HVN_GOT_FOCUS`・`url_changed` を通らない）
-    /// ときも検索が終わる（#2296）。
+    /// The search also ends when the home view of another pane gains focus (`HVN_GOT_FOCUS`, which
+    /// does not go through `url_changed`) (#2296).
     #[test]
     fn search_ends_when_home_view_gains_focus_in_other_pane() {
         use crate::presentation::components::home_view::HVN_GOT_FOCUS;
@@ -1177,17 +1227,20 @@ mod search_highlight_wiring_tests {
                 HVN_GOT_FOCUS,
             )
         };
-        assert!(handled.is_some(), "前提: HVN_GOT_FOCUS が処理された");
+        assert!(handled.is_some(), "premise: HVN_GOT_FOCUS was handled");
         assert_eq!(state.ui.pane_manager.active_pane_index(), 1);
         assert!(
             !state.ui.search_state.is_searching,
-            "ホームへの移動で検索が終わる"
+            "moving to the home view ends the search"
         );
-        assert!(current(&handle).is_none(), "検索元にハイライトが残っている");
+        assert!(
+            current(&handle).is_none(),
+            "the highlight remains on the search origin"
+        );
     }
 
-    /// マークサーチのトグル（`Shift+Space`、#2293 M2）でアクティブビューへ `marked_only=true`
-    /// が配られ、`end_search` で `false`（かつ照合器も `None`）へ戻ること。
+    /// The toggle of the mark search (`Shift+Space`, #2293 M2) hands `marked_only=true` to
+    /// the active view, and `end_search` returns it to `false` (and the matcher to `None` too).
     #[test]
     fn marked_only_toggle_is_wired_to_highlight() {
         let mut state = create_test_state();
@@ -1211,15 +1264,15 @@ mod search_highlight_wiring_tests {
         KeyboardHandler::perform_search_and_jump(&mut state, false);
         assert!(
             !*marked_only_handle.lock().unwrap(),
-            "前提: トグル前は marked_only=false"
+            "premise: marked_only=false before the toggle"
         );
 
-        // 該当行を 1 つマークしてからトグル（マークが無いと切り替わらない、M1）。
+        // Mark one hit row and then toggle (it does not switch without a mark, M1).
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("there is a list")
             .toggle_selection(0);
         KeyboardHandler::handle_search(
             &mut state,
@@ -1234,32 +1287,34 @@ mod search_highlight_wiring_tests {
         );
         assert!(
             state.ui.search_state.marked_only(),
-            "前提: トグルでマークサーチ ON になっている"
+            "premise: the toggle turned the mark search ON"
         );
         assert!(
             *marked_only_handle.lock().unwrap(),
-            "トグル後、アクティブビューへ marked_only=true が配られていない"
+            "after the toggle, marked_only=true has not been handed to the active view"
         );
 
         SearchController::end_search(&mut state, window);
         assert!(
             !*marked_only_handle.lock().unwrap(),
-            "end_search 後、marked_only が false へ戻っていない"
+            "after end_search, marked_only has not returned to false"
         );
         assert!(
             matcher_handle.lock().unwrap().is_none(),
-            "end_search 後は照合器も None へ戻る"
+            "after end_search, the matcher also returns to None"
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! インクリメンタルサーチのジャンプが、`ensure_visible` のプログラム的スクロールで初めて
-    //! 可視になった行のロール解決（アイコン／サムネイル）を投入すること（#1116）。
+    //! That a jump of the incremental search posts the role resolution (icons / thumbnails) of the
+    //! rows that became visible for the first time through the programmatic scroll of
+    //! `ensure_visible` (#1116).
     //!
-    //! ビューは `ensure_visible` を親へ通知しない（`ILVN_VIEWPORT_CHANGED` はユーザーのスクロールと
-    //! リサイズだけ）。投入しないとユーザーが手でスクロールするまで仮アイコンが残る。
+    //! The view does not notify the parent of `ensure_visible` (`ILVN_VIEWPORT_CHANGED` is only
+    //! for the user's scrolling and resizing). Without posting it, the placeholder icons remain
+    //! until the user scrolls by hand.
     use super::*;
     use crate::domain::FileItem;
     use crate::domain::file_system::FileType;
@@ -1268,9 +1323,9 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    /// 名前順に並べても入力順が保たれる一覧（`f000.txt`..）＋末尾に `zebra.txt`。
-    /// 一致行を末尾に置くことで、バッファ（`DEFAULT_VIEWPORT_BUFFER` = 10 件）では届かない
-    /// 距離のジャンプになる。
+    /// A list whose input order is kept even when sorted by name (`f000.txt`..), plus `zebra.txt`
+    /// at the end. Placing the matching row at the end makes the jump a distance that the buffer
+    /// (`DEFAULT_VIEWPORT_BUFFER` = 10 items) does not reach.
     fn far_match_items(count: usize) -> Vec<FileItem> {
         let mut items: Vec<FileItem> = (0..count)
             .map(|i| {
@@ -1296,13 +1351,14 @@ mod tests {
         items
     }
 
-    /// 先頭 10 行だけが見える 101 件の一覧を用意する。末尾 `zebra.txt` の表示 index は 100。
+    /// Prepares a list of 101 items where only the first 10 rows are visible. The display index of
+    /// the last `zebra.txt` is 100.
     fn state_with_far_match() -> WindowState {
         let mut state = create_test_state();
         seed_list_with_viewport(&mut state, far_match_items(100), 10);
         assert!(
             !icon_role_submitted(&state, 100),
-            "前提: 窓の外（表示 index 100）は列挙完了時の seed では未投入"
+            "premise: outside the window (display index 100) is not posted by the seed at enumeration completion"
         );
         state
     }
@@ -1317,11 +1373,11 @@ mod tests {
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(100),
-            "前提: 末尾の一致行へ飛んでいる"
+            "premise: it jumped to the matching row at the end"
         );
         assert!(
             icon_role_submitted(&state, 100),
-            "ジャンプのスクロールで初めて可視になった行にもロール解決が投入される（#1116）"
+            "role resolution is also posted for a row that became visible for the first time by the jump's scroll (#1116)"
         );
     }
 
@@ -1330,27 +1386,30 @@ mod tests {
         let mut state = state_with_far_match();
         state.ui.search_state.set_query("zebra", None);
 
-        // 逆方向は末尾から探すので、先頭にいる状態でも末尾の一致行へ飛ぶ。
+        // The backward direction searches from the end, so even from the top it jumps to the
+        // matching row at the end.
         KeyboardHandler::perform_search_and_jump_backward(&mut state, false);
 
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(100),
-            "前提: 末尾の一致行へ飛んでいる"
+            "premise: it jumped to the matching row at the end"
         );
         assert!(
             icon_role_submitted(&state, 100),
-            "逆方向サーチのジャンプでも投入される（#1116）"
+            "it is also posted for the jump of the backward search (#1116)"
         );
     }
 }
 
 #[cfg(test)]
 mod isearch_action_tests {
-    //! `isearch_action`（#1380）: chord × 実効起動修飾 × 検索中かどうか → 振る舞い。
+    //! `isearch_action` (#1380): chord x effective start modifier x whether a search is in
+    //! progress -> behavior.
     //!
-    //! グローバル [`binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れるため、
-    //! [`IncrementalSearchKeys`] を直接組み立てて渡す。
+    //! The global [`binding::isearch_keys`] is a single value per process, and swapping it from a
+    //! test would leak into other tests running in parallel, so [`IncrementalSearchKeys`] is
+    //! built directly and passed in.
 
     use super::*;
     use crate::presentation::keyboard::constants::KEY_K;
@@ -1368,7 +1427,8 @@ mod isearch_action_tests {
         binding::Modifiers { ctrl, shift, alt }
     }
 
-    /// 既定設定（#2585 から forward=Shift / backward=Ctrl+Shift）と `forward = "Ctrl"` 明示での振る舞い。
+    /// The behavior with the default setting (forward=Shift / backward=Ctrl+Shift since #2585) and
+    /// with an explicit `forward = "Ctrl"`.
     #[test]
     fn isearch_action_follows_keys() {
         let default_keys = IncrementalSearchKeys::default();
@@ -1376,35 +1436,35 @@ mod isearch_action_tests {
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), default_keys, false, true),
             IsearchAction::Forward,
-            "既定の Shift+K は正方向起動"
+            "the default Shift+K starts the forward search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, false, false), default_keys, false, true),
             IsearchAction::None,
-            "既定の Ctrl+K はもう起動キーでない（束縛へ渡す）"
+            "the default Ctrl+K is no longer a start key (it is handed to the binding)"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, true, false), default_keys, false, true),
             IsearchAction::Backward,
-            "既定の Ctrl+Shift+K は逆方向起動"
+            "the default Ctrl+Shift+K starts the backward search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, false, true), default_keys, true, true),
             IsearchAction::None,
-            "Ctrl+Alt+K はどちらの起動キーとも一致せず、検索中でも追加しない"
+            "Ctrl+Alt+K matches neither start key, and is not appended even during a search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, false, false), default_keys, true, true),
             IsearchAction::Append,
-            "検索中の修飾なし K は照合語へ追加"
+            "K without modifiers during a search is appended to the matching word"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), default_keys, true, true),
             IsearchAction::Forward,
-            "既定の検索中の Shift+K は起動キーそのもの（同じ文字なら次の候補、違えばやり直し）"
+            "the default Shift+K during a search is the start key itself (the next candidate if the same character, a restart if different)"
         );
 
-        // `forward = "Ctrl"` を明示した利用者（#2585 より前の既定）。
+        // A user who explicitly specified `forward = "Ctrl"` (the default before #2585).
         let ctrl_keys = IncrementalSearchKeys {
             forward: Some(modifiers(true, false, false)),
             backward: Some(modifiers(true, true, false)),
@@ -1412,20 +1472,20 @@ mod isearch_action_tests {
         assert_eq!(
             isearch_action(chord(KEY_K, true, false, false), ctrl_keys, false, true),
             IsearchAction::Forward,
-            "Ctrl 設定では Ctrl+K が正方向起動"
+            "with the Ctrl setting, Ctrl+K starts the forward search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), ctrl_keys, true, true),
             IsearchAction::Append,
-            "Ctrl 設定の検索中の Shift+K は追加（Shift だけなら Ctrl/Alt を伴わない）"
+            "with the Ctrl setting, Shift+K during a search is appended (Shift alone does not involve Ctrl/Alt)"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, false, false), default_keys, false, true),
             IsearchAction::None,
-            "非検索中の修飾なし K は対象外"
+            "K without modifiers when not searching is not a target"
         );
 
-        // Alt 設定（forward=Alt, backward=Alt+Shift）。
+        // The Alt setting (forward=Alt, backward=Alt+Shift).
         let alt_keys = IncrementalSearchKeys {
             forward: Some(modifiers(false, false, true)),
             backward: Some(modifiers(false, true, true)),
@@ -1433,20 +1493,20 @@ mod isearch_action_tests {
         assert_eq!(
             isearch_action(chord(KEY_K, false, false, true), alt_keys, false, true),
             IsearchAction::Forward,
-            "Alt 設定では Alt+K が正方向起動"
+            "with the Alt setting, Alt+K starts the forward search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, false, false), alt_keys, false, true),
             IsearchAction::None,
-            "Alt 設定では Ctrl+K はもう起動キーでない"
+            "with the Alt setting, Ctrl+K is no longer a start key"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, true, false, false), alt_keys, true, true),
             IsearchAction::None,
-            "Alt 設定の検索中でも Ctrl+K は追加しない（Ctrl を伴うため）"
+            "with the Alt setting, Ctrl+K is not appended even during a search (because it involves Ctrl)"
         );
 
-        // Shift 設定（forward=Shift, backward=割り当てなし）。
+        // The Shift setting (forward=Shift, backward=no binding).
         let shift_keys = IncrementalSearchKeys {
             forward: Some(modifiers(false, true, false)),
             backward: None,
@@ -1454,19 +1514,19 @@ mod isearch_action_tests {
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), shift_keys, false, true),
             IsearchAction::Forward,
-            "Shift 設定では Shift+K が正方向起動"
+            "with the Shift setting, Shift+K starts the forward search"
         );
         assert_eq!(
             isearch_action(chord(KEY_K, false, true, false), shift_keys, true, true),
             IsearchAction::Forward,
-            "検索中でも起動キーそのものは常に起動として扱う（Append にならない）"
+            "even during a search, the start key itself is always treated as a start (it does not become Append)"
         );
     }
 }
 
 #[cfg(test)]
 mod search_ops_action_tests {
-    //! 検索専用操作（#2293）の chord → [`IsearchAction`] 判定。
+    //! The chord -> [`IsearchAction`] judgment of the search-only operations (#2293).
 
     use super::*;
 
@@ -1481,9 +1541,9 @@ mod search_ops_action_tests {
 
     #[test]
     fn isearch_action_in_search_ops_table() {
-        // 既定は #2585 から正方向 `Shift`。`Shift+Space`（マークサーチ）が起動キーと衝突しないのは
-        // `Space` が英字でなく、この表が英字の判定より先に引かれるから——下の `Shift+Space` の行が
-        // その固定になる。
+        // The default is forward `Shift` since #2585. `Shift+Space` (the mark search) does
+        // not collide with a start key because `Space` is not a letter and this table is looked up
+        // before the letter judgment — the `Shift+Space` row below pins that down.
         let keys = IncrementalSearchKeys::default();
         let cases: &[(u16, bool, bool, bool, IsearchAction, &str)] = &[
             (
@@ -1492,7 +1552,7 @@ mod search_ops_action_tests {
                 false,
                 false,
                 IsearchAction::MarkAll,
-                "Ctrl+Space は全マーク",
+                "Ctrl+Space is mark all",
             ),
             (
                 VK_SPACE.0,
@@ -1500,7 +1560,7 @@ mod search_ops_action_tests {
                 true,
                 false,
                 IsearchAction::ToggleMarkedOnly,
-                "Shift+Space はマークサーチのトグル",
+                "Shift+Space is the toggle of the mark search",
             ),
             (
                 VK_TAB.0,
@@ -1508,7 +1568,7 @@ mod search_ops_action_tests {
                 false,
                 false,
                 IsearchAction::ToggleMatchMode,
-                "Tab は一致方式のトグル",
+                "Tab is the toggle of the match mode",
             ),
             (
                 VK_UP.0,
@@ -1516,7 +1576,7 @@ mod search_ops_action_tests {
                 false,
                 false,
                 IsearchAction::PrevHit,
-                "↑ は前の該当",
+                "↑ is the previous hit",
             ),
             (
                 VK_DOWN.0,
@@ -1524,21 +1584,22 @@ mod search_ops_action_tests {
                 false,
                 false,
                 IsearchAction::NextHit,
-                "↓ は次の該当",
+                "↓ is the next hit",
             ),
-            // --- 対照: 修飾が完全一致しないものは None ---
+            // --- Controls: those whose modifiers do not match exactly are None ---
             //
-            // ここでの `None` は「検索終了処理へ落ちる」ことを意味しない。修飾付きの ↑/↓ は
-            // `forwards_during_search` が偽になるため一覧/ツリーの既定へ素通しされ、そもそも
-            // ここ（`isearch_action`）へ届かない。この表は「届いた場合でも検索専用操作には
-            // ならない」ことだけを見る。
+            // The `None` here does not mean "falls to the search end processing". ↑/↓ with
+            // modifiers pass through to the list/tree default because `forwards_during_search`
+            // is false, and never reach here (`isearch_action`) in the first place. This table
+            // checks only that "even if they did arrive, they would not become a search-only
+            // operation".
             (
                 VK_DOWN.0,
                 true,
                 false,
                 false,
                 IsearchAction::None,
-                "Ctrl+↓ は検索専用操作に一致しない",
+                "Ctrl+↓ does not match a search-only operation",
             ),
             (
                 VK_DOWN.0,
@@ -1546,7 +1607,7 @@ mod search_ops_action_tests {
                 true,
                 false,
                 IsearchAction::None,
-                "Shift+↓ は検索専用操作に一致しない",
+                "Shift+↓ does not match a search-only operation",
             ),
             (
                 VK_TAB.0,
@@ -1554,7 +1615,7 @@ mod search_ops_action_tests {
                 true,
                 false,
                 IsearchAction::None,
-                "Shift+Tab は対象外",
+                "Shift+Tab is not a target",
             ),
             (
                 VK_SPACE.0,
@@ -1562,7 +1623,7 @@ mod search_ops_action_tests {
                 true,
                 false,
                 IsearchAction::None,
-                "Ctrl+Shift+Space は対象外",
+                "Ctrl+Shift+Space is not a target",
             ),
         ];
 
@@ -1574,23 +1635,24 @@ mod search_ops_action_tests {
             );
         }
 
-        // 対照: 検索中でない・一覧/ツリーにフォーカスが無ければどちらも None。
+        // Control: both are None if no search is in progress or the list/tree does not have focus.
         assert_eq!(
             isearch_action(chord(VK_SPACE.0, true, false, false), keys, false, true),
             IsearchAction::None,
-            "検索中でなければ対象外"
+            "not a target unless a search is in progress"
         );
         assert_eq!(
             isearch_action(chord(VK_SPACE.0, true, false, false), keys, true, false),
             IsearchAction::None,
-            "一覧/ツリーにフォーカスが無ければ対象外"
+            "not a target if the list/tree does not have focus"
         );
     }
 }
 
 #[cfg(test)]
 mod search_ops_tests {
-    //! 検索中だけ効く操作（#2293）の end-to-end。`KeyboardHandler::handle_search` を通す。
+    //! End-to-end of the operations that work only during a search (#2293). Goes through
+    //! `KeyboardHandler::handle_search`.
 
     use super::*;
     use crate::application::incremental_matcher::IncrementalMatchMode;
@@ -1624,7 +1686,7 @@ mod search_ops_tests {
         )
     }
 
-    /// 一覧にフォーカスがある想定で 1 打を通す。
+    /// Passes one keystroke on the assumption that the list has focus.
     fn press(state: &mut WindowState, key: u16, ctrl: bool, shift: bool) -> Option<LRESULT> {
         KeyboardHandler::handle_search(
             state,
@@ -1653,8 +1715,8 @@ mod search_ops_tests {
             10,
         );
 
-        // 既存の次項目/前項目サーチと同じ `last_match_index` 基準で動くことを見る。
-        // 現在位置は a1.txt（idx0）にいる想定。
+        // Check that it works on the same `last_match_index` basis as the existing next-item /
+        // previous-item search. The current position is assumed to be a1.txt (idx0).
         state.ui.search_state.is_searching = true;
         state.ui.search_state.set_query("a", None);
         state.ui.search_state.last_match_index = Some(0);
@@ -1663,15 +1725,15 @@ mod search_ops_tests {
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(2),
-            "b.txt を飛ばして a2.txt へ"
+            "skips b.txt and goes to a2.txt"
         );
-        assert!(state.ui.search_state.is_searching, "検索は継続する");
+        assert!(state.ui.search_state.is_searching, "the search continues");
 
         press(&mut state, VK_UP.0, false, false);
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(0),
-            "前の該当（a1.txt）へ戻る"
+            "goes back to the previous hit (a1.txt)"
         );
         assert!(state.ui.search_state.is_searching);
     }
@@ -1682,10 +1744,10 @@ mod search_ops_tests {
         seed_list_with_viewport(
             &mut state,
             vec![
-                parent_dir(),        // ".." -- 該当しても保護されマークされない
-                item("apple.txt"),   // 該当
-                item("banana"),      // 非該当（先にマーク済み）
-                item("avocado.txt"), // 該当
+                parent_dir(),        // ".." -- protected and not marked even if it is a hit
+                item("apple.txt"),   // hit
+                item("banana"),      // not a hit (already marked beforehand)
+                item("avocado.txt"), // hit
             ],
             10,
         );
@@ -1694,7 +1756,7 @@ mod search_ops_tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("there is a list")
             .toggle_selection(2);
 
         state.ui.search_state.is_searching = true;
@@ -1710,23 +1772,24 @@ mod search_ops_tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある");
+            .expect("there is a list");
         assert!(
             !lv.is_selected(0),
-            "`..` は該当しても保護されマークされない"
+            "`..` is protected and not marked even if it is a hit"
         );
-        assert!(lv.is_selected(1), "apple.txt は該当してマークされる");
+        assert!(lv.is_selected(1), "apple.txt is a hit and is marked");
         assert!(
             lv.is_selected(2),
-            "既存マークの banana は加算後も保持される"
+            "banana, which was already marked, is kept after the addition"
         );
-        assert!(lv.is_selected(3), "avocado.txt は該当してマークされる");
+        assert!(lv.is_selected(3), "avocado.txt is a hit and is marked");
     }
 
-    /// 同名の行が 2 つある一覧（`search://` が複数フォルダーを平坦化した状況を模す）で、
-    /// マークサーチ中（Shift+Space）に片方だけマークして `Ctrl+Space` を押すと、未マークの
-    /// 方はマークされない。名前で照合すると両方ともマークされてしまう
-    /// （`ListViewOperation::mark_indices` regression、#2293 セルフレビュー medium）。
+    /// In a list with two rows of the same name (simulating a situation where `search://`
+    /// flattened multiple folders), if only one is marked during the mark search
+    /// (Shift+Space) and `Ctrl+Space` is pressed, the unmarked one is not marked. If checked by
+    /// name, both would be marked (the `ListViewOperation::mark_indices` regression, #2293
+    /// self-review medium).
     #[test]
     fn mark_all_in_marked_only_does_not_touch_same_named_unhit_rows() {
         let mut state = create_test_state();
@@ -1753,20 +1816,21 @@ mod search_ops_tests {
             10,
         );
 
-        // idx0（C:\a\x.txt）だけマークする。
+        // Mark only idx0 (C:\a\x.txt).
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("there is a list")
             .toggle_selection(0);
 
-        // Shift+X で検索開始 → Shift+Space でマークサーチ ON → Ctrl+Space で全マーク。
+        // Start the search with Shift+X -> turn the mark search ON with Shift+Space -> mark
+        // all with Ctrl+Space.
         press(&mut state, b'X' as u16, false, true);
         press(&mut state, VK_SPACE.0, false, true);
         assert!(
             state.ui.search_state.marked_only(),
-            "前提: マークサーチ ON になっている"
+            "premise: the mark search is ON"
         );
         press(&mut state, VK_SPACE.0, true, false);
 
@@ -1774,12 +1838,12 @@ mod search_ops_tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある");
-        assert!(lv.is_selected(0), "既にマーク済みの idx0 は保持される");
+            .expect("there is a list");
+        assert!(lv.is_selected(0), "idx0, which was already marked, is kept");
         assert!(
             !lv.is_selected(1),
-            "同名でも未マークの idx1 はマークサーチ中の該当条件を満たさずマークされない\
-             （名前で照合すると誤ってマークされる）"
+            "even with the same name, the unmarked idx1 does not satisfy the hit condition of the \
+             mark search and is not marked (if checked by name, it would be marked by mistake)"
         );
     }
 
@@ -1796,17 +1860,18 @@ mod search_ops_tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある");
+            .expect("there is a list");
         assert!(!lv.is_selected(0));
         assert!(!lv.is_selected(1));
-        assert!(state.ui.search_state.is_searching, "検索は継続する");
+        assert!(state.ui.search_state.is_searching, "the search continues");
     }
 
     #[test]
     fn tab_toggles_match_mode_only_for_this_search() {
         let mut state = create_test_state();
-        // `zulu.txt` は "p" を含まない（一覧に入ると先頭行が自動選択されるため、選択済みの
-        // 行がトグル後の判定へ紛れ込まないよう避ける、#1405）。
+        // `zulu.txt` does not contain "p" (when entering a list the first row is selected
+        // automatically, so this avoids a selected row sneaking into the judgment after the
+        // toggle, #1405).
         seed_list_with_viewport(&mut state, vec![item("zulu.txt"), item("report.txt")], 10);
         state
             .ui
@@ -1816,7 +1881,7 @@ mod search_ops_tests {
         press(&mut state, b'P' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index, None,
-            "前提: Prefix では p 始まりが無い"
+            "premise: with Prefix there is nothing starting with p"
         );
 
         press(&mut state, VK_TAB.0, false, false);
@@ -1827,14 +1892,14 @@ mod search_ops_tests {
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(1),
-            "Substring で report.txt（p を含む）が該当し、そこへ移動する"
+            "with Substring, report.txt (which contains p) is a hit and it moves there"
         );
 
         SearchController::end_search(&mut state, HWND::default());
         assert_eq!(
             state.ui.search_state.match_mode(),
             IncrementalMatchMode::Prefix,
-            "end_search 後は設定（Prefix）へ戻る"
+            "after end_search it returns to the setting (Prefix)"
         );
     }
 
@@ -1848,72 +1913,72 @@ mod search_ops_tests {
         );
         state.ui.search_state.set_query("a", None);
 
-        // 該当は idx0, idx2。後ろだけマークする。
+        // The hits are idx0 and idx2. Mark only the later one.
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("there is a list")
             .toggle_selection(2);
         state.ui.search_state.set_marked_only(true);
 
         assert_eq!(
             SearchController::find_matching_item_from(&state, None),
             Some(2),
-            "未マークの idx0 を飛ばす"
+            "skips the unmarked idx0"
         );
         assert_eq!(
             SearchController::find_matching_item_before(&state, None),
             Some(2),
-            "逆方向も同様"
+            "the backward direction is the same"
         );
 
         let lv = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある");
+            .expect("there is a list");
         assert!(
             !SearchController::is_hit(&state, lv.as_ref(), 0),
-            "該当するが未マークなので is_hit は false（検索開始時の現在項目チェックと共通）"
+            "it matches but is unmarked, so is_hit is false (shared with the current-item check at the start of a search)"
         );
         assert!(SearchController::is_hit(&state, lv.as_ref(), 2));
     }
 
-    /// 検索中に別の文字で始め直しても（`start_search` が再度呼ばれても）一時切り替えは保つ
-    /// （#2293 セルフレビュー low）。`start_search` が `reset_session_overrides` を呼ばない
-    /// ことの意図を裏付ける——検索モードが続く限り、一致方式の一時切り替えは `end_search` まで
-    /// 保たれる。
+    /// Even if a search is restarted with another letter (even if `start_search` is called
+    /// again), the temporary switch is kept (#2293 self-review low). This backs up the intent that
+    /// `start_search` does not call `reset_session_overrides` — as long as the search mode
+    /// continues, the temporary switch of the match mode is kept until `end_search`.
     #[test]
     fn toggles_survive_restarting_with_another_letter() {
         let mut state = create_test_state();
         seed_list_with_viewport(&mut state, vec![item("alpha.txt"), item("bravo.txt")], 10);
 
-        press(&mut state, b'A' as u16, false, true); // Shift+A: 検索開始
+        press(&mut state, b'A' as u16, false, true); // Shift+A: start the search
         assert!(state.ui.search_state.is_searching);
 
-        press(&mut state, VK_TAB.0, false, false); // Tab: 一致方式を Substring へ
+        press(&mut state, VK_TAB.0, false, false); // Tab: the match mode to Substring
         assert_eq!(
             state.ui.search_state.match_mode(),
             IncrementalMatchMode::Substring,
-            "前提: トグルで Substring になっている"
+            "premise: the toggle made it Substring"
         );
 
-        // Shift+B: クエリが "b" で終わっていないので `start_search` が再度呼ばれ、別文字で
-        // 検索を始め直す。
+        // Shift+B: the query does not end with "b", so `start_search` is called again and the
+        // search is restarted with another letter.
         press(&mut state, b'B' as u16, false, true);
-        assert!(state.ui.search_state.is_searching, "検索は継続している");
+        assert!(state.ui.search_state.is_searching, "the search continues");
         assert_eq!(
             state.ui.search_state.match_mode(),
             IncrementalMatchMode::Substring,
-            "別文字で始め直しても一時切り替えは保たれる"
+            "even when restarted with another letter, the temporary switch is kept"
         );
 
         SearchController::end_search(&mut state, HWND::default());
         assert_eq!(
             state.ui.search_state.match_mode(),
             IncrementalMatchMode::Prefix,
-            "end_search で config の既定へ戻る"
+            "after end_search it returns to the default of config"
         );
     }
 
@@ -1928,9 +1993,9 @@ mod search_ops_tests {
 
         assert!(
             !state.ui.search_state.marked_only(),
-            "マークが 1 つも無いので切り替わらない"
+            "there is not a single mark, so it does not switch"
         );
-        assert!(state.ui.search_state.is_searching, "検索は継続する");
+        assert!(state.ui.search_state.is_searching, "the search continues");
     }
 
     #[test]
@@ -1939,19 +2004,19 @@ mod search_ops_tests {
         seed_list_with_viewport(
             &mut state,
             vec![
-                item("kite.txt"),      // idx0: "k" を含み Prefix/Substring どちらでも該当
-                item("other.txt"),     // idx1: どちらのクエリにも非該当
-                item("important.txt"), // idx2: "p" を含むが先頭ではない（Substring だけ該当）
+                item("kite.txt"),      // idx0: contains "k"; a hit with both Prefix and Substring
+                item("other.txt"),     // idx1: not a hit for either query
+                item("important.txt"), // idx2: contains "p" but not at the start (hit only with Substring)
             ],
             10,
         );
 
-        // ケース A: トグル後もカーソル行が該当し続けるなら動かさない。
+        // Case A: if the cursor row keeps being a hit after the toggle, do not move it.
         press(&mut state, b'K' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(0),
-            "前提: Shift+K で kite.txt に当たる"
+            "premise: Shift+K hits kite.txt"
         );
 
         press(&mut state, VK_TAB.0, false, false);
@@ -1962,23 +2027,24 @@ mod search_ops_tests {
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(0),
-            "kite.txt は Substring でも該当し続けるので動かさない"
+            "kite.txt keeps being a hit with Substring too, so it is not moved"
         );
 
         SearchController::end_search(&mut state, HWND::default());
 
-        // ケース B: トグル後に該当しなくなれば、カーソルの次から順方向に探して移動する。
+        // Case B: if it stops being a hit after the toggle, search forward from after the cursor
+        // and move.
         press(&mut state, b'P' as u16, false, true);
         assert_eq!(
             state.ui.search_state.last_match_index, None,
-            "前提: Prefix では p 始まりが無い"
+            "premise: with Prefix there is nothing starting with p"
         );
 
         press(&mut state, VK_TAB.0, false, false);
         assert_eq!(
             state.ui.search_state.last_match_index,
             Some(2),
-            "Substring で important.txt（p を含む）が該当し、そこへ移動する"
+            "with Substring, important.txt (which contains p) is a hit and it moves there"
         );
     }
 }

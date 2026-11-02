@@ -18,7 +18,8 @@ impl GlobalKeyHandler {
     }
 }
 
-/// 打鍵の送り先が一覧（各ペインのアクティブタブ）かツリーなら、その束縛表の scope（#1351）。
+/// If the keystroke is addressed to the list (the active tab of each pane) or the tree, the scope
+/// of its binding table (#1351).
 fn view_scope_of(
     state: &WindowState,
     hwnd: windows::Win32::Foundation::HWND,
@@ -51,23 +52,27 @@ impl KeyHandler for GlobalKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // かつてはこの手前に `Shift+Q`（クラウド管理）の直書きがあった。#2585 で `Shift`+英字を
-        // インクリメンタルサーチの正方向へ明け渡したので撤去した（コマンドはネットワークメニューと
-        // コマンドパレットに残り、`[keybindings]` で割り当て直せる）。
+        // There used to be a hard-coded `Shift+Q` (Cloud Management) in front of this. #2585 handed
+        // `Shift`+letter over to the forward direction of the incremental search, so it was removed
+        // (the command remains in the Network menu and the command palette, and can be
+        // re-assigned in `[keybindings]`).
 
-        // 束縛テーブルのうち「テキスト入力中でも効かせる」コマンド（#906 のショートカット一覧）。
-        // chord は固定で持たず表から引くので、#41 で再割当しても追随する。ここで拾うのは、
-        // フォーカス判定より手前でないとアドレスバーや Omnibar の各モードで専用ハンドラーに
-        // 消費され、束縛テーブルまで届かないため。
+        // Of the binding table, the commands that "take effect even while text is being typed"
+        // (the shortcut list of #906). The chord is not held fixed but looked up from the table,
+        // so it follows a rebinding made in #41. They are taken here because, unless this
+        // comes before the focus check, they are consumed by the dedicated handlers of the address
+        // bar and of each Omnibar mode and never reach the binding table.
         let chord = binding::Chord {
             key: vkey,
             ctrl: ctrl_pressed,
             shift: provider.get_key_state(0x10) < 0,
             alt: provider.get_key_state(VK_MENU.0 as i32) < 0,
         };
-        // 一覧 / ツリーからの打鍵はそのビューの scope で引き、二段ストロークのプレフィックスには
-        // 譲る（#1351。譲らないと `Shift+F1 K` の 1 打目が修飾フォールバックで F1 のヘルプになる）。
-        // 入力欄に居るときは、戻る先のペインの割当で引く（文脈別の節で分割された束縛）。
+        // A keystroke from the list / tree is looked up by the scope of that view, and yields to
+        // the prefix of a two-stroke sequence (#1351. Without that, the first stroke of
+        // `Shift+F1 K` would become the help of F1 through the modifier fallback). While in an
+        // input field, it is looked up by the binding of the pane to return to (the bindings
+        // split by the context-specific sections).
         let command = match view_scope_of(state, message.hwnd) {
             Some(scope) => binding::focus_independent_command_in_view(chord, scope),
             None => binding::focus_independent_command_for(
@@ -80,17 +85,18 @@ impl KeyHandler for GlobalKeyHandler {
             return true;
         }
 
-        // Tab キーの処理
+        // Handling of the Tab key
         if vkey == VK_TAB.0 {
             send_key_event_via(provider, self.main_hwnd, vkey);
             return true;
         }
 
-        // 1, 2, 3 キーによるビュー操作 (リストビューフォーカス時のみ)
+        // View operations with the 1, 2, 3 keys (only while the list view has focus)
         //
-        // `4`（アドレスバーへフォーカス）は #1526 で既定割当を手放したのでここからも外した。
-        // 束縛テーブル由来の横取り（`intercept_in_view`）と違いこの条件はハードコードなので、
-        // 残すと未束縛の `4` をグローバル段が飲み込み続け、無反応キーになる。
+        // `4` (focus the address bar) was also removed from here, because #1526 gave up its
+        // default binding. Unlike the interception derived from the binding table
+        // (`intercept_in_view`), this condition is hard-coded, so if it stayed, the global tier
+        // would keep swallowing the unbound `4` and it would become a key with no response.
         if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
             let mut active_list_views = Vec::new();
             for pane in &state.ui.pane_manager.panes {
@@ -104,7 +110,7 @@ impl KeyHandler for GlobalKeyHandler {
             }
         }
 
-        // タブ操作ショートカット (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
+        // Tab operation shortcuts (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
         if ctrl_pressed
             && (vkey == VK_INSERT.0 || vkey == VK_F4.0 || vkey == VK_PRIOR.0 || vkey == VK_NEXT.0)
         {
@@ -130,7 +136,8 @@ mod tests {
     use crate::tests::mocks::MockListView;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
 
-    /// メッセージの送信元。`1`〜`3` はリストビュー由来のときだけ横取りされる。
+    /// Where the message came from. `1` to `3` are intercepted only when they come from the list
+    /// view.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum From {
         ListView,
@@ -163,25 +170,25 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// 表の 1 行: `(vkey, ctrl, shift, 送信元, 期待する振り分け, 説明)`。
+    /// One row of the table: `(vkey, ctrl, shift, source, expected dispatch, description)`.
     type Case = (u16, bool, bool, From, Outcome, &'static str);
 
-    /// フォーカスに依らず先に走るグローバル段の振り分け表（#895）。
-    /// 通らなかったキーは `false` を返してフォーカス別ハンドラーへ落ちる。
+    /// The dispatch table of the global tier, which runs first regardless of focus (#895).
+    /// A key that is not taken returns `false` and falls to the per-focus handlers.
     #[test]
     fn global_key_routing_table() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_F5};
 
         let cases: &[Case] = &[
-            // --- かつて固定コマンドを送っていたキー ---
+            // --- Keys that used to send a fixed command ---
             (
                 KEY_Q,
                 false,
                 true,
                 From::Other,
                 Outcome::PassThrough,
-                "Shift+Q は #2585 でクラウド管理の直書きを撤去した（入力欄では大文字の Q、\
-                 一覧ではインクリメンタルサーチの起動キー）",
+                "Shift+Q had its hard-coded Cloud Management removed in #2585 (a capital Q in an \
+                 input field, the launch key of the incremental search in the list)",
             ),
             (
                 KEY_Q,
@@ -189,7 +196,7 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::PassThrough,
-                "単独 Q は束縛テーブル側（登録フォルダートグル）へ落とす",
+                "plain Q falls to the binding table (the bookmark toggle)",
             ),
             (
                 VK_F11.0,
@@ -197,19 +204,20 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::PassThrough,
-                "F11 はこの段で固定処理しない（#1531 でプレビュー切替は F3 の通常束縛へ移り、\
-                 F11 は予約も割当も無い状態になった）",
+                "F11 is not handled with a fixed action in this tier (#1531 moved the preview \
+                 toggle to the ordinary binding of F3, leaving F11 neither reserved nor assigned)",
             ),
-            // ショートカット一覧（#906）。フォーカスがどこでも（＝リストビュー由来でなくても）
-            // グローバル段で拾う。アドレスバー / Omnibar では専用ハンドラーに消費されて
-            // 束縛テーブルまで届かないため、ここで拾わないと開けない。
+            // The shortcut list (#906). Wherever the focus is (i.e. even when it does not come
+            // from the list view), the global tier takes it. In the address bar / Omnibar it would
+            // be consumed by the dedicated handlers and never reach the binding table, so it
+            // cannot be opened unless it is taken here.
             (
                 VK_F1.0,
                 false,
                 false,
                 From::Other,
                 Outcome::Command(IDM_HELP_SHORTCUTS),
-                "F1 = ショートカット一覧（入力欄にフォーカスがあっても効く）",
+                "F1 = shortcut list (works even with focus in an input field)",
             ),
             (
                 VK_F1.0,
@@ -217,16 +225,16 @@ mod tests {
                 true,
                 From::Other,
                 Outcome::Command(IDM_HELP_SHORTCUTS),
-                "修飾フォールバックで Ctrl+Shift+F1 も同じコマンドへ",
+                "through the modifier fallback, Ctrl+Shift+F1 also goes to the same command",
             ),
-            // --- メインウィンドウへ転送するキー ---
+            // --- Keys forwarded to the main window ---
             (
                 VK_TAB.0,
                 false,
                 false,
                 From::Other,
                 Outcome::Forward(VK_TAB.0),
-                "Tab = ペイン間フォーカス移動",
+                "Tab = move focus between panes",
             ),
             (
                 KEY_1,
@@ -234,7 +242,7 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::Forward(KEY_1),
-                "1 = 単一ペイン（リストビュー由来のときのみ）",
+                "1 = single pane (only when it comes from the list view)",
             ),
             (
                 KEY_3,
@@ -242,7 +250,7 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::Forward(KEY_3),
-                "3 = フォルダーツリー切り替え（数字段の端）",
+                "3 = toggle the folder tree (the end of the digit tier)",
             ),
             (
                 KEY_4,
@@ -250,7 +258,7 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::PassThrough,
-                "4 は #1526 で既定割当を失ったのでグローバル段では拾わない",
+                "4 lost its default binding in #1526, so the global tier does not take it",
             ),
             (
                 KEY_1,
@@ -258,16 +266,16 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::PassThrough,
-                "リストビュー以外からの 1 はグローバル段では拾わない",
+                "a 1 from anything but the list view is not taken by the global tier",
             ),
-            // --- タブ操作は Ctrl 併用が条件 ---
+            // --- Tab operations require Ctrl ---
             (
                 VK_INSERT.0,
                 true,
                 false,
                 From::Other,
                 Outcome::Forward(VK_INSERT.0),
-                "Ctrl+Insert = タブ追加",
+                "Ctrl+Insert = add a tab",
             ),
             (
                 VK_F4.0,
@@ -275,7 +283,7 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::Forward(VK_F4.0),
-                "Ctrl+F4 = タブを閉じる",
+                "Ctrl+F4 = close the tab",
             ),
             (
                 VK_PRIOR.0,
@@ -283,7 +291,7 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::Forward(VK_PRIOR.0),
-                "Ctrl+PageUp = 前のタブ",
+                "Ctrl+PageUp = previous tab",
             ),
             (
                 VK_NEXT.0,
@@ -291,7 +299,7 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::Forward(VK_NEXT.0),
-                "Ctrl+PageDown = 次のタブ",
+                "Ctrl+PageDown = next tab",
             ),
             (
                 VK_INSERT.0,
@@ -299,7 +307,7 @@ mod tests {
                 false,
                 From::Other,
                 Outcome::PassThrough,
-                "単独 Insert はグローバル段では拾わない",
+                "a plain Insert is not taken by the global tier",
             ),
             (
                 VK_PRIOR.0,
@@ -307,16 +315,16 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::PassThrough,
-                "単独 PageUp はコントロールのページ移動へ",
+                "a plain PageUp goes to the control's page movement",
             ),
-            // --- グローバル段に無いキーはフォーカス別ハンドラーへ落ちる ---
+            // --- Keys that the global tier does not have fall to the per-focus handlers ---
             (
                 KEY_K,
                 false,
                 false,
                 From::ListView,
                 Outcome::PassThrough,
-                "通常のコマンドキーは per-control ハンドラーの担当",
+                "an ordinary command key is the business of the per-control handlers",
             ),
             (
                 VK_F5.0,
@@ -324,7 +332,8 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::PassThrough,
-                "F5（更新）もグローバル段には無く、束縛テーブル側（per-control ハンドラー）の担当",
+                "F5 (refresh) is not in the global tier either; it belongs to the binding table \
+                 side (the per-control handlers)",
             ),
         ];
 
@@ -337,9 +346,10 @@ mod tests {
         }
     }
 
-    /// 修飾 + 英字はグローバル段がどの文字も消費しない（#895）。`Shift`+英字は入力欄の大文字と
-    /// インクリメンタルサーチの起動（#2585）、`Ctrl`+英字は一覧 / ツリーの束縛（`Ctrl` レーン）が
-    /// 受け持つ。グローバル段が拾うのはファンクションキーの許可リストだけ。
+    /// The global tier consumes no modifier + letter (#895). `Shift`+letter is the capital letter
+    /// of an input field and the launch of the incremental search (#2585), and `Ctrl`+letter is
+    /// the business of the list / tree bindings (the `Ctrl` lane). The global tier takes only the
+    /// allowlist of function keys.
     #[test]
     fn modified_alpha_is_never_consumed_globally() {
         for vkey in KEY_A..=KEY_Z {
@@ -347,7 +357,7 @@ mod tests {
                 assert_eq!(
                     press(vkey, ctrl, shift, From::ListView),
                     Outcome::PassThrough,
-                    "{}{}{} をグローバル段が消費している",
+                    "{}{}{} is consumed by the global tier",
                     if ctrl { "Ctrl+" } else { "" },
                     if shift { "Shift+" } else { "" },
                     char::from(vkey as u8)
@@ -356,14 +366,17 @@ mod tests {
         }
     }
 
-    /// グローバル段が束縛テーブルから拾うのは [`FOCUS_INDEPENDENT_COMMANDS`] だけ（#906 / #1362）。
+    /// The global tier takes only [`FOCUS_INDEPENDENT_COMMANDS`] from the binding table (#906 /
+    /// #1362).
     ///
-    /// 他のファンクションキー束縛（`F2` = その場編集 / `F5` = 更新）までここで拾ってしまうと、
-    /// アドレスバーでパスを打っている最中に一覧が動いたり編集が始まったりする。フォーカス別
-    /// ハンドラーへ落ちる（＝リスト / ツリーでだけ効く）ことを固定する。
+    /// If it also took the other function-key bindings (`F2` = edit in place / `F5` = refresh)
+    /// here, the list would move or an edit would start while a path is being typed in the address
+    /// bar. This pins that they fall to the per-focus handlers (i.e. they take effect only in the
+    /// list / tree).
     ///
-    /// **`F3`（プレビューの開閉）は #1362 で許可リストへ移った**ので、ここでは拾われる側。
-    /// プレビュー自身がフォーカスを持てるようになり、そこに居ると閉じられなくなったため。
+    /// **`F3` (open and close the preview) moved to the allowlist in #1362**, so here it is on the
+    /// taken side. The preview itself became able to hold focus, and with focus there it could no
+    /// longer be closed.
     ///
     /// [`FOCUS_INDEPENDENT_COMMANDS`]: crate::presentation::keyboard::binding::FOCUS_INDEPENDENT_COMMANDS
     #[test]
@@ -374,22 +387,23 @@ mod tests {
             assert_eq!(
                 press(vkey, false, false, From::ListView),
                 Outcome::PassThrough,
-                "vkey={vkey:#x} はフォーカス別ハンドラーの担当"
+                "vkey={vkey:#x} is the business of the per-focus handlers"
             );
         }
         assert_eq!(
             press(VK_F3.0, false, false, From::ListView),
             Outcome::Command(IDM_VIEW_PREVIEW),
-            "F3 はフォーカスに依らずグローバル段で拾う（#1362）"
+            "F3 is taken by the global tier regardless of focus (#1362)"
         );
     }
 
-    /// 一覧を文字キーへ再割当しても、入力欄の打鍵は奪わない（#906）。
+    /// Even if the list is re-assigned to a character key, the keystrokes of an input field are
+    /// not stolen (#906).
     ///
-    /// [`focus_independent_command_for`] はファンクションキーに限っているので、`K` のような
-    /// 文字キーはグローバル段を素通りしてフォーカス別ハンドラーへ落ちる。ここが緩むと、
-    /// `[keybindings]` で `"K" = "shortcuts_help"` と書いた利用者がアドレスバーに `K` を
-    /// 打てなくなる。
+    /// [`focus_independent_command_for`] is limited to function keys, so a character key such as
+    /// `K` passes through the global tier and falls to the per-focus handlers. If this loosens, a
+    /// user who wrote `"K" = "shortcuts_help"` in `[keybindings]` can no longer type `K` into the
+    /// address bar.
     ///
     /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
     #[test]
@@ -408,16 +422,18 @@ mod tests {
                     Scope::List
                 ),
                 None,
-                "key={key:#x} はグローバル段で拾わない"
+                "key={key:#x} is not taken by the global tier"
             );
         }
     }
 
-    /// `2` もリストビュー由来のときだけ転送される（表の代表 2 件と同じ規則）。
+    /// `2` is also forwarded only when it comes from the list view (the same rule as the two
+    /// representative rows of the table).
     ///
-    /// 横取りするのは表示モードの `1`〜`3` だけ。`4` は #1526 で既定割当を手放したので、
-    /// 送信元に関わらずフォーカス別ハンドラーへ落ちる（この条件は束縛テーブルから導出されない
-    /// ハードコードなので、ここで固定しないと無反応キーとして飲み込まれ続ける）。
+    /// Only `1` to `3` of the display mode are intercepted. `4` gave up its default binding in
+    /// #1526, so it falls to the per-focus handlers whatever its source (this condition is
+    /// hard-coded and not derived from the binding table, so unless it is pinned here, the key
+    /// keeps being swallowed as a key with no response).
     #[test]
     fn view_mode_digits_require_list_view_origin() {
         for vkey in [KEY_1, KEY_2, KEY_3] {

@@ -1,12 +1,14 @@
-/// 製品名。i18n の対象にしない（訳す対象ではなく固有名）。
+/// The product name. Not subject to i18n (a proper name, not something to translate).
 ///
-/// **綴りの単一ソース**（#1662）。カタログの表示文字列がここと一致することは
-/// `the_catalog_spells_the_product_name_the_same_way_everywhere`（`infrastructure::i18n`）が、
-/// リポジトリ全体の綴りは `tests/product_name_test.rs` が固定している。
+/// **The single source of the spelling** (#1662). That the catalog's display strings match it is
+/// pinned by `the_catalog_spells_the_product_name_the_same_way_everywhere`
+/// (`infrastructure::i18n`), and the spelling across the whole repository by
+/// `tests/product_name_test.rs`.
 pub const APP_NAME: &str = "NextFiler";
 
 pub mod layout {
-    // 4px グリッド整列（#673）。TOP/SIDE_MARGIN=2 は面の外周ヘアラインのため据え置き。
+    // Aligned to the 4px grid (#673). TOP/SIDE_MARGIN=2 stays as is because it is the hairline
+    // around the outer edge of the surface.
     pub const TOP_MARGIN: i32 = 2;
     pub const SIDE_MARGIN: i32 = 2;
     pub const ADDRESS_BAR_HEIGHT: i32 = 32;
@@ -15,42 +17,47 @@ pub mod layout {
     pub const BOTTOM_MARGIN: i32 = 8;
     pub const STATUS_BAR_HEIGHT: i32 = 32;
 
-    // ヘッダー帯（アドレスバー行 + ツールバー行）の寸法。#674/#822 の Mica 帯化で、
-    // 帯の高さぶんフレームを延長する（`DwmExtendFrameIntoClientArea`）際にも使うため、
-    // レイアウト（`layout_header`）と延長量が唯一の式（`header_band_height`）を共有する。
-    /// アドレスバー行の内側トリム（枠を少し詰めて中身へ寄せる）。
+    // Dimensions of the header band (address bar row + toolbar row). With the Mica band of
+    // #674/#822 the frame is extended by the height of the band (`DwmExtendFrameIntoClientArea`),
+    // so the layout (`layout_header`) and the extension amount share a single formula
+    // (`header_band_height`).
+    /// Inner trim of the address bar row (shaves the frame a little so it hugs its content).
     pub const ADDRESS_BAR_INNER_TRIM: i32 = 6;
-    /// ツールバー行の内側トリム。
+    /// Inner trim of the toolbar row.
     pub const TOOLBAR_INNER_TRIM: i32 = 4;
-    /// アドレスバー行とツールバー行の間の間隔。
+    /// Gap between the address bar row and the toolbar row.
     pub const HEADER_ROW_GAP: i32 = 2;
-    /// 帯の下端余白。
+    /// Bottom margin of the band.
     pub const HEADER_BOTTOM_GAP: i32 = 2;
-    /// フォルダーバー行（#1431）の高さ（96 DPI 論理px）。`INNER_TRIM` は引かない＝行高そのもの。
+    /// Height of the folder bar row (#1431) (96 DPI logical px). `INNER_TRIM` is not subtracted,
+    /// i.e. this is the row height itself.
     pub const FOLDER_BAR_HEIGHT: i32 = 28;
 
-    /// ヘッダー帯の総高さ（px, DPI 適用済み）。`show_toolbar` が false のときはコマンドバー行
-    /// （#1505）を積まない。
+    /// Total height of the header band (px, DPI applied). When `show_toolbar` is false the command
+    /// bar row (#1505) is not stacked.
     ///
-    /// `layout_header` の Y 座標積み上げと同じ**項別スケール**で合算する。総和をまとめて
-    /// スケールすると項ごとの丸めと 1px ずれ、帯と本体の境目に継ぎ目が出るため避ける。
+    /// It is summed with the same **per-term scaling** as the Y stacking in `layout_header`.
+    /// Scaling the total in one go would be off by 1px from the per-term rounding and leave a seam
+    /// at the boundary between the band and the body, so it is avoided.
     ///
-    /// **この式を読む所は 4 か所ある**（レイアウトの帯高さ・親 `WM_PAINT` の帯クリア・Mica の
-    /// フレーム延長量・`apply_header_backdrop` の張り直し）。ツールバーを隠すと帯が縮むので、
-    /// 1 か所でも古い高さのままだと帯の塗り・グラス・コンテンツ上端が食い違う。呼び出し側は
-    /// 直にここを呼ばず `WindowState::header_band_height` を通すこと——引数を足したのは、
-    /// 追加した当人が全部の呼び出し元を数え直さずに済ませられないようにするため（#1645 の
-    /// 「同じ材料から 2 度導くと片方を忘れる」と同型）。
+    /// **This formula is read in 4 places** (the band height of the layout, the band clear of the
+    /// parent `WM_PAINT`, the Mica frame extension amount, and the re-application in
+    /// `apply_header_backdrop`). Hiding the toolbar shrinks the band, so if even one place keeps
+    /// the old height, the band fill, the glass and the top edge of the content disagree. Callers
+    /// must go through `WindowState::header_band_height` instead of calling this directly — the
+    /// arguments were added so that whoever adds one cannot skip recounting all the callers (the
+    /// same shape as "deriving twice from the same material makes you forget one side" in #1645).
     pub fn header_band_height(dpi: u32, show_toolbar: bool, show_folder_bar: bool) -> i32 {
         let s = |v: i32| (v * dpi as i32) / 96;
-        // ツールバーを隠すときは行の高さだけでなく**行間も**落とす。行間を残すと、
-        // アドレスバーの下に用途の無い隙間が 1 行ぶん残る。
+        // When the toolbar is hidden, drop not only the row height but **also the row gap**.
+        // Leaving the gap would leave a useless gap one row tall under the address bar.
         let toolbar_row = if show_toolbar {
             s(HEADER_ROW_GAP) + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM)
         } else {
             0
         };
-        // フォルダーバー行（#1431）もツールバーと同じく、隠すときは行間ごと落とす。
+        // Like the toolbar, the folder bar row (#1431) is dropped together with its gap when
+        // hidden.
         let folder_bar_row = if show_folder_bar {
             s(HEADER_ROW_GAP) + s(FOLDER_BAR_HEIGHT)
         } else {
@@ -63,32 +70,34 @@ pub mod layout {
             + s(HEADER_BOTTOM_GAP)
     }
 
-    /// ステータスバー帯が占める高さ（96 DPI 論理px）。非表示（#1505）なら 0。
+    /// Height the status bar band occupies (96 DPI logical px). 0 when hidden (#1505).
     ///
-    /// **「隠したら 0」の判断はここ 1 か所**。読み手はレイアウト（コンテンツ下端・物理px）と
-    /// トーストの下端余白（論理px）で単位が違うので、判断と単位変換を分けてある。別々に
-    /// `if visible` を書くと、隠した後にトーストだけがバー 1 本ぶん浮いたままになる。
+    /// **The decision "0 when hidden" is made in this one place.** The readers differ in unit —
+    /// the layout (content bottom edge, physical px) and the toast's bottom margin (logical px) —
+    /// so the decision and the unit conversion are kept apart. Writing `if visible` separately in
+    /// each would leave only the toast floating one bar's height above the bottom after hiding.
     pub fn status_bar_band_height_dip(visible: bool) -> i32 {
         if visible { STATUS_BAR_HEIGHT } else { 0 }
     }
 
-    /// ステータスバー帯が占める高さ（px, DPI 適用済み）。
+    /// Height the status bar band occupies (px, DPI applied).
     pub fn status_bar_band_height(dpi: u32, visible: bool) -> i32 {
         (status_bar_band_height_dip(visible) * dpi as i32) / 96
     }
     pub const TAB_CONTROL_HEIGHT: i32 = 32;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
 
-    // splitter の分割比が取りうる範囲。**ドラッグ時のクランプと config からの復元が同じ値を
-    // 見る**ようにここへ置く（#1420）。別々に持つと、片方だけ動かしたときに「手で config を
-    // 書けばドラッグでは作れない比率にできる」状態がしれっとできる。
-    /// ツリー幅（作業幅に対する比率）の下限。
+    // The range the splitter's split ratio can take. It lives here so that **the clamp during a
+    // drag and the restore from the config see the same values** (#1420). Held separately, moving
+    // only one of them would quietly create the state where "hand-editing the config can produce
+    // a ratio that dragging cannot".
+    /// Lower bound of the tree width (ratio to the work width).
     pub const TREE_SPLITTER_MIN: f32 = 0.1;
-    /// ツリー幅の上限。ツリーが一覧を押し潰さないよう半分で止める。
+    /// Upper bound of the tree width. Stops at half so that the tree does not crush the list.
     pub const TREE_SPLITTER_MAX: f32 = 0.5;
-    /// 2 ペイン分割比（コンテンツ幅に対する比率）の下限。
+    /// Lower bound of the dual-pane split ratio (ratio to the content width).
     pub const PANE_SPLITTER_MIN: f32 = 0.1;
-    /// 2 ペイン分割比の上限。
+    /// Upper bound of the dual-pane split ratio.
     pub const PANE_SPLITTER_MAX: f32 = 0.9;
 
     pub const MIN_WINDOW_WIDTH: i32 = 640;
@@ -100,30 +109,32 @@ pub mod layout {
     // Tab Corner
     pub const TAB_CORNER_RADIUS: i32 = 4;
 
-    // Command Bar (#677) — 96dpi 基準。WinUI の CommandBar / AppBarButton に倣う。
-    /// ボタンの一辺（正方形）。バー高（TOOLBAR_HEIGHT - 4 = 36）に収まる 4px グリッド値。
+    // Command Bar (#677) — based on 96dpi. Follows WinUI's CommandBar / AppBarButton.
+    /// One side of a button (a square). A 4px-grid value that fits the bar height
+    /// (TOOLBAR_HEIGHT - 4 = 36).
     pub const COMMAND_BAR_BUTTON_SIZE: i32 = 32;
-    /// ボタン内のグリフキャンバス寸法。
+    /// Glyph canvas size inside a button.
     pub const COMMAND_BAR_ICON_SIZE: i32 = 16;
-    /// ボタン間の間隔。
+    /// Gap between buttons.
     pub const COMMAND_BAR_BUTTON_GAP: i32 = 4;
-    /// hover / pressed バックプレートの角丸半径。
+    /// Corner radius of the hover / pressed backplate.
     pub const COMMAND_BAR_CORNER_RADIUS: i32 = 4;
-    /// 区切り線の左右の余白。
+    /// Left and right margin of the separator line.
     pub const COMMAND_BAR_SEPARATOR_MARGIN: i32 = 4;
-    /// 区切り線の高さ（ボタンより短くして帯に馴染ませる）。
+    /// Height of the separator line (shorter than the buttons so that it blends into the band).
     pub const COMMAND_BAR_SEPARATOR_HEIGHT: i32 = 16;
-    /// ドライブバーの幅。
+    /// Width of the drive bar.
     pub const COMMAND_BAR_DRIVE_WIDTH: i32 = 200;
 
-    // DriveBar (#832) — Mica 帯上の不透明な島（自前描画）。96dpi 基準。
-    /// 島（フィールド）の角丸半径。コマンドバーのバックプレート（#677）と揃える。
+    // DriveBar (#832) — an opaque island on the Mica band (self-drawn). Based on 96dpi.
+    /// Corner radius of the island (field). Matches the command bar's backplate (#677).
     pub const DRIVE_BAR_CORNER_RADIUS: i32 = 4;
-    /// ドライブ名テキストの左端インセット。
+    /// Left-edge inset of the drive name text.
     pub const DRIVE_BAR_TEXT_PADDING: i32 = 10;
-    /// 右端のドロップダウン用シェブロン（Fluent E70D）のセル幅。
+    /// Cell width of the dropdown chevron (Fluent E70D) at the right edge.
     pub const DRIVE_BAR_CHEVRON_SIZE: i32 = 16;
-    /// 島の 1px 枠を描くための内側インセット（枠がクライアント端で欠けないよう確保する）。
+    /// Inner inset for drawing the island's 1px border (reserved so that the border is not cut
+    /// off at the client edge).
     pub const DRIVE_BAR_FIELD_INSET: i32 = 1;
 
     // Tab Layout
@@ -134,52 +145,62 @@ pub mod layout {
     pub const TAB_ICON_GAP: i32 = 4;
     pub const TAB_CLOSE_GAP: i32 = 4;
 
-    // 新規タブ(+)ボタン (#679) — タブ列の右端に置く正方ボタン。96dpi 基準。
-    /// ボタンの一辺（正方形）。バー高 32 に収まる 4px グリッド値。
+    // New tab (+) button (#679) — a square button placed at the right end of the tab strip.
+    // Based on 96dpi.
+    /// One side of the button (a square). A 4px-grid value that fits the bar height of 32.
     pub const TAB_NEW_BUTTON_SIZE: i32 = 24;
-    /// 末尾タブの右端〜ボタン左端の間隔。
+    /// Gap from the right edge of the last tab to the left edge of the button.
     pub const TAB_NEW_BUTTON_GAP: i32 = 2;
-    /// ボタン右端〜帯の右端の余白。タブ列が帯を超えたときのクランプ位置でもある。
+    /// Margin from the right edge of the button to the right edge of the bar. It is also the clamp
+    /// position when the tab strip exceeds the bar.
     pub const TAB_NEW_BUTTON_MARGIN: i32 = 4;
-    /// ボタン内のグリフキャンバス寸法。
+    /// Glyph canvas size inside the button.
     pub const TAB_NEW_BUTTON_GLYPH_SIZE: i32 = 16;
 
-    // タブバーの横スクロール (#1257) — 最小幅でも収まらない枚数で出る左右のシェブロン。96dpi 基準。
-    /// シェブロン 1 つの一辺（正方形）。+ ボタンと同じ大きさで帯の高さに収める。
+    // Horizontal scrolling of the tab bar (#1257) — the left and right chevrons that appear when
+    // there are so many tabs that they do not fit even at the minimum width. Based on 96dpi.
+    /// One side of one chevron (a square). The same size as the + button, fitting the bar height.
     pub const TAB_SCROLL_BUTTON_SIZE: i32 = 24;
-    /// シェブロンとタブ列の間隔。
+    /// Gap between a chevron and the tab strip.
     pub const TAB_SCROLL_BUTTON_GAP: i32 = 2;
-    /// 左シェブロンの左端〜帯の左端の余白（+ ボタンの右端側と対称）。
+    /// Margin from the left edge of the left chevron to the left edge of the bar (symmetric to
+    /// the right-edge side of the + button).
     pub const TAB_SCROLL_BUTTON_MARGIN: i32 = 4;
-    /// シェブロン内のグリフキャンバス寸法。+ の `Add` より小さい記号なので 1 段下げる。
+    /// Glyph canvas size inside a chevron. It is a smaller symbol than the `Add` of the +, so it
+    /// goes one step down.
     pub const TAB_SCROLL_GLYPH_SIZE: i32 = 12;
-    /// ホイール 1 ノッチで送る幅。最小幅のタブ 1 枚ぶん。
+    /// Distance scrolled per wheel notch. One tab of the minimum width.
     pub const TAB_SCROLL_WHEEL_STEP: i32 = 60;
-    /// ドラッグ並べ替え中に帯の端で送る 1 コマの幅（#901 との合流）。
+    /// Distance scrolled per frame at the edge of the bar during a drag reorder (merging with
+    /// #901).
     pub const TAB_DRAG_SCROLL_STEP: i32 = 12;
-    /// 端で送り続ける間隔（ミリ秒）。`STEP` と合わせて 96dpi で毎秒 400px。
+    /// Interval of continued scrolling at the edge (milliseconds). Together with `STEP` it is
+    /// 400px per second at 96dpi.
     pub const TAB_DRAG_SCROLL_INTERVAL_MS: u32 = 30;
 
-    // 読み込み中スピナー (#679) — タブのアイコン領域へ描く進行リング。96dpi 基準。
-    /// リングの線幅。
+    // Loading spinner (#679) — the progress ring drawn in the tab's icon area. Based on 96dpi.
+    /// Line width of the ring.
     pub const TAB_SPINNER_THICKNESS: i32 = 2;
-    /// アイコン矩形からリング外周までのインセット（線幅が矩形からはみ出さないよう確保する）。
+    /// Inset from the icon rectangle to the outer edge of the ring (reserved so that the line
+    /// width does not stick out of the rectangle).
     pub const TAB_SPINNER_INSET: i32 = 1;
-    /// 回転の 1 コマの間隔（ミリ秒）。
+    /// Interval of one rotation frame (milliseconds).
     pub const TAB_SPINNER_INTERVAL_MS: u32 = 100;
 
     // Breadcrumb (#676)
-    /// 帯の左右端の余白。
+    /// Margin at the left and right edges of the bar.
     pub const BREADCRUMB_SIDE_PADDING: i32 = 4;
-    /// セグメント 1 つの左右パディング（hover バックプレートの張り出し分）。
+    /// Left and right padding of one segment (the overhang of the hover backplate).
     pub const BREADCRUMB_SEGMENT_PADDING: i32 = 8;
-    /// セグメント間シェブロン（Fluent E76C）のセル幅。
+    /// Cell width of the chevron between segments (Fluent E76C).
     pub const BREADCRUMB_CHEVRON_SIZE: i32 = 16;
-    /// hover バックプレートの角丸半径。リスト/ツリーの選択（#675）と同じ 2px。
+    /// Corner radius of the hover backplate. 2px, the same as the list/tree selection (#675).
     pub const BREADCRUMB_CORNER_RADIUS: i32 = 2;
-    /// 入力欄の島（#2609）の角丸半径。DriveBar の島（`DRIVE_BAR_CORNER_RADIUS`）と同値。
+    /// Corner radius of the input field's island (#2609). The same value as the DriveBar island
+    /// (`DRIVE_BAR_CORNER_RADIUS`).
     pub const BREADCRUMB_FIELD_RADIUS: i32 = 4;
-    /// 島の枠 1px + 余白 1px。セグメントを縦方向へ内側へ寄せる論理 px。
+    /// The island's 1px border + 1px margin. Logical px by which the segments are moved inward in
+    /// the vertical direction.
     pub const BREADCRUMB_FIELD_INSET: i32 = 2;
 
     // Tree View
@@ -197,15 +218,17 @@ pub mod layout {
 
         #[test]
         fn header_band_height_scales_with_dpi() {
-            // 200% は各項が正確に 2 倍になるため総和も 2 倍。
+            // At 200% every term becomes exactly 2x, so the sum does too.
             assert_eq!(header_band_height(192, true, false), 136);
-            // 150% は項別スケールの積み上げ: 3 + 39 + 3 + 54 + 3 = 102。
+            // 150% is the per-term scaled stacking: 3 + 39 + 3 + 54 + 3 = 102.
             assert_eq!(header_band_height(144, true, false), 102);
         }
 
-        /// ツールバーを隠すと、帯からコマンドバー行**と行間**の 2 項がまとめて落ちる（#1505）。
+        /// Hiding the toolbar drops two terms from the band together: the command bar row **and
+        /// the row gap** (#1505).
         ///
-        /// 差は DPI ごとに計算し直す（総和から割り戻すと項別スケールの丸めで 150% がずれる）。
+        /// The difference is recomputed per DPI (dividing back from the sum would be off at 150%
+        /// because of the per-term scaling rounding).
         #[test]
         fn hiding_the_toolbar_drops_the_command_bar_row_and_its_gap() {
             let s = |v: i32, dpi: i32| (v * dpi) / 96;
@@ -215,29 +238,30 @@ pub mod layout {
                 assert_eq!(
                     header_band_height(dpi, false, false),
                     header_band_height(dpi, true, false) - row,
-                    "{dpi} DPI: ツールバー行と行間のぶんだけ縮むこと"
+                    "{dpi} DPI: shrinks by exactly the toolbar row and the row gap"
                 );
             }
-            // 96 DPI の実値: 2 + (32-6) + 2 = 30。アドレスバー行と上下余白だけが残る。
+            // Actual value at 96 DPI: 2 + (32-6) + 2 = 30. Only the address bar row and the top and
+            // bottom margins remain.
             assert_eq!(header_band_height(96, false, false), 30);
         }
 
-        /// フォルダーバー行（#1431）は行間と行高の 2 項がまとめて足される。
+        /// The folder bar row (#1431) adds two terms together: the row gap and the row height.
         #[test]
         fn header_band_height_adds_folder_bar_row() {
-            // 96 DPI: 両方 98 / ツールバーだけ 68 / フォルダーバーだけ 60 / 両方なし 30。
+            // 96 DPI: both 98 / toolbar only 68 / folder bar only 60 / neither 30.
             assert_eq!(header_band_height(96, true, true), 98);
             assert_eq!(header_band_height(96, true, false), 68);
             assert_eq!(header_band_height(96, false, true), 60);
             assert_eq!(header_band_height(96, false, false), 30);
-            // 144 DPI（項別スケール）: 3+39+3+54+3+3+42 = 147 / 102 / 3+39+3+42+3 = 90 / 45。
+            // 144 DPI (per-term scaling): 3+39+3+54+3+3+42 = 147 / 102 / 3+39+3+42+3 = 90 / 45.
             assert_eq!(header_band_height(144, true, true), 147);
             assert_eq!(header_band_height(144, true, false), 102);
             assert_eq!(header_band_height(144, false, true), 90);
             assert_eq!(header_band_height(144, false, false), 45);
         }
 
-        /// ステータスバー帯は表示のときだけ場所を取る（#1505）。
+        /// The status bar band takes space only while it is shown (#1505).
         #[test]
         fn status_bar_band_height_is_zero_when_hidden() {
             assert_eq!(status_bar_band_height(96, true), 32);
@@ -246,15 +270,17 @@ pub mod layout {
                 assert_eq!(
                     status_bar_band_height(dpi, false),
                     0,
-                    "{dpi} DPI: 非表示なら 0"
+                    "{dpi} DPI: 0 when hidden"
                 );
             }
         }
 
-        /// 論理px 版と物理px 版が同じ「隠したら 0」を返す（#1505）。
+        /// The logical px version and the physical px version return the same "0 when hidden"
+        /// (#1505).
         ///
-        /// 単位が違うだけの 2 つを別々に書くと、片方だけ `if visible` を落としても
-        /// 気付けない（トーストの下端余白がバー 1 本ぶん浮く形で出る）。
+        /// If two functions that differ only in unit are written separately, dropping the
+        /// `if visible` from just one goes unnoticed (it shows up as the toast's bottom margin
+        /// floating one bar's height above the bottom).
         #[test]
         fn status_bar_band_height_units_agree() {
             assert_eq!(status_bar_band_height_dip(true), STATUS_BAR_HEIGHT);
@@ -282,14 +308,14 @@ pub mod id {
     pub const LIST_VIEW_2: i32 = 6;
     pub const TAB_CONTROL_1: i32 = 7;
     pub const TAB_CONTROL_2: i32 = 8;
-    /// パンくずバー（#676）。アドレスバー（COMBOBOX）と同じ矩形に重ね、
-    /// パンくずモードと編集モードで可視を入れ替える。
+    /// The breadcrumb bar (#676). Overlaid on the same rectangle as the address bar (COMBOBOX),
+    /// and its visibility is swapped between breadcrumb mode and edit mode.
     pub const BREADCRUMB_BAR: i32 = 9;
-    /// ホームビュー（#681）。ペインごとに 1 枚あり、一覧ビューと同じ矩形へ重ねて
-    /// `home://` を表示している間だけ可視にする。
+    /// The Home view (#681). There is one per pane, overlaid on the same rectangle as the list
+    /// view and made visible only while `home://` is shown.
     pub const HOME_VIEW_1: i32 = 10;
     pub const HOME_VIEW_2: i32 = 11;
-    /// 登録フォルダー常設バー（#1431）。
+    /// The permanent bar of bookmarks (#1431).
     pub const FOLDER_BAR: i32 = 12;
 
     // Dialog Controls (Common)
@@ -303,11 +329,12 @@ pub mod id {
     pub const PROP_ARCHIVE: isize = 104;
 }
 
-// WM_APP カスタムメッセージのオフセット定数群は #685 で全廃した。全メッセージは
-// `presentation::windows::main_window::app_message` の `AppMessage` enum + 単一 `WM_APP_DISPATCH`
-// へ集約され、値の組み立ては同モジュールに一元化されている。
+// The group of WM_APP custom message offset constants was removed entirely in #685. All messages
+// are consolidated into the `AppMessage` enum of `presentation::windows::main_window::app_message`
+// plus the single `WM_APP_DISPATCH`, and the assembly of values is centralized in that module.
 
-// 操作種別定数（`file_op`）は #694 で定義元の `application::job_manager::file_op` へ移設した。
+// The operation kind constants (`file_op`) were moved in #694 to their defining module,
+// `application::job_manager::file_op`.
 
 pub mod time {
     use std::time::Duration;
@@ -315,16 +342,17 @@ pub mod time {
     pub const SEARCH_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
     pub const SEARCH_RESET_TIMEOUT: Duration = Duration::from_secs(3);
 
-    // トークンリフレッシュ間隔: 5分 (SharePoint有効期限60分に対して)
+    // Token refresh interval: 5 minutes (against the 60-minute SharePoint expiry)
     pub const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 }
 
 pub mod drag {
-    /// ドラッグを滞留させてから「そこへ移る」までの待ち（ミリ秒）。
+    /// Wait (milliseconds) from when a drag dwells until "moving there".
     ///
-    /// 一覧・ツリーのスプリングローディング（#590 ツリー展開 / #902 リスト遷移）と、タブバーの
-    /// 自動切替（#1498）が**同じ値を共有する**。どれも「ドラッグしたまま滞留したら移動先を
-    /// 差し替える」という同じ操作なので、尺が場所ごとに違うと同じ手つきで結果が変わる。
+    /// The spring-loaded navigation of the list and the tree (#590 tree expansion / #902 list
+    /// transition) and the tab bar's automatic switch (#1498) **share the same value**. All of
+    /// them are the same operation — "when the drag dwells, swap the destination" — so if the
+    /// duration differed by place, the same gesture would give a different result.
     pub const SPRING_DELAY_MS: u32 = 700;
 }
 
@@ -335,18 +363,19 @@ pub mod timer {
     pub const ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID: usize = 4;
     pub const GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID: usize = 5;
     pub const DROPBOX_TOKEN_REFRESH_TIMER_ID: usize = 6;
-    /// 表示中ローカルフォルダーの存在確認 (#552)。親より上の階層の外部削除は監視で検知
-    /// できないため、定期的に存在を確認し、消えていれば最寄りの祖先へフォールバックする。
+    /// Existence check of the local folder being shown (#552). An external deletion at a level
+    /// above the parent cannot be detected by watching, so existence is checked periodically, and
+    /// if the folder is gone the view falls back to the nearest ancestor.
     pub const FOLDER_EXISTENCE_TIMER_ID: usize = 7;
     pub const BOX_TOKEN_REFRESH_TIMER_ID: usize = 8;
-    /// プレビューのスライドショー（#2015）の自動送り。主窓へ張り、
-    /// `SlideshowController::on_tick` が受ける。
+    /// Automatic advance of the preview slideshow (#2015). Set on the main window, and received by
+    /// `SlideshowController::on_tick`.
     pub const SLIDESHOW_TIMER_ID: usize = 9;
-    /// pCloud（#2534）。pCloud のトークンにはリフレッシュトークンが無いので、更新は起きない。
-    /// 保存期限（1 年）の 10 分前までは `try_background_refresh` が `Ok(false)` で抜け、それを
-    /// 過ぎると `error-detail-no-refresh-token` の失敗になって再ログインを促す。他サービスと同じ
-    /// 表に載せておくのは、ログイン成功の共通経路（`on_simple_cloud_login`）が種別ごとの
-    /// タイマー ID を要るから。
+    /// pCloud (#2534). The pCloud token has no refresh token, so no refresh happens. Until 10
+    /// minutes before the storage expiry (1 year) `try_background_refresh` exits with
+    /// `Ok(false)`, and after that it fails with `error-detail-no-refresh-token` and prompts a
+    /// new sign-in. It is put in the same table as the other services because the common route of
+    /// a successful sign-in (`on_simple_cloud_login`) needs a timer ID for each kind.
     pub const PCLOUD_TOKEN_REFRESH_TIMER_ID: usize = 10;
 }
 

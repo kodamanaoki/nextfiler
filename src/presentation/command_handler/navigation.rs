@@ -14,13 +14,13 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 pub struct NavigationHandler;
 
 dispatch_commands! {
-    /// 終了・ナビゲーション・タブ操作。
+    /// Exit, navigation and tab operations.
     NavigationHandler(window, state, id_val);
 
-    // 新しいウィンドウ（#798）。アクティブタブの現在地を左ペインの 1 枚目にして建てる。
-    // **建てるのは投函してから**——ここは `&mut WindowState` を握っている最中で、
-    // `CreateWindowExW` が新しい窓の `WM_CREATE` からこの窓へ同期でメッセージを届ける
-    // （`AppMessage::OpenWindow` の doc）。
+    // New window (#798). Builds it with the active tab's current location as the first tab of the
+    // left pane. **Build it only after posting** — we are holding `&mut WindowState` here, and
+    // `CreateWindowExW` delivers messages synchronously to this window from the new window's
+    // `WM_CREATE` (the doc of `AppMessage::OpenWindow`).
     menu::IDM_FILE_NEW_WINDOW => {
         use crate::presentation::windows::window_state::startup_tabs::StartupTabs;
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -39,18 +39,19 @@ dispatch_commands! {
         );
     }
 
-    // 「終了」はプロセスを終える＝**全窓**を閉じる（#798）。この窓だけを閉じるのは
-    // Esc の確認・×・Alt+F4 の側。トレイの「終了」と同じ合流点 `resident::quit_all`
-    // （#1441）——終了の印を立ててから台帳の窓へ `WM_CLOSE` を**投函**する。ここは
-    // `&mut WindowState` を握っている最中で、`DestroyWindow` を同期で呼ぶと `WM_DESTROY` が
-    // この状態を `Box::from_raw` で落とす。台帳が空（テスト）でも自分は閉じる。
+    // "Exit" ends the process = closes **all windows** (#798). Closing only this window is the
+    // side of the Esc confirmation, the × button and Alt+F4. It uses the same merge point as the
+    // tray's "Exit", `resident::quit_all` (#1441) — it sets the exit mark and then **posts**
+    // `WM_CLOSE` to the windows of the ledger. We are holding `&mut WindowState` here, and calling
+    // `DestroyWindow` synchronously would make `WM_DESTROY` drop this state with `Box::from_raw`.
+    // Even when the ledger is empty (tests), it closes itself.
     menu::IDM_FILE_EXIT => {
         crate::presentation::windows::resident::quit_all(Some(window));
     }
 
-    // ===== ナビゲーション（#878 キーボード束縛）=====
-    // Goto（L）・ルート（\）は Enter の handle_return_key と経路を共有するため、
-    // 実装はキーボードモジュール側に置き、ここからは委譲する。
+    // ===== Navigation (#878 keyboard bindings) =====
+    // Goto (L) and root (\) share their route with Enter's handle_return_key, so the
+    // implementation lives on the keyboard module side and is delegated to from here.
     menu::IDM_NAV_GOTO => {
         crate::presentation::keyboard::KeyboardHandler::request_goto_dialog(window);
     }
@@ -58,9 +59,9 @@ dispatch_commands! {
         crate::presentation::keyboard::KeyboardHandler::navigate_to_drive_root(state, window);
     }
 
-    // ===== ナビゲーション履歴（#900）=====
-    // 主な入口はマウスのサイドボタン（`WM_APPCOMMAND`、`main_window/input.rs`）。
-    // 履歴が空なら `prepare_go_back` / `prepare_go_forward` が再列挙へフォールバックする。
+    // ===== Navigation history (#900) =====
+    // The main entry point is the mouse side button (`WM_APPCOMMAND`, `main_window/input.rs`).
+    // If the history is empty, `prepare_go_back` / `prepare_go_forward` fall back to a re-listing.
     menu::IDM_NAV_BACK => {
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_back(state, window, active_idx);
@@ -69,13 +70,13 @@ dispatch_commands! {
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_forward(state, window, active_idx);
     }
-    // 場所へ移動（#1425）。タブ一覧と同じく Omnibar のモード切替で、モーダルループを持たない
-    // ので `&mut WindowState` を握ったままここで開いてよい。
+    // Go to place (#1425). Like the tab list, it is a mode switch of the Omnibar with no modal
+    // loop, so it may be opened here while holding `&mut WindowState`.
     menu::IDM_NAV_GO_TO_PLACE => {
         crate::presentation::windows::window_state::OmnibarController::activate_go(state, window);
     }
-    // 履歴の一覧ポップアップ（#1389）。**開くのは投函してから**（#1725）——ここは
-    // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+    // The history list popup (#1389). **Open it only after posting** (#1725) — we are holding
+    // `&mut WindowState` here, and the popup's modal loop would overlap that borrow.
     menu::IDM_NAV_HISTORY_LIST => {
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
@@ -85,7 +86,7 @@ dispatch_commands! {
         );
     }
 
-    // ===== 前後の有効ドライブへの巡回（#1491）=====
+    // ===== Cycling to the previous / next available drive (#1491) =====
     menu::IDM_NAV_PREV_DRIVE => {
         NavigationController::cycle_drive(state, window, false);
     }
@@ -93,7 +94,7 @@ dispatch_commands! {
         NavigationController::cycle_drive(state, window, true);
     }
 
-    // ===== 2 ペインのパス同期（#869）=====
+    // ===== Path sync between the 2 panes (#869) =====
     menu::IDM_PANE_SYNC_TO_OTHER => {
         NavigationController::sync_pane_path(state, window, true);
     }
@@ -101,22 +102,22 @@ dispatch_commands! {
         NavigationController::sync_pane_path(state, window, false);
     }
 
-    // ===== 継続的パス同期（#1432）=====
+    // ===== Continuous path sync (#1432) =====
     menu::IDM_VIEW_NAV_SYNC => {
         NavigationController::toggle_nav_sync(state, window);
     }
 
-    // ===== 2 ペインの表示内容の交換（#1393）=====
+    // ===== Swapping what the 2 panes show (#1393) =====
     menu::IDM_PANE_SWAP => {
         NavigationController::swap_pane_paths(state, window);
     }
 
-    // ===== カーソル位置のフォルダーをもう一方のペインで開く（#1496）=====
+    // ===== Open the folder under the cursor in the other pane (#1496) =====
     menu::IDM_PANE_OPEN_IN_OTHER => {
         Self::open_focused_folder_in_other_pane(state, window);
     }
 
-    // ===== 対ペインへのフォーカス一発切替（#1404）=====
+    // ===== One-touch focus switch to the opposite pane (#1404) =====
     menu::IDM_PANE_FOCUS_OTHER => {
         let active = state.ui.pane_manager.active_pane_index();
         let other = if active == 0 { 1 } else { 0 };
@@ -129,7 +130,7 @@ dispatch_commands! {
         Self::focus_pane_command(state, 1, window);
     }
 
-    // ===== タブ操作（#878 キーボード束縛）=====
+    // ===== Tab operations (#878 keyboard bindings) =====
     menu::IDM_TAB_NEW => {
         unsafe { crate::presentation::keyboard::tab_ops::open_new_tab(state, window) };
     }
@@ -146,7 +147,7 @@ dispatch_commands! {
         Self::open_focused_folder_in_new_tab(state, window);
     }
 
-    // ===== タブ操作の拡充（#1428）=====
+    // ===== Extended tab operations (#1428) =====
     menu::IDM_TAB_DUPLICATE => {
         unsafe { crate::presentation::keyboard::tab_ops::duplicate_active_tab(state, window) };
     }
@@ -200,8 +201,8 @@ dispatch_commands! {
             crate::presentation::keyboard::tab_ops::reopen_closed_tab_in_active_pane(state, window)
         };
     }
-    // タブ一覧（#1392）。Omnibar のモード切替は同期でモーダルループを持たないので、
-    // `&mut WindowState` を握ったままここで開いてよい（コマンドパレットの `:` と同じ）。
+    // Tab list (#1392). The Omnibar's mode switch is synchronous and has no modal loop, so it may
+    // be opened here while holding `&mut WindowState` (the same as `:` of the command palette).
     menu::IDM_TAB_LIST => {
         crate::presentation::windows::window_state::OmnibarController::activate_tabs(state, window);
     }
@@ -211,7 +212,8 @@ dispatch_commands! {
     menu::IDM_TAB_MOVE_RIGHT => {
         crate::presentation::keyboard::tab_ops::move_active_tab(state, true);
     }
-    // 番号選択は 0 起点へ直してから渡す（コマンド名の `1` は利用者から見た「1 番目」）。
+    // Selection by number is converted to 0-based before being passed (the `1` in the command
+    // name is the "first" from the user's point of view).
     menu::IDM_TAB_SELECT_1 => {
         unsafe { crate::presentation::keyboard::tab_ops::select_tab_at(state, window, 0) };
     }
@@ -239,7 +241,7 @@ dispatch_commands! {
     menu::IDM_TAB_SELECT_LAST => {
         unsafe { crate::presentation::keyboard::tab_ops::select_last_tab(state, window) };
     }
-    // ===== タブロックのトグル（#1395）=====
+    // ===== Toggling the tab lock (#1395) =====
     menu::IDM_TAB_TOGGLE_LOCK => {
         let pane_index = state.ui.pane_manager.active_pane_index();
         if let Some(tab_index) = state
@@ -253,9 +255,9 @@ dispatch_commands! {
         }
     }
 
-    // ===== タブセット（#1396）=====
-    // どの腕もダイアログ・ポップアップをここで直接開かない（#1940 / #1725）——
-    // `&mut WindowState` を握っている最中で、モーダルループはその借用と重なる。
+    // ===== Tab sets (#1396) =====
+    // No arm opens a dialog or popup directly here (#1940 / #1725) — we are holding
+    // `&mut WindowState`, and the modal loop would overlap that borrow.
     menu::IDM_TAB_SET_SAVE => {
         post_app_message(window, AppMessage::ShowModalDialog(ModalDialogKind::TabSetSave));
     }
@@ -269,9 +271,9 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::TabSet(TabSetPurpose::Delete)));
     }
 
-    // ===== タブ名の変更（#1437）=====
-    // ここでダイアログを直接開かない（#1940）——アクティブタブのパスだけを確定させ、
-    // モーダル投函の配送先（`tab_ops::rename_tab`）で開く。
+    // ===== Renaming a tab (#1437) =====
+    // The dialog is not opened directly here (#1940) — only the active tab's path is fixed, and
+    // the dialog is opened at the delivery destination of the modal post (`tab_ops::rename_tab`).
     menu::IDM_TAB_RENAME => {
         let pane_index = state.ui.pane_manager.active_pane_index();
         if let Some(path) = state
@@ -290,9 +292,9 @@ dispatch_commands! {
         Self::open_focused_item(state, window);
     }
 
-    // ===== 先頭/末尾へのカーソルジャンプ（#1390）=====
-    // `Ctrl+Home`/`Ctrl+End`/`Ctrl+Shift+Home`/`Ctrl+Shift+End` は `Scope::Any` で束縛されて
-    // いるため、対象はフォーカスのある側（`last_focused_pane`）で振り分ける。
+    // ===== Cursor jump to the first / last item (#1390) =====
+    // `Ctrl+Home`/`Ctrl+End`/`Ctrl+Shift+Home`/`Ctrl+Shift+End` are bound with `Scope::Any`, so
+    // the target is dispatched by the side that has the focus (`last_focused_pane`).
     menu::IDM_CURSOR_FIRST => {
         Self::navigate_to_edge(state, false, false);
     }
@@ -308,15 +310,16 @@ dispatch_commands! {
 }
 
 impl NavigationHandler {
-    /// カーソル位置のフォルダーをバックグラウンドの新規タブで開く
-    /// （[`menu::IDM_TAB_OPEN_IN_NEW_TAB`]、#1418）。中クリック・右クリックメニューと同じ
-    /// [`tab_ops::open_path_in_background_tab`] へ合流する。
+    /// Opens the folder under the cursor in a new tab in the background
+    /// ([`menu::IDM_TAB_OPEN_IN_NEW_TAB`], #1418). It merges into the same
+    /// [`tab_ops::open_path_in_background_tab`] as the middle click and the right-click menu.
     ///
-    /// 対象の解決は [`focused_folder_target`]（「もう一方のペインで開く」と共有）。フォルダーで
-    /// なければ何も起きない。
+    /// The target is resolved by [`focused_folder_target`] (shared with "Open in the Other Pane").
+    /// If it is not a folder, nothing happens.
     ///
-    /// タブが増える先は**どちらの経路でもアクティブペイン**。ツリーは 1 つしかなく、そこから
-    /// 開くタブの行き先は「いま操作しているペイン」以外に決めようがない。
+    /// The tab is added to **the active pane by either route**. There is only one tree, and the
+    /// destination of a tab opened from it cannot be decided as anything but "the pane being
+    /// operated now".
     ///
     /// [`tab_ops::open_path_in_background_tab`]:
     ///     crate::presentation::keyboard::tab_ops::open_path_in_background_tab
@@ -333,13 +336,14 @@ impl NavigationHandler {
         }
     }
 
-    /// カーソル位置のフォルダーを**もう一方のペイン**で開く（[`menu::IDM_PANE_OPEN_IN_OTHER`]、
-    /// #1496）。一覧 / ツリーの右クリックメニューとコマンドパレットが使う。
+    /// Opens the folder under the cursor in **the other pane** ([`menu::IDM_PANE_OPEN_IN_OTHER`],
+    /// #1496). Used by the right-click menu of the list / tree and by the command palette.
     ///
-    /// 対象の選び方は「新しいタブで開く」と同じ 1 か所（[`focused_folder_target`]）。単一ペイン
-    /// 表示のときに 2 ペインを作るところまで含め、遷移は #1714 の合流点
-    /// [`NavigationController::open_path_in_other_pane`] が引き受ける——パンくずセグメントの
-    /// 右クリックと同じ規約（フォーカスとアクティブペインは動かさない）で開く。
+    /// The target is chosen in the same single place as "Open in new tab"
+    /// ([`focused_folder_target`]). Including creating the 2 panes when in single-pane view, the
+    /// transition is taken over by the merge point of #1714,
+    /// [`NavigationController::open_path_in_other_pane`] — it opens under the same convention as
+    /// the right-click on a breadcrumb segment (the focus and the active pane do not move).
     ///
     /// [`focused_folder_target`]: Self::focused_folder_target
     fn open_focused_folder_in_other_pane(state: &mut WindowState, window: HWND) {
@@ -350,22 +354,26 @@ impl NavigationHandler {
         NavigationController::open_path_in_other_pane(state, window, target);
     }
 
-    /// `pane_index` へフォーカスを移す（[`menu::IDM_PANE_FOCUS_OTHER`] /
-    /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`]、#1404）。
+    /// Moves the focus to `pane_index` ([`menu::IDM_PANE_FOCUS_OTHER`] /
+    /// [`menu::IDM_PANE_FOCUS_LEFT`] / [`menu::IDM_PANE_FOCUS_RIGHT`], #1404).
     ///
-    /// 対象ペインが無い（単一ペイン表示で右ペインを指した等）ときは、`sync_pane_path` /
-    /// `swap_pane_paths` と同じく警告トーストを出して何もしない。**ここで単一ペイン表示から
-    /// 2 ペインの器を作らない**——「もう一方のペインで開く」（#1496）が器を作るのは右クリックと
-    /// いう明示的な意図がある場面だからで、フォーカスキーの誤打でレイアウトが変わるのは避ける。
+    /// When there is no target pane (for example the right pane was pointed at in single-pane
+    /// view), it shows a warning toast and does nothing, like `sync_pane_path` /
+    /// `swap_pane_paths`. **It does not create the container of 2 panes out of single-pane view
+    /// here** — "Open in the Other Pane" (#1496) creates the container because a right-click is an
+    /// explicit intent, and a mistyped focus key must not change the layout.
     ///
-    /// 移る前に Omnibar の**ペインに結びつかない**入力モード（コマンドパレット / タブ一覧 #1392）を
-    /// 畳む——候補のドロップダウンを帯に残したままアクティブペインだけ移さない。即時フィルター /
-    /// 検索 / マークは**畳まない**（#2216）。これらは始めた一覧に結びついていて（`OmnibarOrigin`）、
-    /// 反対側へ移ったあとの `Esc` も起点側を解除するので、絞り込んだ一覧を見ながら反対側を操作
-    /// できる（`Tab` 巡回やマウスクリックで移ったときと同じ）。`F6` は `GlobalKeyHandler` が
-    /// モード別ハンドラーより手前で拾うため入力中でも届くが、入力欄のフォーカスが一覧へ移るだけで
-    /// 照合語は残る。パス編集モードは畳まなくてよい（`SetFocus` で `CBN_KILLFOCUS` →
-    /// `on_edit_focus_lost` がパンくずへ戻す。`Tab` と同じ経路）。
+    /// Before moving, it folds away the Omnibar's input modes that are **not bound to a pane**
+    /// (the command palette / the tab list #1392) — it does not move only the active pane while
+    /// leaving the candidate dropdown on the address bar. The instant filter / search / mark are
+    /// **not folded away** (#2216). They are bound to the list they were started in
+    /// (`OmnibarOrigin`), and an `Esc` after moving to the opposite side also clears the origin
+    /// side, so the opposite side can be operated while looking at the filtered list (the same as
+    /// when moving by `Tab` cycling or a mouse click). `F6` is picked up by `GlobalKeyHandler`
+    /// before the mode-specific handlers, so it arrives even during input, but the focus of the
+    /// input field only moves to the list and the matching word remains. Path edit mode need not be
+    /// folded away (`SetFocus` triggers `CBN_KILLFOCUS`, and `on_edit_focus_lost` returns to the
+    /// breadcrumb. The same route as `Tab`).
     fn focus_pane_command(state: &mut WindowState, pane_index: usize, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::windows::window_state::{LayoutController, OmnibarController};
@@ -382,16 +390,17 @@ impl NavigationHandler {
         LayoutController::focus_pane(state, window, pane_index);
     }
 
-    /// 「カーソル位置のフォルダー」を解決する（#1418 / #1496）。フォルダーでなければ `None`。
+    /// Resolves "the folder under the cursor" (#1418 / #1496). `None` if it is not a folder.
     ///
-    /// **フォーカスのある側で決める**（`last_focused_pane`。削除・コピーなど「対象を取る」
-    /// コマンドと同じ選び方）。ツリーなら選択ノードの `VirtualPath` をそのまま、それ以外は
-    /// アクティブペインのフォーカス行を [`focused_new_tab_target`] で解決する（一覧の中クリック
-    /// と同じ 1 か所）。
+    /// **Decided by the side that has the focus** (`last_focused_pane`; the same way of choosing as
+    /// commands that "take a target", such as delete and copy). For the tree it is the selected
+    /// node's `VirtualPath` as it is; otherwise the focused row of the active pane is resolved by
+    /// [`focused_new_tab_target`] (the same single place as the middle click on the list).
     ///
-    /// 「新しいタブで開く」と「もう一方のペインで開く」で共有する——同じ右クリックメニューに
-    /// 並ぶ 2 項目が別々に対象を導出していると、除外条件を足したときに片方だけ直って
-    /// 「同じ行を指しているのに一方だけ開ける」状態になる。
+    /// Shared by "Open in new tab" and "Open in the Other Pane" — if the 2 items lined up in the
+    /// same right-click menu derived their target separately, adding an exclusion condition would
+    /// fix only one of them and leave a state where "it points at the same row but only one of them
+    /// can open it".
     ///
     /// [`focused_new_tab_target`]:
     ///     crate::presentation::windows::listview_notify_handler::focused_new_tab_target
@@ -409,15 +418,16 @@ impl NavigationHandler {
         }
     }
 
-    /// フォーカス項目を開く（[`menu::IDM_FILE_OPEN`]）。ディレクトリ / アーカイブはその中へ
-    /// 移動し、それ以外は関連付け実行へ回す。
+    /// Opens the focused item ([`menu::IDM_FILE_OPEN`]). A directory / archive is entered, and
+    /// anything else is sent to execution by file association.
     ///
-    /// **ディレクトリの行き先は一覧の活性化（ダブルクリック / Enter）・`X` と同じ 1 か所**
-    /// （[`open_directory_listing_item`]）。疑似ルートの合成リスティング（`onedrive-root://` /
-    /// `sharepoint-root://` / `sharepoint-site://` / `cloud://` / `pinned://`）の専用経路も、
-    /// 通常の場所の [`VirtualPath::child_for_listing_item`]（#485 / #1715）も、そこが持つ。
-    /// ここへ分岐を書き足すと、活性化では開ける行が「開く」ではエラーになる型の食い違いが
-    /// 再発する（#1718）。
+    /// **Where a directory goes is the same single place as activation of the list (double click
+    /// / Enter) and `X`** ([`open_directory_listing_item`]). That place holds both the dedicated
+    /// route for the synthetic listings of pseudo roots (`onedrive-root://` /
+    /// `sharepoint-root://` / `sharepoint-site://` / `cloud://` / `pinned://`) and
+    /// [`VirtualPath::child_for_listing_item`] for ordinary locations (#485 / #1715). Adding a
+    /// branch here would bring back the mismatch of the type where a row that activation can open
+    /// is an error in "Open" (#1718).
     ///
     /// [`open_directory_listing_item`]:
     ///     crate::presentation::windows::listview_notify_handler::open_directory_listing_item
@@ -461,11 +471,12 @@ impl NavigationHandler {
         }
     }
 
-    /// フォーカス項目を先頭/末尾へ移す（#1390）。**フォーカスのある側で決める**
-    /// （`last_focused_pane`。[`focused_folder_target`](Self::focused_folder_target) と同じ選び方）。
-    /// ツリーなら [`TreeViewOperation::navigate_to_edge`]、それ以外はアクティブペインの
-    /// アクティブタブの一覧へ委譲する。どちらも自ビューへ非同期に `PostMessage` するだけなので、
-    /// ここでは `update_roles_viewport` を呼び直さなくてよい（実装側の doc を参照）。
+    /// Moves the focused item to the first / last (#1390). **Decided by the side that has the
+    /// focus** (`last_focused_pane`; the same way of choosing as
+    /// [`focused_folder_target`](Self::focused_folder_target)). For the tree it delegates to
+    /// [`TreeViewOperation::navigate_to_edge`]; otherwise to the list of the active tab of the
+    /// active pane. Both only `PostMessage` asynchronously to their own view, so there is no need
+    /// to call `update_roles_viewport` again here (see the doc on the implementation side).
     ///
     /// [`TreeViewOperation::navigate_to_edge`]:
     ///     crate::presentation::components::specs::TreeViewOperation::navigate_to_edge

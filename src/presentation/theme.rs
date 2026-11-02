@@ -13,37 +13,41 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// タブバー描画用カラーセット
+/// Color set for drawing the tab bar
 #[derive(Debug, Clone, Copy)]
 pub struct TabColors {
-    /// 選択中タブの背景色
+    /// Background color of the selected tab
     pub tab_selected_bg: COLORREF,
-    /// 非選択タブの背景色
+    /// Background color of an unselected tab
     pub tab_normal_bg: COLORREF,
-    /// ホバー中タブの背景色
+    /// Background color of the hovered tab
     pub tab_hover_bg: COLORREF,
-    /// タブテキスト色
+    /// Tab text color
     pub tab_text_color: COLORREF,
-    /// クローズボタン通常色
+    /// Normal color of the close button
     pub tab_close_normal_color: COLORREF,
-    /// クローズボタンホバー色
+    /// Hover color of the close button
     pub tab_close_hover_color: COLORREF,
-    /// 非選択タブの下辺区切り線色
+    /// Color of the divider line along the bottom edge of an unselected tab
     pub tab_separator_color: COLORREF,
-    /// 選択中タブのテキスト色。ハイコントラストでは選択タブの地が `COLOR_HIGHLIGHT` になるため
-    /// 通常タブと文字色が分かれる。ライト/ダークでは [`tab_text_color`](Self::tab_text_color) と同値。
+    /// Text color of the selected tab. In high contrast the background of the selected tab is
+    /// `COLOR_HIGHLIGHT`, so its text color differs from that of a normal tab. In light/dark it has
+    /// the same value as [`tab_text_color`](Self::tab_text_color).
     pub tab_selected_text_color: COLORREF,
-    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    /// Color of the 1px border that shows hover in high contrast (#905).
     pub hover_stroke: COLORREF,
-    /// 読み込み中スピナー（進行リング）の色（#679）。
+    /// Color of the loading spinner (progress ring) (#679).
     pub tab_spinner_color: COLORREF,
-    /// これ以上送れない横スクロールのシェブロン色（#1257）。押しても何も起きないことを見た目で示す。
+    /// Color of the horizontal-scroll chevron that can no longer advance (#1257). Shows visually
+    /// that pressing it does nothing.
     pub tab_disabled_text_color: COLORREF,
-    /// ハイコントラスト配色か（角丸と hover 塗りを落とす, #905）。
+    /// Whether this is the high-contrast color scheme (drops the rounded corners and the hover
+    /// fill, #905).
     pub high_contrast: bool,
-    /// タブの色分け（#1437）の帯に使う実効色。並びは
-    /// [`TagColor::ALL`](crate::domain::tag::TagColor::ALL) と同順。ハイコントラストでは
-    /// 全て `None`（バッジ・タグ色帯と同じ判断、`tag_badges` モジュールドキュメント参照）。
+    /// Effective colors used for the band of the tab color coding (#1437). The order is the same
+    /// as [`TagColor::ALL`](crate::domain::tag::TagColor::ALL). In high contrast all of them are
+    /// `None` (the same decision as the badges and the tag color band; see the `tag_badges`
+    /// module documentation).
     pub tab_accent: [Option<COLORREF>; crate::domain::tag::TagColor::ALL.len()],
 }
 
@@ -54,7 +58,8 @@ impl Default for TabColors {
 }
 
 impl TabColors {
-    /// タブの色分け（#1437）で `color` を帯に描くときの実効色。ハイコントラストでは `None`。
+    /// Effective color when `color` is drawn as a band in the tab color coding (#1437). `None` in
+    /// high contrast.
     pub fn accent_for(&self, color: crate::domain::tag::TagColor) -> Option<COLORREF> {
         let index = crate::domain::tag::TagColor::ALL
             .iter()
@@ -62,10 +67,11 @@ impl TabColors {
         self.tab_accent[index]
     }
 
-    /// カラートークンからタブ配色を導出する。
+    /// Derives the tab colors from the color tokens.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         let tab_accent = {
-            // 長さは `TagColor::ALL` から取る。直書きすると色を足したとき添字が溢れて起動時に落ちる。
+            // The length is taken from `TagColor::ALL`. Hard-coding it would overflow the index
+            // when a color is added and crash at startup.
             let mut accents = [None; crate::domain::tag::TagColor::ALL.len()];
             for (i, color) in crate::domain::tag::TagColor::ALL.iter().enumerate() {
                 accents[i] =
@@ -74,8 +80,9 @@ impl TabColors {
             accents
         };
         Self {
-            // ハイコントラストでは地とレイヤーが同色なので、選択タブは選択面（`COLOR_HIGHLIGHT`）
-            // で塗って通常タブと区別する。ライト/ダークは従来どおりレイヤー色。
+            // In high contrast the background and the layer have the same color, so the selected
+            // tab is painted with the selection surface (`COLOR_HIGHLIGHT`) to tell it from a
+            // normal tab. Light/dark use the layer color as before.
             tab_selected_bg: if tokens.high_contrast {
                 tokens.selection_fill
             } else {
@@ -93,8 +100,9 @@ impl TabColors {
                 tokens.text_primary
             },
             hover_stroke: tokens.hover_stroke,
-            // 進行リングは Win11 の ProgressRing に倣ってアクセント色。ハイコントラストでは
-            // アクセントを使わず、地の上で必ず読める文字色へ倒す（#905 と同じ扱い）。
+            // The progress ring uses the accent color, following the Win11 ProgressRing. In high
+            // contrast the accent is not used; it falls to the text color, which is always
+            // readable on the background (the same treatment as #905).
             tab_spinner_color: if tokens.high_contrast {
                 tokens.text_primary
             } else {
@@ -107,32 +115,34 @@ impl TabColors {
     }
 }
 
-/// コマンドバー（#677）描画用カラーセット。
+/// Color set for drawing the command bar (#677).
 ///
-/// WinUI の `AppBarButton` に倣い、通常時は背景と一体（枠なし・塗りなし）で、
-/// hover / pressed のときだけ subtle なバックプレートを敷く。ライトテーマでは
-/// `SubtleFillColorTertiary`（pressed）が `SubtleFillColorSecondary`（hover）より
-/// **淡い**が、これは WinUI の規定どおりで、押下の手応えは「hover から一段引く」
-/// ことで表現される。
+/// Following WinUI's `AppBarButton`, it is one with the background (no border, no fill) at
+/// normal times, and lays a subtle backplate only on hover / pressed. In the light theme
+/// `SubtleFillColorTertiary` (pressed) is **lighter** than `SubtleFillColorSecondary` (hover);
+/// this is as WinUI specifies, and the feel of a press is expressed by "pulling one step back
+/// from hover".
 #[derive(Debug, Clone, Copy)]
 pub struct CommandBarColors {
-    /// バーの地。親ウィンドウの `WM_PAINT` と同じ色を敷き、帯として溶け込ませる。
+    /// Background of the bar. Lays the same color as the parent window's `WM_PAINT` so that it
+    /// blends in as a band.
     pub bar_bg: COLORREF,
-    /// hover 中のボタンのバックプレート。
+    /// Backplate of a hovered button.
     pub button_hover_bg: COLORREF,
-    /// 押下中のボタンのバックプレート。
+    /// Backplate of a pressed button.
     pub button_pressed_bg: COLORREF,
-    /// 実行可能なボタンのグリフ色。
+    /// Glyph color of an enabled button.
     pub icon: COLORREF,
-    /// 実行不能なボタンのグリフ色。
+    /// Glyph color of a disabled button.
     pub icon_disabled: COLORREF,
-    /// ボタン群と「…」の間の区切り線。
+    /// Divider line between the button group and "…".
     pub separator: COLORREF,
-    /// キーボードフォーカス中のボタンの枠線。
+    /// Border of the button with keyboard focus.
     pub focus_stroke: COLORREF,
-    /// ハイコントラストで hover / pressed を示す 1px 枠の色（#905）。
+    /// Color of the 1px border that shows hover / pressed in high contrast (#905).
     pub hover_stroke: COLORREF,
-    /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
+    /// Whether this is the high-contrast color scheme. When true, the rounded corners are dropped
+    /// and hover / pressed are drawn with a border instead of a fill.
     pub high_contrast: bool,
 }
 
@@ -142,28 +152,31 @@ impl Default for CommandBarColors {
     }
 }
 
-/// パンくずバー（#676）描画用カラーセット。
+/// Color set for drawing the breadcrumb bar (#676).
 #[derive(Debug, Clone, Copy)]
 pub struct BreadcrumbColors {
-    /// 帯の背景色
+    /// Background color of the band
     pub bg: COLORREF,
-    /// セグメントのラベル色
+    /// Label color of a segment
     pub text_color: COLORREF,
-    /// ホバー中セグメントのバックプレート色
+    /// Backplate color of the hovered segment
     pub hover_bg: COLORREF,
-    /// 押下中セグメントのバックプレート色
+    /// Backplate color of the pressed segment
     pub pressed_bg: COLORREF,
-    /// セグメント間シェブロンの色（ラベルより一段弱い）
+    /// Color of the chevron between segments (one step weaker than the label)
     pub chevron_color: COLORREF,
-    /// ハイコントラストで hover / pressed を示す 1px 枠の色（#905）。
+    /// Color of the 1px border that shows hover / pressed in high contrast (#905).
     pub hover_stroke: COLORREF,
-    /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
+    /// Whether this is the high-contrast color scheme. When true, the rounded corners are dropped
+    /// and hover / pressed are drawn with a border instead of a fill.
     pub high_contrast: bool,
-    /// 入力欄の島（#2609）の不透明な地。編集時の COMBOBOX・DriveBar の島と同じ `input_field_fill`。
+    /// Opaque background of the input field's island (#2609). The same `input_field_fill` as the
+    /// COMBOBOX while editing and the DriveBar's island.
     pub field_bg: COLORREF,
-    /// 帯全体に hover したときの島の地。ハイコントラストでは面を変えず [`field_bg`](Self::field_bg) と同値。
+    /// Background of the island when the whole band is hovered. In high contrast the surface does
+    /// not change and has the same value as [`field_bg`](Self::field_bg).
     pub field_hover_bg: COLORREF,
-    /// 入力欄の島の 1px 枠。
+    /// 1px border of the input field's island.
     pub field_border: COLORREF,
 }
 
@@ -173,30 +186,34 @@ impl Default for BreadcrumbColors {
     }
 }
 
-/// DriveBar（#832）描画用カラーセット。
+/// Color set for drawing the DriveBar (#832).
 ///
-/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）と区別できる
-/// 入力欄の面（`input_field_fill`。アドレスバーの島・編集時の COMBOBOX と共通, #2609）で
-/// フィールドを塗り、`control_stroke` の 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
+/// Because it is drawn as an "opaque island" on the Mica band, the field is painted with an
+/// input-field surface (`input_field_fill`, shared with the address bar's island and the
+/// COMBOBOX while editing, #2609) that can be told apart from the band (`solid_background_base`),
+/// and is outlined with a 1px border of `control_stroke`. The text is the combo's selected value,
+/// so it is the primary text; the chevron is a secondary color one step weaker.
 #[derive(Debug, Clone, Copy)]
 pub struct DriveBarColors {
-    /// 帯の地（島の外周）。非 Mica 時のみ使う。Mica 時は塗らずグラスを残すため島の外は透過。
+    /// Background of the band (the area around the island). Used only without Mica. With Mica it
+    /// is not painted so that the glass remains, so the area outside the island is transparent.
     pub band_bg: COLORREF,
-    /// 島（フィールド）の不透明な地。
+    /// Opaque background of the island (the field).
     pub field_bg: COLORREF,
-    /// hover 時の島の地。
+    /// Background of the island on hover.
     pub field_hover_bg: COLORREF,
-    /// 島の 1px 枠。
+    /// 1px border of the island.
     pub field_border: COLORREF,
-    /// ドライブ名の文字色。
+    /// Text color of the drive name.
     pub text_color: COLORREF,
-    /// ドロップダウン用シェブロンの色（文字より一段弱い）。
+    /// Color of the dropdown chevron (one step weaker than the text).
     pub chevron_color: COLORREF,
-    /// キーボードフォーカス時の枠色。
+    /// Border color on keyboard focus.
     pub focus_stroke: COLORREF,
-    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    /// Color of the 1px border that shows hover in high contrast (#905).
     pub hover_stroke: COLORREF,
-    /// ハイコントラスト配色か。真のとき角丸を落とし、hover を塗りではなく枠で描く。
+    /// Whether this is the high-contrast color scheme. When true, the rounded corners are dropped
+    /// and hover is drawn with a border instead of a fill.
     pub high_contrast: bool,
 }
 
@@ -207,14 +224,15 @@ impl Default for DriveBarColors {
 }
 
 impl DriveBarColors {
-    /// カラートークンから DriveBar 配色を導出する。
+    /// Derives the DriveBar colors from the color tokens.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             band_bg: tokens.solid_background_base,
-            // アドレスバーの島・編集時の COMBOBOX と同じ面（#2609）。
+            // The same surface as the address bar's island and the COMBOBOX while editing (#2609).
             field_bg: tokens.input_field_fill,
-            // 島の上での hover はコマンドバーの hover と同じ subtle 表現を、島の面の上へ
-            // 合成した値（地へ合成済みの値だとダークで島より暗くなる, #2609）。
+            // Hover on the island is the same subtle expression as the command bar's hover,
+            // composited onto the island's surface (a value already composited onto the
+            // background would be darker than the island in dark, #2609).
             field_hover_bg: tokens.input_field_hover_fill,
             field_border: tokens.control_stroke_default,
             text_color: tokens.text_primary,
@@ -227,7 +245,7 @@ impl DriveBarColors {
 }
 
 impl CommandBarColors {
-    /// カラートークンからコマンドバー配色を導出する。
+    /// Derives the command bar colors from the color tokens.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             bar_bg: tokens.solid_background_base,
@@ -244,20 +262,23 @@ impl CommandBarColors {
 }
 
 impl BreadcrumbColors {
-    /// カラートークンからパンくず配色を導出する。
+    /// Derives the breadcrumb colors from the color tokens.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
-            // 帯はアドレスバー（COMBOBOX）と入れ替わるため、同じ面色に乗る
+            // The band swaps places with the address bar (COMBOBOX), so it sits on the same surface
+            // color
             bg: tokens.solid_background_base,
             text_color: tokens.text_primary,
-            // セグメントのバックプレートは島の上に載る（#2609）ので、島の面へ合成した値を使う。
+            // The segment backplate sits on the island (#2609), so use the value composited onto
+            // the island's surface.
             hover_bg: tokens.input_field_hover_fill,
             pressed_bg: tokens.input_field_pressed_fill,
             chevron_color: tokens.text_secondary,
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
             field_bg: tokens.input_field_fill,
-            // HC は面を塗り替えず枠で示す（面の中間色が作れない）。
+            // HC does not repaint the surface but shows it with a border (no intermediate surface
+            // color can be made).
             field_hover_bg: if tokens.high_contrast {
                 tokens.input_field_fill
             } else {
@@ -272,36 +293,39 @@ impl BreadcrumbColors {
     }
 }
 
-/// ホーム画面（#681）のカード描画用カラーセット。
+/// Color set for drawing the cards of the home screen (#681).
 ///
-/// カードは**ページの地の上に浮く面**なので、面色はコンテンツレイヤーではなく
-/// `CardBackgroundFillColor*` を使う（`ColorTokens::card_fill_*`）。ページ自体の地は
-/// リスト本体と同じ `layer_fill_default` で、ペインの中身としてリスト表示と地続きに見せる。
+/// A card is a **surface floating above the page's background**, so its surface color uses
+/// `CardBackgroundFillColor*` (`ColorTokens::card_fill_*`) rather than the content layer. The
+/// page's own background is `layer_fill_default`, the same as the list body, so that as the
+/// contents of the pane it looks continuous with the list view.
 #[derive(Debug, Clone, Copy)]
 pub struct HomeColors {
-    /// ページの地。
+    /// Background of the page.
     pub page_bg: COLORREF,
-    /// カードの面。
+    /// Surface of a card.
     pub card_bg: COLORREF,
-    /// hover 時のカードの面。
+    /// Surface of a card on hover.
     pub card_hover_bg: COLORREF,
-    /// カードの 1px 枠。
+    /// 1px border of a card.
     pub card_border: COLORREF,
-    /// カード見出し・セクション見出しの文字色。
+    /// Text color of card headings and section headings.
     pub text_color: COLORREF,
-    /// 副題（容量文言・ファイルの所在）の文字色。
+    /// Text color of the subtitle (the capacity text and the file location).
     pub subtext_color: COLORREF,
-    /// 容量バーの溝（未使用領域）。
+    /// Groove of the capacity bar (the unused area).
     pub bar_track: COLORREF,
-    /// 容量バーの使用領域。
+    /// Used area of the capacity bar.
     pub bar_fill: COLORREF,
-    /// 空きが少ないドライブの使用領域（Explorer と同じ「残りわずか」の警告色）。
+    /// Used area of a drive with little free space (the same "almost full" warning color as
+    /// Explorer).
     pub bar_fill_low: COLORREF,
-    /// キーボードフォーカス時の枠色。
+    /// Border color on keyboard focus.
     pub focus_stroke: COLORREF,
-    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    /// Color of the 1px border that shows hover in high contrast (#905).
     pub hover_stroke: COLORREF,
-    /// ハイコントラスト配色か。真のとき角丸を落とし、hover を塗りではなく枠で描く。
+    /// Whether this is the high-contrast color scheme. When true, the rounded corners are dropped
+    /// and hover is drawn with a border instead of a fill.
     pub high_contrast: bool,
 }
 
@@ -312,7 +336,7 @@ impl Default for HomeColors {
 }
 
 impl HomeColors {
-    /// カラートークンからホーム画面の配色を導出する。
+    /// Derives the home screen colors from the color tokens.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             page_bg: tokens.layer_fill_default,
@@ -321,8 +345,9 @@ impl HomeColors {
             card_border: tokens.control_stroke_on_layer,
             text_color: tokens.text_primary,
             subtext_color: tokens.text_secondary,
-            // 溝はカードの面より一段沈んで見える必要がある。カード上の subtle 表現と同じ
-            // トークンを使うとカードの面と近すぎるため、枠と同じ濃さの面を使う。
+            // The groove needs to look one step sunken below the card's surface. The same token as
+            // the subtle expression on a card would be too close to the card's surface, so use a
+            // surface as dark as the border.
             bar_track: tokens.subtle_fill_tertiary,
             bar_fill: tokens.accent_fill_default,
             bar_fill_low: tokens.system_fill_critical,
@@ -355,44 +380,48 @@ pub struct Theme {
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
     pub dpi: u32,
-    /// 現在のモードとシステムアクセントから組み立てた配色トークン。
-    /// システム設定の変更（ダーク/ライト・アクセント）は `WM_SETTINGCHANGE "ImmersiveColorSet"`
-    /// を受けた [`refresh_colors`](Self::refresh_colors) で反映する。
+    /// The color tokens assembled from the current mode and the system accent.
+    /// A change in the system settings (dark/light, accent) is reflected by
+    /// [`refresh_colors`](Self::refresh_colors), which receives `WM_SETTINGCHANGE
+    /// "ImmersiveColorSet"`.
     colors: ColorTokens,
-    /// ハイコントラストが有効か（#905）。[`refresh_colors`](Self::refresh_colors) で読み直す。
+    /// Whether high contrast is on (#905). Re-read by [`refresh_colors`](Self::refresh_colors).
     ///
-    /// 問い合わせのたびに `SPI_GETHIGHCONTRAST` を叩かず保持するのは、
-    /// [`get_current_mode`](Self::get_current_mode) がコントロールごとに呼ばれるため。
+    /// It is held rather than querying `SPI_GETHIGHCONTRAST` every time because
+    /// [`get_current_mode`](Self::get_current_mode) is called for each control.
     high_contrast: bool,
-    /// 利用者が `[theme] backdrop` で半透明のバックドロップを許しているか（#1421）。
-    /// 自動判定（ハイコントラスト・OS の対応可否）とは独立した**手動の**スイッチで、
-    /// 両者を掛け合わせた結論は [`backdrop_requested`](Self::backdrop_requested) が持つ。
+    /// Whether the user allows a translucent backdrop with `[theme] backdrop` (#1421).
+    /// A **manual** switch independent of the automatic checks (high contrast, whether the OS
+    /// supports it); the conclusion that combines the two is held by
+    /// [`backdrop_requested`](Self::backdrop_requested).
     backdrop_allowed: bool,
-    /// 利用者が `[theme] animations` でアプリ内アニメーションを許しているか（#1421）。
-    /// 実際に動くかはシステム設定とハイコントラストにも依るため、
-    /// [`motion`](crate::presentation::motion) 側の写しと掛け合わせて決まる。
+    /// Whether the user allows in-app animations with `[theme] animations` (#1421).
+    /// Whether they actually run also depends on the system settings and high contrast, so it is
+    /// decided by combining this with the copy on the [`motion`](crate::presentation::motion)
+    /// side.
     animations_allowed: bool,
-    /// 利用者が `[theme] alternating_rows` で交互行色を求めているか（#1430）。
-    /// ハイコントラストとの掛け合わせは
-    /// [`alternating_row_fill`](Self::alternating_row_fill) が持つ。
+    /// Whether the user asks for alternating row colors with `[theme] alternating_rows` (#1430).
+    /// The combination with high contrast is held by
+    /// [`alternating_row_fill`](Self::alternating_row_fill).
     alternating_rows: bool,
-    /// `[theme] alternating_row_light` / `_dark` の解釈済みの色（#1430）。読めない綴りは
-    /// **構築時に捨てて** `None` にする——描画のたびに解釈し直すと、可視行ごとに走る経路へ
-    /// 文字列処理が乗る。
+    /// The parsed colors of `[theme] alternating_row_light` / `_dark` (#1430). A spelling that
+    /// cannot be read is **dropped at construction** and becomes `None` — parsing again on every
+    /// paint would put string processing on a path that runs for each visible row.
     alternating_light: Option<COLORREF>,
     alternating_dark: Option<COLORREF>,
 }
 
 impl Theme {
     pub fn new(config: &Option<crate::domain::config::ThemeConfig>) -> Self {
-        // `None`（`[theme]` セクションごと無い）は既定の `ThemeConfig` と同じ意味になる。
-        // `mode` の空文字は `System` へ、`backdrop` / `animations` の空文字は `"auto"` へ
-        // 倒れるので、分岐を持たずに済む。
+        // `None` (no `[theme]` section at all) means the same as the default `ThemeConfig`.
+        // An empty `mode` falls to `System` and an empty `backdrop` / `animations` falls to
+        // `"auto"`, so no branch is needed.
         let config = config.clone().unwrap_or_default();
         let (backdrop_allowed, animations_allowed) =
             (config.backdrop_allowed(), config.animations_allowed());
-        // 交互行色の上書き（#1430）はここで一度だけ解釈する。読めない綴りはそのキーだけを
-        // 捨てて導出色へ落ちる（`[file_colors]` と同じ規約）。
+        // The override of the alternating row colors (#1430) is parsed only once, here. A spelling
+        // that cannot be read drops only that key and falls to the derived color (the same
+        // convention as `[file_colors]`).
         let parse = |text: &Option<String>| {
             text.as_deref()
                 .and_then(color_tokens::parse_hex_rgb)
@@ -419,10 +448,11 @@ impl Theme {
         theme
     }
 
-    /// 現在のモードとシステムアクセントからカラートークンを組み立て直す。
+    /// Reassembles the color tokens from the current mode and the system accent.
     ///
-    /// ハイコントラストが有効なときは設定モード（ライト/ダーク）に関わらずシステム配色を採る。
-    /// 利用者がアクセシビリティのために選んだ配色を、アプリの好みで上書きしないため。
+    /// When high contrast is on, the system colors are adopted regardless of the configured mode
+    /// (light/dark), so that the colors the user chose for accessibility are not overridden by
+    /// the app's preference.
     pub fn refresh_colors(&mut self) {
         self.high_contrast = is_high_contrast();
         if self.high_contrast {
@@ -433,45 +463,50 @@ impl Theme {
         self.colors = ColorTokens::new(is_dark, color_tokens::system_accent());
     }
 
-    /// ハイコントラストが有効か（最後の [`refresh_colors`](Self::refresh_colors) 時点）。
+    /// Whether high contrast is on (as of the last [`refresh_colors`](Self::refresh_colors)).
     pub fn is_high_contrast(&self) -> bool {
         self.high_contrast
     }
 
-    /// 半透明のシステムバックドロップを**要求してよいか**（#1421）。
+    /// Whether a translucent system backdrop **may be requested** (#1421).
     ///
-    /// 手動設定（`[theme] backdrop`）とハイコントラストの掛け合わせで、メインウィンドウの Mica
-    /// （[`apply_window_frame_attributes`](Self::apply_window_frame_attributes)）とポップアップ
-    /// メニューの Acrylic（[`MenuPopupStyle`](crate::presentation::components::popup_menu::MenuPopupStyle)）が
-    /// **同じ 1 つの判定**を見る。真でも OS が受理するとは限らない（非対応 OS は属性の設定自体が
-    /// 失敗する）ので、「要求してよいか」であって「効いているか」ではない。
+    /// The combination of the manual setting (`[theme] backdrop`) and high contrast; the main
+    /// window's Mica ([`apply_window_frame_attributes`](Self::apply_window_frame_attributes)) and
+    /// the pop-up menu's Acrylic
+    /// ([`MenuPopupStyle`](crate::presentation::components::popup_menu::MenuPopupStyle))
+    /// look at **this one decision**. Even when true, the OS does not necessarily accept it (on an
+    /// unsupported OS, setting the attribute itself fails), so it means "may be requested", not
+    /// "is in effect".
     pub fn backdrop_requested(&self) -> bool {
         self.backdrop_allowed && !self.high_contrast
     }
 
-    /// 利用者がアプリ内アニメーションを許しているか（#1421、`[theme] animations`）。
+    /// Whether the user allows in-app animations (#1421, `[theme] animations`).
     ///
-    /// 実際に動くかはシステム設定にも依る。掛け合わせた結論は
-    /// [`motion::animations_enabled`](crate::presentation::motion::animations_enabled) が持ち、
-    /// ここはその写しへ配る値（`LayoutController::apply_theme_all` が publish する）。
+    /// Whether they actually run also depends on the system settings. The conclusion that
+    /// combines them is held by
+    /// [`motion::animations_enabled`](crate::presentation::motion::animations_enabled); this is
+    /// the value handed to that copy (`LayoutController::apply_theme_all` publishes it).
     pub fn animations_allowed(&self) -> bool {
         self.animations_allowed
     }
 
-    /// 詳細（List）表示で 1 行おきに敷く帯の色（#1430）。`None` は**帯を描かない**。
+    /// Color of the band laid on every other row in the Details (List) view (#1430). `None` means
+    /// **no band is drawn**.
     ///
-    /// # 値を `Theme` が運ぶ理由
+    /// # Why `Theme` carries the value
     ///
-    /// ビューを作る [`ItemListView::new`] とテーマを当て直す `ItemListView::apply_theme` は
-    /// **どちらも `&Theme` を受け取る**。ここへ載せておけば、ビューの生成・テーマ再適用・設定
-    /// 変更（`AppMessage::SettingsChanged` が `Theme::new` を作り直す）のすべてが自動で覆われる。
-    /// 値を別経路で配ると、新しく作ったタブだけ設定が効かないまま残る（#1429 の
-    /// `PaneManager::apply_inactive_dim` が「新しく作ったビューは 0 で始まる」と断っているのと
-    /// 同じ穴で、そちらは配り直す口を別に要する）。
+    /// [`ItemListView::new`], which creates the view, and `ItemListView::apply_theme`, which
+    /// re-applies the theme, **both receive a `&Theme`**. Putting it here automatically covers
+    /// all of view creation, theme re-application and a settings change
+    /// (`AppMessage::SettingsChanged` rebuilds `Theme::new`). If the value were handed out by
+    /// another route, only the newly created tabs would be left without the setting taking effect
+    /// (the same hole that `PaneManager::apply_inactive_dim` of #1429 notes with "a newly created
+    /// view starts at 0"; that one needs a separate entry point to hand the value out again).
     ///
-    /// **ハイコントラストでは常に `None`。** 「見える／見えない」の 2 値で組まれた配色へ淡い帯を
-    /// 足しても、行を追う手掛かりは増えずコントラストだけが落ちる（#905 / #865 / #1429 と同じ
-    /// 判断。`docs/dev/specs/ui/theme.md` §2.5.1）。
+    /// **Always `None` in high contrast.** Adding a pale band to a color scheme built from two
+    /// values, "visible / invisible", does not add a cue for following the row and only lowers the
+    /// contrast (the same decision as #905 / #865 / #1429; `docs/dev/specs/ui/theme.md` §2.5.1).
     ///
     /// [`ItemListView::new`]: crate::presentation::itemviews::item_list_view::ItemListView::new
     pub fn alternating_row_fill(&self) -> Option<COLORREF> {
@@ -486,22 +521,22 @@ impl Theme {
         Some(overridden.unwrap_or(self.colors.list_alternating_fill))
     }
 
-    /// 現在の配色トークン。アプリ内の描画色はすべてここから導出する。
+    /// The current color tokens. Every drawing color in the app is derived from here.
     pub fn colors(&self) -> &ColorTokens {
         &self.colors
     }
 
-    /// スケーリングされた値を計算する
+    /// Computes a scaled value
     pub fn scale(&self, value: i32) -> i32 {
         (value * self.dpi as i32) / 96
     }
 
-    /// 現在の DPI（`scale` の逆算などに使う）。
+    /// The current DPI (used for the inverse of `scale` and the like).
     pub fn dpi(&self) -> u32 {
         self.dpi
     }
 
-    /// 本文（Body）フォントを作成する。メインUI（リスト・ツリー・アドレスバー等）用。
+    /// Creates the body (Body) font. For the main UI (list, tree, address bar, etc.).
     pub fn create_font(
         &self,
     ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
@@ -513,27 +548,28 @@ impl Theme {
         }
     }
 
-    /// タイプランプの `style` に沿ったフォントを作成する。
-    /// ユーザー設定 `font_family` / `font_size` が指定されていればそれを尊重する。
+    /// Creates a font that follows the type ramp's `style`.
+    /// If the user settings `font_family` / `font_size` are specified, they are respected.
     ///
-    /// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+    /// The caller is responsible for releasing a font that is no longer needed with
+    /// `DeleteObject`.
     pub fn create_text_font(&self, style: TextStyle) -> windows::Win32::Graphics::Gdi::HFONT {
         typography::create_font(style, self.dpi, self.font_family.as_deref(), self.font_size)
     }
 
-    /// システムのメニューフォントを作成する (AddressBar, Toolbar等用)
+    /// Creates the system menu font (for the AddressBar, Toolbar, etc.)
     pub fn create_system_menu_font(
         &self,
     ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
         create_menu_font(self.dpi)
     }
 
-    /// 現在のテーマモードに応じたタブカラーを返す
+    /// Returns the tab colors for the current theme mode
     pub fn tab_colors(&self) -> TabColors {
         TabColors::from_tokens(&self.colors)
     }
 
-    /// 現在のテーマモードに応じたコマンドバーの配色を返す（#677）。
+    /// Returns the command bar colors for the current theme mode (#677).
     pub fn command_bar_colors(&self) -> CommandBarColors {
         CommandBarColors::from_tokens(&self.colors)
     }
@@ -542,12 +578,12 @@ impl Theme {
         BreadcrumbColors::from_tokens(&self.colors)
     }
 
-    /// 現在のテーマモードに応じた DriveBar の配色を返す（#832）。
+    /// Returns the DriveBar colors for the current theme mode (#832).
     pub fn drive_bar_colors(&self) -> DriveBarColors {
         DriveBarColors::from_tokens(&self.colors)
     }
 
-    /// 現在のテーマモードに応じたホーム画面（#681）の配色を返す。
+    /// Returns the home screen (#681) colors for the current theme mode.
     pub fn home_colors(&self) -> HomeColors {
         HomeColors::from_tokens(&self.colors)
     }
@@ -575,36 +611,40 @@ impl Theme {
         }
     }
 
-    /// メインウィンドウのフレームに DWM 属性を適用する。
+    /// Applies the DWM attributes to the main window's frame.
     ///
-    /// - `DWMWA_USE_IMMERSIVE_DARK_MODE`: タイトルバーの明暗をテーマへ揃える。
-    /// - `DWMWA_SYSTEMBACKDROP_TYPE` = `DWMSBT_MAINWINDOW`: タイトルバー／フレームを Mica にする。
-    ///   壁紙とテーマに追従し、非アクティブ時は DWM 標準の挙動で中立色へ沈む。
+    /// - `DWMWA_USE_IMMERSIVE_DARK_MODE`: aligns the light/dark of the title bar with the theme.
+    /// - `DWMWA_SYSTEMBACKDROP_TYPE` = `DWMSBT_MAINWINDOW`: makes the title bar / frame Mica.
+    ///   It follows the wallpaper and the theme, and when inactive it sinks to a neutral color by
+    ///   DWM's standard behavior.
     ///
-    /// Mica は Windows 11 build 22621+ でのみ有効。それ以前では属性が未知として
-    /// `DwmSetWindowAttribute` が失敗を返すだけなので、明示的なビルド判定は置かず、
-    /// 従来の不透明なタイトルバーへそのままフォールバックさせる。
+    /// Mica is effective only on Windows 11 build 22621+. Before that, the attribute is unknown
+    /// and `DwmSetWindowAttribute` merely returns a failure, so no explicit build check is placed
+    /// and it falls back to the conventional opaque title bar as is.
     ///
-    /// タブをタイトルバーへ載せていない現レイアウトでは、Mica Alt（`DWMSBT_TABBEDWINDOW`）
-    /// ではなく通常の Mica を使う。
+    /// In the current layout, which does not put tabs on the title bar, normal Mica is used
+    /// instead of Mica Alt (`DWMSBT_TABBEDWINDOW`).
     ///
-    /// なお Mica が出るのはフレーム領域だけで、クライアント領域へ透かすには
-    /// `DwmExtendFrameIntoClientArea` によるフレーム延長（`header_height` ぶん）と、
-    /// その領域を GDI で塗らない描画側の対応が要る（#822）。ヘッダー帯の子（パンくず／
-    /// コマンドバー）は #676 / #677 で自前描画へ移ったため、延長領域のグラス面へ
-    /// アルファ付きで描き直せる（背景はアルファ 0＝Mica、文字・アイコンはアルファ 255）。
+    /// Note that Mica appears only in the frame area. To let it show through into the client
+    /// area, extending the frame with `DwmExtendFrameIntoClientArea` (by `header_height`) and
+    /// support on the drawing side, which does not paint that area with GDI, are needed (#822).
+    /// The children of the header band (breadcrumb / command bar) moved to custom drawing in
+    /// #676 / #677, so they can be redrawn with alpha onto the glass surface of the extended area
+    /// (the background is alpha 0 = Mica, the text and icons are alpha 255).
     ///
-    /// 戻り値は Mica（システムバックドロップ）が受理されたか（＝OS の帯延長対応可否）。呼び出し元は
-    /// これを保持し、親 WM_PAINT の帯クリアや子 renderer のグラス描画切替に使う。非対応 OS
-    /// （属性が未知で `DwmSetWindowAttribute` が失敗）では延長せず、従来の不透明帯へフォールバックする。
+    /// The return value is whether Mica (the system backdrop) was accepted (i.e. whether the OS
+    /// supports band extension). The caller holds it and uses it for the parent WM_PAINT's band
+    /// clear and for switching the child renderers' glass drawing. On an unsupported OS (the
+    /// attribute is unknown and `DwmSetWindowAttribute` fails) it does not extend and falls back
+    /// to the conventional opaque band.
     ///
-    /// `extend` は帯を実際に延長するか。Omnibar 編集モード中（#833）は COMBOBOX が延長フレーム上で
-    /// 退色するため `false` を渡して延長量を 0 に畳み、帯を一時的に不透明化する（Mica 受理可否
-    /// 自体は戻り値でそのまま返す）。
+    /// `extend` is whether to actually extend the band. While the Omnibar is in edit mode (#833)
+    /// the COMBOBOX fades on the extended frame, so `false` is passed to fold the extension to 0
+    /// and make the band temporarily opaque (whether Mica was accepted is still returned as is).
     ///
-    /// `[theme] backdrop = "off"`（#1421）ではハイコントラストと同じ経路へ落ち、戻り値も
-    /// `false` になる（＝帯は従来の不透明描画）。判定は
-    /// [`backdrop_requested`](Self::backdrop_requested) が持つ。
+    /// With `[theme] backdrop = "off"` (#1421) it falls onto the same route as high contrast, and
+    /// the return value is also `false` (= the band is drawn opaque as before). The decision is
+    /// held by [`backdrop_requested`](Self::backdrop_requested).
     pub fn apply_window_frame_attributes(
         &self,
         hwnd: HWND,
@@ -627,15 +667,17 @@ impl Theme {
                 std::mem::size_of::<u32>() as u32,
             );
 
-            // ハイコントラストでは Mica を張らない（#905）。壁紙を透かす半透明の地は、
-            // システム配色が保証しようとしているコントラストをそのまま壊す。設定で切った場合
-            // （#1421）も同じで、帯の延長も 0 へ畳んで非対応 OS と同じ「不透明な帯」へ落とす。
+            // Mica is not applied in high contrast (#905). A translucent background that lets the
+            // wallpaper show through directly breaks the contrast the system colors try to
+            // guarantee. The same goes when it is turned off in the settings (#1421); the band
+            // extension is also folded to 0, falling to the same "opaque band" as an unsupported
+            // OS.
             //
-            // `DWMSBT_NONE` を**明示的に**入れるのが要点。属性はウィンドウに残るので、
-            // Mica を張ったまま実行中にハイコントラストへ切り替わった場合（あるいは設定
-            // ダイアログで切った場合）、設定し直さないと直前の `DWMSBT_MAINWINDOW` が生き続ける。
-            // DWM 自身もハイコントラストではバックドロップを無効化するが、その暗黙の振る舞いに
-            // 依存しない。
+            // The point is to put `DWMSBT_NONE` **explicitly**. The attribute stays on the window,
+            // so if the system switches to high contrast while running with Mica applied (or it is
+            // turned off in the settings dialog), the previous `DWMSBT_MAINWINDOW` stays alive
+            // unless it is set again. DWM itself also disables the backdrop in high contrast, but
+            // we do not depend on that implicit behavior.
             if !self.backdrop_requested() {
                 let backdrop = DWMSBT_NONE;
                 let _ = DwmSetWindowAttribute(
@@ -655,8 +697,9 @@ impl Theme {
             }
 
             let backdrop = DWMSBT_MAINWINDOW;
-            // Mica の受理可否をそのまま帯延長の可否に使う。DWMWA_SYSTEMBACKDROP_TYPE は
-            // Windows 11 22000+ でのみ既知の属性で、それ以前では E_INVALIDARG を返す。
+            // Whether Mica was accepted is used as is as whether the band can be extended.
+            // DWMWA_SYSTEMBACKDROP_TYPE is an attribute known only on Windows 11 22000+, and
+            // returns E_INVALIDARG before that.
             let backdrop_ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
@@ -665,8 +708,9 @@ impl Theme {
             )
             .is_ok();
 
-            // Mica が有効かつ延長要求があるときだけ帯高さぶんフレームを上へ延長する。無効／編集中
-            // （#833）は延長量 0（＝クライアント全面が通常描画）に戻し、従来の不透明帯を保つ。
+            // Extend the frame upward by the band height only when Mica is enabled and an extension
+            // is requested. When disabled / editing (#833), return to an extension of 0 (= the
+            // whole client area is drawn normally) and keep the conventional opaque band.
             let top = if backdrop_ok && extend {
                 header_height.max(0)
             } else {
@@ -684,10 +728,11 @@ impl Theme {
         }
     }
 
-    /// フレーム延長量だけを設定し直す（#833）。ダーク／バックドロップ属性は触らず、
-    /// `DwmExtendFrameIntoClientArea` の `cyTopHeight` のみを 0↔帯高さで切り替える軽い入口。
-    /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えするために使う（Mica 受理可否の
-    /// 再問い合わせを避け、ちらつき要因を減らす）。
+    /// Resets only the frame extension amount (#833). A light entry point that does not touch the
+    /// dark / backdrop attributes and only switches `cyTopHeight` of `DwmExtendFrameIntoClientArea`
+    /// between 0 and the band height. Used to effectively switch the band's Mica when entering and
+    /// leaving the Omnibar edit mode (it avoids re-querying whether Mica was accepted and reduces
+    /// a cause of flicker).
     pub fn set_header_frame_extension(&self, hwnd: HWND, top: i32) {
         use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
         use windows::Win32::UI::Controls::MARGINS;
@@ -702,40 +747,42 @@ impl Theme {
         }
     }
 
-    /// 実効テーマモード。`System` はレジストリから解決する。
+    /// The effective theme mode. `System` is resolved from the registry.
     ///
-    /// ハイコントラスト中は**設定に関わらず `Light` を返す**（#905）。この 1 点で、タイトルバーの
-    /// ダーク属性・`SetWindowTheme(DarkMode_*)`・アドレスバー / ステータスバーのダーク化がすべて
-    /// 抑止され、システムコントロールは OS のハイコントラストテーマで描かれる。実際の配色は
-    /// [`colors`](Self::colors) が返すハイコントラストのトークンが担うため、ここが `Light` でも
-    /// 自前描画の面が白くなることはない。
+    /// In high contrast it **returns `Light` regardless of the setting** (#905). With this one
+    /// point, the title bar's dark attribute, `SetWindowTheme(DarkMode_*)` and the darkening of
+    /// the address bar / status bar are all suppressed, and system controls are drawn with the
+    /// OS's high-contrast theme. The actual colors are carried by the high-contrast tokens that
+    /// [`colors`](Self::colors) returns, so even though this is `Light`, the custom-drawn
+    /// surfaces do not turn white.
     pub fn get_current_mode(&self) -> ThemeMode {
-        // `System` の解決に要るレジストリ読みは、ハイコントラストで結果が捨てられる場合は
-        // そもそも走らせない。
+        // The registry read needed to resolve `System` is not run at all when its result would
+        // be discarded in high contrast.
         if self.high_contrast {
             return effective_mode(self.mode, true, false);
         }
         effective_mode(self.mode, false, is_system_dark_mode())
     }
 
-    /// 実効モードが暗色か。
+    /// Whether the effective mode is dark.
     ///
-    /// `SetWindowTheme(DarkMode_*)` を配るかどうかの判定に使う。
-    /// [`get_current_mode`](Self::get_current_mode) がハイコントラスト中に `Light` を返すので、
-    /// ここも自動的に「ハイコントラストでは暗色化しない」になる（#905）。
+    /// Used to decide whether to hand out `SetWindowTheme(DarkMode_*)`.
+    /// [`get_current_mode`](Self::get_current_mode) returns `Light` in high contrast, so this too
+    /// automatically becomes "no darkening in high contrast" (#905).
     pub fn is_dark(&self) -> bool {
         self.get_current_mode() == ThemeMode::Dark
     }
 }
 
-/// システムのメニューフォント（`lfMenuFont`）を `dpi` に合わせて作る。
+/// Creates the system menu font (`lfMenuFont`) to match `dpi`.
 ///
-/// `Theme` を持たない自前ポップアップメニュー（#853）からも使うため、`Theme` のメソッドでは
-/// なく自由関数にしてある（[`Theme::create_system_menu_font`] はこれへ委譲する）。ここが
-/// 参照するのは DPI だけで、利用者のフォント設定（`font_family` / `font_size`）は**通さない**
-/// ——置き換え対象の標準メニューが `lfMenuFont` で描かれているため、そちらへ揃える。
+/// It is also used by the custom pop-up menu (#853), which has no `Theme`, so it is a free
+/// function rather than a `Theme` method ([`Theme::create_system_menu_font`] delegates to it).
+/// It refers only to the DPI and **does not pass** the user's font settings (`font_family` /
+/// `font_size`) — the standard menu it replaces is drawn with `lfMenuFont`, so it aligns with
+/// that.
 ///
-/// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+/// The caller is responsible for releasing a font that is no longer needed with `DeleteObject`.
 pub fn create_menu_font(
     dpi: u32,
 ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
@@ -752,7 +799,7 @@ pub fn create_menu_font(
             windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )?;
 
-        // lfMenuFont を使用
+        // Use lfMenuFont
         let mut logfont = ncm.lfMenuFont;
 
         // SystemParametersInfo returns metrics for 96 DPI usually.
@@ -769,10 +816,11 @@ pub fn create_menu_font(
     }
 }
 
-/// 設定モード・ハイコントラスト・システムのダーク設定から実効モードを決める（#905）。
+/// Decides the effective mode from the configured mode, high contrast and the system's dark
+/// setting (#905).
 ///
-/// `Theme` から切り出した純関数。ハイコントラストの状態は OS 設定なのでテストから作れないが、
-/// 決定規則そのものはここで固定できる。
+/// A pure function cut out of `Theme`. The high-contrast state is an OS setting, so a test cannot
+/// produce it, but the decision rule itself can be pinned down here.
 fn effective_mode(mode: ThemeMode, high_contrast: bool, system_dark: bool) -> ThemeMode {
     if high_contrast {
         return ThemeMode::Light;
@@ -789,11 +837,12 @@ fn effective_mode(mode: ThemeMode, high_contrast: bool, system_dark: bool) -> Th
     }
 }
 
-/// システムがダークモードかどうかを判定する
+/// Determines whether the system is in dark mode
 ///
-/// `AppsUseLightTheme` は「ライトなら 1」なので 0 のときだけダーク。値が無い・型が違う・キーが
-/// 開けないといった読めない場合は**ライト扱い**（`false`）に落とす。この既定は Windows 側の
-/// 既定（値未設定＝ライト）と一致しており、崩すと初期状態のマシンでいきなり暗くなる。
+/// `AppsUseLightTheme` is "1 for light", so only 0 means dark. When it cannot be read — no value,
+/// a wrong type, or the key cannot be opened — it falls to **treated as light** (`false`). This
+/// default matches Windows' own default (value unset = light), and breaking it would make a
+/// machine in its initial state suddenly dark.
 pub fn is_system_dark_mode() -> bool {
     RegKey::open(
         HKEY_CURRENT_USER,
@@ -803,11 +852,12 @@ pub fn is_system_dark_mode() -> bool {
     .is_some_and(|v| v == 0)
 }
 
-/// ハイコントラストが有効かを判定する（#905）。
+/// Determines whether high contrast is on (#905).
 ///
-/// `HCF_AVAILABLE`（＝切り替え可能）ではなく `HCF_HIGHCONTRASTON`（＝現に有効）だけを見る。
-/// 問い合わせに失敗した場合は**無効扱い**に落とす。ハイコントラストでない機で誤って
-/// システム配色へ倒れる方が、ハイコントラストの機で Fluent のまま残るより影響が広いため。
+/// Looks only at `HCF_HIGHCONTRASTON` (= currently on), not `HCF_AVAILABLE` (= can be switched).
+/// If the query fails it falls to **treated as off**. This is because wrongly falling to the
+/// system colors on a machine without high contrast has a wider impact than staying Fluent on a
+/// machine with high contrast.
 pub fn is_high_contrast() -> bool {
     use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 
@@ -815,8 +865,8 @@ pub fn is_high_contrast() -> bool {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
     };
-    // SAFETY: `SPI_GETHIGHCONTRAST` は `cbSize` を埋めた `HIGHCONTRASTW` への書き込みを行う。
-    //         バッファはこのスタック上の値で、サイズも構造体そのものと一致する。
+    // SAFETY: `SPI_GETHIGHCONTRAST` writes into a `HIGHCONTRASTW` whose `cbSize` is filled in.
+    //         The buffer is a value on this stack, and its size matches the struct itself.
     let ok = unsafe {
         SystemParametersInfoW(
             windows::Win32::UI::WindowsAndMessaging::SPI_GETHIGHCONTRAST,
@@ -835,7 +885,8 @@ mod tests {
     use crate::domain::config::ThemeConfig;
     use crate::domain::tag::TagColor;
 
-    /// タブの色帯（#1437）はハイコントラストでは全色 `None`（バッジ・タグ色帯と同じ判断）。
+    /// The tab color band (#1437) is `None` for every color in high contrast (the same decision
+    /// as the badges and the tag color band).
     #[test]
     fn tab_accent_hidden_in_high_contrast() {
         let tokens = ColorTokens::high_contrast(SystemColors {
@@ -851,14 +902,16 @@ mod tests {
             assert_eq!(
                 colors.accent_for(*color),
                 None,
-                "{color:?} がハイコントラストで色を返している"
+                "{color:?} returns a color in high contrast"
             );
         }
     }
 
-    /// 入力欄の上の hover／押下は、島の面から「明暗の手前側」へ寄る（#2609）。ライトは面より
-    /// 暗く、ダークは面より明るい。地へ合成済みの `subtle_fill_*` を島へ載せると、ダークで島より
-    /// 暗い穴になって向きが反転する（セルフレビューの指摘）。DriveBar もこの値を共有する。
+    /// Hover / press on an input field moves from the island's surface toward "the near side of
+    /// light and dark" (#2609). Light is darker than the surface and dark is lighter than the
+    /// surface. Laying the `subtle_fill_*` already composited onto the background over the island
+    /// makes a hole darker than the island in dark and reverses the direction (pointed out in the
+    /// self-review). The DriveBar shares this value as well.
     #[test]
     fn hover_on_input_fields_moves_away_from_the_field_in_the_right_direction() {
         fn luma(c: COLORREF) -> u32 {
@@ -878,17 +931,26 @@ mod tests {
             ] {
                 let v = luma(c);
                 if is_dark {
-                    assert!(v > field, "ダークの {name} が島より暗い: {:#08x}", c.0);
+                    assert!(
+                        v > field,
+                        "dark {name} is darker than the island: {:#08x}",
+                        c.0
+                    );
                 } else {
-                    assert!(v < field, "ライトの {name} が島より明るい: {:#08x}", c.0);
+                    assert!(
+                        v < field,
+                        "light {name} is lighter than the island: {:#08x}",
+                        c.0
+                    );
                 }
             }
         }
     }
 
-    /// ヘッダーの入力欄 3 か所（パンくずの島・編集時の EDIT・DriveBar）が同じ面を共有する
-    /// こと（#2609）。1 か所だけ別のトークンへ戻すと、パンくず ⇄ 編集の切り替えや隣の島との
-    /// 並びで面の色が食い違う。
+    /// The three input fields of the header (the breadcrumb's island, the EDIT while editing, and
+    /// the DriveBar) share the same surface (#2609). If only one is put back to a different token,
+    /// the surface color disagrees when switching between breadcrumb ⇄ editing and in the
+    /// alignment with the neighboring island.
     #[test]
     fn header_input_fields_share_one_fill() {
         for is_dark in [false, true] {
@@ -898,37 +960,41 @@ mod tests {
             assert_eq!(crumb.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
             assert_eq!(drive.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
         }
-        // 実測した COMBOBOX の面（ライト #FFFFFF / ダーク #383838）。
+        // The measured COMBOBOX surface (light #FFFFFF / dark #383838).
         let light = ColorTokens::new(false, AccentColors::DEFAULT);
         let dark = ColorTokens::new(true, AccentColors::DEFAULT);
         assert_eq!(light.input_field_fill, COLORREF(0x00FF_FFFF));
         assert_eq!(dark.input_field_fill, COLORREF(0x0038_3838));
     }
 
-    /// パンくずの入力欄の島（#2609）は帯・hover の面と区別でき、枠は面と区別できること。
+    /// The breadcrumb's input-field island (#2609) can be told apart from the band and the hover
+    /// surface, and its border can be told apart from the surface.
     #[test]
     fn breadcrumb_colors_field_differs_from_band() {
         for is_dark in [false, true] {
             let c =
                 BreadcrumbColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
-            assert_ne!(c.field_bg, c.bg, "is_dark={is_dark}: 島が帯に同化している");
+            assert_ne!(
+                c.field_bg, c.bg,
+                "is_dark={is_dark}: the island blends into the band"
+            );
             assert_ne!(
                 c.field_border, c.field_bg,
-                "is_dark={is_dark}: 枠が面に沈む"
+                "is_dark={is_dark}: the border sinks into the surface"
             );
             assert_ne!(
                 c.field_hover_bg, c.field_bg,
-                "is_dark={is_dark}: hover で面が変わらない"
+                "is_dark={is_dark}: the surface does not change on hover"
             );
             assert_ne!(
                 c.field_hover_bg, c.hover_bg,
-                "is_dark={is_dark}: hover が帯の hover と同値"
+                "is_dark={is_dark}: hover has the same value as the band's hover"
             );
         }
     }
 
-    /// ハイコントラストの島はシステム色そのもの（枠 = WindowText、面 = Window）。
-    /// `Theme::new` は実機の HC を読むので、トークンを直接組む。
+    /// The high-contrast island is the system colors themselves (border = WindowText, surface =
+    /// Window). `Theme::new` reads the real machine's HC, so the tokens are built directly.
     #[test]
     fn breadcrumb_colors_high_contrast_field_uses_system_colors() {
         let sys = SystemColors {
@@ -943,18 +1009,21 @@ mod tests {
         assert!(c.high_contrast);
         assert_eq!(c.field_border, sys.window_text);
         assert_eq!(c.field_bg, sys.window);
-        assert_eq!(c.field_hover_bg, c.field_bg, "HC は面を塗り替えない");
+        assert_eq!(
+            c.field_hover_bg, c.field_bg,
+            "HC does not repaint the surface"
+        );
     }
 
-    /// タブの色帯（#1437）はライト/ダークで実効色が異なる。
+    /// The tab color band (#1437) has a different effective color in light and dark.
     #[test]
     fn tab_accent_differs_between_light_and_dark() {
         let light = TabColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT));
         let dark = TabColors::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT));
         for color in TagColor::ALL {
-            let l = light.accent_for(*color).expect("ライトでは色が出る");
-            let d = dark.accent_for(*color).expect("ダークでは色が出る");
-            assert_ne!(l.0, d.0, "{color:?} がライト/ダークで同じ色になっている");
+            let l = light.accent_for(*color).expect("a color appears in light");
+            let d = dark.accent_for(*color).expect("a color appears in dark");
+            assert_ne!(l.0, d.0, "{color:?} has the same color in light and dark");
         }
     }
 
@@ -986,47 +1055,51 @@ mod tests {
 
     #[test]
     fn high_contrast_forces_light_regardless_of_setting_or_os() {
-        // 実効モードが `Light` に落ちることが、タイトルバーのダーク属性・
-        // `SetWindowTheme(DarkMode_*)`・アドレスバー/ステータスバーのダーク化を一括で
-        // 抑止する仕組みそのもの（#905）。設定が Dark でも、OS がダークでも崩さない。
+        // The effective mode falling to `Light` is itself the mechanism that suppresses, in one
+        // stroke, the title bar's dark attribute, `SetWindowTheme(DarkMode_*)` and the darkening
+        // of the address bar / status bar (#905). It does not break even if the setting is Dark
+        // or the OS is dark.
         for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
             for system_dark in [false, true] {
                 assert_eq!(
                     effective_mode(mode, true, system_dark),
                     ThemeMode::Light,
-                    "mode={mode:?} system_dark={system_dark} でライトへ落ちていない"
+                    "mode={mode:?} system_dark={system_dark} did not fall to light"
                 );
             }
         }
     }
 
-    /// ハイコントラスト中は設定が `Dark` でも [`Theme::is_dark`] が偽を返すこと（#905 / #1362）。
+    /// In high contrast, [`Theme::is_dark`] returns false even when the setting is `Dark` (#905 /
+    /// #1362).
     ///
-    /// この 1 点で `SetWindowTheme(DarkMode_*)` の配布がすべて止まる。プレビューの子コントロール
-    /// （本文の EDIT・検索の入力欄）もこの値でスクロールバーの明暗を決めるので、ここが真に
-    /// 転ぶと OS のハイコントラストテーマの上へ暗色のつまみが乗る。
+    /// With this one point, every handing out of `SetWindowTheme(DarkMode_*)` stops. The
+    /// preview's child controls (the body EDIT and the search input field) also decide the
+    /// scrollbar's light/dark by this value, so if it flips to true, a dark thumb lands on top of
+    /// the OS's high-contrast theme.
     #[test]
     fn high_contrast_never_reports_dark() {
         for is_dark in [false, true] {
             let hc = alternating_theme(ThemeConfig::default(), is_dark, true);
             assert!(
                 !hc.is_dark(),
-                "is_dark={is_dark}: ハイコントラストでは暗色化を配らない"
+                "is_dark={is_dark}: darkening is not handed out in high contrast"
             );
-            // 対照: 同じ設定でハイコントラストでなければ、設定どおりに返る。
+            // Control: with the same setting but without high contrast, it returns as configured.
             let plain = alternating_theme(ThemeConfig::default(), is_dark, false);
             assert_eq!(
                 plain.is_dark(),
                 is_dark,
-                "is_dark={is_dark}: 通常時は設定どおり"
+                "is_dark={is_dark}: as configured in normal times"
             );
         }
     }
 
-    /// #1430 のテスト用に、OS の状態へ依存しない `Theme` を組む。
+    /// Builds a `Theme` that does not depend on the OS state, for the tests of #1430.
     ///
-    /// `Theme::new` は `refresh_colors()` でシステムのハイコントラスト設定とダークモードを
-    /// 読む。判定そのものを測りたいので、読み終えた値をここで決め打ちへ置き換える。
+    /// `Theme::new` reads the system's high-contrast setting and dark mode with
+    /// `refresh_colors()`. Since we want to measure the decision itself, the values just read are
+    /// replaced here with fixed ones.
     fn alternating_theme(config: ThemeConfig, is_dark: bool, high_contrast: bool) -> Theme {
         let mut theme = Theme::new(&Some(config));
         theme.mode = if is_dark {
@@ -1057,7 +1130,7 @@ mod tests {
         }
     }
 
-    /// #1430: 既定はオフ。`[theme]` セクションごと無い config でも帯を敷かない。
+    /// #1430: The default is off. Even a config with no `[theme]` section at all lays no band.
     #[test]
     fn alternating_rows_are_off_until_asked_for() {
         assert_eq!(Theme::new(&None).alternating_row_fill(), None);
@@ -1067,19 +1140,23 @@ mod tests {
         );
     }
 
-    /// #1430: オンならトークンからの導出色。**ライトは地より暗く・ダークは地より明るく**なる。
+    /// #1430: When on, the color is derived from the tokens. **Light is darker than the
+    /// background and dark is lighter than the background.**
     ///
-    /// 方向まで測るのは、下地をレイヤー色ではなく地（`base`）へ取り違えると、ライトで
-    /// 「わずかに明るい」側の色が出てしまい、帯が消えるか逆向きになるため。
+    /// The direction is measured too because, if the base were mistaken for the background
+    /// (`base`) instead of the layer color, a color on the "slightly lighter" side would come out
+    /// in light, and the band would vanish or point the opposite way.
     #[test]
     fn the_derived_stripe_moves_away_from_the_list_background() {
         for is_dark in [false, true] {
             let theme = alternating_theme(alternating_on(), is_dark, false);
-            let fill = theme.alternating_row_fill().expect("オンなら色が出る");
+            let fill = theme
+                .alternating_row_fill()
+                .expect("a color appears when on");
             assert_eq!(
                 fill,
                 theme.colors().list_alternating_fill,
-                "is_dark={is_dark}: 導出色が使われていない"
+                "is_dark={is_dark}: the derived color is not used"
             );
 
             let luminance = |c: COLORREF| {
@@ -1088,17 +1165,27 @@ mod tests {
             };
             let ground = luminance(theme.colors().layer_fill_default);
             let stripe = luminance(fill);
-            assert_ne!(stripe, ground, "is_dark={is_dark}: 地と同色で帯が見えない");
+            assert_ne!(
+                stripe, ground,
+                "is_dark={is_dark}: same color as the background, so the band is invisible"
+            );
             if is_dark {
-                assert!(stripe > ground, "ダークは地よりわずかに明るく: {fill:?}");
+                assert!(
+                    stripe > ground,
+                    "dark is slightly lighter than the background: {fill:?}"
+                );
             } else {
-                assert!(stripe < ground, "ライトは地よりわずかに暗く: {fill:?}");
+                assert!(
+                    stripe < ground,
+                    "light is slightly darker than the background: {fill:?}"
+                );
             }
         }
     }
 
-    /// #1430: ハイコントラストでは設定に関わらず敷かない（#905 / #865 / #1429 と同じ判断）。
-    /// 上書きの色を書いてあっても同じ——システムの想定外の色を混ぜない。
+    /// #1430: In high contrast no band is laid regardless of the setting (the same decision as
+    /// #905 / #865 / #1429). The same goes even when an override color is written — colors the
+    /// system does not expect are not mixed in.
     #[test]
     fn high_contrast_never_stripes_even_when_a_color_is_pinned() {
         let config = ThemeConfig {
@@ -1116,7 +1203,8 @@ mod tests {
         }
     }
 
-    /// #1430: 上書きはテーマごとに効き、書いていない側は導出色のまま。
+    /// #1430: An override takes effect per theme, and the side not written stays the derived
+    /// color.
     #[test]
     fn the_override_applies_to_the_theme_it_was_written_for() {
         let config = ThemeConfig {
@@ -1133,15 +1221,16 @@ mod tests {
         assert_eq!(
             dark.alternating_row_fill(),
             Some(dark.colors().list_alternating_fill),
-            "ダーク側を書いていないので導出色のまま"
+            "the dark side is not written, so it stays the derived color"
         );
     }
 
-    /// #1430: 読めない綴りは**そのキーだけ**を捨てて導出色へ落ちる。
+    /// #1430: An unreadable spelling drops **only that key** and falls to the derived color.
     ///
-    /// 色を型で持つと綴り 1 つの誤りで `AppConfig` 全体のデシリアライズが失敗し、設定が
-    /// まるごと既定へ戻る（`[file_colors]` と同じ理由）。落ち方は「帯が出ない」ではなく
-    /// 「既定の帯が出る」であること。
+    /// If the color were held as a type, one misspelling would fail the deserialization of the
+    /// whole `AppConfig` and the settings would all revert to the defaults (the same reason as
+    /// `[file_colors]`). The way it falls must be "the default band appears", not "no band
+    /// appears".
     #[test]
     fn an_unreadable_color_falls_back_to_the_derived_stripe() {
         for spelling in ["", "#ABC", "#GGHHII", "123456789", "rebeccapurple"] {
@@ -1157,12 +1246,13 @@ mod tests {
             assert_eq!(
                 theme.alternating_row_fill(),
                 Some(theme.colors().list_alternating_fill),
-                "{spelling:?} で導出色へ落ちていない"
+                "{spelling:?} did not fall to the derived color"
             );
         }
     }
 
-    /// #1430: 色だけ書いてもオンにはならない（スイッチは `alternating_rows` の 1 本）。
+    /// #1430: Writing only a color does not switch it on (the switch is the single
+    /// `alternating_rows`).
     #[test]
     fn pinning_a_color_does_not_switch_the_feature_on() {
         let theme = alternating_theme(
@@ -1179,8 +1269,9 @@ mod tests {
 
     #[test]
     fn high_contrast_tab_colors_separate_the_selected_tab_from_the_rest() {
-        // ハイコントラストでは地とコンテンツレイヤーが同色なので、選択タブを面で区別できないと
-        // どのタブが選択中か分からなくなる（#905）。文字色も面に合わせて分かれること。
+        // In high contrast the background and the content layer have the same color, so if the
+        // selected tab cannot be told apart by its surface, it becomes unclear which tab is
+        // selected (#905). The text color must also differ to match the surface.
         let sys = SystemColors {
             window: COLORREF(0x00_00_00_00),
             window_text: COLORREF(0x00_FF_FF_FF),
@@ -1194,7 +1285,8 @@ mod tests {
         assert_ne!(hc.tab_selected_text_color, hc.tab_selected_bg);
         assert!(hc.high_contrast);
 
-        // ライト/ダークでは選択タブの文字色は通常タブと同じ（見た目を変えない）。
+        // In light/dark the selected tab's text color is the same as a normal tab's (the look does
+        // not change).
         for is_dark in [false, true] {
             let t = TabColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
             assert_eq!(t.tab_selected_text_color, t.tab_text_color);
@@ -1202,8 +1294,8 @@ mod tests {
         }
     }
 
-    /// 描画効果の設定（#1421）を `[theme]` から読み取る。`None`（セクションごと無い）は
-    /// 既定の `ThemeConfig` と同じで、どちらも許可側。
+    /// Reads the drawing-effect settings (#1421) from `[theme]`. `None` (no section at all) is the
+    /// same as the default `ThemeConfig`, and both are on the allowing side.
     #[test]
     fn theme_reads_the_effect_settings_from_the_config() {
         use crate::domain::config::ThemeConfig;
@@ -1221,10 +1313,12 @@ mod tests {
         assert!(!off.animations_allowed());
     }
 
-    /// バックドロップを要求してよいかは、**手動設定とハイコントラストの両方**で落ちる。
+    /// Whether the backdrop may be requested is turned off by **both the manual setting and high
+    /// contrast**.
     ///
-    /// 実機の `apply_window_frame_attributes` とポップアップメニューの Acrylic はどちらも
-    /// この 1 つの述語を見る（片方だけ直しても他方が緑にならないよう、判定を分けない）。
+    /// The real `apply_window_frame_attributes` and the pop-up menu's Acrylic both look at this
+    /// one predicate (the decision is not split, so that fixing only one does not turn the other
+    /// green).
     #[test]
     fn either_the_setting_or_high_contrast_forbids_the_backdrop() {
         let mut theme = Theme::new(&None);
@@ -1240,7 +1334,7 @@ mod tests {
             assert_eq!(
                 theme.backdrop_requested(),
                 expected,
-                "設定={allowed} ハイコントラスト={high_contrast}"
+                "setting={allowed} high_contrast={high_contrast}"
             );
         }
     }

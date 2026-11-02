@@ -1,6 +1,6 @@
-// キーイベントフィルター
-// メッセージループ内でキーイベントをフィルター処理し、
-// ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
+// Key event filter
+// Filters key events inside the message loop and suppresses
+// the default behavior of the ListView (such as its incremental search)
 
 use crate::presentation::components::preview_host::PreviewFocus;
 use crate::presentation::keyboard::binding;
@@ -24,12 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_COMMAND, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
-/// `WM_SYSKEYDOWN`（素通し集合の外・vkey 単位の Alt レーン）での横取り判定（#1037 / #1380）。
+/// The interception decision for `WM_SYSKEYDOWN` (outside the pass-through set, the per-vkey Alt
+/// lane) (#1037 / #1380).
 ///
-/// 従来の [`binding::intercept_alt_in_view`] に加え、インクリメンタルサーチの起動修飾が `Alt`
-/// を含む設定（`isearch_direction` が内包する A〜Z 限定・修飾完全一致の判定）でも横取りする。
-/// 実効起動修飾 `keys` を引数に取る純関数版で、[`binding::isearch_keys`] はテストから
-/// 差し替えられないため分離してある。
+/// In addition to the existing [`binding::intercept_alt_in_view`], it also intercepts with a
+/// setting where the launch modifier of the incremental search includes `Alt` (the A–Z-only,
+/// exact-modifier-match decision that `isearch_direction` contains). It is the pure-function
+/// version that takes the effective launch modifiers `keys` as an argument, and it is separated
+/// because [`binding::isearch_keys`] cannot be swapped from a test.
 fn intercept_alt_isearch_with(
     vkey: u16,
     ctrl: bool,
@@ -50,26 +52,31 @@ fn intercept_alt_isearch_with(
                 .is_some())
 }
 
-/// 二段ストロークの 2 打目待ち（#1351）のあいだに届いた打鍵をどうするか。
+/// What to do with a keystroke that arrives while waiting for the second stroke of a two-stroke
+/// sequence (#1351).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PendingKeyAction {
-    /// 修飾キーそのもの（`Ctrl+K` の `Ctrl` の押し下げ等）。待ちを保ったまま通常処理へ。
+    /// A modifier key itself (such as the press of `Ctrl` in `Ctrl+K`). Go on to normal handling
+    /// while keeping the wait.
     Keep,
-    /// 1 打目の長押し（キーリピート）。待ちを保ち、**後段へも流さずに捨てる**。流すと、
-    /// プレフィックスは横取りレーンに載っているので同じキーが dispatch へ届き、2 打目として
-    /// 待ちを解いてしまう（`"X X"` があれば長押しだけで実行される）。
+    /// Holding down the first stroke (key repeat). Keep the wait and **discard it without passing
+    /// it to the later stages**. If it were passed on, the prefix is on an intercept lane, so the
+    /// same key would reach dispatch and resolve the wait as the second stroke (if `"X X"`
+    /// exists, merely holding the key would run it).
     Swallow,
-    /// 一覧 / ツリーへの打鍵。無条件に dispatch へ送り、そこで 2 打目として解決する。
+    /// A keystroke to the list / tree. Send it unconditionally to dispatch and resolve it there as
+    /// the second stroke.
     Forward,
-    /// 一覧 / ツリーの外への打鍵。待ちを解いてから通常処理へ（アドレスバーへ打った文字が
-    /// 2 打目にならないように）。
+    /// A keystroke outside the list / tree. Resolve the wait and then go on to normal handling (so
+    /// that a character typed into the address bar does not become the second stroke).
     Cancel,
 }
 
-/// 2 打目として数えないキー（#1351）。単独では何も起きない修飾キー・ロックキーと、IME の
-/// 切り替え / 変換にかかわるキー（`VK_PROCESSKEY` は IME が変換中の打鍵を置き換えたもの）。
-/// `Ctrl+K` を 2 打目にしたとき先に届く `Ctrl` の押し下げや、待っている間の 半角/全角 で
-/// 待ちが解けてしまわないようにする。
+/// Keys that are not counted as the second stroke (#1351). Modifier keys and lock keys, which do
+/// nothing by themselves, and the keys involved in IME switching / conversion (`VK_PROCESSKEY` is
+/// what the IME substitutes for a keystroke during conversion). This keeps the wait from being
+/// resolved by the `Ctrl` press that arrives first when `Ctrl+K` is the second stroke, or by the
+/// Hankaku/Zenkaku (half-width/full-width) key while waiting.
 fn is_modifier_only_key(vkey: u16) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CAPITAL, VK_CONVERT, VK_IME_OFF, VK_IME_ON, VK_KANA, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
@@ -92,13 +99,13 @@ fn is_modifier_only_key(vkey: u16) -> bool {
         VK_NUMLOCK,
         VK_SCROLL,
         VK_PROCESSKEY,
-        // IME: かな / 漢字（同値）・変換・無変換・IME オン / オフ。
+        // IME: Kana / Kanji (same value), Convert, Nonconvert, IME on / off.
         VK_KANA,
         VK_CONVERT,
         VK_NONCONVERT,
         VK_IME_ON,
         VK_IME_OFF,
-        // JIS 配列の 英数（CapsLock）・カタカナ・ひらがな・半角/全角（2 値）。
+        // On the JIS layout: Eisu (CapsLock), Katakana, Hiragana, Hankaku/Zenkaku (2 values).
         VK_OEM_ATTN,
         VK_OEM_FINISH,
         VK_OEM_COPY,
@@ -109,16 +116,18 @@ fn is_modifier_only_key(vkey: u16) -> bool {
     .any(|k| k.0 == vkey)
 }
 
-/// 待ち中の打鍵の扱いを決める純関数（#1351）。`in_view` は打鍵先が一覧かツリーか、
-/// `alt_down` は `Alt` 押下（`lParam` の `KF_ALTDOWN`）、`repeat` はキーリピート（`lParam` の
-/// bit 30＝直前も押されていた）。
+/// A pure function that decides how to treat a keystroke during the wait (#1351). `in_view` is
+/// whether the keystroke target is the list or the tree, `alt_down` is the `Alt` press
+/// (`KF_ALTDOWN` of `lParam`), and `repeat` is the key repeat (bit 30 of `lParam` = it was also
+/// down just before).
 ///
-/// - **リピートは待ちを保って捨てる。** 待っている間に届くリピートは 1 打目を押しっぱなしにしたもの
-///   （2 打目の押し下げは最初の 1 回で待ちを解くので、その後のリピートは待ちの外で届く）。
-///   2 打目として数えると、長押しで「`X X` には何も割り当てられていません」になる。
-/// - **`Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す。** どちらも予約キー（ウィンドウを閉じる /
-///   システムメニュー）で、束縛表が奪わないことを約束しているキー。2 打目として飲み込むと
-///   待っている間だけウィンドウを閉じられなくなる。
+/// - **A repeat keeps the wait and is discarded.** A repeat that arrives while waiting is the
+///   first stroke held down (the press of the second stroke resolves the wait on its first
+///   occurrence, so later repeats arrive outside the wait). If it were counted as the second
+///   stroke, holding the key would give "`X X` is not assigned to anything".
+/// - **`Alt+F4` / `Alt+Space` resolve the wait and pass to the OS.** Both are reserved keys
+///   (close the window / the system menu), which the binding table promises not to take. If they
+///   were swallowed as the second stroke, the window could not be closed only while waiting.
 fn pending_key_action(in_view: bool, vkey: u16, alt_down: bool, repeat: bool) -> PendingKeyAction {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_SPACE};
     if is_modifier_only_key(vkey) {
@@ -134,21 +143,21 @@ fn pending_key_action(in_view: bool, vkey: u16, alt_down: bool, repeat: bool) ->
     }
 }
 
-/// フォーカスが当たっているコントロールの種別
+/// The kind of the control that has the focus
 enum ActiveControl {
     ListView,
     TreeView,
     AddressBar,
     FilterInput,
     CommandInput,
-    /// プレビューペインの本文（ホスト自身か本文の EDIT）。#1362
+    /// The body of the preview pane (the host itself or the EDIT of the body). #1362
     Preview,
-    /// プレビューペインの検索バーの入力欄。#1362
+    /// The input field of the find bar of the preview pane. #1362
     PreviewFind,
     Unknown,
 }
 
-/// メッセージループ内でキーイベントをフィルター処理する構造体
+/// The struct that filters key events inside the message loop
 pub struct KeyEventFilter {
     main_hwnd: HWND,
     provider: Box<dyn KeyboardStateProvider>,
@@ -162,7 +171,7 @@ pub struct KeyEventFilter {
 }
 
 impl KeyEventFilter {
-    /// 新しい KeyEventFilter を作成
+    /// Creates a new KeyEventFilter
     pub fn new(main_hwnd: HWND) -> Self {
         Self {
             main_hwnd,
@@ -177,7 +186,7 @@ impl KeyEventFilter {
         }
     }
 
-    /// テスト用にプロバイダーを指定して作成
+    /// Creates one with a specified provider, for tests
     pub fn new_with_provider(main_hwnd: HWND, provider: Box<dyn KeyboardStateProvider>) -> Self {
         Self {
             main_hwnd,
@@ -192,7 +201,7 @@ impl KeyEventFilter {
         }
     }
 
-    /// フォーカス状態からアクティブなコントロール種別を判定する
+    /// Determines the kind of the active control from the focus state
     ///
     /// # Safety
     ///
@@ -211,7 +220,8 @@ impl KeyEventFilter {
             unsafe { GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut())) };
         let focus_parent = self.provider.get_parent(focus_hwnd);
 
-        // ListView 判定: アクティブペインのリストビューが対象メッセージの送信元か確認
+        // ListView check: confirm whether the list view of an active pane is the sender of the
+        // message
         let is_list_view = state
             .ui
             .pane_manager
@@ -223,15 +233,16 @@ impl KeyEventFilter {
             return ActiveControl::ListView;
         }
 
-        // TreeView 判定
+        // TreeView check
         if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
             && state.ui.layout_state.show_tree_view
         {
             return ActiveControl::TreeView;
         }
 
-        // プレビューペイン（#1362）。本文と検索の入力欄を別レーンに分ける——畳むと検索語に
-        // `/` や英字を打てなくなる。当たり判定はホスト自身が持つ（`focus_kind`）。
+        // The preview pane (#1362). The body and the input field of the search are split into
+        // separate lanes — if they were merged, `/` and letters could not be typed into a search
+        // word. The hit test is held by the host itself (`focus_kind`).
         if let Some(host) = state.ui.ui_components.preview_host.as_ref() {
             match host.focus_kind(focus_hwnd) {
                 Some(PreviewFocus::Body) => return ActiveControl::Preview,
@@ -240,9 +251,9 @@ impl KeyEventFilter {
             }
         }
 
-        // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
-        // モードでハンドラーを振り分ける: フィルターモードは FilterInput（Esc/Enter を横取り）、
-        // それ以外はパス編集の AddressBar。
+        // Omnibar (the single COMBOBOX of the address bar row, #644) check. When the focus is on
+        // the Omnibar, dispatch the handler by mode: filter mode is FilterInput (intercepts
+        // Esc/Enter), everything else is AddressBar for path editing.
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
             if focus_hwnd == ab_hwnd
@@ -254,23 +265,25 @@ impl KeyEventFilter {
             {
                 use crate::presentation::components::omnibar::OmnibarMode;
                 match state.ui.ui_components.omnibar_mode {
-                    // 検索モード（#649）のキー処理はフィルターと同一（Esc/Enter を横取りして
-                    // アプリ側処理へ、F4/↑/↓ は履歴走査を防ぐため握り潰し）なので共用する。
-                    // マークモード（#860）も同様（Enter で確定・Esc で解除）。
-                    // ツリー絞り込み（#1447）も同じ（Enter でツリーへフォーカス・Esc で解除）。
+                    // The key handling of search mode (#649) is the same as the filter's
+                    // (intercept Esc/Enter for application-side handling, swallow F4/↑/↓ to
+                    // prevent history walking), so it is shared. Mark mode (#860) is the same
+                    // (Enter confirms, Esc clears). Tree filtering (#1447) is the same too (Enter
+                    // focuses the tree, Esc clears).
                     OmnibarMode::Filter
                     | OmnibarMode::TreeFilter
                     | OmnibarMode::Search
                     | OmnibarMode::Mark => {
                         return ActiveControl::FilterInput;
                     }
-                    // タブ一覧（#1392）・場所へ移動（#1425）も同じ器・同じ打鍵
-                    // （↑/↓ で候補選択、Enter/Esc だけ横取り）。
+                    // The tab list (#1392) and "Go to place" (#1425) have the same container and
+                    // the same keystrokes (↑/↓ select a candidate, only Enter/Esc are
+                    // intercepted).
                     OmnibarMode::Command | OmnibarMode::Tabs | OmnibarMode::Go => {
                         return ActiveControl::CommandInput;
                     }
-                    // パンくずモードでは COMBOBOX が隠れておりフォーカスも持たないが、
-                    // 万一フォーカスが残っていた場合もパス編集として扱って害はない（#676）。
+                    // In breadcrumb mode the COMBOBOX is hidden and holds no focus, but should the
+                    // focus remain, treating it as path editing does no harm (#676).
                     OmnibarMode::Edit | OmnibarMode::Breadcrumb => {
                         return ActiveControl::AddressBar;
                     }
@@ -281,14 +294,15 @@ impl KeyEventFilter {
         ActiveControl::Unknown
     }
 
-    /// フォーカス非依存コマンド（#906）を引けたら main へ送って `true`。
+    /// If a focus-independent command (#906) can be looked up, sends it to main and returns
+    /// `true`.
     ///
-    /// [`GlobalKeyHandler`] が同じことをしているが、そちらは**専用ハンドラーで打ち切る経路
-    /// （インラインリネーム / プレビューの検索バー）より後**にある。打ち切る側が「それでも
-    /// 通したい」と判断したときのために、ここへ切り出してある。
+    /// The [`GlobalKeyHandler`] does the same, but that one is **after the routes that cut off
+    /// with a dedicated handler (the inline rename / the find bar of the preview)**. It is split
+    /// out here for when the cutting-off side decides "I want it through anyway".
     ///
-    /// 許可リストは [`binding::focus_independent_command_for`] がファンクションキーに絞るので、
-    /// 入力欄で呼んでも語の打鍵は奪わない。
+    /// The allowlist is narrowed to function keys by [`binding::focus_independent_command_for`],
+    /// so even calling it in an input field does not steal the keystrokes of a word.
     ///
     /// [`GlobalKeyHandler`]: crate::presentation::keyboard::handlers::global::GlobalKeyHandler
     fn take_focus_independent(&self, state: &WindowState, vkey: u16) -> bool {
@@ -298,7 +312,8 @@ impl KeyEventFilter {
             shift: self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
             alt: self.provider.get_key_state(VK_MENU.0 as i32) < 0,
         };
-        // 戻る先のペインの割当で引く（#1351。`GlobalKeyHandler` と同じ）。
+        // Look up by the binding of the pane to return to (#1351. The same as
+        // `GlobalKeyHandler`).
         let scope = state.ui.layout_state.last_focused_pane.binding_scope();
         match binding::focus_independent_command_for(chord, scope) {
             Some(id) => {
@@ -310,10 +325,11 @@ impl KeyEventFilter {
         }
     }
 
-    /// フォーカスがインラインリネーム（#899 リスト / #1050 ツリー）の EDIT にあるか。
+    /// Whether the focus is in the EDIT of the inline rename (#899 list / #1050 tree).
     ///
-    /// EDIT はビューの子として重ねられており、リストビュー・ツリービューが子ウィンドウを持つのは
-    /// この編集中だけ。したがって「フォーカスの親がいずれかのビュー」＝編集中と判定できる。
+    /// The EDIT is overlaid as a child of the view, and the list view and the tree view have a
+    /// child window only during this editing. Therefore "the parent of the focus is one of the
+    /// views" can be judged as being in editing.
     fn is_inline_rename_edit(&self, state: &WindowState, focus_hwnd: HWND) -> bool {
         let parent = self.provider.get_parent(focus_hwnd);
         if parent.is_invalid() {
@@ -337,7 +353,7 @@ impl KeyEventFilter {
             .any(|lv| lv.get_handle() == parent)
     }
 
-    /// `focus` がこの主窓のフローティングプレビュー（#1443）の中か。
+    /// Whether `focus` is inside the floating preview (#1443) of this main window.
     fn in_floating_preview(
         provider: &dyn KeyboardStateProvider,
         state: &WindowState,
@@ -351,16 +367,17 @@ impl KeyEventFilter {
             .is_some_and(|w| focus == w.hwnd() || provider.is_child(w.hwnd(), focus))
     }
 
-    /// WM_KEYDOWN メッセージを処理
-    /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
+    /// Handles a WM_KEYDOWN message
+    /// Return value: true = the message is consumed (continue), false = normal handling (Dispatch)
     /// # Safety
     ///
     /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
-        // Alt 併用キーは WM_SYSKEYDOWN で届く。通常のキー処理は WM_KEYDOWN のみを扱うが、
-        // フィルターモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+↑）だけは
-        // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。Alt+F4 は Windows 標準の
-        // ウィンドウを閉じるショートカットなので抑止しない（既定処理へ委ねる）。
+        // Keys combined with Alt arrive as WM_SYSKEYDOWN. Normal key handling deals only with
+        // WM_KEYDOWN, but only the keys that open the history dropdown on the Omnibar in filter
+        // mode (Alt+↓ / Alt+↑) are consumed here, so that the COMBOBOX does not open the dropdown
+        // (#644). Alt+F4 is the standard Windows shortcut for closing the window, so it is not
+        // suppressed (it is left to the default handling).
         let is_syskey = message.message == WM_SYSKEYDOWN;
         if message.message != WM_KEYDOWN && !is_syskey {
             return false;
@@ -368,10 +385,10 @@ impl KeyEventFilter {
 
         let vkey = message.wParam.0 as u16;
 
-        // フォーカス状態を確認
+        // Check the focus state
         let focus_hwnd = self.provider.get_focus();
 
-        // WindowState から状態を取得
+        // Get the state from WindowState
         let state_ptr = self
             .provider
             .get_window_long_ptr(self.main_hwnd, GWLP_USERDATA.0)
@@ -382,10 +399,10 @@ impl KeyEventFilter {
         }
         let state = unsafe { &*state_ptr };
 
-        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
-        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする。
-        // フローティングプレビュー（#1443）の中は例外——別窓は主窓の子ではないが、中のホストは
-        // この主窓のプレビューそのもの。
+        // When the focus is on anything other than the main window or its child windows, regard it
+        // as input to another dialog or control and skip the filter handling. The inside of the
+        // floating preview (#1443) is an exception — the separate window is not a child of the main
+        // window, but the host inside is the preview of this main window itself.
         if focus_hwnd != self.main_hwnd
             && !self.provider.is_child(self.main_hwnd, focus_hwnd)
             && !Self::in_floating_preview(self.provider.as_ref(), state, focus_hwnd)
@@ -393,16 +410,19 @@ impl KeyEventFilter {
             return false;
         }
 
-        // 二段ストロークの 2 打目（#1351）。**グローバル段・素通し集合・横取りレーン・
-        // `WM_SYSKEYDOWN` 分岐のどれよりも手前**で拾う——2 打目は束縛表の単打とは無関係に何でも
-        // よい（`Tab`・`1`〜`3`・矢印・`Enter`・`Alt`+英字・未束縛の英字）ので、後段のどれに
-        // 任せても奪われるか素通しされる。ここで消費すれば `TranslateMessage` を通らないので、
-        // `WM_CHAR` / `WM_SYSCHAR` も生まれない（`Alt`+英字の 2 打目がメニューバーのニーモニック
-        // 照合へ流れない）。
+        // The second stroke of a two-stroke sequence (#1351). It is picked up **before any of the
+        // global tier, the pass-through set, the intercept lanes and the `WM_SYSKEYDOWN` branch**
+        // — the second stroke can be anything regardless of the single strokes of the binding table
+        // (`Tab`, `1` to `3`, arrows, `Enter`, `Alt`+letter, an unbound letter), so leaving it to
+        // any later stage would have it stolen or passed through. If it is consumed here it does
+        // not go through `TranslateMessage`, so no `WM_CHAR` / `WM_SYSCHAR` is generated either
+        // (the second stroke of `Alt`+letter does not flow into the mnemonic matching of the menu
+        // bar).
         //
-        // 一覧 / ツリーの外（アドレスバー・プレビュー・インラインリネームの EDIT）への打鍵は
-        // 待ちを解いてから通常どおり流す。フォーカス獲得での解除は一覧 / ツリー / ホームにしか
-        // 張っていないので、クリックでアドレスバーへ移ったときの解除はここが担う。
+        // A keystroke outside the list / tree (the address bar, the preview, the EDIT of the
+        // inline rename) resolves the wait and then flows through as usual. The release on gaining
+        // focus is set up only for the list / tree / Home, so the release when the user moved to
+        // the address bar by a click is this code's job.
         if KeyPrefixController::is_pending(state) {
             let active = unsafe { self.determine_active_control(state, focus_hwnd, message) };
             let in_view = matches!(active, ActiveControl::ListView | ActiveControl::TreeView);
@@ -420,27 +440,30 @@ impl KeyEventFilter {
             }
         }
 
-        // WM_SYSKEYDOWN（Alt 併用キーと、単独 / Shift 併用の F10）: Omnibar のドロップダウン
-        // 起動キーの抑止、プレビュー本文の矩形選択（Alt+Shift+矢印、#2050）、束縛テーブルから
-        // 引ける chord（履歴移動 Alt+←/→、#1037 ほか）だけを消費する。それ以外（Alt メニュー・
-        // Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        // WM_SYSKEYDOWN (keys combined with Alt, and F10 alone / with Shift): consumes only the
+        // suppression of the Omnibar's dropdown launch keys, the rectangular selection of the
+        // preview body (Alt+Shift+arrow, #2050), and chords that can be looked up from the binding
+        // table (history navigation Alt+←/→, #1037 and others). Everything else (the Alt menu,
+        // the normal window handling of Alt+F4, and so on) is left to the default.
         if is_syskey {
             let active = unsafe { self.determine_active_control(state, focus_hwnd, message) };
 
-            // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
+            // Suppress only Alt+↓ / Alt+↑. Alt+F4 (the standard shortcut for closing the window) is
+            // not included.
             let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
             if is_dropdown_key && matches!(active, ActiveControl::FilterInput) {
                 return true;
             }
 
-            // WM_SYSKEYDOWN は Alt 併用時だけでなく **単独の F10** でも届くため、lParam の
-            // KF_ALTDOWN（bit 29）で Alt 押下を確かめる。
+            // WM_SYSKEYDOWN arrives not only with Alt but also for **F10 alone**, so confirm the
+            // Alt press with KF_ALTDOWN (bit 29) of lParam.
             let alt_down = (message.lParam.0 as u32) & (KF_ALTDOWN << 16) != 0;
 
-            // プレビュー本文（#2050）: `Alt+Shift+矢印/Home/End` で矩形選択を作る・伸ばす。
-            // 束縛表は引かない（一覧 / ツリーの Alt レーンとは別物で、`[keybindings]` の割当が
-            // ここへ流れることはない）。消費しなかったキーは EDIT の既定処理へ素通し
-            // （`Alt+←` 等は EDIT が何もしない）。
+            // The preview body (#2050): `Alt+Shift+arrow/Home/End` creates and extends the
+            // rectangular selection. The binding table is not consulted (it is a different thing
+            // from the Alt lane of the list / tree, and the bindings of `[keybindings]` never
+            // flow here). A key that was not consumed passes through to the default handling of the
+            // EDIT (the EDIT does nothing for `Alt+←` and the like).
             if matches!(active, ActiveControl::Preview) {
                 let Some(host) = state.ui.ui_components.preview_host.as_ref() else {
                     return false;
@@ -458,8 +481,9 @@ impl KeyEventFilter {
                 );
             }
 
-            // 横取りはリスト / ツリーにフォーカスがあるときだけ（テキスト入力中の Omnibar 等では
-            // 行わない）。転送先の dispatch が chord の alt 込みで scope 別の解決を行う。
+            // Interception is done only when the list / tree has focus (not on the Omnibar while
+            // text is being typed, and so on). Dispatch at the forwarding destination resolves per
+            // scope with the chord including alt.
             let Some(scope) = (match active {
                 ActiveControl::ListView => Some(binding::Scope::List),
                 ActiveControl::TreeView => Some(binding::Scope::Tree),
@@ -468,16 +492,17 @@ impl KeyEventFilter {
                 return false;
             };
 
-            // 素通し集合のキー（矢印 / PageUp / PageDown / F10）は、Alt 押下の有無に依らず
-            // 完全一致レーンで判定する（#1575）。vkey 単位の Alt レーンへ渡すと
-            // 「書いた chord そのもの・フォーカスした側だけ」という約束が Alt 段でだけ破れる
-            // ——`Alt+PageUp` だけを割り当てても修飾フォールバックで `Shift+Alt+PageUp` が同じ
-            // コマンドになり、List 専用の割当がツリー側の `Alt+←` まで飲み込む。
+            // Keys of the pass-through set (arrows / PageUp / PageDown / F10) are decided on the
+            // exact-match lane whether or not Alt is pressed (#1575). If they were handed to the
+            // per-vkey Alt lane, the promise "exactly the chord written, only on the side that has
+            // focus" would break only in the Alt tier — even assigning only `Alt+PageUp` would make
+            // `Shift+Alt+PageUp` the same command through the modifier fallback, and a binding
+            // specific to List would swallow even `Alt+←` on the tree side.
             //
-            // 未割当なら従来どおり既定処理へ委ねる（F10 = メニューバー起動、Shift+F10 =
-            // DefWindowProc が生む WM_CONTEXTMENU、Alt+↑/↓ = 何もしない）。#1575 以前、この
-            // 帯の非 Alt 側はどのレーンにも載らず「割り当てても効かないのに警告も出ない」
-            // 状態だった。
+            // If unassigned, it is left to the default handling as before (F10 = start the menu
+            // bar, Shift+F10 = the WM_CONTEXTMENU that DefWindowProc generates, Alt+↑/↓ = nothing).
+            // Before #1575, the non-Alt side of this band was on no lane, and it was in the state
+            // "assigning it does nothing and not even a warning is shown".
             let intercepted = if key_mapping::is_pass_through_key(vkey) {
                 key_mapping::intercept_pass_through_key(
                     vkey,
@@ -487,10 +512,11 @@ impl KeyEventFilter {
                     scope,
                 )
             } else {
-                // 素通し集合の外は従来どおり vkey 単位の Alt レーン。Alt 押下を確かめないと、
-                // 設定（#41）で `Alt+F10` を割り当てたときに単独 F10 まで消費してしまう。
-                // このレーンはインクリメンタルサーチの起動修飾が Alt を含む設定（#1380）の
-                // 横取りも兼ねる——`intercept_alt_isearch_with` が内包する。
+                // Outside the pass-through set it is the per-vkey Alt lane as before. Unless the
+                // Alt press is confirmed, assigning `Alt+F10` in the settings (#41) would consume
+                // even a plain F10. This lane also serves as the interception for a setting where
+                // the launch modifier of the incremental search includes Alt (#1380) —
+                // `intercept_alt_isearch_with` contains it.
                 intercept_alt_isearch_with(
                     vkey,
                     self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
@@ -501,46 +527,53 @@ impl KeyEventFilter {
                 )
             };
             if intercepted {
-                // ここで消費して構わない。DefWindowProc へ通さないと Alt 解放でメニューバーが
-                // 開くのでは、という懸念があるが、実機で確認したところ開かない（Windows は
-                // メニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除
-                // される）。TranslateMessage も通らないため、未対応ニーモニックの WM_SYSCHAR
-                // による警告音も鳴らない。
+                // It is fine to consume it here. There is a concern that without passing it to
+                // DefWindowProc the menu bar would open on releasing Alt, but checking on a real
+                // machine showed it does not (Windows tracks whether the menu needs activating on
+                // the input queue side, and it is canceled by the keystroke of another key itself).
+                // It does not go through TranslateMessage either, so the warning beep from
+                // WM_SYSCHAR for an unsupported mnemonic does not sound.
                 send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
             }
             return false;
         }
 
-        // インラインリネーム（#899）中は一切横取りしない。重ねた EDIT はリストビューの子
-        // ウィンドウで、`determine_active_control` はどれにも当たらず素通しになるが、その手前の
-        // グローバルハンドラーが `Tab` やフォーカス非依存コマンド（`F1` 等）を奪ってしまう。
-        // 編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
-        // **ここはフォーカス非依存コマンド（#906）も通さない。** 早期 return の手前で許可リストを
-        // 評価すれば `F1` は編集中でも開くが、モーダルの生成でフォーカスが移った瞬間に EDIT が
-        // `WM_KILLFOCUS`（`wparam` = ダイアログ ≠ NULL）を受け、`inline_edit` の**確定経路**へ
-        // 入る（実測: 一覧の EDIT が破棄される。名前を打った状態なら**その改名が確定する**）。
-        // ヘルプを見ようとしただけで改名が走るのは、F1 が効かないことより悪い。
-        // 非アクティブ化と同じ「park」で凌ぐ手もあるが、ダイアログを閉じた後の復帰先は
-        // メインウィンドウなので `refocus_if_parked`（一覧の `WM_SETFOCUS` が起点）に載らない。
+        // During the inline rename (#899), nothing is intercepted at all. The overlaid EDIT is a
+        // child window of the list view, and `determine_active_control` hits none of them and
+        // passes through, but the global handler in front of it would steal `Tab` and the
+        // focus-independent commands (`F1` and others). During editing, cut off here and hand
+        // everything to the default handling of the EDIT.
+        // **This does not let the focus-independent commands (#906) through either.** If the
+        // allowlist were evaluated before the early return, `F1` would open even during editing,
+        // but the moment the focus moves because of creating the modal, the EDIT receives
+        // `WM_KILLFOCUS` (`wparam` = dialog ≠ NULL) and enters the **confirm route** of
+        // `inline_edit` (measured: the EDIT of the list is destroyed. If a name had been typed,
+        // **that rename is confirmed**). A rename running just because the user tried to look at
+        // the help is worse than F1 not working.
+        // One could get by with the same "park" as on deactivation, but the return destination
+        // after closing the dialog is the main window, so it is not covered by `refocus_if_parked`
+        // (which starts from the `WM_SETFOCUS` of the list).
         if self.is_inline_rename_edit(state, focus_hwnd) {
             return false;
         }
 
-        // プレビューの検索バー（#1362）も**テキストを打つ場所**なので、グローバル段より手前で
-        // 打ち切る。通すと `Tab` やフォーカス非依存コマンド（`F1` 等）が先に奪われて入力欄に届かない
-        // （インラインリネームの EDIT を早期 return で守っているのと同じ理由）。
+        // The find bar of the preview (#1362) is also **a place to type text**, so cut off before
+        // the global tier. If it were let through, `Tab` and the focus-independent commands (`F1`
+        // and others) would be taken first and never reach the input field (the same reason the
+        // EDIT of the inline rename is protected by an early return).
         if let Some(host) = state.ui.ui_components.preview_host.as_ref()
             && host.focus_kind(focus_hwnd) == Some(PreviewFocus::Find)
         {
-            // **ただしフォーカス非依存コマンド（#906）は先に引く。** ここを飛ばすと、
-            // 検索の帯に居る間だけ `F1`（ヘルプ）と `F3`（プレビューの開閉）が死ぬ
-            // ——特に `F3` は「自分が今いるペインを閉じられない」片道の状態になる（実測）。
+            // **But the focus-independent commands (#906) are looked up first.** If this were
+            // skipped, `F1` (help) and `F3` (open and close the preview) would die only while the
+            // user is in the find bar — `F3` in particular would become a one-way state where "you
+            // cannot close the pane you are in" (measured).
             //
-            // インラインリネームの早期 return が許可リストを**意図して**飛ばしているのとは
-            // 逆の判断で、根拠は許可リストが**ファンクションキーに限られている**こと
-            // （`focus_independent_command_for`）。文字を生まないキーなので、語の打鍵は
-            // 1 つも奪わない。
+            // This is the opposite judgment from the early return of the inline rename, which skips
+            // the allowlist **on purpose**, and the grounds is that the allowlist is **limited to
+            // function keys** (`focus_independent_command_for`). They are keys that do not produce
+            // characters, so not a single keystroke of a word is stolen.
             if self.take_focus_independent(state, vkey) {
                 return true;
             }
@@ -553,10 +586,10 @@ impl KeyEventFilter {
             );
         }
 
-        // Ctrl キーの状態確認
+        // Check the state of the Ctrl key
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
 
-        // 1. グローバルショートカットを優先処理
+        // 1. Handle the global shortcuts first
         if self
             .global_handler
             .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
@@ -564,7 +597,7 @@ impl KeyEventFilter {
             return true;
         }
 
-        // 2. アクティブコントロールを判定して個別ハンドラーに委譲
+        // 2. Determine the active control and delegate to the individual handler
         match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
             ActiveControl::ListView => self.list_view_handler.handle(
                 vkey,
@@ -601,14 +634,15 @@ impl KeyEventFilter {
                 message,
                 self.provider.as_ref(),
             ),
-            // プレビュー本文（#1362）。消費するのは検索の開閉だけで、選択・コピー・スクロールは
-            // 本文の EDIT の既定処理へ渡す。
+            // The preview body (#1362). It consumes only opening and closing the search, and hands
+            // selection, copying and scrolling to the default handling of the EDIT of the body.
             ActiveControl::Preview => match state.ui.ui_components.preview_host.as_ref() {
                 Some(host) => self.preview_handler.handle_body(
                     vkey,
                     ctrl_pressed,
                     host.hwnd(),
-                    // 器（右ドックか別窓か, #1443）はホストが知らないのでここで詰める。
+                    // The host does not know the container (right dock or separate window, #1443),
+                    // so fill it in here.
                     PreviewBodyState {
                         floating_window: state
                             .ui
@@ -622,8 +656,9 @@ impl KeyEventFilter {
                 ),
                 None => false,
             },
-            // 検索の入力欄は下のグローバル段より手前で打ち切っているので、ここへは来ない。
-            // 網羅のために同じ処理へ繋いでおく（到達したとしても挙動は変わらない）。
+            // The input field of the search is cut off before the global tier below, so it never
+            // comes here. It is connected to the same handling for exhaustiveness (the behavior
+            // does not change even if it were reached).
             ActiveControl::PreviewFind => match state.ui.ui_components.preview_host.as_ref() {
                 Some(host) => {
                     let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
@@ -644,8 +679,8 @@ impl KeyEventFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // #895: プロバイダーのモックと WindowState 生成は、キーボード層の共有ヘルパを使う
-    // （かつては同型のものを本ファイルの中で私有していた）。
+    // #895: the provider mock and the WindowState creation use the shared helpers of the keyboard
+    // layer (this file used to keep private ones of the same shape).
     use crate::presentation::keyboard::handlers::test_support::{
         RecordingProvider, Sent, key_msg, test_hwnd,
     };
@@ -664,7 +699,7 @@ mod tests {
         provider.set_focus(list_view_hwnd);
         provider.set_parent(list_view_hwnd, main_hwnd);
 
-        // WindowState をセット
+        // Set the WindowState
         let state = Box::new(create_test_state());
         provider.set_window_long_ptr(main_hwnd, GWLP_USERDATA.0, &*state as *const _ as isize);
 
@@ -674,12 +709,14 @@ mod tests {
         assert!(!result);
     }
 
-    /// Omnibar の入力欄にフォーカスがあるとき、モードがキーの振り分け先を決める。
-    /// 一覧 / ツリーの絞り込み・検索・マークは `FilterInput`（Esc/Enter を横取り・履歴キーを握り潰す）、
-    /// コマンド・タブ一覧は `CommandInput`、パス編集とパンくずは `AddressBar`。
+    /// When the input field of the Omnibar has focus, the mode decides where keys are dispatched.
+    /// Filtering, search and mark of the list / tree go to `FilterInput` (intercepts Esc/Enter and
+    /// swallows the history keys), the command palette and the tab list go to `CommandInput`, and
+    /// path editing and the breadcrumb go to `AddressBar`.
     ///
-    /// 落ちる条件: TreeFilter が `FilterInput` 以外へ振られる（`Esc` / `Enter` がアプリへ届かず、
-    /// ツリー絞り込みから抜けられない・履歴ドロップダウンが開く）。
+    /// Fails when: TreeFilter is dispatched to something other than `FilterInput` (`Esc` / `Enter`
+    /// do not reach the application, so the user cannot leave the tree filtering, and the history
+    /// dropdown opens).
     #[test]
     fn omnibar_mode_decides_which_handler_owns_the_input_box() {
         use crate::presentation::components::omnibar::OmnibarMode;
@@ -737,7 +774,8 @@ mod tests {
         let result = unsafe { filter.process_keydown(&key_msg(main_hwnd, VK_TAB.0)) };
         assert!(result); // Tab should be consumed by GlobalKeyHandler
 
-        // #685: KEY_EVENT は WM_APP_DISPATCH で送られ、vkey は LPARAM の Box<AppMessage> に載る。
+        // #685: KEY_EVENT is sent by WM_APP_DISPATCH, and vkey rides in the Box<AppMessage> of
+        // LPARAM.
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_TAB.0)]);
     }
 
@@ -750,7 +788,7 @@ mod tests {
         provider.set_parent(lv_hwnd, main_hwnd);
 
         let mut state = create_test_state();
-        // リストビューのハンドルを設定して、判定ロジックが通るようにする
+        // Set the handle of the list view so that the decision logic goes through
         let mut mock_lv = MockListView::new();
         mock_lv.handle = lv_hwnd;
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
@@ -769,11 +807,12 @@ mod tests {
         assert_eq!(provider.take_sent(), vec![Sent::KeyEvent(VK_F.0)]);
     }
 
-    /// インラインリネーム（#899）中は、グローバルショートカットも含めて一切横取りしない。
+    /// During the inline rename (#899), nothing is intercepted at all, global shortcuts included.
     ///
-    /// 重ねた EDIT はリストビューの子なので、素通しにしないと `F5`（最新の情報に更新）や
-    /// `Tab` を打っただけでコマンドが走ってしまう。編集していないとき（フォーカスがリストビュー
-    /// 自身）は従来どおり横取りされることも同じ表で押さえる。
+    /// The overlaid EDIT is a child of the list view, so unless it passes through, a command runs
+    /// just from typing `F5` (refresh to the latest information) or `Tab`. The same table also
+    /// pins that when not editing (the focus is on the list view itself) keys are intercepted as
+    /// before.
     #[test]
     fn inline_rename_edit_passes_every_key_through() {
         let main_hwnd = test_hwnd(1);
@@ -786,10 +825,10 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
         let state_box = Box::new(state);
 
-        // (フォーカス先, 期待する消費, 説明)
+        // (focus target, expected consumption, description)
         let cases: &[(HWND, bool, &str)] = &[
-            (edit_hwnd, false, "編集中の EDIT 上では F5 を横取りしない"),
-            (lv_hwnd, true, "編集していなければ従来どおり更新へ"),
+            (edit_hwnd, false, "F5 passes on an EDIT being edited"),
+            (lv_hwnd, true, "when not editing, it refreshes as before"),
         ];
         for (focus, expected, why) in cases {
             let provider = RecordingProvider::new();
@@ -814,10 +853,11 @@ mod tests {
         }
     }
 
-    /// ツリーのインラインリネーム（#1050）中も同じく一切横取りしない。
+    /// During the inline rename of the tree (#1050), nothing is intercepted at all either.
     ///
-    /// EDIT はツリービューの子として重なる。リストビューだけを見ていると、ツリーで名前を
-    /// 打っている最中の `F1`（フォーカス非依存コマンド）がヘルプを開いてしまう。
+    /// The EDIT is overlaid as a child of the tree view. If only the list view were looked at, `F1`
+    /// (a focus-independent command) typed while a name is being entered in the tree would open
+    /// the help.
     #[test]
     fn tree_inline_rename_edit_passes_every_key_through() {
         use crate::tests::mocks::MockTreeView;
@@ -832,14 +872,14 @@ mod tests {
         state.ui.tree_view_state.view = Some(Box::new(mock_tv));
         let state_box = Box::new(state);
 
-        // (フォーカス先, 期待する消費, 説明)
+        // (focus target, expected consumption, description)
         let cases: &[(HWND, bool, &str)] = &[
             (
                 edit_hwnd,
                 false,
-                "ツリーで編集中の EDIT 上では F1 を横取りしない",
+                "F1 is not intercepted on the EDIT being edited in the tree",
             ),
-            (tree_hwnd, true, "編集していなければ従来どおりヘルプへ"),
+            (tree_hwnd, true, "when not editing, it opens help as before"),
         ];
         for (focus, expected, why) in cases {
             let provider = RecordingProvider::new();
@@ -864,13 +904,15 @@ mod tests {
         }
     }
 
-    /// インラインリネーム中は **`F1`（フォーカス非依存コマンド, #906）も**素通しする。
+    /// During the inline rename, **`F1` (a focus-independent command, #906) also** passes through.
     ///
-    /// `binding::FOCUS_INDEPENDENT_COMMANDS` は「アドレスバーや Omnibar に入力中でも効く」
-    /// ためのものだが、その場編集の EDIT だけは意図的に外す。モーダルの生成でフォーカスが
-    /// 移った瞬間に EDIT が `WM_KILLFOCUS`（`wparam` ≠ NULL）を受け、`inline_edit` の確定経路へ
-    /// 入る＝**打ちかけの名前で改名が確定してしまう**（実測）。ここが緩むと、ヘルプを見ようと
-    /// しただけでファイルの名前が変わる。編集していなければ従来どおり開くことも同じ表で押さえる。
+    /// `binding::FOCUS_INDEPENDENT_COMMANDS` exists so that commands "work even while typing in the
+    /// address bar or the Omnibar", but the EDIT of the edit in place is deliberately excluded. The
+    /// moment the focus moves because of creating the modal, the EDIT receives `WM_KILLFOCUS`
+    /// (`wparam` ≠ NULL) and enters the confirm route of `inline_edit` = **the rename is confirmed
+    /// with the half-typed name** (measured). If this loosens, a file's name changes just from
+    /// trying to look at the help. The same table also pins that when not editing it opens as
+    /// before.
     #[test]
     fn inline_rename_edit_also_swallows_the_help_key() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
@@ -885,10 +927,10 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
         let state_box = Box::new(state);
 
-        // (フォーカス先, 期待する消費, 説明)
+        // (focus target, expected consumption, description)
         let cases: &[(HWND, bool, &str)] = &[
-            (edit_hwnd, false, "編集中の EDIT 上では F1 も横取りしない"),
-            (lv_hwnd, true, "編集していなければ従来どおり一覧が開く"),
+            (edit_hwnd, false, "F1 also passes on an EDIT being edited"),
+            (lv_hwnd, true, "when not editing, the list opens as before"),
         ];
         for (focus, expected, why) in cases {
             let provider = RecordingProvider::new();
@@ -908,7 +950,7 @@ mod tests {
         }
     }
 
-    /// `WM_SYSKEYDOWN` の `MSG`。`lParam` に Alt 押下（`KF_ALTDOWN`）を立てる。
+    /// A `MSG` for `WM_SYSKEYDOWN`. Sets the Alt press (`KF_ALTDOWN`) in `lParam`.
     fn syskey_msg(hwnd: HWND, vkey: u16) -> MSG {
         MSG {
             message: WM_SYSKEYDOWN,
@@ -917,7 +959,7 @@ mod tests {
         }
     }
 
-    /// Alt を伴わない `WM_SYSKEYDOWN`（単独 `F10` がこの形で届く）。
+    /// A `WM_SYSKEYDOWN` without Alt (a plain `F10` arrives in this form).
     fn syskey_msg_without_alt(hwnd: HWND, vkey: u16) -> MSG {
         MSG {
             message: WM_SYSKEYDOWN,
@@ -925,7 +967,8 @@ mod tests {
         }
     }
 
-    /// リストにフォーカスがある状態で `MSG` を通し、`(消費したか, 送信記録)` を返す（#1037）。
+    /// Passes a `MSG` through with the list focused, and returns `(whether it was consumed, the
+    /// send record)` (#1037).
     fn press_in_list(msg_of: fn(HWND, u16) -> MSG, vkey: u16) -> (bool, Vec<Sent>) {
         let main_hwnd = test_hwnd(1);
         let lv_hwnd = test_hwnd(2);
@@ -946,52 +989,61 @@ mod tests {
         (consumed, provider.take_sent())
     }
 
-    /// 履歴移動（#1037）: `Alt+←` / `Alt+→` はリストフォーカス時に横取りしてメインウィンドウへ
-    /// 転送する（chord → Command ID の解決は転送先の dispatch が行う）。
+    /// History navigation (#1037): `Alt+←` / `Alt+→` are intercepted when the list has focus and
+    /// forwarded to the main window (the resolution chord → Command ID is done by dispatch at the
+    /// forwarding destination).
     #[test]
     fn alt_arrows_are_forwarded_from_the_list_view() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
         for vkey in [VK_LEFT.0, VK_RIGHT.0] {
             let (consumed, sent) = press_in_list(syskey_msg, vkey);
-            assert!(consumed, "Alt+{vkey:#x} は消費されるべき");
+            assert!(consumed, "Alt+{vkey:#x} should be consumed");
             assert_eq!(sent, vec![Sent::KeyEvent(vkey)]);
         }
     }
 
-    /// `Alt` 無しの `←` / `→` は従来どおりリストの既定（列移動）へ素通しする（#1037）。
+    /// `←` / `→` without `Alt` pass through to the list default (column movement) as before
+    /// (#1037).
     #[test]
     fn plain_arrows_still_pass_through() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
         for vkey in [VK_LEFT.0, VK_RIGHT.0] {
             let (consumed, sent) = press_in_list(key_msg, vkey);
-            assert!(!consumed, "修飾なしの {vkey:#x} は素通しすべき");
+            assert!(!consumed, "unmodified {vkey:#x} should pass through");
             assert!(sent.is_empty());
         }
     }
 
-    /// Alt を伴わない `WM_SYSKEYDOWN` は、Alt 束縛のあるキーでも横取りしない（#1037）。
-    /// 単独の `F10` がこの形で届くため、`lParam` の `KF_ALTDOWN` を見ずに vkey だけで判定すると、
-    /// 設定（#41）で `Alt+F10` を割り当てたときに単独 `F10` の既定動作まで消えてしまう。
+    /// A `WM_SYSKEYDOWN` without Alt is not intercepted even for a key that has an Alt binding
+    /// (#1037). A plain `F10` arrives in this form, so deciding by vkey alone without looking at
+    /// `KF_ALTDOWN` of `lParam` would make even the default behavior of a plain `F10` disappear
+    /// when `Alt+F10` is assigned in the settings (#41).
     #[test]
     fn syskeydown_without_alt_context_is_not_intercepted() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
         for vkey in [VK_LEFT.0, VK_RIGHT.0] {
             let (consumed, sent) = press_in_list(syskey_msg_without_alt, vkey);
-            assert!(!consumed, "Alt 非押下の {vkey:#x} は既定処理へ委ねるべき");
+            assert!(
+                !consumed,
+                "{vkey:#x} without Alt pressed should be left to the default handling"
+            );
             assert!(sent.is_empty());
         }
     }
 
-    /// 単独 / `Shift` 併用の `F10` は、**割当が無いかぎり**既定処理へ委ねる（#1575）。
+    /// A plain / `Shift`-combined `F10` is left to the default handling **as long as it has no
+    /// binding** (#1575).
     ///
-    /// `F10` は Windows がメニューバー起動キーとして扱うため、`Alt` を押していなくても
-    /// `WM_SYSKEYDOWN` で届く（`Shift+F10` も同じ。実測）。#1575 でこの帯にも完全一致レーンを
-    /// 通したので「割り当てれば効く」ようになったが、**未割当のあいだはメニューバー起動と
-    /// `Shift+F10` のコンテキストメニューを 1 ミリも損なわない**のが前提。ここが落ちるのは
-    /// レーンの条件を緩めたとき（未束縛でも消費してしまい、F10 の既定動作だけが消える）。
+    /// Windows treats `F10` as the key that starts the menu bar, so it arrives as `WM_SYSKEYDOWN`
+    /// even when `Alt` is not pressed (the same for `Shift+F10`; measured). #1575 also passed this
+    /// band through the exact-match lane, so it now "works once assigned", but the premise is that
+    /// **while unassigned, the menu bar start and the context menu of `Shift+F10` are not impaired
+    /// by even a millimeter**. This fails when the condition of the lane is loosened (it consumes
+    /// even though unbound, and only the default behavior of F10 disappears).
     ///
-    /// 逆向き（割り当てたら消費される）は実効表がプロセス全体で 1 つのため単体では見られない。
-    /// レーン自体の性質は `binding::merge` 側、経路の疎通は実機検証で見ている。
+    /// The reverse direction (consumed once assigned) cannot be checked in a unit test because the
+    /// effective table is one for the whole process. The nature of the lane itself is checked on
+    /// the `binding::merge` side, and the connectivity of the route by in-app verification.
     #[test]
     fn f10_is_left_to_the_menu_bar_while_unbound() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_SHIFT};
@@ -1020,20 +1072,22 @@ mod tests {
                 unsafe { filter.process_keydown(&syskey_msg_without_alt(lv_hwnd, VK_F10.0)) };
             assert!(
                 !consumed,
-                "未割当の F10（shift={shift}）は既定処理へ委ねるべき"
+                "an unassigned F10 (shift={shift}) should be left to the default handling"
             );
             assert!(provider.take_sent().is_empty());
         }
     }
 
-    /// `Shift+Alt+←` は横取りしない（#1575。PR#1602 のレビュー指摘）。
+    /// `Shift+Alt+←` is not intercepted (#1575. A review finding of PR#1602).
     ///
-    /// 既定表にあるのは `Alt+←` だけ。素通し集合のキーは `Alt` 段も**完全一致**で判定するので、
-    /// `Shift` を足した段は未束縛のまま既定処理へ落ちる。#1575 以前は vkey 単位の Alt レーンが
-    /// 拾い、転送先の修飾フォールバックで `Alt+←` と同じ履歴移動になっていた——`Alt+PageUp` を
-    /// 割り当てたときに `Shift+Alt+PageUp` まで巻き込むのと同じ形。
+    /// The default table has only `Alt+←`. Keys of the pass-through set are decided **exact-match**
+    /// in the `Alt` tier too, so the tier with `Shift` added stays unbound and falls to the default
+    /// handling. Before #1575 the per-vkey Alt lane picked it up, and through the modifier
+    /// fallback at the forwarding destination it became the same history navigation as `Alt+←` —
+    /// the same shape as assigning `Alt+PageUp` dragging in even `Shift+Alt+PageUp`.
     ///
-    /// 素の `Alt+←` が効き続けることは `alt_arrows_are_forwarded_from_the_list_view` が見ている。
+    /// That a plain `Alt+←` keeps working is checked by
+    /// `alt_arrows_are_forwarded_from_the_list_view`.
     #[test]
     fn shift_alt_arrow_is_not_intercepted() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_SHIFT};
@@ -1057,25 +1111,32 @@ mod tests {
 
             let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
             let consumed = unsafe { filter.process_keydown(&syskey_msg(lv_hwnd, vkey)) };
-            assert!(!consumed, "Shift+Alt+{vkey:#x} は既定処理へ委ねるべき");
+            assert!(
+                !consumed,
+                "Shift+Alt+{vkey:#x} should be left to the default handling"
+            );
             assert!(provider.take_sent().is_empty());
         }
     }
 
-    /// Alt 束縛の無いキーの `WM_SYSKEYDOWN`（メニューバーのニーモニック等）は横取りしない。
+    /// A `WM_SYSKEYDOWN` of a key with no Alt binding (a menu bar mnemonic and the like) is not
+    /// intercepted.
     #[test]
     fn other_alt_keys_are_left_to_the_default_menu_handling() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_MENU};
         for vkey in [VK_F.0, VK_F4.0, VK_MENU.0] {
             let (consumed, sent) = press_in_list(syskey_msg, vkey);
-            assert!(!consumed, "Alt+{vkey:#x} は既定処理へ委ねるべき");
+            assert!(
+                !consumed,
+                "Alt+{vkey:#x} should be left to the default handling"
+            );
             assert!(sent.is_empty());
         }
     }
 
-    /// `intercept_alt_isearch_with`（#1380）: 実効起動修飾に Alt を含む設定でだけ、`WM_SYSKEYDOWN`
-    /// の英字を横取りする。グローバル [`binding::isearch_keys`] を差し替えられないので、
-    /// 判定ヘルパーを直接叩く。
+    /// `intercept_alt_isearch_with` (#1380): intercepts the letters of `WM_SYSKEYDOWN` only with a
+    /// setting where the effective launch modifiers include Alt. The global
+    /// [`binding::isearch_keys`] cannot be swapped, so the decision helper is called directly.
     #[test]
     fn alt_isearch_letters_are_intercepted_on_syskey() {
         use crate::presentation::keyboard::binding::{IncrementalSearchKeys, Modifiers};
@@ -1091,7 +1152,7 @@ mod tests {
         };
         assert!(
             intercept_alt_isearch_with(KEY_K, false, false, true, alt_keys, binding::Scope::List),
-            "Alt 設定の Alt+K（alt_down）は横取りする"
+            "Alt+K (alt_down) with the Alt setting is intercepted"
         );
 
         let default_keys = IncrementalSearchKeys::default();
@@ -1104,7 +1165,7 @@ mod tests {
                 default_keys,
                 binding::Scope::List
             ),
-            "既定設定（forward=Ctrl）の Alt+F はニーモニックを奪わない"
+            "Alt+F with the default setting (forward=Shift) does not steal the mnemonic"
         );
 
         let alt_shift_keys = IncrementalSearchKeys {
@@ -1124,22 +1185,23 @@ mod tests {
                 alt_shift_keys,
                 binding::Scope::List
             ),
-            "Alt+Shift 設定の Alt+Shift+K は横取りする"
+            "Alt+Shift+K with the Alt+Shift setting is intercepted"
         );
 
         assert!(
             !intercept_alt_isearch_with(KEY_K, false, false, false, alt_keys, binding::Scope::List),
-            "alt_down=false（単独 F10 相当）では英字でも横取りしない"
+            "with alt_down=false (equivalent to a plain F10), even a letter is not intercepted"
         );
     }
 
-    // ─── プレビューの検索バー（#1362） ────────────────────────────────────────
+    // ─── The find bar of the preview (#1362) ─────────────────────────────────
 
-    /// 実 HWND を持つプレビューホストを載せた検証用の状態。
+    /// A state for verification that carries a preview host with a real HWND.
     ///
-    /// 検索の入力欄は本物の EDIT で、当たり判定（`focus_kind`）が HWND の一致で効くため、
-    /// モックでは経路を再現できない。message-only ウィンドウを親にして 1 つだけ立てる
-    /// （`virtual_data_object` のテストと同じ流儀）。
+    /// The input field of the search is a real EDIT, and the hit test (`focus_kind`) works by
+    /// matching the HWND, so a mock cannot reproduce the route. Only one is created, with a
+    /// message-only window as the parent (the same convention as the tests of
+    /// `virtual_data_object`).
     fn state_with_open_find_bar() -> (WindowState, HWND, HWND) {
         use crate::presentation::components::preview_host::{PreviewColors, PreviewContent};
         use crate::presentation::theme::{AccentColors, ColorTokens};
@@ -1164,28 +1226,30 @@ mod tests {
                 None,
             )
         }
-        .expect("message-only な親ウィンドウ");
+        .expect("message-only parent window");
 
         let colors =
             PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
         let mut host =
             crate::presentation::components::preview_host::PreviewHost::create(parent, colors)
-                .expect("プレビューホスト");
-        // 帯が開くのはテキストを映しているときだけ。
+                .expect("preview host");
+        // The bar opens only while text is shown.
         host.set_content(PreviewContent::Text("foo bar".into()));
         host.open_find_for_test();
-        let find_hwnd = host.find_input_hwnd_for_test().expect("検索の入力欄");
+        let find_hwnd = host
+            .find_input_hwnd_for_test()
+            .expect("input field of the search");
 
         let mut state = create_test_state();
         state.ui.ui_components.preview_host = Some(host);
         (state, parent, find_hwnd)
     }
 
-    /// 検索の帯に居るあいだも `F3`（プレビューの開閉）と `F1`（ヘルプ）は効く（#1362）。
+    /// `F3` (open and close the preview) and `F1` (help) work while in the find bar too (#1362).
     ///
-    /// この経路は**グローバル段より手前で早期 return する**ので、許可リスト（#906）を
-    /// 自分で引かないと素通りしてしまう。実機ではペインを閉じられなくなる（`F3` の再検証で
-    /// 実際に落ちた項目）。
+    /// This route **returns early before the global tier**, so unless it looks up the allowlist
+    /// (#906) itself, they slip past. On a real machine the pane could no longer be closed (the
+    /// item that actually failed in the re-verification of `F3`).
     #[test]
     fn focus_independent_keys_still_work_inside_the_find_bar() {
         use crate::presentation::components::menu::{IDM_HELP_SHORTCUTS, IDM_VIEW_PREVIEW};
@@ -1207,7 +1271,10 @@ mod tests {
             let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
             let consumed = unsafe { filter.process_keydown(&key_msg(find_hwnd, vkey)) };
 
-            assert!(consumed, "vkey={vkey:#x} は帯の中でも消費されるべき");
+            assert!(
+                consumed,
+                "vkey={vkey:#x} should be consumed inside the bar too"
+            );
             assert_eq!(
                 provider.take_sent(),
                 vec![Sent::Command(expected)],
@@ -1220,22 +1287,19 @@ mod tests {
         }
     }
 
-    /// 本文の EDIT にフォーカスがある状態（帯は閉じている）。`(状態, 親, 本文の HWND)`。
+    /// The state where the EDIT of the body has focus (the bar is closed). `(state, parent, HWND
+    /// of the body)`.
     fn state_with_text_body() -> (WindowState, HWND, HWND) {
         let (mut state, parent, _find) = state_with_open_find_bar();
-        let host = state
-            .ui
-            .ui_components
-            .preview_host
-            .as_mut()
-            .expect("ホスト");
-        let body_hwnd = host.body_hwnd_for_test().expect("本文の EDIT");
+        let host = state.ui.ui_components.preview_host.as_mut().expect("host");
+        let body_hwnd = host.body_hwnd_for_test().expect("EDIT of the body");
         (state, parent, body_hwnd)
     }
 
-    /// **`Alt+Shift+↓` はプレビュー本文のレーンへ届き、矩形の 1 歩として消費される**（#2050）。
-    /// `Shift` 無しの `Alt+↓`（Omnibar ならドロップダウン、一覧なら束縛表）はこのレーンでは
-    /// 素通し——`Alt+←` / `Alt+→` を `Shift` の有無で区別する約束の実証。
+    /// **`Alt+Shift+↓` reaches the lane of the preview body and is consumed as one step of the
+    /// rectangle** (#2050). `Alt+↓` without `Shift` (the dropdown on the Omnibar, the binding
+    /// table in the list) passes through in this lane — a demonstration of the promise to
+    /// distinguish `Alt+←` / `Alt+→` by the presence of `Shift`.
     #[test]
     fn alt_shift_arrow_reaches_the_preview_block_lane() {
         use crate::presentation::components::preview_host::NFPV_BLOCK_STEP;
@@ -1277,10 +1341,11 @@ mod tests {
         }
     }
 
-    /// 語の打鍵は帯へ渡る。許可リストを引く位置を誤って文字キーまで拾うと、ここが落ちる。
+    /// The keystrokes of a word reach the bar. If the position where the allowlist is looked up is
+    /// wrong and picks up even character keys, this fails.
     ///
-    /// `F` は一覧では未割当の空きキー、`/` は本文側で検索を開くキーで、どちらも帯の中では
-    /// **ただの文字**でなければならない。
+    /// `F` is an unassigned free key in the list, and `/` is the key that opens the search on the
+    /// body side; both must be **just characters** inside the bar.
     #[test]
     fn typing_still_reaches_the_find_bar() {
         use crate::presentation::keyboard::constants::KEY_SLASH;
@@ -1301,7 +1366,10 @@ mod tests {
             let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
             let consumed = unsafe { filter.process_keydown(&key_msg(find_hwnd, vkey)) };
 
-            assert!(!consumed, "vkey={vkey:#x} は入力欄へ渡すべき");
+            assert!(
+                !consumed,
+                "vkey={vkey:#x} should be handed to the input field"
+            );
             assert!(provider.take_sent().is_empty(), "vkey={vkey:#x}");
             drop(state_box);
             unsafe {
@@ -1310,12 +1378,15 @@ mod tests {
         }
     }
 
-    /// **フローティングの別窓（#1443）の中のキーは、主窓のプレビューのレーンへ届く。**
+    /// **Keys inside the floating separate window (#1443) reach the preview lane of the main
+    /// window.**
     ///
-    /// 別窓は主窓の子ではないので、フォーカスの関門（`is_child(main, focus)`）だけだと素通しに
-    /// なる。落ちる条件: `in_floating_preview` が抜ける（別窓では `F3`・送り・`/`・`Esc` が
-    /// 一切効かない）か、`floating_window` を詰め忘れる（`→` が右ドックと同じ素通しに戻る）。
-    /// 対照として、別窓を持たない状態では同じフォーカスのキーを処理しない。
+    /// The separate window is not a child of the main window, so with only the focus gate
+    /// (`is_child(main, focus)`) they would pass through. Fails when: `in_floating_preview` is
+    /// dropped (in the separate window `F3`, advancing, `/` and `Esc` do not work at all), or
+    /// `floating_window` is forgotten to be filled in (`→` goes back to passing through, the same
+    /// as the right dock). As a control, a key with the same focus is not handled when there is no
+    /// separate window.
     #[test]
     fn keys_inside_the_floating_preview_reach_the_preview_lane() {
         use crate::presentation::components::menu::IDM_PREVIEW_NEXT;
@@ -1348,10 +1419,10 @@ mod tests {
                     None,
                 )
             }
-            .expect("オーナー");
+            .expect("owner");
             let colors =
                 PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
-            let mut host = PreviewHost::create(owner, colors).expect("プレビューホスト");
+            let mut host = PreviewHost::create(owner, colors).expect("preview host");
             host.set_content(PreviewContent::Meta {
                 icon_path: None,
                 title: "a.bin".into(),
@@ -1369,7 +1440,7 @@ mod tests {
                 false,
                 false,
             )
-            .expect("別窓");
+            .expect("separate window");
 
             let main_hwnd = test_hwnd(1);
             let provider = RecordingProvider::new();
@@ -1391,10 +1462,13 @@ mod tests {
             let consumed = unsafe { filter.process_keydown(&key_msg(host_hwnd, VK_RIGHT.0)) };
 
             if floating {
-                assert!(consumed, "別窓の → は送りとして消費される");
+                assert!(
+                    consumed,
+                    "→ in the separate window is consumed as the advance"
+                );
                 assert_eq!(provider.take_sent(), vec![Sent::Command(IDM_PREVIEW_NEXT)]);
             } else {
-                assert!(!consumed, "主窓の外のフォーカスは素通し");
+                assert!(!consumed, "focus outside the main window passes through");
                 assert!(provider.take_sent().is_empty());
             }
             drop(state_box);
@@ -1404,9 +1478,10 @@ mod tests {
         }
     }
 
-    // ===== 二段ストロークの 2 打目（#1351）=====
+    // ===== The second stroke of a two-stroke sequence (#1351) =====
 
-    /// 待ち中の打鍵の扱い: 修飾キーは待ちを保ち、一覧 / ツリーへの打鍵は転送、外は解除。
+    /// Treatment of a keystroke during the wait: a modifier key keeps the wait, a keystroke to the
+    /// list / tree is forwarded, and one outside it resolves the wait.
     #[test]
     fn pending_key_action_by_target_and_key() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1435,19 +1510,21 @@ mod tests {
         let act = pending_key_action;
         assert_eq!(act(true, VK_F.0, false, false), PendingKeyAction::Forward);
         assert_eq!(act(false, VK_F.0, false, false), PendingKeyAction::Cancel);
-        // `Alt` 併用でも一般のキーは 2 打目。
+        // Even combined with `Alt`, an ordinary key is the second stroke.
         assert_eq!(act(true, VK_F.0, true, false), PendingKeyAction::Forward);
-        // 1 打目の長押し（リピート）は待ちを保って捨てる。
+        // Holding down the first stroke (repeat) keeps the wait and is discarded.
         assert_eq!(act(true, VK_F.0, false, true), PendingKeyAction::Swallow);
-        // `Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す（予約キー）。`F4` 単独は 2 打目。
+        // `Alt+F4` / `Alt+Space` resolve the wait and pass to the OS (reserved keys). A plain `F4`
+        // is the second stroke.
         assert_eq!(act(true, VK_F4.0, true, false), PendingKeyAction::Cancel);
         assert_eq!(act(true, VK_SPACE.0, true, false), PendingKeyAction::Cancel);
         assert_eq!(act(true, VK_F4.0, false, false), PendingKeyAction::Forward);
     }
 
-    /// 1 打目の長押し（キーリピート）は後段へ流さない（PR#2345 のレビュー指摘）。`X` は既定で
-    /// 束縛のあるキーなので、流すと一覧の横取りレーンが dispatch へ転送し、2 打目として待ちを
-    /// 解いてしまう。判定の純関数だけでは、この後段への流出を検出できない。
+    /// Holding down the first stroke (key repeat) is not passed to the later stages (a review
+    /// finding of PR#2345). `X` is a key with a default binding, so if it were passed on, the
+    /// intercept lane of the list would forward it to dispatch and resolve the wait as the second
+    /// stroke. The pure decision function alone cannot detect this leak into the later stage.
     #[test]
     fn a_repeat_of_the_prefix_is_swallowed_and_keeps_waiting() {
         fn repeat_msg(hwnd: HWND, vkey: u16) -> MSG {
@@ -1457,26 +1534,30 @@ mod tests {
             }
         }
         let (consumed, sent, pending) = press_while_pending(true, repeat_msg, b'X' as u16, false);
-        assert!(consumed, "リピートがコントロール既定へ落ちる");
+        assert!(consumed, "the repeat falls to the control default");
         assert!(
             sent.is_empty(),
-            "リピートが dispatch へ転送された: {sent:?}"
+            "the repeat was forwarded to dispatch: {sent:?}"
         );
         assert!(pending);
     }
 
-    /// 待っている間の `Alt+F4` は飲み込まず、待ちを解いて既定処理（ウィンドウを閉じる）へ通す。
+    /// `Alt+F4` while waiting is not swallowed; it resolves the wait and passes to the default
+    /// handling (closing the window).
     #[test]
     fn alt_f4_while_pending_reaches_the_default_handling() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
         let (consumed, sent, pending) = press_while_pending(true, syskey_msg, VK_F4.0, false);
-        assert!(!consumed, "Alt+F4 を消費するとウィンドウを閉じられない");
+        assert!(
+            !consumed,
+            "consuming Alt+F4 makes the window impossible to close"
+        );
         assert!(sent.is_empty());
         assert!(!pending);
     }
 
-    /// リストにフォーカスがあり 2 打目を待っている状態で `MSG` を通し、
-    /// `(消費したか, 送信記録, まだ待っているか)` を返す。
+    /// Passes a `MSG` through with the list focused and waiting for the second stroke, and returns
+    /// `(whether it was consumed, the send record, whether it is still waiting)`.
     fn press_while_pending(
         focus_in_list: bool,
         msg: fn(HWND, u16) -> MSG,
@@ -1519,20 +1600,22 @@ mod tests {
         (consumed, provider.take_sent(), still_pending)
     }
 
-    /// 素通し集合のキー（`↓`）も 2 打目としては転送する。待っていなければコントロール既定へ
-    /// 素通しされるキー（`test_navigation_keys_pass_through`）なので、ここを外すと二段の 2 打目に
-    /// 矢印が使えず、打っても一覧のカーソルが動くだけになる。
+    /// A key of the pass-through set (`↓`) is also forwarded as the second stroke. It is a key
+    /// that passes through to the control default when not waiting
+    /// (`test_navigation_keys_pass_through`), so if this is dropped, arrows cannot be used as the
+    /// second stroke of a two-stroke sequence, and typing one only moves the cursor of the list.
     #[test]
     fn pending_prefix_forwards_a_pass_through_key() {
         let (consumed, sent, pending) = press_while_pending(true, key_msg, VK_DOWN.0, false);
         assert!(consumed);
         assert_eq!(sent, vec![Sent::KeyEvent(VK_DOWN.0)]);
-        assert!(pending, "待ちを取り出すのは dispatch の仕事");
+        assert!(pending, "taking out the wait is the job of dispatch");
     }
 
-    /// グローバル段より手前で拾う: `F1`（グローバル段がフォーカス非依存コマンドとして直接
-    /// `WM_COMMAND` で開くショートカット一覧）が 2 打目ならコマンドは送らず、キーとして dispatch へ
-    /// 回す。#2585 まではグローバル段の直書きだった `Shift+Q`（クラウド管理）でこれを見ていた。
+    /// Picked up before the global tier: if `F1` (the shortcut list that the global tier opens
+    /// directly with `WM_COMMAND` as a focus-independent command) is the second stroke, the
+    /// command is not sent and it is passed to dispatch as a key. Until #2585 this was checked with
+    /// `Shift+Q` (Cloud Management), which the global tier had hard-coded.
     #[test]
     fn pending_prefix_is_taken_before_the_global_stage() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
@@ -1541,8 +1624,8 @@ mod tests {
         assert_eq!(sent, vec![Sent::KeyEvent(VK_F1.0)]);
     }
 
-    /// `Alt` 併用の 2 打目（`WM_SYSKEYDOWN`）も転送する。Alt 束縛の無いキーは待っていなければ
-    /// メニューのニーモニックへ素通しされる。
+    /// A second stroke combined with `Alt` (`WM_SYSKEYDOWN`) is forwarded too. A key with no Alt
+    /// binding passes through to the menu mnemonic when not waiting.
     #[test]
     fn pending_prefix_forwards_an_alt_second_stroke() {
         let (consumed, sent, _) = press_while_pending(true, syskey_msg, VK_F.0, false);
@@ -1550,7 +1633,7 @@ mod tests {
         assert_eq!(sent, vec![Sent::KeyEvent(VK_F.0)]);
     }
 
-    /// 修飾キーの押し下げ（`Ctrl+K` の `Ctrl`）では待ちが解けない。
+    /// The press of a modifier key (the `Ctrl` of `Ctrl+K`) does not resolve the wait.
     #[test]
     fn modifier_down_keeps_the_pending_prefix() {
         let (_, sent, pending) = press_while_pending(true, key_msg, VK_CONTROL.0, false);
@@ -1558,16 +1641,20 @@ mod tests {
         assert!(!sent.contains(&Sent::KeyEvent(VK_CONTROL.0)));
     }
 
-    /// 一覧 / ツリーの外への打鍵は待ちを解き、通常の処理（ここではグローバル段の `Tab`）へ流す。
+    /// A keystroke outside the list / tree resolves the wait and flows to normal handling (here the
+    /// `Tab` of the global tier).
     #[test]
     fn a_key_outside_the_views_cancels_the_pending_prefix() {
         let (consumed, sent, pending) = press_while_pending(false, key_msg, VK_TAB.0, false);
-        assert!(!pending, "アドレスバー等へ打った文字が 2 打目になる");
+        assert!(
+            !pending,
+            "a character typed into the address bar etc. becomes the second stroke"
+        );
         assert!(consumed);
         assert_eq!(
             sent,
             vec![Sent::KeyEvent(VK_TAB.0)],
-            "通常の Tab 処理が走らない"
+            "the normal Tab handling does not run"
         );
     }
 }

@@ -1,29 +1,31 @@
-//! 窓ごと再描画する自前描画コントロール向けの hover フェード配線（#682）。
+//! The wiring of the hover fade for custom-drawn controls that redraw the whole window (#682).
 //!
-//! [`HoverFade`](super::HoverFade) は純粋な計算だけを持つので、`SetTimer` / `KillTimer` /
-//! `InvalidateRect` を繋ぐ側が要る。バー類（コマンドバー・タブバー・パンくず・DriveBar・
-//! ホーム・ポップアップメニュー）は hover が変わるたび**窓全体**を `InvalidateRect` する作りで
-//! 揃っているため、その配線はここ 1 か所に持つ。
+//! [`HoverFade`](super::HoverFade) holds only the pure calculation, so something is needed on the
+//! side that connects `SetTimer` / `KillTimer` / `InvalidateRect`. The bars (command bar, tab bar,
+//! breadcrumb, DriveBar, home, pop-up menu) are all built to `InvalidateRect` the **whole window**
+//! every time hover changes, so that wiring is held in this one place.
 //!
-//! 一覧ビュー（`ItemListView`）だけはこれを使わない。大量の行を抱えるので窓全体の再描画は
-//! 高く、入場・退場の 2 項目だけを部分再描画する必要がある（#682 の受け入れ条件）。
+//! Only the list view (`ItemListView`) does not use this. It holds a large number of rows, so
+//! redrawing the whole window is expensive, and only the 2 items, entering and leaving, need a
+//! partial redraw (the acceptance condition of #682).
 //!
-//! # タイマーの寿命
+//! # The lifetime of the timer
 //!
-//! タイマーはフェードが進行中のあいだだけ張る。張っているかどうかは [`FadeClock`] の計時状態が
-//! 唯一の記録で、別にフラグを持たない（二重に持つと必ずずれて、止め忘れか二重 `SetTimer` に
-//! なる）。`WM_DESTROY` では [`WindowHoverFade::stop`] を呼ぶこと。
+//! The timer is set only while a fade is in progress. Whether it is set is recorded only by the
+//! timing state of [`FadeClock`], and no separate flag is held (if held twice they always drift,
+//! leading to a forgotten stop or a double `SetTimer`). Call [`WindowHoverFade::stop`] on
+//! `WM_DESTROY`.
 
 use super::{FadeClock, HoverFade, TICK_MS, fade_enabled};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-/// hover のフェードと、それを進めるタイマー・再描画をまとめて面倒を見る。
+/// Takes care of the hover fade together with the timer and redraw that advance it.
 ///
-/// `K` は hover 対象を指すキー（ボタン index、タブ index、「+ ボタン」なら `()` など）。
-/// 1 つのコントロールが独立した hover 対象を複数持つ場合（タブ本体と × ボタンは同時に hover
-/// する）は、これを対象の種類ごとに持つ。
+/// `K` is a key pointing at the hover target (a button index, a tab index, `()` for the "+
+/// button", etc.). When one control has several independent hover targets (the tab body and the ×
+/// button are hovered at the same time), hold one of these for each kind of target.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowHoverFade<K: Copy + PartialEq> {
     fade: HoverFade<K>,
@@ -32,8 +34,8 @@ pub struct WindowHoverFade<K: Copy + PartialEq> {
 }
 
 impl<K: Copy + PartialEq> WindowHoverFade<K> {
-    /// `timer_id` は同じウィンドウ内で他の `SetTimer` と衝突しない値
-    /// （タイマー ID は HWND ローカルなので、コントロールをまたぐ調整は要らない）。
+    /// `timer_id` is a value that does not collide with other `SetTimer` calls in the same window
+    /// (timer IDs are local to an HWND, so no coordination across controls is needed).
     pub const fn new(timer_id: usize) -> Self {
         Self {
             fade: HoverFade::new(),
@@ -42,15 +44,16 @@ impl<K: Copy + PartialEq> WindowHoverFade<K> {
         }
     }
 
-    /// hover 対象を `key` へ移す。再描画が要るなら `true`。
+    /// Moves the hover target to `key`. `true` if a redraw is needed.
     ///
-    /// `high_contrast` はコントロールが持っている配色フラグ。ハイコントラストとシステムの
-    /// アニメーション無効設定では、1 コマも回さず終端へ落として即時切替に戻す。
+    /// `high_contrast` is the color scheme flag the control holds. With high contrast and with the
+    /// system's animation-disabled setting, it does not run even one frame, drops to the end and
+    /// returns to an instant switch.
     pub fn set_target(&mut self, window: HWND, key: Option<K>, high_contrast: bool) -> bool {
         if !self.fade.set_target(key) {
             return false;
         }
-        // ダミーウィンドウ（単体テスト）ではタイマーを張れないので即時扱いにする。
+        // A dummy window (unit tests) cannot set a timer, so it is treated as instant.
         if window.is_invalid() || !fade_enabled(high_contrast) {
             self.fade.snap();
             self.stop(window);
@@ -61,7 +64,8 @@ impl<K: Copy + PartialEq> WindowHoverFade<K> {
         true
     }
 
-    /// `WM_TIMER` から呼んでフェードを 1 コマ進め、窓を再描画する。収束したらタイマーを止める。
+    /// Called from `WM_TIMER` to advance the fade by one frame and redraw the window. Stops the
+    /// timer once it has converged.
     pub fn tick(&mut self, window: HWND) {
         let dt = self.clock.elapsed_ms();
         if !self.fade.tick(dt) {
@@ -70,27 +74,29 @@ impl<K: Copy + PartialEq> WindowHoverFade<K> {
         invalidate(window);
     }
 
-    /// `key` に載っている hover の濃さ（0..=1）。
+    /// The strength of hover laid on `key` (0..=1).
     pub fn alpha(&self, key: K) -> f32 {
         self.fade.alpha(key)
     }
 
-    /// 現在の hover 対象（退場中は含まない）。
+    /// The current hover target (not including one that is exiting).
     pub fn target(&self) -> Option<K> {
         self.fade.target()
     }
 
-    /// hover もフェードも無い状態へ戻す（対象の並びが作り直されたときなど。
-    /// キーが index なら、並べ替えの前後で同じ index が別のものを指す）。
+    /// Returns to the state with neither hover nor fade (e.g. when the arrangement of the targets
+    /// is rebuilt. If the key is an index, the same index points to a different thing before and
+    /// after a reorder).
     ///
-    /// タイマーは張ったままにする — 次のコマで [`tick`](Self::tick) が「もう動いていない」と
-    /// 見て自分で落とす。窓を要求しないので、ハンドルを持たない状態オブジェクトからも呼べる。
-    /// **再描画は呼び出し側の責任**（並びの作り直しにはどのみち再描画が伴う）。
+    /// The timer is left set — on the next frame [`tick`](Self::tick) sees that "it is no longer
+    /// moving" and drops it by itself. It does not require a window, so it can be called from a
+    /// state object that holds no handle. **The redraw is the caller's responsibility** (rebuilding
+    /// the arrangement comes with a redraw anyway).
     pub fn clear(&mut self) {
         self.fade.clear();
     }
 
-    /// タイマーを落とす。`WM_DESTROY` から必ず呼ぶ。
+    /// Drops the timer. Always call it from `WM_DESTROY`.
     pub fn stop(&mut self, window: HWND) {
         if self.clock.is_running() {
             self.clock.stop();
@@ -116,7 +122,7 @@ impl<K: Copy + PartialEq> WindowHoverFade<K> {
 }
 
 impl<K: Copy + PartialEq> Default for WindowHoverFade<K> {
-    /// タイマー ID 1（バー類は他にタイマーを張っていないコントロールが多い）。
+    /// Timer ID 1 (many of the bar controls set no other timers).
     fn default() -> Self {
         Self::new(1)
     }
@@ -135,15 +141,15 @@ fn invalidate(window: HWND) {
 mod tests {
     use super::*;
 
-    /// ダミーウィンドウ（`HWND(NULL)`）では `SetTimer` を呼べない。単体テストが状態だけを
-    /// 組み立てられるよう、この場合はフェードせず即時で終端に落ちる。
+    /// `SetTimer` cannot be called on a dummy window (`HWND(NULL)`). So that unit tests can build
+    /// only the state, in this case it does not fade and drops instantly to the end.
     #[test]
     fn a_dummy_window_settles_immediately_instead_of_arming_a_timer() {
         let mut fade: WindowHoverFade<usize> = WindowHoverFade::new(1);
         assert!(fade.set_target(HWND::default(), Some(2), false));
         assert_eq!(fade.alpha(2), 1.0);
         assert_eq!(fade.target(), Some(2));
-        assert!(!fade.clock.is_running(), "タイマーを張っていないこと");
+        assert!(!fade.clock.is_running(), "no timer is set");
     }
 
     #[test]

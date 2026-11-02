@@ -1,13 +1,15 @@
-//! 場所入力のエイリアス展開（#1461）へ実機の情報を差し込む供給元。
+//! The source that plugs real-machine information into the alias expansion of location input
+//! (#1461).
 //!
-//! 規則は [`location_alias`](crate::application::location_alias) が持ち、ここは
-//! 登録フォルダー・既知フォルダー・ボリューム列挙を [`AliasSources`] の形で渡すだけ。
-//! アドレス欄・移動先ダイアログ・宛先ダイアログ（#2706）の確定と、パス補完の親の解決が同じものを使う。
+//! The rules are held by [`location_alias`](crate::application::location_alias); this only hands
+//! over the bookmarks, the known folders and the volume enumeration in the form of
+//! [`AliasSources`]. The confirmation of the address bar, the go-to dialog and the destination
+//! dialog (#2706), and the resolution of the parent for path completion, use the same one.
 
 use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
 use crate::domain::config::RegisteredFolder;
 
-/// 確定 1 回ぶんの供給元。登録フォルダーは作った時点の写しを持つ。
+/// The source for one confirmation. It holds a snapshot of the bookmarks as of its creation.
 pub(crate) struct AppAliasSources {
     registered: Vec<RegisteredFolder>,
 }
@@ -23,8 +25,9 @@ impl AliasSources for AppAliasSources {
         self.registered.clone()
     }
 
-    /// 既知フォルダーの実パス。存在は確かめない（NAS へリダイレクトされた既知フォルダーで
-    /// 確定が止まらないように。確かめるのは展開後の通常のナビゲーション）。
+    /// The real path of a known folder. Existence is not checked (so that the confirmation does not
+    /// stall on a known folder redirected to a NAS; what checks is the ordinary navigation after
+    /// expansion).
     fn builtin(&self, folder: BuiltinFolder) -> Option<String> {
         use windows::Win32::UI::Shell::{
             FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,

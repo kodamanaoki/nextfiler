@@ -15,40 +15,45 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 pub struct FileOpsHandler;
 
 dispatch_commands! {
-    /// ファイル操作・選択・マーク・Undo/Redo。
+    /// File operations, selection, marks, Undo/Redo.
     ///
-    /// メニュー / コマンドバー / パレット / キーボード束縛（#878）が同じ id で合流する。
-    /// かつては IDM→KeyEvent を合成してキーボード match へ戻していたが、対応する
-    /// コントローラーを直接呼ぶ（合成撤廃・#878）。
+    /// The menu / command bar / palette / keyboard bindings (#878) merge here with the same id.
+    /// It used to synthesize an IDM→KeyEvent and send it back to the keyboard match, but now it
+    /// calls the corresponding controller directly (synthesis removed, #878).
     FileOpsHandler(window, state, id_val);
 
     prelude {
-        // 「新規作成」テンプレート（#884）。id は固定ではなくテンプレート一覧の並び順に振った
-        // 動的帯なので、index へ戻して同じ一覧を引く（メニューはその一覧の先頭 n 件を載せる）。
-        // 個々の id が `IDM_*` として存在しないため、下の表（`HANDLED_IDS`）ではなくここで捌く。
+        // The "New" templates (#884). The ids are not fixed but a dynamic band assigned in the
+        // order of the template list, so they are converted back to an index and the same list is
+        // looked up (the menu shows the first n entries of that list). Individual ids do not exist
+        // as `IDM_*`, so they are handled here instead of in the table below (`HANDLED_IDS`).
         if let Some(index) = menu::shellnew_cmd_index(id_val) {
             FileOperationController::handle_create_from_template(state, index);
             return Some(LRESULT(0));
         }
-        // ユーザー定義外部コマンド（#867 / #1440）の帯（`USER_CMD_FIRST`）は**ここで捌かない**。
+        // The band of user-defined external commands (#867 / #1440) (`USER_CMD_FIRST`) is **not
+        // handled here**.
         //
-        // この帯の id は設定の並び順 index を写しただけなので、実行するには
-        // 「その id を並べたときの設定」が要る。`WM_COMMAND` は id しか運ばないため、ここで
-        // 受けると設定を読み直すことになり、メニューを開いている隙に `config.toml` が
-        // 並べ替わっていれば**利用者が見てクリックした名前とは別の外部プロセスが起動する**
-        // （PR #1733 レビュー P2）。ポップアップは選ばれた id を同期に返すので、
-        // `popup_host::with_state` の `data` でスナップショットを持ち越し、
-        // `UserCommandController::entry_for_command_id` → `run_entry` と解決する。
-        // したがってこの帯の id が `WM_COMMAND` に現れることは無い。
-        // `[keybindings]` から名指しされたユーザー定義コマンド（#1344）。こちらが `WM_COMMAND`
-        // で運べるのは、**並び順 index ではなくエイリアスの slot** だからである。どの登録かは
-        // ここでその時点の設定から引き直してよい（エイリアスは並べ替えても同じ登録を指す）。
+        // The ids in this band merely mirror the order index of the settings, so executing one
+        // needs "the settings as they were when those ids were laid out". `WM_COMMAND` carries
+        // only the id, so receiving it here would mean re-reading the settings, and if
+        // `config.toml` was reordered while the menu was open, **an external process different
+        // from the name the user saw and clicked would be launched** (PR #1733 review P2). The
+        // popup returns the selected id synchronously, so a snapshot is carried over in the `data`
+        // of `popup_host::with_state` and resolved with
+        // `UserCommandController::entry_for_command_id` → `run_entry`. Therefore an id of this
+        // band never appears in `WM_COMMAND`.
+        // A user-defined command named from `[keybindings]` (#1344). This one can be carried by
+        // `WM_COMMAND` because it is **the alias's slot, not the order index**. Which registration
+        // it is may be looked up again here from the settings at that moment (an alias points to
+        // the same registration even after reordering).
         if let Some(alias) = binding::user_command_alias(id_val) {
             UserCommandController::run_by_alias(state, &alias, window);
             return Some(LRESULT(0));
         }
-        // ファイルタグの付与/解除（#1317）。これも固定 id ではなくタグ一覧の並び順に振った
-        // 動的帯なので、index へ戻して同じ一覧を引く。
+        // Setting / clearing a file tag (#1317). This is also not a fixed id but a dynamic band
+        // assigned in the order of the tag list, so it is converted back to an index and the same
+        // list is looked up.
         if let Some(index) = menu::tag_cmd_index(id_val) {
             TagController::handle_toggle_tag(state, index);
             return Some(LRESULT(0));
@@ -60,8 +65,8 @@ dispatch_commands! {
         FileOperationController::handle_create_dir(window);
     }
 
-    // 新規フォルダー作成 + 選択項目の移動（#1412）。ダイアログの Shift+Enter と同じ結末で、
-    // 違うのはチェックボックスが最初から入っていることだけ。
+    // Create a new folder + move the selected items (#1412). The same outcome as Shift+Enter in
+    // the dialog; the only difference is that the checkbox is checked from the start.
     menu::IDM_DIR_NEW_WITH_SELECTION => {
         FileOperationController::handle_create_dir_with_selection(window);
     }
@@ -73,7 +78,8 @@ dispatch_commands! {
         FileOperationController::handle_transfer_paths(state, window, true, Flat);
     }
 
-    // 階層再現コピー / 移動（#1645）。宛先の決め方は上のコピー / 移動と同じで、置き方だけが違う。
+    // Hierarchy-preserving copy / move (#1645). The destination is decided the same way as the
+    // copy / move above; only the way of placing differs.
     menu::IDM_EDIT_COPY_KEEP_FOLDERS => {
         FileOperationController::handle_transfer_paths(state, window, false, KeepFolders);
     }
@@ -81,7 +87,8 @@ dispatch_commands! {
         FileOperationController::handle_transfer_paths(state, window, true, KeepFolders);
     }
 
-    // 集中複写 / 集中移動（#1479）。階層再現と対の向きで、所在を名前へ畳んで宛先の直下へ運ぶ。
+    // Flatten copy / flatten move (#1479). The opposite direction to hierarchy-preserving: the
+    // location is folded into the name and the items are carried directly under the destination.
     menu::IDM_EDIT_COPY_FLATTEN => {
         FileOperationController::handle_transfer_paths(state, window, false, Flatten);
     }
@@ -89,7 +96,8 @@ dispatch_commands! {
         FileOperationController::handle_transfer_paths(state, window, true, Flatten);
     }
 
-    // 別名でコピー / 移動（#1473）。宛先入力ダイアログに「名前」の行を足して 1 件だけ運ぶ。
+    // Copy / move under another name (#1473). Adds a "Name" row to the destination input dialog
+    // and carries just one item.
     menu::IDM_EDIT_COPY_AS => {
         FileOperationController::handle_transfer_as(state, window, false);
     }
@@ -97,8 +105,9 @@ dispatch_commands! {
         FileOperationController::handle_transfer_as(state, window, true);
     }
 
-    // 条件付きコピー / 移動（#1451）。保存したフィルターを選ぶポップアップを開き、選ばれた
-    // 条件で `handle_transfer_filtered` へ進む。**開くのは投函してから**（#1725）。
+    // Filtered copy / move (#1451). Opens a popup to choose a saved filter, and proceeds to
+    // `handle_transfer_filtered` with the chosen condition. **Open it only after posting**
+    // (#1725).
     menu::IDM_EDIT_COPY_FILTERED | menu::IDM_EDIT_MOVE_FILTERED => {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, PopupMenuKind, post_app_message,
@@ -113,9 +122,10 @@ dispatch_commands! {
         );
     }
 
-    // 除外してコピー / 移動（#1406）。除外パターンを尋ね、一致しないものだけを反対ペインへ
-    // 運ぶ。選択が空でも、ダイアログを開くこと自体は
-    // `FileOperationController::handle_transfer_excluding` の内側で判定する。
+    // Copy / move with exclusion (#1406). Asks for an exclude pattern and carries only the items
+    // that do not match it to the opposite pane. Even when the selection is empty, whether to
+    // open the dialog at all is decided inside
+    // `FileOperationController::handle_transfer_excluding`.
     menu::IDM_EDIT_COPY_EXCLUDING | menu::IDM_EDIT_MOVE_EXCLUDING => {
         FileOperationController::handle_transfer_excluding(
             state,
@@ -124,9 +134,9 @@ dispatch_commands! {
         );
     }
 
-    // 条件付き削除（#2240）。保存したフィルターを選ぶポップアップを開き、選ばれた条件で
-    // `handle_delete_filtered` へ進む。**開くのは投函してから**（#1725、条件付きコピー / 移動
-    // と同じ）。
+    // Filtered delete (#2240). Opens a popup to choose a saved filter, and proceeds to
+    // `handle_delete_filtered` with the chosen condition. **Open it only after posting** (#1725,
+    // the same as filtered copy / move).
     menu::IDM_EDIT_DELETE_FILTERED => {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, PopupMenuKind, post_app_message,
@@ -138,30 +148,31 @@ dispatch_commands! {
         );
     }
 
-    // フォルダーの中身を引き上げ（#1439）。
+    // Lift the contents of a folder (#1439).
     menu::IDM_EDIT_LIFT_CONTENTS => {
         FileOperationController::handle_lift_contents(state, window);
     }
 
-    // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、
-    // シェル製 IDataObject を OleSetClipboard に載せて Explorer 等へ渡す。
+    // Copy / cut to the clipboard (OS) (#872). A different action from the transfer between panes
+    // above: it puts a shell-made IDataObject on OleSetClipboard and hands it to Explorer and the
+    // like.
     menu::IDM_CLIPBOARD_COPY => {
         FileOperationController::handle_clipboard_transfer(state, window, false);
     }
     menu::IDM_CLIPBOARD_CUT => {
         FileOperationController::handle_clipboard_transfer(state, window, true);
     }
-    // クリップボードからの貼り付け（#873）。外部ドロップと同じ転送経路へ流す。
+    // Paste from the clipboard (#873). Flows into the same transfer route as an external drop.
     menu::IDM_CLIPBOARD_PASTE => {
         FileOperationController::handle_clipboard_paste(state, window);
     }
-    // 選択サブフォルダーへの直接貼り付け（#1501）。上と同じ実装を通り、宛先だけが
-    // 一覧で選んだフォルダーになる。
+    // Paste directly into the selected subfolder (#1501). It goes through the same implementation
+    // as above, and only the destination becomes the folder selected in the list.
     menu::IDM_PASTE_INTO_FOLDER => {
         FileOperationController::handle_paste_into_folder(state, window);
     }
-    // クリップボード履歴から貼り付け（#1433）。一覧ポップアップを投函し、選んだ世代を載せ直して
-    // 貼り付ける。**開くのは投函してから**（#1725）。
+    // Paste from the clipboard history (#1433). Posts a list popup, puts the chosen generation on
+    // the clipboard again, and pastes. **Open it only after posting** (#1725).
     menu::IDM_CLIPBOARD_PASTE_HISTORY => {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, PopupMenuKind, post_app_message,
@@ -172,51 +183,58 @@ dispatch_commands! {
         );
     }
 
-    // ファイル一括作成（#2678）。ダイアログを投函し、配送先（`BulkCreateController::open`）が
-    // ジョブへつなぐ（チェックサムファイルの作成と同型）。
+    // Batch file creation (#2678). Posts a dialog, and the delivery destination
+    // (`BulkCreateController::open`) connects it to a job (the same type as creating a checksum
+    // file).
     menu::IDM_FILE_BULK_CREATE => {
         use crate::presentation::windows::window_state::BulkCreateController;
         BulkCreateController::start(state, window, active_idx);
     }
 
-    // ショートカット（`.lnk`）作成（#882）。Ctrl+Shift ドロップ（#590）と同じ生成ジョブへ
-    // 合流し、宛先だけがアクティブペインのカレントに固定される。
+    // Create a shortcut (`.lnk`) (#882). It merges into the same creation job as a Ctrl+Shift
+    // drop (#590), and only the destination is fixed to the current location of the active pane.
     menu::IDM_FILE_CREATE_SHORTCUT => {
         FileOperationController::handle_create_shortcuts(state);
     }
 
-    // リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。宛先と種類は
-    // 投函した入力ダイアログで訊き、配送先（`open_create_links`）がジョブへつなぐ。
+    // Create a link (symbolic link / hard link / junction) (#1342). The destination and the kind
+    // are asked in the posted input dialog, and the delivery destination (`open_create_links`)
+    // connects them to a job.
     menu::IDM_FILE_CREATE_LINK => {
         FileOperationController::handle_create_links(state, window);
     }
 
-    // ターミナルをここで開く（#877）。対象はカレントフォルダーで、選択項目は見ない。
+    // Open a terminal here (#877). The target is the current folder; the selected items are not
+    // looked at.
     menu::IDM_TOOLS_OPEN_TERMINAL => {
         FileExecuteController::open_terminal_here(state, window);
     }
 
-    // 管理者としてターミナルをここで開く（#1360）。対象は通常版と同じカレントフォルダー。
+    // Open a terminal here as administrator (#1360). The target is the current folder, the same as
+    // the ordinary version.
     menu::IDM_TOOLS_OPEN_TERMINAL_ADMIN => {
         FileExecuteController::open_admin_terminal_here(state, window);
     }
 
-    // エクスプローラーで開く（#1360）。対象はカレントフォルダーで、選択項目は見ない。
+    // Open in Explorer (#1360). The target is the current folder; the selected items are not
+    // looked at.
     menu::IDM_TOOLS_OPEN_IN_EXPLORER => {
         FileExecuteController::open_in_explorer_here(state, window);
     }
 
-    // ドライブの安全な取り外し（#1495）。対象はカレントフォルダーのあるドライブで、選択項目は
-    // 見ない。取り外しの入口はすべて `EjectController::start` に合流する。
+    // Safely remove a drive (#1495). The target is the drive that holds the current folder; the
+    // selected items are not looked at. Every entry point of removal merges into
+    // `EjectController::start`.
     menu::IDM_EJECT_DRIVE => {
         crate::presentation::windows::window_state::EjectController::eject_current_drive(
             state, window,
         );
     }
 
-    // フォルダーのドライブ文字へのマウント / 解除（#1414）。対象はカレントフォルダーで、選択項目は
-    // 見ない。マウントは `AppMessage::MountFolderRequested`、解除は `UnmountDriveRequested` を
-    // 経て `DriveMountController` の唯一の合流点へ入る。
+    // Mount / unmount a folder to a drive letter (#1414). The target is the current folder; the
+    // selected items are not looked at. Mount goes through `AppMessage::MountFolderRequested` and
+    // unmount through `UnmountDriveRequested`, and both enter the single merge point of
+    // `DriveMountController`.
     menu::IDM_MOUNT_AS_DRIVE => {
         crate::presentation::windows::window_state::DriveMountController::mount_current_folder(
             state, window,
@@ -228,9 +246,10 @@ dispatch_commands! {
         );
     }
 
-    // ネットワークドライブ（OS のネットワーク接続）の割り当てと切断（#1378）。#1329 の接続管理
-    // （アプリ内の保存接続）とは別物。割り当ては OS 標準のダイアログを投函して開き、切断は
-    // `DisconnectNetworkDriveRequested` を経て `NetworkDriveController::disconnect` に合流する。
+    // Mapping and disconnecting a network drive (an OS network connection) (#1378). Not the same
+    // thing as the connection management of #1329 (saved connections inside the app). Mapping
+    // posts and opens the OS standard dialog, and disconnecting goes through
+    // `DisconnectNetworkDriveRequested` and merges into `NetworkDriveController::disconnect`.
     menu::IDM_MAP_NETWORK_DRIVE => {
         crate::presentation::windows::window_state::NetworkDriveController::map_from_current(
             state, window,
@@ -242,11 +261,12 @@ dispatch_commands! {
         );
     }
 
-    // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
-    // 選ばれた登録を上の動的帯と同じ経路で起動する。
+    // The launcher of user-defined external commands (#867). Builds the popup from the settings at
+    // the time of pressing, and launches the chosen registration by the same route as the dynamic
+    // band above.
     //
-    // **開くのは投函してから**（#1725）。ここは `&mut WindowState` を握っている最中で、
-    // ポップアップのモーダルループはその借用と重なる。
+    // **Open it only after posting** (#1725). We are holding `&mut WindowState` here, and the
+    // popup's modal loop would overlap that borrow.
     menu::IDM_TOOLS_USER_COMMANDS => {
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
@@ -256,14 +276,16 @@ dispatch_commands! {
         );
     }
 
-    // ファイル検証（#643）。計算ジョブを投げ、完了通知で結果ダイアログへ繋ぐ（#940 と同型）。
+    // File verification (#643). Submits a calculation job and connects to the result dialog on
+    // the completion notification (the same type as #940).
     menu::IDM_TOOLS_FILE_VERIFY => {
         use crate::presentation::windows::window_state::FileVerifyController;
         FileVerifyController::start(state, active_idx);
     }
 
-    // チェックサムファイルの作成・一括検証（#1391）。作成はオプションダイアログを投函し、
-    // 検証はジョブを投げて完了通知で結果ダイアログへ繋ぐ（ファイル検証と同型）。
+    // Creating a checksum file and bulk verification (#1391). Creation posts an options dialog,
+    // and verification submits a job and connects to the result dialog on the completion
+    // notification (the same type as file verification).
     menu::IDM_TOOLS_CREATE_CHECKSUM => {
         use crate::presentation::windows::window_state::ChecksumController;
         ChecksumController::start_create(state, window, active_idx);
@@ -273,15 +295,17 @@ dispatch_commands! {
         ChecksumController::start_verify(state, active_idx);
     }
 
-    // テキストの文字コード・改行コード一括変換（#1369）。判定ジョブを投げ、完了通知で
-    // ダイアログ → 変換ジョブへ繋ぐ（条件付き削除 #2240 と同型）。
+    // Bulk conversion of the character encoding and line endings of text (#1369). Submits a
+    // detection job and connects to the dialog → conversion job on the completion notification
+    // (the same type as filtered delete #2240).
     menu::IDM_TOOLS_CONVERT_TEXT => {
         use crate::presentation::windows::window_state::TextConvertController;
         TextConvertController::start(state, active_idx);
     }
 
-    // 画像ファイルそのものの回転（#2016）。対象と場所を確かめて回転ジョブを投げ、完了通知で
-    // 件数と再エンコードの確認へ繋ぐ。
+    // Rotating the image file itself (#2016). Checks the target and the location, submits a
+    // rotation job, and connects to the count and the re-encode confirmation on the completion
+    // notification.
     menu::IDM_TOOLS_ROTATE_IMAGE_LEFT => {
         use crate::application::image_rotate::QuarterTurn;
         use crate::presentation::windows::window_state::ImageRotateController;
@@ -293,52 +317,59 @@ dispatch_commands! {
         ImageRotateController::start(state, active_idx, QuarterTurn::Clockwise);
     }
 
-    // 似た名前のフォルダーへの自動仕分け（#1368）。対象・候補・宛先を押した時点で確定させ、
-    // プレビューダイアログ → 通常の転送の合流点へ繋ぐ。
+    // Automatic sorting into folders with similar names (#1368). Fixes the targets, candidates and
+    // destinations at the time of pressing, and connects to preview dialog → the merge point of
+    // ordinary transfers.
     menu::IDM_TOOLS_SORT_SIMILAR => {
         FileOperationController::handle_similar_sort(state, window);
     }
 
-    // 差分ツールで比較（#1382）。対象の選定と起動は `DiffController` が持つ。
+    // Compare with the diff tool (#1382). Choosing the targets and launching are done by
+    // `DiffController`.
     menu::IDM_TOOLS_EXTERNAL_DIFF => {
         use crate::presentation::windows::window_state::DiffController;
         DiffController::run(state, window);
     }
 
-    // フォルダーサイズ計算（#39）。走査ジョブを投げ、途中経過と結果を専用通知で受け取る。
+    // Folder size calculation (#39). Submits a scan job and receives the progress and the result
+    // through a dedicated notification.
     menu::IDM_TOOLS_FOLDER_SIZE => {
         use crate::presentation::windows::window_state::FolderSizeController;
         FolderSizeController::start(state, active_idx);
     }
 
-    // ディスク使用量の計算（#1481）。走査は同じで、占有（ハードリンクは 1 回）も求める。
+    // Disk usage calculation (#1481). The scan is the same, and it also computes the allocated
+    // size (a hard link is counted once).
     menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK => {
         use crate::presentation::windows::window_state::FolderSizeController;
         FolderSizeController::start_on_disk(state, active_idx);
     }
 
-    // ファイルタイプサマリー（#1467）。列挙済みの項目を畳むだけなのでジョブは要らないが、
-    // **開くのは投函してから**（#1957）。この腕は `&mut WindowState` を握っている最中で、
-    // ダイアログのモーダルループはその借用と重なる。集計はここで済ませて値だけ載せる
-    // ——押した時点の一覧・選択が対象という約束を、配送までの隙間に壊させないため。
+    // File type summary (#1467). It only folds the already enumerated items, so no job is needed,
+    // but **open it only after posting** (#1957). This arm is holding `&mut WindowState`, and the
+    // dialog's modal loop would overlap that borrow. The tally is finished here and only the
+    // values are carried — so that the promise that the list and selection at the time of
+    // pressing are the target is not broken in the gap before delivery.
     menu::IDM_TOOLS_FILE_TYPE_SUMMARY => {
         Self::open_file_type_summary(state, window, active_idx);
     }
 
-    // ファイル一覧のエクスポート（#1366）。対象はここで確定させ、ダイアログは投函してから
-    // 開く（#1957。オプションも保存先の選択もモーダルループを回す）。
+    // Export of the file list (#1366). The target is fixed here, and the dialog is opened after
+    // posting (#1957; both the options and the choice of the save destination run a modal loop).
     menu::IDM_TOOLS_EXPORT_LIST => {
         use crate::presentation::windows::window_state::ListExportController;
         ListExportController::start(state, window, active_idx);
     }
 
-    // 重複ファイルの検索（#879）。走査ジョブを投げ、完了通知で結果ダイアログ → 削除へ繋ぐ。
+    // Search for duplicate files (#879). Submits a scan job and connects to the result dialog →
+    // deletion on the completion notification.
     menu::IDM_TOOLS_FIND_DUPLICATES => {
         use crate::presentation::windows::window_state::DuplicateFinderController;
         DuplicateFinderController::start(window);
     }
 
-    // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
+    // Text copy of a path / name (#863). Whereas the 2 above put the real entities on the
+    // clipboard, this puts only a string.
     menu::IDM_COPY_PATH => {
         use crate::presentation::itemviews::clipboard::path_text::{PathFormatter, PathTextKind};
         FileOperationController::handle_copy_path_text(
@@ -367,8 +398,9 @@ dispatch_commands! {
         );
     }
 
-    // フルパスのコピーの書式違い（#1413）。対象は `IDM_COPY_PATH` と同じで綴りだけが違うので、
-    // 8.3 の解決関数を含めて `handle_copy_path_format` の 1 か所で組み立てる。
+    // Format variants of copying the full path (#1413). The target is the same as `IDM_COPY_PATH`
+    // and only the spelling differs, so it is assembled in the single place
+    // `handle_copy_path_format`, including the resolver function for 8.3.
     menu::IDM_COPY_PATH_QUOTED => {
         use crate::presentation::itemviews::clipboard::path_text::PathFormat;
         FileOperationController::handle_copy_path_format(state, window, PathFormat::Quoted);
@@ -394,7 +426,8 @@ dispatch_commands! {
         FileOperationController::handle_copy_path_format(state, window, PathFormat::Short83);
     }
 
-    // フォルダー構造のコピー（#1365）。列挙はジョブで、クリップボードへ載せるのは完了通知。
+    // Copy of the folder structure (#1365). The enumeration is a job, and what puts it on the
+    // clipboard is the completion notification.
     menu::IDM_COPY_DIR_TREE => {
         FileOperationController::handle_copy_dir_tree(state);
     }
@@ -407,7 +440,7 @@ dispatch_commands! {
         FileOperationController::handle_delete_paths_permanently(state, window);
     }
 
-    // ===== キーボード束縛（#878）で付与した list ファイル操作 =====
+    // ===== List file operations given by the keyboard bindings (#878) =====
     menu::IDM_FILE_NEW => {
         FileOperationController::handle_create_file(state, active_idx, window);
     }
@@ -418,8 +451,8 @@ dispatch_commands! {
         FilePropertiesController::handle_show_file_properties(state, active_idx, window);
     }
     menu::IDM_FILE_DUPLICATE => {
-        // 一意名の解決を投入するだけなので `window` は要らない（入力ダイアログは解決の
-        // 完了通知を受けてから開く。#1087）。
+        // It only submits the resolution of a unique name, so `window` is not needed (the input
+        // dialog opens after receiving the completion notification of the resolution. #1087).
         FileOperationController::handle_duplicate_file(state, active_idx);
     }
     menu::IDM_FILE_EXECUTE => {
@@ -443,7 +476,7 @@ dispatch_commands! {
     menu::IDM_FILE_TIMESTAMP => {
         FilePropertiesController::handle_update_timestamp(state, active_idx, window);
     }
-    // ブロックの解除（#1373）。
+    // Unblock (#1373).
     menu::IDM_FILE_UNBLOCK => {
         FilePropertiesController::handle_unblock(state, active_idx, window);
     }
@@ -463,24 +496,28 @@ dispatch_commands! {
         FileOperationController::handle_transfer_to_cascade_menu(state, window, true);
     }
 
-    // ===== ツリーフォーカス版（#878）。ツリー選択パスが対象。パス未選択時は no-op。 =====
+    // ===== Tree-focus versions (#878). The tree's selected path is the target. No-op when no path
+    // is selected. =====
     menu::IDM_TREE_INFO => {
-        // 対象ノードとその FS の解決はコントローラー側（#1123）。ツリーはペインと違う
-        // FS のノードを指せるため、ノードの `VirtualPath` から FS を引く必要がある。
+        // Resolving the target node and its FS is on the controller side (#1123). The tree can
+        // point at a node of a different FS from the pane, so the FS has to be looked up from the
+        // node's `VirtualPath`.
         FilePropertiesController::handle_show_tree_properties(state, window);
     }
     menu::IDM_TREE_ATTRIBUTES => {
-        // タイムスタンプ側と同じく、対象ノードとその FS・パス形の解決はコントローラー側
-        // （#1620 / #1545）。ロッシー形のパスを渡す経路はこの入口から無くした。
+        // As on the timestamp side, resolving the target node, its FS and the path form is on the
+        // controller side (#1620 / #1545). The route that passed a lossy path has been removed
+        // from this entry point.
         FilePropertiesController::handle_show_tree_attributes(state, window);
     }
     menu::IDM_TREE_TIMESTAMP => {
-        // 対象ノードとその FS・パス形の解決はコントローラー側（#1527 / #1545）。ツリーは
-        // ペインと違う FS のノードを指せるうえ、FS へ渡してよいのは境界形のパスだけ。
+        // Resolving the target node, its FS and the path form is on the controller side
+        // (#1527 / #1545). The tree can point at a node of a different FS from the pane, and what
+        // may be passed to an FS is only a path in the boundary form.
         FilePropertiesController::handle_update_tree_timestamp(state, window);
     }
 
-    // ===== 選択操作（#878）=====
+    // ===== Selection operations (#878) =====
     menu::IDM_SELECT_TOGGLE => {
         Self::toggle_selection_and_advance(state);
     }
@@ -488,17 +525,19 @@ dispatch_commands! {
         Self::toggle_select_all(state);
     }
 
-    // パターン一括マーク（#860）。`G` で Omnibar のマークモードへ入り、確定した
-    // パターンで該当行をマークする。`Shift+Home` は反転。直前パターンのトグルは #1525 で
-    // 既定キー（`End`）を手放したのでメニュー / パレット / `[keybindings]` から起動する。
+    // Mark by pattern in bulk (#860). `G` enters the Omnibar's mark mode and marks the matching
+    // rows with the confirmed pattern. `Shift+Home` inverts. The toggle of the previous pattern
+    // gave up its default key (`End`) in #1525, so it is started from the menu / palette /
+    // `[keybindings]`.
     menu::IDM_MARK_PATTERN => {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_mark(state, window);
     }
-    // 名前付きプリセット（#1487）。候補は**ここで確定して**投函する——受信側で設定を引き直すと、
-    // ポップアップを開いている隙に設定が変わったときに選んだのと違うパターンでマークが走る
-    // （#1440 / #1358 と同じ壊れ方）。登録が 0 件なら開かずに知らせる（空のポップアップは
-    // 「壊れている」と読まれる）。
+    // Named presets (#1487). The candidates are **fixed here** and then posted — if the receiving
+    // side re-read the settings, a change of the settings while the popup is open would mark with
+    // a different pattern from the chosen one (the same way of breaking as #1440 / #1358). When
+    // there are 0 registrations, it tells the user without opening (an empty popup is read as
+    // "broken").
     menu::IDM_MARK_PATTERN_PRESET => {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::windows::main_window::app_message::{
@@ -520,12 +559,14 @@ dispatch_commands! {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::toggle_mark_with_last_pattern(state);
     }
-    // フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分をマークする。
+    // Folder comparison mark (#861). Matches against the opposite pane and marks the differences
+    // chosen in the condition dialog.
     menu::IDM_COMPARE_MARK => {
         use crate::presentation::windows::window_state::FolderCompareController;
         FolderCompareController::mark_differences(window);
     }
-    // フォルダーの同期（#940）。走査ジョブを投げ、完了通知でプレビュー → 実行へ繋ぐ。
+    // Folder sync (#940). Submits a scan job and connects to preview → execution on the
+    // completion notification.
     menu::IDM_FOLDER_SYNC => {
         use crate::presentation::windows::window_state::FolderSyncController;
         FolderSyncController::start(state);
@@ -575,7 +616,8 @@ dispatch_commands! {
         }
         StatusUiController::update_status_bar(state);
     }
-    // 同種マーク（#1459 M2）。名前の同一性はアクティブペインの FS が返す規則に従う（#970）。
+    // Mark the same kind (#1459 M2). Name identity follows the rule the active pane's FS returns
+    // (#970).
     menu::IDM_MARK_SAME_EXTENSION | menu::IDM_MARK_SAME_BASENAME => {
         use crate::presentation::itemviews::controller::SimilarKind;
         let kind = if id_val == menu::IDM_MARK_SAME_EXTENSION {
@@ -598,7 +640,8 @@ dispatch_commands! {
         }
         StatusUiController::update_status_bar(state);
     }
-    // 逆ペインへのマーク転写（#1459 M3）。名前の同一性は両ペインの FS の厳しい方に従う。
+    // Copying the marks to the opposite pane (#1459 M3). Name identity follows the stricter of
+    // the two panes' FSs.
     menu::IDM_MARK_COPY_TO_OTHER => {
         MarkCopyController::copy_marks(state, MarkCopyDirection::ToOther);
     }
@@ -610,20 +653,21 @@ dispatch_commands! {
         FileOperationController::handle_rename_path(state, window);
     }
 
-    // `F2` のインラインリネーム（#899）。その場編集を開始できないときは
-    // `handle_rename_path`（ダイアログ）へフォールバックする。
+    // Inline rename with `F2` (#899). When editing in place cannot be started, it falls back to
+    // `handle_rename_path` (the dialog).
     menu::IDM_EDIT_RENAME_INLINE => {
         FileOperationController::handle_inline_rename(state, window);
     }
 
-    // 一括リネーム（#935）。`IDM_EDIT_RENAME` が選択数で分岐するのに対し、こちらは選択が
-    // 1 件でも常に一括ダイアログを開く（メニュー・コマンドパレットからの明示経路）。
+    // Batch rename (#935). Whereas `IDM_EDIT_RENAME` branches on the number of selected items,
+    // this one always opens the batch dialog even for a single selected item (the explicit route
+    // from the menu and the command palette).
     menu::IDM_BATCH_RENAME => {
         FileOperationController::handle_batch_rename(state, window);
     }
 
-    // すべて選択（#677）。メニュー・コマンドバーの「…」・コマンドパレットから同じ ID で実行する
-    // （レジストリでは `in_palette: true`）。
+    // Select all (#677). Executed with the same ID from the menu, the "…" of the command bar and
+    // the command palette (`in_palette: true` in the registry).
     menu::IDM_EDIT_SELECT_ALL => {
         if let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
             && let Some(lv) = &pane.active_tab().list_view
@@ -642,8 +686,8 @@ dispatch_commands! {
     }
 
     menu::IDM_EDIT_UNDO_HISTORY => {
-        // 取り消し履歴（#1463）。開かず投函する——理由は `view.rs` の
-        // `IDM_TOOLS_NOTIFICATIONS` の腕と同じ（モーダルループを借用の内側で回さない）。
+        // Undo history (#1463). Post it instead of opening — the reason is the same as the
+        // `IDM_TOOLS_NOTIFICATIONS` arm in `view.rs` (do not run a modal loop inside a borrow).
         crate::presentation::command_handler::network::NetworkHandler::post_modal(
             window,
             crate::presentation::windows::main_window::app_message::ModalDialogKind::UndoHistory,
@@ -678,8 +722,8 @@ dispatch_commands! {
         TagController::handle_sweep_missing(state, window);
     }
 
-    // タグのクイック付与ポップアップ（#1410）。**開くのは投函してから**（#1725）——ここは
-    // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+    // The quick tag assignment popup (#1410). **Open it only after posting** (#1725) — we are
+    // holding `&mut WindowState` here, and the popup's modal loop would overlap that borrow.
     menu::IDM_TAGS_QUICK => {
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
@@ -689,12 +733,12 @@ dispatch_commands! {
         );
     }
 
-    // 選択項目のタグをすべて外す（#1410）。
+    // Remove all tags from the selected items (#1410).
     menu::IDM_TAGS_CLEAR => {
         TagController::handle_clear_tags(state);
     }
 
-    // 選択項目を新しい一時タグにまとめる（#1769）。
+    // Gather the selected items into a new temporary tag (#1769).
     menu::IDM_TAGS_NEW_TEMPORARY => {
         TagController::handle_new_temporary_tag(state);
     }
@@ -722,8 +766,8 @@ dispatch_commands! {
         FileOperationController::handle_go_recycle_bin(state, window);
     }
 
-    // 一覧は投函して開く（#1942）。ここは `&mut WindowState` を握った腕なので、
-    // モーダルループを回すと再入した `wnd_proc` が作る借用と重なる。
+    // The list is opened by posting (#1942). This arm holds `&mut WindowState`, so running a modal
+    // loop would overlap the borrow created by the re-entered `wnd_proc`.
     menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG => {
         crate::presentation::windows::main_window::app_message::post_app_message(
             window,
@@ -735,22 +779,23 @@ dispatch_commands! {
 }
 
 impl FileOpsHandler {
-    /// 登録フォルダーの一覧を開く（[`ModalDialogKind::RegisteredFolders`] の配送先, #1942）。
+    /// Opens the list of bookmarks (the delivery destination of
+    /// [`ModalDialogKind::RegisteredFolders`], #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——一覧の管理オブジェクトとフォントを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、変更を保存し、選ばれた場所へ移動する。
+    /// The borrow has 3 segments (the same form as `popup_host`):
+    /// 1. **Before opening** — take the list's management object and the font **by value**.
+    /// 2. **During the modal loop** — zero borrows.
+    /// 3. **After closing** — re-acquire, save the changes, and navigate to the chosen location.
     ///
     /// [`ModalDialogKind::RegisteredFolders`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::RegisteredFolders
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call this from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn open_registered_folders(window: HWND) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // 区間 1。
+        // Segment 1.
         let Some((manager, h_font, dialog_service)) = (unsafe { popup_host::state_of(window) })
             .map(|state| {
                 (
@@ -762,10 +807,10 @@ impl FileOpsHandler {
         else {
             return;
         };
-        // 区間 2。
+        // Segment 2.
         let (nav_path, changed) =
             dialog_service.show_registered_folder_dialog(window, manager, h_font, None);
-        // 区間 3。
+        // Segment 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -773,8 +818,8 @@ impl FileOpsHandler {
             LayoutController::save_config(state, None);
         }
 
-        // ナビゲーション用には［階層から選ぶ…］を出さない（`action_label` が `None`）ので、
-        // `Cascade` は届かない（#1359）。
+        // For navigation, [Browse Tree…] is not shown (`action_label` is `None`), so `Cascade`
+        // never arrives (#1359).
         if let Some(
             crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
                 path_str,
@@ -782,8 +827,8 @@ impl FileOpsHandler {
         ) = nav_path
         {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
-            // アクティブペインはダイアログを閉じた**後**に読み直す（開く前の値だと、
-            // モーダル中に切り替わっていたときに取り違える）。
+            // Re-read the active pane **after** the dialog is closed (with the value from before
+            // opening, it would be mixed up if it was switched during the modal loop).
             let active_idx = state.ui.pane_manager.active_pane_index();
             NavigationController::navigate_to_path(
                 state,
@@ -799,14 +844,17 @@ impl FileOpsHandler {
 }
 
 impl FileOpsHandler {
-    /// ファイルタイプサマリー（#1467）の集計を作って投函する。
+    /// Builds the tally for the file type summary (#1467) and posts it.
     ///
-    /// **対象はここで確定させる。** 集計は列挙済みの項目を畳むだけ（I/O 無し・走査量は
-    /// 表示件数ぶん）なので UI スレッドで同期に済み、配送を待つ理由が無い。逆に配送先で
-    /// 数え直すと、投函から配送までの間に挟まった列挙の完了で**別の一覧**を数えうる。
+    /// **The target is fixed here.** The tally only folds the already enumerated items (no I/O;
+    /// the amount scanned is as many as the displayed items), so it finishes synchronously on the
+    /// UI thread and there is no reason to wait for delivery. Conversely, recounting at the
+    /// delivery destination could count **a different list** because of an enumeration completing
+    /// between the post and the delivery.
     ///
-    /// 数えるものが 1 件も無いときは開かずにトーストで返す——空の表を閉じるだけの操作に
-    /// なるため（重複ファイル検索 #879 / ファイル検証 #643 と同じ判断）。
+    /// When there is nothing to count, it answers with a toast instead of opening — because it
+    /// would be an operation that merely closes an empty table (the same judgment as duplicate
+    /// file search #879 / file verification #643).
     pub(crate) fn open_file_type_summary(state: &mut WindowState, window: HWND, pane_index: usize) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::windows::main_window::app_message::{
@@ -827,13 +875,14 @@ impl FileOpsHandler {
         }
     }
 
-    /// 投函する材料を組む（#1467・純粋）。数えるものが 1 件も無ければ `None`。
+    /// Builds the material to post (#1467, pure). `None` if there is nothing to count.
     ///
-    /// [`open_file_type_summary`](Self::open_file_type_summary) から切り出してあるのは、
-    /// この配送先が**足場から回せない**ためである（自前のウィンドウで `run_modal_loop` を
-    /// 回すので、`crate::tests::modal_pump` の `cannot_pump` に載っている）。回せない配送先を
-    /// 通る入口は、材料を組む側をテストで固定する——そうしないと「一覧と選択を正しく数えて
-    /// 載せたか」を確かめる手段が無くなる。
+    /// It is split out of [`open_file_type_summary`](Self::open_file_type_summary) because this
+    /// delivery destination **cannot be driven from the scaffold** (it runs `run_modal_loop` in
+    /// its own window, so it is listed in `cannot_pump` of `crate::tests::modal_pump`). For an
+    /// entry point that goes through a delivery destination that cannot be driven, the side that
+    /// builds the material is pinned by tests — otherwise there would be no way to check "did it
+    /// count and carry the list and selection correctly".
     pub(crate) fn file_type_summary_modal(
         state: &WindowState,
         pane_index: usize,
@@ -847,7 +896,8 @@ impl FileOpsHandler {
             .get(pane_index)
             .and_then(|pane| pane.active_tab().list_view.as_ref())
             .map(|lv| lv.file_type_summaries())?;
-        // 「選択だけが数えられる」ことは無い（選択は一覧の部分集合）ので、全件が空なら何も無い。
+        // "Only the selection is counted" never happens (the selection is a subset of the list),
+        // so if the whole list is empty, there is nothing.
         if all.is_empty() {
             return None;
         }
@@ -857,8 +907,8 @@ impl FileOpsHandler {
         })
     }
 
-    /// `Space`（[`menu::IDM_SELECT_TOGGLE`]）: フォーカス項目の選択をトグルし、次項目へ
-    /// フォーカスを進める。親ディレクトリ（`..`）はトグルしない。
+    /// `Space` ([`menu::IDM_SELECT_TOGGLE`]): toggles the selection of the focused item and
+    /// advances the focus to the next item. The parent directory (`..`) is not toggled.
     fn toggle_selection_and_advance(state: &mut WindowState) {
         use crate::domain::file_system::FileType;
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -883,14 +933,15 @@ impl FileOpsHandler {
                 }
             }
         }
-        // 1 回の移動は 1 行だが、ビューはこのプログラム的スクロールを親へ通知しないので、
-        // 投入済みの可視範囲は最初の位置に据え置かれたままになる。連打で下端を押し続けると
-        // バッファ（`DEFAULT_VIEWPORT_BUFFER`）を越えた行が仮アイコンのまま残る（#1116）。
+        // One move is one row, but the view does not notify the parent of this programmatic
+        // scroll, so the submitted visible range stays at the initial position. Holding down the
+        // bottom edge with repeated presses leaves the rows beyond the buffer
+        // (`DEFAULT_VIEWPORT_BUFFER`) as provisional icons (#1116).
         RolesController::update_roles_viewport_for_active_tab(state, active_idx);
     }
 
-    /// `Home`（[`menu::IDM_SELECT_ALL_TOGGLE`]）: 全選択と全解除をトグルする
-    /// （何か選択済みなら全解除、なければ全選択）。
+    /// `Home` ([`menu::IDM_SELECT_ALL_TOGGLE`]): toggles select all and deselect all (deselect all
+    /// if anything is already selected, otherwise select all).
     fn toggle_select_all(state: &mut WindowState) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
@@ -916,12 +967,12 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    /// `Space` の連打で下端を押し続けたとき、繰り下がって現れた行のロール解決が投入されること
-    /// （#1116）。
+    /// When the bottom edge is held down with repeated `Space` presses, the role resolution of
+    /// the rows that appear as the view scrolls down is submitted (#1116).
     ///
-    /// 1 回の移動は 1 行なのでバッファ（`DEFAULT_VIEWPORT_BUFFER` = 10 件）の内側だが、
-    /// **投入済みの可視範囲そのものが動かない**ため、10 行を超えて送ると仮アイコンが残る。
-    /// 「1 行ずつだから実害は小さい」は成り立たない。
+    /// One move is one row, so it is within the buffer (`DEFAULT_VIEWPORT_BUFFER` = 10 items),
+    /// but **the submitted visible range itself does not move**, so advancing beyond 10 rows
+    /// leaves provisional icons. "It is one row at a time, so the harm is small" does not hold.
     #[test]
     fn space_advance_submits_role_resolve_for_rows_scrolled_into_view() {
         let mut state = create_test_state();
@@ -938,18 +989,18 @@ mod tests {
                 )
             })
             .collect();
-        // 窓は先頭 10 行。seed 済みの範囲は 0..20（可視 10 + バッファ 10）。
+        // The window is the first 10 rows. The seeded range is 0..20 (10 visible + 10 buffer).
         let viewport = seed_list_with_viewport(&mut state, items, 10);
-        // 下端（表示 index 9）にカーソルを置く。
+        // Put the cursor on the bottom edge (display index 9).
         if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
             lv.set_selected_item(9);
         }
         assert!(
             !icon_role_submitted(&state, 24),
-            "前提: 表示 index 24 は seed 範囲（0..20）の外で未投入"
+            "precondition: display index 24 is outside the seed range (0..20) and not submitted"
         );
 
-        // 5 回送る → 窓は [5, 15) まで下がる。
+        // Advance 5 times → the window goes down to [5, 15).
         for _ in 0..5 {
             FileOpsHandler::toggle_selection_and_advance(&mut state);
         }
@@ -957,11 +1008,11 @@ mod tests {
         assert_eq!(
             *viewport.lock().unwrap(),
             Some((5, 15)),
-            "前提: 連続送りで窓が下がっている"
+            "precondition: the window goes down with consecutive advances"
         );
         assert!(
             icon_role_submitted(&state, 24),
-            "送りで可視範囲へ入った行にもロール解決が投入される（#1116）"
+            "rows that enter the visible range by advancing also get role resolution (#1116)"
         );
     }
 }

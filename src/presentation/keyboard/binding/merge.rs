@@ -1,78 +1,96 @@
-//! 既定束縛表（[`BINDINGS`](super::BINDINGS)）へ設定ファイル `[keybindings]` を重ねて
-//! 実効束縛表を作る（#41）。
+//! Layers the config file's `[keybindings]` over the default binding table
+//! ([`BINDINGS`](super::BINDINGS)) to build the effective binding table (#41).
 //!
-//! ## 上書きセマンティクス
+//! ## Override semantics
 //!
-//! 設定は `"chord" = "コマンド名"` のマップ（平らな節）と、その後に重ねる文脈別のサブテーブル
-//! `[keybindings.list]` / `[keybindings.tree]`（#1351）からなる。記載のない chord は既定のまま。
+//! The config consists of a map of `"chord" = "command name"` (the flat section) and, layered after
+//! it, per-context sub-tables `[keybindings.list]` / `[keybindings.tree]` (#1351). A chord that is
+//! not listed stays at its default.
 //!
-//! **平らな節**: 1 つの chord を指定すると、その chord は **全フォーカス文脈で再定義**される
-//! （既定のその chord 束縛を全 scope 除去してから、コマンド名の固有 scope で 1 件追加する）。
-//! 「そのキーが何をするか」を宣言するモデルで、リスト / ツリーで別コマンドにしたいときは
-//! 下のセクションを使う。
+//! **The flat section**: specifying a chord **redefines it in every focus context** (all scopes of
+//! the default bindings for that chord are removed, then one binding is added with the command
+//! name's intrinsic scope). It is a model that declares "what that key does"; use the sections
+//! below when the list and the tree should get different commands.
 //!
-//! **セクション**: 平らな節をすべて重ねたあとに `list` → `tree` の順で重ねる（同じ chord を
-//! 平らな節とセクションが触れば**セクションが勝つ**）。セクションに書いた chord は
-//! **その scope だけ**を置き換える:
-//! - 同じ chord の、その scope の束縛を除去する。同じ chord に `Scope::Any` の束縛があれば、
-//!   反対側の scope（List ↔ Tree）へ付け替えて残す（`scoped` と `Any` が同じ chord に同居しない
-//!   不変条件を保つ）。付け替えた片割れは `strict_scope`。
-//! - 新しい束縛は `scope = その節の scope`・`strict_scope = true`（横取りレーンが反対側のビューでは
-//!   このキーを奪わない）。
-//! - 値が空文字列ならその scope だけを無効化する（`Any` は上記のとおり片割れが残る）。
-//! - コマンドの固有 scope が `Any` かその節の scope なら可。反対側専用のコマンドは警告して無視する。
-//!   ユーザー定義コマンド（scope は `Any`）は可。
-//! - `list` / `tree` 以外の節名は警告して無視する。
+//! **The sections**: after all the flat entries are layered, `list` and then `tree` are layered
+//! (if a flat entry and a section touch the same chord, **the section wins**). A chord written in a
+//! section replaces **only that scope**:
+//! - The binding of that scope for the same chord is removed. If the same chord has a
+//!   `Scope::Any` binding, it is re-pointed to the opposite scope (List <-> Tree) and kept (this
+//!   preserves the invariant that `scoped` and `Any` do not coexist on the same chord). The
+//!   re-pointed other half becomes `strict_scope`.
+//! - The new binding has `scope = the section's scope` and `strict_scope = true` (the intercept
+//!   lane does not take this key in the view of the opposite side).
+//! - An empty string value disables only that scope (for `Any`, the other half remains as above).
+//! - It is allowed if the command's intrinsic scope is `Any` or the section's scope. A command
+//!   dedicated to the opposite side is warned about and ignored. A user-defined command (whose
+//!   scope is `Any`) is allowed.
+//! - A section name other than `list` / `tree` is warned about and ignored.
 //!
-//! ## 二段ストローク（#1351）
+//! ## Two-stroke sequences (#1351)
 //!
-//! キーは `"X K"`（空白区切り・2 打まで）と書ける（平らな節にもセクションにも）。パースは
-//! [`parse::parse_key_sequence`]。上書き・無効化・重複の単位は chord 単独ではなく
-//! **(1 打目, 2 打目)**——`"X"` の上書きや空値は単打の `X` だけを触り、`"X K"` を触らない。
-//! - 1 打目は単打と同じく予約キー（[`parse::is_reserved_with`]）なら警告して無視する。
-//!   **2 打目は `Esc`（取消に使う）だけを弾く**。`Enter` / `Tab` / `Ctrl`+英字は 1 打目ではないので可。
-//! - **同じ 1 打目の単打とは共存できず、プレフィックスが勝つ。** すべての節を重ねたあとに
-//!   `sweep_prefix_conflicts` を 1 回だけ走らせ、二段束縛と scope が重なる単打を除去する
-//!   （`Any` の二段は全 scope の単打、`List` / `Tree` の二段はその scope の単打。単打が `Any` なら
-//!   反対側へ付け替えて `strict_scope` で残す）。書いた順・BTreeMap の巡回順に依存しない。
+//! A key can be written as `"X K"` (whitespace-separated, up to 2 strokes), in the flat section and
+//! in the sections alike. Parsing is [`parse::parse_key_sequence`]. The unit of override, disabling
+//! and duplication is not the chord alone but **(first stroke, second stroke)** — overriding `"X"`
+//! or giving it an empty value touches only the single-stroke `X` and does not touch `"X K"`.
+//! - As with a single stroke, if the first stroke is a reserved key
+//!   ([`parse::is_reserved_with`]), it is warned about and ignored. **For the second stroke only
+//!   `Esc` (used for canceling) is rejected.** `Enter` / `Tab` / `Ctrl`+letter are not first
+//!   strokes, so they are allowed.
+//! - **It cannot coexist with a single stroke of the same first stroke; the prefix wins.** After
+//!   all the sections are layered, `sweep_prefix_conflicts` runs exactly once and removes the
+//!   single strokes whose scope overlaps a two-stroke binding (a two-stroke `Any` removes the
+//!   single strokes of every scope; a two-stroke `List` / `Tree` removes the single strokes of
+//!   that scope. If the single stroke is `Any`, it is re-pointed to the opposite side and kept as
+//!   `strict_scope`). It does not depend on the order written or on the iteration order of the
+//!   BTreeMap.
 //!
-//! ## ユーザー定義コマンドの名指し（#1344）
+//! ## Naming user-defined commands (#1344)
 //!
-//! 内蔵コマンド名で引けなかった値は、`[[user_commands]]` に付けたエイリアスとして解決する
-//! （[`user_entries::find_by_alias`]）。ただし束縛値には**登録の並び順 index を焼き込まない**。
-//! 実効表は `[keybindings]` を読み直すまで据え置くので、設定ダイアログで登録を並べ替えると同じ
-//! index が別の登録を指してしまう。代わりにエイリアス文字列を [`Effective::user_aliases`] へ積み、
-//! その slot を [`menu::USER_ALIAS_CMD_FIRST`] の帯 id として束縛する。押下時に
-//! slot → エイリアス → その時点の設定、と解決する。
+//! A value that cannot be looked up as a built-in command name is resolved as an alias given in
+//! `[[user_commands]]` ([`user_entries::find_by_alias`]). However, the binding value **does not
+//! bake in the registration order index**. The effective table stays as it is until
+//! `[keybindings]` is re-read, so reordering the registrations in the settings dialog would make
+//! the same index point to a different registration. Instead, the alias string is pushed to
+//! [`Effective::user_aliases`], and its slot is bound as a band id of
+//! [`menu::USER_ALIAS_CMD_FIRST`]. At key press it is resolved as slot -> alias -> the settings of
+//! that moment.
 //!
-//! ## フォールバック（起動を妨げない）
+//! ## Fallback (does not prevent startup)
 //!
-//! 次はいずれも `log::warn!` して**そのエントリだけ無視**し、他は適用する:
-//! - パース不能な chord 文字列
-//! - [`command_registry`](crate::presentation::command_registry) にもユーザー定義コマンドにも
-//!   無いコマンド名 → その chord は既定のまま（引き当ては
-//!   [`command_for_name`](super::command_for_name)。区切り `-` / `_` と大文字小文字は無視し、
-//!   #1355 以前の旧名も受け付ける）
-//! - 予約キー（[`parse::is_reserved_with`]。インクリメンタルサーチの起動修飾（#1380）を含む）
-//!   への割当（特殊段が先に消費するため効かない）
-//! - 別表記で同一 chord への重複指定（後の指定が勝つ）
-//! - 名指し帯（[`menu::USER_ALIAS_CMD_CAPACITY`]）に載らない数のユーザー定義コマンド割当
+//! Each of the following is logged with `log::warn!`, **only that entry is ignored**, and the rest
+//! are applied:
+//! - A chord string that cannot be parsed
+//! - A command name that is in neither the
+//!   [`command_registry`](crate::presentation::command_registry) nor the user-defined commands ->
+//!   that chord stays at its default (the lookup is
+//!   [`command_for_name`](super::command_for_name); the separators `-` / `_` and letter case are
+//!   ignored, and the old names from before #1355 are also accepted)
+//! - A binding to a reserved key ([`parse::is_reserved_with`], including the trigger modifiers
+//!   of the incremental search (#1380)) (it has no effect because the special tier consumes it
+//!   first)
+//! - A duplicate specification of the same chord in a different notation (the later specification
+//!   wins)
+//! - User-defined command bindings in a number that does not fit in the named band
+//!   ([`menu::USER_ALIAS_CMD_CAPACITY`])
 //!
-//! 値が空文字列のエントリはその chord を無効化する（既定束縛を除去する）。
+//! An entry whose value is an empty string disables that chord (removes the default binding).
 //!
-//! ## マウスジェスチャ（#1436）
+//! ## Mouse gestures (#1436)
 //!
-//! `config.toml` の `[mouse_gestures]` も同じ関数（[`build_effective`]）で解決する。
-//! [`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`] を土台に `bindings` を重ね、
-//! コマンド名の解決は [`resolve_target`] を共有する——ユーザー定義コマンドのエイリアス表
-//! （[`Effective::user_aliases`]）は `[keybindings]` と同じ slot を使う。`mouse_gestures.enabled`
-//! が偽なら [`Effective::gestures`] は空になる。
+//! `[mouse_gestures]` of `config.toml` is also resolved by the same function
+//! ([`build_effective`]). `bindings` is layered over
+//! [`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`], and command name resolution shares
+//! [`resolve_target`] — the alias table of user-defined commands ([`Effective::user_aliases`]) uses
+//! the same slots as `[keybindings]`. If `mouse_gestures.enabled` is false, [`Effective::gestures`]
+//! is empty.
 //!
-//! ## コマンドバー（#2604）
+//! ## Command bar (#2604)
 //!
-//! `[command_bar]` の名前解決も同じ [`resolve_target`] を通す（[`Effective::command_bar`]）。
-//! ユーザー定義コマンドの slot は `[keybindings]` / ジェスチャと同じ `user_aliases` を共有する。
-//! 既存の slot 番号を変えないよう、解決は最後（ジェスチャ・ダブルクリックの後）に行う。
+//! The name resolution of `[command_bar]` also goes through the same [`resolve_target`]
+//! ([`Effective::command_bar`]). The slots of user-defined commands share the same `user_aliases`
+//! as `[keybindings]` and the gestures. Resolution happens last (after the gestures and the double
+//! click) so that existing slot numbers do not change.
 
 use super::parse;
 use super::{Binding, Chord, IncrementalSearchKeys, Modifiers, Scope};
@@ -83,32 +101,39 @@ use crate::presentation::components::menu;
 use crate::presentation::components::toolbar::commands::{self, CommandBarLayout};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
-/// 実効束縛表と、それが名指ししたユーザー定義コマンドのエイリアス（#1344）。
+/// The effective binding table and the aliases of the user-defined commands it names (#1344).
 #[derive(Debug, Clone, Default)]
 pub struct Effective {
-    /// chord → コマンド id の実効表。
+    /// The effective table of chord -> command id.
     pub table: Vec<Binding>,
-    /// [`menu::USER_ALIAS_CMD_FIRST`] 帯の slot 順に並んだエイリアス。押下時の解決に使う。
+    /// The aliases lined up in the slot order of the [`menu::USER_ALIAS_CMD_FIRST`] band. Used for
+    /// resolution at key press.
     pub user_aliases: Vec<String>,
-    /// ジェスチャ → コマンド id の実効表（#1436）。同一ジェスチャは後勝ちで 1 件。
+    /// The effective table of gesture -> command id (#1436). The same gesture keeps one entry, the
+    /// later one winning.
     pub gestures: Vec<(Gesture, usize)>,
-    /// ダブルクリック時の修飾キー → コマンド id の実効表（#1737）。同一修飾は 1 件に保つ（別表記で
-    /// 重なったときは表記の辞書順で後ろのものが残る。書いた順ではない——警告を出す）。
+    /// The effective table of modifier key -> command id on double click (#1737). The same modifier
+    /// is kept to one entry (when they overlap through different notations, the one that sorts
+    /// later in the lexical order of the notation remains, not the one written later — a warning is
+    /// issued).
     pub double_clicks: Vec<(Modifiers, usize)>,
-    /// コマンドバーの実効構成（#2604）。ユーザー定義コマンドの slot は `[keybindings]` / ジェスチャと
-    /// 同じ `user_aliases` を共有する——ボタンのクリックは `WM_COMMAND` を同期 `SendMessageW` で
-    /// 送るので、押した時点の版で slot が解ける。
+    /// The effective configuration of the command bar (#2604). The slots of user-defined commands
+    /// share the same `user_aliases` as `[keybindings]` and the gestures — a button click sends
+    /// `WM_COMMAND` with a synchronous `SendMessageW`, so the slot resolves against the version at
+    /// the time of the press.
     pub command_bar: CommandBarLayout,
 }
 
-/// 既定表を `config.toml` の `[keybindings]` で上書きした実効束縛表を作る。
+/// Builds the effective binding table by overriding the default table with `[keybindings]` of
+/// `config.toml`.
 ///
-/// 既定は [`BINDINGS`](super::BINDINGS) に `keyboard_layout` の載せ替え
-/// （[`layout_moves`](super::layout_moves)、#1529）を当てたもの。`[keybindings]` が無ければ
-/// それをそのまま返す。
+/// The default is [`BINDINGS`](super::BINDINGS) with the `keyboard_layout` remapping
+/// ([`layout_moves`](super::layout_moves), #1529) applied. If there is no `[keybindings]`, that is
+/// returned as it is.
 pub fn build_effective(config: &AppConfig) -> Effective {
     let mut table: Vec<Binding> = super::BINDINGS.to_vec();
-    // 配列別の既定（#1529）。`[keybindings]` より先に当てるので、利用者の明示指定が勝つ。
+    // Per-layout defaults (#1529). They are applied before `[keybindings]`, so the user's explicit
+    // specification wins.
     let layout = KeyboardLayout::from_config_value(config.keyboard_layout.as_deref());
     for &(from, to) in super::layout_moves(layout) {
         for b in table.iter_mut().filter(|b| b.chord == from) {
@@ -116,24 +141,28 @@ pub fn build_effective(config: &AppConfig) -> Effective {
         }
     }
 
-    // インクリメンタルサーチの起動修飾（#1380）を config から直接作る。ここではグローバル
-    // [`super::isearch_keys`] を読まない——`init_from_config` はこの関数の戻り値を確定させて
-    // からグローバルへ格納するため、読むと初期化前は常に既定値になる（テストからも
-    // `build_effective` はグローバル無しで直接呼ばれる）。
+    // Build the incremental search trigger modifiers (#1380) directly from the config. The global
+    // [`super::isearch_keys`] is not read here — `init_from_config` fixes this function's return
+    // value before storing it into the global, so reading it would always give the default before
+    // initialization (tests also call `build_effective` directly, without the global).
     let isearch_keys = IncrementalSearchKeys::from_config(config);
-    // 予約範囲（起動修飾 + A〜Z、Ctrl+Alt 帯を含む）に入った既定束縛を外す。設定次第で既定表の
-    // Ctrl+英字束縛（例: forward="Ctrl" と明示したときの Ctrl+K/M/D/B/O/U）が丸ごと届かなくなるため。
+    // Remove the default bindings that fall into the reserved range (trigger modifiers + A-Z,
+    // including the Ctrl+Alt band). Depending on the settings, the Ctrl+letter bindings of the
+    // default table (for example Ctrl+K/M/D/B/O/U when forward="Ctrl" is given explicitly) would
+    // otherwise become wholly unreachable.
     //
-    // 外した束縛のうち #2585 で `Shift` 段から退避してきたものは、退避前の chord が予約に当たらなければ
-    // そこへ戻す（[`super::LEGACY_SHIFT_FALLBACKS`]）。`Ctrl` を選び続ける利用者は `Shift` 段が
-    // 空いているので、#2585 より前の割当がそのまま使える。警告は出さない——利用者が書いた行ではない。
+    // Among the removed bindings, those that were set aside from the `Shift` tier in #2585 are put
+    // back to their pre-move chord if that chord does not hit a reservation
+    // ([`super::LEGACY_SHIFT_FALLBACKS`]). A user who keeps choosing `Ctrl` has the `Shift` tier
+    // free, so the bindings from before #2585 stay usable as they were. No warning is issued —
+    // it is not a line the user wrote.
     let mut restored: Vec<Binding> = Vec::new();
     table.retain(|b| {
         if !parse::is_reserved_with(b.chord, isearch_keys) {
             return true;
         }
         log::info!(
-            "incremental_search: 既定束縛 {:?} が起動修飾の予約範囲に入ったため外します。",
+            "incremental_search: removing the default binding {:?} because it falls into the reserved range of the trigger modifiers.",
             b.chord
         );
         if let Some(&(_, legacy)) = super::LEGACY_SHIFT_FALLBACKS
@@ -153,16 +182,17 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     let mut user_aliases: Vec<String> = Vec::new();
 
     if let Some(overrides) = config.keybindings.as_ref() {
-        // BTreeMap なのでキー順は決定的。
+        // It is a BTreeMap, so the key order is deterministic.
         let mut seen: Vec<(Chord, Option<Chord>)> = Vec::new();
         for (chord_str, entry) in overrides {
-            // サブテーブルは平らな値をすべて重ねたあとに `apply_section` で当てる（#1351）。
+            // Sub-tables are applied by `apply_section` after all the flat values are layered
+            // (#1351).
             let command_name = match entry {
                 KeybindingEntry::Command(name) => name,
                 KeybindingEntry::Section(_) => {
                     if section_scope(chord_str).is_none() {
                         log::warn!(
-                            "keybindings: 不明な節 '[keybindings.{chord_str}]'（list / tree のみ）。この節を無視します。"
+                            "keybindings: unknown section '[keybindings.{chord_str}]' (only list / tree). Ignoring this section."
                         );
                     }
                     continue;
@@ -171,30 +201,31 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             let (chord, then) = match parse::parse_key_sequence(chord_str) {
                 Ok(c) => c,
                 Err(msg) => {
-                    log::warn!("keybindings: {msg} をパースできません。このエントリを無視します。");
+                    log::warn!("keybindings: {msg} cannot be parsed. Ignoring this entry.");
                     continue;
                 }
             };
 
             if seen.contains(&(chord, then)) {
                 log::warn!(
-                    "keybindings: chord '{chord_str}' は既出の chord と重複します。後の指定で上書きします。"
+                    "keybindings: chord '{chord_str}' duplicates an earlier chord. Overwriting with the later specification."
                 );
             }
             seen.push((chord, then));
 
             let name = command_name.trim();
             if name.is_empty() {
-                // 無効化: この (chord, then) の束縛を全 scope 除去する。
+                // Disable: remove the bindings of this (chord, then) from every scope.
                 table.retain(|b| !(b.chord == chord && b.then == then));
                 continue;
             }
 
-            // 内蔵コマンド名 → ユーザー定義コマンドのエイリアス（#1344）の順で引く。内蔵が先なのは
-            // 語空間の衝突検査（`user_entries::resolve`）が内蔵を勝たせるのと同じ順序にするため。
+            // Look up the built-in command name first, then the alias of a user-defined command
+            // (#1344). The built-in comes first to use the same order as the word-space collision
+            // check (`user_entries::resolve`), which lets the built-in win.
             let Some((scope, command)) = resolve_target(config, name, &mut user_aliases) else {
                 log::warn!(
-                    "keybindings: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
+                    "keybindings: unknown command name '{name}' (chord '{chord_str}'). Falling back to the default."
                 );
                 continue;
             };
@@ -203,7 +234,8 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                 continue;
             }
 
-            // 有効な上書き: この (chord, then) の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
+            // A valid override: remove the default bindings of this (chord, then) from every
+            // scope, then add one with the intrinsic scope.
             table.retain(|b| !(b.chord == chord && b.then == then));
             table.push(Binding {
                 chord,
@@ -214,8 +246,8 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             });
         }
 
-        // 文脈別の節（#1351）。平らな値のあとに list → tree の順で重ねるので、同じ chord を
-        // 触れば節が勝つ。
+        // The per-context sections (#1351). They are layered in the order list -> tree after the
+        // flat values, so if they touch the same chord, the section wins.
         for section_scope in [Scope::List, Scope::Tree] {
             for (name, entry) in overrides {
                 if let KeybindingEntry::Section(entries) = entry
@@ -234,12 +266,13 @@ pub fn build_effective(config: &AppConfig) -> Effective {
         }
     }
 
-    // 二段ストロークのプレフィックスと衝突する単打を、全節を重ねたあとに 1 度だけ掃除する。
+    // Sweep the single strokes that collide with a two-stroke prefix exactly once, after all the
+    // sections are layered.
     sweep_prefix_conflicts(&mut table);
 
     let gestures = resolve_gestures(config, &mut user_aliases);
     let double_clicks = resolve_double_clicks(config, &mut user_aliases);
-    // 既存の slot 番号を変えないよう最後に解決する。
+    // Resolve last so that existing slot numbers do not change.
     let command_bar = commands::resolve_layout(config.command_bar.as_ref(), |name| {
         resolve_target(config, name, &mut user_aliases).map(|(_, id)| id)
     });
@@ -253,7 +286,8 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     }
 }
 
-/// `[keybindings]` のサブテーブル名から scope を引く。`list` / `tree` 以外は `None`。
+/// Looks up the scope from the name of a `[keybindings]` sub-table. `None` for anything other than
+/// `list` / `tree`.
 pub(super) fn section_scope(name: &str) -> Option<Scope> {
     match name.trim().to_ascii_lowercase().as_str() {
         "list" => Some(Scope::List),
@@ -262,7 +296,7 @@ pub(super) fn section_scope(name: &str) -> Option<Scope> {
     }
 }
 
-/// `List` ↔ `Tree` の反対側。`Any` は反対側を持たない。
+/// The opposite side of `List` <-> `Tree`. `Any` has no opposite side.
 pub(super) fn opposite_scope(scope: Scope) -> Scope {
     match scope {
         Scope::List => Scope::Tree,
@@ -271,11 +305,12 @@ pub(super) fn opposite_scope(scope: Scope) -> Scope {
     }
 }
 
-/// `chord` の `scope` 向け束縛だけを表から外す（#1351）。同じ chord に `Any` の束縛があれば
-/// 反対側の scope へ付け替えて `strict_scope` で残す（`scoped` と `Any` が同じ chord に同居しない
-/// 不変条件を保つ）。
+/// Removes from the table only the bindings of `chord` for `scope` (#1351). If the same chord has
+/// an `Any` binding, it is re-pointed to the opposite scope and kept as `strict_scope` (this
+/// preserves the invariant that `scoped` and `Any` do not coexist on the same chord).
 ///
-/// 対象は `(chord, then)` が一致する束縛だけ（二段ストロークは 1 打目が同じでも別の束縛、#1351）。
+/// Only bindings whose `(chord, then)` matches are targeted (a two-stroke sequence is a different
+/// binding even when the first stroke is the same, #1351).
 pub(super) fn remove_scope_binding(
     table: &mut Vec<Binding>,
     chord: Chord,
@@ -293,10 +328,12 @@ pub(super) fn remove_scope_binding(
     }
 }
 
-/// 1 打目が予約キー、または 2 打目が `Esc`（取消に使う）なら警告して `false`（#1351）。
+/// Warns and returns `false` if the first stroke is a reserved key or the second stroke is `Esc`
+/// (used for canceling) (#1351).
 ///
-/// 2 打目は予約検査（[`parse::is_reserved_with`]）にかけない: `Enter` / `Tab` / `Ctrl`+英字は
-/// 特殊段が単打として先に消費するキーだが、プレフィックスの後ろでは dispatch が 2 打目として拾う。
+/// The second stroke is not put through the reservation check ([`parse::is_reserved_with`]):
+/// `Enter` / `Tab` / `Ctrl`+letter are keys that the special tier consumes first as single
+/// strokes, but after a prefix dispatch picks them up as the second stroke.
 fn key_sequence_allowed(
     label: &str,
     chord_str: &str,
@@ -306,28 +343,31 @@ fn key_sequence_allowed(
 ) -> bool {
     if parse::is_reserved_with(chord, isearch_keys) {
         log::warn!(
-            "{label}: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
+            "{label}: chord '{chord_str}' is a reserved key, so the binding does not take effect. Ignoring it."
         );
         return false;
     }
     if then.is_some_and(|t| t.key == VK_ESCAPE.0) {
         log::warn!(
-            "{label}: chord '{chord_str}' の 2 打目 Esc は取消に使うため割当は反映されません。無視します。"
+            "{label}: the second-stroke Esc of chord '{chord_str}' is used for canceling, so the binding does not take effect. Ignoring it."
         );
         return false;
     }
     true
 }
 
-/// 二段ストロークのプレフィックスと scope が重なる単打束縛を表から外す（#1351）。
+/// Removes from the table the single-stroke bindings whose scope overlaps a two-stroke prefix
+/// (#1351).
 ///
-/// プレフィックスが勝つ。二段束縛 `(p, scope s)` について、1 打目 `p` と同じ chord の単打を:
-/// - `s` が `Any` なら全 scope 分除去する。
-/// - `s` が `List` / `Tree` なら、その scope の単打は除去、`Any` の単打は反対側へ付け替えて
-///   `strict_scope` で残す（[`remove_scope_binding`]）。反対側専用の単打は残す。
+/// The prefix wins. For a two-stroke binding `(p, scope s)`, the single strokes with the same chord
+/// as the first stroke `p` are handled as follows:
+/// - If `s` is `Any`, they are removed for every scope.
+/// - If `s` is `List` / `Tree`, the single stroke of that scope is removed, and an `Any` single
+///   stroke is re-pointed to the opposite side and kept as `strict_scope`
+///   ([`remove_scope_binding`]). A single stroke dedicated to the opposite side is kept.
 ///
-/// 全節を重ねたあとに 1 回だけ呼ぶので、書いた順・BTreeMap の巡回順（`"X"` < `"X K"`）に
-/// 依存しない。
+/// It is called exactly once after all the sections are layered, so it does not depend on the order
+/// written or on the BTreeMap iteration order (`"X"` < `"X K"`).
 fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
     let prefixes: Vec<(Chord, Scope)> = table
         .iter()
@@ -344,7 +384,7 @@ fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
             continue;
         }
         log::warn!(
-            "keybindings: '{}' は二段ストロークの 1 打目に使われているため、同じキーの単打の割当（{scope:?}）を外します。",
+            "keybindings: '{}' is used as the first stroke of a two-stroke sequence, so removing the single-stroke binding of the same key ({scope:?}).",
             parse::display_chord(prefix)
         );
         if scope == Scope::Any {
@@ -355,10 +395,12 @@ fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
     }
 }
 
-/// `[keybindings.list]` / `[keybindings.tree]`（`section`）の 1 節を表へ重ねる（#1351）。
+/// Layers one section, `[keybindings.list]` / `[keybindings.tree]` (`section`), over the table
+/// (#1351).
 ///
-/// 節の chord は `section` の scope だけを置き換える。反対側専用のコマンド・予約キー・
-/// パース不能・不明なコマンド名は平らな節と同じく `log::warn!` してそのエントリだけ無視する。
+/// A chord in the section replaces only the scope of `section`. A command dedicated to the opposite
+/// side, a reserved key, an unparsable chord and an unknown command name are each logged with
+/// `log::warn!` and only that entry is ignored, as in the flat section.
 fn apply_section(
     config: &AppConfig,
     table: &mut Vec<Binding>,
@@ -371,9 +413,7 @@ fn apply_section(
         let (chord, then) = match parse::parse_key_sequence(chord_str) {
             Ok(c) => c,
             Err(msg) => {
-                log::warn!(
-                    "keybindings.{section:?}: {msg} をパースできません。このエントリを無視します。"
-                );
+                log::warn!("keybindings.{section:?}: {msg} cannot be parsed. Ignoring this entry.");
                 continue;
             }
         };
@@ -386,14 +426,14 @@ fn apply_section(
 
         let Some((scope, command)) = resolve_target(config, name, user_aliases) else {
             log::warn!(
-                "keybindings.{section:?}: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
+                "keybindings.{section:?}: unknown command name '{name}' (chord '{chord_str}'). Falling back to the default."
             );
             continue;
         };
 
         if scope != Scope::Any && scope != section {
             log::warn!(
-                "keybindings.{section:?}: '{name}' は {scope:?} 専用コマンドのため、この節には割り当てられません（chord '{chord_str}'）。無視します。"
+                "keybindings.{section:?}: '{name}' is a {scope:?}-only command, so it cannot be assigned to this section (chord '{chord_str}'). Ignoring it."
             );
             continue;
         }
@@ -419,12 +459,13 @@ fn apply_section(
     }
 }
 
-/// `config.toml` の `[mouse_gestures]` を既定へ重ねたジェスチャ実効表（#1436）。
+/// The effective gesture table made by layering `[mouse_gestures]` of `config.toml` over the
+/// default (#1436).
 ///
-/// 無効化（`mouse_gestures_enabled() == false`）なら空表。既定表
-/// （[`DEFAULT_GESTURE_BINDINGS`]）へ `bindings` を重ねる。値が空白のみのエントリはその
-/// ジェスチャの割当を除去し、コマンド名の解決は `[keybindings]` と共通の [`resolve_target`] を
-/// 使う（同じユーザー定義コマンドのエイリアスは同じ slot になる）。
+/// An empty table if disabled (`mouse_gestures_enabled() == false`). `bindings` is layered over the
+/// default table ([`DEFAULT_GESTURE_BINDINGS`]). An entry whose value is only whitespace removes
+/// that gesture's binding, and command name resolution uses [`resolve_target`], shared with
+/// `[keybindings]` (the same alias of a user-defined command gets the same slot).
 fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gesture, usize)> {
     if !config.mouse_gestures_enabled() {
         return Vec::new();
@@ -433,7 +474,7 @@ fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gestu
     let mut resolved: Vec<(Gesture, usize)> = Vec::new();
 
     for &(notation, command_name) in DEFAULT_GESTURE_BINDINGS {
-        let gesture = Gesture::parse(notation).expect("既定のジェスチャ表記は常に妥当");
+        let gesture = Gesture::parse(notation).expect("default gesture notations are always valid");
         let Some((_, command)) = resolve_target(config, command_name, aliases) else {
             continue;
         };
@@ -450,7 +491,7 @@ fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gestu
                 Ok(g) => g,
                 Err(msg) => {
                     log::warn!(
-                        "mouse_gestures: '{notation}' をパースできません（{msg}）。このエントリを無視します。"
+                        "mouse_gestures: '{notation}' cannot be parsed ({msg}). Ignoring this entry."
                     );
                     continue;
                 }
@@ -464,7 +505,7 @@ fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gestu
 
             let Some((_, command)) = resolve_target(config, name, aliases) else {
                 log::warn!(
-                    "mouse_gestures: 不明なコマンド名 '{name}'（ジェスチャ '{notation}'）。無視します。"
+                    "mouse_gestures: unknown command name '{name}' (gesture '{notation}'). Ignoring it."
                 );
                 continue;
             };
@@ -475,8 +516,8 @@ fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gestu
     resolved
 }
 
-/// `resolved` の中の同一ジェスチャを 1 件に保ちながら (gesture, command) を反映する。
-/// 既出なら値を置き換え（後勝ち）、無ければ追加する。
+/// Reflects (gesture, command) while keeping the same gesture in `resolved` to one entry.
+/// If it already exists, the value is replaced (the later one wins); otherwise it is added.
 fn upsert_gesture(resolved: &mut Vec<(Gesture, usize)>, gesture: Gesture, command: usize) {
     if let Some(slot) = resolved.iter().position(|(g, _)| *g == gesture) {
         resolved[slot].1 = command;
@@ -485,15 +526,17 @@ fn upsert_gesture(resolved: &mut Vec<(Gesture, usize)>, gesture: Gesture, comman
     }
 }
 
-/// `config.toml` の `[navigation.double_click]` を解決したダブルクリック実効表（#1737）。
+/// The effective double-click table resolved from `[navigation.double_click]` of `config.toml`
+/// (#1737).
 ///
-/// 「修飾キー表記 → コマンド名」を [`parse::parse_modifiers`] とコマンド名解決
-/// （[`resolve_target`]、`[keybindings]` / `[mouse_gestures]` と共通）で解決する。修飾なし
-/// （`"none"`/空文字列。[`parse::parse_modifiers`] が `Ok(None)`）は「割当なし」であって
-/// 「割当を無効化する」ではない——項目上のダブルクリックは修飾なしでは開く/移動が既定活性の
-/// ままで、この設定はそこへ**追加で**修飾キー別の割当を足すだけだから、割り当てる先が無い。
-/// 解決結果の scope が [`Scope::Tree`] のコマンドは無視する（ダブルクリックは一覧専用の入口で、
-/// ツリー専用コマンドは絶対に効かないため）。
+/// Resolves "modifier key notation -> command name" with [`parse::parse_modifiers`] and command
+/// name resolution ([`resolve_target`], shared with `[keybindings]` / `[mouse_gestures]`). No
+/// modifier (`"none"` / an empty string; [`parse::parse_modifiers`] gives `Ok(None)`) means "no
+/// binding", not "disable the binding" — a double click on an item without a modifier keeps
+/// open / navigate as the default action, and this setting only **adds** per-modifier bindings
+/// on top of it, so there is nothing to assign to. A command whose resolved scope is
+/// [`Scope::Tree`] is ignored (a double click is an entry point only for the list, so a command
+/// dedicated to the tree can never work).
 fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Modifiers, usize)> {
     let mut resolved: Vec<(Modifiers, usize)> = Vec::new();
 
@@ -510,13 +553,13 @@ fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(
             Ok(Some(m)) => m,
             Ok(None) => {
                 log::warn!(
-                    "navigation.double_click: '{notation}' は修飾なしのため割当を反映できません。無視します。"
+                    "navigation.double_click: '{notation}' has no modifier, so the binding cannot take effect. Ignoring it."
                 );
                 continue;
             }
             Err(msg) => {
                 log::warn!(
-                    "navigation.double_click: '{notation}' をパースできません（{msg}）。このエントリを無視します。"
+                    "navigation.double_click: '{notation}' cannot be parsed ({msg}). Ignoring this entry."
                 );
                 continue;
             }
@@ -529,23 +572,24 @@ fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(
 
         let Some((scope, command)) = resolve_target(config, name, aliases) else {
             log::warn!(
-                "navigation.double_click: 不明なコマンド名 '{name}'（修飾 '{notation}'）。無視します。"
+                "navigation.double_click: unknown command name '{name}' (modifier '{notation}'). Ignoring it."
             );
             continue;
         };
 
         if scope == Scope::Tree {
             log::warn!(
-                "navigation.double_click: '{name}' はツリー専用コマンドのため一覧のダブルクリックには割り当てられません（修飾 '{notation}'）。無視します。"
+                "navigation.double_click: '{name}' is a tree-only command, so it cannot be assigned to a double click in the list (modifier '{notation}'). Ignoring it."
             );
             continue;
         }
 
         if let Some(slot) = resolved.iter().position(|(m, _)| *m == mods) {
-            // 表は `BTreeMap` なので巡回は表記の辞書順で、書いた順ではない。どちらが残るかを
-            // 利用者が予想できないので、黙って上書きせず知らせる。
+            // The table is a `BTreeMap`, so iteration is in the lexical order of the notation, not
+            // in the order written. The user cannot predict which one remains, so this is reported
+            // instead of silently overwriting.
             log::warn!(
-                "navigation.double_click: '{notation}' は別の表記と同じ修飾キーの組です。'{name}' で上書きします。"
+                "navigation.double_click: '{notation}' is the same modifier combination as another notation. Overwriting with '{name}'."
             );
             resolved[slot].1 = command;
         } else {
@@ -556,16 +600,16 @@ fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(
     resolved
 }
 
-/// コマンド名から (scope, コマンド id) を決める。引けなければ `None`。
+/// Decides (scope, command id) from a command name. `None` if it cannot be looked up.
 ///
-/// ユーザー定義コマンド（#1344）に当たった場合は `aliases` へ登録して、その slot の
-/// [`menu::USER_ALIAS_CMD_FIRST`] 帯 id を返す。**同じエイリアスを複数の chord へ割り当てても
-/// slot は 1 つ**にする（別 slot にすると、同じコマンドを指す id が複数できて `command_for` の
-/// 戻り値どうしを比較できなくなる）。
+/// If it hits a user-defined command (#1344), it is registered in `aliases` and the
+/// [`menu::USER_ALIAS_CMD_FIRST`] band id of that slot is returned. **Even if the same alias is
+/// assigned to several chords, there is one slot** (with separate slots, several ids would point to
+/// the same command and the return values of `command_for` could not be compared with each other).
 ///
-/// scope は [`Scope::Any`] にする。ユーザー定義コマンドの実行可否は、フォーカスがどちらに
-/// あるかではなく引数マクロの値が揃っているかで決まる（`UserCommandController` が起動時に
-/// 判定してトーストで理由を示す）。
+/// The scope is [`Scope::Any`]. Whether a user-defined command can run is decided not by which
+/// side has the focus but by whether the values of the argument macros are available
+/// (`UserCommandController` decides it at launch and shows the reason in a toast).
 fn resolve_target(
     config: &AppConfig,
     name: &str,
@@ -581,7 +625,7 @@ fn resolve_target(
     }
     if aliases.len() >= menu::USER_ALIAS_CMD_CAPACITY {
         log::warn!(
-            "keybindings / mouse_gestures / command_bar: ユーザー定義コマンドへの割当が上限（{}）を超えました。'{name}' は無視します。",
+            "keybindings / mouse_gestures / command_bar: bindings to user-defined commands exceeded the limit ({}). Ignoring '{name}'.",
             menu::USER_ALIAS_CMD_CAPACITY
         );
         return None;
@@ -598,13 +642,13 @@ mod tests {
     use crate::presentation::keyboard::constants::*;
     use std::collections::BTreeMap;
 
-    /// 束縛表だけを見るテスト用の薄い包み（[`super::build_effective`] は #1344 で
-    /// エイリアス表も返すようになった）。
+    /// A thin wrapper for tests that look only at the binding table ([`super::build_effective`]
+    /// also returns the alias table since #1344).
     fn build_effective(config: &AppConfig) -> Vec<Binding> {
         super::build_effective(config).table
     }
 
-    /// keybindings マップから AppConfig を作る補助。
+    /// A helper that builds an AppConfig from a keybindings map.
     fn config_with(pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {
             keybindings: Some(keybindings(pairs)),
@@ -619,7 +663,7 @@ mod tests {
             .collect()
     }
 
-    /// 文字列 → 文字列のマップ（`[mouse_gestures]` / `[navigation.double_click]` 用）。
+    /// A string -> string map (for `[mouse_gestures]` / `[navigation.double_click]`).
     fn string_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -627,7 +671,7 @@ mod tests {
             .collect()
     }
 
-    /// エイリアス付きのユーザー定義コマンドを持つ AppConfig を作る補助（#1344）。
+    /// A helper that builds an AppConfig with user-defined commands that have aliases (#1344).
     fn config_with_user_commands(pairs: &[(&str, &str)], user: &[(&str, &str)]) -> AppConfig {
         AppConfig {
             keybindings: Some(keybindings(pairs)),
@@ -653,33 +697,37 @@ mod tests {
 
     #[test]
     fn override_rebinds_chord_to_new_command() {
-        // J に new_folder を割り当てる（'J' の仮想キーコードは ASCII 大文字と同じ）。
+        // Assign new_folder to J (the virtual key code of 'J' is the same as the ASCII capital).
         let table = build_effective(&config_with(&[("J", "new_folder")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(b'J' as u16), Scope::List),
             Some(menu::IDM_DIR_NEW)
         );
-        // 既定の K→new_folder は残る（別 chord を触っていない）。
+        // The default K -> new_folder remains (a different chord was not touched).
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_K), Scope::List),
             Some(menu::IDM_DIR_NEW)
         );
     }
 
-    /// `Shift` 専用の割当が横取りされて dispatch へ届く（#1494）。
+    /// A binding dedicated to `Shift` is intercepted and reaches dispatch (#1494).
     ///
-    /// #1381 で見つけたときは逆で、横取り判定が `Shift` 束縛も一律に拾っていたため
-    /// **単押しが巻き添えで飲み込まれていた**（`Shift+F` を割り当てると単押しの `F` も横取りされて
-    /// 転送先で握りつぶされる。英字は未束縛ならリストでもツリーでも元々何も起きない——先頭文字
-    /// ジャンプは無い、#2348——ので画面の差は出ないが、非英字では単押しのコントロール既定を奪う）。`Shift` レーンを分けて
-    /// 解消したので、`Ctrl` 版（下）と同じ形をここでも固定する。レーンを分けずに
-    /// [`intercept_in_view_of`](super::super::intercept_in_view_of) へ混ぜ戻すと、ここが落ちる。
+    /// When it was found in #1381 the situation was the reverse: the intercept check picked up
+    /// `Shift` bindings indiscriminately, so **the plain key was swallowed as collateral**
+    /// (assigning `Shift+F` also intercepted the plain `F` and it was swallowed at the forwarding
+    /// destination. A letter that is unbound does nothing in the list or the tree anyway — there is
+    /// no jump to the first character, #2348 — so no difference shows on screen, but for a
+    /// non-letter it takes away the control's default for the plain key). Splitting off the `Shift`
+    /// lane fixed it, so the same shape as the `Ctrl` version (below) is pinned here too. Mixing it
+    /// back into [`intercept_in_view_of`](super::super::intercept_in_view_of) without splitting the
+    /// lane makes this fail.
     #[test]
     fn binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F8;
-        // `Shift`+英字はインクリメンタルサーチの予約（#2585）なので、`Shift` 専用の割当は
-        // 英字でない `F8` で見る。既定では `F8` はどちらのレーンにも載らない空きキー。
+        // `Shift`+letter is reserved for the incremental search (#2585), so a binding dedicated
+        // to `Shift` is checked on `F8`, which is not a letter. By default `F8` is a free key that
+        // is on neither lane.
         assert!(!intercept_in_view_of(
             super::super::BINDINGS,
             VK_F8.0,
@@ -692,13 +740,15 @@ mod tests {
         ));
 
         let table = build_effective(&config_with(&[("Shift+F8", "toggle-hidden")]));
-        // Shift 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
+        // With Shift pressed it is intercepted, and dispatch at the forwarding destination can look
+        // up the command.
         assert!(intercept_shift_in_view_of(&table, VK_F8.0, Scope::List));
         assert_eq!(
             command_for_in(&table, Chord::shift(VK_F8.0), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
         );
-        // 単押しの `F8` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
+        // The plain `F8` stays unbound and is not intercepted either (it passes through to the
+        // control's default).
         assert_eq!(
             command_for_in(&table, Chord::plain(VK_F8.0), Scope::List),
             None
@@ -706,16 +756,19 @@ mod tests {
         assert!(!intercept_in_view_of(&table, VK_F8.0, Scope::List));
     }
 
-    /// 単押し側に束縛があるキーは、`Shift` 段の割当があっても修飾なしのレーンで拾う（#1494）。
+    /// A key that has a binding on the plain side is picked up by the no-modifier lane even when
+    /// the `Shift` tier has a binding (#1494).
     ///
-    /// 修飾なしのレーンを「`Shift` 非押下のときだけ引く」形に変えると、`K`（新しいフォルダー）
-    /// だけを割り当てた状態の `Shift+K` が横取りの手前で素通しし、[`command_for_in`] の修飾
-    /// フォールバックまで届かなくなる。既定表の `Shift+C` / `Shift+M` などが無事なのも
-    /// このレーンのおかげで、`Shift` レーンは**単押しが空いているとき**にだけ効く。
+    /// If the no-modifier lane is changed into a form that "looks up only when `Shift` is not
+    /// pressed", then with only `K` (New Folder) assigned, `Shift+K` passes through before the
+    /// intercept and never reaches the modifier fallback of [`command_for_in`]. The default
+    /// table's `Shift+C` / `Shift+M` and the like survive thanks to this lane, and the `Shift` lane
+    /// takes effect only **when the plain key is free**.
     #[test]
     fn plain_lane_still_covers_the_shift_step_of_a_bound_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
-        // `K` は修飾なしの束縛だけを持つ（`Shift+K` は修飾フォールバックで同じコマンド）。
+        // `K` has only the no-modifier binding (`Shift+K` is the same command through the modifier
+        // fallback).
         assert!(intercept_in_view_of(
             super::super::BINDINGS,
             KEY_K,
@@ -732,22 +785,23 @@ mod tests {
         );
     }
 
-    /// `Ctrl` 専用の割当が横取りされて dispatch へ届く（#1574）。
+    /// A binding dedicated to `Ctrl` is intercepted and reaches dispatch (#1574).
     ///
-    /// かつては横取り判定が `Ctrl` 束縛を一律に除外していたため、`Ctrl+F6` のように**そのキーに
-    /// 非 `Ctrl` 束縛が無い**割当は横取りされず、コントロール既定へ素通しして終わっていた
-    /// （`is_reserved` にも該当しないので起動時の警告も出ない）。
+    /// The intercept check used to exclude `Ctrl` bindings indiscriminately, so a binding such
+    /// as `Ctrl+F6`, where **the key has no non-`Ctrl` binding**, was not intercepted and just
+    /// passed through to the control's default (it does not hit `is_reserved` either, so no warning
+    /// appears at startup).
     ///
-    /// 併せて**単押しを巻き添えにしない**ことも見る
-    /// （`binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key` と対に
-    /// なるテスト）。レーンを分けず
-    /// `Ctrl` 束縛を `intercept_in_view_of` へ混ぜて直すと、ここが落ちる。
+    /// It also checks that **the plain key is not swallowed as collateral** (the counterpart of
+    /// `binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key`). Fixing it
+    /// by mixing `Ctrl` bindings into `intercept_in_view_of` without splitting the lane makes this
+    /// fail.
     #[test]
     fn binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_ctrl_in_view_of, intercept_in_view_of};
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
-        // 既定では `F7` はどちらのレーンにも載らない空きキー。`F6` は #1404 で
-        // `focus-other-pane` の既定キーになったので、未束縛の代表は `F7` に移した。
+        // By default `F7` is a free key that is on neither lane. `F6` became the default key of
+        // `focus-other-pane` in #1404, so the representative unbound key was moved to `F7`.
         assert!(!intercept_in_view_of(
             super::super::BINDINGS,
             VK_F7.0,
@@ -760,13 +814,15 @@ mod tests {
         ));
 
         let table = build_effective(&config_with(&[("Ctrl+F7", "toggle-hidden")]));
-        // Ctrl 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
+        // With Ctrl pressed it is intercepted, and dispatch at the forwarding destination can look
+        // up the command.
         assert!(intercept_ctrl_in_view_of(&table, VK_F7.0, Scope::List));
         assert_eq!(
             command_for_in(&table, Chord::ctrl(VK_F7.0), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
         );
-        // 単押しの `F7` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
+        // The plain `F7` stays unbound and is not intercepted either (it passes through to the
+        // control's default).
         assert_eq!(
             command_for_in(&table, Chord::plain(VK_F7.0), Scope::List),
             None
@@ -774,9 +830,10 @@ mod tests {
         assert!(!intercept_in_view_of(&table, VK_F7.0, Scope::List));
     }
 
-    /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は
-    /// 予約からも既定束縛からも外れたので、従来の手癖で使いたい利用者は 1 行書けば戻せる。
-    /// 予約のままだとこの上書きは `is_reserved` に弾かれて表へ入らない。
+    /// `F11` can be picked up again (the migration path of #1531). When the preview was unified
+    /// into `F3`, `F11` left both the reserved set and the default bindings, so a user who wants to
+    /// keep the old habit can restore it by writing one line. If it were still reserved, this
+    /// override would be rejected by `is_reserved` and never enter the table.
     #[test]
     fn f11_can_be_rebound_to_preview() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
@@ -789,7 +846,7 @@ mod tests {
 
     #[test]
     fn override_replaces_existing_chord_meaning() {
-        // K を new_file へ差し替える。K→new_folder は消え、K→new_file になる。
+        // Replace K with new_file. K -> new_folder goes away and K becomes new_file.
         let table = build_effective(&config_with(&[("K", "new_file")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_K), Scope::List),
@@ -800,7 +857,8 @@ mod tests {
     #[test]
     fn empty_value_unbinds_chord() {
         let table = build_effective(&config_with(&[("D", "")]));
-        // D の削除束縛が消える。ただし Delete キーの削除束縛は別 chord なので残る。
+        // The delete binding of D goes away. The delete binding of the Delete key is a different
+        // chord, so it remains.
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_D), Scope::List),
             None
@@ -812,26 +870,28 @@ mod tests {
         );
     }
 
-    /// 既定キーを持たないコマンドへ割り当てられる（#1530）。
+    /// A command without a default key can be assigned (#1530).
     ///
-    /// `toggle-hidden` は #1530 以前は `COMMAND_CATALOG` 非掲載で、この設定を書いても
-    /// 「不明なコマンド名」として警告ログとともに捨てられていた。
+    /// Before #1530 `toggle-hidden` was not listed in `COMMAND_CATALOG`, so even if this setting
+    /// was written it was discarded as an "unknown command name" with a warning in the log.
     #[test]
     fn commands_without_a_default_key_can_be_bound() {
         let table = build_effective(&config_with(&[
             ("H", "toggle-hidden"),
             ("Shift+F5", "batch-rename"),
         ]));
-        // scope は Any 宣言なので、リスト / ツリーのどちらにフォーカスがあっても効く。
+        // The scope is declared `Any`, so it works whichever of the list and the tree has the
+        // focus.
         for scope in [Scope::List, Scope::Tree] {
             assert_eq!(
                 command_for_in(&table, Chord::plain(b'H' as u16), scope),
                 Some(menu::IDM_VIEW_SHOW_HIDDEN),
-                "{scope:?} で H が隠しファイル表示に解決しない"
+                "H does not resolve to show-hidden-files in {scope:?}"
             );
         }
-        // Shift 専用の割当は完全一致で確定する（素の F5＝更新へ落ちない）。`Shift`+英字は
-        // インクリメンタルサーチの予約（#2585）なので `Shift+F5` で見る。
+        // A binding dedicated to Shift is settled by exact match (it does not fall to the plain
+        // F5 = refresh). `Shift`+letter is reserved for the incremental search (#2585), so it is
+        // checked with `Shift+F5`.
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
         assert_eq!(
             command_for_in(&table, Chord::shift(VK_F5.0), Scope::List),
@@ -840,13 +900,13 @@ mod tests {
         assert_eq!(
             command_for_in(&table, Chord::plain(VK_F5.0), Scope::List),
             Some(menu::IDM_VIEW_REFRESH),
-            "既定の F5（更新）は無傷"
+            "the default F5 (refresh) is intact"
         );
     }
 
     #[test]
     fn unknown_command_keeps_default() {
-        // 不明なコマンド名 → その chord は既定のまま。
+        // An unknown command name -> that chord stays at its default.
         let table = build_effective(&config_with(&[("K", "does_not_exist")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_K), Scope::List),
@@ -856,7 +916,7 @@ mod tests {
 
     #[test]
     fn unparseable_chord_is_ignored() {
-        // パース不能な chord → 無視。他の既定は無傷。
+        // An unparsable chord -> ignored. The other defaults are intact.
         let table = build_effective(&config_with(&[("Alt+Nope", "delete")]));
         assert_eq!(table.len(), super::super::BINDINGS.len());
         assert_eq!(
@@ -867,7 +927,7 @@ mod tests {
 
     #[test]
     fn reserved_chord_is_rejected() {
-        // 予約キー（S）への割当は無視され、S は束縛されない。
+        // A binding to a reserved key (S) is ignored, and S is not bound.
         let table = build_effective(&config_with(&[("S", "delete")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_S), Scope::List),
@@ -875,13 +935,13 @@ mod tests {
         );
     }
 
-    /// 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`）への割当が実効表へ入り、
-    /// **完全一致レーンで横取りされる**（#1575）。
+    /// A binding to a key of the pass-through set (arrows / `PageUp` / `PageDown` / `F10`)
+    /// enters the effective table and **is intercepted by the exact-match lane** (#1575).
     ///
-    /// かつては単独 `PageUp` が予約で捨てられ、矢印と `F10` は表へは入るのにどのレーンにも
-    /// 載らず届かなかった。ここでは「表に入る」だけでなく
-    /// [`intercept_exact_in_view_of`] が引けることまで見る——表に入っても引かれなければ
-    /// 何も起きないのは同じで、それが #1575 の症状そのものだった。
+    /// A bare `PageUp` used to be discarded as reserved, and the arrows and `F10` entered the table
+    /// but were on no lane and never arrived. Here it checks not only that "it enters the table"
+    /// but also that [`intercept_exact_in_view_of`] can look it up — nothing happens if it enters
+    /// the table but is not looked up, and that was the very symptom of #1575.
     #[test]
     fn pass_through_keys_can_be_bound_and_are_intercepted() {
         use super::super::intercept_exact_in_view_of;
@@ -899,27 +959,28 @@ mod tests {
             assert_eq!(
                 command_for_in(&table, chord, Scope::List),
                 Some(command),
-                "{chord:?} が実効表へ入っていない"
+                "{chord:?} is not in the effective table"
             );
             assert!(
                 intercept_exact_in_view_of(&table, chord, Scope::List),
-                "{chord:?} が完全一致レーンで引けない（横取りされず素通しして終わる）"
+                "{chord:?} cannot be looked up in the exact-match lane (it is not intercepted and just passes through)"
             );
         }
-        // Ctrl+PageUp（タブ操作の既定）は無傷。
+        // Ctrl+PageUp (the default of tab operations) is intact.
         assert_eq!(
             command_for_in(&table, Chord::ctrl(VK_PRIOR.0), Scope::List),
             Some(menu::IDM_TAB_PREV)
         );
     }
 
-    /// 素通し集合のキーは**押している修飾が完全一致するときだけ**奪われる（#1575）。
+    /// Keys of the pass-through set are taken **only when the modifiers being pressed match
+    /// exactly** (#1575).
     ///
-    /// 一般のコマンドキーは vkey 単位のレーンで横取りされるので、`Shift+↑` のような「割り当てて
-    /// いない修飾段」まで巻き込む。同じ性質を矢印へ持ち込むと
-    /// `Up` を割り当てた瞬間に `Shift+↑` の範囲選択が失われるため、このレーンだけは
-    /// 完全一致にしてある。`intercept_exact_in_view_of` を `intercept_in_view_of` へ
-    /// 差し替える変異はここで落ちる。
+    /// An ordinary command key is intercepted by a per-vkey lane, so it also catches "modifier
+    /// tiers that were not assigned" such as `Shift+↑`. Carrying the same property over to the
+    /// arrows would lose the range selection of `Shift+↑` the moment `Up` is assigned, so only this
+    /// lane is exact-match. A mutation that swaps `intercept_exact_in_view_of` for
+    /// `intercept_in_view_of` fails here.
     #[test]
     fn binding_an_arrow_does_not_swallow_its_other_modifier_steps() {
         use super::super::intercept_exact_in_view_of;
@@ -930,24 +991,28 @@ mod tests {
             Chord::plain(VK_UP.0),
             Scope::List
         ));
-        // Shift+↑（範囲選択）/ Ctrl+↑ は横取りされない＝コントロール既定のまま。
+        // Shift+↑ (range selection) / Ctrl+↑ are not intercepted = they stay at the control's
+        // default.
         for chord in [Chord::shift(VK_UP.0), Chord::ctrl(VK_UP.0)] {
             assert!(
                 !intercept_exact_in_view_of(&table, chord, Scope::List),
-                "{chord:?} まで奪ってはいけない"
+                "{chord:?} must not be taken as well"
             );
         }
     }
 
-    /// 素通し集合のキーは **`Alt` 段も完全一致**で決まる（#1575。PR#1602 のレビュー指摘）。
+    /// Keys of the pass-through set are decided by **exact match on the `Alt` tier too** (#1575; a
+    /// point raised in the review of PR#1602).
     ///
-    /// `Alt` 併用は `WM_SYSKEYDOWN` 経路なので、かつては vkey 単位・scope 盲目の
-    /// [`intercept_alt_in_view`] が拾っていた。そのままだと「書いた chord そのもの・フォーカス
-    /// した側だけ」という約束が **`Alt` 段でだけ破れる**——`Alt+PageUp` だけを割り当てても
-    /// [`command_for_in`] の修飾フォールバックで `Shift+Alt+PageUp` が同じコマンドになり、
-    /// List 専用の割当がツリー側の同じキーまで飲み込む。
+    /// An `Alt` combination goes through the `WM_SYSKEYDOWN` route, so it used to be picked up by
+    /// [`intercept_alt_in_view`], which works per vkey and is blind to scope. Left like that, the
+    /// promise "exactly the chord that was written, only on the side that has the focus" **breaks
+    /// only on the `Alt` tier** — even if only `Alt+PageUp` is assigned, the modifier fallback of
+    /// [`command_for_in`] makes `Shift+Alt+PageUp` the same command, and a List-only binding
+    /// swallows the same key on the tree side too.
     ///
-    /// 既定の履歴移動（`Alt+←` / `Alt+→`）は `Scope::Any` なので完全一致で引ける＝無傷。
+    /// The default history navigation (`Alt+←` / `Alt+→`) is `Scope::Any`, so it can be looked up
+    /// by exact match = intact.
     #[test]
     fn binding_an_alt_pass_through_chord_stays_exact() {
         use super::super::{intercept_alt_in_view_of, intercept_exact_in_view_of};
@@ -960,25 +1025,26 @@ mod tests {
             alt: true,
         };
         assert!(intercept_exact_in_view_of(&table, alt_pgup, Scope::List));
-        // Shift を足した段は未束縛。完全一致レーンは引かない（vkey 単位の Alt レーンは引く）。
+        // The tier with Shift added is unbound. The exact-match lane does not look it up (the
+        // per-vkey Alt lane does).
         let shift_alt_pgup = Chord {
             shift: true,
             ..alt_pgup
         };
         assert!(
             !intercept_exact_in_view_of(&table, shift_alt_pgup, Scope::List),
-            "Shift+Alt+PageUp まで奪ってはいけない"
+            "Shift+Alt+PageUp must not be taken as well"
         );
         assert!(
             intercept_alt_in_view_of(&table, VK_PRIOR.0, Scope::List),
-            "vkey 単位の Alt レーンなら引けてしまう（＝こちらへ渡してはいけない）"
+            "the per-vkey Alt lane would look it up (= it must not be handed to that lane)"
         );
-        // List 専用コマンドなのでツリー側は素通し。
+        // It is a List-only command, so the tree side passes through.
         assert!(
             !intercept_exact_in_view_of(&table, alt_pgup, Scope::Tree),
-            "ツリー側の Alt+PageUp は奪ってはいけない"
+            "Alt+PageUp on the tree side must not be taken"
         );
-        // 既定の履歴移動（Scope::Any）は完全一致で引ける＝無傷。
+        // The default history navigation (Scope::Any) can be looked up by exact match = intact.
         assert!(intercept_exact_in_view_of(
             &table,
             Chord::alt(VK_LEFT.0),
@@ -986,16 +1052,18 @@ mod tests {
         ));
     }
 
-    /// 素通し集合のキーの横取りは **scope も完全一致**で決まる（#1575）。
+    /// The intercept of pass-through set keys is decided by **exact match on the scope too**
+    /// (#1575).
     ///
-    /// `Left` を一覧専用コマンドへ割り当てても、ツリーの `←`（折りたたみ）は生き残る。他の
-    /// レーンは scope を見ない（`intercept_in_view` は vkey だけ）ので、この性質はこのレーン
-    /// 固有。矢印は失ったときの痛みが桁違いに大きいため、ここだけ厳しくしてある。
+    /// Even if `Left` is assigned to a list-only command, the tree's `←` (collapse) survives. The
+    /// other lanes do not look at the scope (`intercept_in_view` looks only at the vkey), so this
+    /// property is specific to this lane. Losing an arrow hurts by an order of magnitude more, so
+    /// only this lane is made strict.
     #[test]
     fn binding_an_arrow_in_one_scope_leaves_the_other_scope_alone() {
         use super::super::intercept_exact_in_view_of;
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
-        // `mark-invert` は List 専用スコープのコマンド。
+        // `mark-invert` is a command with the List-only scope.
         let table = build_effective(&config_with(&[("Left", "mark-invert")]));
         assert!(intercept_exact_in_view_of(
             &table,
@@ -1004,23 +1072,27 @@ mod tests {
         ));
         assert!(
             !intercept_exact_in_view_of(&table, Chord::plain(VK_LEFT.0), Scope::Tree),
-            "ツリーの ← は奪ってはいけない"
+            "the tree's ← must not be taken"
         );
     }
 
-    /// `Shift+Q` の割当は、既定ではインクリメンタルサーチの起動修飾の予約帯に入るので無視され、
-    /// 起動修飾を変えれば実効表へ入る（#2585）。
+    /// A binding of `Shift+Q` is ignored by default because it falls into the reserved band of
+    /// the incremental search trigger modifiers, and it enters the effective table if the trigger
+    /// modifiers are changed (#2585).
     ///
-    /// かつては「GlobalKeyHandler がテーブルを経由せず握る」固定の予約（`is_reserved_with` の
-    /// カテゴリ B）を見るテストだった。#2585 でその直書きを撤去したので、予約の根拠は起動修飾だけに
-    /// なった——起動修飾を外した設定で入ることを見ないと、固定の予約が復活しても気付けない。
+    /// It used to be a test of the fixed reservation "GlobalKeyHandler holds it without going
+    /// through the table" (category B of `is_reserved_with`). #2585 removed that hard-coded
+    /// handling, so the only ground for the reservation is now the trigger modifiers — unless it is
+    /// checked that the chord enters under a setting without the trigger modifier, a revival of the
+    /// fixed reservation would go unnoticed.
     #[test]
     fn shift_q_follows_the_isearch_reservation_only() {
         let table = build_effective(&config_with(&[("Shift+Q", "copy")]));
-        // 実効表そのものに Shift+Q の行が入らないことを見る（`command_for_in` は未束縛の修飾
-        // 付き chord を単独キーへフォールバックさせるので、引き当て結果では判定できない）。
+        // Check that no row for Shift+Q enters the effective table itself (`command_for_in` makes
+        // an unbound chord with a modifier fall back to the bare key, so the lookup result cannot
+        // decide it).
         assert!(!table.iter().any(|b| b.chord == Chord::shift(KEY_Q)));
-        // 単独 Q（登録フォルダートグル）の既定は不変。
+        // The default of a bare Q (the bookmark toggle) is unchanged.
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_Q), Scope::List),
             Some(menu::IDM_TOGGLE_REGISTERED_FOLDER)
@@ -1030,13 +1102,13 @@ mod tests {
         assert_eq!(
             command_for_in(&table, Chord::shift(KEY_Q), Scope::List),
             Some(menu::IDM_EDIT_COPY),
-            "起動修飾を Alt にすれば Shift+Q は割り当てられる"
+            "Shift+Q can be assigned if the trigger modifier is Alt"
         );
     }
 
     #[test]
     fn scope_specific_command_lands_in_its_scope() {
-        // tree_info を O へ割当 → ツリーで有効、リストでは無効。
+        // Assign tree_info to O -> effective in the tree, not in the list.
         let table = build_effective(&config_with(&[("O", "tree_info")]));
         let o = b'O' as u16;
         assert_eq!(
@@ -1048,7 +1120,7 @@ mod tests {
 
     #[test]
     fn same_command_on_multiple_chords() {
-        // delete を D（既定）に加えて B へも割当。両方効く。
+        // Assign delete to B in addition to D (the default). Both work.
         let table = build_effective(&config_with(&[("B", "delete")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_B), Scope::List),
@@ -1060,9 +1132,9 @@ mod tests {
         );
     }
 
-    // ===== ユーザー定義コマンドの名指し（#1344）=====
+    // ===== Naming user-defined commands (#1344) =====
 
-    /// エイリアスで名指しした登録が、名指し帯の id として束縛される。
+    /// A registration named by its alias is bound as an id in the named band.
     #[test]
     fn a_user_command_alias_binds_to_the_alias_band() {
         let config = config_with_user_commands(&[("B", "winmerge")], &[("差分", "winmerge")]);
@@ -1075,12 +1147,13 @@ mod tests {
         assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
     }
 
-    /// **並べ替えても同じ登録を指す**（#1344 の要）。
+    /// **It points to the same registration after reordering** (the crux of #1344).
     ///
-    /// 束縛値が `USER_CMD_FIRST + index`（ランチャーの並び順）だと、設定ダイアログで登録を
-    /// 入れ替えた瞬間に同じキーが別のコマンドを起動する。実効表は起動時に 1 度作って据え置く
-    /// ため、ここで並び順を焼き込むと直せない。slot が指すのはエイリアス文字列なので、
-    /// 並びが変わっても id は変わらない。
+    /// If the binding value were `USER_CMD_FIRST + index` (the launcher's order), the moment the
+    /// registrations are swapped in the settings dialog the same key would launch a different
+    /// command. The effective table is built once at startup and left as it is, so baking the order
+    /// in here could not be fixed. What a slot points to is the alias string, so the id does not
+    /// change when the order changes.
     #[test]
     fn reordering_the_registrations_does_not_change_the_binding() {
         let before = super::build_effective(&config_with_user_commands(
@@ -1089,7 +1162,7 @@ mod tests {
         ));
         let after = super::build_effective(&config_with_user_commands(
             &[("B", "winmerge")],
-            // 並べ替え: winmerge が index 0 → 1 へ動く。
+            // Reordered: winmerge moves from index 0 to 1.
             &[("端末", "term"), ("差分", "winmerge")],
         ));
 
@@ -1100,10 +1173,12 @@ mod tests {
         );
     }
 
-    /// 内蔵コマンド名が先に引かれ、ユーザー定義は内蔵に割り込めない。
+    /// The built-in command name is looked up first, and a user-defined command cannot cut in on a
+    /// built-in one.
     ///
-    /// `user_entries::resolve` が内蔵と衝突するエイリアスを落とすので `find_by_alias` も
-    /// 引かないが、順序自体もここで固定しておく（片方だけ緩めると食い違う）。
+    /// `user_entries::resolve` drops aliases that collide with a built-in name, so `find_by_alias`
+    /// does not return them either, but the order itself is pinned here too (loosening only one of
+    /// the two would make them disagree).
     #[test]
     fn builtin_names_win_over_user_aliases() {
         let config = config_with_user_commands(&[("B", "copy")], &[("横取り", "copy")]);
@@ -1116,10 +1191,11 @@ mod tests {
         assert!(effective.user_aliases.is_empty());
     }
 
-    /// 同じエイリアスを複数の chord へ割り当てても slot は 1 つ。
+    /// Even if the same alias is assigned to several chords, there is one slot.
     ///
-    /// slot を別々にすると、同じ登録を指す id が 2 つできて `command_for` の戻り値どうしを
-    /// 比較できなくなる（「このキーとあのキーは同じコマンドか」が判定できない）。
+    /// With separate slots, two ids would point to the same registration and the return values of
+    /// `command_for` could not be compared with each other ("are this key and that key the same
+    /// command?" could not be decided).
     #[test]
     fn one_alias_takes_one_slot_however_many_chords_point_at_it() {
         let effective = super::build_effective(&config_with_user_commands(
@@ -1139,7 +1215,8 @@ mod tests {
         );
     }
 
-    /// 採用されないエイリアス（語形不正）は名指しにも使えず、その chord は既定のまま。
+    /// An alias that is not adopted (malformed) cannot be used for naming either, and that chord
+    /// stays at its default.
     #[test]
     fn an_unusable_alias_keeps_the_default_binding() {
         let effective = super::build_effective(&config_with_user_commands(
@@ -1154,7 +1231,7 @@ mod tests {
         assert!(effective.user_aliases.is_empty());
     }
 
-    /// 名指しはツリーでもリストでも効く（`Scope::Any`）。
+    /// Naming works in both the tree and the list (`Scope::Any`).
     #[test]
     fn a_user_command_binding_works_in_every_focus() {
         let effective = super::build_effective(&config_with_user_commands(
@@ -1173,8 +1250,8 @@ mod tests {
 
     #[test]
     fn overriding_a_chord_redefines_all_scopes() {
-        // I は既定でリスト=info・ツリー=tree_info。I を copy へ差し替えると
-        // 両 scope の I 束縛が消え、I→copy(Any) になる（既知の制限）。
+        // By default I is info in the list and tree_info in the tree. Replacing I with copy
+        // removes the I bindings of both scopes and I becomes copy (Any) (a known limitation).
         let table = build_effective(&config_with(&[("I", "copy")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_I), Scope::List),
@@ -1186,7 +1263,7 @@ mod tests {
         );
     }
 
-    // --- 配列別の既定（#1529） ---
+    // --- Per-layout defaults (#1529) ---
 
     fn config_with_layout(layout: Option<&str>, pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {
@@ -1203,8 +1280,8 @@ mod tests {
             .collect()
     }
 
-    /// JIS・未設定・未知の値は既定表そのもの（載せ替えなし）。JIS 以外の配列で既定を
-    /// 黙って変えないことを固定する。
+    /// JIS, unset and unknown values give the default table itself (no remapping). Pins that the
+    /// default is not silently changed for a layout other than JIS.
     #[test]
     fn jis_unset_and_unknown_layouts_keep_the_default_table() {
         for layout in [None, Some("jis"), Some("de")] {
@@ -1217,8 +1294,9 @@ mod tests {
         }
     }
 
-    /// US ではピン留めが `^`（`VK_OEM_7`＝US の `'`）から `=`（JIS の `^` と同じ物理位置）へ
-    /// 移り、`VK_OEM_7` は空く。横取りも載せ替え後の表から導出される。
+    /// On US, pinning moves from `^` (`VK_OEM_7` = the US `'`) to `=` (the same physical position
+    /// as the JIS `^`), and `VK_OEM_7` becomes free. The intercept is also derived from the
+    /// remapped table.
     #[test]
     fn us_layout_moves_pin_folder_to_equal() {
         use super::super::intercept_in_view_of;
@@ -1237,8 +1315,8 @@ mod tests {
         }
         assert!(intercept_in_view_of(&table, KEY_EQUAL, Scope::List));
         assert!(!intercept_in_view_of(&table, KEY_CARET, Scope::List));
-        // `Shift` 段も載せ替え先へ付いていく（keyboard.md の「US では `Shift+=` が埋まり
-        // `Shift+^` が空く」の根拠）。
+        // The `Shift` tier follows to the remapping destination too (the ground for the statement
+        // in keyboard.md that "on US `Shift+=` is taken and `Shift+^` is free").
         assert_eq!(
             command_for_in(&table, Chord::shift(KEY_EQUAL), Scope::List),
             Some(menu::IDM_PIN_FOLDER)
@@ -1247,7 +1325,8 @@ mod tests {
             command_for_in(&table, Chord::shift(KEY_CARET), Scope::List),
             None
         );
-        // 載せ替えはピン留めの 1 行だけ。他の束縛は既定表と同じ。
+        // The remapping is only the one pin row. The other bindings are the same as the default
+        // table.
         let jis = as_tuples(super::super::BINDINGS);
         let us = as_tuples(&table);
         assert_eq!(jis.len(), us.len());
@@ -1255,8 +1334,9 @@ mod tests {
         assert_eq!(changed.len(), 1, "{changed:?}");
     }
 
-    /// 載せ替え先は、既定表でどの修飾でも使われておらず、予約キーでもないこと。
-    /// 将来 `=` に既定を足すと、US で 2 つのコマンドが同じキーを取り合う前にここが落ちる。
+    /// A remapping destination must be unused with every modifier in the default table, and must
+    /// not be a reserved key. If a default is added to `=` in the future, this fails before two
+    /// commands compete for the same key on US.
     #[test]
     fn layout_move_targets_are_unused_in_the_default_table() {
         use super::super::{BINDINGS, intercept_in_view_of, layout_moves, parse};
@@ -1265,38 +1345,42 @@ mod tests {
             for &(from, to) in layout_moves(layout) {
                 assert!(
                     BINDINGS.iter().any(|b| b.chord == from),
-                    "{layout:?}: 載せ替え元 {from:?} が既定表に無い"
+                    "{layout:?}: the remapping source {from:?} is not in the default table"
                 );
                 assert!(
                     !BINDINGS.iter().any(|b| b.chord.key == to.key),
-                    "{layout:?}: 載せ替え先 {to:?} の仮想キーが既定表で使われている"
+                    "{layout:?}: the virtual key of the remapping destination {to:?} is used in the default table"
                 );
                 assert!(
                     !intercept_in_view_of(BINDINGS, to.key, Scope::List),
                     "{layout:?}"
                 );
-                assert!(!parse::is_reserved(to), "{layout:?}: {to:?} は予約キー");
+                assert!(
+                    !parse::is_reserved(to),
+                    "{layout:?}: {to:?} is a reserved key"
+                );
             }
         }
     }
 
-    /// `[keybindings]` の明示指定は載せ替えの後に重なるので、利用者の指定が勝つ。
+    /// An explicit `[keybindings]` specification is layered after the remapping, so the user's
+    /// specification wins.
     #[test]
     fn user_keybindings_win_over_the_layout_move() {
-        // `=` を無効化すれば US でもピン留めのキーは無くなる。
+        // Disabling `=` leaves no pin key even on US.
         let table = build_effective(&config_with_layout(Some("us"), &[("=", "")]));
         assert!(
             !table.iter().any(|b| b.command == menu::IDM_PIN_FOLDER),
             "{:?}",
             as_tuples(&table)
         );
-        // `^`（VK_OEM_7）へ書き戻せば、そのキーでも引ける。
+        // Writing it back to `^` (VK_OEM_7) makes it look up on that key too.
         let table = build_effective(&config_with_layout(Some("us"), &[("^", "pin-folder")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_CARET), Scope::List),
             Some(menu::IDM_PIN_FOLDER)
         );
-        // `=` を別のコマンドへ割り当てれば、そちらが勝つ。
+        // Assigning `=` to a different command makes that one win.
         let table = build_effective(&config_with_layout(Some("us"), &[("=", "copy")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_EQUAL), Scope::List),
@@ -1304,7 +1388,7 @@ mod tests {
         );
     }
 
-    // ===== インクリメンタルサーチの起動修飾（#1380） =====
+    // ===== Incremental search trigger modifiers (#1380) =====
 
     fn config_with_isearch_forward(forward: &str, pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {
@@ -1318,7 +1402,7 @@ mod tests {
         }
     }
 
-    // ===== マウスジェスチャ（#1436）=====
+    // ===== Mouse gestures (#1436) =====
 
     fn config_with_gestures(pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {
@@ -1331,9 +1415,10 @@ mod tests {
         }
     }
 
-    /// 既定（#2585 から正方向 `Shift`）の実効表に `Shift`+英字の束縛は 1 つも無く、退避先の
-    /// `Ctrl+K/M/D/B/O/U` がそのまま載る。英字以外の `Shift+F4` / `Shift+Delete` や単独の英字は
-    /// 巻き添えにしない。
+    /// The default effective table (the forward direction is `Shift` since #2585) has no
+    /// `Shift`+letter binding at all, and the set-aside destinations `Ctrl+K/M/D/B/O/U` are in it
+    /// as they are. Non-letter `Shift+F4` / `Shift+Delete` and bare letters are not caught as
+    /// collateral.
     #[test]
     fn default_isearch_keeps_ctrl_letter_defaults_and_no_shift_letters() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F4};
@@ -1342,7 +1427,7 @@ mod tests {
         for key in KEY_A..=KEY_Z {
             assert!(
                 !table.iter().any(|b| b.chord == Chord::shift(key)),
-                "Shift+{} が既定の実効表に残っている（インクリメンタルサーチの予約帯）",
+                "Shift+{} remains in the default effective table (the reserved band of the incremental search)",
                 char::from(key as u8)
             );
         }
@@ -1357,7 +1442,7 @@ mod tests {
             assert_eq!(
                 command_for_in(&table, moved, Scope::List),
                 Some(command),
-                "{moved:?} が退避先として効いていない"
+                "{moved:?} is not in effect as a set-aside destination"
             );
         }
         assert!(table.iter().any(|b| b.chord == Chord::shift(VK_F4.0)));
@@ -1365,40 +1450,47 @@ mod tests {
         for key in [KEY_C, KEY_D, KEY_L, KEY_M, KEY_O, KEY_X] {
             assert!(
                 table.iter().any(|b| b.chord == Chord::plain(key)),
-                "単独 {} が巻き添えで消えている",
+                "the bare {} disappeared as collateral",
                 char::from(key as u8)
             );
         }
     }
 
-    /// `forward = "Ctrl"` を明示した利用者（#2585 の config 移行）: 退避先の `Ctrl`+英字は予約に
-    /// 当たって外れ、代わりに退避前の `Shift+C/M/D/L/O/X` が同じコマンドで戻る。
+    /// A user who set `forward = "Ctrl"` explicitly (the config migration of #2585): the set-aside
+    /// destination `Ctrl`+letter hits the reservation and is removed, and instead the pre-move
+    /// `Shift+C/M/D/L/O/X` come back with the same commands.
     ///
-    /// 落ちるのは、戻し忘れ（この利用者だけ 6 コマンドがキーを失う）・戻し先の取り違え・利用者の
-    /// `[keybindings]` より戻しが勝つ（戻しは既定の一部で、利用者の行が後から重なるべき）とき。
+    /// It fails when the restoration is forgotten (only this user loses the keys of 6 commands),
+    /// when the restoration destination is mixed up, or when the restoration beats the user's
+    /// `[keybindings]` (the restoration is part of the default, and the user's lines should be
+    /// layered over it afterwards).
     #[test]
     fn explicit_ctrl_forward_restores_legacy_shift_defaults() {
         let table = build_effective(&config_with_isearch_forward("Ctrl", &[]));
         for &(moved, legacy) in super::super::LEGACY_SHIFT_FALLBACKS {
             assert!(
                 !table.iter().any(|b| b.chord == moved),
-                "{moved:?} は Ctrl 起動修飾の予約帯なので外れているべき"
+                "{moved:?} is in the reserved band of the Ctrl trigger modifier, so it should be removed"
             );
             let expected = command_for_in(super::super::BINDINGS, moved, Scope::List);
-            assert!(expected.is_some(), "前提: {moved:?} は既定表にある");
+            assert!(
+                expected.is_some(),
+                "precondition: {moved:?} is in the default table"
+            );
             assert_eq!(
                 command_for_in(&table, legacy, Scope::List),
                 expected,
-                "{legacy:?} に退避前のコマンドが戻っていない"
+                "the pre-move command is not back on {legacy:?}"
             );
         }
-        // List 専用の転送は scope ごと戻る（ツリーでは C のコピーへ落ちる、#2585 より前と同じ）。
+        // The List-only transfer comes back together with its scope (in the tree it falls to the
+        // copy of C, the same as before #2585).
         assert_eq!(
             command_for_in(&table, Chord::shift(KEY_C), Scope::Tree),
             Some(menu::IDM_EDIT_COPY)
         );
 
-        // 利用者の行は戻した既定より後に重なる。
+        // The user's lines are layered after the restored defaults.
         let table = build_effective(&config_with_isearch_forward(
             "Ctrl",
             &[("Shift+C", "new_file")],
@@ -1409,12 +1501,15 @@ mod tests {
         );
     }
 
-    /// `forward = "Ctrl"` を明示した利用者には、#2587 で配った `Ctrl`+英字 10 個も予約に当たって
-    /// 外れ、どこへも戻らない（退避ではなく新設なので戻し先が無い）。`Ctrl+Z` / `Ctrl+Y` も外れるので、
-    /// この利用者の取り消し / やり直しはメニューとパレットからになる（`Z` / `Y` は #2586 で外した）。
+    /// For a user who set `forward = "Ctrl"` explicitly, the 10 `Ctrl`+letter keys handed out in
+    /// #2587 also hit the reservation and are removed, and they go back nowhere (they are newly
+    /// created, not set aside, so there is no restoration destination). `Ctrl+Z` / `Ctrl+Y` are
+    /// removed too, so this user's Undo / Redo come from the menu and the palette (`Z` / `Y` were
+    /// dropped in #2586).
     ///
-    /// 落ちるのは、10 個のどれかを [`super::super::LEGACY_SHIFT_FALLBACKS`] へ載せて `Shift` 段へ
-    /// 戻してしまう（`Shift`+英字は予約でないこの設定では効いてしまう）か、予約の除去が漏れたとき。
+    /// It fails when any of the 10 is put in [`super::super::LEGACY_SHIFT_FALLBACKS`] and moved
+    /// back to the `Shift` tier (`Shift`+letter is not reserved in this setting, so it would take
+    /// effect), or when the removal of the reservation is missed.
     #[test]
     fn explicit_ctrl_forward_drops_a4_defaults_without_fallback() {
         const A4: [u16; 10] = [
@@ -1429,14 +1524,15 @@ mod tests {
                 .find(|b| b.chord == Chord::ctrl(key))
                 .map(|b| b.command)
             else {
-                panic!("前提: Ctrl+{name} は既定の実効表にある");
+                panic!("precondition: Ctrl+{name} is in the default effective table");
             };
             assert!(
                 !table.iter().any(|b| b.chord == Chord::ctrl(key)),
-                "Ctrl+{name} は Ctrl 起動修飾の予約帯なので外れているべき"
+                "Ctrl+{name} is in the reserved band of the Ctrl trigger modifier, so it should be removed"
             );
-            // そのコマンドが持つ chord は、既定表にもともとあった Ctrl+英字以外のもの
-            // （`Ctrl+T` の `new-tab` なら `Ctrl+Insert`）だけ。どこかへ戻っていれば増えている。
+            // The chords that command has are only those that were in the default table other than
+            // Ctrl+letter (`Ctrl+Insert` for the `new-tab` of `Ctrl+T`). If it came back somewhere,
+            // there would be more.
             let kept = |t: &[Binding]| -> Vec<Chord> {
                 t.iter()
                     .filter(|b| b.command == command)
@@ -1447,27 +1543,31 @@ mod tests {
             assert_eq!(
                 kept(&table),
                 kept(&defaults),
-                "Ctrl+{name} のコマンドが別の chord へ戻っている"
+                "the command of Ctrl+{name} came back on a different chord"
             );
         }
         for command in [menu::IDM_EDIT_UNDO, menu::IDM_EDIT_REDO] {
             assert!(
                 !table.iter().any(|b| b.command == command),
-                "forward = \"Ctrl\" では取り消し / やり直しのキーは無い"
+                "with forward = \"Ctrl\" there is no key for Undo / Redo"
             );
         }
     }
 
-    /// 起動修飾を `Alt` にした利用者には `Ctrl` も `Shift` も予約でないので、退避先の `Ctrl`+英字が
-    /// そのまま効き、旧 `Shift` 段は戻さない（1 コマンドに 2 キーを占めさせない）。
+    /// For a user who made the trigger modifier `Alt`, neither `Ctrl` nor `Shift` is reserved, so
+    /// the set-aside destination `Ctrl`+letter works as it is and the old `Shift` tier is not
+    /// restored (one command is not made to occupy two keys).
     #[test]
     fn alt_isearch_keeps_ctrl_defaults_without_legacy_shift() {
         let table = build_effective(&config_with_isearch_forward("Alt", &[]));
         for &(moved, legacy) in super::super::LEGACY_SHIFT_FALLBACKS {
-            assert!(table.iter().any(|b| b.chord == moved), "{moved:?} が消えた");
+            assert!(
+                table.iter().any(|b| b.chord == moved),
+                "{moved:?} disappeared"
+            );
             assert!(
                 !table.iter().any(|b| b.chord == legacy),
-                "{legacy:?} を戻している"
+                "{legacy:?} was restored"
             );
         }
     }
@@ -1508,7 +1608,7 @@ mod tests {
         assert_eq!(effective.gestures.len(), 4);
         assert_eq!(gesture_id(&effective, "L"), Some(menu::IDM_VIEW_REFRESH));
         assert_eq!(gesture_id(&effective, "UD"), Some(menu::IDM_VIEW_REFRESH));
-        // 既定の R / U は無傷。
+        // The default R / U are intact.
         assert_eq!(
             gesture_id(&effective, "R"),
             crate::presentation::command_registry::by_name("go-forward").map(|c| c.id)
@@ -1546,7 +1646,8 @@ mod tests {
             ("LX", "go-back"),
             ("D", "refresh"),
         ]));
-        // 既定 3 件はそのまま残り、"D" が追加される。"LX" はパース不能なので無視。
+        // The 3 defaults remain as they are, and "D" is added. "LX" cannot be parsed, so it is
+        // ignored.
         assert_eq!(effective.gestures.len(), 4);
         assert_eq!(gesture_id(&effective, "D"), Some(menu::IDM_VIEW_REFRESH));
         assert_eq!(
@@ -1581,7 +1682,7 @@ mod tests {
 
     #[test]
     fn gestures_resolved_without_keybindings_section() {
-        // `[keybindings]` が無くても（early return しない）既定ジェスチャは解決される。
+        // Even without `[keybindings]` (no early return), the default gestures are resolved.
         let config = AppConfig {
             keybindings: None,
             ..Default::default()
@@ -1590,7 +1691,7 @@ mod tests {
         assert_eq!(effective.gestures.len(), 3);
     }
 
-    // ===== ダブルクリックの修飾キー別コマンド割当（#1737）=====
+    // ===== Per-modifier command binding for double click (#1737) =====
 
     fn config_with_double_clicks(pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {
@@ -1650,15 +1751,16 @@ mod tests {
             crate::presentation::command_registry::by_name("open-in-new-tab").map(|c| c.id)
         );
 
-        // "Alt+Shift" と "shift+alt"（表記違い）は同じ修飾なので 1 件に畳まれ、表記の辞書順で
-        // 後ろの "shift+alt"（小文字は大文字より後）が残る。
+        // "Alt+Shift" and "shift+alt" (different notations) are the same modifier, so they merge
+        // into one entry, and the one that sorts later in the lexical order of the notation,
+        // "shift+alt" (lower case comes after upper case), remains.
         let alt_shift_id = effective
             .double_clicks
             .iter()
             .find(|(m, _)| *m == alt_shift)
             .map(|(_, id)| *id);
         assert_eq!(alt_shift_id, Some(menu::USER_ALIAS_CMD_FIRST));
-        // ユーザーコマンドのエイリアスは `[keybindings]` と同じ slot を共有する。
+        // The alias of a user command shares the same slot as `[keybindings]`.
         let keybinding_id = command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List);
         assert_eq!(keybinding_id, Some(menu::USER_ALIAS_CMD_FIRST));
         assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
@@ -1666,12 +1768,12 @@ mod tests {
 
     #[test]
     fn double_click_skips_unknown_invalid_and_tree_only() {
-        // ツリー専用コマンドを command_registry から動的に探す。
+        // Look up a tree-only command dynamically from command_registry.
         let tree_only_name = crate::presentation::command_registry::COMMANDS
             .iter()
             .find(|c| c.scope == Scope::Tree)
             .map(|c| c.name)
-            .expect("Scope::Tree のコマンドが1つも無い");
+            .expect("there is no Scope::Tree command");
 
         let effective = super::build_effective(&config_with_double_clicks(&[
             ("Ctrl", "no-such-command"),
@@ -1693,9 +1795,9 @@ mod tests {
         assert!(effective.double_clicks.is_empty());
     }
 
-    // ===== 文脈別セクション（#1351）=====
+    // ===== Per-context sections (#1351) =====
 
-    /// 平らな節 + `list` / `tree` 節から AppConfig を作る補助。
+    /// A helper that builds an AppConfig from the flat section + the `list` / `tree` sections.
     fn config_with_sections(
         flat: &[(&str, &str)],
         list: &[(&str, &str)],
@@ -1722,12 +1824,13 @@ mod tests {
 
     fn id_of(name: &str) -> usize {
         super::super::command_for_name(name)
-            .unwrap_or_else(|| panic!("{name} は実在するコマンド名のはず"))
+            .unwrap_or_else(|| panic!("{name} should be an existing command name"))
             .id
     }
 
-    /// `[keybindings.list]` は List の束縛だけを置き換え、Tree の既定（ツリー版プロパティ）を
-    /// 残す。節を「全 scope 再定義」の平らな節と同じ扱いに戻すと、Tree の `I` が消えて落ちる。
+    /// `[keybindings.list]` replaces only the List binding and leaves the Tree default (the tree
+    /// version of properties). If a section is treated again like the flat section, which
+    /// "redefines all scopes", the Tree `I` disappears and this fails.
     #[test]
     fn list_section_rebinds_only_the_list_scope() {
         let table = build_effective(&config_with_sections(&[], &[("I", "copy")], &[]));
@@ -1736,16 +1839,17 @@ mod tests {
         assert_eq!(
             command_for_in(&table, i, Scope::Tree),
             Some(menu::IDM_TREE_INFO),
-            "Tree の既定は残る"
+            "the Tree default remains"
         );
         let added = table
             .iter()
             .find(|b| b.chord == i && b.scope == Scope::List)
-            .expect("List の I");
-        assert!(added.strict_scope, "節の束縛は strict");
+            .expect("the List I");
+        assert!(added.strict_scope, "a section binding is strict");
     }
 
-    /// `Any` の束縛を片方の節で上書きすると、反対側へ付け替えて strict で残る。
+    /// Overriding an `Any` binding in one section re-points it to the opposite side and keeps it
+    /// as strict.
     #[test]
     fn section_splits_an_any_binding_into_the_other_scope() {
         let table = build_effective(&config_with_sections(&[], &[], &[("K", "rename")]));
@@ -1757,20 +1861,21 @@ mod tests {
         assert_eq!(
             command_for_in(&table, k, Scope::List),
             Some(menu::IDM_DIR_NEW),
-            "List 側に既定の new_folder が残る"
+            "the default new_folder remains on the List side"
         );
         let rest = table
             .iter()
             .find(|b| b.chord == k && b.scope == Scope::List)
-            .expect("付け替えた List の K");
+            .expect("the re-pointed List K");
         assert!(rest.strict_scope);
         assert!(
             !table.iter().any(|b| b.chord == k && b.scope == Scope::Any),
-            "Any の K は残らない"
+            "the Any K does not remain"
         );
     }
 
-    /// 節の空値はその scope だけを無効化する（`Any` は片割れが strict で残る）。
+    /// An empty value in a section disables only that scope (for `Any`, the other half remains as
+    /// strict).
     #[test]
     fn empty_value_in_section_unbinds_only_that_scope() {
         let table = build_effective(&config_with_sections(&[], &[("K", "  ")], &[]));
@@ -1783,11 +1888,12 @@ mod tests {
         let rest = table
             .iter()
             .find(|b| b.chord == k)
-            .expect("Tree 側の K が残る");
+            .expect("the Tree-side K remains");
         assert_eq!(rest.scope, Scope::Tree);
         assert!(rest.strict_scope);
 
-        // スコープ専用の既定（List の I）を list 節で空にすると、Tree の I だけが残る。
+        // Emptying a scope-specific default (the List I) in the list section leaves only the Tree
+        // I.
         let table = build_effective(&config_with_sections(&[], &[("I", "")], &[]));
         let i = Chord::plain(KEY_I);
         assert_eq!(command_for_in(&table, i, Scope::List), None);
@@ -1797,7 +1903,8 @@ mod tests {
         );
     }
 
-    /// 反対側専用のコマンドは節へ割り当てられず、エントリごと無視される（既定のまま）。
+    /// A command dedicated to the opposite side cannot be assigned to a section, and the whole
+    /// entry is ignored (it stays at the default).
     #[test]
     fn tree_only_command_in_list_section_is_ignored() {
         let table = build_effective(&config_with_sections(
@@ -1809,13 +1916,13 @@ mod tests {
         assert_eq!(
             command_for_in(&table, i, Scope::List),
             Some(menu::IDM_FILE_INFO),
-            "list 節の Tree 専用コマンドは無視"
+            "a Tree-only command in the list section is ignored"
         );
         assert_eq!(table.len(), super::super::BINDINGS.len());
         assert!(table.iter().all(|b| !b.strict_scope));
     }
 
-    /// `list` / `tree` 以外の節名は無視され、既定表は変わらない。
+    /// A section name other than `list` / `tree` is ignored, and the default table does not change.
     #[test]
     fn unknown_section_name_is_ignored() {
         let mut map = keybindings(&[]);
@@ -1835,7 +1942,8 @@ mod tests {
         assert!(table.iter().all(|b| !b.strict_scope));
     }
 
-    /// 平らな節と節が同じ chord を触ると節が勝つ（平らな節 → list → tree の順に重なる）。
+    /// If the flat section and a section touch the same chord, the section wins (they are layered
+    /// in the order flat section -> list -> tree).
     #[test]
     fn flat_then_section_order_section_wins() {
         let table = build_effective(&config_with_sections(
@@ -1851,12 +1959,12 @@ mod tests {
         assert_eq!(
             command_for_in(&table, k, Scope::Tree),
             Some(id_of("copy")),
-            "平らな copy（Any）は Tree 側へ付け替わって残る"
+            "the flat copy (Any) is re-pointed to the Tree side and remains"
         );
     }
 
-    /// 節を重ねた結果でも、同じ chord に scope 専用と `Any` が同居しない。`strict_scope` の
-    /// 束縛は `Any` にならない。
+    /// Even after sections are layered, a scope-specific binding and an `Any` binding do not
+    /// coexist on the same chord. A `strict_scope` binding never becomes `Any`.
     #[test]
     fn sections_keep_scoped_and_any_disjoint() {
         let table = build_effective(&config_with_sections(
@@ -1868,7 +1976,11 @@ mod tests {
             let clash = table
                 .iter()
                 .any(|o| o.scope == Scope::Any && o.chord == bs.chord);
-            assert!(!clash, "chord {:?} は scope 専用と Any が競合", bs.chord);
+            assert!(
+                !clash,
+                "chord {:?}: a scope-specific binding and an Any binding clash",
+                bs.chord
+            );
         }
         assert!(
             table
@@ -1876,26 +1988,27 @@ mod tests {
                 .filter(|b| b.strict_scope)
                 .all(|b| b.scope != Scope::Any)
         );
-        // 同じ (chord, scope) が二重に載らない。
+        // The same (chord, scope) is not listed twice.
         for (i, a) in table.iter().enumerate() {
             assert!(
                 !table[i + 1..]
                     .iter()
                     .any(|o| o.chord == a.chord && o.scope == a.scope),
-                "chord {:?} / {:?} が重複",
+                "chord {:?} / {:?} is duplicated",
                 a.chord,
                 a.scope
             );
         }
     }
 
-    // ===== 二段ストローク（#1351）=====
+    // ===== Two-stroke sequences (#1351) =====
 
     fn seq(table: &[Binding], first: Chord, second: Chord, scope: Scope) -> Option<usize> {
         super::super::sequence_command_in(table, first, second, scope)
     }
 
-    /// 二段束縛が入り、同じ 1 打目の既定の単打（`X` = 実行）はプレフィックスに負けて消える。
+    /// The two-stroke binding enters, and the default single stroke with the same first stroke
+    /// (`X` = execute) loses to the prefix and disappears.
     #[test]
     fn sequence_binds_and_prefix_evicts_the_single_binding() {
         let table = build_effective(&config_with(&[("X K", "new-folder")]));
@@ -1903,14 +2016,15 @@ mod tests {
         assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
         assert_eq!(command_for_in(&table, x, Scope::List), None);
         assert_eq!(command_for_in(&table, x, Scope::Tree), None);
-        // 対照: 2 打目側の単打 K は無傷。
+        // Control: the single-stroke K on the second-stroke side is intact.
         assert_eq!(
             command_for_in(&table, k, Scope::List),
             Some(menu::IDM_DIR_NEW)
         );
     }
 
-    /// 単打と二段を同時に書いても、キー順（BTreeMap は "X" < "X K"）に依らず単打は消える。
+    /// Even if a single stroke and a two-stroke sequence are written together, the single stroke
+    /// disappears regardless of key order (in the BTreeMap "X" < "X K").
     #[test]
     fn sequence_wins_regardless_of_key_order() {
         for (single, seq_key) in [("X", "X K"), ("X", "X A"), ("Shift+F5", "Shift+F5 A")] {
@@ -1919,7 +2033,8 @@ mod tests {
             assert_eq!(
                 command_for_in(&table, chord, Scope::List),
                 if chord.shift {
-                    // Shift+F5 は消え、修飾フォールバック先の既定 F5 も 1 打目ではないので残る。
+                    // Shift+F5 disappears, and the default F5 that it falls back to through the
+                    // modifier fallback remains because it is not a first stroke.
                     Some(menu::IDM_VIEW_REFRESH)
                 } else {
                     None
@@ -1928,7 +2043,8 @@ mod tests {
             );
             assert!(table.iter().any(|b| b.then.is_some()));
         }
-        // 順序を逆に指定（BTreeMap なので同じ結果になるはずだが、"A X" 側が前になる別 chord で確認）。
+        // Specify the reverse order (it is a BTreeMap so the result should be the same, but confirm
+        // with a different chord where the "A X" side comes first).
         let table = build_effective(&config_with(&[("D", "copy"), ("D A", "new-folder")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_D), Scope::Tree),
@@ -1936,7 +2052,7 @@ mod tests {
         );
     }
 
-    /// 1 打目が予約キーの二段束縛は表に入らない。
+    /// A two-stroke binding whose first stroke is a reserved key does not enter the table.
     #[test]
     fn reserved_prefix_is_rejected() {
         let table = build_effective(&config_with(&[
@@ -1945,24 +2061,24 @@ mod tests {
             ("Enter K", "new-folder"),
         ]));
         assert!(table.iter().all(|b| b.then.is_none()));
-        // `Ctrl`+英字は既定では予約でない（#2585）ので、1 打目に使える。
+        // `Ctrl`+letter is not reserved by default (#2585), so it can be used as a first stroke.
         let table = build_effective(&config_with(&[("Ctrl+A K", "new-folder")]));
         assert!(table.iter().any(|b| b.then.is_some()));
     }
 
-    /// 2 打目の `Esc` は取消に使うため入らない。
+    /// A second-stroke `Esc` does not enter because it is used for canceling.
     #[test]
     fn escape_as_second_stroke_is_rejected() {
         let table = build_effective(&config_with(&[("X Esc", "new-folder")]));
         assert!(table.iter().all(|b| b.then.is_none()));
-        // 弾いたので既定の単打 X は残る。
+        // It was rejected, so the default single-stroke X remains.
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_X), Scope::List),
             Some(menu::IDM_FILE_EXECUTE)
         );
     }
 
-    /// 2 打目に予約キー（Enter など）は使える。
+    /// A reserved key (Enter etc.) can be used as the second stroke.
     #[test]
     fn reserved_second_stroke_is_allowed() {
         let table = build_effective(&config_with(&[("X Enter", "new-folder")]));
@@ -1977,7 +2093,8 @@ mod tests {
         );
     }
 
-    /// `[tree]` の二段は Tree の単打だけを消し、List の単打 X は strict で残る。
+    /// A `[tree]` two-stroke sequence removes only the Tree single stroke, and the List
+    /// single-stroke X remains as strict.
     #[test]
     fn scoped_sequence_leaves_other_scope_single_binding() {
         let table = build_effective(&config_with_sections(&[], &[], &[("X K", "refresh")]));
@@ -1990,14 +2107,15 @@ mod tests {
         let rest = table
             .iter()
             .find(|b| b.chord == x && b.then.is_none())
-            .expect("List の単打 X");
+            .expect("the List single-stroke X");
         assert_eq!(rest.scope, Scope::List);
         assert!(rest.strict_scope);
         assert_eq!(seq(&table, x, k, Scope::Tree), Some(id_of("refresh")));
         assert_eq!(seq(&table, x, k, Scope::List), None);
     }
 
-    /// 同じ (prefix, then) は後勝ちで 1 件。単打 `X` の空値は二段 `X K` を消さない。
+    /// The same (prefix, then) is one entry, the later one winning. An empty value for the single
+    /// stroke `X` does not remove the two-stroke `X K`.
     #[test]
     fn sequence_override_is_per_prefix_and_then() {
         let table = build_effective(&config_with_sections(
@@ -2011,7 +2129,7 @@ mod tests {
         assert_eq!(
             table.iter().filter(|b| b.then == Some(k)).count(),
             2,
-            "List と Tree に 1 件ずつ"
+            "one each for List and Tree"
         );
 
         let table = build_effective(&config_with(&[("X K", "new-folder"), ("X", "")]));
@@ -2020,9 +2138,9 @@ mod tests {
         assert!(table.iter().all(|b| b.then.is_none()));
     }
 
-    // ===== コマンドバー（#2604）=====
+    // ===== Command bar (#2604) =====
 
-    /// セクションが無ければ既定構成。
+    /// Without the section, the default configuration.
     #[test]
     fn command_bar_defaults_without_section() {
         assert_eq!(
@@ -2031,7 +2149,8 @@ mod tests {
         );
     }
 
-    /// 名指し帯の slot は `[keybindings]` と共有され、同じ alias は 1 件だけ積まれる。
+    /// The slot of the named band is shared with `[keybindings]`, and the same alias is pushed only
+    /// once.
     #[test]
     fn command_bar_user_alias_shares_the_keybinding_slot() {
         let mut config = config_with_user_commands(&[("B", "winmerge")], &[("差分", "winmerge")]);
@@ -2041,7 +2160,7 @@ mod tests {
         });
         let effective = super::build_effective(&config);
         let key_id = command_for_in(&effective.table, Chord::plain(KEY_B), Scope::List)
-            .expect("B は winmerge");
+            .expect("B is winmerge");
         assert_eq!(
             effective.command_bar.primary,
             vec![super::commands::CommandBarEntry::Command(key_id)]
@@ -2049,12 +2168,12 @@ mod tests {
         assert_eq!(
             menu::user_alias_cmd_slot(key_id),
             Some(0),
-            "slot は keybinding と同じ"
+            "the slot is the same as the keybinding's"
         );
         assert_eq!(effective.user_aliases, vec!["winmerge".to_string()]);
     }
 
-    /// 内蔵コマンド名（エイリアス含む）と区切り語が解決される。
+    /// Built-in command names (including aliases) and the separator word are resolved.
     #[test]
     fn command_bar_resolves_builtin_names() {
         use super::commands::CommandBarEntry::{Command, Separator};
