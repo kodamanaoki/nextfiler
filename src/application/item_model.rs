@@ -2256,6 +2256,7 @@ mod tests {
     /// same way as in the name. Without `display_safe` the raw `U+202E` reaches the Type column.
     #[test]
     fn type_text_opens_bidi_controls_in_the_extension() {
+        crate::tests::i18n::init_i18n();
         let raw = "a.\u{202E}txt";
         let roles = file_item_roles(&item(raw, FileType::File, 1, 0), 0, false, false, false);
         assert_eq!(

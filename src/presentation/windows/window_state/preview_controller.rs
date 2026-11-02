@@ -2327,6 +2327,7 @@ mod tests {
     /// characters too (the same spelling as the list's Type column).
     #[test]
     fn the_details_type_opens_bidi_controls() {
+        crate::tests::i18n::init_i18n();
         let text = PreviewController::type_text(&crate::domain::file_system::FileItem::new(
             "a.\u{202E}txt".to_string(),
             std::path::PathBuf::from("a.\u{202E}txt"),
