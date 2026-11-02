@@ -1,9 +1,10 @@
-//! Comments and scripts are English, except the files still waiting for translation (#2596).
+//! Comments, messages and scripts are English (#2596).
 //!
 //! # Why a list that can only shrink
 //!
-//! The comments move to English one unit at a time (D4-1 #2859 … D4-14 #2872). While that runs,
-//! the same two things go wrong silently as with the documents (`tests/english_docs_test.rs`):
+//! The comments moved to English one unit at a time (D4-1 #2859 … D4-14 #2872), and the list has
+//! been empty since. While that ran, the same two things went wrong silently as with the documents
+//! (`tests/english_docs_test.rs`):
 //!
 //! - a **new** file is written with Japanese comments out of habit, and the work to translate grows
 //!   behind the translators' backs;
@@ -16,11 +17,13 @@
 //!
 //! # What is checked
 //!
-//! - **Rust sources**: the comments, doc comments included. String literals are not checked here —
-//!   Japanese test data is legitimate (policy §2), and telling it apart from log, panic and
-//!   assertion messages is left to D4-14 (#2872). Inside a comment, Japanese quoted in a code span
-//!   (`` `決算資料.xlsx` ``, also when it wraps across lines) or a code fence is test data and is
-//!   allowed.
+//! - **Rust sources**: the comments, doc comments included. Inside a comment, Japanese quoted in a
+//!   code span (`` `決算資料.xlsx` ``, also when it wraps across lines) or a code fence is test data
+//!   and is allowed.
+//! - **Log, panic and assertion messages** of the Rust sources (D4-14, #2872): only the message
+//!   argument ([`messages`]), with the same code-span rule. The other string literals are not
+//!   checked — Japanese test data is legitimate (policy §2), and it is told apart from a message by
+//!   its position: `assert_eq!(name, "決算.xlsx")` compares data, its third argument is the message.
 //! - **Every other tracked text file** (scripts, workflows, manifests, `Cargo.toml`, icons, …): the
 //!   whole file. Markdown is left to `tests/english_docs_test.rs`, the catalogs stay translated
 //!   (policy §2), and `tests/fixtures/` is test data.
