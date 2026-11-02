@@ -141,8 +141,8 @@ entity, but what is checked is whether **the target item** has an OS path (a sea
 cloud does not start).
 
 **Note**: **Ctrl+U** (user command) lists the external commands registered in the settings in a popup
-at the cursor position and starts the chosen one with arguments that contain the selected files. It
-is the counterpart of **X** (run through the association) and corresponds to "run with a registered
+at the top left of the active pane's list and starts the chosen one with arguments that contain the
+selected files. It is the counterpart of **X** (run through the association) and corresponds to "run with a registered
 external tool". It is registered in the settings dialog under "External apps > User commands", or in
 `[[user_commands]]` of `config.toml`. The arguments can contain `$F` (full path of the cursor item),
 `$N` (name), `$D` (current folder), `$MF` (all checked items) and `$O` (opposite pane), the items of
@@ -150,8 +150,7 @@ the opposite pane (`$OF` / `$OC` / `$OX` / `$MO`), input at run time (`$I`), the
 (`$~`) and environment variables (`%NAME%`) (#1537), and NextFiler adds the quoting. If you give a
 registration an `alias` (an English-word name), you can also run it directly by name from the command
 palette (`:`), or assign it to an individual key in `[keybindings]` (#1344). For details see
-[the "User commands" section of the command specification](commands.md#user-commands) and
-[§ User-Defined Commands (#1344)](commands.md#user-defined-commands-1344).
+the [user command specification](user_commands.md).
 
 **Note**: In #2587 clipboard copy / cut / paste got **`Ctrl+C` / `Ctrl+X` / `Ctrl+V`** as their
 defaults (the same spelling as Explorer, but a binding chosen because of how frequently they are
@@ -516,7 +515,7 @@ restart).
 - **User-defined commands can also be assigned** (#1344). For a registration in `[[user_commands]]`
   that has an `alias`, you can write that alias as the value as it is (`"Shift+F8" = "win-merge"`).
   Even if you reorder the registrations, the same key keeps starting the same registration. For
-  details see [the command specification § User-Defined Commands (#1344)](commands.md#user-defined-commands-1344).
+  details see [the user command specification § 4.3](user_commands.md#43-bindings-follow-reordering).
 - **Part of the defaults changes with the keyboard layout** (#1529). At first launch (when
   `config.toml` has no `keyboard_layout`), the character that `VK_OEM_7` types in the current input
   layout is examined, and `"us"` is saved if it is `'`, and `"jis"` otherwise (the JIS `^`, a layout

@@ -44,6 +44,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Bookmarks](specs/operations/registered_folders.md)       | Registering and recalling bookmarks |
 | [UAC Elevation](specs/operations/elevation.md)            | Writing to places that require administrator rights |
 | [Job Management](specs/operations/jobs.md)                | Job states, the Job List, completed jobs, the attention request and the finish action |
+| [User Commands](specs/operations/user_commands.md)        | Defining user commands, where they appear, aliases, argument macros, launching and `steps` |
 | [Settings and Configuration](specs/operations/configuration.md) | Config structure, persistence, the settings dialog |
 | [Config Migration](development/config_migration.md)       | Migration when the settings schema changes |
 

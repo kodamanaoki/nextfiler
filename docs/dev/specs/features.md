@@ -840,7 +840,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   an alias per registration (#1344), repeated execution per marked item (#1345), `steps`, which run
   built-in commands in order (#1536), extension of the argument macros (#1537), and narrowing of what
   is listed by `when` (an item condition) (#1736). For details see the
-  [command specification](operations/commands.md#user-commands).
+  [user command specification](operations/user_commands.md).
 - **Routing of the opening application**: the "opening app" per extension (file name pattern)
   (`open_rules`; when several apps are assigned to the same name, a selection menu appears at run
   time; #1358 / #1919), routing per extension of the viewer (`V`) (#1384), and explicit specification
