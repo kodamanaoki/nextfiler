@@ -1985,9 +1985,14 @@ pub fn file_item_roles(
     } else if item.file_type.is_dir() {
         crate::fl!("file-type-dir")
     } else if let Some(ext) = item.path.extension() {
+        // The extension is part of the name, so it goes through `display_safe` (#2946): a name
+        // like `a.\u{202E}txt` would otherwise reach the Type column, the info chip and the
+        // MSAA/UIA description with the raw control. Only the display changes — sorting by type
+        // compares `ext_lower`, which keeps the real extension.
+        let ext = ext.to_string_lossy().to_uppercase();
         crate::fl!(
             "file-type-file",
-            ext = ext.to_string_lossy().to_string().to_uppercase()
+            ext = crate::domain::suspicious_name::display_safe(&ext).into_owned()
         )
     } else {
         crate::fl!("file-type-file-generic")
@@ -2244,6 +2249,26 @@ mod tests {
     fn roles_keep_the_real_name_even_when_it_carries_bidi_controls() {
         let raw = "photo\u{202E}gnp.exe";
         let roles = file_item_roles(&item(raw, FileType::File, 1, 0), 0, false, false, false);
+        assert_eq!(roles.name, raw);
+    }
+
+    /// #2946: the Type text embeds the extension, so a bidirectional control in it is opened up the
+    /// same way as in the name. Without `display_safe` the raw `U+202E` reaches the Type column.
+    #[test]
+    fn type_text_opens_bidi_controls_in_the_extension() {
+        crate::tests::i18n::init_i18n();
+        let raw = "a.\u{202E}txt";
+        let roles = file_item_roles(&item(raw, FileType::File, 1, 0), 0, false, false, false);
+        assert_eq!(
+            roles.type_text,
+            crate::fl!("file-type-file", ext = "<U+202E>TXT")
+        );
+        assert!(
+            !roles.type_text.contains('\u{202E}'),
+            "{:?}",
+            roles.type_text
+        );
+        // The name stays the real one (rename original / filter target).
         assert_eq!(roles.name, raw);
     }
 
