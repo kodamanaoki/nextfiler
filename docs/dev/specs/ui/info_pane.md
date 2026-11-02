@@ -125,8 +125,9 @@ does not describe where the item is.
 
 **Text safety.** The title goes through `safe_title`, and Location, the metadata values and the tag
 names go through `display_safe`, so control characters and bidirectional overrides in them cannot
-rearrange the pane. The Type value is not passed: it embeds the item's extension as it is, the same
-as the list's "Type" column (see
+rearrange the pane. The Type value embeds the item's extension, and that extension goes through
+`display_safe` as well (`PreviewController::type_text`, #2946), the same spelling as the list's
+"Type" column (see
 [configuration.md, visualizing bidirectional control characters](../operations/configuration.md#visualizing-bidirectional-control-characters-1987)).
 
 **Overflow.** The pane does not scroll. Rows that do not fit above the bottom edge are not drawn;

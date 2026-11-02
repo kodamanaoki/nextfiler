@@ -1285,14 +1285,16 @@ impl PreviewController {
     }
 
     /// The type label (the same rule as `file_item_roles`). It distinguishes directory / with an
-    /// extension / without an extension.
+    /// extension / without an extension. The extension goes through `display_safe` (#2946), the
+    /// same as the list's Type column.
     fn type_text(item: &FileItem) -> String {
         if item.file_type.is_dir() {
             crate::fl!("file-type-dir")
         } else if let Some(ext) = item.path.extension() {
+            let ext = ext.to_string_lossy().to_uppercase();
             crate::fl!(
                 "file-type-file",
-                ext = ext.to_string_lossy().to_string().to_uppercase()
+                ext = crate::domain::suspicious_name::display_safe(&ext).into_owned()
             )
         } else {
             crate::fl!("file-type-file-generic")
@@ -2319,6 +2321,22 @@ mod tests {
             0,
         ));
         assert_eq!(details.title, "photo<U+202E>gnp.exe");
+    }
+
+    /// #2946: the details tab's Type value embeds the extension, so it opens bidirectional control
+    /// characters too (the same spelling as the list's Type column).
+    #[test]
+    fn the_details_type_opens_bidi_controls() {
+        let text = PreviewController::type_text(&crate::domain::file_system::FileItem::new(
+            "a.\u{202E}txt".to_string(),
+            std::path::PathBuf::from("a.\u{202E}txt"),
+            crate::domain::file_system::FileType::File,
+            1,
+            None,
+            0,
+        ));
+        assert_eq!(text, crate::fl!("file-type-file", ext = "<U+202E>TXT"));
+        assert!(!text.contains('\u{202E}'), "{text:?}");
     }
 
     /// #2919: the heading of a subfolder under the cursor opens bidirectional control characters

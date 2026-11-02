@@ -824,6 +824,7 @@ color still applied (confirmed in the in-app verification of PR#1986). So `displ
 | List (details / grid) and tree | `item_list_view::display_name` (`draw_name_text` / the grid label / `cell_text(NAME)`) |
 | Auto-fit of column widths | Measures the same spelling via `effective_cell_text` |
 | Group headings | `item_list_view::group_header_text` (the label of a kind group is the extension itself) |
+| Type (the kind text, which embeds the extension) | `item_model::file_item_roles` for the list's Type column, the info chip and the MSAA/UIA description (all read `ItemRoles::type_text`); `PreviewController::type_text` for the details tab (#2946). Sorting by type compares `ext_lower`, which keeps the real extension |
 | Names for assistive technology (MSAA / UIA) | `accessible::get_accName` / `uia::row` / `uia::cell` (all three use the same spelling as the screen) |
 | Breadcrumbs and their flyouts | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` / `address_bar_view` (re-applying the display name of the Shell) |
 | Tab | `Tab::get_name` |
