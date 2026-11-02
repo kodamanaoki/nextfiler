@@ -53,8 +53,10 @@ The places reach a tab from several sides, and all of them build the same varian
 ### 1.2 One instance, one provider
 
 The router hands every `VirtualPath::Shell` to `ShellSchemeProvider`, which returns the one
-`ShellFileSystem` built at startup (`main.rs`, `ShellFileSystem::with_network_hosts`). The provider
-has no existence gate (#2138); a parsing name that does not resolve fails at enumeration (§3.1).
+`ShellFileSystem` built at startup (`main.rs`, `ShellFileSystem::with_network_hosts`). `resolve`
+checks the place with `exists` (§6) and fails with `AppError::PathNotFound` when the parsing name
+does not resolve, so navigating to a nonexistent CLSID stops there, before any enumeration. Only the
+per-location resolution (`resolve_unverified`, #2138) skips the check.
 
 ### 1.3 Normalization on navigation
 
@@ -84,10 +86,12 @@ The decisions are the file system's (`FileSystem::filesystem_location` /
 Back, forward and reload do not normalize: a tab whose first enumeration of an alias failed keeps
 the alias. The operations therefore judge the bin by its rows as well (§8.2).
 
-Navigating **into** the Recycle Bin is refused at the same merge point: a path below the bin
-(`::{645FF040-…}\<name>`) or the internal representation `C:\$Recycle.Bin\{SID}\$R…` is
-`is_recycle_bin_internal` and does not open (#1672). The unit the shell can restore is only the
-entry directly under the bin.
+Navigating **into** the Recycle Bin is refused: a path below the bin (`::{645FF040-…}\<name>`) or
+the internal representation `C:\$Recycle.Bin\{SID}\$R…` is `is_recycle_bin_internal` and does not
+open (#1672). The check is not in `resolve_location` but in `prepare_set_path`, before and after the
+normalization, and in `FileExecuteController::open_file_item` for an item that is opened; the
+synchronous `set_path` does not look at it. The unit the shell can restore is only the entry
+directly under the bin.
 
 ---
 
@@ -190,8 +194,10 @@ and the enumeration only when there are none.** This order is a requirement, not
 enumerating Network took 2.24 seconds and returned nothing on the development machine, while its
 columns answered in 3 ms (measured 2026-08-15). `get_item` runs on the UI thread, and measuring the
 enumeration first would freeze it and open Network as a page. The enumeration probe takes one item
-by the same route as `list_directory`, so a folder judged empty is empty when opened. When either
-probe cannot bind, the answer falls to the navigable side.
+by the same route as `list_directory`, so a folder judged empty is empty when opened. The two
+probes fail in opposite directions: when the columns cannot be asked (no `IShellFolder2`), the item
+is a folder; when the enumeration handler cannot be bound (the `0x80070490` of #1572), it lists
+nothing, so an item without columns that also cannot be enumerated is a page and is executed.
 
 ---
 
@@ -272,8 +278,10 @@ rows, which matters because `get_item` is called on the UI thread.
 | `get_display_name` | `SIGDN_NORMALDISPLAY` | Used by the breadcrumb |
 | `filesystem_location` / `namespace_parsing_name` | §1.3 | One parse and one or two attribute / name calls; resolving a parsing name was measured at 0.1–26 ms (2026-09-27) |
 
-All of them can be called on the UI thread, which is initialized for COM at startup. The three free
-functions behind §1.3 hold their own `ComScope`, so they also work on a thread that is not.
+All of them can be called on the UI thread, which is initialized for COM at startup. The two free
+functions behind §1.3, and `shell_location_is_filesystem` (whether a Shell place is a real folder,
+asked by commands that need one, #2298), hold their own `ComScope`, so they also work on a thread
+that is not.
 `exists` does not, and `try_exists` is the default `Ok(exists())`: on a worker without COM a live
 place would read as definitely absent, which is why the existence probe skips Shell places (§2).
 
@@ -289,9 +297,9 @@ place would read as definitely absent, which is why the existence probe skips Sh
 | `edit` | `ShellExecuteW` with `edit`, `SW_SHOW` |
 | `show_properties` | Shared with the local FS: the parsing name is resolved to a PIDL and opened with `ShellExecuteExW` + `SEE_MASK_INVOKEIDLIST` (the `properties` verb fails through `ShellExecuteW`, #1514) |
 
-A return value of 32 or less is an `AppError::Io`. An external viewer or editor configured by the
-user is refused for rows of this file system (`ViewerBlocked::NotLocal`), since the path is a
-parsing name a process cannot open (#1278).
+A return value of 32 or less is an `AppError::Io`. An external viewer configured by the user is
+refused for rows of this file system (`ViewerBlocked::NotLocal`), since the path is a parsing name a
+process cannot open (#1278).
 
 ### 7.2 The Recycle Bin
 
@@ -331,7 +339,8 @@ on the kind of place, decided from the current path alone:
 | --- | --- |
 | Delete, permanent delete | Both become the `delete` verb on the selected entries (`delete_recycle_bin_selection`, #1600); there is no point in sending an item of the bin to the bin |
 | Restore, restore all, empty | §7.2 |
-| Copy, move, link, transfer to a bookmark, drag out, clipboard | Refused (`SourceResolveFailure::RecycleBinItems`, #2408). The row is the internal `$R` representation; looked up on the local FS it would be copied under its obscured name, and a move would leave its `$I` record behind. "Restore" is the way out |
+| Copy, move, link, transfer to a bookmark, drop on a pane | Refused (`SourceResolveFailure::RecycleBinItems`, #2408). The row is the internal `$R` representation; looked up on the local FS it would be copied under its obscured name, and a move would leave its `$I` record behind. "Restore" is the way out |
+| Drag to another application, copy or cut to the OS clipboard | Nothing is handed over: no `CF_HDROP` is built from the rows (`drag_source_local_paths`) and no virtual stream either (`selected_virtual_source`). The clipboard commands answer with the copy-unsupported / cut-local-only toast |
 | Compress | Refused as unsupported — the bin takes the route of §8.3, and this file system cannot compress |
 | Rename, duplicate, timestamps | Disabled — the bin's items have no `rename` verb, and the current file system is not writable |
 
@@ -353,7 +362,7 @@ selection resolve **each row to the local file system** instead of the pane's fi
 | Operation | Notes |
 | --- | --- |
 | Copy, move, link, delete, transfer to a bookmark | `selection_sources_inner` → `shell_listing_sources` |
-| Rename, batch rename, inline rename | `shell_listing_rename_target`; a root row (`C:\` on This PC) is refused. The inline edit checks the row again on commit, since `Tab` moves to a neighbor without the entry gate |
+| Rename, batch rename, inline rename | `shell_listing_rename_target` (the inline edit: `shell_listing_row`); a root row (`C:\` on This PC) is refused. The inline edit checks the row again on commit, since `Tab` moves to a neighbor without the entry gate |
 | Lift folder contents | Into the rows' **common parent**; refused when the parents differ |
 | Compress, extract | `shell_listing_compress_target` / `shell_listing_extract_target`; the archive is created in the rows' common parent, and compressing rows with different parents is refused |
 | Drag out, copy to the OS clipboard | `CF_HDROP` of the real paths (`drag_source_local_paths`); no virtual stream is made from this file system |
@@ -387,22 +396,25 @@ Every call needs COM on the calling thread:
 - **The UI thread** — initialized at startup. `get_item`, `exists`, `get_display_name`,
   `filesystem_location` and `namespace_parsing_name` are called there, which is why §4 and §5 keep
   every probe on the fast side.
-- **Other threads** — only the functions of §1.3 initialize COM for themselves. A worker without COM
+- **Other threads** — only the three free functions of §6 initialize COM for themselves. A worker without COM
   must not call into this file system (§6).
 
 ---
 
 ## 10. Tests
 
-The COM route is exercised against the real shell by `live_shell_tests`, limited to places every
-Windows has (This PC, the Recycle Bin, Control Panel) and to failures that do not depend on the
-machine. The decisions themselves are pure functions with their own tests.
+The COM route is exercised against the real shell by `live_shell_tests`: This PC, Network, Control
+Panel, known folders (`shell:Downloads`, `shell:Fonts`, `shell:Personal`), temporary real folders,
+and the Recycle Bin (a test sends a file there). A test whose place does not resolve on the machine
+is skipped. The decisions themselves are pure functions with their own tests. The table lists the
+tests by topic; it is a selection, not every test in the file.
 
 | What | Tests |
 | --- | --- |
 | Enumeration and its failures | `this_pc_enumerates_at_least_one_drive`, `plain_file_is_reported_as_not_enumerable`, `nonexistent_clsid_fails_at_parse_not_at_enumeration` |
 | Values and attributes of real rows | `listing_carries_size_modified_and_real_attributes`, `listing_carries_the_creation_time_from_the_property_store`, `listing_carries_the_reparse_tag_of_real_items`, `drives_never_carry_hidden_or_the_failure_value` |
-| Classification (§4) | `a_control_panel_applet_is_not_navigable`, `namespace_folders_with_contents_stay_navigable`, `an_empty_real_folder_stays_navigable`, `containers_that_can_legitimately_be_empty_keep_their_columns`, `the_network_node_is_settled_by_its_columns`, `classification_does_not_make_listing_slow`, and the truth tables `a_page_needs_both_no_columns_and_nothing_to_list`, `the_listing_is_not_measured_once_columns_settle_it` |
+| Classification (§4) | `a_control_panel_applet_is_not_navigable`, `namespace_folders_with_contents_stay_navigable`, `an_empty_real_folder_stays_navigable`, `containers_that_can_legitimately_be_empty_keep_their_columns`, `the_network_node_is_settled_by_its_columns`, `a_control_panel_applet_has_no_columns_to_show`, `classification_does_not_make_listing_slow`, and the pure `a_page_needs_both_no_columns_and_nothing_to_list`, `the_listing_is_not_measured_once_columns_settle_it`, `only_non_filesystem_folders_are_probed` |
+| Reparse tag lookup (§5.4) | `only_reparse_rows_with_a_real_path_are_looked_up` |
 | Normalization (§1.3) | `filesystem_bit_splits_namespaces_from_real_folders`, `filesystem_location_resolves_known_folders_but_not_the_desktop_root`, `namespace_parsing_name_maps_shell_aliases_to_the_clsid_form` |
 | Recycle Bin rows and search | `a_recycle_bin_row_names_exactly_its_own_item`, `the_shell_does_not_resolve_a_path_below_the_bin`, `only_the_recycle_bin_is_searchable_through_the_shell`, `conditions_that_need_more_than_a_flat_listing_are_declined`, `the_matcher_keeps_items_that_carry_a_timestamp` |
 | Attribute conversion (§5) | `capability_bits_do_not_leak_into_attributes`, `recycle_bin_items_are_not_hidden`, `shell_link_does_not_become_a_reparse_point`, `shell_readonly_does_not_become_a_file_attribute`, `the_attribute_mask_covers_exactly_the_bits_the_conversion_consumes`, `namespace_owned_bits_are_all_supplied_by_sfgao`, `the_failure_value_of_get_file_attributes_is_not_carried`, `a_drive_root_does_not_become_hidden_from_its_real_attributes` |
