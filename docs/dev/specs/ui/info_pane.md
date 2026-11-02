@@ -123,9 +123,10 @@ without doubling a trailing separator (`joined_location`). A `relative_dir` that
 joined. `item.path.parent()` is never used: for flat-ID file systems (Google Drive, Box) the path
 does not describe where the item is.
 
-**Text safety.** The title goes through `safe_title` and every value that comes from a name or from
-inside a file (Location, metadata, tag names) through `display_safe`, so control characters and
-bidirectional overrides cannot rearrange the pane (see
+**Text safety.** The title goes through `safe_title`, and Location, the metadata values and the tag
+names go through `display_safe`, so control characters and bidirectional overrides in them cannot
+rearrange the pane. The Type value is not passed: it embeds the item's extension as it is, the same
+as the list's "Type" column (see
 [configuration.md, visualizing bidirectional control characters](../operations/configuration.md#visualizing-bidirectional-control-characters-1987)).
 
 **Overflow.** The pane does not scroll. Rows that do not fit above the bottom edge are not drawn;
@@ -217,6 +218,7 @@ when the list is empty:
 | 1 mark on the cursor row | That row |
 | 1 mark on another row | None: the pane shows the cursor row, but "+" would operate on the marked row (test: `single_mark_away_from_the_cursor_hides_the_tag_section`) |
 | Cursor on `..`, or no cursor | None |
+| An item whose identity key cannot be derived (`item_identity_key` is `None`: a place that cannot be remembered) | That item is left out; with no target left, no section |
 
 Targets are built by the same `targets_from_items` / `target_for_item` as the tag menu, so the key
 and scope of each item are derived the same way.
@@ -227,8 +229,8 @@ row. A chip gets "×" only when the tag menu would show it checked and enabled �
 the manual assignment would change what is seen. A tag that only a rule grants has no "×" (test:
 `rule_only_tag_has_no_remove_button`). The meaning of these states is in [tags.md](tags.md).
 
-**Layout** (`tag_chip_layout`). Each chip is the color dot (omitted in high contrast or when tag
-colors are off), the name and, if removable, a "×" area on its right; the whole chip has a 1 px
+**Layout** (`tag_chip_layout`). Each chip is the color dot (not drawn in high contrast or when tag
+colors are off, but its space is kept), the name and, if removable, a "×" area on its right; the whole chip has a 1 px
 `border` frame. Chips wrap to the next row when the width runs out. Rows that do not fit above the
 bottom edge are dropped (not drawn, not hit, not selectable). **"+" is always kept**: if it was cut
 off, it is placed after the last chip that fit, dropping chips from the end of that row until it
@@ -252,9 +254,10 @@ the keyboard selection to it.
 
 **Keyboard** (#2611). The pane is a stop in the `Tab` cycle (see
 [preview_pane.md §11](preview_pane.md#11-keyboard-focus-and-mouse)). While the host has focus on the
-Details tab and chips are laid out, the unmodified keys below are consumed; otherwise they fall
-through (`←` / `→` then step through files as on the Preview tab, test:
-`chips_take_the_arrows_before_the_advance`):
+Details tab and chips are laid out, the unmodified keys below are consumed; otherwise they are not.
+Without chips, `←` / `→` step to the previous / next file only in the floating window (#1443);
+in the right dock they are not consumed (#1379). In the floating window the chips take the arrows
+first (test: `chips_take_the_arrows_before_the_advance`).
 
 | Key | Message | Effect |
 | --- | --- | --- |
@@ -274,7 +277,8 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
   Chip colors are resolved when the `InfoView` is built (`TagState::color_for`), which is why a
   theme change calls `refresh_info` (§6).
 - MSAA (#2612): the host exposes its own tree **only on the Details tab** — the two tabs, then per
-  tag the chip and its "×", then "+", in declaration order. A chip that dropped out of the layout is
+  tag the chip followed by its "×" if the tag is removable, then "+" if there is a tag section, in
+  declaration order. A chip that dropped out of the layout is
   `OFFSCREEN` but can still be invoked. The pane's accessible name follows the tab
   (`acc-name-info-pane` / `acc-name-preview-pane`, #2618). Details are in
   [accessibility.md](../../development/accessibility.md).
