@@ -70,6 +70,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Manage Cloud Connections Dialog](specs/ui/dialogs/cloud_connections.md) | Listing, adding, editing and deleting the cloud bookmarks |
 | [Home View](specs/ui/home_view.md)                  | The Home screen (owner-draw cards)   |
 | [Preview Pane](specs/ui/preview_pane.md)            | The file preview side pane and its viewers |
+| [Details Pane](specs/ui/info_pane.md)               | The Details tab: rows per selection, asynchronous metadata, common tags and tag chips |
 | [Popup Menu](specs/ui/popup_menu.md)                | The owner-draw popup menu            |
 | [Columns and Roles](development/columns_and_roles.md) | Column definitions and asynchronous role resolution |
 

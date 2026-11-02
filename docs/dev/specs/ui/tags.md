@@ -299,19 +299,10 @@ tab shows the cursor row, but the target of the popup (`selected_targets`) is th
 row being shown and the row being operated on disagree. The follow-up after attaching / removing is
 in one place at the end of `refresh_tag_views` (every call of `persist_and_refresh` goes through it).
 
-**Keyboard (#2611).** On the details tab, when the host itself has focus, the unmodified `←` `→`
-`Home` `End` select a chip, `Enter` presses it (move to the tag / "+" opens the popup), and `Delete`
-presses "×". The stops that can be selected are `chip_stops`, built from the same layout as drawing
-and hit testing (`chip_layout`) — only `Open` and `Add`; the "×" half is not made a stop. A chip that
-did not fit and dropped out of the layout cannot be selected by key either, the same as with the
-mouse. The pressing action merges into the same `post_info_pane_chip` as the mouse. Keys are consumed
-only when there are chips, and `Delete` only when the selected one has an "×" (#1379). The selection
-position is kept across `set_info` (after removal, the same position = the next chip) and returns to
-the head on a tab switch. The selected chip gets a 2px frame in the `text` color only while it has
-focus (the normal frame is the 1px `border`; it can be told apart by thickness even in high
-contrast). For assistive technology, the tab strip of the details pane, the tag chips, "×" and "+"
-were already exposed as MSAA in #2612 (UIA is not supported). For the shape of the exposure, see
-[Accessibility](../../development/accessibility.md).
+This section keeps what the chips mean in terms of tags. The full list of targets, the chip layout
+(wrapping, cut-off rows, "+" always kept), the keyboard operation (#2611: `←` `→` `Home` `End`
+`Enter` `Delete`) and the focus frame are in the [details pane specification](info_pane.md#7-tag-section);
+the MSAA exposure (#2612) is in [Accessibility](../../development/accessibility.md).
 
 ### Quick assignment from the keyboard (#1410)
 

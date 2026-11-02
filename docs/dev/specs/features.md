@@ -302,7 +302,8 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   shows the count, the total size and the **tags common to all of them**. Tags are lined up as chips;
   clicking a chip moves to the cross-location view of that tag (`tag://{id}`), "×" removes a manual
   assignment (it does not appear on a tag that only a rule hands out), and "+" opens the quick
-  tagging popup for tags. No preview is generated while the Details tab is showing.
+  tagging popup for tags. No preview is generated while the Details tab is showing. See the
+  [details pane specification](ui/info_pane.md).
 - **Floating preview (#1443)**: the side pane can be shown in a separate floating window (the View
   menu's "Show Preview in Separate Window" and the command `toggle-preview-window`; there is no
   default key). The same contents are moved to the separate window, which is always on top by default
