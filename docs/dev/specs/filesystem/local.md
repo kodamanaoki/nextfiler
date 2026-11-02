@@ -182,11 +182,21 @@ from the return value:
 
 ### 2.6 ACL after a transfer
 
-The shell leaves the security descriptor as Windows does: a copy inherits from the destination, a
-move keeps its explicit ACEs. When `[file_operations] copy_acl` / `move_acl` asks for something
-else, the job calls `adjust_transfer_acl` after the transfer; it rewrites only the explicit ACEs
-and the inheritance block of the transferred top-level items with `SetNamedSecurityInfoW`, and lets
-inheritance propagate below them (`acl.rs`, #1583).
+The shell leaves the security descriptor as Windows does: a copy inherits from the destination, and
+a move within one volume keeps its explicit ACEs (the case `acl_tests.rs` pins). When
+`[file_operations] copy_acl` / `move_acl` asks for something else, the job calls
+`adjust_transfer_acl` after the transfer; it rewrites only the explicit ACEs and the inheritance
+block of the transferred top-level items with `SetNamedSecurityInfoW`, and lets inheritance
+propagate below them (`acl.rs`, #1583).
+
+The adjustment is skipped silently, leaving what Windows did, for:
+
+- an item that **overwrote** an existing one at the destination (its rights are not this transfer's
+  to change);
+- a pair that is not on **the same local volume that persists ACLs** (`acl::is_adjustable_pair`):
+  a transfer to another drive, a network location, or a FAT / exFAT volume.
+
+So `copy_acl` / `move_acl` take effect only within one local NTFS (or other ACL-persisting) volume.
 
 ---
 
@@ -265,9 +275,13 @@ An item whose name the shell cannot address cannot be sent to the Recycle Bin at
 `DeleteMode::Trash`, if even one such item is in the request, the **whole request** returns
 `AppError::UntrashableName` before anything is handed to the shell — the normal items of the same
 request are not deleted either (the caller asks whether to delete them permanently); in `DeleteMode::Permanent` it is deleted by `crud::delete_without_shell`
-after the shell part, which removes only the link itself for a junction or symbolic link. The order
-is fixed — shell first, then the irreversible direct deletion — so a shell failure never leaves only
-the unrecoverable half done.
+after the shell part, which removes only the link itself for a junction or symbolic link.
+
+The order is fixed — shell first, then the direct deletion — so a direct deletion is never followed
+by a shell part that has not run yet. It does **not** make the request all-or-nothing: the direct
+deletion runs even when the shell part failed or left items behind (a lock, a denial), and the
+result then carries both the items deleted on either route and the error. A cancel is checked by
+the direct part itself, between items.
 
 ### 5.3 Results and partial failure
 
