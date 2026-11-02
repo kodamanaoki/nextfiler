@@ -11,7 +11,7 @@
 //! The rows come from 3 sources.
 //!
 //! 1. **The binding table** ([`binding::effective`]) — chord → Command ID. The key notation is
-//!    derived from it mechanically, so whether the default assignment changes or it is
+//!    derived from it mechanically, so whether the default binding changes or it is
 //!    re-assigned in `[keybindings]` of `config.toml` (#41), the list follows without any
 //!    work. The display name is looked up in [`command_registry`] from the Command ID (the
 //!    single registry of #876).
@@ -41,7 +41,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutEntry {
-    /// The key notation. Multiple assignments are joined with [`parse::KEY_SEPARATOR`].
+    /// The key notation. Multiple bindings are joined with [`parse::KEY_SEPARATOR`].
     pub keys: String,
     /// The display name of the action (already resolved through i18n).
     pub description: String,
@@ -337,7 +337,7 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
 }
 
 /// The rows of the incremental search (#1380). Built from the effective values of the launch
-/// modifiers as in `Alt+A 〜 Alt+Z`, and a direction with no assignment is left out with its row.
+/// modifiers as in `Alt+A 〜 Alt+Z`, and a direction with no binding is left out with its row.
 fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
     let range = |m: Modifiers| {
         let at = |key| {
@@ -365,7 +365,7 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
     .collect();
     // Operations that work only during a search (#2293). They are fixed outside the binding table
     // (the modal layer of `keyboard/search.rs`), so the notation is fixed too. If neither
-    // direction has an assignment, the search itself never starts, so they are not put out.
+    // direction has a binding, the search itself never starts, so they are not put out.
     if !entries.is_empty() {
         entries.extend(
             ISEARCH_OPS_ROWS
@@ -397,7 +397,7 @@ const NOTE_ISEARCH: &str = "shortcut-scope-isearch";
 /// Without these, for a user who assigned `K` to `win-merge`, the `K` row would **disappear
 /// entirely** from the list (the default "New Folder" is cleared, and the named target is in a
 /// dedicated id band that is not in [`command_registry`]). A key that actually works would look
-/// like "no assignment", so the list would be lying. The built-in commands side is picked up by
+/// like "no binding", so the list would be lying. The built-in commands side is picked up by
 /// [`bound_entries`], so it is not handled here.
 ///
 /// The text put out is the alias itself. The display name ("Take diff") cannot be known without
@@ -443,7 +443,7 @@ fn bound_entries(command: &command_registry::Command) -> Vec<ShortcutEntry> {
 }
 
 /// The body of [`bound_entries`]. It takes the binding table to look up explicitly (so that a
-/// test can check the list after an assignment without touching the global effective table).
+/// test can check the list after a binding without touching the global effective table).
 fn bound_entries_in(
     table: &[binding::Binding],
     command: &command_registry::Command,
@@ -640,7 +640,7 @@ mod tests {
     /// (#1380).
     ///
     /// With the default (the forward direction is `Shift` since #2585) and with `Alt` /
-    /// `Alt+Shift`, that notation appears, and a direction with no assignment disappears with its
+    /// `Alt+Shift`, that notation appears, and a direction with no binding disappears with its
     /// row. The former `Shift+Q` (Cloud Management) row was removed in #2585, so it appears under
     /// no setting.
     #[test]

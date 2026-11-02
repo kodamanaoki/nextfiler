@@ -50,7 +50,7 @@ impl KeyHandler for TreeViewKeyHandler {
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
         // The default behavior (expand, select) takes priority. Turning to interception only when
-        // there is an exact-match assignment is the same as in the list (#1575). The `scope`
+        // there is an exact-match binding is the same as in the list (#1575). The `scope`
         // differs, so even if `Left` is assigned to a command for the list, the collapse in the
         // tree survives.
         if self.is_tree_navigation_key(vkey) {

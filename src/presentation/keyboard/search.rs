@@ -1506,7 +1506,7 @@ mod isearch_action_tests {
             "with the Alt setting, Ctrl+K is not appended even during a search (because it involves Ctrl)"
         );
 
-        // The Shift setting (forward=Shift, backward=no assignment).
+        // The Shift setting (forward=Shift, backward=no binding).
         let shift_keys = IncrementalSearchKeys {
             forward: Some(modifiers(false, true, false)),
             backward: None,

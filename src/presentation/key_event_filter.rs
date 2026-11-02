@@ -312,7 +312,7 @@ impl KeyEventFilter {
             shift: self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
             alt: self.provider.get_key_state(VK_MENU.0 as i32) < 0,
         };
-        // Look up by the assignment of the pane to return to (#1351. The same as
+        // Look up by the binding of the pane to return to (#1351. The same as
         // `GlobalKeyHandler`).
         let scope = state.ui.layout_state.last_focused_pane.binding_scope();
         match binding::focus_independent_command_for(chord, scope) {
@@ -461,7 +461,7 @@ impl KeyEventFilter {
 
             // The preview body (#2050): `Alt+Shift+arrow/Home/End` creates and extends the
             // rectangular selection. The binding table is not consulted (it is a different thing
-            // from the Alt lane of the list / tree, and the assignments of `[keybindings]` never
+            // from the Alt lane of the list / tree, and the bindings of `[keybindings]` never
             // flow here). A key that was not consumed passes through to the default handling of the
             // EDIT (the EDIT does nothing for `Alt+←` and the like).
             if matches!(active, ActiveControl::Preview) {
@@ -496,7 +496,7 @@ impl KeyEventFilter {
             // exact-match lane whether or not Alt is pressed (#1575). If they were handed to the
             // per-vkey Alt lane, the promise "exactly the chord written, only on the side that has
             // focus" would break only in the Alt tier — even assigning only `Alt+PageUp` would make
-            // `Shift+Alt+PageUp` the same command through the modifier fallback, and an assignment
+            // `Shift+Alt+PageUp` the same command through the modifier fallback, and a binding
             // specific to List would swallow even `Alt+←` on the tree side.
             //
             // If unassigned, it is left to the default handling as before (F10 = start the menu
@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     /// A plain / `Shift`-combined `F10` is left to the default handling **as long as it has no
-    /// assignment** (#1575).
+    /// binding** (#1575).
     ///
     /// Windows treats `F10` as the key that starts the menu bar, so it arrives as `WM_SYSKEYDOWN`
     /// even when `Alt` is not pressed (the same for `Shift+F10`; measured). #1575 also passed this

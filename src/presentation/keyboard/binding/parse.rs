@@ -179,7 +179,7 @@ pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
 ///
 /// It accepts the same modifier tokens as [`parse_chord`] (`Ctrl`/`Control`/`Shift`/`Alt`,
 /// case-insensitive, in any order) but contains no key. `"none"` (case-insensitive, leading and
-/// trailing whitespace trimmed) or an empty string means "no assignment", i.e. `Ok(None)`.
+/// trailing whitespace trimmed) or an empty string means "no binding", i.e. `Ok(None)`.
 /// `Meta`/`Win` etc., a string that contains a key token (`"Ctrl+K"` etc.), and an empty modifier
 /// (`"Ctrl+"`) are errors.
 pub fn parse_modifiers(s: &str) -> Result<Option<Modifiers>, String> {
@@ -348,7 +348,7 @@ pub fn is_reserved(chord: Chord) -> bool {
 ///   modifiers)
 /// - The combinations of `keys.forward` / `keys.backward` + a letter (incremental search. The
 ///   default is `Shift`+letter / `Ctrl+Shift`+letter; before #2585 it was `Ctrl`+letter /
-///   `Ctrl+Shift`+letter). A side with no assignment (`None`) is not reserved.
+///   `Ctrl+Shift`+letter). A side with no binding (`None`) is not reserved.
 ///
 /// **B. (Removed) Keys for which [`GlobalKeyHandler`](super::super::handlers::global) sends a
 /// fixed command without going through the table.** The last one remaining, `Shift+Q` (cloud
@@ -372,7 +372,7 @@ pub fn is_reserved(chord: Chord) -> bool {
 ///
 /// A bare `PageUp` / `PageDown` used to be reserved here. The keys of the pass-through set (arrows
 /// / `PageUp` / `PageDown` / `F10`) can now be assigned in the exact-match lane of
-/// [`intercept_exact_in_view`](super::intercept_exact_in_view), so they are **ordinary assignment
+/// [`intercept_exact_in_view`](super::intercept_exact_in_view), so they are **ordinary binding
 /// targets, not reserved**. The "keep page navigation on a bare press" of #878 is preserved in the
 /// form of passing through when unbound.
 ///
@@ -443,7 +443,7 @@ mod tests {
             Some(m(true, true, true))
         );
 
-        // No assignment.
+        // No binding.
         assert_eq!(parse_modifiers("none").unwrap(), None);
         assert_eq!(parse_modifiers("").unwrap(), None);
         assert_eq!(parse_modifiers(" None ").unwrap(), None);

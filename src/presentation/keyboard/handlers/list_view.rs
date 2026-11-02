@@ -49,7 +49,7 @@ impl KeyHandler for ListViewKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // Navigation keys are allowed their normal handling. Only when there is an assignment that
+        // Navigation keys are allowed their normal handling. Only when there is a binding that
         // **exactly matches** the modifiers held and the focus, it turns to interception (#1575).
         // The default table binds none of these keys, so unless the user writes one in
         // `[keybindings]`, this passes through as before.

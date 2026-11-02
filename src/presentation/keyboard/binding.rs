@@ -14,7 +14,7 @@
 //!
 //! ## Customization through the config file (#41)
 //!
-//! [`BINDINGS`] is the default assignment (the immutable single source). [`reload_from_config`]
+//! [`BINDINGS`] is the default bindings (the immutable single source). [`reload_from_config`]
 //! layers `[keybindings]` of `config.toml` (`"chord" = "command name"`) over the default and stores
 //! the effective binding table in [`RUNTIME`] (at startup and on every OK of the settings dialog,
 //! #1409). [`command_for`] / [`intercept_in_view`] look up the effective table ([`table`], or
@@ -39,7 +39,7 @@
 //! (backward), but they can be changed to `Ctrl` / `Alt` etc. with `[incremental_search]` in
 //! `config.toml` (#1380) ([`IncrementalSearchKeys`]). The reserved range
 //! ([`parse::is_reserved_with`]) follows this effective value. The default of the forward
-//! direction was moved from `Ctrl` to `Shift` in #2585 (the new assignment table of #2584), and the
+//! direction was moved from `Ctrl` to `Shift` in #2585 (the new binding table of #2584), and the
 //! default bindings that were on the `Shift` tier were set aside to the `Ctrl` tier
 //! ([`LEGACY_SHIFT_FALLBACKS`]). An unassigned `Ctrl`+letter does not fall back to the bare letter
 //! and does nothing ([`relaxations`]).
@@ -294,7 +294,7 @@ pub const BINDINGS: &[Binding] = &[
     //
     // This `V` originally belonged to the text copy of the path (#863). #855 was filed before #863,
     // and `V` = View is the very habit of FD / AFxW-family file managers, so it was returned to its
-    // original assignment. The path copy (`copy_path` / `copy_name`) loses its default key, but can
+    // original binding. The path copy (`copy_path` / `copy_name`) loses its default key, but can
     // be run from the command palette and the context menu, and can be reassigned to any chord with
     // `[keybindings]` (it is kept in the catalog).
     b(Chord::plain(KEY_V), Scope::Any, menu::IDM_FILE_VIEW),
@@ -345,7 +345,7 @@ pub const BINDINGS: &[Binding] = &[
     // habit).
     b(Chord::plain(VK_F3.0), Scope::Any, menu::IDM_VIEW_PREVIEW),
     // The keyboard shortcut list (#906). `F1`, the help key common to Windows. The list is built
-    // from this table itself, so the display follows automatically even if assignments, this one
+    // from this table itself, so the display follows automatically even if bindings, this one
     // included, change. `Any` so that it opens regardless of the focus (the same dialog in the tree
     // too).
     b(Chord::plain(VK_F1.0), Scope::Any, menu::IDM_HELP_SHORTCUTS),
@@ -446,7 +446,7 @@ pub const BINDINGS: &[Binding] = &[
     // modifier + letter, so it does not touch the permanent reservation (#1379 principle 2), and it
     // does not consume the scarce plain-press / `Shift` tier (the band that principle 1 says cannot
     // be handed out). The domain of the free key list (4 letters, 6 digits) is only the
-    // no-modifier / `Shift` tier to begin with, so this assignment does not take from it. TC's
+    // no-modifier / `Shift` tier to begin with, so this binding does not take from it. TC's
     // `Ctrl+Shift+A` cannot be adopted because `Ctrl+Shift`+letter touches the permanent
     // reservation of modifier + letter (principle 2).
     //
@@ -767,15 +767,15 @@ pub enum SearchDirection {
 /// the `[incremental_search]` section. The default is `Shift` for forward and `Ctrl+Shift` for
 /// backward.
 ///
-/// The forward default was moved from `Ctrl` to `Shift` in #2585 (the new assignment table of
+/// The forward default was moved from `Ctrl` to `Shift` in #2585 (the new binding table of
 /// #2584). The config is not rewritten: a user who has not written `forward` moves to the new
 /// default, and a user who set `forward = "Ctrl"` explicitly keeps the `Ctrl`+letter reservation
 /// with that value (the set-aside destination in that case is [`LEGACY_SHIFT_FALLBACKS`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IncrementalSearchKeys {
-    /// Forward (next candidate). `None` means no assignment.
+    /// Forward (next candidate). `None` means no binding.
     pub forward: Option<Modifiers>,
-    /// Backward (previous candidate). `None` means no assignment.
+    /// Backward (previous candidate). `None` means no binding.
     pub backward: Option<Modifiers>,
 }
 
@@ -810,7 +810,7 @@ impl IncrementalSearchKeys {
         };
 
         // The outer `None` means "not written" (the default is applied below), and `Some(None)` is
-        // an explicit no assignment.
+        // an explicit no binding.
         let written_forward = match isearch.forward.as_deref().map(parse::parse_modifiers) {
             None => None,
             Some(Ok(m)) => Some(m),
@@ -1112,7 +1112,7 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// from this function so that a **bare press** is left to the control's page movement and the like.
 /// The intercept on the `Ctrl` side is the job of [`intercept_ctrl_in_view`] (#1574; there used to
 /// be no Ctrl lane, and unless the key had a separate non-Ctrl binding, a `Ctrl`-specific
-/// assignment never arrived at all). The 4 in the default table are picked up by
+/// binding never arrived at all). The 4 in the default table are picked up by
 /// [`GlobalKeyHandler`] before this check, so this division of labor does not change the actual
 /// behavior.
 ///
@@ -1157,7 +1157,7 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
 ///
 /// The `Shift` version of [`intercept_in_view`], targeting only keys that have a `Shift`-specific
 /// binding. By **having the caller consult it only when `Shift` is pressed**, a `Shift`-specific
-/// assignment does not take the plain press (the control's default, or a separate assignment
+/// binding does not take the plain press (the control's default, or a separate binding
 /// written on the plain side) — the same shape as [`intercept_ctrl_in_view`]: splitting the lanes
 /// is itself the mechanism that protects a bare press.
 ///
@@ -1171,7 +1171,7 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
 /// in #1576, and the equation of `free_keys` detects this mismatch).
 ///
 /// `Ctrl` bindings are excluded (the job of [`intercept_ctrl_in_view`]). The same kind of hole, in
-/// which a `Ctrl+Shift`-specific assignment catches a bare press of the `Ctrl` tier, remains in
+/// which a `Ctrl+Shift`-specific binding catches a bare press of the `Ctrl` tier, remains in
 /// that lane (the default table has no instance, so it appears only when written in
 /// `[keybindings]`).
 ///
@@ -1198,13 +1198,13 @@ fn intercept_shift_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> boo
 /// The Ctrl version of [`intercept_in_view`], targeting only keys that have a `Ctrl` binding. Keys
 /// combined with `Ctrl` arrive as `WM_KEYDOWN`, unlike `Alt`, so the receiver stays on the same
 /// per-control handler route as [`should_handle_in_list_view`]. By **having the caller consult it
-/// only when `Ctrl` is pressed**, a `Ctrl`-specific assignment does not take a bare press (the
+/// only when `Ctrl` is pressed**, a `Ctrl`-specific binding does not take a bare press (the
 /// control's default, such as `Insert` / `PageUp`).
 ///
 /// Before this existed, [`intercept_in_view`] excluded `Ctrl` bindings indiscriminately, so a
-/// **`Ctrl`-specific assignment such as `"Ctrl+F6" = "toggle-hidden"` was not intercepted and never
+/// **`Ctrl`-specific binding such as `"Ctrl+F6" = "toggle-hidden"` was not intercepted and never
 /// reached dispatch** (it worked only when the key had a separate non-`Ctrl` binding, riding along
-/// with that one). Even for the same kind of "modifier-specific assignment", `Alt` worked because
+/// with that one). Even for the same kind of "modifier-specific binding", `Alt` worked because
 /// [`intercept_alt_in_view`] derives it from the table, which made them asymmetric.
 ///
 /// `Alt` bindings are excluded (the job of the `WM_SYSKEYDOWN` route; it also means that
@@ -1351,7 +1351,7 @@ const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
 /// preview) vanish from the address bar and the preview's search field even though the user wrote
 /// only on the list side, going back to the one-way state of "cannot close the pane one is in".
 /// Looking up with the scope keeps the default (`Any`) resolvable as before, and after a split the
-/// assignment of the pane to return to takes effect.
+/// binding of the pane to return to takes effect.
 pub fn focus_independent_command_for(chord: Chord, scope: Scope) -> Option<usize> {
     focus_independent_command_for_in(&table(), chord, scope)
 }
@@ -1386,7 +1386,7 @@ fn focus_independent_command_in_view_of(
 /// The body of [`focus_independent_command_for`]. It takes the binding table to look up explicitly
 /// (for the same reason as [`command_for_in`]: so that the result with **a table the user
 /// assigned** can be checked without touching the global [`RUNTIME`] — for a command that hands out
-/// no default binding (the advance of #1408), unless the behavior after assignment is pinned, a
+/// no default binding (the advance of #1408), unless the behavior once bound is pinned, a
 /// test would only ever see "always `None`").
 fn focus_independent_command_for_in(
     table: &[Binding],
@@ -1419,7 +1419,7 @@ fn is_function_key(vkey: u16) -> bool {
 /// **Pass-through set keys (arrows / `PageUp` / `PageDown` / `F10`) do not come here** (#1575). The
 /// caller routes them to [`intercept_exact_in_view`] before this. This function is per vkey and
 /// does not look at `Shift` / `Ctrl` / scope, so if it were used for a key whose main use is the
-/// control's default, an `Alt+PageUp` assignment would catch even `Shift+Alt+PageUp`. The default
+/// control's default, an `Alt+PageUp` binding would catch even `Shift+Alt+PageUp`. The default
 /// history navigation (`Alt+←` / `Alt+→`) is also in the pass-through set, so what this function
 /// actually looks up now is only non-pass-through keys for which the user assigned an `Alt`
 /// combination.
@@ -1463,7 +1463,7 @@ fn intercept_alt_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool 
 /// Pass-through set keys are decided on the `Alt` tier by this function too, and are not handed to
 /// the per-vkey lane of [`intercept_alt_in_view`]. Mixing them would break the promise only on the
 /// `Alt` tier — even if only `Alt+PageUp` is assigned, the modifier fallback of [`command_for`]
-/// makes `Shift+Alt+PageUp` the same command, and a List-only assignment swallows even the tree
+/// makes `Shift+Alt+PageUp` the same command, and a List-only binding swallows even the tree
 /// side's `Alt+←`. The default history navigation (`Alt+←` / `Alt+→` are `Scope::Any`) can be
 /// looked up by exact match and is intact, but **a keystroke that goes through the fallback, such
 /// as `Shift+Alt+←`, stops working** (it is a chord that was never assigned, so not working in this
@@ -1671,7 +1671,7 @@ mod tests {
     /// One-key focus switch to the opposite pane (#1404). `F6` can be looked up regardless of scope
     /// and can be intercepted even while an input field has the focus
     /// (`focus_independent_command_for`). `Shift+F6` resolves to the same command through the
-    /// modifier fallback (because this key has no separate `Shift`-specific assignment).
+    /// modifier fallback (because this key has no separate `Shift`-specific binding).
     #[test]
     fn f6_focuses_the_other_pane_from_anywhere() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
@@ -2635,7 +2635,7 @@ mod tests {
         }
     }
 
-    /// The 10 `Ctrl`+letter keys of §4 (#2587) of the new assignment table of #2584 each look up
+    /// The 10 `Ctrl`+letter keys of §4 (#2587) of the new binding table of #2584 each look up
     /// the command given in the table in the list and in the tree, and are intercepted by the
     /// `Ctrl` lane.
     ///
@@ -2766,7 +2766,7 @@ mod tests {
         let invalid = IncrementalSearchKeys::from_config(&isearch_cfg(Some("Win"), Some("Nope")));
         assert_eq!(invalid, defaults);
 
-        // "none" is an explicit no assignment.
+        // "none" is an explicit no binding.
         let none_forward = IncrementalSearchKeys::from_config(&isearch_cfg(Some("none"), None));
         assert_eq!(none_forward.forward, None);
         assert_eq!(none_forward.backward, Some(ctrl_shift));
@@ -2783,7 +2783,7 @@ mod tests {
         );
         assert_eq!(conflict.backward, None);
 
-        // Both "none" -> neither has an assignment.
+        // Both "none" -> neither has a binding.
         let both_none = IncrementalSearchKeys::from_config(&isearch_cfg(Some("none"), Some("")));
         assert_eq!(both_none.forward, None);
         assert_eq!(both_none.backward, None);
@@ -3213,7 +3213,7 @@ mod tests {
     /// A command not listed in the palette (menu-only) can also be assigned a key (#1530).
     ///
     /// `in_palette` is "whether it appears as a candidate of the command palette", not whether it
-    /// can be assigned. If it were repurposed as a gatekeeper of assignment, a command that can be
+    /// can be assigned. If it were repurposed as a gatekeeper of bindings, a command that can be
     /// called only from the menu, like `apply-view-props`, could never be assigned again (the old
     /// `registry_only_commands_are_not_bindable` rejected `about` on the grounds that it was not
     /// listed in the catalog).
@@ -3293,7 +3293,7 @@ mod tests {
     /// tree). If the lane stops looking at the scope, a chord with no binding in the tree is
     /// intercepted and this fails (dispatch at the forwarding destination looks at the scope and
     /// finds nothing. A letter does nothing anyway, so no difference shows on screen, but for a
-    /// non-letter assignment it takes the tree side's control default).
+    /// non-letter binding it takes the tree side's control default).
     #[test]
     fn strict_list_binding_is_not_intercepted_in_tree() {
         let t = table_with_sections(&[("F", "toggle-hidden")], &[]);
@@ -3487,7 +3487,7 @@ mod tests {
         /// The other `Ctrl` and `Alt` tiers have circumstances that differ band by band, and
         /// enumerating "free" per chord would not help the reader, so they are taken out of the
         /// domain and explained in prose (the "`Ctrl` tier and `Alt` tier" section of
-        /// keyboard.md) — an assignment dedicated to `Ctrl` works in the lane of
+        /// keyboard.md) — a binding dedicated to `Ctrl` works in the lane of
         /// [`intercept_ctrl_in_view`],
         /// `Ctrl`+arrows work in the exact-match lane ([`intercept_exact_in_view`], #1575),
         /// `Alt`+letter takes the menu bar mnemonics, and so on.
@@ -3732,7 +3732,7 @@ mod tests {
         /// including them without excluding them lets a future side entry added there be caught as
         /// well.
         ///
-        /// **The form in which a `Shift`-tier assignment catches the plain press as collateral
+        /// **The form in which a `Shift`-tier binding catches the plain press as collateral
         /// (before #1494) also fails here.** If the `Shift` lane is mixed back into
         /// [`intercept_in_view`] with `Shift+F4` in the default table, the plain `F4` is
         /// intercepted while remaining listed in table 1.
@@ -3778,7 +3778,7 @@ mod tests {
 
         /// Of `Ctrl`+letter, the ones that can be assigned (`Free` or `Fallback`) are 10 (26 − 16
         /// default bindings), and their makeup matches `E G H I J N P Q R S`, which §4 of the new
-        /// assignment table of #2584 said "no default key is handed out" for.
+        /// binding table of #2584 said "no default key is handed out" for.
         ///
         /// The 16 default bindings are `Ctrl+K`/`M`/`D`/`B`/`O`/`U` that were set aside (#2585) and
         /// `Ctrl+A`/`C`/`F`/`L`/`T`/`V`/`W`/`X`/`Y`/`Z` handed out to high-frequency commands
@@ -3794,7 +3794,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 assignable, "EGHIJNPQRS",
-                "the free Ctrl+letter keys differ from the new assignment table of #2584"
+                "the free Ctrl+letter keys differ from the new binding table of #2584"
             );
             // Shift+letter is reserved for all 26 letters.
             assert!(

@@ -66,12 +66,12 @@
 //!   that chord stays at its default (the lookup is
 //!   [`command_for_name`](super::command_for_name); the separators `-` / `_` and letter case are
 //!   ignored, and the old names from before #1355 are also accepted)
-//! - An assignment to a reserved key ([`parse::is_reserved_with`], including the trigger modifiers
+//! - A binding to a reserved key ([`parse::is_reserved_with`], including the trigger modifiers
 //!   of the incremental search (#1380)) (it has no effect because the special tier consumes it
 //!   first)
 //! - A duplicate specification of the same chord in a different notation (the later specification
 //!   wins)
-//! - User-defined command assignments in a number that does not fit in the named band
+//! - User-defined command bindings in a number that does not fit in the named band
 //!   ([`menu::USER_ALIAS_CMD_CAPACITY`])
 //!
 //! An entry whose value is an empty string disables that chord (removes the default binding).
@@ -154,7 +154,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
     // Among the removed bindings, those that were set aside from the `Shift` tier in #2585 are put
     // back to their pre-move chord if that chord does not hit a reservation
     // ([`super::LEGACY_SHIFT_FALLBACKS`]). A user who keeps choosing `Ctrl` has the `Shift` tier
-    // free, so the assignments from before #2585 stay usable as they were. No warning is issued —
+    // free, so the bindings from before #2585 stay usable as they were. No warning is issued —
     // it is not a line the user wrote.
     let mut restored: Vec<Binding> = Vec::new();
     table.retain(|b| {
@@ -343,13 +343,13 @@ fn key_sequence_allowed(
 ) -> bool {
     if parse::is_reserved_with(chord, isearch_keys) {
         log::warn!(
-            "{label}: chord '{chord_str}' is a reserved key, so the assignment does not take effect. Ignoring it."
+            "{label}: chord '{chord_str}' is a reserved key, so the binding does not take effect. Ignoring it."
         );
         return false;
     }
     if then.is_some_and(|t| t.key == VK_ESCAPE.0) {
         log::warn!(
-            "{label}: the second-stroke Esc of chord '{chord_str}' is used for canceling, so the assignment does not take effect. Ignoring it."
+            "{label}: the second-stroke Esc of chord '{chord_str}' is used for canceling, so the binding does not take effect. Ignoring it."
         );
         return false;
     }
@@ -384,7 +384,7 @@ fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
             continue;
         }
         log::warn!(
-            "keybindings: '{}' is used as the first stroke of a two-stroke sequence, so removing the single-stroke assignment of the same key ({scope:?}).",
+            "keybindings: '{}' is used as the first stroke of a two-stroke sequence, so removing the single-stroke binding of the same key ({scope:?}).",
             parse::display_chord(prefix)
         );
         if scope == Scope::Any {
@@ -464,7 +464,7 @@ fn apply_section(
 ///
 /// An empty table if disabled (`mouse_gestures_enabled() == false`). `bindings` is layered over the
 /// default table ([`DEFAULT_GESTURE_BINDINGS`]). An entry whose value is only whitespace removes
-/// that gesture's assignment, and command name resolution uses [`resolve_target`], shared with
+/// that gesture's binding, and command name resolution uses [`resolve_target`], shared with
 /// `[keybindings]` (the same alias of a user-defined command gets the same slot).
 fn resolve_gestures(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(Gesture, usize)> {
     if !config.mouse_gestures_enabled() {
@@ -532,8 +532,8 @@ fn upsert_gesture(resolved: &mut Vec<(Gesture, usize)>, gesture: Gesture, comman
 /// Resolves "modifier key notation -> command name" with [`parse::parse_modifiers`] and command
 /// name resolution ([`resolve_target`], shared with `[keybindings]` / `[mouse_gestures]`). No
 /// modifier (`"none"` / an empty string; [`parse::parse_modifiers`] gives `Ok(None)`) means "no
-/// assignment", not "disable the assignment" — a double click on an item without a modifier keeps
-/// open / navigate as the default action, and this setting only **adds** per-modifier assignments
+/// binding", not "disable the binding" — a double click on an item without a modifier keeps
+/// open / navigate as the default action, and this setting only **adds** per-modifier bindings
 /// on top of it, so there is nothing to assign to. A command whose resolved scope is
 /// [`Scope::Tree`] is ignored (a double click is an entry point only for the list, so a command
 /// dedicated to the tree can never work).
@@ -553,7 +553,7 @@ fn resolve_double_clicks(config: &AppConfig, aliases: &mut Vec<String>) -> Vec<(
             Ok(Some(m)) => m,
             Ok(None) => {
                 log::warn!(
-                    "navigation.double_click: '{notation}' has no modifier, so the assignment cannot take effect. Ignoring it."
+                    "navigation.double_click: '{notation}' has no modifier, so the binding cannot take effect. Ignoring it."
                 );
                 continue;
             }
@@ -625,7 +625,7 @@ fn resolve_target(
     }
     if aliases.len() >= menu::USER_ALIAS_CMD_CAPACITY {
         log::warn!(
-            "keybindings / mouse_gestures / command_bar: assignments to user-defined commands exceeded the limit ({}). Ignoring '{name}'.",
+            "keybindings / mouse_gestures / command_bar: bindings to user-defined commands exceeded the limit ({}). Ignoring '{name}'.",
             menu::USER_ALIAS_CMD_CAPACITY
         );
         return None;
@@ -710,7 +710,7 @@ mod tests {
         );
     }
 
-    /// An assignment dedicated to `Shift` is intercepted and reaches dispatch (#1494).
+    /// A binding dedicated to `Shift` is intercepted and reaches dispatch (#1494).
     ///
     /// When it was found in #1381 the situation was the reverse: the intercept check picked up
     /// `Shift` bindings indiscriminately, so **the plain key was swallowed as collateral**
@@ -725,7 +725,7 @@ mod tests {
     fn binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F8;
-        // `Shift`+letter is reserved for the incremental search (#2585), so an assignment dedicated
+        // `Shift`+letter is reserved for the incremental search (#2585), so a binding dedicated
         // to `Shift` is checked on `F8`, which is not a letter. By default `F8` is a free key that
         // is on neither lane.
         assert!(!intercept_in_view_of(
@@ -757,7 +757,7 @@ mod tests {
     }
 
     /// A key that has a binding on the plain side is picked up by the no-modifier lane even when
-    /// the `Shift` tier has an assignment (#1494).
+    /// the `Shift` tier has a binding (#1494).
     ///
     /// If the no-modifier lane is changed into a form that "looks up only when `Shift` is not
     /// pressed", then with only `K` (New Folder) assigned, `Shift+K` passes through before the
@@ -785,9 +785,9 @@ mod tests {
         );
     }
 
-    /// An assignment dedicated to `Ctrl` is intercepted and reaches dispatch (#1574).
+    /// A binding dedicated to `Ctrl` is intercepted and reaches dispatch (#1574).
     ///
-    /// The intercept check used to exclude `Ctrl` bindings indiscriminately, so an assignment such
+    /// The intercept check used to exclude `Ctrl` bindings indiscriminately, so a binding such
     /// as `Ctrl+F6`, where **the key has no non-`Ctrl` binding**, was not intercepted and just
     /// passed through to the control's default (it does not hit `is_reserved` either, so no warning
     /// appears at startup).
@@ -889,7 +889,7 @@ mod tests {
                 "H does not resolve to show-hidden-files in {scope:?}"
             );
         }
-        // An assignment dedicated to Shift is settled by exact match (it does not fall to the plain
+        // A binding dedicated to Shift is settled by exact match (it does not fall to the plain
         // F5 = refresh). `Shift`+letter is reserved for the incremental search (#2585), so it is
         // checked with `Shift+F5`.
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn reserved_chord_is_rejected() {
-        // An assignment to a reserved key (S) is ignored, and S is not bound.
+        // A binding to a reserved key (S) is ignored, and S is not bound.
         let table = build_effective(&config_with(&[("S", "delete")]));
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_S), Scope::List),
@@ -935,7 +935,7 @@ mod tests {
         );
     }
 
-    /// An assignment to a key of the pass-through set (arrows / `PageUp` / `PageDown` / `F10`)
+    /// A binding to a key of the pass-through set (arrows / `PageUp` / `PageDown` / `F10`)
     /// enters the effective table and **is intercepted by the exact-match lane** (#1575).
     ///
     /// A bare `PageUp` used to be discarded as reserved, and the arrows and `F10` entered the table
@@ -1008,7 +1008,7 @@ mod tests {
     /// [`intercept_alt_in_view`], which works per vkey and is blind to scope. Left like that, the
     /// promise "exactly the chord that was written, only on the side that has the focus" **breaks
     /// only on the `Alt` tier** — even if only `Alt+PageUp` is assigned, the modifier fallback of
-    /// [`command_for_in`] makes `Shift+Alt+PageUp` the same command, and a List-only assignment
+    /// [`command_for_in`] makes `Shift+Alt+PageUp` the same command, and a List-only binding
     /// swallows the same key on the tree side too.
     ///
     /// The default history navigation (`Alt+←` / `Alt+→`) is `Scope::Any`, so it can be looked up
@@ -1076,7 +1076,7 @@ mod tests {
         );
     }
 
-    /// An assignment of `Shift+Q` is ignored by default because it falls into the reserved band of
+    /// A binding of `Shift+Q` is ignored by default because it falls into the reserved band of
     /// the incremental search trigger modifiers, and it enters the effective table if the trigger
     /// modifiers are changed (#2585).
     ///
@@ -1691,7 +1691,7 @@ mod tests {
         assert_eq!(effective.gestures.len(), 3);
     }
 
-    // ===== Per-modifier command assignment for double click (#1737) =====
+    // ===== Per-modifier command binding for double click (#1737) =====
 
     fn config_with_double_clicks(pairs: &[(&str, &str)]) -> AppConfig {
         AppConfig {

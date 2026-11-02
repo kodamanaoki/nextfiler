@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// assigned in the exact-match lane of [`intercept_pass_through_key`] — only when the user has
 /// explicitly assigned one binding for the modifiers being held and the focus, the pass-through
 /// stops and the key is sent to dispatch. So, precisely, this is the set of "**keys that yield
-/// unless there is an exact-match assignment**".
+/// unless there is an exact-match binding**".
 ///
 /// [`ListViewKeyHandler`]: super::handlers::list_view::ListViewKeyHandler
 pub fn is_navigation_key(vkey: u16) -> bool {
@@ -40,7 +40,7 @@ pub fn is_navigation_key(vkey: u16) -> bool {
 /// be a no-op because `handler.rs` has no processing for them, and the behavior would be
 /// asymmetric with the list.
 ///
-/// As with [`is_navigation_key`], if there is an exact-match assignment,
+/// As with [`is_navigation_key`], if there is an exact-match binding,
 /// [`intercept_pass_through_key`] turns it into an intercept (#1575).
 pub fn is_tree_navigation_key(vkey: u16) -> bool {
     vkey == VK_UP.0
@@ -55,7 +55,7 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
 ///
 /// The control default (cursor movement, range selection, expand/collapse, page movement,
 /// starting the menu bar) is the substance of the key, and this is the set of keys that yield it
-/// **only when there is an exact-match assignment**. It consists of the keys listed in
+/// **only when there is an exact-match binding**. It consists of the keys listed in
 /// [`is_navigation_key`] and `F10` (which Windows delivers as `WM_SYSKEYDOWN` as the key that
 /// starts the menu bar).
 ///
@@ -70,7 +70,7 @@ pub fn is_pass_through_key(vkey: u16) -> bool {
 }
 
 /// Whether a key of the [pass-through set](is_pass_through_key) should be intercepted because
-/// there is an assignment that **exactly matches** the modifiers being held and the `scope`
+/// there is a binding that **exactly matches** the modifiers being held and the `scope`
 /// (#1575).
 ///
 /// The only judgment looked up before the early return of the pass-through. Only a key that
@@ -82,7 +82,7 @@ pub fn is_pass_through_key(vkey: u16) -> bool {
 /// hand them to the per-vkey lane of [`binding::intercept_alt_in_view`]. If they were mixed, the
 /// promise "the chord exactly as written, and only the focused side" would be broken only at the
 /// `Alt` tier — if only `Alt+PageUp` is assigned, `Shift+Alt+PageUp` becomes the same command
-/// through the modifier fallback, and a List-only assignment swallows even `Alt+←` on the tree
+/// through the modifier fallback, and a List-only binding swallows even `Alt+←` on the tree
 /// side.
 ///
 /// [`binding::intercept_exact_in_view`]: super::binding::intercept_exact_in_view
@@ -132,8 +132,8 @@ pub fn intercept_pass_through_key(
 /// A `Shift` binding is looked up in [`binding::intercept_shift_in_view`] and a `Ctrl` binding in
 /// [`binding::intercept_ctrl_in_view`], which are separate lanes, and **only while that modifier
 /// is held** (#1574 / #1494). The point is to separate the lanes by the modifiers being held;
-/// if they were mixed, even a plain press (the control default, or a different assignment written
-/// on the plain-press side) would be taken. Conversely, without the lane itself, an assignment
+/// if they were mixed, even a plain press (the control default, or a different binding written
+/// on the plain-press side) would be taken. Conversely, without the lane itself, a binding
 /// dedicated to that modifier would not arrive unless the key has some other binding. An `Alt`
 /// binding arrives as `WM_SYSKEYDOWN`, so it is not looked up here but by
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) in
@@ -145,7 +145,7 @@ pub fn intercept_pass_through_key(
 ///
 /// **Keys of the pass-through set (arrows / `PageUp` / `PageDown`) do not come here.** The
 /// per-control handler looks up [`intercept_pass_through_key`] before this function, intercepts
-/// there if there is an exact-match assignment, and otherwise passes through and finishes
+/// there if there is an exact-match binding, and otherwise passes through and finishes
 /// (#1575).
 ///
 /// `scope` is the focused view (list / tree). Only a `strict_scope` binding
@@ -202,7 +202,7 @@ fn should_handle_in_list_view_with(
     //
     // **It is not looked up for `Ctrl`+letter** (#2585). `Ctrl`+letter does not fall back to the
     // plain letter (`binding::relaxations`), so even if it were intercepted here, nothing would
-    // happen at the forwarding destination and it would merely be swallowed. An assignment of
+    // happen at the forwarding destination and it would merely be swallowed. A binding of
     // `Ctrl`+letter is picked up by the `Ctrl` lane below.
     if !(ctrl_pressed && is_alpha) && super::binding::intercept_in_view(vkey, scope) {
         return true;
@@ -343,7 +343,7 @@ mod tests {
     /// In the default table, only the 4 tab-operation keys have a `Ctrl`-only binding, so they are
     /// taken as the representatives (on a real machine `GlobalKeyHandler` consumes these 4
     /// beforehand, so the behavior does not change even if this becomes true. The real point is
-    /// that a `Ctrl`-only assignment the user wrote in `[keybindings]` now arrives, and that is
+    /// that a `Ctrl`-only binding the user wrote in `[keybindings]` now arrives, and that is
     /// covered by
     /// `binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key` of `merge`).
     ///
@@ -724,7 +724,7 @@ mod tests {
             forward: None,
             backward: None,
         };
-        // With no assignment, Ctrl+J (an unbound letter) is not intercepted either.
+        // With no binding, Ctrl+J (an unbound letter) is not intercepted either.
         assert!(!should_handle_in_list_view_with(
             Chord {
                 key: KEY_J,

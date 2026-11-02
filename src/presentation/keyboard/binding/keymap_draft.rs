@@ -24,7 +24,7 @@
 //!   writes nothing to `config.toml` (so that a hand-written `[keybindings]` is not reformatted and
 //!   broken).
 //! - **On a change, hand-written entries that were not in effect do not survive**: entries that
-//!   merge ignored, such as an unknown command name or an assignment to a reserved key, are not in
+//!   merge ignored, such as an unknown command name or a binding to a reserved key, are not in
 //!   the draft, so they disappear on write-back.
 
 use super::merge::{self, Effective};
@@ -91,7 +91,7 @@ impl KeySeq {
     }
 }
 
-/// How the scope is chosen at assignment time.
+/// How the scope is chosen at binding time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeChoice {
     /// The flat section (the command's intrinsic scope, `strict_scope = false`). Redefines that key
@@ -112,7 +112,7 @@ pub struct DraftBinding {
     pub target: Target,
 }
 
-/// Why an assignment is not accepted.
+/// Why a binding is not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     /// The first stroke is a reserved key (including the trigger modifiers of the incremental
@@ -129,7 +129,7 @@ pub enum Rejection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AssignCheck {
     pub rejection: Option<Rejection>,
-    /// Existing bindings that the assignment removes or re-points (for the UI's "this will
+    /// Existing bindings that the new binding removes or re-points (for the UI's "this will
     /// replace" warning).
     pub displaced: Vec<DraftBinding>,
 }
@@ -188,7 +188,7 @@ impl KeymapDraft {
         }
     }
 
-    /// Checks whether the assignment is allowed and which existing bindings it replaces (the draft
+    /// Checks whether the binding is allowed and which existing bindings it replaces (the draft
     /// is not changed).
     pub fn check(&self, seq: KeySeq, choice: ScopeChoice, target: &Target) -> AssignCheck {
         if let Some(rejection) = self.reject(seq, choice, target) {
@@ -209,7 +209,7 @@ impl KeymapDraft {
         }
     }
 
-    /// Assigns. The new assignment wins; existing bindings of the same key and prefix collisions
+    /// Assigns. The new binding wins; existing bindings of the same key and prefix collisions
     /// are removed or re-pointed.
     pub fn assign(
         &mut self,
@@ -569,7 +569,7 @@ mod tests {
     use crate::presentation::keyboard::constants::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F2, VK_F5};
 
-    /// `J` has no default assignment (there is no constant for it in constants).
+    /// `J` has no default binding (there is no constant for it in constants).
     const KEY_J: u16 = b'J' as u16;
 
     fn one(chord: Chord) -> KeySeq {
@@ -835,7 +835,7 @@ mod tests {
 
         for (cname, config) in &configs {
             for (oname, op) in &ops {
-                // In a config with no default alias, a User assignment is not rejected but vanishes
+                // In a config with no default alias, a User binding is not rejected but vanishes
                 // on re-read, so it is skipped.
                 if oname.starts_with("user") && !cname.contains("user") {
                     continue;
@@ -856,7 +856,7 @@ mod tests {
         assert!(!KeymapDraft::from_config(&us_config()).is_dirty());
     }
 
-    /// An assignment makes it dirty, and returning to the same content (even in a different order)
+    /// A binding makes it dirty, and returning to the same content (even in a different order)
     /// makes it not dirty again.
     #[test]
     fn dirty_follows_content_not_order() {
@@ -894,7 +894,7 @@ mod tests {
         );
     }
 
-    /// Fails if an assignment does not replace the existing binding, or does not report the
+    /// Fails if a binding does not replace the existing binding, or does not report the
     /// replacement.
     #[test]
     fn assign_replaces_and_reports_displaced() {

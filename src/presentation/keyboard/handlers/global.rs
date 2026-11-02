@@ -59,7 +59,7 @@ impl KeyHandler for GlobalKeyHandler {
 
         // Of the binding table, the commands that "take effect even while text is being typed"
         // (the shortcut list of #906). The chord is not held fixed but looked up from the table,
-        // so it follows a re-assignment made in #41. They are taken here because, unless this
+        // so it follows a rebinding made in #41. They are taken here because, unless this
         // comes before the focus check, they are consumed by the dedicated handlers of the address
         // bar and of each Omnibar mode and never reach the binding table.
         let chord = binding::Chord {
@@ -71,7 +71,7 @@ impl KeyHandler for GlobalKeyHandler {
         // A keystroke from the list / tree is looked up by the scope of that view, and yields to
         // the prefix of a two-stroke sequence (#1351. Without that, the first stroke of
         // `Shift+F1 K` would become the help of F1 through the modifier fallback). While in an
-        // input field, it is looked up by the assignment of the pane to return to (the bindings
+        // input field, it is looked up by the binding of the pane to return to (the bindings
         // split by the context-specific sections).
         let command = match view_scope_of(state, message.hwnd) {
             Some(scope) => binding::focus_independent_command_in_view(chord, scope),

@@ -295,7 +295,7 @@ impl PreviewKeyHandler {
     /// **These two cannot be written in `[keybindings]`.** The only symbols that
     /// `parse::key_to_vk` accepts as a chord are the 4 kinds `\` `:` `^` `/`, so using them here
     /// never collides with the binding table **permanently**, and not a single place for the
-    /// user's assignments is lost. Plain-press letters are down to the last 4 (`F` / `H` / `J` /
+    /// user's bindings is lost. Plain-press letters are down to the last 4 (`F` / `H` / `J` /
     /// `W`), and judged by principle 1 of #1379 (no default key is handed out even if it is
     /// free), taking one from there for a preview-only operation is expensive.
     ///
