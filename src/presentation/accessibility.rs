@@ -1,23 +1,28 @@
-//! 支援技術（スクリーンリーダー）へコントロールの名前を出すための共通処理（#802）。
+//! Shared handling for giving controls a name for assistive technology (screen readers) (#802).
 //!
-//! NextFiler のバー類（コマンドバー・ドライブバー・タブバー・パンくず）とビュー本体は
-//! すべて自前描画の独自ウィンドウクラスで、生成時のウィンドウテキストが空だった。MSAA/UIA は
-//! 名前を持たないクライアント領域を「名前なしのウィンドウ」としか報告できないため、ナレーターは
-//! フォーカスがどこへ移ったかを言えなかった。
+//! The bars of NextFiler (command bar, drive bar, tab bar, breadcrumb) and the main view are all
+//! custom-drawn windows of their own window class, and their window text was empty at creation.
+//! MSAA/UIA can only report a client area without a name as an "unnamed window", so Narrator
+//! could not say where the focus had moved to.
 //!
-//! 名前の載せ方は 2 通りあり、**ウィンドウテキストを画面に描くかどうか**で使い分ける。
+//! There are two ways to attach a name, chosen by **whether the window text is drawn on the
+//! screen**.
 //!
-//! - [`set_accessible_name`]: 自前描画のコントロール向け。`SetWindowTextW` を呼ぶだけ。これらの
-//!   ウィンドウプロシージャはウィンドウテキストを一切描画しないので、見た目は変わらず名前だけが
-//!   載る。`DefWindowProcW` が返す標準クライアントオブジェクトがそのまま名前として返す。
-//! - [`annotate_accessible_name`]: **標準コントロール向け**。アドレスバーの `COMBOBOX` のように
-//!   ウィンドウテキストが可視の内容そのものである場合、`SetWindowTextW` は表示を壊す。動的
-//!   アノテーション（`IAccPropServices`）で、表示に触れず名前プロパティだけを上書きする。
+//! - [`set_accessible_name`]: for custom-drawn controls. It only calls `SetWindowTextW`. The window
+//!   procedures of these never draw the window text, so the appearance does not change and only the
+//!   name is attached. The standard client object that `DefWindowProcW` returns hands it back as
+//!   the name as it is.
+//! - [`annotate_accessible_name`]: **for standard controls**. When the window text is itself the
+//!   visible content, as with the `COMBOBOX` of the address bar, `SetWindowTextW` would break the
+//!   display. A dynamic annotation (`IAccPropServices`) overwrites only the name property without
+//!   touching the display.
 //!
-//! 通常のダイアログは対象外。`ControlBuilder` が STATIC ラベル → 入力欄の順に生成しており、
-//! 「直前の兄弟 STATIC を名前にする」という MSAA 既定の対応付けが既に成立している。
+//! Ordinary dialogs are out of scope. `ControlBuilder` creates a STATIC label followed by the
+//! input field, so the MSAA default mapping of "the preceding sibling STATIC is the name" already
+//! holds.
 //!
-//! 帯に**名前**を付けるのがここ、帯の中の**項目**を公開するのが [`bar`]（#1222）。
+//! This module attaches the **name** to a bar; [`bar`] exposes the **items** inside a bar
+//! (#1222).
 
 pub mod bar;
 
@@ -29,10 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-/// 自前描画のコントロールへアクセシブル名を載せる。
+/// Attaches an accessible name to a custom-drawn control.
 ///
-/// ウィンドウテキストを描画しないウィンドウクラス専用。描画するクラスに使うと表示が変わる
-/// （その場合は [`annotate_accessible_name`]）。
+/// For window classes that do not draw their window text only. Using it on a class that does
+/// draw it changes the display (use [`annotate_accessible_name`] in that case).
 pub fn set_accessible_name(hwnd: HWND, name: &str) {
     let text = HSTRING::from(name);
     unsafe {
@@ -40,11 +45,13 @@ pub fn set_accessible_name(hwnd: HWND, name: &str) {
     }
 }
 
-/// [`set_accessible_name`] で載せた名前を読み戻す。
+/// Reads back the name attached with [`set_accessible_name`].
 ///
-/// 自前のプロバイダー（MSAA / UIA）がコンテナ自身の名前を返すときに使う。名前の載せ方と読み方を
-/// 同じ場所に置くことで、載せ方を変えたときに読む側が取り残されないようにする。
-/// [`annotate_accessible_name`] で付けた名前はウィンドウテキストではないので、こちらでは読めない。
+/// Used when a custom provider (MSAA / UIA) returns the name of the container itself. Keeping the
+/// way the name is attached and the way it is read in the same place means the reading side is
+/// not left behind when the way of attaching changes.
+/// A name attached with [`annotate_accessible_name`] is not the window text, so it cannot be read
+/// here.
 pub fn accessible_name(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -57,14 +64,16 @@ pub fn accessible_name(hwnd: HWND) -> String {
     }
 }
 
-/// 標準コントロールのアクセシブル名を、表示テキストに触れずに上書きする。
+/// Overwrites the accessible name of a standard control without touching its display text.
 ///
-/// `IAccPropServices` の動的アノテーションは、指定した HWND のクライアントオブジェクトに対して
-/// 名前プロパティだけを差し替える。ウィンドウテキストが可視の内容（アドレスバーの現在パス等）で
-/// あるコントロールに、ラベル用の STATIC を増やさずに名前を与えるための唯一の手段。
+/// The dynamic annotation of `IAccPropServices` replaces only the name property of the client
+/// object of the given HWND. It is the only way to give a name to a control whose window text is
+/// the visible content (such as the current path of the address bar) without adding a STATIC for
+/// a label.
 ///
-/// COM 初期化済みの UI スレッドから呼ぶ前提。サービスの生成に失敗しても名前が付かないだけなので、
-/// 呼び出し側の処理は続行できるよう `bool` で成否だけ返す。
+/// It is meant to be called from a UI thread with COM initialized. Failing to create the service
+/// only leaves the name unattached, so it returns just the success or failure as a `bool` to let
+/// the caller go on with its processing.
 pub fn annotate_accessible_name(hwnd: HWND, name: &str) -> bool {
     let text = HSTRING::from(name);
     unsafe {
@@ -72,7 +81,7 @@ pub fn annotate_accessible_name(hwnd: HWND, name: &str) -> bool {
             match CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER) {
                 Ok(s) => s,
                 Err(e) => {
-                    log::warn!("IAccPropServices の生成に失敗しました: {e:?}");
+                    log::warn!("failed to create IAccPropServices: {e:?}");
                     return false;
                 }
             };
@@ -84,7 +93,7 @@ pub fn annotate_accessible_name(hwnd: HWND, name: &str) -> bool {
                 Name_Property_GUID,
                 PCWSTR(text.as_ptr()),
             )
-            .inspect_err(|e| log::warn!("アクセシブル名のアノテーションに失敗しました: {e:?}"))
+            .inspect_err(|e| log::warn!("failed to annotate the accessible name: {e:?}"))
             .is_ok()
     }
 }

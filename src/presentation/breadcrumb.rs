@@ -1,12 +1,12 @@
-//! パンくずセグメントの生成（#676）とシェブロンフライアウトの項目生成（#825）。
+//! Generation of breadcrumb segments (#676) and of the items of the chevron flyout (#825).
 //!
-//! `VirtualPath` を「クリックできる階層セグメントの列」へ落とす。祖先の並び自体は
-//! ツリービューと共有する [`ancestor_chain`] が決め、ここはそれに**表示ラベルを与える**
-//! 役割に徹する。
+//! Lowers a `VirtualPath` into "a sequence of clickable hierarchy segments". The ordering of the
+//! ancestors itself is decided by [`ancestor_chain`], which is shared with the tree view, and
+//! this module sticks to the role of **giving them display labels**.
 //!
-//! 層配置: ラベルのローカライズ（`section_display_name` → Fluent i18n）が要るため
-//! presentation 層に置く。domain の [`VirtualPath::address_bar_path`] は i18n を引けず
-//! セクション名が英語固定になるため、単独では使わない。
+//! Layer placement: label localization (`section_display_name` → Fluent i18n) is needed, so it
+//! is placed in the presentation layer. The domain's [`VirtualPath::address_bar_path`] cannot
+//! look up i18n and its section names are fixed in English, so it is not used on its own.
 
 use crate::application::navigator::ancestor_chain;
 use crate::application::tag_manager::TagManager;
@@ -18,43 +18,45 @@ use crate::infrastructure::tag_aggregate_filesystem::tag_display_name;
 use crate::presentation::utils::section_display_name;
 use std::path::Path;
 
-/// パンくずの 1 セグメント。
+/// One segment of the breadcrumb.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreadcrumbSegment {
-    /// 表示ラベル（ローカライズ済み）。
+    /// The display label (already localized).
     pub label: String,
-    /// クリック時の移動先。
+    /// The destination when clicked.
     pub target: VirtualPath,
 }
 
-/// セグメント 1 つの表示ラベルを決める。
+/// Decides the display label of one segment.
 ///
-/// 決定順は「セクション見出しの固定ローカライズ名 → 疑似ルートのフレンドリ名 →
-/// `file_name()` → `address_bar_path()`」。
+/// The order of decision is "the fixed localized name of a section header → the friendly name of
+/// a pseudo root → `file_name()` → `address_bar_path()`".
 ///
-/// `file_name()` を単独で使えない理由が 2 つある。ドライブ直下（`C:\`）は
-/// `PathBuf::file_name()` が `None` を返し、疑似ルート（`onedrive-root://` 等）は
-/// `"onedrive-root:"` のような内部表現が漏れる。どちらも `address_bar_path()` 側が
-/// フレンドリ名を持っている。
+/// There are 2 reasons `file_name()` cannot be used on its own. Directly under a drive (`C:\`),
+/// `PathBuf::file_name()` returns `None`, and for a pseudo root (`onedrive-root://`, etc.) an
+/// internal representation such as `"onedrive-root:"` leaks. In both cases `address_bar_path()`
+/// has the friendly name.
 ///
-/// 双方向制御文字は `<U+202E>` の綴りへ開く（#1987）。パンくずは末尾セグメントが今いる
-/// フォルダー名そのもので、`資料\u{202E}` のような名前は帯の中の並びまで反転させる。
-/// ローカライズ名や `address_bar_path()` を通る枝も同じ関数を通す——**どこを通って
-/// できたラベルでも画面に出る前に 1 回**、が抜けを作らない形。
+/// Bidirectional control characters are opened into the spelling `<U+202E>` (#1987). In the
+/// breadcrumb the last segment is the very name of the folder you are in, and a name such as
+/// `資料\u{202E}` would reverse even the arrangement inside the bar. The branches that go through
+/// a localized name or `address_bar_path()` go through the same function — **once before a label
+/// is shown on the screen, whatever route it was made through**, is the form that leaves no gap.
 pub fn segment_label(segment: &VirtualPath) -> String {
     display_safe(&raw_segment_label(segment)).into_owned()
 }
 
-/// [`segment_label`] の決定規則そのもの（無害化の前）。
+/// The decision rule of [`segment_label`] itself (before sanitization).
 fn raw_segment_label(segment: &VirtualPath) -> String {
-    // セクション見出し（pinned:// / drives:// / cloud://）とホームはレジストリの
-    // ローカライズ名を単一ソースとする（#664）。
+    // Section headers (pinned:// / drives:// / cloud://) and Home use the localized names of the
+    // registry as the single source (#664).
     if let Some(name) = section_display_name(segment) {
         return name;
     }
 
-    // ツリー末尾の「ネットワーク」ノード。`\\server` の親としてチェーンの先頭に現れる（#1489）。
-    // 解析名（`::{F02C…}`）がそのままラベルに出ないよう、ツリーと同じ名前を引く。
+    // The "Network" node at the end of the tree. It appears at the head of the chain as the
+    // parent of `\\server` (#1489). So that the parsing name (`::{F02C…}`) does not come out as
+    // the label as it is, the same name as the tree's is looked up.
     if matches!(segment, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
     {
         return crate::fl!("shell-network");
@@ -63,8 +65,8 @@ fn raw_segment_label(segment: &VirtualPath) -> String {
     if let VirtualPath::Physical(p) = segment
         && p.to_string_lossy().contains("://")
     {
-        // 疑似ルート（sharepoint-root:// / sharepoint-site://{url} / onedrive-root://）。
-        // address_bar_path がブランド名／サイト名へ整形する（display.rs）。
+        // Pseudo roots (sharepoint-root:// / sharepoint-site://{url} / onedrive-root://).
+        // address_bar_path formats them into a brand name / site name (display.rs).
         return segment.address_bar_path();
     }
 
@@ -74,63 +76,72 @@ fn raw_segment_label(segment: &VirtualPath) -> String {
         .unwrap_or_else(|| segment.address_bar_path())
 }
 
-/// タグ集約（`tag://{id}`, #1318）のセグメントに**タグ名**を載せ直す。
+/// Re-applies the **tag name** to the segment of a tag aggregate (`tag://{id}`, #1318).
 ///
-/// [`segment_label`] だけでは出せない唯一の例外。ラベルの決定順は最後が
-/// `address_bar_path()` で、タグの URL が持つのは安定 ID なので `tag://t1` がそのまま出る。
-/// 名前は定義表を引かないと分からず、[`segment_label`] は `VirtualPath` だけを見る純粋関数な
-/// ので、外から与える。
+/// The only exception that [`segment_label`] alone cannot produce. The label decision order ends
+/// at `address_bar_path()`, and what the tag's URL holds is a stable ID, so `tag://t1` would come
+/// out as it is. The name cannot be known without looking up the definition table, and
+/// [`segment_label`] is a pure function that looks only at the `VirtualPath`, so it is given from
+/// outside.
 ///
-/// 出すのは**素の名前**（`タグ > 作業中`）。タブ名の `タグ: 作業中` を持ち込むと
-/// 「タグ > タグ: 作業中」になる——親のセグメントが既に「タグ」で文脈を出しているので、
-/// 葉が自前で文脈を繰り返す必要は無い（ツリーのノードと同じ表記になる）。名前そのものは
-/// [`tag_display_name`] が単一ソース。
+/// What is shown is the **plain name** (`タグ > 作業中`). Bringing in the tab name `タグ: 作業中`
+/// would give `タグ > タグ: 作業中` — the parent segment already shows the context as "Tags", so
+/// the leaf need not repeat the context itself (it becomes the same notation as the node in the
+/// tree). The name itself has [`tag_display_name`] as the single source.
 pub fn apply_tag_labels(segments: &mut [BreadcrumbSegment], store: Option<&TagManager>) {
     for segment in segments {
         if let VirtualPath::TagQuery { id } = &segment.target {
-            // [`segment_label`] が済ませた無害化（#1987）を差し替えで戻さない。タグ名は
-            // 利用者が付けて設定ファイル経由で持ち込まれる文字列なので、ここだけ素で置くと
-            // 帯の中で唯一反転しうる枝になる（`breadcrumb_bar::accessible` が支援技術名に
-            // 載せる先も同じ `label`）。
+            // Do not undo, by replacing, the sanitization (#1987) that [`segment_label`] has
+            // already done. A tag name is a string that the user gave and that comes in via the
+            // settings file, so putting it in raw only here would make it the only branch that
+            // can reverse inside the bar (the `label` that `breadcrumb_bar::accessible` puts into
+            // the assistive technology name is the same one).
             segment.label =
                 display_safe(&tag_display_name(store, &TagId::new(id.clone()))).into_owned();
         }
     }
 }
 
-/// 現在地からアドレス欄に出すもの一式（[`address_bar_view`] の結果）。
+/// Everything to show in the address field from the current location (the result of
+/// [`address_bar_view`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddressBarView {
-    /// パンくずのセグメント列（通常時に見えている側）。
+    /// The sequence of breadcrumb segments (the side visible in normal times).
     pub segments: Vec<BreadcrumbSegment>,
-    /// COMBOBOX の文字（編集モードで見える側）。
+    /// The text of the COMBOBOX (the side visible in edit mode).
     pub text: String,
 }
 
-/// パンくずのセグメント列と COMBOBOX の文字を**同じ 1 か所で**決める（#2415）。
+/// Decides the sequence of breadcrumb segments and the text of the COMBOBOX **in the same one
+/// place** (#2415).
 ///
-/// 両者は別々に組まれていて、Shell の場所（`shell:Desktop` / ごみ箱 / PC）では COMBOBOX だけが
-/// `shell_name`（`ShellFileSystem::get_display_name`）を通り「デスクトップ」になる一方、
-/// 通常時に見えているパンくずは [`segment_label`] → `file_name()` の生の解析名
-/// `shell:Desktop` を出していた。入口（argv / IPC / Enter / 復元）はどれもこの呼び出しへ
-/// 合流するので、直すのはここ 1 か所になる。
+/// The two were built separately, and for a Shell location (`shell:Desktop` / the Recycle Bin /
+/// This PC) only the COMBOBOX went through `shell_name` (`ShellFileSystem::get_display_name`)
+/// and became `デスクトップ`, while the breadcrumb visible in normal times showed the raw parsing
+/// name `shell:Desktop` through [`segment_label`] → `file_name()`. Every entry point (argv / IPC
+/// / Enter / restore) merges into this call, so the fix is in this one place.
 ///
-/// - Shell のセグメントは `shell_name` が引けた名前を [`display_safe`] に通して載せる。
-///   引けない（空も含む）ときは [`segment_label`] のまま——空ラベルは作らない（#1073）。
-///   移動先は `target`（`VirtualPath`）が持つので、名前に置き換えても行き先は変わらない。
-/// - 現在地（葉）の表示名は 1 回だけ引いて、末尾セグメントと COMBOBOX で共有する。
-///   呼ぶ側（`refresh_address_drive_bar`）は COMBOBOX の編集中スキップより**前に**これを呼ぶ
-///   ——パンくずは編集中も追従させるので、葉の 1 回は編集中でも引く。祖先に Shell がある
-///   入れ子（コントロール パネルの下位など）は、Shell の祖先 1 つにつき 1 回ずつ追加で引く。
-///   祖先は `VirtualPath::parent()` が `\` で切った文字列なので、解析名として引けなければ
-///   `None` で従来のラベルへ落ちる。
-/// - COMBOBOX の文字の決定順は従来どおり「セクションのローカライズ名 → Shell の表示名 →
-///   `address_bar_path()`」。こちらは編集の初期値なので無害化しない。
-/// - タグ集約のセグメントは [`apply_tag_labels`] がタグ名へ載せ直す。
-/// - 実パスの既知フォルダー（`C:\Users\<u>\Downloads` 等）のセグメントは `known_folder_name`
-///   （`known_folder_names::localized_name`）が引けた名前を載せる（#2429）。タブ名（#2320）と同じ
-///   表なので、同じ場所がタブでは「ダウンロード」、パンくずでは `Downloads` と食い違わない。
-///   祖先も対象（`Downloads\sub` の「ダウンロード」）。COMBOBOX は編集できる実パスのまま。
+/// - A Shell segment takes the name that `shell_name` could look up, passes it through
+///   [`display_safe`], and puts it in. When it cannot be looked up (including empty), it stays as
+///   [`segment_label`] — an empty label is never made (#1073). The destination is held by
+///   `target` (the `VirtualPath`), so replacing it with a name does not change where it goes.
+/// - The display name of the current location (the leaf) is looked up only once, and shared by
+///   the last segment and the COMBOBOX. The caller (`refresh_address_drive_bar`) calls this
+///   **before** the skip while the COMBOBOX is being edited — the breadcrumb is made to follow
+///   even while editing, so the one lookup for the leaf is done even during editing. For a nesting
+///   with a Shell among the ancestors (such as below Control Panel), one additional lookup is
+///   done per Shell ancestor. An ancestor is a string cut at `\` by `VirtualPath::parent()`, so
+///   if it cannot be looked up as a parsing name it falls to the conventional label with `None`.
+/// - The decision order of the COMBOBOX text is as before: "the localized name of the section →
+///   the display name of the Shell → `address_bar_path()`". This is the initial value for editing,
+///   so it is not sanitized.
+/// - The segment of a tag aggregate is re-applied with the tag name by [`apply_tag_labels`].
+/// - A segment of a known folder of a real path (`C:\Users\<u>\Downloads`, etc.) takes the name
+///   that `known_folder_name` (`known_folder_names::localized_name`) could look up (#2429). It is
+///   the same table as the tab name (#2320), so the same place does not disagree as
+///   `ダウンロード` in the tab and `Downloads` in the breadcrumb. Ancestors are also targets
+///   (the `ダウンロード` of `Downloads\sub`). The COMBOBOX stays the real path that can be
+///   edited.
 pub fn address_bar_view(
     current: &VirtualPath,
     tags: Option<&TagManager>,
@@ -163,9 +174,10 @@ pub fn address_bar_view(
     AddressBarView { segments, text }
 }
 
-/// `current` のパンくずセグメント列を、**最上位の祖先が先頭・`current` 自身が末尾**で返す。
+/// Returns the sequence of breadcrumb segments of `current`, with **the topmost ancestor first
+/// and `current` itself last**.
 ///
-/// 戻り値は必ず 1 要素以上（最低でも `current` 自身）を含む。
+/// The return value always contains at least 1 element (at minimum `current` itself).
 pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
     ancestor_chain(current)
         .into_iter()
@@ -176,51 +188,57 @@ pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
         .collect()
 }
 
-/// フライアウトに並べる項目数の上限（#825）。
+/// The upper limit of the number of items lined up in the flyout (#825).
 ///
-/// `TrackPopupMenu` は数千項目でもスクロール矢印付きで開くが、生成（項目ごとの
-/// `AppendMenuW` + アイコンビットマップ）と描画の代償が線形に伸び、目で追える量も超える。
-/// 超過分は黙って落とさず、無効項目で残り件数を示す（[`FlyoutChildren::dropped`]）。
+/// `TrackPopupMenu` opens with scroll arrows even for thousands of items, but the cost of
+/// generation (`AppendMenuW` + an icon bitmap per item) and of drawing grows linearly, and the
+/// amount also exceeds what the eye can follow. The excess is not silently dropped; a disabled
+/// item shows the remaining count ([`FlyoutChildren::dropped`]).
 pub const FLYOUT_ITEM_LIMIT: usize = 100;
 
-/// フライアウトの 1 項目。
+/// One item of the flyout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlyoutEntry {
-    /// メニューに出す表示名。
+    /// The display name shown in the menu.
     pub label: String,
-    /// 選択時の移動先。
+    /// The destination when selected.
     pub target: VirtualPath,
 }
 
-/// [`flyout_children`] の結果。
+/// The result of [`flyout_children`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FlyoutChildren {
-    /// 並べる項目（上限まで）。
+    /// The items to line up (up to the limit).
     pub entries: Vec<FlyoutEntry>,
-    /// 上限で並べなかった件数。0 なら全件出している。
+    /// The count not lined up because of the limit. If 0, all of them are shown.
     pub dropped: usize,
 }
 
-/// 子フォルダーの列挙結果（`dirs`）を、`parent` 配下のフライアウト項目へ落とす。
+/// Lowers the enumeration result of child folders (`dirs`) into flyout items under `parent`.
 ///
-/// 子の `VirtualPath` は **`id_based_child` → `from_string` フォールバック**の順で組む
-/// （`tree_controller::handle_tree_expansion_complete` と同じ規約）。Google Drive / Box の
-/// 子 `FileItem` は `path` に file_id しか持たないため、`from_string` だけで組むと
-/// セグメントの表示名が落ちてパンくずが file_id を晒す。
+/// The `VirtualPath` of a child is built in the order **`id_based_child` → the `from_string`
+/// fallback** (the same convention as `tree_controller::handle_tree_expansion_complete`). The
+/// child `FileItem` of Google Drive / Box holds only a file_id in `path`, so building with
+/// `from_string` alone would lose the display name of the segment and the breadcrumb would
+/// expose the file_id.
 ///
-/// `.` / `..` は落とす。FS の列挙はこれらを**含んだまま**返し（一覧ペインは `..` で上へ戻る
-/// 導線に使う）、除外は受け取り側の責務になっている——ツリーの
-/// `handle_tree_expansion_complete` も同じ位置で落としている。ここを忘れると「サブフォルダーの
-/// 一覧」に親へ戻る項目が混ざる（実機で確認）。
+/// `.` / `..` are dropped. The enumeration of an FS returns them **included** (the list pane
+/// uses `..` as the route back up), and the exclusion is the receiving side's responsibility —
+/// the tree's `handle_tree_expansion_complete` also drops them at the same position. If this is
+/// forgotten, an item that goes back to the parent gets mixed into the "list of subfolders"
+/// (confirmed on a real machine).
 ///
-/// `dirs` の並びは呼び出し元（列挙ジョブ）が決めた順を保つ。ただし既知フォルダー名へ載せ替えた
-/// 項目だけは、その名前を並びの鍵にして入れ直す——列挙ジョブは実名（`Downloads`）で並べている
-/// ので、そのままだと見えている「ダウンロード」が D の位置に混ざり、目で探せない（#2429）。
-/// 載せ替えていない項目の鍵は列挙名のままなので、互いの順は変わらない。上限で切るのは並べた後。
+/// The order of `dirs` keeps the order that the caller (the enumeration job) decided. However,
+/// only the items relabeled to a known folder name are re-inserted with that name as the sort key
+/// — the enumeration job sorts by the real name (`Downloads`), so left as it is, the visible
+/// `ダウンロード` would be mixed in at the position of D and could not be found by eye (#2429).
+/// The keys of the items that were not relabeled stay the enumerated names, so their order
+/// relative to each other does not change. Cutting at the limit is done after lining up.
 ///
-/// 実パスの既知フォルダーは `known_folder_name` の名前を出す（#2429。選んだ先のパンくずと同じ
-/// 名前）。ただし列挙が付けた名前が実フォルダー名と同じときだけ——違うならピン留めの別名など
-/// 利用者が付けた名前なので、そちらを残す。
+/// A known folder of a real path shows the name of `known_folder_name` (#2429. The same name as
+/// the breadcrumb of the destination chosen). However, only when the name the enumeration gave is
+/// the same as the real folder name — if it differs, it is a name the user gave, such as a pinned
+/// alias, so that is kept.
 pub fn flyout_children(
     parent: &VirtualPath,
     dirs: &[FileItem],
@@ -231,7 +249,8 @@ pub fn flyout_children(
         .iter()
         .filter(|dir| dir.name != "." && dir.name != "..")
         .collect();
-    // 載せ替えていない項目（鍵＝列挙名）は列挙の順のまま並べ、載せ替えた項目は後で差し込む。
+    // Items that were not relabeled (key = the enumerated name) are lined up in the enumeration
+    // order, and relabeled items are inserted afterwards.
     let mut keyed: Vec<(String, FlyoutEntry)> = Vec::with_capacity(listed.len());
     let mut relabeled: Vec<(String, FlyoutEntry)> = Vec::new();
     for dir in &listed {
@@ -239,10 +258,11 @@ pub fn flyout_children(
         let target = parent
             .id_based_child(&raw, &dir.name)
             .unwrap_or_else(|| VirtualPath::from_string(&raw));
-        // 表示名の優先順は「既知フォルダー名（列挙名が実名のとき）→ 列挙が付けた名前 →
-        // セグメント規則」。列挙名を既知フォルダー名より下げないのは、ドライブの "C:\" や
-        // pinned の別名など、パスからは復元できない名前があるため。空のときだけセグメント
-        // 規則へ落とす。
+        // The priority order of display names is "the known folder name (when the enumerated name
+        // is the real name) → the name the enumeration gave → the segment rule". The enumerated
+        // name is not ranked below the known folder name because there are names that cannot be
+        // restored from the path, such as a drive's "C:\" or a pinned alias. Only when it is empty
+        // does it fall to the segment rule.
         let known = match &target {
             VirtualPath::Physical(path)
                 if target.file_name().as_deref() == Some(dir.name.as_str()) =>
@@ -259,13 +279,14 @@ pub fn flyout_children(
         let label = if dir.name.trim().is_empty() {
             segment_label(&target)
         } else {
-            // 列挙が付けた名前はここが唯一の表示口なので、ここで無害化する（#1987）。
+            // The name the enumeration gave has this as its only display outlet, so it is
+            // sanitized here (#1987).
             display_safe(&dir.name).into_owned()
         };
         keyed.push((dir.name.clone(), FlyoutEntry { label, target }));
     }
-    // 載せ替えた項目は、新しい名前を鍵に列挙ジョブと同じ比較（`jobs.rs` の
-    // `a.name.cmp(&b.name)`）の位置へ差し込む。
+    // A relabeled item is inserted, with its new name as the key, at the position given by the
+    // same comparison as the enumeration job (`a.name.cmp(&b.name)` in `jobs.rs`).
     for (name, entry) in relabeled {
         let at = keyed
             .iter()
@@ -279,7 +300,8 @@ pub fn flyout_children(
         .map(|(_, entry)| entry)
         .collect();
     FlyoutChildren {
-        // 落とした件数は「上限で並べなかった数」だけを数える（`.` / `..` は元から項目ではない）。
+        // The dropped count counts only "the number not lined up because of the limit" (`.` /
+        // `..` were never items to begin with).
         dropped: listed.len().saturating_sub(entries.len()),
         entries,
     }
@@ -289,14 +311,17 @@ pub fn flyout_children(
 mod tests {
     use super::*;
 
-    /// WSL は「WSL > Ubuntu > home」と出す（#658）。共有ルートは `Path::file_name()` が
-    /// `None` なので、フレンドリ名が無いと末尾が `\\wsl.localhost\Ubuntu` の生表示に落ちる。
+    /// WSL is shown as "WSL > Ubuntu > home" (#658). The share root has `None` for
+    /// `Path::file_name()`, so without the friendly name the tail would fall to the raw display
+    /// of `\\wsl.localhost\Ubuntu`.
     ///
-    /// 先頭のセクション名は**キー文字列で書かない**（#1663）。`i18n::LOADER` はプロセス全体で
-    /// 1 つなので、同じテストバイナリの中で `i18n::init` を呼ぶテストが先に走ると `fl!` は
-    /// 訳文（`WSL`）を返す。キーを期待値に直書きするとテスト順で稀に落ちるので、解決結果か
-    /// どうかは [`i18n::resolved_like`] で見る（期待値を産出の前後 2 回引くので、初期化の
-    /// 瞬間を跨いでも成立する）。末尾 2 つは i18n を通らないのでそのまま比べる。
+    /// The leading section name is **not written as a key string** (#1663). `i18n::LOADER` is
+    /// one for the whole process, so if a test that calls `i18n::init` runs first within the same
+    /// test binary, `fl!` returns the translated text (`WSL`). Writing the key directly as the
+    /// expectation would rarely fail depending on test order, so whether it is the resolved
+    /// result is checked with [`i18n::resolved_like`] (the expectation is looked up twice, before
+    /// and after the production, so it holds even across the moment of initialization). The last
+    /// 2 do not go through i18n, so they are compared as they are.
     #[test]
     fn wsl_segments_use_distribution_name() {
         let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home");
@@ -307,7 +332,7 @@ mod tests {
             assert_eq!(labels[1..], ["Ubuntu", "home"]);
             segments[0].label.clone()
         })
-        .expect("先頭は WSL セクションのローカライズ名");
+        .expect("the first is the localized name of the WSL section");
     }
 
     #[test]
@@ -319,28 +344,29 @@ mod tests {
         assert_eq!(segments.len(), 5);
         assert_eq!(segments.last().unwrap().label, "Documents");
         assert_eq!(segments.last().unwrap().target, path);
-        // 中間セグメントはフォルダー名のみ（フルパスではない）
+        // An intermediate segment is the folder name only (not the full path)
         assert_eq!(segments[2].label, "Users");
         assert_eq!(
             segments[2].target,
             VirtualPath::from_string(r"C:\Users"),
-            "中間セグメントのクリック先はその階層そのもの"
+            "the click target of an intermediate segment is that level itself"
         );
     }
 
     #[test]
     fn drive_root_falls_back_to_address_bar_path() {
-        // C:\ は file_name() が None を返すため、address_bar_path へフォールバックする
+        // C:\ returns None from file_name(), so it falls back to address_bar_path
         let segments = build_segments(&VirtualPath::from_string(r"C:\"));
         let drive = segments.last().unwrap();
         assert_eq!(drive.label, r"C:\");
         assert!(!drive.label.is_empty());
     }
 
-    /// #2107 / #1489: 一般の UNC 共有ルートのパンくずに「ドライブ」セクションは無い。先頭は
-    /// ネットワークノード、次がサーバー（`\\server`）で、共有ルートのラベルは `file_name()` が
-    /// `None` なので `address_bar_path()` の綴り `\\server\share` に落ちる（`C:\` と同じ経路）。
-    /// ネットワークノード自身のラベルはローカライズ名（`shell-network`）で、解析名を出さない。
+    /// #2107 / #1489: The breadcrumb of an ordinary UNC share root has no "Drives" section. The
+    /// first is the Network node, the next is the server (`\\server`), and the label of the share
+    /// root falls to the spelling `\\server\share` of `address_bar_path()` because `file_name()`
+    /// is `None` (the same route as `C:\`). The label of the Network node itself is the localized
+    /// name (`shell-network`), and the parsing name is not shown.
     #[test]
     fn unc_share_segments_end_with_the_share_root_with_its_full_spelling() {
         let path = VirtualPath::from_string(r"\\server\share\folder");
@@ -350,18 +376,18 @@ mod tests {
         assert_eq!(
             labels.len(),
             4,
-            "ネットワーク > サーバー > 共有 > folder: {labels:?}"
+            "Network > server > share > folder: {labels:?}"
         );
         assert!(
             !labels[0].starts_with("::{"),
-            "ネットワークノードのラベルが解析名のまま: {:?}",
+            "the label of the Network node is still the parsing name: {:?}",
             labels[0]
         );
         assert!(!labels[0].is_empty());
         assert_eq!(
             labels[1..],
             ["server", r"\\server\share", "folder"],
-            "「ドライブ」セクションは無い"
+            "there is no \"Drives\" section"
         );
         assert_eq!(
             segments[0].target,
@@ -371,21 +397,21 @@ mod tests {
         assert_eq!(
             segments[2].target,
             VirtualPath::from_string(r"\\server\share\"),
-            "共有のセグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
+            "the click target of the share segment is the share root itself (with a trailing \\, the Path::parent() form)"
         );
         assert_eq!(segments.last().unwrap().target, path);
     }
 
     #[test]
     fn section_root_label_uses_localized_registry_name() {
-        // セクション見出しは address_bar_path の英語固定値ではなくレジストリ名を使う
+        // A section header uses the registry name, not the English fixed value of address_bar_path
         let path = VirtualPath::from_string("drives://");
         let segments = build_segments(&path);
 
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0].label,
-            section_display_name(&path).expect("セクション名が引けること")
+            section_display_name(&path).expect("the section name can be looked up")
         );
     }
 
@@ -399,10 +425,13 @@ mod tests {
         let segments = build_segments(&child);
         let last = segments.last().unwrap();
 
-        assert_eq!(last.label, "作業フォルダー", "file_id ではなく表示名を出す");
+        assert_eq!(
+            last.label, "作業フォルダー",
+            "show the display name, not the file_id"
+        );
         assert!(
             !last.label.contains("abc123"),
-            "file_id が表示に漏れている: {}",
+            "the file_id leaks into the display: {}",
             last.label
         );
         assert_eq!(last.target, child);
@@ -420,7 +449,7 @@ mod tests {
 
     #[test]
     fn pseudo_cloud_roots_use_friendly_names() {
-        // onedrive-root:// が "onedrive-root:" のような内部表現で漏れないこと
+        // onedrive-root:// must not leak as an internal representation such as "onedrive-root:"
         let path = VirtualPath::from_string(
             crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH,
         );
@@ -432,7 +461,7 @@ mod tests {
         assert!(!last.label.contains("onedrive-root"));
     }
 
-    // ===== シェブロンフライアウトの項目生成（#825）=====
+    // ===== Generation of the chevron flyout items (#825) =====
 
     use crate::domain::file_system::FileType;
     use std::path::PathBuf;
@@ -448,7 +477,8 @@ mod tests {
         )
     }
 
-    /// 既知フォルダーの表が空の環境（英語環境と同じ）でのフライアウト。
+    /// The flyout in an environment where the table of known folders is empty (the same as an
+    /// English environment).
     fn flyout_children_no_known(
         parent: &VirtualPath,
         dirs: &[FileItem],
@@ -457,11 +487,13 @@ mod tests {
         flyout_children(parent, dirs, limit, |_| None)
     }
 
-    /// #1987: 帯のラベルとフライアウトの項目名で双方向制御文字を開く。
+    /// #1987: Bidirectional control characters are opened in the labels of the bar and the item
+    /// names of the flyout.
     ///
-    /// パンくずは 1 本の帯にセグメントが横並びになる面なので、1 つが反転すると隣の
-    /// セグメントまで巻き込んで並びが崩れる。移動先は `target`（`VirtualPath`）が持っていて
-    /// ラベルではないので、開いても行き先は変わらない——それも併せて見る。
+    /// The breadcrumb is a surface where the segments are lined up side by side in one bar, so if
+    /// one is reversed it drags the neighboring segments in and the arrangement breaks. The
+    /// destination is held by `target` (the `VirtualPath`), not by the label, so opening does not
+    /// change where it goes — that is checked as well.
     #[test]
     fn bidi_controls_are_opened_in_labels_but_not_in_targets() {
         let path = VirtualPath::from_string("C:\\Users\\資料\u{202E}");
@@ -471,7 +503,10 @@ mod tests {
         let dirs = [dir("資料\u{202E}", "C:\\Users\\資料\u{202E}")];
         let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
         assert_eq!(children.entries[0].label, "資料<U+202E>");
-        assert_eq!(children.entries[0].target, path, "移動先まで開いている");
+        assert_eq!(
+            children.entries[0].target, path,
+            "even the destination was opened"
+        );
     }
 
     #[test]
@@ -484,7 +519,7 @@ mod tests {
         let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
 
         assert_eq!(children.dropped, 0);
-        // 並びは列挙が決めた順のまま（ジョブが名前順に整えている）。
+        // The order stays as the enumeration decided (the job arranges it by name).
         assert_eq!(
             children
                 .entries
@@ -501,8 +536,9 @@ mod tests {
 
     #[test]
     fn flyout_children_of_google_drive_keep_display_names() {
-        // GD/Box の子 FileItem は path に file_id しか持たない。`from_string` だけで組むと
-        // 移動先セグメントの表示名が落ち、移動した先のパンくずが file_id を晒す。
+        // The child FileItem of GD/Box holds only a file_id in path. Building with `from_string`
+        // alone would lose the display name of the destination segment, and the breadcrumb of the
+        // place moved to would expose the file_id.
         let parent = VirtualPath::from_string("gdrive://root");
         let dirs = [dir("作業フォルダー", "gdrive://abc123")];
         let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
@@ -515,7 +551,7 @@ mod tests {
                 .id_based_child("gdrive://abc123", "作業フォルダー")
                 .expect("gdrive child")
         );
-        // 移動先から作り直したパンくずでも file_id が出ない。
+        // The file_id does not come out even in the breadcrumb rebuilt from the destination.
         let last = build_segments(&entry.target).last().unwrap().clone();
         assert_eq!(last.label, "作業フォルダー");
         assert!(!last.label.contains("abc123"));
@@ -538,8 +574,8 @@ mod tests {
 
     #[test]
     fn flyout_children_report_what_the_cap_dropped() {
-        // 上限で切った分を黙って落とすと「全部出ている」と誤読される。件数を返して
-        // 呼び出し側が無効項目で示す。
+        // If what was cut at the limit were silently dropped, it would be misread as "everything
+        // is shown". The count is returned and the caller shows it with a disabled item.
         let parent = VirtualPath::from_string(r"C:\many");
         let dirs: Vec<FileItem> = (0..10)
             .map(|i| dir(&format!("d{i}"), &format!(r"C:\many\d{i}")))
@@ -553,8 +589,9 @@ mod tests {
 
     #[test]
     fn flyout_children_drop_the_dot_entries() {
-        // FS の列挙は `..` を含んだまま返す（一覧ペインが上へ戻る導線に使う）。落とし忘れると
-        // 「サブフォルダーの一覧」に親へ戻る項目が混ざる（実機で確認した欠陥）。
+        // The enumeration of an FS returns `..` included (the list pane uses it as the route back
+        // up). If dropping it is forgotten, an item that goes back to the parent gets mixed into
+        // the "list of subfolders" (a defect confirmed on a real machine).
         let parent = VirtualPath::from_string(r"C:\Windows\System32");
         let dirs = [
             dir("..", r"C:\Windows"),
@@ -571,13 +608,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["drivers"]
         );
-        // 元から項目でないものを「上限で落とした件数」に数えない。
+        // What was never an item is not counted in "the count dropped by the limit".
         assert_eq!(children.dropped, 0);
     }
 
     #[test]
     fn the_cap_counts_only_real_children() {
-        // `..` が上限の枠を食ったり、残り件数の表示を狂わせたりしないこと。
+        // `..` must neither eat into the limit nor throw off the display of the remaining count.
         let parent = VirtualPath::from_string(r"C:\many");
         let mut dirs = vec![dir("..", r"C:\")];
         dirs.extend((0..5).map(|i| dir(&format!("d{i}"), &format!(r"C:\many\d{i}"))));
@@ -596,7 +633,7 @@ mod tests {
 
     #[test]
     fn flyout_children_of_an_empty_folder_are_empty_not_a_placeholder() {
-        // 「サブフォルダーがありません」は表示側の文言。ここは 0 件をそのまま返す。
+        // "No subfolders" is wording on the display side. Here 0 items is returned as it is.
         let children = flyout_children_no_known(
             &VirtualPath::from_string(r"C:\leaf"),
             &[],
@@ -608,7 +645,8 @@ mod tests {
 
     #[test]
     fn a_nameless_child_falls_back_to_the_segment_label() {
-        // 疑似 FS が名前を持たない項目を返しても、空ラベル（押せるのに見えない項目）は作らない。
+        // Even if a pseudo file system returns an item with no name, an empty label (an item that
+        // can be pressed but not seen) is not made.
         let parent = VirtualPath::from_string("drives://");
         let children = flyout_children_no_known(&parent, &[dir("  ", r"C:\")], FLYOUT_ITEM_LIMIT);
         assert_eq!(children.entries[0].label, r"C:\");
@@ -616,7 +654,7 @@ mod tests {
 
     #[test]
     fn every_segment_has_a_non_empty_label() {
-        // どのスキームでも空ラベル（クリックできない不可視セグメント）を作らない
+        // For no scheme is an empty label (an invisible segment that cannot be clicked) made
         let cases = [
             VirtualPath::from_string(r"C:\Users\test"),
             VirtualPath::from_string("drives://"),
@@ -630,20 +668,22 @@ mod tests {
             for segment in build_segments(&case) {
                 assert!(
                     !segment.label.trim().is_empty(),
-                    "空ラベルのセグメント: case={case:?}"
+                    "a segment with an empty label: case={case:?}"
                 );
             }
         }
     }
 
-    /// タグ集約（#1318）のパンくずは**タグ名**を出す。
+    /// The breadcrumb of a tag aggregate (#1318) shows the **tag name**.
     ///
-    /// [`segment_label`] だけでは `tag://t1` という生の URL になる（ラベルの決定順の最後が
-    /// `address_bar_path()` で、タグの URL が持つのは安定 ID だから）。タブが「タグ: 作業中」と
-    /// 出すのと食い違うので、[`apply_tag_labels`] が定義表から載せ直す。
+    /// [`segment_label`] alone gives the raw URL `tag://t1` (because the label decision order
+    /// ends at `address_bar_path()`, and what the tag's URL holds is a stable ID). It disagrees
+    /// with the tab showing `タグ: 作業中`, so [`apply_tag_labels`] re-applies it from the
+    /// definition table.
     ///
-    /// 出すのは**素の名前**で、タブ名の「タグ: 作業中」ではない（親が既に「タグ」なので
-    /// 葉が文脈を繰り返さない）。期待値は同じ解決経路（[`tag_display_name`]）から作る。
+    /// What is shown is the **plain name**, not the tab name `タグ: 作業中` (the parent is already
+    /// "Tags", so the leaf does not repeat the context). The expectation is built from the same
+    /// resolution route ([`tag_display_name`]).
     #[test]
     fn tag_segments_show_the_tag_name_instead_of_the_raw_url() {
         use crate::domain::tag::TagColor;
@@ -654,8 +694,9 @@ mod tests {
             id: tag.as_str().to_string(),
         });
 
-        // 載せ直す前は生の URL。ここが変わったらこのテストの前提ごと見直す。
-        let raw = segments.last().expect("末尾は自分自身").label.clone();
+        // Before re-applying, it is the raw URL. If this changes, review the premise of this
+        // test as a whole.
+        let raw = segments.last().expect("the last is itself").label.clone();
         assert_eq!(raw, format!("tag://{tag}"));
 
         apply_tag_labels(&mut segments, Some(&store));
@@ -663,16 +704,17 @@ mod tests {
             segments.last().unwrap().label,
             tag_display_name(Some(&store), &tag)
         );
-        // 見出し（`tag://`）は `Physical` の疑似ルートなので載せ直しの対象外。
-        assert_eq!(segments.len(), 2, "見出し + 集約: {segments:?}");
+        // The header (`tag://`) is a `Physical` pseudo root, so it is not a target of re-applying.
+        assert_eq!(segments.len(), 2, "header + aggregate: {segments:?}");
         assert!(matches!(segments[0].target, VirtualPath::Physical(_)));
     }
 
-    /// #1987: 載せ直したタグ名も無害化する。
+    /// #1987: The re-applied tag name is also sanitized.
     ///
-    /// [`apply_tag_labels`] は [`segment_label`] が済ませた結果を**差し替える**唯一の経路
-    /// なので、ここが素のままだと帯の中でこのセグメントだけ反転しうる（タグ名は利用者が
-    /// 付けて設定ファイル経由で持ち込まれる文字列）。
+    /// [`apply_tag_labels`] is the only route that **replaces** the result that
+    /// [`segment_label`] has already produced, so if this were left raw, only this segment could
+    /// reverse inside the bar (a tag name is a string that the user gave and that comes in via
+    /// the settings file).
     #[test]
     fn tag_segments_open_bidi_controls_too() {
         use crate::domain::tag::TagColor;
@@ -686,11 +728,15 @@ mod tests {
 
         let label = &segments.last().unwrap().label;
         assert!(label.contains("<U+202E>"), "{label}");
-        assert!(!label.contains('\u{202E}'), "制御文字が残っている: {label}");
+        assert!(
+            !label.contains('\u{202E}'),
+            "the control character remains: {label}"
+        );
     }
 
-    /// ストアが無い（タグ機能が配線されていない）構成でも、生の URL のままにはしない。
-    /// 定義を引けなければ ID へ落ちる（空文字にはしない, #487）。
+    /// Even in a configuration with no store (the tag feature is not wired), it is not left as the
+    /// raw URL. If the definition cannot be looked up, it falls to the ID (never to an empty
+    /// string, #487).
     #[test]
     fn tag_segments_fall_back_to_the_id_without_a_store() {
         let mut segments = build_segments(&VirtualPath::TagQuery {
@@ -703,9 +749,10 @@ mod tests {
         );
     }
 
-    // ===== アドレス欄一式（パンくず + COMBOBOX, #2415）=====
+    // ===== The whole address field (breadcrumb + COMBOBOX, #2415) =====
 
-    /// 解析名 → 表示名の表を `shell_name` に見立てる（`ShellFileSystem::get_display_name` の代役）。
+    /// Treats a table of parsing name → display name as `shell_name` (a stand-in for
+    /// `ShellFileSystem::get_display_name`).
     fn shell_names(
         table: &'static [(&'static str, &'static str)],
     ) -> impl Fn(&str) -> Option<String> {
@@ -717,14 +764,16 @@ mod tests {
         }
     }
 
-    /// `shell:Desktop` のパンくずは生の解析名でなく表示名を出し、COMBOBOX と一致する。
+    /// The breadcrumb of `shell:Desktop` shows the display name rather than the raw parsing name,
+    /// and matches the COMBOBOX.
     ///
-    /// 修正前はパンくずだけが [`segment_label`] の `file_name()`＝`shell:Desktop` を出し、
-    /// COMBOBOX（通常時は非表示）だけが「デスクトップ」だった。
+    /// Before the fix, only the breadcrumb showed the `file_name()` of [`segment_label`] =
+    /// `shell:Desktop`, and only the COMBOBOX (hidden in normal times) showed `デスクトップ`.
     #[test]
     fn shell_segments_show_the_resolved_display_name() {
         let path = VirtualPath::from_string("shell:Desktop");
-        // 前提: 載せ直す前のラベルは生の解析名。ここが変わったらこのテストの前提ごと見直す。
+        // Premise: the label before re-applying is the raw parsing name. If this changes, review
+        // the premise of this test as a whole.
         assert_eq!(segment_label(&path), "shell:Desktop");
 
         let view = address_bar_view(
@@ -737,13 +786,14 @@ mod tests {
         assert_eq!(view.segments[0].label, "デスクトップ");
         assert_eq!(
             view.segments[0].target, path,
-            "移動先は名前でなく元の場所のまま"
+            "the destination stays the original location, not the name"
         );
         assert_eq!(view.text, "デスクトップ");
     }
 
-    /// 入れ子の Shell（コントロール パネルの下位など）は祖先のセグメントも表示名になり、
-    /// 末尾のラベルと COMBOBOX が同じ名前を出す。片方だけ解決する退行で落ちる。
+    /// For a nested Shell (such as below Control Panel), the ancestor segments also become display
+    /// names, and the last label and the COMBOBOX show the same name. It fails on a regression
+    /// that resolves only one of them.
     #[test]
     fn breadcrumb_and_combo_agree_for_shell_locations() {
         const CP: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
@@ -768,8 +818,9 @@ mod tests {
         assert_eq!(view.segments.last().unwrap().label, view.text);
     }
 
-    /// 表示名が引けない（`None` / 空）ときは従来のラベルへ落ちる。空ラベルは `DrawTextW` を
-    /// 空スライスで呼ばせる（#1073）ので作らない。COMBOBOX も `address_bar_path()` へ落ちる。
+    /// When the display name cannot be looked up (`None` / empty), it falls to the conventional
+    /// label. An empty label would make `DrawTextW` be called with an empty slice (#1073), so it
+    /// is not made. The COMBOBOX also falls to `address_bar_path()`.
     #[test]
     fn unresolvable_shell_segment_falls_back_to_raw_label() {
         let path = VirtualPath::from_string("shell:Desktop");
@@ -780,8 +831,9 @@ mod tests {
         }
     }
 
-    /// 載せ直した表示名も無害化する（#1987）。[`segment_label`] が済ませた無害化を差し替えで
-    /// 戻さない。COMBOBOX は編集の初期値なので素のまま。
+    /// The re-applied display name is also sanitized (#1987). The sanitization that
+    /// [`segment_label`] has already done is not undone by replacing. The COMBOBOX is the initial
+    /// value for editing, so it stays raw.
     #[test]
     fn resolved_shell_name_is_display_safe() {
         let path = VirtualPath::from_string("shell:Desktop");
@@ -795,15 +847,16 @@ mod tests {
         assert_eq!(view.text, "机\u{202E}");
     }
 
-    /// Shell 以外は `shell_name` を引かず、既知フォルダーでなければ従来の [`build_segments`] +
-    /// [`apply_tag_labels`] と同じ結果になる（非回帰）。
+    /// Anything other than Shell does not look up `shell_name`, and unless it is a known folder
+    /// the result is the same as the conventional [`build_segments`] + [`apply_tag_labels`] (no
+    /// regression).
     #[test]
     fn non_shell_locations_are_unchanged() {
         let local = VirtualPath::from_string(r"C:\Users\test");
         let view = address_bar_view(
             &local,
             None,
-            |_| panic!("Shell 以外で表示名を引いた"),
+            |_| panic!("the display name was looked up for a non-Shell"),
             |_| None,
         );
         assert_eq!(view.segments, build_segments(&local));
@@ -818,38 +871,44 @@ mod tests {
         assert_eq!(view.segments, expected);
     }
 
-    // ===== 既知フォルダーのローカライズ名（#2429）=====
+    // ===== Localized names of known folders (#2429) =====
 
-    /// Shell の場所では既知フォルダーの表を引かない（Physical 以外は対象外）。
+    /// The table of known folders is not looked up for a Shell location (anything other than
+    /// Physical is not a target).
     fn no_known_folder_lookup(path: &Path) -> Option<String> {
         panic!(
-            "Physical 以外で既知フォルダーの名前を引いた: {}",
+            "the name of a known folder was looked up for a non-Physical: {}",
             path.display()
         )
     }
 
-    /// `known_folder_names::localized_name` の代役。`C:\Users\u\Downloads` だけが既知フォルダー。
+    /// A stand-in for `known_folder_names::localized_name`. Only `C:\Users\u\Downloads` is a
+    /// known folder.
     fn known_folders(name: &'static str) -> impl Fn(&Path) -> Option<String> {
         move |path| (path == Path::new(r"C:\Users\u\Downloads")).then(|| name.to_string())
     }
 
-    /// 既知フォルダーそのものの末尾セグメントはローカライズ名（タブ名と同じ）。COMBOBOX は
-    /// 編集できる実パスのまま、移動先も実パスのまま。
+    /// The last segment that is the known folder itself is the localized name (the same as the tab
+    /// name). The COMBOBOX stays the real path that can be edited, and the destination stays the
+    /// real path too.
     #[test]
     fn known_folder_segment_uses_localized_name() {
         let path = VirtualPath::from_string(r"C:\Users\u\Downloads");
         let view = address_bar_view(&path, None, |_| None, known_folders("ダウンロード"));
         let last = view.segments.last().unwrap();
         assert_eq!(last.label, "ダウンロード");
-        assert_eq!(last.target, path, "移動先は名前でなく実パスのまま");
+        assert_eq!(
+            last.target, path,
+            "the destination stays the real path, not the name"
+        );
         assert_eq!(view.text, path.address_bar_path());
         assert_eq!(view.text, r"C:\Users\u\Downloads");
-        // 既知フォルダーでない祖先は実フォルダー名のまま。
+        // An ancestor that is not a known folder stays the real folder name.
         assert_eq!(view.segments[view.segments.len() - 2].label, "u");
     }
 
-    /// 既知フォルダーの配下では、祖先のセグメントがローカライズ名になり葉は実名のまま。
-    /// 葉だけを差し替える実装で落ちる。
+    /// Under a known folder, the ancestor segment becomes the localized name and the leaf stays
+    /// the real name. It fails on an implementation that replaces only the leaf.
     #[test]
     fn known_folder_ancestor_segment_uses_localized_name() {
         let path = VirtualPath::from_string(r"C:\Users\u\Downloads\sub");
@@ -863,7 +922,8 @@ mod tests {
         assert_eq!(view.text, r"C:\Users\u\Downloads\sub");
     }
 
-    /// 載せた既知フォルダー名も無害化する（#1987）。空の名前では差し替えない（#1073）。
+    /// The applied known folder name is also sanitized (#1987). An empty name does not replace
+    /// (#1073).
     #[test]
     fn known_folder_label_is_display_safe_and_never_empty() {
         let path = VirtualPath::from_string(r"C:\Users\u\Downloads");
@@ -874,8 +934,9 @@ mod tests {
         assert_eq!(view.segments.last().unwrap().label, "Downloads");
     }
 
-    /// フライアウトの子も既知フォルダーはローカライズ名（選んだ先のパンくずと同じ名前）。
-    /// 既知フォルダーでない兄弟は列挙の名前のまま。
+    /// A known folder among the flyout's children also gets the localized name (the same name as
+    /// the breadcrumb of the destination chosen). A sibling that is not a known folder stays the
+    /// enumerated name.
     #[test]
     fn flyout_child_known_folder_uses_localized_name() {
         let parent = VirtualPath::from_string(r"C:\Users\u");
@@ -897,9 +958,10 @@ mod tests {
         );
     }
 
-    /// 載せ替えた項目は見えている名前の位置へ並び直す（列挙ジョブは実名で並べているので、
-    /// そのままだと「ダウンロード」が D の位置に混ざる）。載せ替えていない項目どうしの順は
-    /// 列挙のまま——並べ直していない入力（`b`, `a`）も崩さない。上限は並べた後で切る。
+    /// A relabeled item is re-sorted to the position of its visible name (the enumeration job
+    /// sorts by the real name, so left as it is `ダウンロード` would be mixed in at the position of
+    /// D). The order among items that were not relabeled stays as enumerated — an input that was
+    /// not sorted (`b`, `a`) is not disturbed either. The limit is applied after sorting.
     #[test]
     fn flyout_relabeled_child_moves_to_its_displayed_name_position() {
         let parent = VirtualPath::from_string(r"C:\Users\u");
@@ -924,7 +986,8 @@ mod tests {
         assert_eq!(capped.dropped, 2);
     }
 
-    /// フライアウトに載せた既知フォルダー名も無害化し（#1987）、空の名前では載せ替えない（#1073）。
+    /// The known folder name applied to the flyout is also sanitized (#1987), and an empty name
+    /// does not relabel (#1073).
     #[test]
     fn flyout_known_folder_label_is_display_safe_and_never_empty() {
         let parent = VirtualPath::from_string(r"C:\Users\u");
@@ -941,8 +1004,9 @@ mod tests {
         assert_eq!(children.entries[0].label, "Downloads");
     }
 
-    /// 列挙が実フォルダー名と違う名前を付けた子（ピン留めの別名など）は、利用者が付けた名前を
-    /// 残す。既知フォルダー名で上書きする実装で落ちる。
+    /// A child to which the enumeration gave a name different from the real folder name (such as a
+    /// pinned alias) keeps the name the user gave. It fails on an implementation that overwrites
+    /// it with the known folder name.
     #[test]
     fn flyout_child_keeps_custom_alias() {
         let parent = VirtualPath::from_string("pinned://");
