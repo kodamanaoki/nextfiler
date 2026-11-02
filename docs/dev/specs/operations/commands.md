@@ -7210,7 +7210,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   - Sign-in, sign-out and a change of credentials run the retreat of tabs only in the window where they
     were done (the other windows reflect it the next time they open that cloud; handled in a derived
     Issue).
-  - The job list is one per process and shows the jobs and the completed jobs of the window that first opened it ([Job Management §3.6](jobs.md#36-several-main-windows)).
+  - Each window has its own job list, which shows and cancels only that window's jobs and completed jobs ([Job Management §3.6](jobs.md#36-several-main-windows)).
 
 ---
 

@@ -38,20 +38,29 @@
 //! not increased to two; it is only the timer of [`REFRESH_INTERVAL_MS`]. The `WM_TIMER` the
 //! window receives is posted to the main window as [`AppMessage::RefreshJobList`], and the main
 //! window side builds the rows from `JobManager` and `pending_op_labels` and pushes them in with
-//! [`set_rows`] (the list does not peek into `WindowState` directly).
+//! [`set_rows_for`] (the list does not peek into `WindowState` directly).
 //!
-//! # There is one open window, and this module owns it
+//! # One list per main window, and this module owns them
 //!
-//! The `HWND` of the open window is owned solely by [`ACTIVE`], which is set in `WM_CREATE` and
-//! cleared in `WM_DESTROY`. It is not held in `WindowState` because **only the window itself knows
-//! its lifetime** — if a copy were placed on the `WindowState` side, a notification that tells it
-//! the window closed would be needed, and the moment that notification was missed there would be a
-//! closed window that is treated as open.
+//! Each main window has its own `JobManager` and history, and **`JobId` is numbered from 1 in each
+//! window**. A list therefore belongs to exactly one main window (its owner) for its whole life:
+//! its rows come only from that window, and [Cancel Job] is posted only to that window. When the
+//! list was one per process and kept the owner of whoever opened it first, `jobs` from a second
+//! window showed that window's rows for one refresh only, and a Cancel Job pressed in that moment
+//! named a `JobId` that the first window then canceled — an unrelated job of the same number
+//! (#2938). Re-owning one shared list was not adopted: a `RefreshJobList` already posted to the
+//! previous owner would still arrive and push that window's rows under the new owner.
+//!
+//! The open lists are owned solely by [`ACTIVE`] (owner → list), which a list registers in
+//! `WM_CREATE` and removes in `WM_DESTROY`. It is not held in `WindowState` because **only the
+//! window itself knows its lifetime** — if a copy were placed on the `WindowState` side, a
+//! notification that tells it the window closed would be needed, and the moment that notification
+//! was missed there would be a closed window that is treated as open.
 //!
 //! [`DialogHelper::run_modal_loop`]: crate::presentation::dialogs::dialog_helper::DialogHelper::run_modal_loop
 //! [`AppMessage::RefreshJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::RefreshJobList
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -67,7 +76,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetDlgItem, IsChild,
+    BS_DEFPUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GA_ROOT, GetAncestor, GetDlgItem,
     IsDialogMessageW, IsWindow, KillTimer, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_NOTIFY, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
@@ -105,7 +114,8 @@ const REFRESH_TIMER_ID: usize = 1;
 
 /// A private message for pushing in the rows the main window rebuilt.
 ///
-/// **It is sent only to this window (class `NextFilerJobListWindow`).** `LPARAM` is the raw pointer
+/// **It is sent only to this window (class `NextFilerJobListWindow`).** `WPARAM` is the main window
+/// that built the rows, and a list takes only its own owner's rows. `LPARAM` is the raw pointer
 /// of `Box::into_raw(Box<JobListSnapshot>)`, and the receiving side reclaims ownership exactly once
 /// (the same carrying convention as `WM_APP_DISPATCH`). The main window's `WM_APP_DISPATCH` is
 /// `WM_APP + 0`, but it reaches only the main window, so the values do not get mixed up even
@@ -247,28 +257,71 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
     ]
 }
 
-thread_local! {
-    /// The `HWND` of the open Job List (null if there is none).
-    ///
-    /// For the UI thread only. The window stores it in `WM_CREATE` and clears it in `WM_DESTROY` —
-    /// **only the window itself knows its lifetime**, so the owner is this one place.
-    static ACTIVE: Cell<isize> = const { Cell::new(0) };
+/// The open lists, as pairs of (owner main window, list window) in raw handle values.
+///
+/// At most one list per owner. Kept free of Win32 calls so the pairing can be tested.
+#[derive(Default)]
+struct OpenLists {
+    entries: Vec<(isize, isize)>,
 }
 
-/// The `HWND` of the open Job List, if there is one.
-pub fn active() -> Option<HWND> {
-    let raw = ACTIVE.with(|a| a.get());
-    if raw == 0 {
-        return None;
+impl OpenLists {
+    /// Registers `list` as the list of `owner`, replacing a stale entry of the same owner.
+    fn insert(&mut self, owner: isize, list: isize) {
+        self.entries.retain(|&(o, _)| o != owner);
+        self.entries.push((owner, list));
     }
+
+    fn remove_list(&mut self, list: isize) {
+        self.entries.retain(|&(_, l)| l != list);
+    }
+
+    /// The list of `owner`. **Never the list of another window** — that is what keeps the rows and
+    /// the cancel of one window away from the other (#2938).
+    fn find(&self, owner: isize) -> Option<isize> {
+        self.entries
+            .iter()
+            .find(|&&(o, _)| o == owner)
+            .map(|&(_, l)| l)
+    }
+
+    fn contains(&self, list: isize) -> bool {
+        self.entries.iter().any(|&(_, l)| l == list)
+    }
+}
+
+thread_local! {
+    /// The open Job Lists, one per main window at most.
+    ///
+    /// For the UI thread only. Each list registers itself in `WM_CREATE` and removes itself in
+    /// `WM_DESTROY` — **only the window itself knows its lifetime**, so the owner is this one
+    /// place.
+    static ACTIVE: RefCell<OpenLists> = RefCell::new(OpenLists::default());
+}
+
+/// The `HWND` of the Job List that `owner` (a main window) opened, if it is open.
+pub fn active_for(owner: HWND) -> Option<HWND> {
+    let raw = ACTIVE.with(|a| a.borrow().find(owner.0 as isize))?;
     let hwnd = HWND(raw as *mut _);
-    // SAFETY: `hwnd` is a window this module created. If it was destroyed it was set back to 0 in
+    // SAFETY: `hwnd` is a window this module created. If it was destroyed it was removed in
     // `WM_DESTROY`, but this is also checked with the OS to be safe.
     if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         Some(hwnd)
     } else {
         None
     }
+}
+
+/// Whether a list may take the rows that `sender` built. Only its own owner's rows are taken —
+/// the `JobId`s of another window would be canceled in the owner by [Cancel Job] (#2938).
+///
+/// **Defense in depth; no current route reaches the refusal.** [`set_rows_for`] finds the list by
+/// the same `owner` it sends, so the comparison is always true today. What actually keeps the rows
+/// apart is that every caller names its own window (pinned by
+/// `every_route_names_its_own_window`); this check makes a future route that bypasses the lookup
+/// drop the rows instead of showing another window's `JobId`s.
+fn accepts_rows_from(owner: HWND, sender: HWND) -> bool {
+    owner == sender
 }
 
 /// Pre-processing for the message loop (called from `MainWindow::run`).
@@ -283,32 +336,41 @@ pub fn active() -> Option<HWND> {
 /// as long as the list is open. If the return value is true, the caller skips `TranslateMessage` /
 /// `DispatchMessageW`.
 pub fn pretranslate(message: &MSG) -> bool {
-    let Some(window) = active() else {
-        return false;
-    };
-    let target = message.hwnd;
-    // SAFETY: Both are valid window handles.
-    let mine = target == window || unsafe { IsChild(window, target) }.as_bool();
-    if !mine {
+    if message.hwnd.is_invalid() {
         return false;
     }
-    // SAFETY: `window` is a window of our own whose liveness was checked.
-    unsafe { IsDialogMessageW(window, message) }.as_bool()
+    // A list is a top-level popup, so the root of the list and of its children is the list itself.
+    // SAFETY: `message.hwnd` is the destination of a retrieved message (it was checked not null).
+    let root = unsafe { GetAncestor(message.hwnd, GA_ROOT) };
+    if !ACTIVE.with(|a| a.borrow().contains(root.0 as isize)) {
+        return false;
+    }
+    // SAFETY: `root` is a registered window of our own (a destroyed one is removed in
+    // `WM_DESTROY`).
+    unsafe { IsDialogMessageW(root, message) }.as_bool()
 }
 
-/// Pushes the rebuilt rows into the list. Does nothing if it is not open.
+/// Pushes the rows that `owner` (a main window) rebuilt into **that window's** list. Does nothing
+/// if it is not open.
+///
+/// There is no way to name the list directly: the rows of one window can reach only the list that
+/// window owns (#2938).
 ///
 /// If the content is the same as last time, the receiving side does not touch the ListView at all,
 /// so the caller does not have to think about differences.
-pub fn set_rows(window: HWND, rows: JobListSnapshot) {
+pub fn set_rows_for(owner: HWND, rows: JobListSnapshot) {
+    let Some(window) = active_for(owner) else {
+        return;
+    };
     let boxed = Box::into_raw(Box::new(rows));
     // SAFETY: `window` is a window of our own. The receiving side reclaims the ownership of
-    // `boxed`.
+    // `boxed`. `WPARAM` carries the window that built the rows, which the receiving side checks
+    // against its owner.
     let consumed = unsafe {
         SendMessageW(
             window,
             WM_JOB_LIST_SET_ROWS,
-            Some(WPARAM(0)),
+            Some(WPARAM(owner.0 as usize)),
             Some(LPARAM(boxed as isize)),
         )
     }
@@ -331,7 +393,8 @@ struct DialogState {
     /// would discard the range the user had selected in the EDIT every time (`WM_NOTIFY` arrives
     /// for more than selection changes), so it is written only when it has changed.
     shown_detail: String,
-    /// Where to post `AppMessage` (the main window).
+    /// Where to post `AppMessage` (the main window). Fixed for the life of the list: the rows come
+    /// only from this window, so the `JobId` that Cancel Job posts is always one of its jobs.
     owner: HWND,
     h_font: HFONT,
     /// The font that is recreated when the DPI changes. At creation the caller's UI font
@@ -741,7 +804,10 @@ impl DialogHandler for DialogState {
         self.update_summary(window);
         self.update_completed_header(window);
         Self::update_button_states(window);
-        ACTIVE.with(|a| a.set(window.0 as isize));
+        ACTIVE.with(|a| {
+            a.borrow_mut()
+                .insert(self.owner.0 as isize, window.0 as isize)
+        });
         // SAFETY: Sets a timer on itself. It is always killed in `WM_DESTROY`.
         unsafe {
             let _ = SetTimer(Some(window), REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, None);
@@ -851,7 +917,7 @@ impl DialogHandler for DialogState {
                 let _ = DeleteObject(font.into());
             }
         }
-        ACTIVE.with(|a| a.set(0));
+        ACTIVE.with(|a| a.borrow_mut().remove_list(window.0 as isize));
         LRESULT(0)
     }
 
@@ -859,11 +925,16 @@ impl DialogHandler for DialogState {
         &mut self,
         window: HWND,
         message: u32,
-        _wparam: WPARAM,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match message {
             WM_JOB_LIST_SET_ROWS => {
+                // Rows built by another window are refused; returning 0 leaves the ownership of
+                // the pointer with the sender, which drops it.
+                if !accepts_rows_from(self.owner, HWND(wparam.0 as *mut _)) {
+                    return Some(LRESULT(0));
+                }
                 // SAFETY: By the carrying convention, `LPARAM` is
                 // `Box::into_raw(Box<JobListSnapshot>)`. Ownership is reclaimed here exactly once,
                 // and that it was consumed is returned as non-zero.
@@ -899,12 +970,12 @@ impl DialogHandler for DialogState {
 
 /// Opens the Job List (**modeless**).
 ///
-/// If it is already open, no new one is created; it is brought to the front and only the rows are
-/// updated — with two windows you could no longer tell in which one you canceled, and the owner of
-/// [`ACTIVE`] would be split too.
+/// Each main window gets its own list (the module comment). If `owner`'s list is already open, no
+/// new one is created; it is brought to the front and only the rows are updated. The list of
+/// another window is never reused — its rows and its Cancel Job belong to that window (#2938).
 pub fn open(owner: HWND, rows: JobListSnapshot, h_font: HFONT) {
-    if let Some(existing) = active() {
-        set_rows(existing, rows);
+    if let Some(existing) = active_for(owner) {
+        set_rows_for(owner, rows);
         // SAFETY: A window of our own whose liveness was checked.
         unsafe {
             let _ = SetForegroundWindow(existing);
@@ -1276,5 +1347,97 @@ mod tests {
             .expect("the job that was selected is still there but was not found");
         assert_eq!(after[restored].id, selected);
         assert_eq!(restored, 1, "the row number has shifted from 2 to 1");
+    }
+
+    /// Each main window finds only its own list (#2938). With one slot per process, the second
+    /// window found the first window's list and its Cancel Job went to the first window.
+    #[test]
+    fn each_window_finds_only_its_own_list() {
+        let (window_a, window_b) = (0x100, 0x200);
+        let (list_a, list_b) = (0x1100, 0x1200);
+        let mut lists = OpenLists::default();
+        lists.insert(window_a, list_a);
+        assert_eq!(
+            lists.find(window_b),
+            None,
+            "the second window must not see the first window's list"
+        );
+        lists.insert(window_b, list_b);
+        assert_eq!(lists.find(window_a), Some(list_a));
+        assert_eq!(lists.find(window_b), Some(list_b));
+        assert!(lists.contains(list_a) && lists.contains(list_b));
+    }
+
+    /// Closing one window's list leaves the other's registered, so its key handling and refresh
+    /// keep working.
+    #[test]
+    fn closing_one_list_leaves_the_others_open() {
+        let mut lists = OpenLists::default();
+        lists.insert(0x100, 0x1100);
+        lists.insert(0x200, 0x1200);
+        lists.remove_list(0x1100);
+        assert_eq!(lists.find(0x100), None);
+        assert!(!lists.contains(0x1100));
+        assert_eq!(lists.find(0x200), Some(0x1200));
+    }
+
+    /// A list refuses rows built by a window other than its owner — their `JobId`s would be
+    /// canceled in the owner (#2938).
+    #[test]
+    fn rows_from_another_window_are_refused() {
+        let owner = HWND(0x100 as *mut _);
+        let other = HWND(0x200 as *mut _);
+        assert!(accepts_rows_from(owner, owner));
+        assert!(!accepts_rows_from(owner, other));
+    }
+
+    /// **Every route names the main window whose state it reads** (#2938). The pairing in
+    /// `OpenLists` only helps if the list is registered under its owner, removed by its own handle,
+    /// and the opening and refreshing routes pass the `hwnd` of the window whose `WindowState` built
+    /// the rows. Before #2938 the refresh took no `hwnd` and pushed into the one list of the process.
+    #[test]
+    fn every_route_names_its_own_window() {
+        let whole = crate::source_of!("job_list_dialog.rs");
+        // Only the production part: the needles below are spelled out in this test too.
+        let dialog = whole
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split returns at least one part")
+            .to_owned();
+        let handler = crate::source_of!("../windows/main_window/app_messages.rs");
+        for (source, needle, what) in [
+            (
+                &dialog,
+                ".insert(self.owner.0 as isize, window.0 as isize)",
+                "a list registers under its owner",
+            ),
+            (
+                &dialog,
+                ".remove_list(window.0 as isize)",
+                "a list removes itself by its own handle",
+            ),
+            (
+                &dialog,
+                "post_app_message(self.owner, AppMessage::FileOpCancel { job_id })",
+                "Cancel Job goes to the owner",
+            ),
+            (
+                &handler,
+                "refresh_job_list(hwnd, state_ptr)",
+                "the refresh is delivered with the receiving window",
+            ),
+            (
+                &handler,
+                "job_list_dialog::set_rows_for(hwnd, rows)",
+                "the refresh pushes into the receiving window's list",
+            ),
+            (
+                &handler,
+                "job_list_dialog::open(hwnd, rows, ui_font)",
+                "the list opens for the window that built the rows",
+            ),
+        ] {
+            assert!(source.contains(needle), "{what}: `{needle}` is gone");
+        }
     }
 }

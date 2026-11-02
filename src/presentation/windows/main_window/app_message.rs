@@ -645,7 +645,8 @@ pub enum AppMessage {
     ///
     /// What posts it is **the list window itself** (`WM_TIMER`), closed within the UI thread.
     /// The `Queued -> Running` transition happens on a worker thread and is not notified to the
-    /// UI, so the list fetches it by itself at a fixed interval only while it is open.
+    /// UI, so the list fetches it by itself at a fixed interval only while it is open. It is posted
+    /// to the list's owner, and the rows go back only to that window's list (#2938).
     RefreshJobList,
 
     // --- One-off ---

@@ -1136,7 +1136,7 @@ pub unsafe fn handle(
                 open_job_list(hwnd, state_ptr);
             },
             AppMessage::RefreshJobList => unsafe {
-                refresh_job_list(state_ptr);
+                refresh_job_list(hwnd, state_ptr);
             },
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {
@@ -3114,21 +3114,22 @@ unsafe fn request_attention(
 /// Rebuilds the rows of the job list and pushes them in (the delivery destination of
 /// [`AppMessage::RefreshJobList`], #2019).
 ///
-/// If it is not open, nothing is done — a post that was left right after closing can still arrive.
+/// The rows go only to the list that **this window** owns (#2938). If it is not open, nothing is
+/// done — a post that was left right after closing can still arrive.
 ///
 /// [`AppMessage::RefreshJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::RefreshJobList
 ///
 /// # Safety
 ///
 /// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
-unsafe fn refresh_job_list(state_ptr: *mut WindowState) {
+unsafe fn refresh_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::job_list_dialog;
 
-    let Some(window) = job_list_dialog::active() else {
+    if job_list_dialog::active_for(hwnd).is_none() {
         return;
-    };
+    }
     let rows = unsafe { job_list_snapshot(state_ptr) };
-    job_list_dialog::set_rows(window, rows);
+    job_list_dialog::set_rows_for(hwnd, rows);
 }
 
 /// Opens the file type summary (the delivery destination of
