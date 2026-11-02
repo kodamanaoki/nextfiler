@@ -112,7 +112,7 @@ args = "$D $O"
 The built-in wins because, if the user side won, `copy` or `delete` could be silently replaced with
 an external tool, and mix-ups of destructive operations could not be diagnosed. The decision on
 whether to adopt an alias is made in one place, `command_registry::user_entries::resolve`, and the
-palette, the key assignment and the input check of the settings dialog all go through it (if they
+palette, the key binding and the input check of the settings dialog all go through it (if they
 decided separately, the discrepancy would show up as "it appears in the palette but does not run
 from the key"). The input check of the settings dialog is done by `validate_in_context` passing
 "the whole with the candidate inserted back at its original position" to `resolve` — if it
@@ -123,7 +123,7 @@ upper limit of the band, and so drift from the effective list.
 #### The Target Is Always Resolved by Alias
 
 **The index of an entry in the order of registration is only "the position in the current
-settings", not the identity of the entry.** Both the palette candidates and the key assignments
+settings", not the identity of the entry.** Both the palette candidates and the key bindings
 look `[[user_commands]]` up again from the **alias**, not from the index, at run time.
 
 | Entry point | What it carries at run time |
@@ -146,7 +146,7 @@ config could be swapped in between and a different entry at the same index could
 decision `run_action` also receives the entry itself as an argument and does not read the settings
 again).
 
-#### How Key Assignments Follow Reordering
+#### How Key Bindings Follow Reordering
 
 The effective binding table is kept as it is until `[keybindings]` is read again (it is rebuilt by
 `binding::reload_from_config` at startup and on OK in the settings dialog, #1409). If the order
@@ -1421,7 +1421,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - It appears in the command palette under the same condition as [Copy](#copy) / [Move](#move) (when
     there is a target). It also appears when the tree has focus, but a tree selection has no location,
     so the result is the same as a plain [Copy](#copy) / [Move](#move).
-  - It has no default key assignment. To use it, call it from the command palette or `[keybindings]`.
+  - It has no default key binding. To use it, call it from the command palette or `[keybindings]`.
     When assigned in `[keybindings]`, the assignment works only when the file list has focus.
 
 #### Copy Flattening Folders / Move Flattening Folders
@@ -1509,7 +1509,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     there is a target). **When the tree has focus, it descends under the selected folder** (a tree
     selection has no location, so there is no location to put at the head of the name, and the
     flattening starts from the folder's own name).
-  - It has no default key assignment. When assigned in `[keybindings]`, the assignment works only when
+  - It has no default key binding. When assigned in `[keybindings]`, the assignment works only when
     the file list has focus.
 
 #### Copy As / Move As
@@ -1534,7 +1534,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     [Redo](#redo), tag following (#1319) and retry from the completion list (#1904) are the same as
     a plain copy / move.
   - It is not put in the menu bar. It is called from `copy-as` / `move-as` (aliases `copy-rename` /
-    `move-rename`) in the command palette and from `[keybindings]`. There is no default key assignment.
+    `move-rename`) in the command palette and from `[keybindings]`. There is no default key binding.
 
 #### Copy Filtered / Move Filtered
 
@@ -1584,7 +1584,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     Presets)") is shown in the popup.
   - It is not put in the menu bar. It is called from `copy-filtered` / `move-filtered` (aliases
     `copy-with-filter` / `move-with-filter`) in the command palette and from `[keybindings]`. There is
-    no default key assignment.
+    no default key binding.
 
 #### Copy excluding patterns / Move excluding patterns
 
@@ -1628,7 +1628,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     confirmation).
   - It is not put in the menu bar. It is called from `copy-excluding` / `move-excluding` (aliases
     `copy-with-exclude` / `move-with-exclude`) in the command palette and from `[keybindings]`. There is
-    no default key assignment.
+    no default key binding.
 
 #### Lift Folder Contents
 
@@ -1687,7 +1687,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     the condition is not met, the item does not appear at all).
   - It is not put in the menu bar. It is called from `lift-contents` (aliases `lift` /
     `move-content-up` / `unnest`) in the command palette and from `[keybindings]`. There is no default
-    key assignment.
+    key binding.
 
 #### Duplicate
 
@@ -2065,7 +2065,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     fixed at the time of the examination (a file that disappeared in the meantime is notified as a
     deletion failure).
   - It is not put in the menu bar. It is called from `delete-filtered` (alias `delete-with-filter`) in
-    the command palette and from `[keybindings]`. There is no default key assignment.
+    the command palette and from `[keybindings]`. There is no default key binding.
 
 #### Restore
 
@@ -2197,7 +2197,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     [Batch Rename](#batch-rename) dialog.
   - After confirming, submitting the rename job and registering with [Undo](#undo) merge into the
     same processing as the dialog route.
-  - **The keys during editing are only the following 4**, and no other key assignment works at all
+  - **The keys during editing are only the following 4**, and no other key binding works at all
     (including the `F1` help; the reason is in [keyboard.md](../operations/keyboard.md)). Each is
     received directly by the overlaid `EDIT` and cannot be changed in `[keybindings]`.
     - `Enter`: Confirms. If the name is empty / the same as the original apart from leading and trailing
@@ -2240,7 +2240,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 
 - **Behavior**: Changes the names of the selected items all at once according to rules.
 - **Trigger**: *Edit > Batch Rename...* in the menu bar, the command palette, and a multiple selection
-  with [Rename](#rename) (`R` / `F2`). It has no default key assignment. When called from the menu /
+  with [Rename](#rename) (`R` / `F2`). It has no default key binding. When called from the menu /
   palette, the batch rename dialog opens even if only one item is selected.
 - **Details**:
   - In the upper part of the dialog the parameters of each stage are edited, and the list in the lower
@@ -2430,7 +2430,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - One row with the checkbox "Open the new folder after creating it" appears **always**. For details,
     see [Enter the Created Folder](#enter-the-created-folder).
   - It cannot be executed in a [read-only location](#read-only-locations). The menu item is grayed out,
-    and when it is called from a key assignment, it returns with a warning toast before the input
+    and when it is called from a key binding, it returns with a warning toast before the input
     dialog is shown. It likewise cannot be executed in a synthetic view that has no entity of its
     own, such as search results or a tag list (#2256).
 
@@ -2486,7 +2486,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Behavior**: Right after a folder is created by [New Folder](#new-folder), opens that
   folder. The flow of creating and starting work inside it right away becomes one step shorter.
 - **Entry point**: Only the checkbox "Open the new folder after creating it" in the dialog of
-  [New Folder](#new-folder). It has no dedicated command and no key assignment.
+  [New Folder](#new-folder). It has no dedicated command and no key binding.
 - **Details**:
   - The checkbox **always appears, regardless of whether there is a selection**. Whether you want to
     start working inside has nothing to do with what is selected at the moment (this is where it
@@ -2683,7 +2683,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     re-enumeration.
   - **Triggers**: the "Tools" menu bar, the right-click menu of the selected items (only for local
     items that are not in the Recycle Bin), and the command palette (`unblock`). It has no default key
-    assignment. There is no tree version of the command.
+    binding. There is no tree version of the command.
 
 #### Edit
 
@@ -3174,7 +3174,7 @@ differs in the following points.
 
 - **Behavior**: Splits the selected file into numbered files of the specified size (#868).
 - **Trigger**: "Tools > Split File..." in the menu bar, and the command palette (`split` / `divide`).
-  **It has no default key assignment** (it can be assigned as `split` in `[keybindings]`).
+  **It has no default key binding** (it can be assigned as `split` in `[keybindings]`).
 - **Details**:
   - A dialog is shown that has an input field for the base name of the parts and a **dropdown for the
     split size**. The destination is the currently open folder, and **the original file remains as it
@@ -3212,7 +3212,7 @@ differs in the following points.
 - **Behavior**: Restores the numbered parts made by [Split File](#split-file) into a single file
   (#868).
 - **Trigger**: "Tools > Join Files..." in the menu bar, and the command palette (`join` / `merge` /
-  `concat`). **It has no default key assignment** (it can be assigned as `join` in `[keybindings]`).
+  `concat`). **It has no default key binding** (it can be assigned as `join` in `[keybindings]`).
 - **Details**:
   - An input dialog for the output file name is shown. The initial value is the name obtained by
     stripping `.NNN` from the selected part, and the destination is the currently open folder.
@@ -3322,7 +3322,7 @@ differs in the following points.
 - **Behavior**: Opens the same place as [Open terminal here](#open-terminal-here) in a terminal
   elevated **as administrator** (#1360).
 - **Trigger**: "Tools > Open Terminal Here as Administrator" in the menu bar and the command palette. It
-  has no default key assignment.
+  has no default key binding.
 - **Details**:
   - How the target is decided, the order of candidates and following the "Default terminal application"
     are **the same** as the normal version (the implementation also shares the candidate table and the
@@ -3407,7 +3407,7 @@ differs in the following points.
 
 - **Behavior**: Opens the current folder of the active pane in Windows' File Explorer (#1360).
 - **Trigger**: "Tools > Open in File Explorer" in the menu bar, the right-click menu on the margin of
-  the list, and the command palette. It has no default key assignment.
+  the list, and the command palette. It has no default key binding.
 - **Details**:
   - The target is not the selected items but **the current folder** (the same as the terminal).
   - It merely starts `explorer.exe <folder>` and does not elevate.
@@ -3769,7 +3769,7 @@ differs in the following points.
   selected files and shows them in a list, and judges a match by pasting the hash published by the
   distributor.
 - **Trigger**: "Tools > Verify Files..." in the menu bar and the command palette. It has no default key
-  assignment.
+  binding.
 - **Details**:
   - The target is the selected **files**. Folders and `..` are dropped (letting a folder through would
     become a different feature, a recursive hash of what is under it). If no file is selected, a toast
@@ -3840,7 +3840,7 @@ differs in the following points.
   checksum file (`.sha256` / `.sha1` / `.md5` / `.sfv`) (#1391). It is intended for creating the
   checksums to accompany a distributable.
 - **Trigger**: "Tools > Create Checksum File..." in the menu bar and the command palette
-  (`create-checksum`, aliases `sfv` `crc-create`). It has no default key assignment.
+  (`create-checksum`, aliases `sfv` `crc-create`). It has no default key binding.
 - **Details**:
   - The target is the selected **files**, and folders and `..` are dropped (the same as
     [Verify Files](#verify-files)). If there is no file, a toast reports it and the dialog is not shown.
@@ -3922,7 +3922,7 @@ differs in the following points.
   with no extension such as `SHA256SUMS`), computes the hashes of all the files written in it, and checks
   them together (#1391).
 - **Trigger**: "Tools > Verify with Checksum File..." in the menu bar and the command palette
-  (`verify-checksum`, aliases `sfv-check` `crc-check`). It has no default key assignment. The behavior when
+  (`verify-checksum`, aliases `sfv-check` `crc-check`). It has no default key binding. The behavior when
   a checksum file is opened with Enter (opening it with the associated application) is not changed.
 - **Details**:
   - Multiple checksum files can be selected (for the purpose of verifying the `*.sha256` files made per
@@ -3992,7 +3992,7 @@ differs in the following points.
   into another form (#1369). It is intended for uses such as unifying Shift_JIS files into UTF-8 and
   unifying sources in which LF and CRLF are mixed.
 - **Trigger**: "Tools > Convert Text Encoding / Line Endings..." in the menu bar and the command palette
-  (`convert-text`, aliases `chgtxt` `encoding`). It has no default key assignment.
+  (`convert-text`, aliases `chgtxt` `encoding`). It has no default key binding.
 - **Target**: The selected files (folders are not targets). **Only a real folder (a writable place)**; in a
   place that cannot be rewritten, such as the cloud, an archive or search results, it is refused with the
   toast "Cannot convert in this folder". It is also refused with a toast when there is no file.
@@ -4035,7 +4035,7 @@ differs in the following points.
 - **Trigger**: "Tools > Rotate Image File Left / Rotate Image File Right" in the menu bar, the context
   menu of an item (shown only when rotatable images are selected and the current folder is local), and the
   command palette (`rotate-image-left` / `rotate-image-right`, aliases `rotate-file-left` /
-  `rotate-file-right`). It has no default key assignment.
+  `rotate-file-right`). It has no default key binding.
 - **Target**: Of the selected files, JPEG (`.jpg` `.jpeg` `.jpe` `.jfif`), PNG and BMP. **Only a real
   local folder (SMB included)**; in the cloud, an archive or search results it is refused with a toast. A
   selection that contains a link to a file (a symbolic link, etc.) is refused as a whole (because writing
@@ -4076,7 +4076,7 @@ differs in the following points.
   moves them (#1368). It is intended for putting away files that contain a client name or a work title
   into the folder of the same name.
 - **Trigger**: "Tools > Sort into Similar Folders..." in the menu bar and the command palette
-  (`sort-similar`, aliases `similarcopy` `auto-sort`). It has no default key assignment.
+  (`sort-similar`, aliases `similarcopy` `auto-sort`). It has no default key binding.
 - **Target**: The selected items on the list side (files and folders). With a synthesized view such as
   search results, and with the focus on the tree side, it is refused with a toast. When the source cannot
   be written to, Move cannot be chosen.
@@ -4096,7 +4096,7 @@ differs in the following points.
 - **Behavior**: Passes 2 files (or 2 folders) to a registered external diff tool (WinMerge, etc.) in the
   order left, right. The comparison itself is done by the external tool.
 - **Trigger**: "Tools > Compare with Diff Tool" in the menu bar and the command palette
-  (`compare-files`, alias `external-diff`). It has no default key assignment (the policy of #1379; assign
+  (`compare-files`, alias `external-diff`). It has no default key binding (the policy of #1379; assign
   one freely in `[keybindings]`). `diff` is used by `compare-mark`, `merge` by join (`join`), and
   `winmerge` as an example of a user's user command, so they are not made aliases.
 - **Details**:
@@ -4168,7 +4168,7 @@ local side is passed as it is.
   recursively, and for a file, the size the list holds is added as it is (it answers "how many bytes do
   the selected things come to together").
 - **Trigger**: "Tools > Calculate Folder Size" in the menu bar and the command palette. It has no default
-  key assignment.
+  key binding.
 - **Details**:
   - The result appears in 2 places. The **status bar** shows the total of all targets, and the **Size
     column** shows the value of each target. The value in the column is tied to the row, so it remains
@@ -4238,7 +4238,7 @@ local side is passed as it is.
   side in the status bar in the form "Folder size <logical> (<occupied> on disk)" (#1481). It corresponds
   to the distinction between `I` (the occupied total) and `Shift+I` (the plain total) of AFxW.
 - **Trigger**: "Tools > Calculate Usage on Disk" in the menu bar and the command palette. It has no
-  default key assignment.
+  default key binding.
 - **Details**:
   - **It is a separate command because it is heavy.** For the occupied size, a handle is opened for each
     file with attributes only and `GetFileInformationByHandleEx(FileStandardInfo).AllocationSize` is read
@@ -4271,7 +4271,7 @@ local side is passed as it is.
 - **Behavior**: Counts the current list (the selected items, if there is a selection) **by extension**,
   and shows the count, the total size and the proportion of the size in a read-only dialog.
 - **Trigger**: "Tools > File Type Summary..." in the menu bar and the command palette. It has no default
-  key assignment.
+  key binding.
 - **Details**:
   - **It only folds the already-enumerated items and does no I/O at all.** The amount scanned is the
     number of displayed items, so it finishes synchronously on the UI thread and needs neither a job nor
@@ -4324,7 +4324,7 @@ local side is passed as it is.
   file. It is intended for taking a list out to Excel and the like, as in inventory, auditing and delivery
   lists (#1366).
 - **Trigger**: "Tools > Export File List..." in the menu bar and the command palette (`export-list`). It
-  has no default key assignment.
+  has no default key binding.
 - **Details**:
   - **The target is the check set, or all displayed rows if there is none** (the visible rows after the
     filter is applied, in display order). The highlight (the cursor row) is not counted — for the same
@@ -4381,7 +4381,7 @@ local side is passed as it is.
 - **Behavior**: Recursively scans underneath the specified folders and lists the files whose **contents
   are identical** as groups. A file chosen from the result can be handed to the normal delete.
 - **Trigger**: "Tools > Find Duplicate Files..." in the menu bar and the command palette. It has no
-  default key assignment.
+  default key binding.
 - **Details**:
   - Before the scan, an **options dialog** is shown, asking how to search and how to narrow down (#1466).
     If canceled, nothing is scanned. The chosen way of searching and narrowing becomes the initial value
@@ -4531,7 +4531,7 @@ local side is passed as it is.
     Bin](#delete-permanently) and [Empty Recycle Bin](#empty-recycle-bin) are treated the same way, but there
     **nothing is added only when the shell confirmation was canceled** (because no entity was lost).
   - **Undo only an operation in the middle** (`undo-history`, #1463): The Edit menu "Undo History…" (the
-    command palette's `undo-history`; it has no default key assignment) lines up the history from newest
+    command palette's `undo-history`; it has no default key binding) lines up the history from newest
     with "Time / Operation / Target / Location / Status", and undoes only the chosen operation while
     leaving the newer operations (multiple selection is possible). For the handling of a level that
     depends on other operations and the flow of execution, see ["The Undo history and arbitrary selection
@@ -4604,7 +4604,7 @@ local side is passed as it is.
   template (or an empty file). The command name is `bulk-create` (aliases `new-files` / `bulk-new` /
   `filenewex`).
 - **Trigger**: "File > Create Multiple Files..." in the menu bar, the end of the "New" submenu of the
-  right-click on the list, and the command palette. It has no default key assignment.
+  right-click on the list, and the command palette. It has no default key binding.
 - **Details**:
   - The dialog inputs are the type, prefix, suffix, start value, digits, count and extension.
     - The head of the type is "Empty file", followed by the same ShellNew templates as [New from
@@ -4638,7 +4638,7 @@ local side is passed as it is.
 - **Behavior**: Creates a Windows shortcut (`.lnk`) pointing to the selected item in the current
   directory.
 - **Trigger**: The "File" menu of the menu bar, the context menu of the list, and the command palette
-  (`create-shortcut` / `link`, etc.). It has no default key assignment.
+  (`create-shortcut` / `link`, etc.). It has no default key binding.
 - **Details**:
   - The name created is "`<original name> - Shortcut.lnk`", the same as Explorer, and the original
     extension remains as a part of the name.
@@ -4702,7 +4702,7 @@ local side is passed as it is.
   - The paste destination is always the current of the active pane. A cloud is also fine if it is
     writable, and it cannot be executed in a [read-only location](#read-only-locations) or in a search
     result location that has no entity (the menu item is grayed out, and when called from a key
-    assignment, a warning toast is returned).
+    binding, a warning toast is returned).
   - It divides into 4 routes according to the contents of the clipboard. Cloud / archive data that this
     app put on is transferred directly without going through delayed rendering, `CF_HDROP` is transferred
     with the local path as the source, and a virtual file of another application (an Outlook attachment,
@@ -4751,7 +4751,7 @@ local side is passed as it is.
   list. That folder does not need to be opened.
 - **Trigger**: "Edit > Paste into Selected Folder" in the menu bar, the context menu of the file list (the
   item appears only when the target is a single folder), and the command palette. **It has no default key
-  assignment** (it can be assigned as `paste-into-folder` in `[keybindings]`).
+  binding** (it can be assigned as `paste-into-folder` in `[keybindings]`).
 - **Details**:
   - The difference from [Paste from Clipboard](#paste-from-clipboard) is **the destination only**.
     How copy / move is decided (`CFSTR_PREFERREDDROPEFFECT`), the dispatch to the 3 routes, the overwrite
@@ -4767,7 +4767,7 @@ local side is passed as it is.
     target. With a multiple selection or a file selection, the menu does not even show the item.
   - **It cannot be executed when the tree has focus.** The user's target at that time is a node of the
     tree, and executing it with the selection of the list would paste into a different place. When called
-    from a key assignment, a warning toast is returned.
+    from a key binding, a warning toast is returned.
   - The file system of the destination is resolved not from the current but **from the selected row.**
     Therefore, if the hit row of a [search result](#search-mode) is a folder, it can be pasted into
     directly (the `search://` current has no entity, but what the row points to is an entity of the base
@@ -4784,7 +4784,7 @@ local side is passed as it is.
 - **Behavior**: Chooses from a list a past generation that NextFiler's "Copy / Cut to Clipboard" recorded,
   puts that generation back on the clipboard, and then pastes it into the current.
 - **Trigger**: "Edit > Paste from Clipboard History" in the menu bar, the context menu of the blank area
-  of the file list, and the command palette. **It has no default key assignment** (it can be assigned as
+  of the file list, and the command palette. **It has no default key binding** (it can be assigned as
   `clipboard-paste-history` in `[keybindings]`).
 - **Details**:
   - What is recorded is only NextFiler's [Copy to Clipboard](#copy-to-clipboard) / [Cut to
@@ -4809,7 +4809,7 @@ local side is passed as it is.
 
 - **Behavior**: Copies the full path of the selected items to the clipboard **as a string**.
 - **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
-  command palette. **It has no default key assignment** (it used to be `V`, but yielded it to [Open in
+  command palette. **It has no default key binding** (it used to be `V`, but yielded it to [Open in
   Viewer](#open-in-viewer)).
   `copy_path` can be assigned to any key in `[keybindings]` of `config.toml`.
 - **Details**:
@@ -4829,7 +4829,7 @@ local side is passed as it is.
 - **Behavior**: Copies only the name (extension included) of the selected items to the clipboard as a
   string.
 - **Trigger**: The same entry points as [Copy Full Path](#copy-full-path). **It has no default key
-  assignment** (it used to be `Shift+V`). It can be assigned with `copy_name` in `[keybindings]`.
+  binding** (it used to be `Shift+V`). It can be assigned with `copy_name` in `[keybindings]`.
 - **Details**: The handling of a multiple selection is the same as Copy Full Path (separated by line
   breaks, a count toast).
 
@@ -4837,7 +4837,7 @@ local side is passed as it is.
 
 - **Behavior**: Copies the path of the folder the selected items belong to, to the clipboard as a string.
 - **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
-  command palette. **It has no default key assignment** (it can be assigned as `copy-parent-path` in
+  command palette. **It has no default key binding** (it can be assigned as `copy-parent-path` in
   `[keybindings]`. Before #1530, the command name was not listed in the catalog and could not be
   assigned).
 - **Details**: When all the targets are roots (with no parent) and not even 1 row can be made, nothing is
@@ -4858,7 +4858,7 @@ local side is passed as it is.
 
 - **Trigger**: The "Copy Path" submenu of the context menu and the command palette. **It is not put in the
   "Edit" menu of the menu bar** (because 5 more items for the format variants would stretch the band
-  vertically). It has no default key assignment, and can be assigned to the command names in the table
+  vertically). It has no default key binding, and can be assigned to the command names in the table
   above in `[keybindings]`.
 - **Details**:
   - **The target is only the full path of the selected items.** Copy Name and Copy Folder Path have no
@@ -4891,7 +4891,7 @@ local side is passed as it is.
   paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into the [Bulk
   Creation](#bulk-creation) field of New Folder to replicate the folder structure in another place.
 - **Trigger**: The "Copy Path" submenu of the context menu and the command palette (`copy-dir-tree`). It
-  has no default key assignment.
+  has no default key binding.
 - **Target and base**:
   - If **folders are selected** in the list, they are the targets, and each row starts from the selected
     folder name (`Template`, `Template\sub`, `Template\sub\a` …). Selected files are ignored.
@@ -4937,7 +4937,7 @@ local side is passed as it is.
 - **Behavior**: Takes the folder of the active pane as the sync source and the opposite pane as the sync
   destination, previews the differences, and then transfers them together.
 - **Trigger**: "Edit > Synchronize Folders..." in the menu bar and the command palette. It has no default
-  key assignment.
+  key binding.
 - **Details**:
   - It can be executed **only in 2-pane display.** In single-pane it reports with a toast and does
     nothing.
@@ -5030,7 +5030,7 @@ local side is passed as it is.
   destination folder entered, **with the same name as the source** (#1342).
 - **Trigger**: The "File" menu of the menu bar, the context menu of the list (it appears only when the
   source is a local entity), and the command palette (`create-link` / `symlink` / `hardlink` / `junction`
-  / `mklink`). It has no default key assignment (it can be assigned in `[keybindings]`).
+  / `mklink`). It has no default key binding (it can be assigned in `[keybindings]`).
 - **Details**:
   - **The destination input dialog is always shown.** The initial value is the current folder of the
     opposite pane (the own current folder for 1 pane), and it has the same input field, history and
@@ -5227,7 +5227,7 @@ local side is passed as it is.
   candidate list of the Omnibar, and moves the active pane to the place chosen after narrowing down
   (equivalent to File Pilot's GoTo window and Directory Opus's FAYT Folders mode. Issue #1425).
 - **Trigger**: The command palette (`go-to-place` / `places` / `jump`). **It has no default key
-  assignment** (the principle of #1379, "do not hand out even if there is a free slot"; it can be assigned
+  binding** (the principle of #1379, "do not hand out even if there is a free slot"; it can be assigned
   from `[keybindings]`). The category is Navigation.
 - **Details**:
   - The container is the same as the command palette of the Omnibar (`OmnibarMode::Go`). Narrow down by typing
@@ -5282,7 +5282,7 @@ local side is passed as it is.
   `manifest.toml` of each unit in the aside folder (`virtual-trash\` next to the exe), and what was set
   aside can be restored even after a restart.
 - **Trigger**: "Directory > Open Virtual Trash" in the menu bar and the command palette
-  (`open-virtual-trash`, aliases `vtrash` / `virtual-trash`). It has no default key assignment.
+  (`open-virtual-trash`, aliases `vtrash` / `virtual-trash`). It has no default key binding.
 - **Details**:
   - **Columns**: Deleted / Name / Original location / Status.
   - **Status** (4 kinds): "Restorable" / "Partly deleted" (a folder whose deletion of the source stopped
@@ -5485,7 +5485,7 @@ local side is passed as it is.
     focus key is avoided. To make it 2 panes, use `2` ([Dual Pane Display](#dual-pane-view)).
   - As the **absolute left/right specifications**, there are also `focus-left-pane` (`left-pane`; to the
     left pane) and `focus-right-pane` (`right-pane`; to the right pane). Neither has a **default key
-    assignment** — the relative `F6` is sufficient to reach, and free slots are not handed out to derived
+    binding** — the relative `F6` is sufficient to reach, and free slots are not handed out to derived
     forms (principle 1 of #1379). `focus-left-pane` also works in single-pane display (the left pane always
     exists, so it can be assigned in `[keybindings]` as a key to return from the tree or the address bar to
     the list). `focus-right-pane` does nothing but a toast in single-pane display.
@@ -5652,7 +5652,7 @@ local side is passed as it is.
 
 - **Behavior**: Chooses a registered pattern by name and marks on the spot.
 - **Trigger**: "Edit > Mark by Preset..." in the menu bar and the command palette. **It has no default key
-  assignment** (it can be assigned as `mark-pattern-preset` in `[keybindings]`).
+  binding** (it can be assigned as `mark-pattern-preset` in `[keybindings]`).
 - **Details**:
   - A popup lining up `name — pattern` appears. Choosing one goes through **exactly the same route** as the
     confirmation of [Mark by Pattern](#mark-by-pattern) (the interpretation of switches and regular
@@ -5675,7 +5675,7 @@ local side is passed as it is.
 
 - **Behavior**: With the pattern confirmed last, toggles the marks of the matching rows **as a set**.
 - **Trigger**: The "Edit" menu of the menu bar and the command palette. **It has no default key
-  assignment** (it can be assigned as `mark-pattern-toggle` in `[keybindings]`. Before #1525 it was
+  binding** (it can be assigned as `mark-pattern-toggle` in `[keybindings]`. Before #1525 it was
   `End`).
 - **Details**:
   - If all the matching rows are already marked, it clears them, and otherwise it adds them. It is **a
@@ -5704,7 +5704,7 @@ local side is passed as it is.
 - **Behavior**: Marks again the items that were marked before the last file operation was executed (#1394.
   Equivalent to Total Commander's `cm_RestoreSelection`).
 - **Trigger**: "Edit > Restore Marks" in the menu bar and the command palette (`mark-restore` /
-  `restore-selection` / `reselect`). **It has no default key assignment** (it can be assigned as
+  `restore-selection` / `reselect`). **It has no default key binding** (it can be assigned as
   `mark-restore` in `[keybindings]`).
 - **Details**:
   - What notes the marks is the entry point of an operation that takes the marks of the list as its target.
@@ -5741,7 +5741,7 @@ local side is passed as it is.
   marks are kept. Only displayed rows are the target, and rows hidden by the instant filter are not marked.
   After execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
 - **Trigger**: "Edit > Mark from Cursor to End" in the menu bar and the command palette (`mark-to-end` /
-  `mark-below`). **It has no default key assignment** (it can be assigned as `mark-to-end` in
+  `mark-below`). **It has no default key binding** (it can be assigned as `mark-to-end` in
   `[keybindings]`).
 
 #### Mark from Start to Cursor
@@ -5750,7 +5750,7 @@ local side is passed as it is.
   from the head to the cursor row among the displayed rows (excluding `..`). Existing marks are kept. After
   execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
 - **Trigger**: "Edit > Mark from Start to Cursor" in the menu bar and the command palette (`mark-to-start`
-  / `mark-above`). **It has no default key assignment** (it can be assigned as `mark-to-start` in
+  / `mark-above`). **It has no default key binding** (it can be assigned as `mark-to-start` in
   `[keybindings]`).
 
 #### Mark Range from Last Mark
@@ -5759,7 +5759,7 @@ local side is passed as it is.
   execution it updates the origin to the cursor row, so pressing the same command repeatedly extends the
   marks (the same kind as the command equivalent to PPx's range mark).
 - **Trigger**: "Edit > Mark Range from Last Mark" in the menu bar and the command palette
-  (`mark-range-from-last` / `mark-range`). **It has no default key assignment** (it can be assigned as
+  (`mark-range-from-last` / `mark-range`). **It has no default key binding** (it can be assigned as
   `mark-range-from-last` in `[keybindings]`).
 - **Details**:
   - What updates the "last mark position" is **only** the following operations: toggling a mark with
@@ -5785,7 +5785,7 @@ local side is passed as it is.
   entity. Items without an extension (such as `README` and `LICENSE`, neither having an extension) are also
   marked in the same way.
 - **Trigger**: "Edit > Mark Same Extension" in the menu bar and the command palette
-  (`mark-same-extension` / `similar` / `same-ext`). **It has no default key assignment** (it can be
+  (`mark-same-extension` / `similar` / `same-ext`). **It has no default key binding** (it can be
   assigned as `mark-same-extension` in `[keybindings]`).
 - **Details**:
   - The kind is also matched because the extension is often used as "a proxy for the kind of the item." Even
@@ -5807,7 +5807,7 @@ local side is passed as it is.
   read `/` `\` as separators (unlike `Path::file_stem`, it is not torn off midway by a separator spelled
   the same as one inside a name).
 - **Trigger**: "Edit > Mark Same Base Name" in the menu bar and the command palette
-  (`mark-same-basename` / `similar-base` / `same-base`). **It has no default key assignment** (it can be
+  (`mark-same-basename` / `similar-base` / `same-base`). **It has no default key binding** (it can be
   assigned as `mark-same-basename` in `[keybindings]`).
 - **Details**:
   - The kind is not asked because items whose base names match are assumed to be "derivatives of the same
@@ -5823,7 +5823,7 @@ local side is passed as it is.
   onto the displayed rows of the same names in the opposite pane (excluding `..`. Equivalent to Directory
   Opus's Select SOURCETODEST, #1459 M3). Existing marks are kept (additive).
 - **Trigger**: "Edit > Copy Marks to Other Pane" in the menu bar and the command palette
-  (`mark-copy-to-other` / `sourcetodest` / `mark-to-other`). **It has no default key assignment.**
+  (`mark-copy-to-other` / `sourcetodest` / `mark-to-other`). **It has no default key binding.**
 - **Details**:
   - The matching key is the **name** (between panes the entities the paths point to differ, and on Google
     Drive / Box the path is an item ID, so it cannot be a matching key). The identity of names follows the
@@ -5851,7 +5851,7 @@ local side is passed as it is.
   Directory Opus's Select DESTTOSOURCE, #1459 M3). Copies the marks of the opposite pane to the active
   pane.
 - **Trigger**: "Edit > Copy Marks from Other Pane" in the menu bar and the command palette
-  (`mark-copy-from-other` / `desttosource` / `mark-from-other`). **It has no default key assignment.**
+  (`mark-copy-from-other` / `desttosource` / `mark-from-other`). **It has no default key binding.**
 - **Details**: The matching key, the refusal conditions and the toasts are the same as [Copy Marks to Other
   Pane](#copy-marks-to-other-pane) (only the direction is reversed).
 
@@ -5860,7 +5860,7 @@ local side is passed as it is.
 - **Behavior**: Matches the list of the active pane against the opposite pane and marks, in one go,
   the items that meet the condition.
 - **Trigger**: "Edit > Mark by Folder Comparison..." in the menu bar and the command palette.
-  **It has no default key assignment** (it can be assigned as `compare-mark` in `[keybindings]`.
+  **It has no default key binding** (it can be assigned as `compare-mark` in `[keybindings]`.
   Before #1525 it was `W`).
 - **Details**:
   - It can run **only in the dual-pane view**. In the single-pane view it reports with a toast and
@@ -6046,7 +6046,7 @@ local side is passed as it is.
   the opposite side at the ends); and `sort-menu`, a popup that lines up the radios of the key and the
   direction with numbers.
 - **Trigger**: "Sort By..." in the *View* menu (the popup of `sort-menu`), or the command palette.
-  **It has no default key assignment** (principle 1 of #1379; it can be assigned by name in
+  **It has no default key binding** (principle 1 of #1379; it can be assigned by name in
   `[keybindings]`).
 - **Details**:
   - A command that chooses the key **keeps** ascending / descending, and a command that chooses the
@@ -6086,7 +6086,7 @@ local side is passed as it is.
   `sort-then-by-artist` / `sort-then-by-album` / `sort-then-by-pages` (#2571); plus
   `sort-clear-secondary`, which removes all the secondary keys.
 - **Trigger**: `Ctrl`+click on a column header, the "Then Sort By" submenu of the "Sort By" popup in the
-  *View* menu, or the command palette. **It has no default key assignment.**
+  *View* menu, or the command palette. **It has no default key binding.**
 - **Details**:
   - `sort-then-by-*` and `Ctrl`+click follow the same rule: if the key is the primary key, the direction
     of the primary key flips; if it is a secondary key, it cycles ascending → descending → removed; if it
@@ -6111,7 +6111,7 @@ local side is passed as it is.
 - **Behavior**: Merges all the files and folders under the current folder into one list without a search
   word (#1424). Running it again returns to the original folder (the base of the search).
 - **Trigger**: The *View* menu, or the command palette `toggle-subfolders` (aliases `flatten`
-  `subfolders` `unfold` `deep`). It has no default key assignment.
+  `subfolders` `unfold` `deep`). It has no default key binding.
 - **Details**:
   - What actually happens is a navigation to `search://{current folder}?q=&flatten=1`, riding on the same
     foundation as search results (streaming enumeration, the Everything index, recursive scan, the
@@ -6140,7 +6140,7 @@ local side is passed as it is.
   re-enumerates all panes and re-fetches the tree nodes of the current folder of each pane (the same
   range as toggling the display of hidden files).
 - **Trigger**: The *View* menu, or the command palette `toggle-global-hide`. It has no default key
-  assignment.
+  binding.
 - **Details**:
   - It lasts for the session only and is not saved to the config (the patterns are back in effect at the
     next launch).
@@ -6156,7 +6156,7 @@ local side is passed as it is.
   `size:>=1MB`) to the input field of the [Instant Filter](#instant-filter) and applies it on the spot
   (#1356).
 - **Trigger**: The *View* menu, or the command palette `filter-preset`. **It has no default key
-  assignment** (it can be assigned as `filter-preset` in `[keybindings]`).
+  binding** (it can be assigned as `filter-preset` in `[keybindings]`).
 - **Details**:
   - If it is not in filter mode, it enters it (other input modes are folded first). If a matching word
     has already been entered, the token is **appended at the end, separated by a space**, so adding
@@ -6186,7 +6186,7 @@ local side is passed as it is.
 - **Behavior**: Chooses a user-defined condition registered in `[[saved_filters]]` from a list of "name —
   condition" and navigates directly to `search://{current folder}?...` from the current location of the
   active pane (#1451).
-- **Trigger**: The command palette `search-saved-filter`. It has no default key assignment. It is not
+- **Trigger**: The command palette `search-saved-filter`. It has no default key binding. It is not
   placed in the menu.
 - **Details**:
   - Since it only chooses a registration whose condition is fixed, it does not enter the Omnibar and
@@ -6207,7 +6207,7 @@ local side is passed as it is.
   releases it (#1347). While held, the same matching word is re-applied at every rebuild, even when
   moving to another folder. It affects the display only, and not the targets of operations such as copy.
 - **Trigger**: The *View* menu, the command palette `toggle-held-filter`, or `Shift+Enter` while typing
-  in the filter. **It has no default key assignment** (when it comes from the menu / palette, it can be
+  in the filter. **It has no default key binding** (when it comes from the menu / palette, it can be
   assigned as `toggle-held-filter` in `[keybindings]`).
 - **Details**:
   - `Shift+Enter` while typing in the filter moves the current matching word into the held state (if it
@@ -6282,7 +6282,7 @@ local side is passed as it is.
 - **Behavior**: Advances what the preview shows to the next / previous file of the same folder (#1408).
   What actually happens is a cursor move in the list, and the preview switches by following the cursor.
 - **Trigger**: The command palette (`preview-next` / `preview-prev`) and the right-click menu of the
-  preview. There is no default key assignment.
+  preview. There is no default key binding.
   - **When the preview has the focus** (after clicking the body, or while in the in-body search field),
     neither the arrow keys of the list nor the `:` of the command palette reaches it (`:` is handled only
     while the list / tree has the focus). The entry point that remains in this state is the **right-click
@@ -6333,7 +6333,7 @@ local side is passed as it is.
   Files](#advance-preview-through-files), and there are no rules of its own for the target, what is skipped, or
   the handling of the edge.
 - **Trigger**: The command palette (`preview-slideshow`; toggles start and stop) and the right-click menu
-  of the preview ("Slideshow"; a check is shown while running). There is no default key assignment. As
+  of the preview ("Slideshow"; a check is shown while running). There is no default key binding. As
   with advancing through files, it is on the allow list of the focus-independent commands, so if it is
   assigned to a function key in `[keybindings]`, it works from the preview body, the search field and the
   address bar as well.
@@ -6541,7 +6541,7 @@ local side is passed as it is.
   backup / mirror. Whichever pane moves, the other one follows (bidirectional).
 - **Trigger**: "View > Navigation Sync" in the menu bar (a check is shown while on), and the command
   palette (`toggle-nav-sync` / `nav-sync` / `sync-lock` / `navigation-lock`). **It has no default key
-  assignment** (for the same reason as [Swap Pane Contents](#swap-pane-contents)). To use it, assign
+  binding** (for the same reason as [Swap Pane Contents](#swap-pane-contents)). To use it, assign
   `toggle-nav-sync` in `[keybindings]`.
 - **Details**:
   - **Reference point**: The places of both panes at the moment it is turned on are noted as the reference
@@ -6603,7 +6603,7 @@ local side is passed as it is.
   time (equivalent to `cm_Exchange` of Total Commander). It is used when one wants to swap the copy source
   and destination.
 - **Trigger**: The command palette (`swap-panes` / `swap` / `exchange`). **It has no default key
-  assignment** — the `Ctrl+U` that Issue #1393 gave as an example was taken in #2585 by the launcher of
+  binding** — the `Ctrl+U` that Issue #1393 gave as an example was taken in #2585 by the launcher of
   user commands ([keyboard specification](keyboard.md)), and assigning a different free key was not adopted
   either, because of the principle of default assignment (#1379) "choose by frequency of use, and do not
   hand out a key merely because it is free". To use it, assign `swap-panes` to a chord of your choice in
@@ -6648,7 +6648,7 @@ local side is passed as it is.
   the other pane, **keeping the current location**.
 - **Trigger**: "Open in Other Pane" in the right-click menu of the list / folder tree, a right click on a
   breadcrumb segment (#1714), and the command palette (`open-in-other-pane` / `other-pane` /
-  `open-other`). **It has no default key assignment** (for the same reason as [Swap Pane
+  `open-other`). **It has no default key binding** (for the same reason as [Swap Pane
   Contents](#swap-pane-contents)).
 - **Details**:
   - Whereas [Sync Panes by Path](#sync-panes-by-path) copies the current location, this one sends **only the
@@ -7195,7 +7195,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Behavior**: Recursively scans under the current folder and lists the substantially empty folders as
   search results.
 - **Trigger**: "Tools > Find Empty Folders" in the menu bar, and the command palette. It has no default
-  key assignment.
+  key binding.
 - **Details**:
   - The condition is fixed, so it does not enter the Omnibar and navigates directly to
     `search://{current folder}?empty=folders`.
@@ -7216,7 +7216,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     that words that can be typed without using an IME are always on the screen.
   - `Enter` runs the selected candidate (the first one if none is selected). When a command name or alias
     has been typed in full, that command always comes first (because the word space is unique).
-  - Commands with no key assignment ([Copy Folder Path](#copy-folder-path), [Batch
+  - Commands with no key binding ([Copy Folder Path](#copy-folder-path), [Batch
     Rename](#batch-rename), [Synchronize Folders](#synchronize-folders), [Find Empty
     Folders](#find-empty-folders), [Open terminal here](#open-terminal-here), [Verify
     Files](#verify-files), [Calculate Folder Size](#calculate-folder-size), etc.) can also be run from
@@ -7464,7 +7464,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Behavior**: Lists the connection targets of cloud storage and manages enabling / disabling and the
   credentials.
 - **Trigger**: "Manage Cloud Connections..." in the Network menu, and the command palette. There is no
-  default key assignment (the hard-coded `Shift+Q` was removed in #2585). It can be assigned as
+  default key binding (the hard-coded `Shift+Q` was removed in #2585). It can be assigned as
   `cloud-manage` in `[keybindings]`.
 - **Details**: When the changes are confirmed, they are saved to the settings file and the cloud section of
   the folder tree is rebuilt.

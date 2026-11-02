@@ -7527,7 +7527,7 @@ impl FileOperationController {
         let Some((bytes, extension)) = content else {
             // The format exists but the contents could not be fetched (empty text, or the sender is
             // already gone). Staying silent would make it "I pressed it and nothing happened". When
-            // there is no format at all (called from a key assignment with an empty clipboard),
+            // there is no format at all (called from a key binding with an empty clipboard),
             // stay silent as before.
             if clipboard::clipboard_has_pastable_content() {
                 warn(state, crate::fl!("toast-clipboard-paste-fetch-failed"));
