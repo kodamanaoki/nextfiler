@@ -94,7 +94,7 @@ inside a COM or Win32 callback cannot be caught there and ends the process.
 | --- | --- | --- |
 | Progress dialog | One window per running job that reports progress, with its own Cancel button and the finish action combo | The job ([progress.md](../ui/dialogs/progress.md)) |
 | Status bar | "Processing... (N)" (`status-processing`) while N jobs of the window are unfinished | The window ([status_bar.md](../ui/status_bar.md)) |
-| Job List | The running and queued jobs, and the completed jobs of the session (§3, §4) | The window that opened it (§3.6) |
+| Job List | The running and queued jobs, and the completed jobs of the session (§3, §4) | The window that opened it; one list per main window (§3.6) |
 | Error dialog | The error text of a failed job (not shown for a cancellation, nor when the list of items not transferred or a creation toast already explains the failure) | The job |
 | Items not transferred | The list of items a transfer skipped or failed on, with a retry (#1904) | The job |
 | Toast | Results of some operations (for example a partial failure of a batch folder creation, the count of an unblock) | The job |
@@ -121,10 +121,10 @@ the window and lets the user cancel one of them. Its lower half is the history o
 
 Both post `AppMessage::ShowJobList`, delivered to `open_job_list` in `app_messages.rs`.
 
-### 3.2 One window, modeless
+### 3.2 One list per main window, modeless
 
-- There is **at most one** Job List in the process. Running the command while it is open brings it to
-  the front and refreshes its rows instead of opening another (§3.6 for what this means with several
+- There is **at most one** Job List per main window. Running the command while that window's list is
+  open brings it to the front and refreshes its rows instead of opening another (§3.6 for several
   windows).
 - It is **modeless**: the main window stays usable while it is open, and the list keeps updating.
   It must not be made modal; the reason (a `&mut WindowState` alive across a modal loop) is in
@@ -172,18 +172,30 @@ among the running ones.
 
 ### 3.6 Several main windows
 
-Each main window has its own jobs and its own history (§1.1, §4.1), but the Job List is one per
-process and reads from **the window that first opened it** (its owner): the refresh timer and Cancel Job
-are always posted to that window. Running `jobs` from another window while the list is open brings the
-list to the front and pushes that window's rows into it once; the next refresh replaces them with the
-owner's rows again.
+Each main window has its own jobs and its own history (§1.1, §4.1), and `JobId` is numbered from 1 in
+each window, so the same number names unrelated jobs in two windows. Each main window therefore gets
+**its own Job List** (#2938):
+
+- The list belongs to the window that opened it (its owner) for its whole life. Its rows come only
+  from that window, and the refresh timer and Cancel Job are posted only to that window, so Cancel Job
+  always reaches the job whose row was selected.
+- Running `jobs` from another window opens that window's own list (or brings it to the front if it
+  is already open). The lists of other windows are left as they are.
+- The open lists are registered per owner in `job_list_dialog::ACTIVE`; rows are pushed with
+  `set_rows_for(owner, …)`, which finds only the owner's list, and a list also refuses rows whose
+  sender is not its owner.
+- Closing a main window destroys only its own list (it is an owned popup of that window).
+
+Before #2938 the list was one per process and always read from the window that first opened it: `jobs`
+from a second window showed that window's rows for one refresh only, and Cancel Job pressed in that
+moment was posted to the first window with the second window's `JobId`.
 
 ### 3.7 Keys and closing
 
 - **Close** is the default button: Enter and Esc both close the list, and Tab moves between the
   controls. These come from `IsDialogMessageW`, which the main message loop calls only for messages
-  addressed to the list or its children (`job_list_dialog::pretranslate`), so the list never eats the
-  main window's keys.
+  addressed to an open list or its children (`job_list_dialog::pretranslate`), so a list never eats
+  the main window's keys.
 - Closing the list does not affect any job, and the history stays: it is owned by the window, not by
   the list.
 
