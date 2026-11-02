@@ -356,7 +356,7 @@ mod tests {
         }
         assert!(
             !heads.contains(&'か'),
-            "the か row cannot follow s: {heads:?}"
+            "the `か` row cannot follow s: {heads:?}"
         );
 
         // The spellings of contracted sounds (`sha` / `sya`) are also picked up from the same table.
