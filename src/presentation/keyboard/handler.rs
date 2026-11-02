@@ -1,6 +1,6 @@
-//! キーボードイベントハンドラー
+//! Keyboard event handler
 //!
-//! アプリケーション全体のキーボードイベントを処理する
+//! Handles the keyboard events of the whole application.
 
 use super::binding;
 use super::constants;
@@ -12,18 +12,20 @@ use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 
-/// キーイベント処理に必要なコンテキスト情報をまとめた構造体
+/// A struct that bundles the context information needed to process a key event.
 pub struct KeyEventContext {
     pub vkey: u16,
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
-    /// `Alt` 押下（#1037）。`Alt` 併用キーは `WM_SYSKEYDOWN` で届き、
-    /// [`KeyEventFilter`](crate::presentation::key_event_filter) が同期 `SendMessage` で
-    /// ここへ転送するため、転送先で読む [`GetKeyState`] はその打鍵時の状態のまま。
+    /// `Alt` is pressed (#1037). A key combined with `Alt` arrives as `WM_SYSKEYDOWN`, and
+    /// [`KeyEventFilter`](crate::presentation::key_event_filter) forwards it here with a
+    /// synchronous `SendMessage`, so the [`GetKeyState`] read at the destination still reflects the
+    /// state at the time of that keystroke.
     pub alt_pressed: bool,
     pub is_tree_focused: bool,
-    /// 一覧（アクティブペインのアクティブタブ）またはツリーに `GetFocus` があるか（#2293）。
-    /// 検索中だけ効く操作（`Ctrl+Space` 等、`keyboard/search.rs`）の受け付け可否に使う。
+    /// Whether `GetFocus` is on the list (the active tab of the active pane) or the tree (#2293).
+    /// Used to decide whether to accept operations that work only during a search (`Ctrl+Space`
+    /// etc., `keyboard/search.rs`).
     pub in_view_focus: bool,
 }
 
@@ -59,10 +61,11 @@ impl KeyEventContext {
         }
     }
 
-    /// フォーカス文脈 → 束縛テーブルの [`Scope`](binding::Scope)。
-    /// ツリーにフォーカスが無ければリスト扱いにする（アドレスバー / Omnibar 上のキーは
-    /// そもそも [`KeyEventFilter`](crate::presentation::key_event_filter) が別ハンドラーへ
-    /// 振り分けるため、ここへは届かない）。
+    /// Focus context -> the [`Scope`](binding::Scope) of the binding table.
+    /// If the tree does not have focus, it is treated as the list (keys on the address bar /
+    /// Omnibar are dispatched to a different handler by
+    /// [`KeyEventFilter`](crate::presentation::key_event_filter) in the first place, so they never
+    /// reach here).
     fn scope(&self) -> binding::Scope {
         if self.is_tree_focused {
             binding::Scope::Tree
@@ -71,7 +74,7 @@ impl KeyEventContext {
         }
     }
 
-    /// 押下中の修飾 + 仮想キー → chord。
+    /// Modifiers held down + virtual key -> chord.
     fn chord(&self) -> binding::Chord {
         binding::Chord {
             key: self.vkey,
@@ -81,39 +84,45 @@ impl KeyEventContext {
         }
     }
 
-    /// この文脈で解決される Command ID（`IDM_*`）。未束縛なら `None`。
+    /// The Command ID (`IDM_*`) resolved in this context. `None` if unbound.
     fn command(&self) -> Option<usize> {
         binding::command_for(self.chord(), self.scope())
     }
 }
 
-/// インクリメンタルサーチを終えたキーを、そこで消費するか（#2276）。
+/// Whether the key that ended the incremental search is consumed there (#2276).
 ///
-/// `Esc` だけが `true`——検索の取消しそのものなので、後段（終了確認）へ渡さない。
-/// それ以外（`Enter` / `Tab` / コマンドキー等）は検索を終えてから本来の処理へ進む。
-/// ただし内部 D&D・矩形選択の進行中（`pointer_capture_active`）は `Esc` も後段へ渡す——
-/// 検索はマウス操作では終わらないので両者は同居しうる。キャプチャを握ったままのドラッグを
-/// 残すより、従来どおり同じ打鍵で中止する方を優先する。
+/// Only `Esc` is `true` — it is the cancellation of the search itself, so it is not passed to the
+/// later stage (exit confirmation). The others (`Enter` / `Tab` / command keys, etc.) end the
+/// search and then go on to their normal processing. However, while an internal drag and drop or
+/// a rubber-band selection is in progress (`pointer_capture_active`), `Esc` is also passed to the
+/// later stage — a search does not end by mouse operation, so the two can coexist. Aborting with
+/// the same keystroke as before takes priority over leaving behind a drag that still holds the
+/// capture.
 fn consumed_by_search_end(vkey: u16, pointer_capture_active: bool) -> bool {
     vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 && !pointer_capture_active
 }
 
-/// 二段ストロークの 2 打目をどう扱うか（#1351）。
+/// How to handle the second stroke of a two-stroke sequence (#1351).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PendingOutcome {
-    /// `Esc`: 待ちを取り消すだけ（後段の終了確認などへ渡さない）。
+    /// `Esc`: only cancels the pending state (it is not passed to the later exit confirmation,
+    /// etc.).
     Cancel,
-    /// 割り当てられたコマンドを実行する。
+    /// Runs the assigned command.
     Run(usize),
-    /// 何も割り当てられていない。待ちを解いて知らせる（2 打目自身の単打としては扱わない）。
+    /// Nothing is assigned. Clears the pending state and notifies (the second stroke is not
+    /// treated as a single stroke of its own).
     Undefined,
 }
 
-/// 待っていた 1 打目と 2 打目から、することを決める純関数（#1351）。
+/// A pure function that decides what to do from the first stroke being waited on and the second
+/// stroke (#1351).
 ///
-/// **未定義の 2 打目を単打として流し直さない。** 流し直すと、打ち間違えた 2 打目が別の
-/// コマンド（`K` なら新しいフォルダー）として走る。利用者は「二段の途中」のつもりで打っている
-/// ので、知らせて止まる方が安全。
+/// **An undefined second stroke is not replayed as a single stroke.** If it were replayed, a
+/// mistyped second stroke would run as a different command (`K` would be New Folder). The user
+/// is typing with the intent of being "in the middle of a two-stroke sequence", so it is safer
+/// to notify and stop.
 fn pending_outcome(
     table: &[binding::Binding],
     pending: PendingPrefix,
@@ -128,11 +137,11 @@ fn pending_outcome(
     }
 }
 
-/// キーボードイベントハンドラー構造体
+/// The keyboard event handler struct.
 pub struct KeyboardHandler;
 
 impl KeyboardHandler {
-    /// アプリケーションキーイベントを処理する
+    /// Handles an application key event.
     /// # Safety
     ///
     /// This function is unsafe because it calls Win32 API to handle key events.
@@ -146,14 +155,17 @@ impl KeyboardHandler {
     }
 
     fn dispatch(state: &mut WindowState, window: HWND, ctx: &KeyEventContext) -> LRESULT {
-        // 00. 二段ストロークの 2 打目（#1351）。どの特殊段より先に取る——2 打目には `/`・`:`・
-        //     `S`・`Enter`・`Tab`・インクリメンタルサーチの起動キーも使えるので、下へ流すと
-        //     それぞれの段が奪う。ここへ届くこと自体は `KeyEventFilter` がグローバル段より手前で
-        //     転送して保証している。
+        // 00. The second stroke of a two-stroke sequence (#1351). Take it before any special
+        //     tier — `/`, `:`, `S`, `Enter`, `Tab` and the start key of the incremental search
+        //     can also be used as the second stroke, so if it were passed down, each of those
+        //     tiers would steal it. That it reaches here at all is guaranteed by `KeyEventFilter`,
+        //     which forwards it before the global tier.
         //
-        //     例外は内部 D&D・矩形選択の進行中の `Esc`（#2276 の `consumed_by_search_end` と同じ
-        //     判断）。待ちを解いたうえで後段へ流し、同じ打鍵でドラッグも中止する——待ちの取消で
-        //     消費すると、キャプチャを握ったままのドラッグが残る。
+        //     The exception is `Esc` while an internal drag and drop or a rubber-band selection
+        //     is in progress (the same decision as `consumed_by_search_end` of #2276). The pending
+        //     state is cleared and then it is passed to the later stage, and the same keystroke
+        //     also aborts the drag — if it were consumed by canceling the pending state, a drag
+        //     that still holds the capture would be left behind.
         if let Some(pending) = KeyPrefixController::take(state) {
             use crate::presentation::itemviews::item_list_view::{
                 is_drag_in_progress, is_rubber_band_in_progress,
@@ -166,9 +178,10 @@ impl KeyboardHandler {
             }
         }
 
-        // 0. 即時フィルター起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
-        //    検索より前に処理し、'/' を検索入力へ流さない。ツリーにフォーカスがあるときはツリーの
-        //    絞り込み（#1447）、それ以外は一覧の絞り込み。振り分けは `activate_for_focus` が持つ。
+        // 0. Start the instant filter ('/'). Reaches here only when the list/tree has focus (#642 /
+        //    Omnibar #644). It is processed before the search so that '/' is not passed on to the
+        //    search input. When the tree has focus it filters the tree (#1447); otherwise it
+        //    filters the list. `activate_for_focus` owns that dispatch.
         if ctx.vkey == constants::KEY_SLASH && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             if state.ui.search_state.is_searching {
@@ -178,7 +191,8 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
-        // 0b. コマンドパレット起動（':'）。list/tree フォーカス時のみここへ届く（#42 / Omnibar #644）。
+        // 0b. Start the command palette (':'). Reaches here only when the list/tree has focus (#42
+        //     / Omnibar #644).
         if ctx.vkey == constants::KEY_COLON && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             if state.ui.search_state.is_searching {
@@ -188,15 +202,17 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
-        // 1. 検索ハンドラー: マッチしなければ検索をキャンセル。非英字のコマンドキーで検索中の
-        //    場合もここで検索終了する（旧・タブ後の is_command_key 終了処理を包含）。
+        // 1. Search handler: if nothing matches, cancel the search. When a search is in progress
+        //    and a non-letter command key is pressed, the search is also ended here (this subsumes
+        //    the former is_command_key end processing after Tab).
         if let Some(res) = Self::handle_search(state, window, ctx.chord(), ctx.in_view_focus) {
             return res;
         } else if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
             StatusUiController::update_ui_state(state);
-            // Esc は検索の取消しだけで消費する（#2276）。段 2 へ落とすと同じ打鍵で終了確認まで
-            // 開く。Enter / Tab / コマンドキーは「検索を終えてからそのキーを処理」が意図。
+            // Esc is consumed by canceling the search alone (#2276). If it were dropped to tier 2,
+            // the same keystroke would also open the exit confirmation. For Enter / Tab / command
+            // keys, the intent is "end the search and then process that key".
             use crate::presentation::itemviews::item_list_view::{
                 is_drag_in_progress, is_rubber_band_in_progress,
             };
@@ -208,40 +224,48 @@ impl KeyboardHandler {
             }
         }
 
-        // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
-        //     S は英字なのでインクリメンタルサーチ（正方向の起動修飾+英字/検索中の文字追加）より
-        //     後に判定し、検索中の 's' 入力（照合語追加）を壊さない。'/'・':' と同様に Shift は
-        //     見ない。既定では `Shift+S` は段 1 がサーチの起動として先に消費する（#2585）ので、
-        //     ここで `Shift+S` を受けるのは起動修飾を `Shift` 以外へ変えた設定のときだけ。
+        // 1b. Start the search mode ('S'). Reaches here only when the list/tree has focus (#649 /
+        //     Omnibar #644). S is a letter, so it is judged after the incremental search (the
+        //     forward start modifier + letter / adding a character during a search), so that it
+        //     does not break the 's' typed during a search (adding a matching word). Like '/' and
+        //     ':', Shift is not looked at. By default `Shift+S` is consumed first by tier 1 as the
+        //     start of the search (#2585), so `Shift+S` is received here only in a configuration
+        //     where the start modifier was changed to something other than `Shift`.
         if ctx.vkey == constants::KEY_S && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             OmnibarController::activate_search(state, window);
             return LRESULT(0);
         }
 
-        // 2. Enter / Backspace / Tab / Esc。Omnibar 各モード連携・終了確認・D&D 中止といった
-        //    フォーカス文脈カスケードのため、固定 chord→command の束縛テーブルには載せず特殊段で扱う。
+        // 2. Enter / Backspace / Tab / Esc. Because they form a focus-context cascade — Omnibar
+        //    mode coordination, exit confirmation, aborting a drag and drop — they are not put
+        //    in the fixed chord -> command binding table and are handled on the special tier.
         if let Some(res) = Self::handle_navigation(state, window, ctx.vkey, ctx.shift_pressed) {
             return res;
         }
 
-        // 3. chord → Command ID → WM_COMMAND（#878 束縛テーブル）。
-        //    3 層（横取り判定 / 順序依存パイプライン / 用途別 match）を置き換える単一の引き当て。
-        //    フォーカスで scope を決め、Command ID を引いて WM_COMMAND 経路へ合流させる。
-        //    未束縛（ツリーでの E/P/U 等）は下の LRESULT(0) で消費のみ＝現状の「握り潰し」と等価。
+        // 3. chord -> Command ID -> WM_COMMAND (#878 binding table).
+        //    A single lookup that replaces the 3 layers (intercept decision / order-dependent
+        //    pipeline / per-purpose match). The scope is decided by the focus, the Command ID is
+        //    looked up, and it joins the WM_COMMAND route. Unbound keys (E/P/U etc. in the tree)
+        //    are only consumed by the LRESULT(0) below = equivalent to the current "swallowing".
         //
-        //    **ディスパッチャーを直に呼ぶ**（#1896）。`SendMessageW(window, WM_COMMAND, …)` で
-        //    自窓へ回すと、受け側の `WM_COMMAND` 腕が `GWLP_USERDATA` からもう 1 本の
-        //    `&mut WindowState` を作り、ここで握っている `state` と排他参照が重なる。
-        //    `WM_COMMAND` を扱うのは `main_window.rs` の最終 `match` だけなので、直呼びと
-        //    送信は等価（`input.rs` の `WM_APPCOMMAND` 腕も同じ形で直に呼んでいる）。
-        //    二段ストロークの 1 打目（#1351）は単打の引き当てより先に見る。マージがプレフィックスと
-        //    同じ chord の単打を外しているので順序で結果は変わらないが、ここで待ちに入れば
-        //    修飾フォールバック（`Shift+F2` → `F2`）で単打へ落ちる余地を考えずに済む。判定は
-        //    完全一致のみ（`Shift+F2` は `F2` の二段を始めない）。
-        //    一覧 / ツリーにフォーカスがあるときだけ待ちに入る。グローバル段は `Ctrl`+タブ操作を
-        //    フォーカスに依らず転送してくるので、アドレスバーで押したそれを 1 打目にすると、
-        //    次にアドレスバーへ打つ文字で待ちが解けるだけの空打ちになる。
+        //    **Call the dispatcher directly** (#1896). If it were routed to the own window with
+        //    `SendMessageW(window, WM_COMMAND, …)`, the receiving `WM_COMMAND` arm would build
+        //    another `&mut WindowState` from `GWLP_USERDATA`, and it would overlap with the
+        //    exclusive reference to `state` held here. The only place that handles `WM_COMMAND` is
+        //    the final `match` of `main_window.rs`, so a direct call and a send are equivalent
+        //    (the `WM_APPCOMMAND` arm of `input.rs` also calls it directly in the same form).
+        //    The first stroke of a two-stroke sequence (#1351) is checked before the single-stroke
+        //    lookup. The merge removes single strokes with the same chord as a prefix, so the order
+        //    does not change the result, but entering the pending state here removes the need to
+        //    consider the chance of falling to a single stroke through the modifier fallback
+        //    (`Shift+F2` -> `F2`). The judgment is exact match only (`Shift+F2` does not start the
+        //    two-stroke sequence of `F2`).
+        //    It enters the pending state only when the list / tree has focus. The global tier
+        //    forwards `Ctrl`+tab operations regardless of the focus, so if one pressed in the
+        //    address bar became a first stroke, it would be an empty keystroke whose pending state
+        //    is merely cleared by the next character typed into the address bar.
         if ctx.in_view_focus && binding::is_prefix(ctx.chord(), ctx.scope()) {
             KeyPrefixController::begin(state, ctx.chord(), ctx.scope());
             return LRESULT(0);
@@ -256,8 +280,9 @@ impl KeyboardHandler {
         LRESULT(0)
     }
 
-    /// 待っていた 1 打目と届いた 2 打目で二段ストロークを終える（#1351）。待ちは呼び出し元が
-    /// 取り出し済み（Part 0 も戻してある）。
+    /// Finishes the two-stroke sequence with the first stroke that was being waited on and the
+    /// second stroke that arrived (#1351). The caller has already taken out the pending state
+    /// (Part 0 has also been put back).
     fn finish_pending_prefix(
         state: &mut WindowState,
         window: HWND,
@@ -294,8 +319,9 @@ mod tests {
         VK_DELETE, VK_F2, VK_F5, VK_F7, VK_INSERT, VK_SPACE,
     };
 
-    /// フォーカス位置 ＋ 修飾から、束縛テーブルが解決する Command ID までを一続きで引く（#895）。
-    /// `dispatch` の 3 段目（`WM_COMMAND` へ載せる直前）と同じ経路。
+    /// Looks up, in one go, from the focus position + modifiers to the Command ID that the binding
+    /// table resolves (#895). The same route as tier 3 of `dispatch` (just before it is put on
+    /// `WM_COMMAND`).
     fn resolve(vkey: u16, ctrl: bool, shift: bool, tree_focused: bool) -> Option<usize> {
         KeyEventContext {
             vkey,
@@ -308,8 +334,9 @@ mod tests {
         .command()
     }
 
-    /// [`resolve`] の `Alt` 併用版（#1037）。`Alt` 併用キーは `WM_SYSKEYDOWN` で届き、
-    /// [`KeyEventFilter`](crate::presentation::key_event_filter) の転送を経てここへ来る。
+    /// The `Alt` variant of [`resolve`] (#1037). A key combined with `Alt` arrives as
+    /// `WM_SYSKEYDOWN` and comes here through the forwarding of
+    /// [`KeyEventFilter`](crate::presentation::key_event_filter).
     fn resolve_with_alt(vkey: u16, tree_focused: bool) -> Option<usize> {
         KeyEventContext {
             vkey,
@@ -322,9 +349,9 @@ mod tests {
         .command()
     }
 
-    /// 検索を終えたキーのうち、そこで消費するのは `Esc` だけ（#2276）。
-    /// `Esc` が落ちると同じ打鍵で終了確認が開き、他のキーまで消費すると「検索を終えてから
-    /// コマンドを実行する」（incremental_search.md）が壊れる。
+    /// Of the keys that ended the search, only `Esc` is consumed there (#2276).
+    /// If `Esc` falls through, the same keystroke opens the exit confirmation, and if other keys
+    /// are consumed too, "end the search and then run the command" (incremental_search.md) breaks.
     #[test]
     fn only_escape_is_consumed_by_search_end() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -332,15 +359,15 @@ mod tests {
         };
         assert!(
             consumed_by_search_end(VK_ESCAPE.0, false),
-            "Esc は検索終了だけで消費"
+            "Esc is consumed by ending the search alone"
         );
         assert!(
             !consumed_by_search_end(VK_ESCAPE.0, true),
-            "D&D・矩形選択の進行中は Esc も段 2 へ渡してドラッグを中止する"
+            "while a drag and drop or rubber-band selection is in progress, Esc is also passed to tier 2 to abort the drag"
         );
         for (vk, name) in [
             (VK_RETURN.0, "Enter"),
-            (VK_BACK.0, "Backspace（ツールバー「↑」の合成キー）"),
+            (VK_BACK.0, "Backspace (synthesized key of toolbar \"↑\")"),
             (VK_TAB.0, "Tab"),
             (VK_DELETE.0, "Delete"),
             (VK_F5.0, "F5"),
@@ -349,15 +376,17 @@ mod tests {
         ] {
             assert!(
                 !consumed_by_search_end(vk, false),
-                "{name} は検索終了後に本来の処理へ進む"
+                "{name} goes on to its normal processing after the search ends"
             );
         }
     }
 
-    /// 検索中の Esc は `dispatch` の段 1 で検索を終えて消費し、段 2（`handle_escape_key`）へ
-    /// 進まない（#2276）。終了確認は投函なので戻り値では区別できない——段 2 が保持フィルター
-    /// （#1347）を解除することを観測点にする。段 1 の早期 return を消すと保持が外れて落ちる。
-    /// 対照として、検索していない Esc は段 2 まで届いて保持を解除することも見る。
+    /// `Esc` during a search ends the search and is consumed in tier 1 of `dispatch`, and does not
+    /// go on to tier 2 (`handle_escape_key`) (#2276). The exit confirmation is posted, so it
+    /// cannot be told apart by the return value — the observation point is that tier 2 clears the
+    /// held filter (#1347). If the early return of tier 1 is removed, the hold is released and
+    /// this fails. As a control, it also checks that `Esc` without a search reaches tier 2 and
+    /// clears the hold.
     #[test]
     fn escape_during_search_ends_search_without_reaching_the_exit_cascade() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -386,33 +415,34 @@ mod tests {
 
         state.ui.search_state.is_searching = true;
         KeyboardHandler::dispatch(&mut state, window, &esc);
-        assert!(!state.ui.search_state.is_searching, "検索は終わる");
+        assert!(!state.ui.search_state.is_searching, "the search ends");
         assert_eq!(
             held(&state).as_deref(),
             Some("a"),
-            "検索の取消しだけで消費し、段 2（保持解除・終了確認）へ進まない"
+            "consumed by canceling the search alone; does not go on to tier 2 (clearing the hold, exit confirmation)"
         );
 
         KeyboardHandler::dispatch(&mut state, window, &esc);
-        assert_eq!(held(&state), None, "検索していない Esc は段 2 まで届く");
+        assert_eq!(held(&state), None, "Esc without a search reaches tier 2");
     }
 
-    /// 表の 1 行: `(vkey, ctrl, shift, ツリーフォーカス, 期待する Command ID, 説明)`。
+    /// One row of the table: `(vkey, ctrl, shift, tree focus, expected Command ID, description)`.
     type Case = (u16, bool, bool, bool, Option<usize>, &'static str);
 
-    /// 「chord × フォーカス状態 → 解決される Command ID」の表（#895）。
-    /// 同じキーがフォーカスで別コマンドになること・片方でのみ束縛されることを 1 つの表で押さえる。
+    /// The table "chord x focus state -> resolved Command ID" (#895).
+    /// One table covers that the same key becomes a different command depending on the focus and
+    /// that a key is bound on only one side.
     #[test]
     fn chord_and_focus_resolve_to_command_id_table() {
         let cases: &[Case] = &[
-            // --- フォーカスで別コマンドになるキー ---
+            // --- Keys that become a different command depending on the focus ---
             (
                 KEY_I,
                 false,
                 false,
                 false,
                 Some(menu::IDM_FILE_INFO),
-                "リストの I はファイル情報",
+                "I on the list is file information",
             ),
             (
                 KEY_I,
@@ -420,7 +450,7 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_TREE_INFO),
-                "ツリーの I はフォルダー情報",
+                "I in the tree is folder information",
             ),
             (
                 KEY_A,
@@ -428,7 +458,7 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_FILE_PROPERTIES),
-                "リストの A はプロパティ",
+                "A on the list is properties",
             ),
             (
                 KEY_A,
@@ -436,7 +466,7 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_TREE_ATTRIBUTES),
-                "ツリーの A は属性",
+                "A in the tree is attributes",
             ),
             (
                 KEY_T,
@@ -444,7 +474,7 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_FILE_TIMESTAMP),
-                "リストの T はタイムスタンプ",
+                "T on the list is timestamp",
             ),
             (
                 KEY_T,
@@ -452,16 +482,16 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_TREE_TIMESTAMP),
-                "ツリーの T もタイムスタンプ（別コマンド）",
+                "T in the tree is also timestamp (a different command)",
             ),
-            // --- フォーカス非依存のキー ---
+            // --- Keys independent of the focus ---
             (
                 KEY_K,
                 false,
                 false,
                 false,
                 Some(menu::IDM_DIR_NEW),
-                "K は新規フォルダー",
+                "K is new folder",
             ),
             (
                 KEY_K,
@@ -469,7 +499,7 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_DIR_NEW),
-                "ツリーでも同じ",
+                "the same in the tree",
             ),
             (
                 VK_DELETE.0,
@@ -477,7 +507,7 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_EDIT_DELETE),
-                "Delete はフォーカスに依らず削除",
+                "Delete is delete regardless of the focus",
             ),
             (
                 VK_DELETE.0,
@@ -485,7 +515,7 @@ mod tests {
                 true,
                 false,
                 Some(menu::IDM_EDIT_DELETE_PERMANENT),
-                "Shift+Delete は完全削除",
+                "Shift+Delete is permanent deletion",
             ),
             (
                 VK_F5.0,
@@ -493,7 +523,7 @@ mod tests {
                 true,
                 false,
                 Some(menu::IDM_VIEW_REFRESH),
-                "Shift 専用束縛の無いキーは Shift を無視する（Shift+英字はサーチの予約なので F5 で見る）",
+                "a key without a Shift-only binding ignores Shift (Shift+letter is reserved for the search, so F5 is used)",
             ),
             (
                 KEY_K,
@@ -501,7 +531,7 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_TRANSFER_REGISTERED_COPY),
-                "リストの Ctrl+K は登録フォルダーへ転送（#2585 で Shift+C から退避）",
+                "Ctrl+K on the list transfers to a bookmark (moved away from Shift+C in #2585)",
             ),
             (
                 KEY_K,
@@ -509,7 +539,7 @@ mod tests {
                 false,
                 true,
                 None,
-                "ツリーでは List 専用に一致せず、Ctrl+英字は K（新規フォルダー）へ落ちない",
+                "in the tree it does not match the List-only binding, and Ctrl+letter does not fall to K (new folder)",
             ),
             (
                 VK_INSERT.0,
@@ -517,16 +547,16 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_TAB_NEW),
-                "Ctrl+Insert はタブ追加",
+                "Ctrl+Insert is add tab",
             ),
-            // --- 片方のフォーカスでのみ束縛（もう片方は消費のみの no-op）---
+            // --- Bound with only one of the focuses (the other is a no-op that only consumes) ---
             (
                 KEY_E,
                 false,
                 false,
                 false,
                 Some(menu::IDM_FILE_EDIT),
-                "E はリスト専用",
+                "E is List-only",
             ),
             (
                 KEY_E,
@@ -534,7 +564,7 @@ mod tests {
                 false,
                 true,
                 None,
-                "ツリーの E は未束縛（横取りはされるが何も起きない）",
+                "E in the tree is unbound (it is intercepted but nothing happens)",
             ),
             (
                 VK_SPACE.0,
@@ -542,7 +572,7 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_SELECT_TOGGLE),
-                "Space はリスト専用",
+                "Space is List-only",
             ),
             (
                 VK_SPACE.0,
@@ -550,16 +580,16 @@ mod tests {
                 false,
                 true,
                 None,
-                "ツリーの Space は未束縛",
+                "Space in the tree is unbound",
             ),
-            // --- リネームは入口が 2 つ（#899）---
+            // --- Rename has two entry points (#899) ---
             (
                 VK_F2.0,
                 false,
                 false,
                 false,
                 Some(menu::IDM_EDIT_RENAME_INLINE),
-                "F2 はその場編集（Explorer 準拠）",
+                "F2 is edit in place (follows Explorer)",
             ),
             (
                 KEY_R,
@@ -567,7 +597,7 @@ mod tests {
                 false,
                 false,
                 Some(menu::IDM_EDIT_RENAME),
-                "R は従来のダイアログ（併存）",
+                "R is the conventional dialog (coexists)",
             ),
             (
                 VK_F2.0,
@@ -575,16 +605,16 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_EDIT_RENAME_INLINE),
-                "ツリーフォーカスでも同じコマンド（開始できずダイアログへ落ちるのは実行側の判断）",
+                "the same command with the tree focused (falling to the dialog when it cannot start is the executor's decision)",
             ),
-            // --- 更新（#1044）---
+            // --- Refresh (#1044) ---
             (
                 VK_F5.0,
                 false,
                 false,
                 false,
                 Some(menu::IDM_VIEW_REFRESH),
-                "F5 は最新の情報に更新（アクティブペインの再列挙）",
+                "F5 is refresh to the latest information (re-enumeration of the active pane)",
             ),
             (
                 VK_F5.0,
@@ -592,19 +622,19 @@ mod tests {
                 false,
                 true,
                 Some(menu::IDM_VIEW_REFRESH),
-                "ツリーフォーカスでも同じコマンド（対象はアクティブペイン）",
+                "the same command with the tree focused (the target is the active pane)",
             ),
-            // --- 未割当 --- `F6` は #1404 で `focus-other-pane` の既定キーになったので、
-            // 未束縛の代表は `F7` に移した。
+            // --- Unassigned --- `F6` became the default key of `focus-other-pane` in #1404, so
+            // the representative unbound key was moved to `F7`.
             (
                 VK_F7.0,
                 false,
                 false,
                 false,
                 None,
-                "未割当 chord はどのフォーカスでも解決しない",
+                "an unassigned chord does not resolve with any focus",
             ),
-            (VK_F7.0, false, false, true, None, "ツリーでも同様"),
+            (VK_F7.0, false, false, true, None, "the same in the tree"),
         ];
 
         for (vkey, ctrl, shift, tree_focused, expected, why) in cases {
@@ -616,9 +646,10 @@ mod tests {
         }
     }
 
-    /// 履歴の戻る / 進む（#1037）。`Alt+←` / `Alt+→` はリスト / ツリーどちらのフォーカスでも
-    /// 同じコマンドへ解決され、`Alt` の無い `←` / `→` はコントロール既定のまま未束縛。
-    /// `Alt`+コマンドキーもフォールバックで素のコマンドへ化けない。
+    /// History back / forward (#1037). `Alt+←` / `Alt+→` resolve to the same command with either
+    /// the list or the tree focused, and `←` / `→` without `Alt` stay unbound, as the control's
+    /// default. `Alt` + a command key also does not turn into the plain command through the
+    /// fallback.
     #[test]
     fn alt_arrows_resolve_to_history_commands() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
@@ -633,22 +664,23 @@ mod tests {
             );
             assert_eq!(resolve(VK_LEFT.0, false, false, tree_focused), None);
             assert_eq!(resolve(VK_RIGHT.0, false, false, tree_focused), None);
-            // 履歴の一覧ポップアップ（#1389）。`Alt+↓` も同じ完全一致レーン。
+            // The history list popup (#1389). `Alt+↓` is also in the same exact-match lane.
             assert_eq!(
                 resolve_with_alt(VK_DOWN.0, tree_focused),
                 Some(menu::IDM_NAV_HISTORY_LIST)
             );
             assert_eq!(resolve(VK_DOWN.0, false, false, tree_focused), None);
-            // Alt+K がメニューバーのニーモニックを奪わない（K = 新規フォルダーへ化けない）。
+            // Alt+K does not steal the menu bar mnemonic (it does not turn into K = new folder).
             assert_eq!(resolve_with_alt(KEY_K, tree_focused), None);
         }
     }
 
-    /// タブ一覧ポップアップ（#1392）。`Ctrl+↓` はリスト / ツリーどちらのフォーカスでも同じ
-    /// コマンドへ解決され、単押しの `↓` は未束縛のまま。`Ctrl+Shift+↓` は `command_for` の
-    /// Shift フォールバック（他の `Ctrl` 専用束縛と同じ規則）で同じコマンドへ落ちる——実際に
-    /// 消費されないのは per-control 側の完全一致レーン（素通し集合はフォールバックを許さない、
-    /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`）が手前で止めるため。
+    /// The tab list popup (#1392). `Ctrl+↓` resolves to the same command with either the list or
+    /// the tree focused, and a plain press of `↓` stays unbound. `Ctrl+Shift+↓` falls to the same
+    /// command through the `Shift` fallback of `command_for` (the same rule as other
+    /// `Ctrl`-only bindings) — what actually keeps it from being consumed is that the per-control
+    /// exact-match lane (the pass-through set does not allow the fallback,
+    /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`) stops it beforehand.
     #[test]
     fn ctrl_down_resolves_to_the_tab_list() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
@@ -665,7 +697,7 @@ mod tests {
         }
     }
 
-    /// フォーカス文脈 → scope の対応（表の前提）。
+    /// The correspondence focus context -> scope (the premise of the table).
     #[test]
     fn focus_selects_the_binding_scope() {
         let ctx = |tree| KeyEventContext {
@@ -680,11 +712,11 @@ mod tests {
         assert_eq!(
             ctx(false).scope(),
             binding::Scope::List,
-            "ツリー以外のフォーカスはリスト扱い"
+            "a focus other than the tree is treated as the list"
         );
     }
 
-    // ===== 二段ストロークの 2 打目（#1351）=====
+    // ===== The second stroke of a two-stroke sequence (#1351) =====
 
     fn plain(key: u16) -> binding::Chord {
         binding::Chord {
@@ -695,7 +727,7 @@ mod tests {
         }
     }
 
-    /// `"X K" = "new-folder"` を割り当てた実効表。
+    /// The effective table with `"X K" = "new-folder"` assigned.
     fn table_with_x_k() -> Vec<binding::Binding> {
         use crate::domain::config::{AppConfig, KeybindingEntry};
         let config = AppConfig {
@@ -719,11 +751,12 @@ mod tests {
         }
     }
 
-    /// 割り当てた 2 打目は実行、`Esc` は取消、それ以外は「未定義」。
+    /// An assigned second stroke runs, `Esc` cancels, and anything else is "undefined".
     ///
-    /// 未定義を `Cancel` と区別するのは知らせるため。**単打として流し直す分岐は無い**ことを、
-    /// 単打なら既定束縛のあるキー（`N` = 新規ファイル）で確かめる——空きキーで確かめると、
-    /// 流し直しても何も起きないので区別が付かない。
+    /// Undefined is distinguished from `Cancel` in order to notify. That **there is no branch that
+    /// replays it as a single stroke** is checked with a key that has a default binding as a
+    /// single stroke (`N` = new file) — checking with a free key cannot tell the difference,
+    /// because nothing happens even if it is replayed.
     #[test]
     fn pending_outcome_runs_cancels_or_reports() {
         let table = table_with_x_k();
@@ -739,15 +772,16 @@ mod tests {
             ),
             PendingOutcome::Cancel
         );
-        // `N`（新規ファイル）は単打なら既定で束縛がある。2 打目としては未定義。
+        // `N` (new file) has a default binding as a single stroke. As a second stroke it is
+        // undefined.
         assert_eq!(
             pending_outcome(&table, pending_x(), plain(KEY_N)),
             PendingOutcome::Undefined
         );
     }
 
-    /// 修飾付きの `Esc` も取消（`Shift+Esc` 等で二段を抜けられないと、未定義のトーストを
-    /// 出すことになる）。
+    /// `Esc` with modifiers also cancels (if `Shift+Esc` etc. could not leave the two-stroke
+    /// sequence, an "undefined" toast would be shown).
     #[test]
     fn escape_with_modifiers_still_cancels() {
         let table = table_with_x_k();
@@ -761,7 +795,8 @@ mod tests {
         );
     }
 
-    /// 2 打目は待ちに入ったときの scope で引く（ツリーで始めた二段をリストの表で解決しない）。
+    /// The second stroke is looked up with the scope at the time the pending state was entered (a
+    /// two-stroke sequence started in the tree is not resolved with the list's table).
     #[test]
     fn pending_outcome_uses_the_scope_of_the_first_stroke() {
         use crate::domain::config::{AppConfig, KeybindingEntry};

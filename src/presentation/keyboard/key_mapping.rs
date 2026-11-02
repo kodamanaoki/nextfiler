@@ -4,17 +4,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
-/// ナビゲーションキーかどうかを判定
+/// Determines whether it is a navigation key.
 ///
-/// ここに載せたキーは [`ListViewKeyHandler`] が**既定でリストの既定動作へ素通しする**。
-/// [`should_handle_in_list_view`] の 3 レーン（vkey 単位・修飾フォールバックあり）より先に効くので、
-/// **そちらでコマンドを持たせたいキーを載せてはいけない**（かつて `F5` がここにあり、更新コマンドが
-/// 無反応になっていた・#1044）。
+/// [`ListViewKeyHandler`] **passes the keys listed here through to the list's default behavior
+/// by default**. This takes effect before the 3 lanes of [`should_handle_in_list_view`] (per
+/// vkey, with the modifier fallback), so **a key that should have a command there must not be
+/// listed here** (`F5` used to be here, and the refresh command did not respond · #1044).
 ///
-/// **「絶対にコマンドにならないキー」ではない**（#1575）。ここに載るキーも
-/// [`intercept_pass_through_key`] の完全一致レーンで割り当てられる——利用者が押している修飾と
-/// フォーカスに対して明示的に 1 件割り当てたときだけ、素通しをやめて dispatch へ送る。したがって
-/// ここは正確には「**完全一致の割当が無いかぎり譲るキー**」の集合。
+/// **It is not a "key that never becomes a command"** (#1575). The keys listed here can also be
+/// assigned in the exact-match lane of [`intercept_pass_through_key`] — only when the user has
+/// explicitly assigned one binding for the modifiers being held and the focus, the pass-through
+/// stops and the key is sent to dispatch. So, precisely, this is the set of "**keys that yield
+/// unless there is an exact-match assignment**".
 ///
 /// [`ListViewKeyHandler`]: super::handlers::list_view::ListViewKeyHandler
 pub fn is_navigation_key(vkey: u16) -> bool {
@@ -32,14 +33,15 @@ pub fn is_navigation_key(vkey: u16) -> bool {
         || vkey == VK_BACK.0
 }
 
-/// ツリービューの基本操作キー
+/// The basic operation keys of the tree view.
 ///
-/// PageUp/Down はリストと同様に ItemListView の既定（1 ページ分フォーカス移動）へ
-/// 素通しさせる。これらを `should_handle_in_list_view` に横取りさせると `handler.rs`
-/// 側に処理が無いため no-op になり、リストとの挙動が非対称になる。
+/// As in the list, PageUp/Down are passed through to the default of ItemListView (moving the
+/// focus by one page). If `should_handle_in_list_view` were made to intercept them, they would
+/// be a no-op because `handler.rs` has no processing for them, and the behavior would be
+/// asymmetric with the list.
 ///
-/// [`is_navigation_key`] と同じく、完全一致の割当があれば
-/// [`intercept_pass_through_key`] が横取りへ回す（#1575）。
+/// As with [`is_navigation_key`], if there is an exact-match assignment,
+/// [`intercept_pass_through_key`] turns it into an intercept (#1575).
 pub fn is_tree_navigation_key(vkey: u16) -> bool {
     vkey == VK_UP.0
         || vkey == VK_DOWN.0
@@ -49,34 +51,39 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
         || vkey == VK_NEXT.0
 }
 
-/// **素通し集合**のキーか（#1575）。
+/// Whether it is a key of the **pass-through set** (#1575).
 ///
-/// コントロール既定（カーソル移動・範囲選択・展開/折りたたみ・ページ移動・メニューバー起動）が
-/// キーの本体で、**完全一致の割当があるときだけ**それを譲るキーの集合。
-/// [`is_navigation_key`] に載るキーと `F10`（Windows がメニューバー起動キーとして
-/// `WM_SYSKEYDOWN` で配送する）から成る。
+/// The control default (cursor movement, range selection, expand/collapse, page movement,
+/// starting the menu bar) is the substance of the key, and this is the set of keys that yield it
+/// **only when there is an exact-match assignment**. It consists of the keys listed in
+/// [`is_navigation_key`] and `F10` (which Windows delivers as `WM_SYSKEYDOWN` as the key that
+/// starts the menu bar).
 ///
-/// この集合に入るキーは**押している修飾に依らず** [`intercept_pass_through_key`] だけで
-/// 横取りが決まる。他の 4 レーン（[`should_handle_in_list_view`] の 3 つと
-/// [`binding::intercept_alt_in_view`]）はこの集合を見ない。
+/// For a key in this set, the intercept is decided by [`intercept_pass_through_key`] alone,
+/// **regardless of the modifiers being held**. The other 4 lanes (the 3 of
+/// [`should_handle_in_list_view`] and [`binding::intercept_alt_in_view`]) do not look at this
+/// set.
 ///
 /// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
 pub fn is_pass_through_key(vkey: u16) -> bool {
     is_navigation_key(vkey) || vkey == VK_F10.0
 }
 
-/// [`素通し集合`](is_pass_through_key)のキーを、押している修飾と `scope` に**完全一致**する
-/// 割当があるという理由で横取りすべきか（#1575）。
+/// Whether a key of the [pass-through set](is_pass_through_key) should be intercepted because
+/// there is an assignment that **exactly matches** the modifiers being held and the `scope`
+/// (#1575).
 ///
-/// 素通しの早期 return より手前で引く唯一の判定。ここで `true` になったキーだけがコントロール既定を
-/// 失う。判定の中身と「なぜ完全一致でなければならないか」は
-/// [`binding::intercept_exact_in_view`] に書いてある。
+/// The only judgment looked up before the early return of the pass-through. Only a key that
+/// becomes `true` here loses the control default. What the judgment does and "why it must be an
+/// exact match" are written in [`binding::intercept_exact_in_view`].
 ///
-/// **`Alt` 併用もここを通る。** `WM_SYSKEYDOWN` 経路（[`KeyEventFilter`]）は素通し集合のキーに
-/// 限りこちらを引き、[`binding::intercept_alt_in_view`] の vkey 単位レーンへは渡さない。混ぜると
-/// 「書いた chord そのもの・フォーカスした側だけ」という約束が `Alt` 段でだけ破れる——`Alt+PageUp`
-/// だけを割り当てると修飾フォールバックで `Shift+Alt+PageUp` も同じコマンドになり、List 専用の
-/// 割当がツリー側の `Alt+←` まで飲み込む。
+/// **A key combined with `Alt` also passes through here.** The `WM_SYSKEYDOWN` route
+/// ([`KeyEventFilter`]) looks up this one only for keys of the pass-through set, and does not
+/// hand them to the per-vkey lane of [`binding::intercept_alt_in_view`]. If they were mixed, the
+/// promise "the chord exactly as written, and only the focused side" would be broken only at the
+/// `Alt` tier — if only `Alt+PageUp` is assigned, `Shift+Alt+PageUp` becomes the same command
+/// through the modifier fallback, and a List-only assignment swallows even `Alt+←` on the tree
+/// side.
 ///
 /// [`binding::intercept_exact_in_view`]: super::binding::intercept_exact_in_view
 /// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
@@ -99,42 +106,51 @@ pub fn intercept_pass_through_key(
     )
 }
 
-/// リストビューでコマンドとして処理すべきキーかどうかを判定
+/// Determines whether it is a key that should be processed as a command in the list view.
 ///
-/// 横取り対象（コントロール既定を抑止して dispatch へ送る）を、chord→Command ID の束縛テーブル
-/// （[`binding::intercept_in_view`]）から導出する（#878）。かつての約 30 キーのハードコード OR 列を
-/// 置き換える。**併記するのは、dispatch の特殊段が実際に処理するキーだけ**（Omnibar 起動
-/// `/`/`:`/`S`・`Esc`）。インクリメンタルサーチの起動キー（設定可能な起動修飾+英字、#1380）・検索中英字は常に横取りする。
+/// The intercept targets (those that suppress the control default and are sent to dispatch) are
+/// derived from the chord -> Command ID binding table ([`binding::intercept_in_view`]) (#878).
+/// This replaces the former hard-coded OR chain of about 30 keys. **The only keys listed
+/// alongside are the ones that the special tier of dispatch actually processes** (the Omnibar
+/// start keys `/`/`:`/`S`, and `Esc`). The start keys of the incremental search (a configurable
+/// start modifier + letter, #1380) and the letters during a search are always intercepted.
 ///
-/// `Insert` / `F4` の単独押下も #878 の置き換えで「抑止のみの予約」として併記が残っていたが、
-/// **転送先に処理が無く、未割当のあいだ横取りしても何も起きないだけ**だったので #1576 で外した
-/// （`End` が #1525 で素通しへ戻ったのと同じ形）。素通し先にも既定は無い——
-/// `ItemListView` の `input::handle_keydown` は `Home` / `Space` / ナビゲーションキーしか見ず、
-/// ツリー（同じ `ItemListView` の Tree モード。`input::handle_tree_keydown`）にもこの 2 キーの既定は無い。唯一変わるのはグループ表示で見出しに
-/// フォーカスがあるときで、`group_focus` が「無関係なキー」として見出しフォーカスを外す
-/// （`F6` など他の未割当キーと同じ扱いになる）。これで本関数の横取りは束縛テーブルから
-/// 導出され、既定表を増減すれば自動で追随する——`binding` の `free_keys` テスト
-/// （`free_keys_are_not_intercepted_in_views`）が「空きキー表に載る chord は横取りしない」を
-/// 等式で固定しているので、同種の併記を足し戻すとそこで落ちる。
+/// A plain press of `Insert` / `F4` was also left listed alongside as a "suppress-only
+/// reservation" by the replacement of #878, but **there was no processing at the forwarding
+/// destination, and intercepting it while unassigned merely did nothing**, so it was removed in
+/// #1576 (the same form as `End` returning to the pass-through in #1525). There is no default at
+/// the pass-through destination either — `input::handle_keydown` of `ItemListView` looks only at
+/// `Home` / `Space` / the navigation keys, and the tree (the Tree mode of the same
+/// `ItemListView`, `input::handle_tree_keydown`) has no default for these 2 keys either. The only
+/// thing that changes is when a heading has focus in the group view: `group_focus` clears the
+/// heading focus as an "unrelated key" (it is treated like other unassigned keys such as `F6`).
+/// With this, the intercept of this function is derived from the binding table, and follows
+/// automatically when the default table grows or shrinks — the `free_keys` test of `binding`
+/// (`free_keys_are_not_intercepted_in_views`) fixes "a chord listed in the free-key table is not
+/// intercepted" by an equation, so if a listing of the same kind is added back, it fails there.
 ///
-/// `Shift` 束縛は [`binding::intercept_shift_in_view`]、`Ctrl` 束縛は
-/// [`binding::intercept_ctrl_in_view`] という別レーンで、**その修飾を押しているときにだけ**引く
-/// （#1574 / #1494）。押下している修飾で引くレーンを分けるのが要点で、混ぜると単独押下
-/// （コントロール既定や、単押し側に書いた別の割当）まで奪ってしまう。逆に
-/// レーンごと無いと、その修飾専用の割当がそのキーに他の束縛が無い限り届かない。`Alt` 束縛は
-/// `WM_SYSKEYDOWN` で届くのでここではなく
-/// [`KeyEventFilter`](crate::presentation::key_event_filter) が
-/// [`binding::intercept_alt_in_view`] で引く。
+/// A `Shift` binding is looked up in [`binding::intercept_shift_in_view`] and a `Ctrl` binding in
+/// [`binding::intercept_ctrl_in_view`], which are separate lanes, and **only while that modifier
+/// is held** (#1574 / #1494). The point is to separate the lanes by the modifiers being held;
+/// if they were mixed, even a plain press (the control default, or a different assignment written
+/// on the plain-press side) would be taken. Conversely, without the lane itself, an assignment
+/// dedicated to that modifier would not arrive unless the key has some other binding. An `Alt`
+/// binding arrives as `WM_SYSKEYDOWN`, so it is not looked up here but by
+/// [`KeyEventFilter`](crate::presentation::key_event_filter) in
+/// [`binding::intercept_alt_in_view`].
 ///
-/// **修飾なしのレーンは `Shift` 押下に依らず引く。** `Shift` まで見て絞ると修飾フォールバックが
-/// 横取りの手前で切れる（`F5` だけを割り当てた状態の `Shift+F5`）。
+/// **The lane without modifiers is looked up regardless of whether `Shift` is held.** If it were
+/// narrowed by looking at `Shift` too, the modifier fallback would be cut off before the
+/// intercept (`Shift+F5` in a state where only `F5` is assigned).
 ///
-/// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラーが
-/// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
-/// 無ければ素通しして終わる（#1575）。
+/// **Keys of the pass-through set (arrows / `PageUp` / `PageDown`) do not come here.** The
+/// per-control handler looks up [`intercept_pass_through_key`] before this function, intercepts
+/// there if there is an exact-match assignment, and otherwise passes through and finishes
+/// (#1575).
 ///
-/// `scope` はフォーカス中のビュー（リスト / ツリー）。`strict_scope` の束縛（`[keybindings.list]` /
-/// `[keybindings.tree]`、#1351）だけが反対側のビューで横取りされなくなる。
+/// `scope` is the focused view (list / tree). Only a `strict_scope` binding
+/// (`[keybindings.list]` / `[keybindings.tree]`, #1351) stops being intercepted in the opposite
+/// view.
 ///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
 /// [`binding::intercept_shift_in_view`]: super::binding::intercept_shift_in_view
@@ -163,10 +179,10 @@ pub fn should_handle_in_list_view(
     )
 }
 
-/// [`should_handle_in_list_view`] の本体。実効起動修飾 `keys`
-/// を引数に取る純関数版（#1380。グローバル
-/// [`binding::isearch_keys`] はテストから差し替えられな
-/// いため）。押下中の修飾と仮想キーは `chord` にまとめて受ける。
+/// The body of [`should_handle_in_list_view`]. A pure-function version that takes the effective
+/// start modifier `keys` as an argument (#1380; because the global
+/// [`binding::isearch_keys`] cannot be swapped from tests). The modifiers being held and the
+/// virtual key are received together as `chord`.
 fn should_handle_in_list_view_with(
     chord: super::binding::Chord,
     is_alpha: bool,
@@ -181,43 +197,47 @@ fn should_handle_in_list_view_with(
         ..
     } = chord;
 
-    // 束縛テーブルに修飾なしの束縛があるコマンドキー。Shift 押下時も引く（修飾フォールバックで
-    // `Shift+F5` が `F5` へ落ちるため）。
+    // A command key that has a binding without modifiers in the binding table. It is looked up
+    // also while Shift is held (because `Shift+F5` falls to `F5` through the modifier fallback).
     //
-    // **`Ctrl`+英字では引かない**（#2585）。`Ctrl`+英字は素の英字へフォールバックしない
-    // （`binding::relaxations`）ので、ここで横取りしても転送先で何も起きず飲み込むだけになる。
-    // `Ctrl`+英字の割当は下の `Ctrl` レーンが拾う。
+    // **It is not looked up for `Ctrl`+letter** (#2585). `Ctrl`+letter does not fall back to the
+    // plain letter (`binding::relaxations`), so even if it were intercepted here, nothing would
+    // happen at the forwarding destination and it would merely be swallowed. An assignment of
+    // `Ctrl`+letter is picked up by the `Ctrl` lane below.
     if !(ctrl_pressed && is_alpha) && super::binding::intercept_in_view(vkey, scope) {
         return true;
     }
 
-    // Shift 専用の束縛があるコマンドキー（#1494）。押下時に Shift が無ければ引かないので、
-    // 単押しは上の判定どおりコントロール既定へ素通しする。
+    // A command key that has a Shift-only binding (#1494). It is not looked up unless Shift is
+    // held, so a plain press passes through to the control default, as in the judgment above.
     if shift_pressed && super::binding::intercept_shift_in_view(vkey, scope) {
         return true;
     }
 
-    // Ctrl 束縛のあるコマンドキー（#1574）。押下時に Ctrl が無ければ引かないので、単独押下は
-    // 上の判定どおりコントロール既定へ素通しする。
+    // A command key that has a Ctrl binding (#1574). It is not looked up unless Ctrl is held, so
+    // a plain press passes through to the control default, as in the judgment above.
     if ctrl_pressed && super::binding::intercept_ctrl_in_view(vkey, scope) {
         return true;
     }
 
-    // テーブル外の特殊段キー。Omnibar 起動（'/'/':'/'S'）と Esc は dispatch の特殊段で処理する。
-    // ここへ「転送先に処理が無いキー」を足すと、未割当のあいだコントロール既定も出ない無反応キーに
-    // なる（#1576 で外した Insert/F4 がその形だった）。Omnibar 起動の 3 キーは特殊段が `Ctrl` 併用を
-    // 見ないので、`Ctrl` 併用では引かない（#2585 で `Ctrl+S` が予約を外れ、無反応キーになるのを防ぐ）。
+    // Special-tier keys outside the table. The Omnibar start keys ('/'/':'/'S') and Esc are
+    // processed on the special tier of dispatch. If a "key with no processing at the forwarding
+    // destination" is added here, it becomes a dead key that produces not even the control
+    // default while unassigned (Insert/F4, removed in #1576, were that form). The 3 Omnibar start
+    // keys are not looked up when combined with `Ctrl`, because the special tier does not look at
+    // `Ctrl` combinations (this prevents `Ctrl+S`, which left the reservation in #2585, from
+    // becoming a dead key).
     if (!ctrl_pressed && matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S)) || vkey == VK_ESCAPE.0 {
         return true;
     }
 
-    // インクリメンタルサーチの起動キー
-    // （設定可能な起動修飾+英字、#1380）。
+    // The start keys of the incremental search
+    // (a configurable start modifier + letter, #1380).
     if is_alpha && keys.direction(chord).is_some() {
         return true;
     }
 
-    // 検索モード中の A-Z
+    // A-Z during the search mode
     if is_searching && is_alpha {
         return true;
     }
@@ -225,7 +245,7 @@ fn should_handle_in_list_view_with(
     false
 }
 
-/// ツリービューでコマンドとして処理すべきキーかどうかを判定
+/// Determines whether it is a key that should be processed as a command in the tree view.
 pub fn should_handle_in_tree_view(
     vkey: u16,
     ctrl_pressed: bool,
@@ -234,7 +254,7 @@ pub fn should_handle_in_tree_view(
     is_alpha: bool,
     is_searching: bool,
 ) -> bool {
-    // リストビューと同じロジックを、ツリーの scope で使用
+    // Use the same logic as the list view, with the tree's scope
     should_handle_in_list_view(
         vkey,
         ctrl_pressed,
@@ -250,7 +270,8 @@ pub fn should_handle_in_tree_view(
 mod tests {
     use super::super::binding::Scope;
     use super::*;
-    // 束縛テーブル導出後は本体で参照しないが、テストのアサーションで使う VK。
+    // VKs that the body no longer references after the derivation from the binding table, but
+    // that the test assertions use.
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_SPACE};
 
     #[test]
@@ -261,8 +282,9 @@ mod tests {
         assert!(!is_navigation_key(KEY_A));
     }
 
-    /// `F5` は更新コマンドの実束縛（#1044）。素通し集合に戻すと束縛より先に効いて
-    /// 更新が無反応になるため、ここで固定する。
+    /// `F5` is the real binding of the refresh command (#1044). If it were put back into the
+    /// pass-through set, it would take effect before the binding and refresh would not respond,
+    /// so this pins it down.
     #[test]
     fn test_f5_is_not_a_navigation_key() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
@@ -285,7 +307,7 @@ mod tests {
     fn test_is_tree_navigation_key() {
         assert!(is_tree_navigation_key(VK_UP.0));
         assert!(is_tree_navigation_key(VK_LEFT.0));
-        // PageUp/Down はリストと同様にコンポーネント既定（ページ移動）へ素通しさせる。
+        // As in the list, PageUp/Down are passed through to the component default (page movement).
         assert!(is_tree_navigation_key(VK_PRIOR.0));
         assert!(is_tree_navigation_key(VK_NEXT.0));
         assert!(!is_tree_navigation_key(VK_RETURN.0));
@@ -293,8 +315,9 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_page_keys_pass_through() {
-        // PageUp/Down はリスト/ツリーとも is_(tree_)navigation_key で素通しさせるため、
-        // コマンドとして横取りしない（横取りすると handler.rs に処理が無く no-op になる）。
+        // PageUp/Down are passed through by is_(tree_)navigation_key in both the list and the
+        // tree, so they are not intercepted as commands (if intercepted, handler.rs has no
+        // processing for them and they would be a no-op).
         assert!(!should_handle_in_list_view(
             VK_PRIOR.0,
             false,
@@ -315,36 +338,39 @@ mod tests {
         ));
     }
 
-    /// `Ctrl` 束縛のあるキーは **`Ctrl` 押下時にだけ**横取りする（#1574）。
+    /// A key with a `Ctrl` binding is intercepted **only while `Ctrl` is held** (#1574).
     ///
-    /// 既定表で `Ctrl` 専用束縛を持つのはタブ操作の 4 キーだけなので、それを代表に取る
-    /// （実機ではこの 4 つを `GlobalKeyHandler` が手前で消費するため、ここが true になっても
-    /// 挙動は変わらない。ユーザーが `[keybindings]` へ書いた `Ctrl` 専用の割当が届くように
-    /// なるのが本題で、そちらは `merge` の
-    /// `binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key` が見る）。
+    /// In the default table, only the 4 tab-operation keys have a `Ctrl`-only binding, so they are
+    /// taken as the representatives (on a real machine `GlobalKeyHandler` consumes these 4
+    /// beforehand, so the behavior does not change even if this becomes true. The real point is
+    /// that a `Ctrl`-only assignment the user wrote in `[keybindings]` now arrives, and that is
+    /// covered by
+    /// `binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key` of `merge`).
     ///
-    /// `ctrl_pressed` のゲートを外すと単押しの `PageUp` / `PageDown` がコントロール既定の
-    /// ページ移動を失う——下段の assert がその変異を捕まえる。
+    /// If the `ctrl_pressed` gate is removed, a plain press of `PageUp` / `PageDown` loses the
+    /// control default's page movement — the assert in the lower part catches that mutation.
     #[test]
     fn test_should_handle_in_list_view_ctrl_only_bindings() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
         for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
                 should_handle_in_list_view(vkey, true, false, false, false, false, Scope::List),
-                "Ctrl+{vkey:#x} は横取りされるべき"
+                "Ctrl+{vkey:#x} should be intercepted"
             );
         }
-        // 単押しは従来どおりコントロール既定へ素通しする。`Insert` / `F4` は #1576 で
-        // ハードコード併記を外したので、Ctrl 専用束縛を持つ 4 キーが揃ってこの形になった。
+        // A plain press passes through to the control default as before. `Insert` / `F4` had their
+        // hard-coded listing removed in #1576, so all 4 keys with a Ctrl-only binding now take
+        // this form.
         for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
                 !should_handle_in_list_view(vkey, false, false, false, false, false, Scope::List),
-                "単押しの {vkey:#x} は素通しすべき"
+                "a plain press of {vkey:#x} should pass through"
             );
         }
-        // Ctrl 束縛を持たない空きキーは Ctrl を押しても横取りしない（英字でないので
-        // インクリメンタルサーチの経路にも乗らない）。`F6` は #1404 で `focus-other-pane` の
-        // 既定キーになったので、未束縛の代表は `F7` に移した。
+        // A free key without a Ctrl binding is not intercepted even if Ctrl is held (it is not a
+        // letter, so it does not get on the incremental search route either). `F6` became the
+        // default key of `focus-other-pane` in #1404, so the representative unbound key was moved
+        // to `F7`.
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
             VK_F7.0,
@@ -439,9 +465,10 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_key_end() {
-        // End は #1525 で既定束縛（直前パターンのマークをトグル）を手放したので横取りしない。
-        // ItemListView / ツリーの既定（末尾へ移動）へ素通しする。`Home` は
-        // `select-all-toggle` の束縛が残るため横取りされたままで、先頭 / 末尾は非対称。
+        // End gave up its default binding (toggling the marks of the previous pattern) in #1525,
+        // so it is not intercepted. It passes through to the default of ItemListView / the tree
+        // (move to the end). `Home` is still intercepted because the binding of
+        // `select-all-toggle` remains, so the start / end are asymmetric.
         assert!(!should_handle_in_list_view(
             VK_END.0,
             false,
@@ -465,29 +492,32 @@ mod tests {
         ));
     }
 
-    /// 単独 `Insert` / `F4` は素通し（#1576）。
+    /// A lone `Insert` / `F4` passes through (#1576).
     ///
-    /// #878 で束縛テーブル導出へ移した際、この 2 キーだけ「抑止のみの予約」としてハードコードの
-    /// 併記が残っていた。転送先（dispatch）に処理が無いので、横取りは**コントロール既定も出ない
-    /// 無反応**を作るだけだった。
+    /// When #878 moved to the derivation from the binding table, only these 2 keys were left with a
+    /// hard-coded listing as a "suppress-only reservation". There is no processing at the
+    /// forwarding destination (dispatch), so intercepting them merely produced a **dead key that
+    /// produces not even the control default**.
     ///
-    /// `F4` は #1494 で `Shift+F4`（ターミナルをここで開く）が入ったため、**`Shift` 段だけが
-    /// 横取りされる**。ここが単押しまで true に戻る変異＝`Shift` レーンを
-    /// [`super::super::binding::intercept_in_view`] へ混ぜ戻した状態で、#1576 の素通しが失われる。
+    /// For `F4`, `Shift+F4` (open a terminal here) was added in #1494, so **only the `Shift` tier
+    /// is intercepted**. The mutation in which this returns to true even for a plain press = the
+    /// state where the `Shift` lane is mixed back into
+    /// [`super::super::binding::intercept_in_view`] loses the pass-through of #1576.
     #[test]
     fn test_should_handle_in_list_view_insert_and_f4_pass_through() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT};
         for vkey in [VK_INSERT.0, VK_F4.0] {
             assert!(
                 !should_handle_in_list_view(vkey, false, false, false, false, false, Scope::List),
-                "単独の {vkey:#x} はリストの既定へ素通しすべき"
+                "a lone {vkey:#x} should pass through to the list's default"
             );
             assert!(
                 !should_handle_in_tree_view(vkey, false, false, false, false, false),
-                "単独の {vkey:#x} はツリーの既定へ素通しすべき"
+                "a lone {vkey:#x} should pass through to the tree's default"
             );
         }
-        // `Shift+Insert` は未束縛のままなので素通し。`Shift+F4` だけが横取りされる（#1494）。
+        // `Shift+Insert` stays unbound, so it passes through. Only `Shift+F4` is intercepted
+        // (#1494).
         assert!(!should_handle_in_list_view(
             VK_INSERT.0,
             false,
@@ -499,17 +529,17 @@ mod tests {
         ));
         assert!(
             should_handle_in_list_view(VK_F4.0, false, true, false, false, false, Scope::List),
-            "Shift+F4 は横取りしてターミナルのコマンドへ送るべき"
+            "Shift+F4 should be intercepted and sent to the terminal command"
         );
         assert!(
             should_handle_in_tree_view(VK_F4.0, false, true, false, false, false),
-            "Shift+F4 は横取りしてターミナルのコマンドへ送るべき"
+            "Shift+F4 should be intercepted and sent to the terminal command"
         );
     }
 
     #[test]
     fn test_should_handle_in_list_view_key_slash() {
-        // '/' は即時フィルター（#642）起動キーとしてリスト/ツリーで横取りする。
+        // '/' is intercepted in the list/tree as the start key of the instant filter (#642).
         assert!(should_handle_in_list_view(
             KEY_SLASH,
             false,
@@ -526,7 +556,7 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_key_s() {
-        // 'S' は検索モード（#649）起動キーとしてリスト/ツリーで横取りする。
+        // 'S' is intercepted in the list/tree as the start key of the search mode (#649).
         assert!(should_handle_in_list_view(
             KEY_S,
             false,
@@ -543,7 +573,7 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_key_q() {
-        // Q は修飾なしでも常にコマンドとして処理される
+        // Q is always processed as a command even without modifiers
         assert!(should_handle_in_list_view(
             KEY_Q,
             false,
@@ -553,7 +583,7 @@ mod tests {
             false,
             Scope::List,
         ));
-        // 検索モード中でも同様
+        // The same during the search mode
         assert!(should_handle_in_list_view(
             KEY_Q,
             false,
@@ -565,16 +595,18 @@ mod tests {
         ));
     }
 
-    /// `Shift` 束縛のあるキーは **`Shift` 押下時にだけ**横取りする（#1494）。
+    /// A key with a `Shift` binding is intercepted **only while `Shift` is held** (#1494).
     ///
-    /// 既定表で `Shift` 専用束縛を持ちながら**単押しが空いている**のは `F4`（ターミナルを
-    /// ここで開く）だけなので、それを代表に取る。`shift_pressed` のゲートを外すと単押しの `F4` が
-    /// #1576 で戻した素通しを失う——下段の assert がその変異を捕まえる。
+    /// In the default table, the only key that has a `Shift`-only binding while **its plain press
+    /// is free** is `F4` (open a terminal here), so it is taken as the representative. If the
+    /// `shift_pressed` gate is removed, a plain press of `F4` loses the pass-through restored in
+    /// #1576 — the assert in the lower part catches that mutation.
     ///
-    /// 単押し側にも束縛があるキー（`Shift+C` / `C` など）は修飾なしのレーンで拾われるので、
-    /// この分離では挙動が変わらない。逆に修飾なしのレーンを `Shift` 非押下に絞ると、
-    /// `Shift+K`（`K` へ修飾フォールバックする打鍵）が横取りの手前で切れる——最後の assert が
-    /// その変異を捕まえる。
+    /// A key that also has a binding on the plain-press side (`Shift+C` / `C`, etc.) is picked up
+    /// by the lane without modifiers, so this separation does not change the behavior. Conversely,
+    /// if the lane without modifiers were narrowed to when `Shift` is not held, `Shift+K` (a
+    /// keystroke that falls back to `K` through the modifier fallback) would be cut off before the
+    /// intercept — the last assert catches that mutation.
     #[test]
     fn test_should_handle_in_list_view_shift_only_bindings() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
@@ -596,7 +628,7 @@ mod tests {
             false,
             Scope::List,
         ));
-        // Shift 束縛を持たない空きキーは Shift を押しても横取りしない。
+        // A free key without a Shift binding is not intercepted even if Shift is held.
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
             VK_F7.0,
@@ -607,7 +639,8 @@ mod tests {
             false,
             Scope::List,
         ));
-        // 修飾なしの束縛は Shift 押下でも引く（`Shift+K` → `K` の修飾フォールバック）。
+        // A binding without modifiers is looked up even while Shift is held (the modifier
+        // fallback `Shift+K` -> `K`).
         assert!(should_handle_in_list_view(
             KEY_K,
             false,
@@ -619,10 +652,12 @@ mod tests {
         ));
     }
 
-    /// インクリメンタルサーチの横取りが実効起動修飾（#1380）に追随すること。
+    /// The intercept of the incremental search follows the effective start modifier (#1380).
     ///
-    /// グローバル [`super::binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れる
-    /// ため、実効値を明示的に渡せる [`should_handle_in_list_view_with`] を直接叩く。
+    /// The global [`super::binding::isearch_keys`] is a single value per process, and swapping it
+    /// from a test would leak into other tests running in parallel, so this directly calls
+    /// [`should_handle_in_list_view_with`], to which the effective value can be passed
+    /// explicitly.
     #[test]
     fn isearch_intercept_follows_keys() {
         use super::super::binding::{Chord, IncrementalSearchKeys, Modifiers};
@@ -635,7 +670,8 @@ mod tests {
             }),
             backward: None,
         };
-        // Alt 設定では Ctrl+J（未束縛の英字）はもう起動キーでないので横取りしない。
+        // With the Alt setting, Ctrl+J (an unbound letter) is no longer a start key, so it is not
+        // intercepted.
         assert!(!should_handle_in_list_view_with(
             Chord {
                 key: KEY_J,
@@ -648,7 +684,7 @@ mod tests {
             alt_keys,
             Scope::List,
         ));
-        // Alt+F はこの設定では起動キーなので横取りする。
+        // Alt+F is a start key in this setting, so it is intercepted.
         assert!(should_handle_in_list_view_with(
             Chord {
                 key: KEY_F,
@@ -670,7 +706,7 @@ mod tests {
             }),
             backward: None,
         };
-        // Shift 設定では未束縛の Shift+F を横取りする。
+        // With the Shift setting, an unbound Shift+F is intercepted.
         assert!(should_handle_in_list_view_with(
             Chord {
                 key: KEY_F,
@@ -688,7 +724,7 @@ mod tests {
             forward: None,
             backward: None,
         };
-        // 割り当てなしでは Ctrl+J（未束縛の英字）も横取りしない。
+        // With no assignment, Ctrl+J (an unbound letter) is not intercepted either.
         assert!(!should_handle_in_list_view_with(
             Chord {
                 key: KEY_J,
@@ -702,8 +738,9 @@ mod tests {
             Scope::List,
         ));
 
-        // 既定（#2585 から forward=Shift）では Shift+F を横取りし、未束縛の Ctrl+J はしない
-        // （`Ctrl+F` は #2587 で検索モードの束縛を得たので、束縛の側から横取りされる）。
+        // By default (forward=Shift since #2585), Shift+F is intercepted and an unbound Ctrl+J is
+        // not (`Ctrl+F` gained a search-mode binding in #2587, so it is intercepted from the
+        // binding side).
         let defaults = IncrementalSearchKeys::default();
         assert!(should_handle_in_list_view_with(
             Chord {
@@ -730,7 +767,8 @@ mod tests {
             Scope::List,
         ));
 
-        // `forward = "Ctrl"` を明示した設定では、従来どおり Ctrl+F を横取りする。
+        // In a setting that explicitly specifies `forward = "Ctrl"`, Ctrl+F is intercepted as
+        // before.
         let ctrl_keys = IncrementalSearchKeys {
             forward: Some(Modifiers {
                 ctrl: true,
@@ -753,12 +791,14 @@ mod tests {
         ));
     }
 
-    /// 割り当てていない `Ctrl`+英字は、素の英字に束縛があっても一覧 / ツリーで横取りしない（#2585）。
+    /// An unassigned `Ctrl`+letter is not intercepted in the list / tree even if the plain letter
+    /// has a binding (#2585).
     ///
-    /// `Ctrl`+英字は素の英字へフォールバックしない（`binding::relaxations`）ので、修飾なしレーンが
-    /// `Ctrl` 押下中に引かれると、転送先で何も起きずに飲み込むだけになる。`Ctrl+S` も同じで、
-    /// Omnibar の検索モード起動（`S`）は `Ctrl` 併用を見ない。対照として、`Ctrl` レーンに載る
-    /// 既定束縛（`Ctrl+K`）は横取りすることも見る。
+    /// `Ctrl`+letter does not fall back to the plain letter (`binding::relaxations`), so if the
+    /// lane without modifiers were looked up while `Ctrl` is held, nothing would happen at the
+    /// forwarding destination and it would merely be swallowed. `Ctrl+S` is the same: the
+    /// Omnibar's search-mode start (`S`) does not look at `Ctrl` combinations. As a control, it
+    /// also checks that a default binding on the `Ctrl` lane (`Ctrl+K`) is intercepted.
     #[test]
     fn unbound_ctrl_alpha_is_not_intercepted() {
         use super::super::binding::{Chord, IncrementalSearchKeys};
@@ -779,16 +819,16 @@ mod tests {
             for key in [KEY_R, KEY_N, KEY_S] {
                 assert!(
                     !should_handle_in_list_view_with(ctrl(key), true, false, defaults, scope),
-                    "Ctrl+{} を横取りしている（{scope:?}）",
+                    "Ctrl+{} is being intercepted ({scope:?})",
                     char::from(key as u8)
                 );
             }
             assert!(
                 should_handle_in_list_view_with(ctrl(KEY_K), true, false, defaults, scope),
-                "Ctrl+K（登録フォルダーへコピー）は Ctrl レーンで横取りする（{scope:?}）"
+                "Ctrl+K (copy to a bookmark) is intercepted on the Ctrl lane ({scope:?})"
             );
         }
-        // 素の英字と `S` は従来どおり横取りする。
+        // A plain letter and `S` are intercepted as before.
         assert!(should_handle_in_list_view_with(
             plain(KEY_R),
             true,
