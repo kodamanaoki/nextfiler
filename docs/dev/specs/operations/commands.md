@@ -667,7 +667,7 @@ menu only one of sign-in and sign-out appears.
 | [Sign in to / out of Google Drive](#sign-in-to--out-of-google-drive) | Menu only | Connects to / disconnects from Google Drive |
 | [Sign in to / out of Dropbox](#sign-in-to--out-of-dropbox) | Menu only | Connects to / disconnects from Dropbox |
 | [Sign in to / out of Box](#sign-in-to--out-of-box) | Menu only | Connects to / disconnects from Box |
-| [Manage Cloud Connections](#manage-cloud-connections) | None | Manages enabling / disabling and the credentials of the cloud connections |
+| [Manage Cloud Connections](#manage-cloud-connections) | None | Lists, adds, edits and deletes the cloud bookmarks (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud) |
 
 ---
 
@@ -7122,13 +7122,16 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 
 #### Manage Cloud Connections
 
-- **Behavior**: Lists the connection targets of cloud storage and manages enabling / disabling and the
-  credentials.
-- **Trigger**: "Manage Cloud Connections..." in the Network menu, and the command palette. There is no
-  default key binding (the hard-coded `Shift+Q` was removed in #2585). It can be assigned as
-  `cloud-manage` in `[keybindings]`.
-- **Details**: When the changes are confirmed, they are saved to the settings file and the cloud section of
-  the folder tree is rebuilt.
+- **Behavior**: Lists the bookmarks whose path is a cloud location and adds, edits and deletes them. It
+  does not handle sign-in, credentials or enabling a service (those are the sign-in / sign-out commands
+  above and the `enabled` key of each service's config section).
+- **Trigger**: "Manage Cloud Connections..." in the Network menu, the command palette, and the context menu
+  of the SharePoint / OneDrive / Google Drive root nodes of the tree. There is no default key binding (the
+  hard-coded `Shift+Q` was removed in #2585). It can be assigned as `cloud-manage` in `[keybindings]`.
+- **Details**: When the dialog closes after an Add, Edit or Delete, the bookmarks are saved to the settings
+  file, the cloud roots of this window's folder tree are reset and every window's folder bar is rebuilt. Open tabs are not touched. For the
+  list, the validation, the lack of a Cancel and the comparison with Manage Connections, see the [Manage
+  Cloud Connections dialog specification](../ui/dialogs/cloud_connections.md).
 
 ---
 
