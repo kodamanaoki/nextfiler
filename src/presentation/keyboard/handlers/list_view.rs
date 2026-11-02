@@ -49,12 +49,14 @@ impl KeyHandler for ListViewKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // ナビゲーションキーは通常処理を許可する。ただし押している修飾とフォーカスに**完全一致**
-        // する割当があるときだけは横取りへ回す（#1575）。既定表はこれらのキーを束縛していないので、
-        // 利用者が `[keybindings]` に書かないかぎりここは従来どおり素通しする。
+        // Navigation keys are allowed their normal handling. Only when there is an assignment that
+        // **exactly matches** the modifiers held and the focus, it turns to interception (#1575).
+        // The default table binds none of these keys, so unless the user writes one in
+        // `[keybindings]`, this passes through as before.
         if self.is_navigation_key(vkey) {
-            // 検索中の `↑`/`↓`（修飾なし）は、該当の移動（#2293）としてメインウィンドウへ
-            // 転送する——コントロール既定のカーソル移動より優先する。
+            // During a search, `↑`/`↓` (unmodified) are forwarded to the main window as the move
+            // to the match (#2293) — this takes priority over the control's default cursor
+            // movement.
             if state.ui.search_state.is_searching
                 && crate::presentation::keyboard::search::forwards_during_search(
                     vkey,
@@ -70,7 +72,8 @@ impl KeyHandler for ListViewKeyHandler {
                 vkey,
                 ctrl_pressed,
                 shift_pressed(provider),
-                // WM_KEYDOWN 経路には Alt 併用キーが来ない（あちらは WM_SYSKEYDOWN）。
+                // Keys combined with Alt never arrive on the WM_KEYDOWN route (those come as
+                // WM_SYSKEYDOWN).
                 false,
                 Scope::List,
             ) {
@@ -81,8 +84,9 @@ impl KeyHandler for ListViewKeyHandler {
         }
 
         let is_alpha = (0x41..=0x5A).contains(&vkey);
-        // インクリメンタルサーチの起動修飾が Alt を含む設定（#1380）でも判定できるよう、
-        // ここで Alt 押下も読んで渡す（`GlobalKeyHandler::handle` と同じ書き方）。
+        // So that the decision also works with a setting where the launch modifier of the
+        // incremental search includes Alt (#1380), read whether Alt is pressed here too and pass
+        // it on (written the same way as `GlobalKeyHandler::handle`).
         let alt_pressed = provider.get_key_state(VK_MENU.0 as i32) < 0;
         if self.should_handle_as_command(
             vkey,
@@ -96,9 +100,10 @@ impl KeyHandler for ListViewKeyHandler {
             return true;
         }
 
-        // 未束縛の A-Z キーは消費するだけで何もしない（WM_CHAR も生まれない）。ネイティブ
-        // ListView 時代は組み込みタイプアヘッドの抑止だったが、#480 以降の一覧には先頭文字
-        // ジャンプ自体が無い（#2348）。ツリー側は素通しだが、届いた先で何も起きないのは同じ。
+        // An unbound A-Z key is only consumed and does nothing (no WM_CHAR is generated either). In
+        // the native ListView era this suppressed the built-in type-to-select, but the list since
+        // #480 has no first-character jump at all (#2348). The tree side passes it through, but
+        // it is the same in that nothing happens where it arrives.
         if is_alpha {
             return true;
         }
@@ -120,7 +125,7 @@ mod tests {
         VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
 
-    /// リストにフォーカスがある状態でキー 1 打を通す。
+    /// Passes one keystroke through with the list focused.
     fn press(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
         let main_hwnd = test_hwnd(1);
         let list_hwnd = test_hwnd(2);
@@ -134,7 +139,7 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// [`press`] の `Shift` 押下版（`ctrl` を併せて指定できる）。
+    /// The `Shift`-pressed version of [`press`] (`ctrl` can be specified together).
     fn press_shifted(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
         let main_hwnd = test_hwnd(1);
         let view_hwnd = test_hwnd(2);
@@ -149,240 +154,252 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// chord × 期待される振り分けの表（#895）。`ListViewKeyHandler` は
-    /// 「素通し / メインウィンドウへ転送 / 消費のみ」の 3 択に振り分ける。
-    /// 転送された先で chord → Command ID を引くのは `binding` の担当（そちらのテスト）。
+    /// A table of chord × expected dispatch (#895). `ListViewKeyHandler` sorts keys into three
+    /// choices: "pass through / forward to the main window / consume only".
+    /// Looking up chord → Command ID at the forwarding destination is the job of `binding` (the
+    /// tests there).
     #[test]
     fn list_view_key_routing_table() {
-        // (vkey, ctrl, 検索中, 期待, 説明)
+        // (vkey, ctrl, searching, expected, description)
         let cases: &[(u16, bool, bool, Outcome, &str)] = &[
-            // --- ナビゲーションキーはリストの既定へ素通し（is_navigation_key）---
-            (VK_UP.0, false, false, Outcome::PassThrough, "↑ は選択移動"),
+            // --- Navigation keys pass through to the list default (is_navigation_key) ---
+            (VK_UP.0, false, false, Outcome::PassThrough, "↑ selects up"),
             (
                 VK_DOWN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "↓ は選択移動",
+                "↓ selects down",
             ),
-            (VK_LEFT.0, false, false, Outcome::PassThrough, "← は列移動"),
-            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ は列移動"),
+            (VK_LEFT.0, false, false, Outcome::PassThrough, "← column"),
+            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ column"),
             (
                 VK_PRIOR.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "PageUp は 1 ページ移動（横取りすると dispatch 側に処理が無く no-op になる）",
+                "PageUp moves by one page (if intercepted, dispatch has no handling and it would \
+                 be a no-op)",
             ),
             (
                 VK_NEXT.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "PageDown も同様",
+                "PageDown likewise",
             ),
             (
                 VK_RETURN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "Enter はリスト側の実行通知に委ねる",
+                "Enter is left to the list's execute notification",
             ),
             (
                 VK_BACK.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "Backspace はリスト側が ILVN_BACKSPACE として扱う",
+                "Backspace is handled by the list as ILVN_BACKSPACE",
             ),
             (
                 VK_TAB.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "Tab は手前の GlobalKeyHandler が先に拾う",
+                "Tab is picked up first by the GlobalKeyHandler in front of this one",
             ),
-            // --- 束縛テーブルにコマンドを持つキーは転送 ---
+            // --- Keys that have a command in the binding table are forwarded ---
             (
                 KEY_K,
                 false,
                 false,
                 Outcome::Forward(KEY_K),
-                "K = 新規フォルダー",
+                "K = New Folder",
             ),
-            (KEY_D, false, false, Outcome::Forward(KEY_D), "D = 削除"),
+            (KEY_D, false, false, Outcome::Forward(KEY_D), "D = delete"),
             (
                 VK_DELETE.0,
                 false,
                 false,
                 Outcome::Forward(VK_DELETE.0),
-                "Delete = 削除",
+                "Delete = delete",
             ),
             (
                 VK_SPACE.0,
                 false,
                 false,
                 Outcome::Forward(VK_SPACE.0),
-                "Space = 選択トグル",
+                "Space = toggle the selection",
             ),
             (
                 VK_HOME.0,
                 false,
                 false,
                 Outcome::Forward(VK_HOME.0),
-                "Home = 全マークトグル",
+                "Home = toggle all marks",
             ),
             (
                 VK_HOME.0,
                 true,
                 false,
                 Outcome::Forward(VK_HOME.0),
-                "Ctrl+Home = 先頭へ移動（#1390）",
+                "Ctrl+Home = move to the first item (#1390)",
             ),
             (
                 VK_END.0,
                 true,
                 false,
                 Outcome::Forward(VK_END.0),
-                "Ctrl+End = 末尾へ移動（#1390）。単押し End の PassThrough とは別に転送する",
+                "Ctrl+End = move to the last item (#1390). Forwarded separately from the \
+                 PassThrough of a plain End",
             ),
             (
                 VK_F2.0,
                 false,
                 false,
                 Outcome::Forward(VK_F2.0),
-                "F2 = 名前の変更",
+                "F2 = rename",
             ),
             (
                 VK_F5.0,
                 false,
                 false,
                 Outcome::Forward(VK_F5.0),
-                "F5 = 最新の情報に更新（#1044 で is_navigation_key の素通しから外した）",
+                "F5 = refresh to the latest information (#1044 removed it from the pass-through \
+                 of is_navigation_key)",
             ),
             (
                 KEY_BACKSLASH,
                 false,
                 false,
                 Outcome::Forward(KEY_BACKSLASH),
-                "\\ = ルートへ",
+                "\\ = go to the root",
             ),
             (
                 KEY_1,
                 false,
                 false,
                 Outcome::Forward(KEY_1),
-                "1 = 単一ペイン",
+                "1 = single pane",
             ),
             (
                 KEY_CARET,
                 false,
                 false,
                 Outcome::Forward(KEY_CARET),
-                "^ = ピン留めトグル",
+                "^ = toggle Pinned",
             ),
-            // --- 束縛テーブル外の特殊段キーも転送（dispatch 側で処理する）---
+            // --- Special-tier keys outside the binding table are forwarded too (dispatch handles
+            // them) ---
             (
                 KEY_SLASH,
                 false,
                 false,
                 Outcome::Forward(KEY_SLASH),
-                "/ = 即時フィルター起動",
+                "/ = start the instant filter",
             ),
             (
                 KEY_COLON,
                 false,
                 false,
                 Outcome::Forward(KEY_COLON),
-                ": = コマンドパレット起動",
+                ": = start the command palette",
             ),
             (
                 KEY_S,
                 false,
                 false,
                 Outcome::Forward(KEY_S),
-                "S = 検索モード起動",
+                "S = start search mode",
             ),
             (
                 VK_ESCAPE.0,
                 false,
                 false,
                 Outcome::Forward(VK_ESCAPE.0),
-                "Esc = 検索終了・D&D 中止",
+                "Esc = end the search, cancel a D&D",
             ),
-            // --- インクリメンタルサーチ（Shift+英字 / 検索中の英字）---
+            // --- Incremental search (Shift+letter / a letter during a search) ---
             (
                 KEY_J,
                 true,
                 false,
                 Outcome::Swallow,
-                "未割当の Ctrl+英字はインクリメンタルサーチを始めず、素の英字と同じ未束縛の扱い（#2585。開始は Shift+英字）",
+                "an unassigned Ctrl+letter does not start the incremental search and is treated as \
+                 unbound, like a plain letter (#2585. Shift+letter starts it)",
             ),
             (
                 KEY_K,
                 true,
                 false,
                 Outcome::Forward(KEY_K),
-                "Ctrl+K は束縛あり（登録転送、#2585 で Shift+C から退避）なので転送",
+                "Ctrl+K is bound (transfer to a bookmark, moved out of Shift+C in #2585), so it is \
+                 forwarded",
             ),
             (
                 KEY_F,
                 false,
                 true,
                 Outcome::Forward(KEY_F),
-                "検索中の英字は照合語へ追加",
+                "a letter during a search is added to the matching word",
             ),
-            // --- 未束縛キー ---
+            // --- Unbound keys ---
             (
                 KEY_F,
                 false,
                 false,
                 Outcome::Swallow,
-                "未束縛の英字は消費のみ（一覧に先頭文字ジャンプは無い、#2348）",
+                "an unbound letter is only consumed (the list has no first-character jump, #2348)",
             ),
             (
                 KEY_W,
                 false,
                 false,
                 Outcome::Swallow,
-                "W も #1525 で既定キーを手放して未束縛の英字になった（ツリーでは素通し）",
+                "W also gave up its default key in #1525 and became an unbound letter (it passes \
+                 through in the tree)",
             ),
             (
                 VK_END.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "End も #1525 で束縛を手放し、リストの既定（末尾へ移動）へ戻った",
+                "End also gave up its binding in #1525 and returned to the list default (move to \
+                 the last item)",
             ),
             (
                 KEY_4,
                 false,
                 false,
                 Outcome::PassThrough,
-                "4 は #1526 で束縛を手放した。英字ではないので消費もせずリストの既定へ落ちる",
+                "4 gave up its binding in #1526. It is not a letter, so it is not even consumed \
+                 and falls to the list default",
             ),
             (
-                // `F6` は #1404 で `focus-other-pane` の既定キーになったので、未束縛の代表は
-                // `F7` に移した。
+                // `F6` became the default key of `focus-other-pane` in #1404, so the representative
+                // unbound key was moved to `F7`.
                 VK_F7.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "未割当 chord は飲み込まずリストの既定へフォールスルーする",
+                "an unassigned chord is not swallowed but falls through to the list default",
             ),
             (
                 KEY_INSERT,
                 false,
                 false,
                 Outcome::PassThrough,
-                "単独 Insert も #1576 でハードコード併記（抑止のみの予約）を外し、素通しへ戻った",
+                "a plain Insert also had its hard-coded companion (a suppress-only reservation) \
+                 removed in #1576 and returned to passing through",
             ),
             (
                 KEY_F4,
                 false,
                 false,
                 Outcome::PassThrough,
-                "単独 F4 も同様（この 2 キーは Ctrl 併用だけがタブ操作）",
+                "a plain F4 likewise (for these 2 keys only the Ctrl combination is a tab \
+                 operation)",
             ),
         ];
 
@@ -395,8 +412,9 @@ mod tests {
         }
     }
 
-    /// 検索中の `↑`/`↓`（修飾なし）は、該当移動としてメインウィンドウへ転送する（#2293）。
-    /// 検索していなければ従来どおり素通し。`Shift+↓`（範囲選択）は検索中でも素通しのまま。
+    /// During a search, `↑`/`↓` (unmodified) are forwarded to the main window as the move to the
+    /// match (#2293). When not searching, they pass through as before. `Shift+↓` (range
+    /// selection) keeps passing through even during a search.
     #[test]
     fn search_arrow_keys_are_forwarded_only_when_searching_and_unmodified() {
         let cases: &[(u16, bool, bool, Outcome, &str)] = &[
@@ -405,35 +423,35 @@ mod tests {
                 true,
                 false,
                 Outcome::Forward(VK_UP.0),
-                "検索中の↑は該当移動へ転送",
+                "↑ during a search is forwarded as the move to the match",
             ),
             (
                 VK_DOWN.0,
                 true,
                 false,
                 Outcome::Forward(VK_DOWN.0),
-                "検索中の↓は該当移動へ転送",
+                "↓ during a search is forwarded as the move to the match",
             ),
             (
                 VK_UP.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "検索していなければ従来どおり素通し",
+                "when not searching, passes through as before",
             ),
             (
                 VK_DOWN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "検索していなければ従来どおり素通し",
+                "when not searching, passes through as before",
             ),
             (
                 VK_DOWN.0,
                 true,
                 true,
                 Outcome::PassThrough,
-                "検索中でも Shift+↓（範囲選択）は素通しのまま",
+                "even during a search, Shift+↓ (range selection) keeps passing through",
             ),
         ];
 
@@ -457,17 +475,18 @@ mod tests {
         }
     }
 
-    /// `Ctrl+Space`（全マーク）・`Shift+Space`（マークサーチトグル）は検索中でも
-    /// `intercept_in_view` が修飾に依らず転送する（#2293、Space は List スコープで修飾なし
-    /// 束縛を持つため）。検索専用操作の入口として実際に転送されることを確かめる。
+    /// `Ctrl+Space` (mark all) and `Shift+Space` (toggle the mark search) are forwarded by
+    /// `intercept_in_view` regardless of the modifiers even during a search (#2293, because Space
+    /// has an unmodified binding in the List scope). Confirms that they are actually forwarded as
+    /// the entry points of the search-only operations.
     #[test]
     fn ctrl_and_shift_space_are_forwarded_during_search() {
         for (ctrl, shift, why) in [
-            (true, false, "Ctrl+Space が検索中の全マークへ届く"),
+            (true, false, "Ctrl+Space reaches mark-all during a search"),
             (
                 false,
                 true,
-                "Shift+Space が検索中のマークサーチトグルへ届く",
+                "Shift+Space reaches the mark search toggle during a search",
             ),
         ] {
             let main_hwnd = test_hwnd(1);
@@ -489,9 +508,9 @@ mod tests {
         }
     }
 
-    /// `Shift`+英字・`Ctrl+Shift`+英字はリストフォーカス時もインクリメンタルサーチの予約
-    /// （#895 / #2585）。A–Z の全 26 文字がコマンドとして横取りされず、必ずメインウィンドウへ
-    /// 転送されること。
+    /// `Shift`+letter and `Ctrl+Shift`+letter are reserved for the incremental search while the
+    /// list has focus too (#895 / #2585). All 26 letters A–Z must not be intercepted as commands
+    /// and must always be forwarded to the main window.
     #[test]
     fn shift_alpha_is_always_forwarded_for_incremental_search() {
         for vkey in KEY_A..=KEY_Z {
@@ -499,7 +518,7 @@ mod tests {
                 assert_eq!(
                     press_shifted(vkey, ctrl, false),
                     Outcome::Forward(vkey),
-                    "{}Shift+{} が検索へ届いていない",
+                    "{}Shift+{} does not reach the search",
                     if ctrl { "Ctrl+" } else { "" },
                     char::from(vkey as u8)
                 );
@@ -507,45 +526,50 @@ mod tests {
         }
     }
 
-    /// 検索中は A–Z の全てが照合語として転送される（コマンドキーでも横取りしない）。
+    /// During a search, all of A–Z are forwarded as the matching word (even a command key is not
+    /// intercepted).
     #[test]
     fn alpha_during_search_is_always_forwarded() {
         for vkey in KEY_A..=KEY_Z {
             assert_eq!(
                 press(vkey, false, true),
                 Outcome::Forward(vkey),
-                "検索中の {} が照合語へ届いていない",
+                "{} during a search does not reach the matching word",
                 char::from(vkey as u8)
             );
         }
     }
 
-    /// 素通し集合のキーは、**既定表で完全一致する束縛があるときだけ**奪われる（#1575）。
+    /// Keys in the pass-through set are stolen **only when the default table has an exact-match
+    /// binding** (#1575).
     ///
-    /// 完全一致レーンを足したことで、これらのキーは初めて「条件つきで横取りされうる」ように
-    /// なった。既定表が非 `Ctrl` で束縛しているものは 1 つも無い
-    /// （`free_keys::no_default_binding_lands_on_a_pass_through_key`）ので、素の状態で奪われるのは
-    /// `Ctrl` 段の 5 つ——タブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` と、ドライブ巡回の
-    /// `Ctrl+←` / `Ctrl+→`（#1491）と、タブ一覧の `Ctrl+↓`（#1392）——だけになる。レーンの条件を
-    /// 緩める変異
-    /// （完全一致を `intercept_in_view` の vkey 単位へ戻す等）はここで落ちる——`Shift+↑` や
-    /// 単押しの `PageUp` まで Forward になるため。
+    /// By adding the exact-match lane, these keys for the first time "can be intercepted
+    /// conditionally". The default table binds none of them without `Ctrl`
+    /// (`free_keys::no_default_binding_lands_on_a_pass_through_key`), so in the plain state only
+    /// 5 keys of the `Ctrl` tier are stolen — `Ctrl+PageUp` / `Ctrl+PageDown` for tab operations,
+    /// `Ctrl+←` / `Ctrl+→` for drive cycling (#1491), and `Ctrl+↓` for the tab list (#1392). A
+    /// mutation that loosens the condition of the lane (such as reverting the exact match to the
+    /// per-vkey unit of `intercept_in_view`) fails here, because even `Shift+↑` and a plain
+    /// `PageUp` would become Forward.
     ///
-    /// `Ctrl+PageUp` / `Ctrl+PageDown` は実機では手前の `GlobalKeyHandler` が消費するので、
-    /// ここが Forward でも挙動は変わらない（転送先で引くのは同じ `IDM_TAB_PREV` /
-    /// `IDM_TAB_NEXT`）。`Ctrl` レーンが元々このキーを横取り対象と見なしていた
-    /// （`key_mapping` の `test_should_handle_in_list_view_ctrl_only_bindings`）のに、素通しの
-    /// 早期 return がその手前にあって届いていなかったのが揃った形。
+    /// On a real machine `Ctrl+PageUp` / `Ctrl+PageDown` are consumed by the `GlobalKeyHandler` in
+    /// front, so the behavior does not change even if this is Forward (what is looked up at the
+    /// forwarding destination is the same `IDM_TAB_PREV` / `IDM_TAB_NEXT`). It brings into line
+    /// the fact that the `Ctrl` lane originally regarded these keys as interception targets
+    /// (`test_should_handle_in_list_view_ctrl_only_bindings` in `key_mapping`) while the early
+    /// return of the pass-through sat in front of it and kept them from arriving.
     ///
-    /// **逆向き（利用者が割り当てたら横取りされる）はここでは見られない。** 横取りの可否は
-    /// プロセス全体で 1 つの実効表（`binding::table()`）に依存し、テストからは差し替えられない
-    /// ため。そちらは束縛表を明示的に渡せる `binding::merge` 側
-    /// （`pass_through_keys_can_be_bound_and_are_intercepted` ほか）と実機検証で見ている。
+    /// **The reverse direction (intercepted once the user assigns it) cannot be checked here.**
+    /// Whether to intercept depends on the one effective table for the whole process
+    /// (`binding::table()`), which a test cannot swap. That is checked on the `binding::merge`
+    /// side, which can be given a binding table explicitly
+    /// (`pass_through_keys_can_be_bound_and_are_intercepted` and others), and by in-app
+    /// verification.
     #[test]
     fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F10;
-        // `F10` は WM_SYSKEYDOWN 経路（`key_event_filter`）なのでここには来ないが、
-        // 万一 WM_KEYDOWN で来ても奪わないことまで固定しておく。
+        // `F10` comes on the WM_SYSKEYDOWN route (`key_event_filter`), so it does not arrive
+        // here, but pin that it is not stolen even if it came as WM_KEYDOWN.
         let keys = [
             VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_PRIOR.0, VK_NEXT.0, VK_F10.0,
         ];
@@ -565,10 +589,11 @@ mod tests {
                         handler.handle(vkey, ctrl, &state, &msg, &provider),
                         provider.take_sent(),
                     );
-                    // 既定表がこの帯で握っているのは `Ctrl` 段の 5 つだけ——タブ操作の
-                    // `Ctrl+PageUp` / `Ctrl+PageDown`（#878）と、ドライブ巡回の
-                    // `Ctrl+←` / `Ctrl+→`（#1491）と、タブ一覧の `Ctrl+↓`（#1392）。`Shift` を
-                    // 足すと完全一致しないので素通しへ戻る（`Ctrl+Shift+←` は範囲選択のまま）。
+                    // The default table holds only 5 keys of the `Ctrl` tier in this band —
+                    // `Ctrl+PageUp` / `Ctrl+PageDown` for tab operations (#878), `Ctrl+←` /
+                    // `Ctrl+→` for drive cycling (#1491), and `Ctrl+↓` for the tab list (#1392).
+                    // Adding `Shift` is no exact match, so it returns to passing through
+                    // (`Ctrl+Shift+←` stays a range selection).
                     let is_ctrl_binding = ctrl
                         && !shift
                         && (vkey == VK_PRIOR.0
@@ -583,7 +608,7 @@ mod tests {
                     };
                     assert_eq!(
                         got, expected,
-                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} の振り分けが違う"
+                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} is dispatched wrongly"
                     );
                 }
             }

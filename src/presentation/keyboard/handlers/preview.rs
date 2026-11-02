@@ -1,50 +1,56 @@
-//! プレビューペインのキー処理（#1362）。
+//! Key handling of the preview pane (#1362).
 //!
-//! プレビューは #1361 まで入力を受けない表示専用の窓だったため、キーの振り分けにも席が無かった。
-//! 本文内検索を載せるにあたって [`ActiveControl::Preview`] / [`ActiveControl::PreviewFind`] の
-//! 2 レーンを足し、その受け口をここに置く。
+//! Up to #1361 the preview was a display-only window that took no input, so key dispatch had no
+//! room for it either. To add in-body search, two lanes, [`ActiveControl::Preview`] and
+//! [`ActiveControl::PreviewFind`], were added, and their receiving end is placed here.
 //!
 //! [`ActiveControl::Preview`]: crate::presentation::key_event_filter
 //! [`ActiveControl::PreviewFind`]: crate::presentation::key_event_filter
 //!
-//! # 一覧のキーは 1 つも奪わない
+//! # Not a single list key is stolen
 //!
-//! ここで拾うのは**プレビューにフォーカスがある間だけ**で、`should_handle_in_list_view` の
-//! 各レーン（インクリメンタルサーチ・束縛テーブル）はそもそも引かれない。だから本文の
-//! `Ctrl+C`（EDIT の既定動作）にも束縛は要らず、検索の起動に `/` を使っても一覧の
-//! フィルター起動（`handler.rs` の特殊段）とは構造的に別物になる。`Ctrl+A` をここで消費して
-//! いるのも同じ理由で、一覧のインクリメンタルサーチからは 1 文字も奪っていない。
+//! What is picked up here is **only while the preview has focus**, and the lanes of
+//! `should_handle_in_list_view` (the incremental search and the binding table) are not consulted
+//! at all. So the body's `Ctrl+C` (the EDIT default behavior) needs no binding either, and even
+//! if `/` is used to start the search, it is structurally a different thing from the list's
+//! filter launch (the special tier of `handler.rs`). The same is why `Ctrl+A` is consumed here:
+//! not a single character is stolen from the list's incremental search.
 //!
-//! # ただし「本文のキーはすべて EDIT へ渡る」わけではない
+//! # But "all keys of the body go to the EDIT" is not true
 //!
-//! このレーンが引かれるのは [`GlobalKeyHandler`](super::global) の**後**なので、そちらが先に
-//! 拾う chord はプレビュー本文でも同じ動作になる——
-//! フォーカス非依存の束縛（`F1` 等）・`Tab`・`Ctrl+{Insert, F4, PageUp, PageDown}`（タブ操作）。
-//! **`Ctrl+Insert` は EDIT の標準コピー chord の一方だが、ここでは新規タブになる**（`Ctrl+C` は
-//! グローバル段に無いので本文でそのままコピーに使える）。`Ctrl+C` は**矩形選択があるときだけ
-//! ここで消費する**（#2003）——無ければ EDIT の既定コピーへ素通しする従来どおりの動作になる。
+//! This lane is consulted **after** the [`GlobalKeyHandler`](super::global), so a chord that it
+//! picks up first behaves the same in the preview body too — focus-independent bindings (`F1`
+//! and others), `Tab`, and `Ctrl+{Insert, F4, PageUp, PageDown}` (tab operations).
+//! **`Ctrl+Insert` is one of the standard copy chords of an EDIT, but here it becomes a new
+//! tab** (`Ctrl+C` is not in the global tier, so the body can use it for copying as it is).
+//! `Ctrl+C` is **consumed here only when there is a rectangular selection** (#2003) — if there is
+//! none, it passes through to the default copy of the EDIT as before.
 //!
-//! # `Alt` 併用キーは別の経路（`WM_SYSKEYDOWN`）で届く
+//! # Keys combined with `Alt` arrive by a different route (`WM_SYSKEYDOWN`)
 //!
-//! `Alt+Shift+矢印/Home/End`（矩形選択のキーボード伸長、#2050）は `WM_KEYDOWN` ではなく
-//! `WM_SYSKEYDOWN` で届く。`KeyEventFilter` の syskey 分岐は束縛表を引く一覧 / ツリーのレーン
-//! とは別に、プレビュー本文へフォーカスがあるときだけ [`PreviewKeyHandler::handle_body_syskey`]
-//! を呼ぶ。消費するのは `Shift` 併用のその 6 キーだけで、`Alt+←` / `Alt+→`（履歴移動）は
-//! `Shift` の有無で区別される——プレビューのレーンでは従来どおり素通し（EDIT は何もしない）。
+//! `Alt+Shift+arrow/Home/End` (keyboard extension of the rectangular selection, #2050) arrive not
+//! as `WM_KEYDOWN` but as `WM_SYSKEYDOWN`. Separately from the list / tree lanes that look up the
+//! binding table, the syskey branch of `KeyEventFilter` calls
+//! [`PreviewKeyHandler::handle_body_syskey`] only when the preview body has focus. It consumes
+//! only those 6 keys combined with `Shift`, and `Alt+←` / `Alt+→` (history navigation) are
+//! distinguished by the presence of `Shift` — in the preview lane they pass through as before
+//! (the EDIT does nothing).
 //!
-//! # 詳細タブのタグのチップ（#2611）
+//! # The tag chips of the Details tab (#2611)
 //!
-//! 詳細タブには EDIT が無く、フォーカスはホスト自身が持つ。そこでは `←` `→` `Home` `End` で
-//! チップを選び、`Enter` で押し、`Delete` で「×」を押す。消費するのは [`PreviewBodyState::chips`]
-//! が真（詳細タブでキーで選べるチップがある）の間だけ、`Delete` は選択中が「×」付きのときだけで、
-//! テキスト・画像の表示中は従来どおり素通し（#1379）。`Ctrl` / `Shift` 併用は別の chord なので奪わない（修飾併用は奪わない）。
+//! The Details tab has no EDIT, and the host itself holds the focus. There, `←` `→` `Home` `End`
+//! select a chip, `Enter` presses it, and `Delete` presses its "×". It consumes only while
+//! [`PreviewBodyState::chips`] is true (the Details tab has a chip that can be selected by key),
+//! `Delete` only when the selected chip has a "×", and while text or an image is shown the keys
+//! pass through as before (#1379). Combinations with `Ctrl` / `Shift` are different chords, so
+//! they are not stolen (modifier combinations are not stolen).
 //!
-//! # 検索の入力欄はグローバル段より手前で打ち切る
+//! # The find input is cut off before the global tier
 //!
-//! 入力欄は**テキストを打つ場所**なので、`KeyEventFilter` はここを
-//! [`GlobalKeyHandler`](super::global) より手前で処理する。通してしまうと `Tab` や
-//! フォーカス非依存の束縛（`F1` 等）が先に奪われて入力欄に届かない（インラインリネームの EDIT を
-//! 早期 return で守っているのと同じ理由）。
+//! The input field is **a place to type text**, so `KeyEventFilter` handles it before the
+//! [`GlobalKeyHandler`](super::global). If it were let through, `Tab` and the focus-independent
+//! bindings (`F1` and others) would be taken first and never reach the input field (the same
+//! reason the EDIT of the inline rename is protected by an early return).
 
 use super::KeyboardStateProvider;
 use crate::presentation::components::menu;
@@ -63,35 +69,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_COMMAND};
 
-/// 本文のキー処理が見るホストの状態（#1362）。
+/// The state of the host that the key handling of the body looks at (#1362).
 ///
-/// `PreviewHost` そのものを渡さないのは、窓を作らずに表を固定できるようにするため
-/// （他のハンドラーと同じく `RecordingProvider` で「何を送ったか」を観測する）。
+/// `PreviewHost` itself is not passed so that the table can be pinned without creating a window
+/// (as with the other handlers, what was sent is observed with a `RecordingProvider`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewBodyState {
-    /// テキストを映しているか（＝検索できるか）。
+    /// Whether text is shown (i.e. whether it can be searched).
     pub shows_text: bool,
-    /// 画像を映しているか（＝回転・反転が効くか、#1488）。
+    /// Whether an image is shown (i.e. whether rotate / flip work, #1488).
     pub shows_image: bool,
-    /// 検索バーが開いているか（＝`Esc` に閉じる先があるか）。
+    /// Whether the find bar is open (i.e. whether `Esc` has something to close).
     pub find_open: bool,
-    /// 矩形選択があるか（＝`Ctrl+C`・`Esc` をこのレーンで消費するか、#2003）。
+    /// Whether there is a rectangular selection (i.e. whether this lane consumes `Ctrl+C` and
+    /// `Esc`, #2003).
     pub block_selected: bool,
-    /// 詳細タブでタグのチップが 1 つ以上キーで選べるか（＝`←` `→` `Home` `End` `Enter` を
-    /// 消費するか、#2611）。
+    /// Whether the Details tab has one or more tag chips selectable by key (i.e. whether it
+    /// consumes `←` `→` `Home` `End` `Enter`, #2611).
     pub chips: bool,
-    /// 選んでいるチップが「×」付きか（＝`Delete` を消費するか、#2611）。
+    /// Whether the selected chip has a "×" (i.e. whether it consumes `Delete`, #2611).
     pub chip_removable: bool,
-    /// フローティングの別窓（#1443）で出しているならその窓。`←` `→` を送りに、取り消すものが
-    /// 無いときの `Esc` を「閉じる」に使う。右ドックでは `None`（従来どおり素通し）。ホストは
-    /// 器を知らないので、`KeyEventFilter` が詰める。
+    /// The window, if it is shown in a floating separate window (#1443). `←` `→` are used for
+    /// advancing, and `Esc` when there is nothing to cancel is used for "close". `None` in the
+    /// right dock (pass through as before). The host does not know the container, so
+    /// `KeyEventFilter` fills it in.
     pub floating_window: Option<HWND>,
 }
 
-/// プレビューペインにフォーカスがあるときのキー処理。
+/// Key handling while the preview pane has focus.
 pub struct PreviewKeyHandler {
-    /// コマンド（`WM_COMMAND`）の宛先。矩形のコピーだけがここへ行く（他はホストへの
-    /// 私有メッセージ）。
+    /// The destination of commands (`WM_COMMAND`). Only the copy of the rectangle goes here (the
+    /// rest are private messages to the host).
     main_hwnd: HWND,
 }
 
@@ -100,10 +108,11 @@ impl PreviewKeyHandler {
         Self { main_hwnd }
     }
 
-    /// 本文（ホスト自身か本文の EDIT）にフォーカスがあるとき。
+    /// When the body (the host itself or the EDIT of the body) has focus.
     ///
-    /// 消費するのは検索の開閉だけで、残りは EDIT の既定処理へ渡す——選択・コピー・スクロール・
-    /// `PageUp`/`Home` はすべて Win32 の実装が担う。
+    /// It consumes only opening and closing the search, and hands the rest to the default
+    /// handling of the EDIT — selection, copying, scrolling and `PageUp`/`Home` are all carried
+    /// by the Win32 implementation.
     pub fn handle_body(
         &self,
         vkey: u16,
@@ -112,9 +121,10 @@ impl PreviewKeyHandler {
         state: PreviewBodyState,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // 詳細タブのタグのチップ（#2611）。詳細タブには EDIT が無くフォーカスはホスト自身なので、
-        // `←` `→` `Home` `End` `Enter` `Delete` はここへ届く。**チップが無い（テキスト・画像表示や
-        // タグ欄なし）ときは消費しない**（#1379）。`Delete` は選んでいるチップが「×」付きのときだけ。
+        // The tag chips of the Details tab (#2611). The Details tab has no EDIT and the focus is on
+        // the host itself, so `←` `→` `Home` `End` `Enter` `Delete` arrive here. **When there is no
+        // chip (text or image shown, or no tag field) it does not consume** (#1379). `Delete` only
+        // when the selected chip has a "×".
         if !ctrl_pressed && !super::shift_pressed(provider) && state.chips {
             let msg = match vkey {
                 v if v == VK_LEFT.0 => Some((NFPV_CHIP_STEP, ChipStep::Prev.to_wparam())),
@@ -130,10 +140,12 @@ impl PreviewKeyHandler {
                 return true;
             }
         }
-        // フローティングの別窓（#1443）では `←` `→` で前後のファイルへ送る（めくり読み）。
-        // 送りはコマンドと同じ `IDM_PREVIEW_NEXT` / `PREV` へ落とす（端のトースト・越境の規則も
-        // 同じ）。**テキスト表示中は奪わない**——本文の EDIT のキャレット移動に要る。チップ（上）を
-        // 選べる詳細タブではそちらが先に取る。右ドックでは従来どおり消費しない（#1379）。
+        // In the floating separate window (#1443), `←` `→` advance to the previous / next file
+        // (flip-through reading). The advance lands on the same `IDM_PREVIEW_NEXT` / `PREV` as the
+        // commands (the rules for the toast at the edge and for boundary crossing are the same
+        // too). **It does not steal while text is shown** — the caret movement of the EDIT of the
+        // body needs them. In the Details tab where chips (above) can be selected, the chips take
+        // them first. In the right dock it does not consume, as before (#1379).
         if state.floating_window.is_some()
             && !ctrl_pressed
             && !super::shift_pressed(provider)
@@ -149,32 +161,37 @@ impl PreviewKeyHandler {
                 return true;
             }
         }
-        // `/` で検索バーを開く。`Ctrl+/` は別物なので通す。
+        // `/` opens the find bar. `Ctrl+/` is a different thing, so let it through.
         //
-        // **探す本文が無いときは消費しない。** 画像や PDF を映している間に握り潰すと、
-        // 何も起きないのにキーだけ消える「無反応キー」が 1 つ増える（#1379 の原則）。
+        // **When there is no body to search, it does not consume.** If it were swallowed while an
+        // image or a PDF is shown, one more "key with no response" would appear, where nothing
+        // happens and only the key disappears (the principle of #1379).
         if vkey == KEY_SLASH && !ctrl_pressed && state.shows_text {
             provider.send_message(host_hwnd, NFPV_OPEN_FIND, WPARAM(0), LPARAM(0));
             return true;
         }
-        // 帯を開いたまま本文をクリックして戻ってきた場合の `Esc`。**開いていないときは
-        // 消費しない**——プレビューの `Esc` に別の意味を持たせないためで、閉じるものが無い
-        // のに握り潰すと「効かないキー」が 1 つ増える。
+        // `Esc` when the user clicked the body and came back with the bar still open. **When it
+        // is not open, it does not consume** — so as not to give `Esc` another meaning in the
+        // preview, and if it were swallowed although there is nothing to close, one more "key
+        // that does nothing" would appear.
         if vkey == VK_ESCAPE.0 && state.find_open {
             provider.send_message(host_hwnd, NFPV_CLOSE_FIND, WPARAM(0), LPARAM(0));
             return true;
         }
-        // 帯が閉じている（または無い）ときの `Esc` は矩形選択（#2003）を捨てる。**帯が開いて
-        // いればそちらを先に閉じる**（上の分岐）——2 回 `Esc` を押すことになるが、1 回で両方
-        // 消すと「何を消したか」が利用者から見えなくなる。矩形が無ければ消費しない（#1379）。
+        // `Esc` while the bar is closed (or absent) drops the rectangular selection (#2003). **If
+        // the bar is open, that is closed first** (the branch above) — `Esc` has to be pressed
+        // twice, but if one press cleared both, the user could no longer see "what was cleared".
+        // If there is no rectangle, it does not consume (#1379).
         if vkey == VK_ESCAPE.0 && state.block_selected {
             provider.send_message(host_hwnd, NFPV_CLEAR_BLOCK, WPARAM(0), LPARAM(0));
             return true;
         }
-        // 別窓（#1443）では、取り消すもの（検索の帯・矩形）が無いときの `Esc` で別窓を閉じる。
-        // 閉じる本体は `×` と同じ（別窓の `WM_CLOSE` → 主窓へ「閉じる」を投函）。右ドックでは
-        // `Esc` に別の意味を持たせない（上の 2 分岐のコメント）。修飾つき（`Shift+Esc` など）は
-        // 別の chord なので閉じない（`←` `→` と同じ扱い）。
+        // In the separate window (#1443), `Esc` when there is nothing to cancel (the find bar,
+        // the rectangle) closes the window. What does the closing is the same as `×` (`WM_CLOSE`
+        // of the separate window → post "close" to the main window). In the right dock `Esc` is
+        // not given another meaning (the comments of the 2 branches above). With a modifier
+        // (`Shift+Esc` and so on) it is a different chord, so it does not close (handled the same
+        // as `←` `→`).
         if vkey == VK_ESCAPE.0
             && !ctrl_pressed
             && !super::shift_pressed(provider)
@@ -183,26 +200,28 @@ impl PreviewKeyHandler {
             provider.send_message(window, WM_CLOSE, WPARAM(0), LPARAM(0));
             return true;
         }
-        // `Ctrl+A` で本文をすべて選ぶ。
+        // `Ctrl+A` selects the whole body.
         //
-        // **読み取り専用（`ES_READONLY`）の EDIT は `Ctrl+A` を実装していない**（実測。同じ窓を
-        // `EM_SETREADONLY(0)` で書き込み可へ戻すと効き、書き込み可の検索入力欄でも効く）。
-        // `Ctrl+C` と違って既定処理に任せられないので、ここで拾って `EM_SETSEL` へ変える。
+        // **A read-only (`ES_READONLY`) EDIT does not implement `Ctrl+A`** (measured. It works
+        // when the same window is returned to writable with `EM_SETREADONLY(0)`, and it works in
+        // the writable find input field too). Unlike `Ctrl+C` it cannot be left to the default
+        // handling, so it is picked up here and turned into `EM_SETSEL`.
         //
-        // 一覧のインクリメンタルサーチ（`Shift`+英字）は**このレーンでは引かれない**ので、
-        // ここで消費しても一覧のキーは 1 つも減らない。
+        // The list's incremental search (`Shift`+letter) is **not consulted in this lane**, so
+        // even if it is consumed here, not a single list key is lost.
         if vkey == KEY_A && ctrl_pressed && state.shows_text {
             provider.send_message(host_hwnd, NFPV_SELECT_ALL, WPARAM(0), LPARAM(0));
             return true;
         }
-        // `Ctrl+C` は**矩形選択があるときだけ**消費する（#2003）。EDIT 自身の（線形の）選択は
-        // 既定処理がそのままコピーするので、矩形が無ければここは何もせず素通しにする——
-        // グローバル段に `Ctrl+C` は無いので、素通しの先は EDIT の既定コピーになる。
+        // `Ctrl+C` is consumed **only when there is a rectangular selection** (#2003). The EDIT's
+        // own (linear) selection is copied by the default handling as it is, so without a
+        // rectangle this does nothing and passes through — the global tier has no `Ctrl+C`, so
+        // what it passes through to is the default copy of the EDIT.
         //
-        // **送るのはホストへの私有メッセージではなく `IDM_PREVIEW_COPY_TEXT` のコマンド。**
-        // 右クリックの「選択範囲をコピー」と同じ `PreviewController::copy_text` へ落とし、
-        // クリップボードに載らなかったときのトーストを 1 か所から出す（ホストは
-        // `WindowState` を持たず、ログに書いても利用者には届かない）。
+        // **What is sent is not a private message to the host but the `IDM_PREVIEW_COPY_TEXT`
+        // command.** It lands on the same `PreviewController::copy_text` as the right-click "Copy
+        // Selection", and the toast for when nothing reached the clipboard is shown from one place
+        // (the host has no `WindowState`, and writing it to the log would not reach the user).
         if vkey == KEY_C && ctrl_pressed && state.block_selected {
             provider.send_message(
                 self.main_hwnd,
@@ -212,7 +231,7 @@ impl PreviewKeyHandler {
             );
             return true;
         }
-        // `[` / `]` で画像を左右へ 90 度回す（#1488）。
+        // `[` / `]` rotate the image 90 degrees left / right (#1488).
         if let Some(op) = Self::image_op_for_key(vkey, ctrl_pressed, state) {
             provider.send_message(host_hwnd, NFPV_IMAGE_OP, op.to_wparam(), LPARAM(0));
             return true;
@@ -220,15 +239,18 @@ impl PreviewKeyHandler {
         false
     }
 
-    /// 本文にフォーカスがあるときの `WM_SYSKEYDOWN`（`Alt` 併用、#2050）。
+    /// `WM_SYSKEYDOWN` while the body has focus (combined with `Alt`, #2050).
     ///
-    /// 消費するのは **`Alt+Shift+{↑, ↓, ←, →, Home, End}`** だけ。矩形選択（#2003）の対角を
-    /// 1 歩動かす [`NFPV_BLOCK_STEP`] をホストへ送る（矩形が無ければホスト側がキャレットを
-    /// anchor にして始める）。それ以外は `false` で既定処理へ渡す——`Alt+←` / `Alt+→` は
-    /// `Shift` の有無で区別され、`Ctrl` 併用は別の chord なので握り潰さない。
+    /// It consumes only **`Alt+Shift+{↑, ↓, ←, →, Home, End}`**. It sends the host
+    /// [`NFPV_BLOCK_STEP`], which moves the diagonal of the rectangular selection (#2003) by one
+    /// step (if there is no rectangle, the host side starts it with the caret as the anchor).
+    /// Anything else is handed to the default handling with `false` — `Alt+←` / `Alt+→` are
+    /// distinguished by the presence of `Shift`, and the combination with `Ctrl` is a different
+    /// chord, so it is not swallowed.
     ///
-    /// **テキストを映していないときは消費しない**（#1379 の原則。画像や PDF で奪うと無反応キーが
-    /// 6 つ増える）。矩形の有無は見ない——無いときが「作る」操作だから。
+    /// **When text is not shown, it does not consume** (the principle of #1379. Stealing them
+    /// for an image or a PDF would add 6 keys with no response). It does not look at whether a
+    /// rectangle exists — because the case where there is none is the "create" operation.
     pub fn handle_body_syskey(
         &self,
         vkey: u16,
@@ -253,7 +275,7 @@ impl PreviewKeyHandler {
         true
     }
 
-    /// `Alt+Shift+` の 6 キーを矩形の 1 歩へ写す（#2050）。
+    /// Maps the 6 keys of `Alt+Shift+` to one step of the rectangle (#2050).
     fn block_step_for_key(vkey: u16) -> Option<BlockStep> {
         match vkey {
             v if v == VK_UP.0 => Some(BlockStep::Up),
@@ -266,21 +288,23 @@ impl PreviewKeyHandler {
         }
     }
 
-    /// 画像を映しているあいだのキーを操作へ写す（#1488）。
+    /// Maps the keys while an image is shown to an operation (#1488).
     ///
-    /// # なぜ `[` / `]` なのか
+    /// # Why `[` / `]`
     ///
-    /// **この 2 つは `[keybindings]` に書けない。** `parse::key_to_vk` が chord として受ける記号は
-    /// `\` `:` `^` `/` の 4 種だけなので、ここで使っても束縛テーブルと**恒久に**衝突せず、
-    /// 利用者の割り当て先も 1 つも減らない。単押しの英字は残り 4 個（`F` / `H` / `J` / `W`）
-    /// しかなく、#1379 の原則 1（空いていても配らない）に照らすと、プレビュー限定の操作へ
-    /// そこから取るのは高くつく。
+    /// **These two cannot be written in `[keybindings]`.** The only symbols that
+    /// `parse::key_to_vk` accepts as a chord are the 4 kinds `\` `:` `^` `/`, so using them here
+    /// never collides with the binding table **permanently**, and not a single place for the
+    /// user's assignments is lost. Plain-press letters are down to the last 4 (`F` / `H` / `J` /
+    /// `W`), and judged by principle 1 of #1379 (no default key is handed out even if it is
+    /// free), taking one from there for a preview-only operation is expensive.
     ///
-    /// 反転と倍率にキーを配らないのも同じ原則による。常設の入口はプレビューの右クリックと
-    /// コマンドパレットで、要る人は `[keybindings]` から任意のキーへ割り当てられる。
+    /// Not handing out keys for flipping and zooming is by the same principle. The permanent
+    /// entry points are the right-click menu of the preview and the command palette, and whoever
+    /// needs them can assign any key from `[keybindings]`.
     ///
-    /// **画像を映していないときは消費しない**（#1379）。本文表示中に `[` を奪うと、検索語に
-    /// `[` を打てなくなる。
+    /// **When no image is shown, it does not consume** (#1379). If `[` were stolen while the body
+    /// is shown, `[` could no longer be typed into a search word.
     fn image_op_for_key(vkey: u16, ctrl_pressed: bool, state: PreviewBodyState) -> Option<ImageOp> {
         if ctrl_pressed || !state.shows_image {
             return None;
@@ -292,10 +316,11 @@ impl PreviewKeyHandler {
         }
     }
 
-    /// 検索バーの入力欄にフォーカスがあるとき。
+    /// When the input field of the find bar has focus.
     ///
-    /// 語の打鍵そのものは EDIT へ渡し（`EN_CHANGE` を受けたホストが照合し直す）、ここで扱うのは
-    /// 候補の巡回と閉じ方だけ。
+    /// The keystrokes of the word itself go to the EDIT (the host that receives `EN_CHANGE`
+    /// matches again), and what is handled here is only cycling through the candidates and how
+    /// to close.
     pub fn handle_find(
         &self,
         vkey: u16,
@@ -312,11 +337,11 @@ impl PreviewKeyHandler {
                 }
             }
             v if v == VK_ESCAPE.0 => NFPV_CLOSE_FIND,
-            // `Tab` は帯を閉じて本文へ戻す。EDIT へ渡しても何も起きず、`Esc` を知らない利用者が
-            // 入力欄に閉じ込められるため、抜け道をもう 1 つ用意する（続けて `Tab` を押せば
-            // 通常の巡回に戻る）。
+            // `Tab` closes the bar and returns to the body. Handing it to the EDIT would do
+            // nothing and a user who does not know `Esc` would be trapped in the input field, so
+            // one more way out is provided (pressing `Tab` again returns to the normal cycle).
             v if v == VK_TAB.0 => NFPV_CLOSE_FIND,
-            // それ以外は語の入力。EDIT の既定処理へ渡す。
+            // Everything else is word input. Hand it to the default handling of the EDIT.
             _ => return false,
         };
         provider.send_message(host_hwnd, msg, WPARAM(0), LPARAM(0));
@@ -343,14 +368,15 @@ mod tests {
         test_hwnd(MAIN)
     }
 
-    /// キー 1 打の結果。`Sent::Other` に載る私有メッセージ ID をそのまま見る。
+    /// The result of one keystroke. Looks at the private message ID carried in `Sent::Other` as
+    /// it is.
     fn body_in(vkey: u16, ctrl: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
         let consumed = PreviewKeyHandler::new(main()).handle_body(vkey, ctrl, host(), state, &p);
         (consumed, p.take_sent())
     }
 
-    /// テキストを映していて検索は閉じている、という既定の状態。
+    /// The default state: text is shown and the search is closed.
     fn body(vkey: u16, ctrl: bool, find_open: bool) -> (bool, Vec<Sent>) {
         body_in(
             vkey,
@@ -367,7 +393,8 @@ mod tests {
         )
     }
 
-    /// 画像を映している状態（#1488）。本文は無いので検索も選択も対象が無い。
+    /// The state where an image is shown (#1488). There is no body, so neither search nor
+    /// selection has a target.
     fn image(vkey: u16, ctrl: bool) -> (bool, Vec<Sent>) {
         body_in(
             vkey,
@@ -384,7 +411,8 @@ mod tests {
         )
     }
 
-    /// テキストを映していて矩形選択がある状態（#2003）。検索は閉じている。
+    /// The state where text is shown and there is a rectangular selection (#2003). The search is
+    /// closed.
     fn block(vkey: u16, ctrl: bool, find_open: bool) -> (bool, Vec<Sent>) {
         body_in(
             vkey,
@@ -401,7 +429,7 @@ mod tests {
         )
     }
 
-    /// `WM_SYSKEYDOWN`（`Alt` 併用）1 打の結果（#2050）。
+    /// The result of one `WM_SYSKEYDOWN` (combined with `Alt`) keystroke (#2050).
     fn syskey_in(vkey: u16, ctrl: bool, shift: bool, state: PreviewBodyState) -> (bool, Vec<Sent>) {
         let p = RecordingProvider::new();
         let consumed =
@@ -435,23 +463,25 @@ mod tests {
         );
     }
 
-    /// `Ctrl+/` は別の chord。握り潰すと、将来そこへ割り当てたときに「効かないキー」になる。
+    /// `Ctrl+/` is a different chord. If it were swallowed, it would become a "key that does
+    /// nothing" when something is assigned there in the future.
     #[test]
     fn ctrl_slash_is_not_the_find_key() {
         assert_eq!(body(KEY_SLASH, true, false), (false, vec![]));
     }
 
-    /// 画像や PDF を映している間の `/` は**消費しない**。探す本文が無いので開いても何も起きず、
-    /// 握り潰すと無反応キーが 1 つ増える。
+    /// `/` while an image or a PDF is shown is **not consumed**. There is no body to search, so
+    /// opening it would do nothing, and swallowing it would add one more key with no response.
     #[test]
     fn slash_is_left_alone_when_there_is_no_text_to_search() {
         assert_eq!(image(KEY_SLASH, false), (false, vec![]));
     }
 
-    /// **本文のキーはほとんど素通し。** 移動・スクロール・コピーは EDIT の既定処理が担うので、
-    /// ここで消費すると全部死ぬ。
+    /// **Most keys of the body pass through.** Movement, scrolling and copying are carried by the
+    /// default handling of the EDIT, so if they were consumed here they would all die.
     ///
-    /// `Ctrl+C` がこちら側にあるのが要点——コピーは既定処理で効く（実測）ので束縛を持たない。
+    /// The point is that `Ctrl+C` is on this side — copying works with the default handling
+    /// (measured), so it has no binding.
     #[test]
     fn everything_else_reaches_the_read_only_edit() {
         for (vkey, ctrl) in [
@@ -463,16 +493,17 @@ mod tests {
             assert_eq!(
                 body(vkey, ctrl, false),
                 (false, vec![]),
-                "vkey={vkey:#x} ctrl={ctrl} は EDIT へ渡す"
+                "vkey={vkey:#x} ctrl={ctrl} is handed to the EDIT"
             );
         }
     }
 
-    /// `Ctrl+A` は**自前で処理する**。
+    /// `Ctrl+A` is **handled by the code itself**.
     ///
-    /// 読み取り専用の EDIT は `Ctrl+A` を実装していない（実測。同じ窓を書き込み可へ戻すと効く）
-    /// ので、素通しにすると「効くと書いてあるのに無反応」になる。ここを素通しへ戻す変更は
-    /// このテストが落として気づかせる。
+    /// A read-only EDIT does not implement `Ctrl+A` (measured. It works when the same window is
+    /// returned to writable), so passing it through would make it "documented as working but
+    /// unresponsive". A change that returns this to passing through is caught by this test
+    /// failing.
     #[test]
     fn ctrl_a_selects_all_because_the_read_only_edit_will_not() {
         assert_eq!(
@@ -481,16 +512,17 @@ mod tests {
         );
     }
 
-    /// テキストを映していないときは `Ctrl+A` も消費しない（選ぶ本文が無い）。
+    /// When text is not shown, `Ctrl+A` is not consumed either (there is no body to select).
     #[test]
     fn ctrl_a_is_left_alone_without_text() {
         assert_eq!(image(KEY_A, true), (false, vec![]));
     }
 
-    /// `[` / `]` で画像を左右へ回す（#1488）。
+    /// `[` / `]` rotate the image left / right (#1488).
     ///
-    /// **`WPARAM` まで見る。** 左右は同じメッセージ ID でここだけが違うので、載せる値を
-    /// 取り違えると「右のつもりが左へ回る」実装がメッセージ ID の一致だけで緑になる。
+    /// **It looks at the `WPARAM` too.** Left and right share the same message ID and differ only
+    /// here, so if the value carried were mixed up, an implementation that "rotates left when
+    /// right was meant" would be green on the message ID match alone.
     #[test]
     fn bracket_keys_rotate_while_an_image_is_shown() {
         assert_eq!(
@@ -502,7 +534,7 @@ mod tests {
                     ImageOp::RotateLeft.to_wparam().0
                 )]
             ),
-            "`[` は左回転"
+            "`[` rotates left"
         );
         assert_eq!(
             image(VK_OEM_6.0, false),
@@ -513,16 +545,17 @@ mod tests {
                     ImageOp::RotateRight.to_wparam().0
                 )]
             ),
-            "`]` は右回転"
+            "`]` rotates right"
         );
         assert_ne!(
             ImageOp::RotateLeft.to_wparam(),
             ImageOp::RotateRight.to_wparam(),
-            "左右が同じ値なら上の 2 つは区別できていない"
+            "if left and right have the same value, the two above are not told apart"
         );
     }
 
-    /// **本文表示中の `[` `]` は消費しない。** 奪うと検索語に `[` を打てなくなる。
+    /// **`[` `]` while the body is shown are not consumed.** Stealing them would make `[`
+    /// impossible to type into a search word.
     #[test]
     fn bracket_keys_reach_the_text_body() {
         for vkey in [VK_OEM_4.0, VK_OEM_6.0] {
@@ -530,7 +563,8 @@ mod tests {
         }
     }
 
-    /// `Ctrl+[` / `Ctrl+]` は別の chord。握り潰すと、将来そこへ割り当てたときに死ぬ。
+    /// `Ctrl+[` / `Ctrl+]` are different chords. If they were swallowed, they would die when
+    /// something is assigned there in the future.
     #[test]
     fn ctrl_bracket_is_not_the_rotate_key() {
         for vkey in [VK_OEM_4.0, VK_OEM_6.0] {
@@ -538,7 +572,8 @@ mod tests {
         }
     }
 
-    /// 画像を映していても、それ以外のキーは奪わない（無反応キーを増やさない）。
+    /// Even while an image is shown, other keys are not stolen (so as not to add keys with no
+    /// response).
     #[test]
     fn other_keys_are_left_alone_while_an_image_is_shown() {
         for vkey in [VK_DOWN.0, VK_HOME.0, b'R' as u16, b'L' as u16] {
@@ -546,9 +581,10 @@ mod tests {
         }
     }
 
-    /// `Alt+Shift+{↑,↓,←,→,Home,End}` は矩形の 1 歩（#2050）。**`WPARAM` まで見る**——6 つは
-    /// 同じメッセージ ID でここだけが違うので、写し間違えても ID の一致だけで緑になる。
-    /// 矩形が無い状態でも消費する（無いときが「作る」操作）。
+    /// `Alt+Shift+{↑,↓,←,→,Home,End}` are one step of the rectangle (#2050). **It looks at the
+    /// `WPARAM` too** — the 6 share the same message ID and differ only here, so even if the
+    /// mapping were wrong, it would be green on the ID match alone. It consumes even when there
+    /// is no rectangle (the case where there is none is the "create" operation).
     #[test]
     fn alt_shift_arrows_step_the_block() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
@@ -568,9 +604,10 @@ mod tests {
         }
     }
 
-    /// **`Shift` 無し・`Ctrl` 併用・本文なし・6 キー以外は消費しない。** `Alt+←`（履歴移動の
-    /// chord）を奪うと将来プレビューでも効かせたいときに死ぬし、画像表示中に奪うと無反応キーが
-    /// 6 つ増える。
+    /// **Without `Shift`, with `Ctrl`, without a body, and keys other than the 6 are not
+    /// consumed.** Stealing `Alt+←` (the chord of history navigation) would kill it when it is
+    /// wanted to work in the preview too in the future, and stealing while an image is shown
+    /// would add 6 keys with no response.
     #[test]
     fn syskeys_without_shift_or_without_text_are_left_alone() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
@@ -589,30 +626,30 @@ mod tests {
             assert_eq!(
                 syskey_in(vkey, false, false, text_state()),
                 (false, vec![]),
-                "Shift 無し vkey={vkey:#x}"
+                "without Shift vkey={vkey:#x}"
             );
             assert_eq!(
                 syskey_in(vkey, true, true, text_state()),
                 (false, vec![]),
-                "Ctrl 併用 vkey={vkey:#x}"
+                "with Ctrl vkey={vkey:#x}"
             );
             assert_eq!(
                 syskey_in(vkey, false, true, image),
                 (false, vec![]),
-                "画像表示中 vkey={vkey:#x}"
+                "while an image is shown vkey={vkey:#x}"
             );
         }
         for vkey in [VK_NEXT.0, KEY_C, KEY_A, VK_ESCAPE.0] {
             assert_eq!(
                 syskey_in(vkey, false, true, text_state()),
                 (false, vec![]),
-                "6 キー以外 vkey={vkey:#x}"
+                "keys other than the 6 vkey={vkey:#x}"
             );
         }
     }
 
-    /// `Esc` は**帯が開いているときだけ**消費する。閉じるものが無いのに握り潰すと、
-    /// プレビューにフォーカスがある間だけ `Esc` が死ぬ。
+    /// `Esc` is consumed **only while the bar is open**. If it were swallowed although there is
+    /// nothing to close, `Esc` would die only while the preview has focus.
     #[test]
     fn escape_is_consumed_only_while_the_find_bar_is_open() {
         assert_eq!(body(VK_ESCAPE.0, false, false), (false, vec![]));
@@ -622,11 +659,13 @@ mod tests {
         );
     }
 
-    /// `Ctrl+C` は矩形選択があるときだけ消費する（#2003）。無ければ EDIT の既定コピーへ素通し。
+    /// `Ctrl+C` is consumed only while there is a rectangular selection (#2003). If there is
+    /// none, it passes through to the default copy of the EDIT.
     ///
-    /// **送る先はホストへの私有メッセージではなく、メインウィンドウへの `IDM_PREVIEW_COPY_TEXT`。**
-    /// 右クリックと同じ `copy_text` へ落とすことで、載らなかったときのトーストが `Ctrl+C` でも
-    /// 出る。ここをホスト宛へ戻す変更は、このテストが落として気づかせる。
+    /// **The destination is not a private message to the host but `IDM_PREVIEW_COPY_TEXT` to the
+    /// main window.** By landing on the same `copy_text` as the right-click, the toast for when
+    /// nothing reached the clipboard appears with `Ctrl+C` too. A change that returns this to
+    /// being addressed to the host is caught by this test failing.
     #[test]
     fn ctrl_c_copies_the_block_only_while_one_exists() {
         assert_eq!(
@@ -636,8 +675,8 @@ mod tests {
         assert_eq!(body(KEY_C, true, false), (false, vec![]));
     }
 
-    /// `Esc` は帯が開いていればそちらを先に閉じ、閉じてから（または最初から帯が無ければ）
-    /// 矩形選択を捨てる。どちらも無ければ素通し（#2003）。
+    /// `Esc` closes the bar first if it is open, and drops the rectangular selection after that
+    /// (or if there was no bar to begin with). If there is neither, it passes through (#2003).
     #[test]
     fn escape_closes_the_find_bar_before_dropping_the_block() {
         assert_eq!(
@@ -651,14 +690,14 @@ mod tests {
         assert_eq!(body(VK_ESCAPE.0, false, false), (false, vec![]));
     }
 
-    /// 矩形が無ければ、`Ctrl` の有無に関わらず `C` は EDIT へ渡る（#2003）。
+    /// Without a rectangle, `C` reaches the EDIT whether or not `Ctrl` is held (#2003).
     #[test]
     fn plain_c_and_ctrl_c_without_a_block_reach_the_edit() {
         assert_eq!(block(KEY_C, false, false), (false, vec![]));
         assert_eq!(image(KEY_C, true), (false, vec![]));
     }
 
-    /// 詳細タブでチップが選べる状態（#2611）。
+    /// The state where chips can be selected in the Details tab (#2611).
     fn chips_state(chip_removable: bool) -> PreviewBodyState {
         PreviewBodyState {
             shows_text: false,
@@ -671,9 +710,10 @@ mod tests {
         }
     }
 
-    /// チップがあるあいだ `←` `→` `Home` `End` `Enter` を消費し、**`wparam` まで**正しく送る
-    /// （4 つは同じメッセージ ID で値だけが違う）。チップが無い表示（テキスト・画像）では
-    /// 消費せず、`Ctrl` 併用も奪わない。
+    /// While there are chips, `←` `→` `Home` `End` `Enter` are consumed, and sent correctly
+    /// **down to the `wparam`** (the 4 share the same message ID and differ only in the value).
+    /// In displays without chips (text, image) they are not consumed, and the combination with
+    /// `Ctrl` is not stolen either.
     #[test]
     fn chip_keys_are_consumed_only_while_chips_are_shown() {
         for (vkey, step) in [
@@ -690,10 +730,10 @@ mod tests {
             assert_eq!(
                 body_in(vkey, true, chips_state(true)),
                 (false, vec![]),
-                "Ctrl 併用 vkey={vkey:#x}"
+                "with Ctrl vkey={vkey:#x}"
             );
-            assert_eq!(body(vkey, false, false), (false, vec![]), "テキスト表示");
-            assert_eq!(image(vkey, false), (false, vec![]), "画像表示");
+            assert_eq!(body(vkey, false, false), (false, vec![]), "text shown");
+            assert_eq!(image(vkey, false), (false, vec![]), "image shown");
         }
         assert_eq!(
             body_in(VK_RETURN.0, false, chips_state(false)),
@@ -707,8 +747,8 @@ mod tests {
         assert_eq!(image(VK_RETURN.0, false), (false, vec![]));
     }
 
-    /// `Delete` は選んでいるチップが「×」付きのときだけ消費する。「×」の無いチップで握り潰すと
-    /// 何も起きないのにキーだけ消える（#1379）。
+    /// `Delete` is consumed only when the selected chip has a "×". If it were swallowed on a chip
+    /// without a "×", nothing would happen and only the key would disappear (#1379).
     #[test]
     fn delete_removes_only_a_removable_chip() {
         assert_eq!(
@@ -726,7 +766,8 @@ mod tests {
         assert_eq!(body(VK_DELETE.0, false, false), (false, vec![]));
     }
 
-    /// `Shift` 併用の `Shift+←` `Shift+Enter` `Shift+Delete` はチップ操作として奪わない。
+    /// The `Shift` combinations `Shift+←` `Shift+Enter` `Shift+Delete` are not stolen as chip
+    /// operations.
     #[test]
     fn shift_chords_are_not_taken_by_the_chips() {
         for vkey in [VK_LEFT.0, VK_RETURN.0, VK_DELETE.0] {
@@ -755,7 +796,8 @@ mod tests {
         );
     }
 
-    /// `Esc` と `Tab` はどちらも帯を閉じる（`Tab` は `Esc` を知らない利用者の抜け道）。
+    /// `Esc` and `Tab` both close the bar (`Tab` is the way out for a user who does not know
+    /// `Esc`).
     #[test]
     fn escape_and_tab_both_leave_the_find_bar() {
         for vkey in [VK_ESCAPE.0, VK_TAB.0] {
@@ -767,8 +809,9 @@ mod tests {
         }
     }
 
-    /// **語の打鍵は入力欄へ渡す。** ここが素通しでないと検索語を打てない——`/` と英字は
-    /// 本文側では意味を持つキーなので、レーンを分けていることの要になる。
+    /// **The keystrokes of a word are handed to the input field.** Unless this passes through, a
+    /// search word cannot be typed — `/` and letters are keys that mean something on the body
+    /// side, so this is the crux of having separate lanes.
     #[test]
     fn typing_reaches_the_find_input() {
         for vkey in [KEY_SLASH, b'A' as u16, b'Z' as u16, VK_DOWN.0] {
@@ -776,7 +819,7 @@ mod tests {
         }
     }
 
-    // ─── フローティングの別窓（#1443） ───────────────────────────────────────
+    // ─── The floating separate window (#1443) ────────────────────────────────
 
     const WINDOW: usize = 3;
 
@@ -795,7 +838,8 @@ mod tests {
         }
     }
 
-    /// 別窓で画像を見ている間の `←` `→` は前後のファイルへの送り（コマンドと同じ id）。
+    /// While an image is viewed in the separate window, `←` `→` advance to the previous / next
+    /// file (the same id as the commands).
     #[test]
     fn arrows_advance_in_the_floating_image_view() {
         assert_eq!(
@@ -808,13 +852,15 @@ mod tests {
         );
     }
 
-    /// 右ドックでは `←` `→` を奪わない（#1379）。落ちる＝別窓の判定が抜けた。
+    /// In the right dock `←` `→` are not stolen (#1379). If this fails, the check for the
+    /// separate window was dropped.
     #[test]
     fn arrows_are_left_alone_in_the_docked_image_view() {
         assert_eq!(body_in(VK_RIGHT.0, false, image_state()), (false, vec![]));
     }
 
-    /// テキスト表示中はキャレット移動に要るので、別窓でも奪わない。
+    /// While text is shown they are needed for caret movement, so they are not stolen in the
+    /// separate window either.
     #[test]
     fn arrows_in_a_floating_text_body_are_left_to_the_edit() {
         assert_eq!(
@@ -823,7 +869,7 @@ mod tests {
         );
     }
 
-    /// 修飾つきは別の chord。
+    /// With a modifier it is a different chord.
     #[test]
     fn ctrl_arrows_are_not_the_advance() {
         assert_eq!(
@@ -832,7 +878,8 @@ mod tests {
         );
     }
 
-    /// 詳細タブでチップを選べるときはチップが先に取る（送りに化けない）。
+    /// When chips can be selected in the Details tab, the chips take the keys first (they do not
+    /// turn into an advance).
     #[test]
     fn chips_take_the_arrows_before_the_advance() {
         assert_eq!(
@@ -844,7 +891,8 @@ mod tests {
         );
     }
 
-    /// 別窓で取り消すものが無い `Esc` は別窓を閉じる（`×` と同じ `WM_CLOSE`）。
+    /// In the separate window, `Esc` with nothing to cancel closes the window (the same
+    /// `WM_CLOSE` as `×`).
     #[test]
     fn esc_closes_the_floating_window_when_nothing_else_cancels() {
         assert_eq!(
@@ -853,7 +901,7 @@ mod tests {
         );
     }
 
-    /// 検索の帯が開いていれば先にそちらを閉じる（1 回で両方は閉じない）。
+    /// If the find bar is open, that is closed first (one press does not close both).
     #[test]
     fn esc_closes_the_find_bar_before_the_floating_window() {
         let state = floating(PreviewBodyState {
@@ -866,7 +914,7 @@ mod tests {
         );
     }
 
-    /// 右ドックの `Esc` は従来どおり消費しない。
+    /// `Esc` in the right dock is not consumed, as before.
     #[test]
     fn esc_is_not_consumed_by_the_docked_pane() {
         assert_eq!(body_in(VK_ESCAPE.0, false, image_state()), (false, vec![]));

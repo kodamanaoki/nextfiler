@@ -44,8 +44,9 @@ impl KeyHandler for AddressBarKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // ↑/↓（Ctrl なし）: サブフォルダー補完（#1377）の候補が開いている間は COMBOBOX へ
-        // 素通しして候補を選ばせる（選択変更は `CBN_SELCHANGE`。候補中は移動しない）。
+        // ↑/↓ (without Ctrl): while the candidates of the subfolder completion (#1377) are open,
+        // pass them through to the COMBOBOX so that it selects a candidate (the selection change
+        // is `CBN_SELCHANGE`. No cycling while on a candidate).
         if !ctrl_pressed
             && (vkey == VK_UP.0 || vkey == VK_DOWN.0)
             && OmnibarController::path_completion_open(state)
@@ -53,13 +54,13 @@ impl KeyHandler for AddressBarKeyHandler {
             return false;
         }
 
-        // ↑/↓（Ctrl なし）: カスタムモードナビゲーション
+        // ↑/↓ (without Ctrl): custom mode navigation
         if !ctrl_pressed && (vkey == VK_UP.0 || vkey == VK_DOWN.0) {
             return self.handle_arrow_key(vkey, state);
         }
 
-        // Ctrl+Backspace: 直前のパスセグメントを削除する（#1139）。COMBOBOX の既定にも
-        // メインウィンドウにも渡さず、ここで完結させる。
+        // Ctrl+Backspace: delete the preceding path segment (#1139). Pass it neither to the
+        // COMBOBOX default nor to the main window; finish it here.
         if ctrl_pressed && vkey == VK_BACK.0 {
             self.reset_mode();
             if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -68,9 +69,10 @@ impl KeyHandler for AddressBarKeyHandler {
             return true;
         }
 
-        // Enter / Tab: モードリセット後に通常処理
+        // Enter / Tab: normal handling after resetting the mode
         if vkey == VK_RETURN.0 || vkey == VK_TAB.0 {
-            // Enter キーのとき、履歴/登録フォルダー循環中なら nav_path をアドレスバーにセット
+            // On the Enter key, while cycling through history/bookmarks, set nav_path in the
+            // address bar
             if vkey == VK_RETURN.0 {
                 self.restore_nav_path_for_enter(state);
             }
@@ -79,19 +81,19 @@ impl KeyHandler for AddressBarKeyHandler {
             return true;
         }
 
-        // Escape: モード中であれば元テキストを復元してからメインウィンドウへ送る
+        // Escape: if in a mode, restore the original text and then send it to the main window
         if vkey == VK_ESCAPE.0 {
             self.restore_and_reset(state);
             send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
 
-        // その他のキー（印字可能文字など）でモードをリセット
+        // Any other key (a printable character, etc.) resets the mode
         if !ctrl_pressed {
             self.reset_mode();
         }
 
-        // COMBOBOX の標準動作に委ねる
+        // Leave it to the standard behavior of the COMBOBOX
         false
     }
 }
@@ -103,8 +105,9 @@ impl AddressBarKeyHandler {
         }
     }
 
-    /// 履歴/登録フォルダー循環中に Enter が押された場合、表示テキストを nav_path に置き換える。
-    /// これにより main_window の handle_return_key が from_string() でパース可能な文字列を受け取る。
+    /// When Enter is pressed while cycling through history/bookmarks, replaces the displayed text
+    /// with nav_path. This lets handle_return_key of main_window receive a string that
+    /// from_string() can parse.
     fn restore_nav_path_for_enter(&self, state: &WindowState) {
         let Ok(ms) = self.mode_state.lock() else {
             return;
@@ -141,7 +144,7 @@ impl AddressBarKeyHandler {
                 AddressBarMode::Normal => None,
             };
             ms.mode = AddressBarMode::Normal;
-            drop(ms); // ロック解放してから address_bar へアクセス
+            drop(ms); // release the lock before accessing address_bar
 
             if let Some(text) = saved
                 && let Some(ab) = &state.ui.ui_components.address_bar
@@ -159,7 +162,7 @@ impl AddressBarKeyHandler {
         match &ms.mode {
             AddressBarMode::Normal => {
                 if vkey == VK_UP.0 {
-                    // 履歴モードへ遷移（履歴 0 件なら何もしない）
+                    // Move to history mode (do nothing if there are 0 history entries)
                     let history = state
                         .services
                         .history_manager
@@ -178,7 +181,7 @@ impl AddressBarKeyHandler {
                     drop(ms);
                     set_address_bar_text(state, &first_display);
                 } else {
-                    // 登録フォルダーモードへ遷移（0 件なら何もしない）
+                    // Move to bookmark mode (do nothing if there are 0 bookmarks)
                     let folders = state.services.registered_folder_manager.get();
                     if folders.is_empty() {
                         return true;
@@ -206,7 +209,7 @@ impl AddressBarKeyHandler {
                 let saved_text = saved_text.clone();
 
                 if vkey == VK_UP.0 {
-                    // 古い履歴へ（末尾で停止、循環なし）
+                    // To an older history entry (stop at the end, no cycling)
                     if cursor + 1 < history.len() {
                         let new_cursor = cursor + 1;
                         let path = history[new_cursor].clone();
@@ -218,9 +221,9 @@ impl AddressBarKeyHandler {
                         drop(ms);
                         set_address_bar_text(state, &display);
                     }
-                    // 末尾なら何もしない
+                    // At the end, do nothing
                 } else {
-                    // ↓: 新しい履歴へ、または通常モードへ
+                    // ↓: to a newer history entry, or back to normal mode
                     if cursor == 0 {
                         ms.mode = AddressBarMode::Normal;
                         drop(ms);
@@ -246,7 +249,7 @@ impl AddressBarKeyHandler {
                 let saved_text = saved_text.clone();
 
                 if vkey == VK_DOWN.0 {
-                    // 次の登録フォルダーへ（末尾で停止、循環なし）
+                    // To the next bookmark (stop at the end, no cycling)
                     if cursor + 1 < folders.len() {
                         let new_cursor = cursor + 1;
                         let path = folders[new_cursor].path.clone();
@@ -258,9 +261,9 @@ impl AddressBarKeyHandler {
                         drop(ms);
                         set_address_bar_text(state, &display);
                     }
-                    // 末尾なら何もしない
+                    // At the end, do nothing
                 } else {
-                    // ↑: 前の登録フォルダーへ、または通常モードへ
+                    // ↑: to the previous bookmark, or back to normal mode
                     if cursor == 0 {
                         ms.mode = AddressBarMode::Normal;
                         drop(ms);
@@ -310,9 +313,9 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockAddressBar;
 
-    /// アドレスバー（Omnibar のパス編集モード）にフォーカスがある状態を再現する。
-    /// ハンドラーは履歴 / 登録フォルダー循環のモードを内部に持つので、1 つの `Fixture` で
-    /// 連続したキー操作を通す。
+    /// Reproduces the state where the address bar (the path-editing mode of the Omnibar) has
+    /// focus. The handler holds the history / bookmark cycling mode internally, so one `Fixture`
+    /// runs a series of key operations.
     struct Fixture {
         state: WindowState,
         address_bar: MockAddressBar,
@@ -322,10 +325,11 @@ mod tests {
     }
 
     impl Fixture {
-        /// `history` は**表示順（新しい順）**、`registered` は登録順で与える。
+        /// `history` is given in **display order (newest first)** and `registered` in registration
+        /// order.
         fn new(history: &[&str], registered: &[&str], initial_text: &str) -> Self {
             let mut state = create_test_state();
-            // add_history は先頭へ積むため、表示順の逆から入れる。
+            // add_history pushes to the front, so insert in the reverse of the display order.
             for path in history.iter().rev() {
                 state
                     .services
@@ -360,70 +364,80 @@ mod tests {
             outcome_of(consumed, self.provider.take_sent())
         }
 
-        /// 現在アドレスバーに表示されている文字列。
+        /// The string currently displayed in the address bar.
         fn text(&self) -> String {
             self.address_bar.path()
         }
     }
 
-    /// `↑` で履歴モードへ入り、古い方へ辿って末尾で止まり、`↓` で戻って通常テキストへ復帰する。
+    /// `↑` enters history mode, walks toward the older entries and stops at the end, and `↓`
+    /// goes back and returns to the normal text.
     #[test]
     fn arrow_up_walks_history_and_returns_to_saved_text() {
         let f = Fixture::new(&["C:\\newer", "C:\\older"], &[], "C:\\current");
 
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\newer", "↑ で最新の履歴へ");
+        assert_eq!(f.text(), "C:\\newer", "↑ goes to the newest history entry");
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\older", "さらに ↑ で 1 つ古い履歴へ");
+        assert_eq!(
+            f.text(),
+            "C:\\older",
+            "another ↑ goes to the history entry one older"
+        );
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\older", "末尾では停止する（循環しない）");
+        assert_eq!(f.text(), "C:\\older", "it stops at the end (no cycling)");
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\newer", "↓ で新しい方へ戻る");
+        assert_eq!(f.text(), "C:\\newer", "↓ goes back toward the newer");
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
         assert_eq!(
             f.text(),
             "C:\\current",
-            "先頭からさらに ↓ で元テキストへ復帰"
+            "another ↓ from the front returns to the original text"
         );
     }
 
-    /// `↓` で登録フォルダーモードへ入り、末尾で止まり、`↑` で戻って通常テキストへ復帰する。
+    /// `↓` enters bookmark mode and stops at the end, and `↑` goes back and returns to the normal
+    /// text.
     #[test]
     fn arrow_down_walks_registered_folders_and_returns_to_saved_text() {
         let f = Fixture::new(&[], &["C:\\reg1", "C:\\reg2"], "C:\\current");
 
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\reg1", "↓ で最初の登録フォルダーへ");
+        assert_eq!(f.text(), "C:\\reg1", "↓ goes to the first bookmark");
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
         assert_eq!(f.text(), "C:\\reg2");
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\reg2", "末尾では停止する");
+        assert_eq!(f.text(), "C:\\reg2", "it stops at the end");
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
         assert_eq!(f.text(), "C:\\reg1");
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
         assert_eq!(
             f.text(),
             "C:\\current",
-            "先頭からさらに ↑ で元テキストへ復帰"
+            "another ↑ from the front returns to the original text"
         );
     }
 
-    /// 履歴 0 件 / 登録フォルダー 0 件でも消費はするが、テキストは動かさない。
+    /// Even with 0 history entries / 0 bookmarks the key is consumed, but the text does not move.
     #[test]
     fn empty_sources_keep_the_text_untouched() {
         let f = Fixture::new(&[], &[], "C:\\current");
 
         assert_eq!(f.press(VK_UP.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\current", "履歴 0 件なら履歴モードへ入らない");
+        assert_eq!(
+            f.text(),
+            "C:\\current",
+            "with 0 history entries it does not enter history mode"
+        );
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
         assert_eq!(
             f.text(),
             "C:\\current",
-            "登録フォルダー 0 件なら登録モードへ入らない"
+            "with 0 bookmarks it does not enter bookmark mode"
         );
     }
 
-    /// 循環中の `Esc` は元テキストを復元したうえでメインウィンドウへ転送する。
+    /// `Esc` while cycling restores the original text and then forwards to the main window.
     #[test]
     fn escape_restores_saved_text_and_forwards() {
         let f = Fixture::new(&["C:\\newer"], &[], "C:\\current");
@@ -431,29 +445,38 @@ mod tests {
         f.press(VK_UP.0, false);
         assert_eq!(f.text(), "C:\\newer");
         assert_eq!(f.press(VK_ESCAPE.0, false), Outcome::Forward(VK_ESCAPE.0));
-        assert_eq!(f.text(), "C:\\current", "Esc で編集前のテキストへ戻す");
+        assert_eq!(
+            f.text(),
+            "C:\\current",
+            "Esc returns to the text from before the edit"
+        );
     }
 
-    /// 循環中の `Enter` は、表示用文字列ではなく `from_string()` でパースできる**生パス**を
-    /// 書き戻してから転送する（メインウィンドウ側の `handle_return_key` がパースするため）。
+    /// `Enter` while cycling writes back not the display string but the **raw path** that
+    /// `from_string()` can parse, and then forwards (because `handle_return_key` on the main
+    /// window side parses it).
     #[test]
     fn enter_writes_back_the_raw_nav_path_and_forwards() {
-        // 表示名（"OneDrive"）と生パス（"onedrive-root://"）が食い違う疑似ルートで、
-        // 書き戻されるのが生パスの側であることを確かめる。
+        // With a pseudo root whose display name ("OneDrive") and raw path ("onedrive-root://")
+        // differ, confirm that it is the raw path that gets written back.
         let f = Fixture::new(&["onedrive-root://"], &[], "C:\\current");
 
         f.press(VK_UP.0, false);
-        assert_eq!(f.text(), "OneDrive", "循環中の表示はフレンドリ名");
+        assert_eq!(
+            f.text(),
+            "OneDrive",
+            "while cycling, the display is the friendly name"
+        );
         assert_eq!(f.press(VK_RETURN.0, false), Outcome::Forward(VK_RETURN.0));
         assert_eq!(
             f.text(),
             "onedrive-root://",
-            "Enter ではパース可能な生パスへ差し替える"
+            "Enter swaps in the parsable raw path"
         );
     }
 
-    /// `Tab` はモードをリセットしてから転送する（リセット漏れがあると次の `↓` が
-    /// 履歴モードの続きとして振る舞ってしまう）。
+    /// `Tab` resets the mode and then forwards (if the reset were missed, the next `↓` would
+    /// behave as a continuation of history mode).
     #[test]
     fn tab_resets_the_mode_and_forwards() {
         let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
@@ -461,32 +484,41 @@ mod tests {
         f.press(VK_UP.0, false);
         assert_eq!(f.text(), "C:\\newer");
         assert_eq!(f.press(VK_TAB.0, false), Outcome::Forward(VK_TAB.0));
-        // リセット済みなら、次の ↓ は通常モードからの遷移＝登録フォルダーモードになる。
+        // If it was reset, the next ↓ is a transition from normal mode = bookmark mode.
         f.press(VK_DOWN.0, false);
         assert_eq!(f.text(), "C:\\reg1");
     }
 
-    /// `Ctrl+Backspace` はここで単語削除まで完結させる（#1139）。転送もコントロールへの
-    /// 素通しもせず、`delete_word_backwards()` の結果がアドレスバーに反映される。
+    /// `Ctrl+Backspace` finishes the word deletion right here (#1139). It neither forwards nor
+    /// passes through to the control, and the result of `delete_word_backwards()` is reflected in
+    /// the address bar.
     #[test]
     fn ctrl_backspace_deletes_the_last_segment() {
         let f = Fixture::new(&["C:\\newer"], &[], "C:\\Users\\user\\");
 
         assert_eq!(f.press(VK_BACK.0, true), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\Users\\", "直前のセグメントごと消える");
+        assert_eq!(
+            f.text(),
+            "C:\\Users\\",
+            "the preceding segment is deleted whole"
+        );
         assert_eq!(f.press(VK_BACK.0, true), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\", "繰り返すと 1 段ずつ浅くなる");
-        // Ctrl なしの Backspace は COMBOBOX の既定（1 文字削除）へ素通しする。
+        assert_eq!(
+            f.text(),
+            "C:\\",
+            "repeating it makes the path one level shallower each time"
+        );
+        // Backspace without Ctrl passes through to the COMBOBOX default (delete one character).
         assert_eq!(f.press(VK_BACK.0, false), Outcome::PassThrough);
         assert_eq!(
             f.text(),
             "C:\\",
-            "素通し時はハンドラー側でテキストを触らない"
+            "when passing through, the handler does not touch the text"
         );
     }
 
-    /// 履歴/登録フォルダー循環中の `Ctrl+Backspace` はモードを抜けてから削除する
-    /// （リセット漏れがあると次の `↓` が循環の続きとして振る舞ってしまう）。
+    /// `Ctrl+Backspace` while cycling through history/bookmarks leaves the mode and then deletes
+    /// (if the reset were missed, the next `↓` would behave as a continuation of the cycling).
     #[test]
     fn ctrl_backspace_resets_the_mode() {
         let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
@@ -494,25 +526,26 @@ mod tests {
         f.press(VK_UP.0, false);
         assert_eq!(f.text(), "C:\\newer");
         f.press(VK_BACK.0, true);
-        // リセット済みなら、次の ↓ は通常モードからの遷移＝登録フォルダーモードになる。
+        // If it was reset, the next ↓ is a transition from normal mode = bookmark mode.
         f.press(VK_DOWN.0, false);
         assert_eq!(f.text(), "C:\\reg1");
     }
 
-    /// 印字可能キーは COMBOBOX へ素通ししつつモードをリセットする。
+    /// A printable key passes through to the COMBOBOX and resets the mode.
     #[test]
     fn printable_key_passes_through_and_resets_the_mode() {
         let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
 
         f.press(VK_UP.0, false);
         assert_eq!(f.press(KEY_A, false), Outcome::PassThrough);
-        // リセット済みなら、次の ↓ は登録フォルダーモードへの遷移になる。
+        // If it was reset, the next ↓ is a transition to bookmark mode.
         f.press(VK_DOWN.0, false);
         assert_eq!(f.text(), "C:\\reg1");
     }
 
-    /// サブフォルダー補完（#1377）の候補が**開いている**間の `↑` / `↓` は循環に入らず COMBOBOX へ
-    /// 素通しする（候補の選択）。候補が並んでいても閉じていれば従来どおり循環する。
+    /// While the candidates of the subfolder completion (#1377) are **open**, `↑` / `↓` do not
+    /// enter the cycling but pass through to the COMBOBOX (selecting a candidate). Even if
+    /// candidates are lined up, if they are closed it cycles as before.
     #[test]
     fn arrows_pick_completion_candidates_only_while_they_are_open() {
         use crate::presentation::components::omnibar::OmnibarMode;
@@ -535,20 +568,24 @@ mod tests {
 
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::PassThrough);
         assert_eq!(f.press(VK_UP.0, false), Outcome::PassThrough);
-        assert_eq!(f.text(), "C:\\W", "循環で書き換えない");
+        assert_eq!(f.text(), "C:\\W", "the cycling does not rewrite it");
 
         f.address_bar.close_dropdown();
         assert_eq!(f.press(VK_DOWN.0, false), Outcome::Swallow);
-        assert_eq!(f.text(), "C:\\reg1", "閉じていれば従来の登録フォルダー循環");
+        assert_eq!(
+            f.text(),
+            "C:\\reg1",
+            "when closed, the bookmark cycling works as before"
+        );
     }
 
-    /// `Ctrl+↑` / `Ctrl+↓` は循環に使わず COMBOBOX の既定へ素通しする。
+    /// `Ctrl+↑` / `Ctrl+↓` are not used for cycling and pass through to the COMBOBOX default.
     #[test]
     fn ctrl_arrow_keys_pass_through() {
         let f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\current");
 
         assert_eq!(f.press(VK_UP.0, true), Outcome::PassThrough);
         assert_eq!(f.press(VK_DOWN.0, true), Outcome::PassThrough);
-        assert_eq!(f.text(), "C:\\current", "テキストは動かない");
+        assert_eq!(f.text(), "C:\\current", "the text does not move");
     }
 }

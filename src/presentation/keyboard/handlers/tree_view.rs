@@ -49,13 +49,14 @@ impl KeyHandler for TreeViewKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // デフォルト挙動（展開・選択）を優先する。完全一致の割当があるときだけ横取りへ回すのは
-        // リストと同じ（#1575）。`scope` が違うので、`Left` を一覧用コマンドへ割り当てても
-        // ツリーの折りたたみは生き残る。
+        // The default behavior (expand, select) takes priority. Turning to interception only when
+        // there is an exact-match assignment is the same as in the list (#1575). The `scope`
+        // differs, so even if `Left` is assigned to a command for the list, the collapse in the
+        // tree survives.
         if self.is_tree_navigation_key(vkey) {
-            // 検索中の `↑`/`↓`（修飾なし）は、該当の移動（#2293）としてメインウィンドウへ
-            // 転送する——コントロール既定のカーソル移動より優先する（`ListViewKeyHandler` と
-            // 同じ分岐）。
+            // During a search, `↑`/`↓` (unmodified) are forwarded to the main window as the move
+            // to the match (#2293) — this takes priority over the control's default cursor
+            // movement (the same branch as in `ListViewKeyHandler`).
             if state.ui.search_state.is_searching
                 && crate::presentation::keyboard::search::forwards_during_search(
                     vkey,
@@ -71,7 +72,8 @@ impl KeyHandler for TreeViewKeyHandler {
                 vkey,
                 ctrl_pressed,
                 shift_pressed(provider),
-                // WM_KEYDOWN 経路には Alt 併用キーが来ない（あちらは WM_SYSKEYDOWN）。
+                // Keys combined with Alt never arrive on the WM_KEYDOWN route (those come as
+                // WM_SYSKEYDOWN).
                 false,
                 Scope::Tree,
             ) {
@@ -82,8 +84,9 @@ impl KeyHandler for TreeViewKeyHandler {
         }
 
         let is_alpha = (0x41..=0x5A).contains(&vkey);
-        // インクリメンタルサーチの起動修飾が Alt を含む設定（#1380）でも判定できるよう、
-        // ここで Alt 押下も読んで渡す（`GlobalKeyHandler::handle` と同じ書き方）。
+        // So that the decision also works with a setting where the launch modifier of the
+        // incremental search includes Alt (#1380), read whether Alt is pressed here too and pass
+        // it on (written the same way as `GlobalKeyHandler::handle`).
         let alt_pressed = provider.get_key_state(VK_MENU.0 as i32) < 0;
         if self.should_handle_as_command(
             vkey,
@@ -113,10 +116,11 @@ mod tests {
         VK_RIGHT, VK_SPACE, VK_UP,
     };
 
-    /// 検索中の `↑`/`↓`（修飾なし）は、ツリーにフォーカスがあっても該当移動として転送する
-    /// （#2293 セルフレビュー medium）。検索していなければ従来どおり素通し。`Shift+↓`
-    /// （範囲選択）は検索中でも素通しのまま（`list_view` の
-    /// `search_arrow_keys_are_forwarded_only_when_searching_and_unmodified` と対）。
+    /// During a search, `↑`/`↓` (unmodified) are forwarded as the move to the match even when the
+    /// tree has focus (#2293 self-review medium). When not searching, they pass through as
+    /// before. `Shift+↓` (range selection) keeps passing through even during a search (the
+    /// counterpart of `search_arrow_keys_are_forwarded_only_when_searching_and_unmodified` in
+    /// `list_view`).
     #[test]
     fn search_arrow_keys_are_forwarded_only_when_searching_and_unmodified() {
         let cases: &[(u16, bool, bool, Outcome, &str)] = &[
@@ -125,28 +129,28 @@ mod tests {
                 false,
                 true,
                 Outcome::Forward(VK_UP.0),
-                "検索中の↑は該当移動へ転送",
+                "↑ during a search is forwarded as the move to the match",
             ),
             (
                 VK_DOWN.0,
                 false,
                 true,
                 Outcome::Forward(VK_DOWN.0),
-                "検索中の↓は該当移動へ転送",
+                "↓ during a search is forwarded as the move to the match",
             ),
             (
                 VK_UP.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "検索していなければ従来どおり素通し",
+                "when not searching, passes through as before",
             ),
             (
                 VK_DOWN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "検索していなければ従来どおり素通し",
+                "when not searching, passes through as before",
             ),
         ];
 
@@ -159,7 +163,8 @@ mod tests {
         }
     }
 
-    /// 検索中でも `Shift+↓`（範囲選択）は素通しのまま（修飾なしだけが転送対象）。
+    /// Even during a search, `Shift+↓` (range selection) keeps passing through (only the
+    /// unmodified key is forwarded).
     #[test]
     fn search_down_with_shift_stays_pass_through_while_searching() {
         let main_hwnd = test_hwnd(1);
@@ -177,11 +182,11 @@ mod tests {
         assert_eq!(
             got,
             Outcome::PassThrough,
-            "検索中でも Shift+↓ は範囲選択のまま素通しする"
+            "even during a search, Shift+↓ passes through as the range selection"
         );
     }
 
-    /// ツリーにフォーカスがある状態でキー 1 打を通す。
+    /// Passes one keystroke through with the tree focused.
     fn press(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
         let main_hwnd = test_hwnd(1);
         let tree_hwnd = test_hwnd(3);
@@ -195,7 +200,7 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// [`press`] の `Shift` 押下版（`ctrl` を併せて指定できる）。
+    /// The `Shift`-pressed version of [`press`] (`ctrl` can be specified together).
     fn press_shifted(vkey: u16, ctrl: bool, is_searching: bool) -> Outcome {
         let main_hwnd = test_hwnd(1);
         let view_hwnd = test_hwnd(3);
@@ -210,174 +215,185 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// 同じ [`crate::presentation::keyboard::key_mapping::should_handle_in_list_view`] を使うが、
-    /// 素通しさせる集合（`is_tree_navigation_key`）とフォールスルーの扱いがリストと異なる（#895）。
+    /// It uses the same [`crate::presentation::keyboard::key_mapping::should_handle_in_list_view`],
+    /// but the set that passes through (`is_tree_navigation_key`) and the handling of the
+    /// fall-through differ from the list (#895).
     #[test]
     fn tree_view_key_routing_table() {
-        // (vkey, ctrl, 検索中, 期待, 説明)
+        // (vkey, ctrl, searching, expected, description)
         let cases: &[(u16, bool, bool, Outcome, &str)] = &[
-            // --- ツリーの既定（展開・選択・ページ移動）を優先 ---
-            (VK_UP.0, false, false, Outcome::PassThrough, "↑ は選択移動"),
+            // --- The tree defaults (expand, select, page movement) take priority ---
+            (VK_UP.0, false, false, Outcome::PassThrough, "↑ selects up"),
             (
                 VK_DOWN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "↓ は選択移動",
+                "↓ selects down",
             ),
-            (VK_LEFT.0, false, false, Outcome::PassThrough, "← は折畳み"),
-            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ は展開"),
+            (VK_LEFT.0, false, false, Outcome::PassThrough, "← collapses"),
+            (VK_RIGHT.0, false, false, Outcome::PassThrough, "→ expands"),
             (
                 VK_PRIOR.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "PageUp は 1 ページ移動",
+                "PageUp moves by one page",
             ),
             (
                 VK_NEXT.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "PageDown も同様",
+                "PageDown likewise",
             ),
             (
                 VK_RETURN.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "Enter はツリー側へ渡す（リストの is_navigation_key と違い、束縛も無いので結果的に素通し）",
+                "Enter is handed to the tree (unlike is_navigation_key of the list, it has no \
+                 binding either, so it ends up passing through)",
             ),
-            // --- 束縛テーブルにコマンドを持つキーは転送 ---
+            // --- Keys that have a command in the binding table are forwarded ---
             (
                 KEY_K,
                 false,
                 false,
                 Outcome::Forward(KEY_K),
-                "K = 新規フォルダー（フォーカス非依存）",
+                "K = New Folder (focus-independent)",
             ),
             (
                 VK_DELETE.0,
                 false,
                 false,
                 Outcome::Forward(VK_DELETE.0),
-                "Delete = 削除",
+                "Delete = delete",
             ),
             (
                 KEY_I,
                 false,
                 false,
                 Outcome::Forward(KEY_I),
-                "I はツリーでは別コマンドへ解決される（振り分けは dispatch 側）",
+                "I resolves to a different command in the tree (the dispatch side sorts it out)",
             ),
             (
                 KEY_E,
                 false,
                 false,
                 Outcome::Forward(KEY_E),
-                "List 専用の E も横取りは共通（転送先で未束縛＝握り潰し）",
+                "E, which is List-only, is also intercepted in common (unbound at the forwarding \
+                 destination = swallowed)",
             ),
             (
                 VK_SPACE.0,
                 false,
                 false,
                 Outcome::Forward(VK_SPACE.0),
-                "Space も横取りは共通",
+                "Space is also intercepted in common",
             ),
             (
                 VK_F5.0,
                 false,
                 false,
                 Outcome::Forward(VK_F5.0),
-                "F5 = 最新の情報に更新（フォーカス非依存, #1044）",
+                "F5 = refresh to the latest information (focus-independent, #1044)",
             ),
             (
                 VK_ESCAPE.0,
                 false,
                 false,
                 Outcome::Forward(VK_ESCAPE.0),
-                "Esc は特殊段へ転送",
+                "Esc is forwarded to the special tier",
             ),
-            // --- インクリメンタルサーチ ---
+            // --- Incremental search ---
             (
                 KEY_J,
                 true,
                 false,
                 Outcome::PassThrough,
-                "未割当の Ctrl+英字はインクリメンタルサーチを始めず、素の英字と同じ未束縛の扱い（#2585。開始は Shift+英字）",
+                "an unassigned Ctrl+letter does not start the incremental search and is treated as \
+                 unbound, like a plain letter (#2585. Shift+letter starts it)",
             ),
             (
                 KEY_B,
                 true,
                 false,
                 Outcome::Forward(KEY_B),
-                "Ctrl+B は束縛あり（登録フォルダー、#2585 で Shift+L から退避。Any スコープ）なので転送",
+                "Ctrl+B is bound (bookmark, moved out of Shift+L in #2585. Any scope), so it is \
+                 forwarded",
             ),
             (
                 KEY_F,
                 false,
                 true,
                 Outcome::Forward(KEY_F),
-                "検索中の英字は照合語へ追加",
+                "a letter during a search is added to the matching word",
             ),
-            // --- 未束縛キー ---
+            // --- Unbound keys ---
             (
                 KEY_F,
                 false,
                 false,
                 Outcome::PassThrough,
-                "未束縛の英字はツリーへ素通しする（リストと違い消費しない）",
+                "an unbound letter passes through to the tree (unlike the list, it is not \
+                 consumed)",
             ),
             (
                 KEY_W,
                 false,
                 false,
                 Outcome::PassThrough,
-                "#1525 で束縛を手放した W もツリーでは素通し（ツリーは英字を扱わず何も起きない、#2348）",
+                "W, whose binding was given up in #1525, also passes through in the tree (the \
+                 tree does not handle letters and nothing happens, #2348)",
             ),
             (
                 VK_END.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "End も同様に素通しし、ツリーの既定（末尾のノードへ）へ戻る",
+                "End likewise passes through and returns to the tree default (to the last node)",
             ),
             (
                 VK_END.0,
                 true,
                 false,
                 Outcome::Forward(VK_END.0),
-                "Ctrl+End はツリーでも命令経路（末尾ノードへのジャンプ）へ転送する（#1390）",
+                "Ctrl+End is forwarded to the command route (a jump to the last node) in the tree \
+                 too (#1390)",
             ),
             (
                 KEY_4,
                 false,
                 false,
                 Outcome::PassThrough,
-                "4 は #1526 で束縛を手放した。ツリーでも素通し（ツリーに数字の既定は無く何も起きない）",
+                "4 gave up its binding in #1526. It passes through in the tree too (the tree has \
+                 no digit default and nothing happens)",
             ),
             (
-                // `F6` は #1404 で `focus-other-pane` の既定キーになったので、未束縛の代表は
-                // `F7` に移した。
+                // `F6` became the default key of `focus-other-pane` in #1404, so the representative
+                // unbound key was moved to `F7`.
                 VK_F7.0,
                 false,
                 false,
                 Outcome::PassThrough,
-                "未割当 chord は飲み込まずツリーの既定へフォールスルーする",
+                "an unassigned chord is not swallowed but falls through to the tree default",
             ),
             (
                 KEY_INSERT,
                 false,
                 false,
                 Outcome::PassThrough,
-                "単独 Insert は #1576 でハードコード併記を外した。ツリーでも素通しする",
+                "a plain Insert had its hard-coded companion removed in #1576. It passes through \
+                 in the tree too",
             ),
             (
                 KEY_F4,
                 false,
                 false,
                 Outcome::PassThrough,
-                "単独 F4 も同様（横取りは共通判定なので、リスト側と対で固定する）",
+                "a plain F4 likewise (the interception is a common decision, so it is pinned \
+                 together with the list side)",
             ),
         ];
 
@@ -390,9 +406,9 @@ mod tests {
         }
     }
 
-    /// `Shift`+英字・`Ctrl+Shift`+英字はツリーフォーカス時もインクリメンタルサーチの予約
-    /// （#895 / #2585）。A–Z の全 26 文字がコマンドとして横取りされず、必ずメインウィンドウへ
-    /// 転送されること。
+    /// `Shift`+letter and `Ctrl+Shift`+letter are reserved for the incremental search while the
+    /// tree has focus too (#895 / #2585). All 26 letters A–Z must not be intercepted as commands
+    /// and must always be forwarded to the main window.
     #[test]
     fn shift_alpha_is_always_forwarded_for_incremental_search() {
         for vkey in KEY_A..=KEY_Z {
@@ -400,7 +416,7 @@ mod tests {
                 assert_eq!(
                     press_shifted(vkey, ctrl, false),
                     Outcome::Forward(vkey),
-                    "{}Shift+{} が検索へ届いていない",
+                    "{}Shift+{} does not reach the search",
                     if ctrl { "Ctrl+" } else { "" },
                     char::from(vkey as u8)
                 );
@@ -408,14 +424,16 @@ mod tests {
         }
     }
 
-    /// ツリーでも素通し集合のキーは完全一致の束縛があるときだけ奪われる（#1575）。
+    /// In the tree too, keys in the pass-through set are stolen only when there is an exact-match
+    /// binding (#1575).
     ///
-    /// リスト側（`list_view` の
-    /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`）と対の固定。**ツリーの
-    /// `←` / `→`（折りたたみ / 展開）は矢印の中でも特に失うと痛い**ので、**単押しと `Shift`
-    /// 併用は 1 つも奪われない**ことをこちら側でも見る。奪われるのは `Any` スコープの
-    /// `Ctrl` 段だけ——タブ操作（#878）とドライブ巡回（#1491）、タブ一覧（#1392）で、
-    /// どれも完全一致のときに限る。
+    /// This pins the same as the list side
+    /// (`pass_through_keys_are_stolen_only_on_an_exact_default_binding` in `list_view`).
+    /// **Among the arrows, losing `←` / `→` of the tree (collapse / expand) hurts the most**, so
+    /// this side also checks that **not a single plain press or `Shift`
+    /// combination is stolen**. Only the `Ctrl` tier of the `Any` scope is stolen — tab
+    /// operations (#878), drive cycling (#1491) and the tab list (#1392), all only on an exact
+    /// match.
     #[test]
     fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
         for vkey in [
@@ -450,7 +468,7 @@ mod tests {
                     };
                     assert_eq!(
                         got, expected,
-                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} の振り分けが違う"
+                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} is dispatched wrongly"
                     );
                 }
             }
