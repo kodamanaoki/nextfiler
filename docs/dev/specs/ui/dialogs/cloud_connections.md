@@ -36,8 +36,9 @@ What the dialog does **not** manage:
   `scheme_registry.rs`), not by the bookmarks. Only the children of the SharePoint node are built
   from the bookmarks ([SharePoint §2.4](../../filesystem/sharepoint.md#24-referring-to-pre-registered-sitesdrives)).
 
-The same rows can also be edited from the other bookmark screens — the Bookmarks dialog, the
-Bookmarks panel of the settings dialog, and the folder bar — because they all edit the one list.
+The same rows can also be deleted or reordered from the other bookmark screens — the Bookmarks
+panel of the settings dialog, for example — because they all work on the one list. The folder bar
+only shows the list (its context menu opens a bookmark; it does not edit one).
 
 ---
 
@@ -48,7 +49,7 @@ Bookmarks panel of the settings dialog, and the folder bar — because they all 
 | *Network › Manage Cloud Connections...* | `menu.rs` (`IDM_CLOUD_MANAGE`, the last item of the Network menu) |
 | Command palette, `cloud-manage` (aliases `cloud-connections`, `cloud-accounts`) | `command_registry.rs` |
 | `[keybindings]` | No default key; `cloud-manage` can be bound (the hard-coded `Shift+Q` was removed in #2585) |
-| Tree context menu | Only on the SharePoint root, the OneDrive root and the Google Drive root node (`is_cloud_root_vpath` in `main_window_actions.rs`); not on the Dropbox, Box or pCloud roots |
+| Tree context menu | Only on the SharePoint root, the OneDrive root and the Google Drive root node (`is_cloud_root_vpath` in `main_window_actions.rs`); not on the Dropbox, Box or pCloud roots. A root pinned under the `pinned://` section offers *Remove Pin* instead, because the pin check comes first |
 
 Every entry point sends `IDM_CLOUD_MANAGE`, which posts `ModalDialogKind::CloudManage`; the posted
 message is the one place that calls `NetworkHandler::open_cloud_manage`, and that is the only caller
@@ -104,9 +105,9 @@ The URL is checked by the list dialog, **after** the form has closed:
    as a cloud storage path..." is shown and the operation ends; the form is not reopened, so what was
    typed is lost. Local paths, connection-file-system URLs and the web URL of a Google Drive folder
    (`https://drive.google.com/...`, which the parser does not recognise) all end here.
-2. The path is normalised with `to_canonical_url()`, so the stored form is the canonical URL of the
-   [boundary path](../../../glossary.md) (for example `gdrive://{id}:{name}/…`), not necessarily what
-   was typed.
+2. The path is normalised with `VirtualPath::to_canonical_url()`, so the stored form is that
+   canonical URL (for example `gdrive://{id}:{name}/…`, with the name percent-encoded), not
+   necessarily what was typed.
 3. Duplicates are compared on that canonical string against **every** bookmark, local ones
    included:
    - *Add*: if the path is already a bookmark, nothing is added and **no message is shown**.
@@ -127,8 +128,7 @@ The URL is checked by the list dialog, **after** the form has closed:
 **all of them keep the changes**. There is no way to discard the edits made in the dialog other than
 reversing them by hand.
 
-When the dialog closes and at least one of Add / Edit / Delete changed the copy,
-`open_cloud_manage`:
+When the dialog closes after at least one Add, Edit or Delete was accepted, `open_cloud_manage`:
 
 1. replaces the manager's whole list with the copy (`RegisteredFolderManager::load_state`, which
    also re-validates the aliases),
@@ -139,9 +139,11 @@ When the dialog closes and at least one of Add / Edit / Delete changed the copy,
 4. broadcasts `RegisteredFoldersChanged` to every main window so that each folder bar is rebuilt
    (`FolderBarController::notify_changed`).
 
-An Add that was rejected as a duplicate still counts as no change; an Add that succeeded and was then
-deleted again does count, so the config is rewritten with the same contents. Focus returns to the
-active pane in either case.
+"Accepted" is not "different": the dialog sets a flag, it does not compare the lists. An Add or Edit
+rejected as invalid or as a duplicate does not set it, but an Edit confirmed with OK and nothing
+changed does, and so does an Add that is deleted again; in those cases the config is rewritten with
+the same contents and the tree and folder bars are rebuilt. Focus returns to the active pane in
+every case.
 
 ---
 

@@ -7128,8 +7128,8 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Trigger**: "Manage Cloud Connections..." in the Network menu, the command palette, and the context menu
   of the SharePoint / OneDrive / Google Drive root nodes of the tree. There is no default key binding (the
   hard-coded `Shift+Q` was removed in #2585). It can be assigned as `cloud-manage` in `[keybindings]`.
-- **Details**: When the dialog closes with a change, the bookmarks are saved to the settings file, the cloud
-  roots of the folder tree are reset and every folder bar is rebuilt. Open tabs are not touched. For the
+- **Details**: When the dialog closes after an Add, Edit or Delete, the bookmarks are saved to the settings
+  file, the cloud roots of this window's folder tree are reset and every window's folder bar is rebuilt. Open tabs are not touched. For the
   list, the validation, the lack of a Cancel and the comparison with Manage Connections, see the [Manage
   Cloud Connections dialog specification](../ui/dialogs/cloud_connections.md).
 
