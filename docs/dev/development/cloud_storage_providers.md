@@ -91,7 +91,8 @@ Infrastructure (pseudo roots / sections)
   tag_aggregate_filesystem.rs         The "Tags" section (tag://. TAG_ROOT_PATH and build_tag_children), and
                                       the pseudo FS for the cross-location tag aggregation tag://{id} (#1318)
   synced_folders_filesystem.rs        The "Synced Folders" section (sync://. SYNCED_ROOT_PATH and
-                                      build_synced_children #1508)
+                                      build_synced_children #1508. Not an API connection: the local
+                                      folders of sync clients, specs/filesystem/synced_folders.md)
   onedrive_root_filesystem.rs         The OneDrive top (a synthetic view of Personal/Business #608)
   sharepoint_root_filesystem.rs       The SharePoint top / sites (synthetic view #609)
   shell_filesystem.rs                 The shell namespace (This PC / Recycle Bin, etc.)
