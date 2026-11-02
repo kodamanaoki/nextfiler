@@ -475,7 +475,8 @@ Declarations and entry points that have defaults and are overridden only by the 
   (`crud::delete_items_permanently_without_elevation`). The caller uses this for the deletion of what was set aside when replacing with a link, and for removing the link created during rollback.
 - **Do not rewrite access rights (ACLs) or the owner inside the transfer itself** (#1476 / #1583). The local
   FS hands everything off to `IFileOperation`'s `CopyItem` / `MoveItem` and does not
-  touch the security descriptor during that. The result is the same rule as Explorer — a copy / duplicate creates a new
+  touch the security descriptor during that (the local FS's route for every operation:
+  [Local File System Operations](../specs/filesystem/local.md)). The result is the same rule as Explorer — a copy / duplicate creates a new
   object that has only the destination's inheritance, and a move within the same volume reattaches the same object including its explicit ACEs and `SE_DACL_PROTECTED` (blocked inheritance).
   **This difference is the kind of accident where "permissions change where you cannot see", so the measurement is pinned in
   `local_filesystem/acl_tests.rs`.** The owner is not reassigned on any route.

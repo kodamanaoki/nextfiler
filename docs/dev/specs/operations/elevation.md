@@ -3,7 +3,9 @@
 The specification of the behavior when a non-elevated NextFiler writes to a location that **only
 administrators can write to**, such as `C:\Program Files` (#1450). NextFiler does not elevate itself.
 The only operations that can be elevated are those handed over to the Windows shell
-(`IFileOperation`), and the shell shows the elevation prompt and UAC.
+(`IFileOperation`), and the shell shows the elevation prompt and UAC. This document describes what
+those prompts look like and when they appear; which route each local operation takes, and the flags
+it passes, are in [Local File System Operations](../filesystem/local.md).
 
 Every behavior in this document is based on measurements (2026-09-30, Windows 11 / an administrator with
 a split token / `ConsentPromptBehaviorAdmin=5`). The measurements can be reproduced with
