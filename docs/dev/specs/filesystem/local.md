@@ -23,7 +23,8 @@ their own documents:
 
 ## 1. Routes at a glance
 
-There are three routes, and every write goes through exactly one of them:
+There are three routes. Each step of a write goes through one of them, and some operations chain two
+(a duplicate, a creation that falls back to the shell, a permanent deletion of an abnormal name):
 
 - **Shell** — `IFileOperation` (`CopyItem` / `MoveItem` / `RenameItem` / `DeleteItem` /
   `NewItem`). Only this route can show the overwrite confirmation, send to the Recycle Bin, keep
@@ -34,18 +35,20 @@ There are three routes, and every write goes through exactly one of them:
 - **Direct API** — `std::fs` and kernel32 (`MoveFileExW`, `SetFileTime`, `SetFileAttributesW`,
   `FSCTL_*`, …). It cannot elevate: an access denial at a local path becomes
   `AppError::WriteAccessDenied` (`write_denied::admin_required_or`, #2343), and at a network path
-  it stays the plain I/O error, since elevation would not fix it there.
+  it stays the plain I/O error, since elevation would not fix it there. Two exceptions: a
+  `DecryptFileW` denial is `AppError::DecryptKeyUnavailable` (another user's EFS key, #2668), and
+  `remove_empty_dir` returns its error unmapped.
 
 | Operation | `WritableFileSystem` method | Body | Route | Elevates |
 | --- | --- | --- | --- | --- |
-| Copy | `copy_items` / `copy_items_partial` | `transfer::transfer_items` | Shell `CopyItem` | Yes |
-| Move | `move_items` / `move_items_partial` | `transfer::transfer_items` | Shell `MoveItem` | Yes |
+| Copy | `copy_items` / `copy_items_partial` | `transfer::transfer_items` | Shell `CopyItem` | Yes, except in unattended mode |
+| Move | `move_items` / `move_items_partial` | `transfer::transfer_items` | Shell `MoveItem` | Yes, except in unattended mode |
 | Duplicate | `duplicate_item` | `transfer::duplicate_item` | Shell `CopyItem` under a temporary name, then `MoveFileExW` (shell `RenameItem` on access denial) | Yes (twice) |
 | Rename / batch rename | `rename` / `rename_batch` | `crud::rename_batch` | Shell `RenameItem`; `MoveFileExW` for names the shell cannot address | Yes (shell part) |
 | Rename without elevation | `rename_without_elevation` | `crud::rename_without_shell` | `MoveFileExW` | No |
-| Send to the Recycle Bin | `delete_items` / `delete_items_partial` | `crud::run_delete` | Shell `DeleteItem` with `FOF_ALLOWUNDO`, two passes | Yes (second pass) |
-| Permanently delete | `delete_items_permanently` / `…_partial` | `crud::run_delete` | Shell `DeleteItem` without `FOF_ALLOWUNDO`, two passes; direct API for names the shell cannot address | Yes (second pass) |
-| Permanently delete without elevation | `delete_permanently_without_elevation` | `crud::run_delete` | First pass only | No |
+| Send to the Recycle Bin | `delete_items` / `delete_items_partial` | `crud::delete_items_partial` → `run_delete` | Shell `DeleteItem` with `FOF_ALLOWUNDO`, two passes | Yes (second pass) |
+| Permanently delete | `delete_items_permanently` / `…_partial` | `crud::delete_items_permanently_partial` → `run_delete` | Shell `DeleteItem` without `FOF_ALLOWUNDO`, two passes; direct API for names the shell cannot address | Yes (second pass) |
+| Permanently delete without elevation | `delete_permanently_without_elevation` | `crud::delete_items_permanently_without_elevation` → `run_delete` | First pass only | No |
 | Remove an empty folder | `remove_empty_dir` | `crud::remove_empty_dir` | `std::fs::remove_dir` | No |
 | New folder | `create_dir_impl` | `crud::create_dir` | `std::fs`; shell `NewItem` only on access denial | Yes (fallback) |
 | New file | `create_file` | `crud::create_file` | `std::fs` (`create_new`); shell `NewItem` only on access denial | Yes (fallback) |
@@ -80,10 +83,14 @@ touched:
   `win32_path::has_shell_unaddressable_component`: the shell would drop the trailing period and
   resolve the neighbor (`dot.` → `dot`), so a copy would carry, and a move would move, an item the
   user did not choose.
-- The **direct route** goes through `crud::resolved_item_path` (anchor a relative path to the
-  current directory, normalize, then `win32_path::existing_item_path`), which points at "that very
-  item" even when its name is abnormal, and adds `\\?\` so paths beyond `MAX_PATH` work (#1327 /
-  #1727).
+- On the **direct route**, the operations that touch an **existing item** held from the list — the
+  streams (§10), attributes and timestamps (§8), `remove_empty_dir` — anchor a relative path to the
+  current directory, normalize it, and convert it to the form that points at "that very item" even
+  when its name is abnormal, with `\\?\` so paths beyond `MAX_PATH` work (`crud::resolved_target`
+  followed by `win32_path::existing_item_path` / `existing_item_wide`; together
+  `crud::resolved_item_path`; #1327 / #1727). `rename_without_shell` normalizes and converts the
+  same way but does not anchor a relative path. Creation (§7) and links (§9) only normalize and
+  pass the ordinary form, since the new name has already been validated as a normal name.
 
 The rules and the measurements behind them are in [Path Handling](path_handling.md) §4.8.
 
@@ -161,15 +168,17 @@ from the return value:
   for Undo (#560).
 - Items that could not be handed over (unaddressable name, gone before the transfer, queue failure)
   and items that failed inside the shell are returned by name as
-  `AppError::ItemsNotTransferred` (#1720 / #1904). A sharing violation names the holding processes
-  through the Restart Manager.
+  `AppError::ItemsNotTransferred` (#1720 / #1904). In the completion list, a row that failed with a
+  sharing violation names the holding processes through the Restart Manager (a bounded number of
+  queries, `MAX_LOCK_QUERIES`).
 - `GetAnyOperationsAborted` is also true when the user skipped or an item was locked;
-  `transfer::abort_verdict` turns an abort into `OperationCancelled` only when no item outcome
-  explains it (#578 / #1904).
+  `transfer::abort_verdict` turns an abort into `OperationCancelled` only when an item reports a
+  cancel or no item outcome explains the abort (#578 / #1904).
 - The `*_partial` methods return what was transferred **together with** the error, so a transfer
   that failed half-way still enters the history (#1720).
-- A destination whose own name or an ancestor's name the shell cannot address is refused up front
-  with `AppError::UnaddressableDestination`, before any folder is created.
+- An abnormal destination is refused up front, before any folder is created: an abnormal name of
+  the destination folder itself fails the name validation (`AppError::InvalidFileName`), and an
+  ancestor the shell cannot address gives `AppError::UnaddressableDestination`.
 
 ### 2.6 ACL after a transfer
 
@@ -213,8 +222,8 @@ A single rename is a batch of one: `crud::rename` calls `crud::rename_batch` (#2
 - Whether an item was renamed is decided by the **last sink event** of that item, not by the return
   value: an item the user skipped returns a success code without a new item. The actual new name
   is taken from the sink, since `FOF_RENAMEONCOLLISION` may number it (#2353).
-- The batch does not stop at the first failure; `renamed` lists what was renamed and `error` is the
-  first failure in input order.
+- The batch does not stop at the first failure; `renamed` lists what was renamed, and `error` is a
+  cancel if there was one, otherwise the first failure in input order.
 - A target, or an Undo restore name, that the shell cannot address goes through
   `crud::rename_without_shell` one item at a time (#1706 / #2366).
 
@@ -253,8 +262,9 @@ The confirmation is the app's own (the shell's is suppressed by `FOF_NOCONFIRMAT
 ### 5.2 Names the shell cannot address
 
 An item whose name the shell cannot address cannot be sent to the Recycle Bin at all. In
-`DeleteMode::Trash` it is returned as `AppError::UntrashableName` (the caller asks whether to
-delete it permanently); in `DeleteMode::Permanent` it is deleted by `crud::delete_without_shell`
+`DeleteMode::Trash`, if even one such item is in the request, the **whole request** returns
+`AppError::UntrashableName` before anything is handed to the shell — the normal items of the same
+request are not deleted either (the caller asks whether to delete them permanently); in `DeleteMode::Permanent` it is deleted by `crud::delete_without_shell`
 after the shell part, which removes only the link itself for a junction or symbolic link. The order
 is fixed — shell first, then the irreversible direct deletion — so a shell failure never leaves only
 the unrecoverable half done.
@@ -295,7 +305,7 @@ matched to those paths as raw UTF-16 (#1785 / #1789).
 | Restore | `restore_items` | `undelete` verb per matched item | A single failure does not stop the rest; failures and items not found are counted together (#1935) |
 | Restore all | `restore_all_items` | `undelete` verb on every item | Items whose original location is gone fail, as in Explorer (#1326) |
 | Delete inside the Recycle Bin | `delete_recycle_bin_items` | One `delete` verb for all matched items | One shell confirmation with the count; deleting the `$R` file directly would leave its `$I` pair (#1600) |
-| Empty the Recycle Bin | `empty_recycle_bin` | `SHEmptyRecycleBinW(None)` | All drives, as in Explorer; the shell's confirmation, progress and sound (#1326) |
+| Empty the Recycle Bin | `empty_recycle_bin` | `SHEmptyRecycleBinW` with no root and flags 0 | All drives, as in Explorer; the shell's confirmation, progress and sound (#1326) |
 
 None of these return values can tell a cancel from a success — the shell returns `S_OK` for both —
 so the results are measured on the real items afterwards: whether the `$R` paths vanished, or for
@@ -331,7 +341,8 @@ These write to an existing item with the direct API, so they never elevate.
   value (#1464). `SetFileAttributesW` accepts the compressed and encrypted bits and ignores them,
   so `ntfs_attributes::apply` changes them with `FSCTL_SET_COMPRESSION` and `EncryptFileW` /
   `DecryptFileW`, removing read-only first and restoring it last. Both at once is refused; a volume
-  or edition without support gives `AppError::Unsupported`.
+  or edition without support, and a junction or symbolic link (those APIs would open the link
+  target), give `AppError::Unsupported`.
 - **Timestamps** (`crud::update_timestamps`): `CreateFileW` with
   `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and `SetFileTime`, so a junction or
   symbolic link gets its own times changed, never its target's (#1402). `read_timestamps` reads the
@@ -356,7 +367,8 @@ changes that item and not its neighbor (#1727).
 
 Elsewhere, links are treated as the link itself, not their target:
 
-- Delete removes the link (§5.2, §5.3); timestamps change on the link (§8).
+- Delete removes the link (§5.2, §5.3); timestamps change on the link, and compression or
+  encryption is refused for it (§8).
 - The descent of an unattended merge (§2.3) and `remove_empty_dir` do not enter a reparse point.
 - `copy_items` / `move_items` carry a link as the shell does.
 
