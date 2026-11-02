@@ -8,7 +8,7 @@
   />
   <description>NextFiler - File Manager</description>
   
-  <!-- Windows 10/11 互換性 -->
+  <!-- Windows 10/11 compatibility -->
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 / Windows 11 -->
@@ -16,7 +16,7 @@
     </application>
   </compatibility>
   
-  <!-- ビジュアルスタイル（コモンコントロール v6）を有効化 -->
+  <!-- Enable visual styles (Common Controls v6) -->
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
@@ -30,25 +30,29 @@
     </dependentAssembly>
   </dependency>
   
-  <!-- DPI認識 / 長パス認識 -->
+  <!-- DPI awareness / long path awareness -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
       <!--
-        MAX_PATH(260) 超のパスを扱う（#1327）。この宣言が効くのは OS 側のレジストリ
-        HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled が 1 のときだけで、
-        既定は 0。**宣言だけでは足りない**。
+        Handle paths longer than MAX_PATH (260) (#1327). This declaration takes effect only when
+        the OS-side registry value
+        HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled is 1, and the
+        default is 0. **The declaration alone is not enough.**
 
-        - kernel32 のファイル API は infrastructure::win32_path::file_api_wide が付ける
-          `\\?\` で、この宣言にもレジストリにも関係なく通る。
-        - シェル API は `\\?\` を受け付けない（短いパスでも E_INVALIDARG）ので、この宣言が
-          唯一の手当てになる。ただし宣言が効かない機械でも、実測では 260 超のリネーム /
-          削除 / コピー・移動 / プロパティ / アイコン / サムネイルは通った（#1705）。
-          壊れるのは IFileOperation::NewItem＝フォルダーの新規作成だけで、そこは
-          local_filesystem::crud::create_dir が std::fs へ移してこの宣言から切り離してある。
+        - The kernel32 file APIs go through with the `\\?\` prefix that
+          infrastructure::win32_path::file_api_wide adds, regardless of this declaration or the
+          registry.
+        - The shell APIs do not accept `\\?\` (E_INVALIDARG even for a short path), so this
+          declaration is the only remedy. Even on a machine where the declaration does not take
+          effect, however, rename / delete / copy and move / properties / icons / thumbnails
+          beyond 260 characters went through in measurement (#1705). The only thing that breaks
+          is IFileOperation::NewItem, i.e. creating a new folder, and that is detached from this
+          declaration because local_filesystem::crud::create_dir moved it to std::fs.
 
-        つまりこの宣言は「無くても大半は動くが、在れば確実になる」保険。外さないこと。
+        In short, this declaration is insurance: "most things work without it, but with it they
+        work for certain". Do not remove it.
       -->
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- フォルダーをドライブとしてマウント: フォルダー→ドライブ（下向き矢印） -->
+  <!-- Mount a folder as a drive: folder → drive (down-pointing arrow) -->
   <path d="M1.5 7.5v-6h2.5l1 1h3.5v5z"/>
   <path d="M12.5 1.5v6 M10.5 5.5l2 2 2-2"/>
   <path d="M1.5 10.5h13v4h-13z M11.5 12.5h1"/>

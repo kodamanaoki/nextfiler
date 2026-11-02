@@ -1,18 +1,20 @@
-# MSVC の C ランタイムを静的リンクする（#2824）。
+# Link the MSVC C runtime statically (#2824).
 #
-# 動的リンクのままだと、exe が `VCRUNTIME140.dll` と `api-ms-win-crt-*.dll` を import し、
-# Visual C++ 再頒布可能パッケージが無い環境では起動しない。NextFiler は「exe を 1 つ置くだけ」
-# で配っている（docs/user/installation.md）ので、ランタイムは exe へ入れる。
+# With dynamic linking, the exe imports `VCRUNTIME140.dll` and `api-ms-win-crt-*.dll`, and it does
+# not start on a machine without the Visual C++ Redistributable. NextFiler is distributed as
+# "just place one exe" (docs/user/installation.md), so the runtime goes into the exe.
 #
-# C/C++ をビルドする依存（ring / lzma-sys / zstd-sys / unrar_sys）は `cc` 経由で、`cc` は
-# この target-feature を見て /MT でコンパイルするので、CRT の混在は起きない。
+# The dependencies that build C/C++ (ring / lzma-sys / zstd-sys / unrar_sys) go through `cc`, and
+# `cc` looks at this target-feature and compiles with /MT, so the CRT is never mixed.
 #
-# デバッグビルドとテストにも同じ値が効く。**リリースだけに付けると、CI で一度も通らない
-# 構成を配ることになる。** 外れていないことは tests/crt_static_test.rs（テスト自身の exe）と
-# packaging/package_release.ps1（配る exe）の 2 か所で見ている。
+# The same value applies to debug builds and tests. **If it were set only for release, we would
+# ship a configuration that CI never exercises.** That it has not come off is checked in two
+# places: tests/crt_static_test.rs (the test's own exe) and packaging/package_release.ps1 (the
+# exe we ship).
 #
-# 注意: 環境変数 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` を設定すると、ここの rustflags は
-# **足されずに丸ごと無視される**。逆に、ここは `[build] rustflags` より優先されるので、
-# ユーザー単位の ~/.cargo/config.toml に書いた `[build] rustflags` は効かなくなる。
+# Note: if the environment variable `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` is set, the rustflags
+# here are **ignored entirely instead of being added to**. Conversely, these take precedence over
+# `[build] rustflags`, so a `[build] rustflags` written in the per-user ~/.cargo/config.toml stops
+# taking effect.
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

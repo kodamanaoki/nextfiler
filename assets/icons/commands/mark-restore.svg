@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- マークを復元: チェックボックス＋戻る矢印 -->
+  <!-- Restore marks: checkbox + back arrow -->
   <path d="M1.5 1.5h7v7h-7z M3.5 5l1.5 1.5 2.5-3"/>
   <path d="M14.5 14.5v-1.5a2.5 2.5 0 0 0-2.5-2.5H9 M11 8.5l-2 2 2 2"/>
 </svg>

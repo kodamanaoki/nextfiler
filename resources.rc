@@ -1,11 +1,11 @@
-// アイコンとSVGのリソース
-// 1 = アプリアイコン（#2193）。exe の既定アイコン（RT_GROUP_ICON の最小 ID）になる。
-// 主窓・ダイアログ・トレイは `icon_helper::app_icon` がこの ID で `LoadImageW` する。
-// 原本は `assets/icons/nextfiler.svg`、作り直しは `cargo run --bin gen_app_icon`。
+// Icon and SVG resources
+// 1 = the app icon (#2193). It becomes the exe's default icon (the lowest RT_GROUP_ICON ID).
+// The main window, dialogs and tray call `LoadImageW` with this ID via `icon_helper::app_icon`.
+// The original is `assets/icons/nextfiler.svg`; regenerate it with `cargo run --bin gen_app_icon`.
 1 ICON "assets/icons/nextfiler.ico"
 
-// 107-118 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
-// （旧 101-106）は Segoe Fluent Icons グリフ描画（glyph_icon.rs）へ移行済み。
+// 107-118 are for the brand logos of cloud services and the section headings. The six toolbar
+// icons (formerly 101-106) have moved to Segoe Fluent Icons glyph drawing (glyph_icon.rs).
 107 RCDATA "assets/icons/sharepoint.svg"
 108 RCDATA "assets/icons/onedrive.svg"
 109 RCDATA "assets/icons/google_drive.svg"

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- 同じ拡張子をマーク: チェックボックス＋ワイルドカード（*） -->
+  <!-- Mark the same extension: checkbox + wildcard (*) -->
   <path d="M1.5 1.5h7v7h-7z M3.5 5l1.5 1.5 2.5-3"/>
   <path d="M12.5 9.5v5.5 M10 10.75l5 3 M15 10.75l-5 3"/>
 </svg>

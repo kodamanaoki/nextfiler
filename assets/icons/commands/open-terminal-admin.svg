@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- 管理者としてターミナルを開く: ターミナル＋盾 -->
+  <!-- Open a terminal as administrator: terminal + shield -->
   <path d="M8.5 12.5h-7v-10h13v4.5"/>
   <path d="M3.5 5.5l2 1.5-2 1.5 M6.5 9.5h2"/>
   <path d="M12 8.5l2.5 1v2.5c0 1.8-1.2 2.8-2.5 3.5-1.3-.7-2.5-1.7-2.5-3.5V9.5z"/>

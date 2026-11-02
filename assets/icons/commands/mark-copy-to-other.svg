@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- マークを逆ペインへ写す: チェックボックス＋右向き矢印 -->
+  <!-- Copy the marks to the opposite pane: checkbox + right-pointing arrow -->
   <path d="M1.5 1.5h7v7h-7z M3.5 5l1.5 1.5 2.5-3"/>
   <path d="M5.5 12.5h8 M11 10l2.5 2.5L11 15"/>
 </svg>

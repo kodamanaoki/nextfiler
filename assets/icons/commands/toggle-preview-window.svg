@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- プレビューの別窓表示の切替: 窓＋目 -->
+  <!-- Switch the preview to or from a separate window: window + eye -->
   <path d="M1.5 2.5h13v11h-13z M1.5 5.5h13"/>
   <path d="M3.5 9.5c1.5-2.2 7.5-2.2 9 0-1.5 2.2-7.5 2.2-9 0z"/>
   <circle cx="8" cy="9.5" r="1" fill="#000" stroke="none"/>

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- 新しい一時タグにまとめる: タグ＋＋ -->
+  <!-- Group into a new temporary tag: tag + plus sign -->
   <path d="M1.5 1.5v4l5.5 5.5 4-4-5.5-5.5z M4 4h.01"/>
   <path d="M12.5 10v5 M10 12.5h5"/>
 </svg>

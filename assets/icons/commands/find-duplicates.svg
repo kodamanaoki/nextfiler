@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- 重複ファイルを検索: 重なった 2 枚の文書＋虫めがね -->
+  <!-- Find duplicate files: two overlapping documents + a magnifying glass -->
   <path d="M4.5 3.5v-2h5l2 2v3"/>
   <path d="M8 14.5H1.5v-11h5l2 2v2.5"/>
   <path d="M13.3 13.3L15 15"/>
