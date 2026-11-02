@@ -1649,8 +1649,8 @@ impl Drop for SweptTempDir {
 ///
 /// 2 is needed (#1935). 1 swallows failures, so looking only at the return value lets a case
 /// **pass silently with the item still in the Recycle Bin**. The sweep side
-/// ([`sweep_bin_under`]) had been measuring against the entity since #1920, but this side did not
-/// have it.
+/// ([`sweep_bin_complaint`]) had been measuring against the entity since #1920, but this side did
+/// not have it.
 ///
 /// # Do not exclude restored items (#1964)
 ///

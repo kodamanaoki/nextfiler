@@ -83,8 +83,8 @@ pub const PERMISSIVE_LICENSES: &[&str] = &[
 
 /// Which one to choose when there is a choice with `OR`. The earlier, the higher the priority.
 ///
-/// "For those that can choose among several licenses, MIT or Apache-2.0 is chosen in every case"
-/// in [`THIRD-PARTY-NOTICES.md`] is the wording of this. **MIT is placed first** because the text
+/// "For crates that offer a choice of licenses …, the choice is always MIT or Apache-2.0" in
+/// [`THIRD-PARTY-NOTICES.md`] is the wording of this. **MIT is placed first** because the text
 /// of MIT differs per copyright holder, so choosing it lines the copyright holders up in the
 /// list — choosing Apache-2.0 folds the text into one, but in exchange whose work it is
 /// disappears from the list.

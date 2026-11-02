@@ -396,8 +396,6 @@ pub struct MockDialogService {
     pub duplicate_results: Arc<Mutex<VecDeque<Option<Vec<DeleteTarget>>>>>,
     /// The scan result passed to the latest duplicate files dialog (to verify the decision).
     pub duplicate_scan: Arc<Mutex<Option<crate::application::duplicate_finder::DuplicateScan>>>,
-    /// The return value of the input dialog (`show_input_dialog`). Queuing `None` is equivalent
-    /// to cancel.
     /// The strings passed to the speed / remaining-time row of the progress dialog (#904).
     pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
     /// The counts passed when a progress dialog was created (they affect the choice between the
@@ -406,6 +404,8 @@ pub struct MockDialogService {
     /// The record of the events that reached progress dialogs (creation, progress, label, close;
     /// #2021). Used to confirm in a test that each job has its own independent window.
     pub progress_events: Arc<Mutex<Vec<ProgressEvent>>>,
+    /// The return value of the input dialog (`show_input_dialog`). Queuing `None` is equivalent
+    /// to cancel.
     pub input_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// The record of the `(title, initial value)` passed to the input dialog (to verify the
     /// duplicate name of #1087). Also used to decide whether the dialog was opened.

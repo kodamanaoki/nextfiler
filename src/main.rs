@@ -18,7 +18,7 @@ use std::sync::Arc;
 mod logging;
 
 /// Builds an `AuthService` from the 3-piece set of `OAuthTokenProvider` + `DpapiTokenStorage` +
-/// `AuthConfig`. The construction steps common to the 5 lines of cloud authentication are
+/// `AuthConfig`. The construction steps common to every cloud authentication (6 of them) are
 /// gathered in one place (the assembly of `AuthConfig` and the secret migration of GD/Box are
 /// specific to each service, so they stay on the caller's side).
 fn make_auth_service(

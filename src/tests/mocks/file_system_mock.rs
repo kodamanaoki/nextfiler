@@ -1431,8 +1431,6 @@ impl WebOpenableFileSystem for MockFileSystem {
 }
 
 impl MockFileSystem {
-    /// The actual destinations of a transfer (#1645). An empty `Vec` unless it declares that it
-    /// captures (the cloud equivalent = outside the Undo's scope).
     /// Notes the list of destination names that the transfer received (#1479). `None` is pushed
     /// as an empty list — "it was called but no rename was passed" and "it was not called at
     /// all" are different claims, so one list is always left per call.
@@ -1444,6 +1442,9 @@ impl MockFileSystem {
         );
     }
 
+    /// The actual destinations of a transfer (#1645). An empty `Vec` unless it declares that it
+    /// captures (the cloud equivalent = outside the Undo's scope).
+    ///
     /// Builds the actual destinations. **Places them under the names that `dest_names` points
     /// to** (#1479) — unless the result is the same as the production FS renaming and placing,
     /// only the destination that the Undo records would keep the original name in the mock, and
