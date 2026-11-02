@@ -1,30 +1,33 @@
-//! クラウドのプレースホルダーを expose する互換モードの切り替えが、`sync_status.rs` の
-//! スレッド単位 RAII だけに閉じていること（#2397）。
+//! The switching of the compatibility mode that exposes cloud placeholders is confined to the
+//! per-thread RAII of `sync_status.rs` (#2397).
 //!
-//! # なぜ機械で押さえるか
+//! # Why a machine enforces this
 //!
-//! 本アプリのプロセス既定は `PHCM_DISGUISE_PLACEHOLDER` で、cldflt は Cloud Files
-//! （OneDrive / iCloud）のプレースホルダーから `FILE_ATTRIBUTE_REPARSE_POINT` と reparse tag
-//! を隠す（フォルダーは `0x10`、ファイルはハイドレート状態によらず `0x20` 系に見える。
-//! 2026-10-03 にアプリの `list_directory` で実測）。コピー・同期・エクスポート・フラット表示・
-//! 検索などの再帰走査は `FileItem::is_reparse_point()` で一律に「降りない／飛ばす」が、
-//! それで OneDrive の中身を取りこぼさないのは**この偽装があるから**である。
+//! This app's process default is `PHCM_DISGUISE_PLACEHOLDER`, under which cldflt hides
+//! `FILE_ATTRIBUTE_REPARSE_POINT` and the reparse tag from Cloud Files (OneDrive / iCloud)
+//! placeholders (a folder looks like `0x10`, and a file looks like the `0x20` family regardless of
+//! the hydration state; measured with the app's `list_directory` on 2026-10-03). Recursive scans
+//! such as copy, sync, export, flat view and search uniformly "do not descend / skip" via
+//! `FileItem::is_reparse_point()`, and the reason this does not miss the contents of OneDrive is
+//! **this disguise**.
 //!
-//! expose モード（`PHCM_EXPOSE_PLACEHOLDERS`）では同じ項目がすべて reparse point
-//! （ファイルは `FileType::Symlink`）に見え、上の走査は OneDrive の中身を**黙って落とす**。
-//! 誰かがプロセス全体を expose にしても、あるいは別のスレッドで expose にしたまま列挙しても、
-//! テストは緑のまま（CI に OneDrive は無い）で、利用者のコピーからファイルが欠ける。
-//! 破られても何も起きない関門なので、出口で形を縛る。
+//! In expose mode (`PHCM_EXPOSE_PLACEHOLDERS`) the same items all look like reparse points (a
+//! file as `FileType::Symlink`), and the scans above **silently drop** the contents of OneDrive.
+//! Whether someone sets the whole process to expose, or enumerates on another thread left in
+//! expose, the tests stay green (CI has no OneDrive) and files go missing from the user's copy.
+//! It is a gate that does nothing even when broken, so the shape is restricted at the exit.
 //!
-//! # 縛りの形
+//! # The shape of the restriction
 //!
-//! - `RtlSetProcessPlaceholderCompatibilityMode` は `src/` のどこにも書かない。
-//! - `RtlSetThreadPlaceholderCompatibilityMode` は `src/infrastructure/sync_status.rs`
-//!   （属性照会 1 回だけを expose にして戻す `ExposePlaceholders`）にだけ書く。そこから
-//!   消えたら赤にする——許可の行が空回りしたまま残らないように。
+//! - `RtlSetProcessPlaceholderCompatibilityMode` is not written anywhere in `src/`.
+//! - `RtlSetThreadPlaceholderCompatibilityMode` is written only in
+//!   `src/infrastructure/sync_status.rs` (`ExposePlaceholders`, which makes only one attribute
+//!   query expose and then restores). If it disappears from there, it turns red — so that the
+//!   allowlist row does not remain vacuous.
 //!
-//! 縛りはファイル単位で、`sync_status.rs` の中で `ExposePlaceholders` をどう使うかまでは見ない。
-//! コメントと文字列は [`common::lex`] で潰してから見る（説明文に関数名を書いても違反にしない）。
+//! The restriction is per file, and does not look into how `sync_status.rs` uses
+//! `ExposePlaceholders`. Comments and strings are masked with [`common::lex`] before looking
+//! (writing the function name in an explanation is not made a violation).
 
 mod common;
 
@@ -32,15 +35,15 @@ const PROCESS_MODE_SETTER: &str = "RtlSetProcessPlaceholderCompatibilityMode";
 const THREAD_MODE_SETTER: &str = "RtlSetThreadPlaceholderCompatibilityMode";
 const THREAD_MODE_ALLOWED: &str = "src/infrastructure/sync_status.rs";
 
-/// `rel`（リポジトリ相対・`/` 区切り）のソース `src` の違反行と、許可ファイルで
-/// thread 版を見たか。
+/// The violation lines of the source `src` at `rel` (repository-relative, `/`-separated), and
+/// whether the thread version was seen in the allowed file.
 fn scan(rel: &str, src: &str) -> (Vec<String>, bool) {
     let code = common::lex(src).masked;
     let mut violations = Vec::new();
     let mut allowed_seen = false;
     for (byte, _) in code.match_indices(PROCESS_MODE_SETTER) {
         violations.push(format!(
-            "{rel}:{}: {PROCESS_MODE_SETTER}（プロセス全体の互換モード変更）",
+            "{rel}:{}: {PROCESS_MODE_SETTER} (changes the compatibility mode of the whole process)",
             common::line_of(src, byte)
         ));
     }
@@ -49,7 +52,7 @@ fn scan(rel: &str, src: &str) -> (Vec<String>, bool) {
             allowed_seen = true;
         } else {
             violations.push(format!(
-                "{rel}:{}: {THREAD_MODE_SETTER}（{THREAD_MODE_ALLOWED} 以外）",
+                "{rel}:{}: {THREAD_MODE_SETTER} (outside {THREAD_MODE_ALLOWED})",
                 common::line_of(src, byte)
             ));
         }
@@ -73,19 +76,21 @@ fn placeholder_expose_is_confined_to_sync_status() {
     }
     assert!(
         violations.is_empty(),
-        "プレースホルダーの互換モードを変えている箇所がある。expose にすると OneDrive / iCloud の\n\
-         項目が reparse point に見え、is_reparse_point() で止める再帰走査が中身を黙って落とす\n\
-         （#2397）:\n{}",
+        "there are places that change the compatibility mode of placeholders. With expose, the\n\
+         items of OneDrive / iCloud look like reparse points, and the recursive scans that stop at \
+         is_reparse_point() silently drop the contents\n\
+         (#2397):\n{}",
         violations.join("\n")
     );
     assert!(
         allowed_seen,
-        "{THREAD_MODE_ALLOWED} から {THREAD_MODE_SETTER} が消えた。許可の行を外すこと"
+        "{THREAD_MODE_SETTER} is gone from {THREAD_MODE_ALLOWED}. Remove the allowlist row"
     );
 }
 
-/// 判定そのものの陽性・陰性。落ちる条件: 禁じた呼び出しを見逃す／コメント・文字列中の
-/// 名前を違反にする／許可ファイルの thread 版を違反にする。
+/// Positive and negative cases of the decision itself. Fails when: a forbidden call is missed /
+/// a name inside a comment or string is made a violation / the thread version in the allowed file
+/// is made a violation.
 #[test]
 fn scan_flags_calls_but_not_comments_or_strings() {
     let calls = "fn f() {\n    unsafe { RtlSetProcessPlaceholderCompatibilityMode(2) };\n    \

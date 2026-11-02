@@ -1,16 +1,19 @@
-//! 永続操作ログ（#1449）の**記録点が 1 か所である**ことを固定する。
+//! Pins that the persistent operation log (#1449) has **exactly one record point**.
 //!
-//! 記録は `FileOperationController::handle_file_op_complete` が、セッション内履歴（#2020）へ
-//! 積むのと同じ材料で 1 件ずつ投函する。ここが 1 か所であることが「`JobManager` を通った
-//! 変更系ジョブはすべて載り、二重には載らない」の根拠になっている（完了通知の本番の配送先は
-//! そこだけで、対象はジョブ自身が `log_subjects()` で宣言する）。
+//! `FileOperationController::handle_file_op_complete` posts the record one entry at a time, from
+//! the same material it pushes into the in-session history (#2020). That there is exactly one
+//! such place is the basis for "every mutating job that went through `JobManager` is recorded,
+//! and none is recorded twice" (the only production delivery destination of the completion
+//! notification is there, and the subjects are declared by the job itself with `log_subjects()`).
 //!
-//! 散文で書いておくだけでは守れない——記録の行を消しても他のテストは 1 本も落ちない
-//! （リポジトリのテストは書き込み口を直に叩いている。#1411 で実測した型）。そこで AST を
-//! 走査して、記録の 2 段（記録点が呼ぶ `record_completed_job(…)` と、そこだけが呼ぶ書き込み口の
-//! `.record_configured(…)`）が製品コードのどこにあるかを数える。件数を直に渡す `record_with` は
-//! 書き込み口の非公開メソッドなので、外から 2 か所目は作れない。`syn` を使う理由は `tests/job_bookkeeping_convergence_test.rs` と同じ
-//! （doc コメントの中の綴りを拾わず、複数行へ折れた呼び出しも取りこぼさない）。
+//! Writing it in prose alone cannot protect it — deleting the recording line makes not a single
+//! other test fail (the repository's tests hit the writer directly; the pattern measured in
+//! #1411). So this scans the AST and counts where in the production code the 2 stages of the
+//! record are: `record_completed_job(…)`, which the record point calls, and the writer's
+//! `.record_configured(…)`, which only that calls. `record_with`, which passes the count
+//! directly, is a private method of the writer, so a second place cannot be made from outside. The
+//! reason for using `syn` is the same as in `tests/job_bookkeeping_convergence_test.rs` (it does
+//! not pick up spellings inside doc comments, and does not miss calls folded across lines).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -19,19 +22,20 @@ use syn::visit::Visit;
 
 const SRC_DIR: &str = "src";
 
-/// 記録点があるべき唯一の場所。
+/// The only place where the record point should be.
 const RECORD_FILE: &str = "src/presentation/windows/window_state/file_operation_controller.rs";
 const RECORD_FUNCTION: &str = "handle_file_op_complete";
 
-/// 書き込み口を呼ぶ唯一の口（テストで差し替えられる縫い目）。
+/// The only entry that calls the writer (a seam that tests can swap out).
 const SEAM_FILE: &str = "src/presentation/components/operation_log.rs";
 const SEAM_FUNCTION: &str = "record_completed_job";
 
-/// 書き込み口の定義そのもの（`record_configured` が `record` を呼ぶ）は数えない。
+/// The definition of the writer itself (`record_configured` calls `record`) is not counted.
 const WRITER_FILE: &str = "src/infrastructure/operation_log_repository.rs";
 
-/// **落ちる条件**: 記録点が消えた（変更系ジョブが 1 件も載らなくなる）、または 2 か所目が
-/// 生えた（同じ操作が二重に載る／完了通知を通らない経路から記録が入る）。
+/// **Fails when**: the record point is gone (no mutating job is recorded any more), or a second
+/// place has sprung up (the same operation is recorded twice / a record enters from a route that
+/// does not pass through the completion notification).
 #[test]
 fn the_operation_log_is_recorded_in_exactly_one_function() {
     let found: BTreeSet<(String, String, String)> = collect_record_calls().into_iter().collect();
@@ -49,19 +53,21 @@ fn the_operation_log_is_recorded_in_exactly_one_function() {
                 SEAM_FUNCTION.to_string()
             ),
         ]),
-        "永続操作ログ（#1449）への記録（`.record_configured(…)`）が\n\
-         `FileOperationController::handle_file_op_complete` の 1 か所ではない\n\
-         （書き込み口を呼ぶのは `components::operation_log::record_completed_job` だけ）。\n\
-         対象はジョブの `log_subjects()` で宣言し、完了通知の合流点で記録すること"
+        "the record into the persistent operation log (#1449) (`.record_configured(…)`) is not in\n\
+         the single place `FileOperationController::handle_file_op_complete`\n\
+         (the only caller of the writer is `components::operation_log::record_completed_job`).\n\
+         Declare the subjects with the job's `log_subjects()` and record at the merge point of the \
+         completion notification"
     );
 }
 
-/// 陽性対照: 1 行・複数行へ折れた形・クロージャの中を拾い、doc コメントと似た名前は拾わない。
+/// Positive control: picks up the one-line form, the form folded across lines and the one inside
+/// a closure, and does not pick up similar names or doc comments.
 #[test]
 fn the_scan_finds_record_calls_regardless_of_how_they_are_written() {
     const SAMPLE: &str = r#"
         impl C {
-            /// doc コメントの中の `writer.record_configured(entry)` は拾わない。
+            /// A `writer.record_configured(entry)` inside a doc comment is not picked up.
             fn one_liner() {
                 OperationLogWriter::global().record_configured(entry);
             }
@@ -120,15 +126,15 @@ fn collect_record_calls() -> Vec<(String, String, String)> {
             continue;
         }
         let text = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         out.extend(parse_record_calls(&text, &path));
     }
     out
 }
 
 fn parse_record_calls(text: &str, file: &Path) -> Vec<(String, String, String)> {
-    let syntax = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を構文解析できない: {e}", file.display()));
+    let syntax =
+        syn::parse_file(text).unwrap_or_else(|e| panic!("cannot parse {}: {e}", file.display()));
     let mut visitor = RecordVisitor {
         file: file.display().to_string().replace('\\', "/"),
         function: Vec::new(),
@@ -141,7 +147,7 @@ fn parse_record_calls(text: &str, file: &Path) -> Vec<(String, String, String)> 
 struct RecordVisitor {
     file: String,
     function: Vec<String>,
-    /// （どちらの段か, ファイル, 囲っている関数）。
+    /// (which stage, file, enclosing function).
     found: Vec<(String, String, String)>,
 }
 
@@ -166,7 +172,7 @@ impl<'ast> Visit<'ast> for RecordVisitor {
         self.function.pop();
     }
 
-    /// `#[cfg(test)]` のモジュールは辿らない（製品コードの経路だけを縛る）。
+    /// `#[cfg(test)]` modules are not walked (only the routes of production code are restricted).
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.attrs.iter().any(is_cfg_test) {
             return;
@@ -181,7 +187,8 @@ impl<'ast> Visit<'ast> for RecordVisitor {
         }
     }
 
-    /// `record_completed_job(…)` / `operation_log::record_completed_job(…)` の形（パスの末尾で見る）。
+    /// The forms `record_completed_job(…)` / `operation_log::record_completed_job(…)` (looked at by
+    /// the end of the path).
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         syn::visit::visit_expr_call(self, node);
         if let syn::Expr::Path(path) = node.func.as_ref()
@@ -208,12 +215,14 @@ fn is_cfg_test(attr: &syn::Attribute) -> bool {
     found
 }
 
-/// `dir` 配下の製品コードの `.rs`（`tests/job_bookkeeping_convergence_test.rs` と同じ除外）。
+/// The `.rs` files of production code under `dir` (the same exclusion as
+/// `tests/job_bookkeeping_convergence_test.rs`).
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("directory entry").path();
         let name = path
             .file_name()
             .unwrap_or_default()

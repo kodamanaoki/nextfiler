@@ -1,59 +1,64 @@
-//! ソースと文書に C0 制御文字が混ざっていないこと（#2388）。
+//! Source and documents contain no C0 control characters (#2388).
 //!
-//! # なぜ機械で押さえるか
+//! # Why a machine enforces this
 //!
-//! Bash や JSON を経由してファイルを書くと、raw 文字列の中の `\a` `\b` `\f` `\t` がエスケープ
-//! として解釈され、BEL(0x07)・BS(0x08)・FF(0x0C)・TAB の 1 バイトに化けて入ることがある。
-//! 端末ではこれらが**見えない**（`r"C:\alpha.txt"` が `r"C:lpha.txt"` と欠けて見える）うえ、
-//! テストはパスの形まで見ないので緑のまま残る。PR#2387 は 8 ファイル 20 か所をこれで直した。
-//! 書き手の注意では防げない（化けた瞬間に見えなくなる）ので、出口で押さえる。
+//! When a file is written through Bash or JSON, `\a` `\b` `\f` `\t` inside a raw string can be
+//! interpreted as escapes and get in as the single byte BEL(0x07), BS(0x08), FF(0x0C) or TAB.
+//! These are **invisible** in a terminal (`r"C:\alpha.txt"` looks truncated to `r"C:lpha.txt"`),
+//! and the tests do not look at the shape of the path, so they stay green. PR#2387 fixed 20
+//! places in 8 files caused by this. The writer's attention cannot prevent it (it becomes
+//! invisible the moment it garbles), so it is stopped at the exit.
 //!
-//! # 縛りの形
+//! # The shape of the restriction
 //!
-//! - **TAB・LF・CR 以外の C0（0x00–0x08・0x0B・0x0C・0x0E–0x1F）は全テキストで禁止。**
-//!   正当な用途が 1 件も無いので許可リストを持たない。
-//! - **TAB は [`TAB_ALLOWED`] のファイルにだけ許す。** Rust は rustfmt が空白で揃え、文書も
-//!   空白で字下げしているので、生の TAB は `\t` が化けたものとみなせる。許可したファイルから
-//!   TAB が消えたら赤にする——許可リストの行が空回りしたまま残らないように。
-//! - **CR は直後が LF でないものだけを見る。** `\r` も JSON や `printf` で化け、行頭へ戻るので
-//!   端末では見えない。一方で改行の正規化は `.gitattributes` の `eol=lf` と
-//!   `tests/source_reading_eol_test.rs`（#2039）の担当で、宣言前に checkout した作業ツリーには
-//!   CRLF が残りうる。CRLF の CR まで見ると、その機械でだけ赤になる。
-//! - **`\n` の化けは捕まえられない。** LF そのものと区別できないため。
+//! - **C0 other than TAB, LF and CR (0x00–0x08, 0x0B, 0x0C, 0x0E–0x1F) is forbidden in all
+//!   text.** There is no legitimate use, so there is no allowlist.
+//! - **TAB is allowed only in the files of [`TAB_ALLOWED`].** In Rust, rustfmt aligns with spaces,
+//!   and documents are also indented with spaces, so a raw TAB can be regarded as a garbled `\t`.
+//!   If the TAB disappears from an allowed file, it turns red — so that an allowlist row does not
+//!   remain vacuous.
+//! - **CR is looked at only when it is not followed by LF.** `\r` is also garbled by JSON and
+//!   `printf`, and it returns to the line start, so it is invisible in a terminal. On the other
+//!   hand, line-ending normalization is the job of `eol=lf` in `.gitattributes` and
+//!   `tests/source_reading_eol_test.rs` (#2039), and a working tree checked out before the
+//!   declaration may still hold CRLF. Looking at the CR of CRLF too would turn red on that machine
+//!   only.
+//! - **A garbled `\n` cannot be caught.** It cannot be told apart from LF itself.
 //!
-//! # 走査の外へ落ちないこと
+//! # Not falling out of the scan
 //!
-//! 母集合は [`common::tracked_files`]（`git add` 前の新しいファイルも入る）。拡張子では絞らず、
-//! テキストとして読めなかったファイルだけを外し、その全部が [`common::BINARY_PLACES`] の下に
-//! あることと、走査数 + 除外数 == 総数を確かめる（`tests/product_name_test.rs` と同じ型）。
-//! NUL を含むファイルはここでバイナリ扱いになるので、ソースへ NUL が混ざった場合は
-//! 「`BINARY_PLACES` の外にバイナリがある」として落ちる。
+//! The population is [`common::tracked_files`] (it also includes new files before `git add`). It
+//! is not narrowed by extension; only files that could not be read as text are excluded, and the
+//! test confirms that all of them are under [`common::BINARY_PLACES`] and that scanned count +
+//! excluded count == total count (the same pattern as `tests/product_name_test.rs`). A file
+//! containing NUL is treated as binary here, so if NUL gets mixed into a source it fails as
+//! "there is a binary outside `BINARY_PLACES`".
 
 mod common;
 
 use std::fmt::Write as _;
 use std::fs;
 
-/// 生の TAB を含んでよいファイル（リポジトリ相対パス）と、その理由。
+/// Files (repository-relative paths) that may contain a raw TAB, and the reason.
 const TAB_ALLOWED: &[(&str, &str)] = &[
     (
         "docs/dev/development/migemo_dictionary.md",
-        "辞書形式（TSV）の説明。TAB 区切りの例そのものが本文",
+        "explains the dictionary format (TSV); the TAB-separated example itself is the body",
     ),
     (
         "nextfiler.code-workspace",
-        "VS Code が書き出す JSON。字下げが TAB",
+        "JSON written out by VS Code; the indentation is TAB",
     ),
 ];
 
-/// C0 の略号。失敗メッセージで、見えない文字を名前で示すのに使う。
+/// Abbreviations of C0. Used in failure messages to show invisible characters by name.
 const C0_NAMES: [&str; 32] = [
     "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "TAB", "LF", "VT", "FF", "CR",
     "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC",
     "FS", "GS", "RS", "US",
 ];
 
-/// 化けた元として疑わしいエスケープ。該当しない文字は `None`。
+/// The escape suspected to be the original of the garbled character. `None` for other characters.
 fn likely_escape(c: char) -> Option<&'static str> {
     match c {
         '\u{07}' => Some(r"\a"),
@@ -67,7 +72,7 @@ fn likely_escape(c: char) -> Option<&'static str> {
     }
 }
 
-/// 1 か所の違反。`line` / `column` は 1 始まりで、`column` は文字単位。
+/// One violation. `line` / `column` are 1-based, and `column` is counted in characters.
 #[derive(Debug, PartialEq, Eq)]
 struct Finding {
     line: usize,
@@ -75,8 +80,9 @@ struct Finding {
     ch: char,
 }
 
-/// `text` の中で、許されない C0 文字の位置を返す。`allow_tab` が偽なら TAB も違反に数える。
-/// CR は CRLF の一部（行末）なら通し、それ以外の位置にあれば違反に数える。
+/// Returns the positions of disallowed C0 characters in `text`. If `allow_tab` is false, TAB also
+/// counts as a violation. CR passes when it is part of CRLF (at the end of a line) and counts as a
+/// violation anywhere else.
 fn control_chars(text: &str, allow_tab: bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let final_line = text.matches('\n').count();
@@ -84,7 +90,8 @@ fn control_chars(text: &str, allow_tab: bool) -> Vec<Finding> {
         let last = line.chars().count().saturating_sub(1);
         for (j, ch) in line.chars().enumerate() {
             let forbidden = match ch {
-                // 行末の CR は CRLF。ただし最終行（後ろに LF が無い）の CR は孤立。
+                // A CR at the end of a line is CRLF. But a CR on the last line (no LF after it) is
+                // stray.
                 '\r' => j != last || i == final_line,
                 '\t' => !allow_tab,
                 c => c.is_ascii_control() && (c as u32) < 0x20,
@@ -105,25 +112,26 @@ fn describe(f: &Finding) -> String {
     let code = f.ch as u32;
     let name = C0_NAMES[code as usize];
     match likely_escape(f.ch) {
-        Some(esc) => format!("U+{code:04X} {name}（`{esc}` が化けた疑い）"),
+        Some(esc) => format!("U+{code:04X} {name} (`{esc}` is suspected to be garbled)"),
         None => format!("U+{code:04X} {name}"),
     }
 }
 
-/// リポジトリに載るテキストに、許されない C0 制御文字が無いこと。
+/// The text in the repository contains no disallowed C0 control characters.
 #[test]
 fn no_control_characters_in_text_files() {
     let files = common::tracked_files();
     let mut scanned = 0usize;
     let mut skipped = Vec::new();
-    // 許可した各ファイルが実際に TAB を含んでいたか。
+    // Whether each allowed file actually contained a TAB.
     let mut tab_seen = vec![false; TAB_ALLOWED.len()];
     let mut report = String::new();
 
     for path in &files {
         let rel = common::rel(path);
-        let bytes = fs::read(path).unwrap_or_else(|e| panic!("{rel} を読めない: {e}"));
-        // NUL を含む UTF-8 は書庫やディスクイメージ。拡張子ではなく中身で切り分ける。
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        // UTF-8 containing NUL is an archive or a disk image. Tell them apart by content, not by
+        // extension.
         let text = match String::from_utf8(bytes) {
             Ok(text) if !text.contains('\0') => text,
             _ => {
@@ -145,7 +153,7 @@ fn no_control_characters_in_text_files() {
     assert_eq!(
         scanned + skipped.len(),
         files.len(),
-        "走査から外れたファイルを数え損ねている"
+        "files dropped out of the scan were miscounted"
     );
     let stray: Vec<&String> = skipped
         .iter()
@@ -153,30 +161,31 @@ fn no_control_characters_in_text_files() {
         .collect();
     assert!(
         stray.is_empty(),
-        "テキストとして読めない（または NUL を含む）ファイルが {:?} の外にある。\
-         ソースへ NUL が混ざっていないか、走査しなくてよいものかを確かめること:\n{stray:#?}",
+        "files that cannot be read as text (or contain NUL) are outside {:?}. \
+         Check whether NUL got mixed into a source, or whether they need no scan:\n{stray:#?}",
         common::BINARY_PLACES
     );
     for (i, (rel, why)) in TAB_ALLOWED.iter().enumerate() {
         assert!(
             tab_seen[i],
-            "TAB_ALLOWED の `{rel}`（{why}）に TAB が無い（またはファイルが無い）。\
-             用途が消えたなら TAB_ALLOWED からも消すこと"
+            "`{rel}` ({why}) of TAB_ALLOWED has no TAB (or the file is missing). \
+             If the use is gone, remove it from TAB_ALLOWED too"
         );
     }
     assert!(
         report.is_empty(),
-        "制御文字が混ざっている。Bash や JSON を経由した書き込みで、raw 文字列の中の \
-         `\\a` `\\b` `\\f` `\\r` `\\t` などがエスケープとして解釈された可能性が高い（PR#2387）。\
-         生の TAB が正当なファイルなら TAB_ALLOWED へ理由つきで足すこと:\n{report}"
+        "control characters are mixed in. Most likely a write through Bash or JSON interpreted \
+         `\\a` `\\b` `\\f` `\\r` `\\t` etc. inside a raw string as escapes (PR#2387). \
+         If a raw TAB is legitimate in the file, add it to TAB_ALLOWED with a reason:\n{report}"
     );
 }
 
-/// 走査器の固定テスト。落とす形と通す形を両方押さえる——落とす側だけだと、判定を
-/// 「常に空」にしても緑になる。
+/// A pinning test for the scanner. It pins both the forms that fail and the forms that pass — with
+/// only the failing side, making the decision "always empty" would still be green.
 #[test]
 fn the_scan_finds_garbled_escapes_and_spares_line_breaks() {
-    // `r"C:\alpha.txt"` の `\a` が BEL に化けた形。位置は文字単位で数える。
+    // The form where the `\a` of `r"C:\alpha.txt"` garbled into BEL. Positions are counted in
+    // characters.
     let bel = "let p = r\"C:\u{07}lpha.txt\";";
     assert_eq!(
         control_chars(bel, false),
@@ -187,7 +196,7 @@ fn the_scan_finds_garbled_escapes_and_spares_line_breaks() {
         }]
     );
 
-    // BS・FF・VT・ESC と、2 行目以降の行番号。
+    // BS, FF, VT, ESC, and the line numbers from the second line on.
     let mixed = "a\n\u{08}\nb\u{0C}\n\u{0B}\u{1B}";
     let found: Vec<(usize, usize, char)> = control_chars(mixed, false)
         .into_iter()
@@ -203,10 +212,10 @@ fn the_scan_finds_garbled_escapes_and_spares_line_breaks() {
         ]
     );
 
-    // 多バイト文字の後ろでも列は文字単位。
+    // The column is in characters even after multi-byte characters.
     assert_eq!(control_chars("日本\u{07}", false)[0].column, 3);
 
-    // TAB は許可の有無で分かれる。許可したファイルでも TAB 以外は落とす。
+    // TAB differs by whether it is allowed. Even in an allowed file, anything other than TAB fails.
     assert_eq!(control_chars("a\tb", false).len(), 1);
     assert!(control_chars("a\tb", true).is_empty());
     let in_allowed: Vec<char> = control_chars("a\t\u{07}", true)
@@ -215,21 +224,22 @@ fn the_scan_finds_garbled_escapes_and_spares_line_breaks() {
         .collect();
     assert_eq!(in_allowed, vec!['\u{07}']);
 
-    // `r"C:\repo"` の `\r` が CR に化けた形（行の途中）と、LF の続かない末尾の CR は落とす。
+    // The form where the `\r` of `r"C:\repo"` garbled into CR (mid-line), and a trailing CR not
+    // followed by LF, fail.
     let cr = control_chars("let p = r\"C:\repo\";\n", false);
     assert_eq!((cr.len(), cr[0].line, cr[0].column), (1, 1, 13));
     assert_eq!(control_chars("a\r", false).len(), 1);
     assert_eq!(control_chars("a\r\rb\r\n", false).len(), 2);
 
-    // 改行（LF / CRLF）とエスケープの綴りそのもの（バックスラッシュ + 英字）は通す。
+    // Line breaks (LF / CRLF) and the spelling of an escape itself (backslash + letter) pass.
     assert!(control_chars("a\nb\r\nc\n", false).is_empty());
     assert!(control_chars("a\r\n\r\n", false).is_empty());
     assert!(control_chars(r#"let s = "\t\x07";"#, false).is_empty());
 
-    // DEL は C0 ではないので対象外。
+    // DEL is not C0, so it is out of scope.
     assert!(control_chars("\u{7F}", false).is_empty());
 
-    // 名前と疑わしいエスケープの表示。
+    // The display of the name and the suspected escape.
     let f = &control_chars("\u{07}", false)[0];
-    assert_eq!(describe(f), "U+0007 BEL（`\\a` が化けた疑い）");
+    assert_eq!(describe(f), "U+0007 BEL (`\\a` is suspected to be garbled)");
 }

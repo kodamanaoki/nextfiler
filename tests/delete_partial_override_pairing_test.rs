@@ -1,41 +1,47 @@
-//! 部分実績を返せる FS が、**ごみ箱送りと恒久削除の両方**でそれを返すことを書き方の側で縛る（#1764）。
+//! Restricts, on the side of how code is written, that a file system able to return partial
+//! results returns them for **both the move to the Recycle Bin and permanent deletion** (#1764).
 //!
 //! `WritableFileSystem::delete_items_partial` /
-//! `delete_items_permanently_partial` は「失敗しても実績を返す」版で、ジョブ層はこちらしか
-//! 呼ばない。どちらも既定実装を持ち、既定は**非 partial 版への委譲**——つまり `Err` になった
-//! 時点で実績が空になる。
+//! `delete_items_permanently_partial` are the versions that "return results even on failure", and
+//! the job layer calls only these. Both have a default implementation, and the default is
+//! **delegation to the non-partial version** — that is, the results are empty at the moment it
+//! becomes `Err`.
 //!
-//! ここに罠がある。片方（ごみ箱送り）だけを override すると、`Delete` は部分実績を返すのに
-//! `Shift+Delete` は返さない、という**片肺**になる。しかも症状は無言で、恒久削除が途中まで
-//! 進んだのに履歴へ何も載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1758 / #1764）。
-//! **取り返しのつかない側だけが落ちる**ので、気付くのは失ってからになる。
+//! There is a trap here. If only one of them (the move to the Recycle Bin) is overridden, it
+//! becomes **lopsided**: `Delete` returns partial results but `Shift+Delete` does not. And the
+//! symptom is silent: permanent deletion progressed part of the way, yet nothing is recorded in
+//! the history, and the following `Z` undoes the unrelated previous operation (#1758 / #1764).
+//! **Only the irreversible side fails**, so one notices only after the loss.
 //!
-//! 対で塞ぐ（#1727 の「入口でなく対を数える」）。片方を直したときにもう片方が取り残されない
-//! ことを、実装の書き方それ自体から要求する。
+//! It is blocked as a pair (#1727's "count the pair, not the entrance"). That fixing one does not
+//! leave the other behind is demanded from the way the implementation is written itself.
 //!
-//! # なぜ「既定に寄せる」で済ませないか
+//! # Why not settle it by "moving the default"
 //!
-//! `delete_items_permanently_partial` の既定を `delete_items_partial` への委譲にすれば
-//! 対の問題は消える——が、それは**ローカル FS を壊す**。ローカルは恒久削除だけを別実装で
-//! 持つ（`FOF_ALLOWUNDO` を外す）ので、`delete_items_partial` へ委譲するとごみ箱送りに化ける。
-//! 既定は安全側（非 partial 版へ委譲）に置いたまま、override の対を門番で守る。
+//! If the default of `delete_items_permanently_partial` delegated to `delete_items_partial`, the
+//! pair problem would disappear — but that **breaks the local file system**. The local one has a
+//! separate implementation only for permanent deletion (dropping `FOF_ALLOWUNDO`), so delegating
+//! to `delete_items_partial` would turn it into a move to the Recycle Bin. The default stays on
+//! the safe side (delegating to the non-partial version), and the pair of overrides is guarded by
+//! the gatekeeper.
 //!
-//! # なぜ実際の Rust パーサーを使うか
+//! # Why use a real Rust parser
 //!
-//! 行や正規表現で `fn delete_items_partial` を数えると、引数が改行で折れた正当な書き方や
-//! パス修飾・ジェネリックのヘッダーで揺れる（#1763 / PR#1767 レビュー P2 と同じ理由）。
-//! `syn` の AST を辿れば書き方に依らず、構文エラーも同じ経路で失敗になる。
+//! Counting `fn delete_items_partial` by lines or regular expressions wobbles on legitimate
+//! writing where the arguments are folded across lines, and on path-qualified or generic headers
+//! (the same reason as #1763 / PR#1767 review P2). Walking the `syn` AST works regardless of the
+//! way of writing, and a syntax error also fails through the same route.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
-/// 検査対象。`impl WritableFileSystem for …` はすべてこの下にある。
+/// The check target. Every `impl WritableFileSystem for …` is under this.
 const SRC_DIR: &str = "src";
 
-/// ごみ箱送りの「失敗しても実績を返す」版。
+/// The version of the move to the Recycle Bin that "returns results even on failure".
 const TRASH_PARTIAL: &str = "delete_items_partial";
-/// 恒久削除の「失敗しても実績を返す」版。
+/// The version of permanent deletion that "returns results even on failure".
 const PERMANENT_PARTIAL: &str = "delete_items_permanently_partial";
 
 #[test]
@@ -45,8 +51,7 @@ fn a_filesystem_that_returns_partial_delete_results_returns_them_for_permanent_d
         for block in blocks {
             if block.overrides_trash_partial && !block.overrides_permanent_partial {
                 offenders.push(format!(
-                    "{}: `impl WritableFileSystem for {}` は `{}` を実装しているのに `{}` を \
-                     実装していない",
+                    "{}: `impl WritableFileSystem for {}` implements `{}` but not `{}`",
                     file.display(),
                     block.type_name,
                     TRASH_PARTIAL,
@@ -58,15 +63,17 @@ fn a_filesystem_that_returns_partial_delete_results_returns_them_for_permanent_d
 
     assert!(
         offenders.is_empty(),
-        "部分実績を返せる FS は恒久削除でも返すこと（#1764）。既定実装は非 partial 版へ委譲する\n\
-         ので、片方だけだと `Shift+Delete` が途中まで進んでも履歴に載らず、直後の `Z` が\n\
-         一つ前の無関係な操作を取り消す。\n{}",
+        "A file system that can return partial results must return them for permanent deletion \
+         too (#1764). The default implementation delegates to the non-partial version,\n\
+         so with only one of them, even if `Shift+Delete` progresses part of the way it is not \
+         recorded in the history, and the following `Z` undoes\n\
+         the unrelated previous operation.\n{}",
         offenders.join("\n")
     );
 }
 
-/// 対象の FS が実在することを確かめる。0 件なら上のテストは何も見ていない（#1663 の
-/// 「常に真」を作らないための対）。
+/// Confirms that the target file system really exists. With 0, the test above looks at nothing
+/// (the counterpart for not creating the "always true" of #1663).
 #[test]
 fn at_least_one_filesystem_overrides_the_partial_delete_to_be_checked() {
     let found: Vec<String> = collect_impl_blocks()
@@ -78,13 +85,15 @@ fn at_least_one_filesystem_overrides_the_partial_delete_to_be_checked() {
 
     assert!(
         !found.is_empty(),
-        "`{TRASH_PARTIAL}` を実装した FS が 1 つも見つからない。判別条件が実装の書き方とずれている"
+        "no file system implementing `{TRASH_PARTIAL}` was found; the discriminating condition is out of step with how the implementation is written"
     );
 }
 
-/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る。
+/// Measures directly, with a sample lining up the ways of writing, that **it does not miss
+/// anything because of variation in how code is written**.
 ///
-/// 実ツリーに今その形が無くても、次に足された 1 件を落とさないためにここで固定する。
+/// Even if the real tree has no such form now, it is pinned here so as not to drop the next one
+/// added.
 #[test]
 fn the_parser_handles_every_header_shape() {
     const SAMPLE: &str = r#"
@@ -111,7 +120,7 @@ fn the_parser_handles_every_header_shape() {
             fn delete_items_permanently_partial(&self) {}
         }
 
-        // 別トレイトの同名メソッドは対象外。
+        // A method of the same name on a different trait is out of scope.
         impl SomethingElse for E {
             fn delete_items_partial(&self) {}
         }
@@ -127,7 +136,7 @@ fn the_parser_handles_every_header_shape() {
     assert_eq!(
         overriding,
         vec!["A", "B", "C", "D"],
-        "1 行・パス修飾・ジェネリック・複数行ヘッダーの 4 形すべてを拾うこと"
+        "pick up all 4 forms: one line, path-qualified, generic, multi-line header"
     );
     let paired: Vec<&str> = blocks
         .iter()
@@ -137,11 +146,11 @@ fn the_parser_handles_every_header_shape() {
     assert_eq!(
         paired,
         vec!["D"],
-        "対で実装しているのは D だけ（門番が反応する側の材料）"
+        "only D implements the pair (material for the side the gatekeeper reacts to)"
     );
 }
 
-/// `impl … WritableFileSystem for <型> { … }` 1 つ分。
+/// One `impl … WritableFileSystem for <type> { … }`.
 struct ImplBlock {
     type_name: String,
     overrides_trash_partial: bool,
@@ -152,20 +161,20 @@ fn collect_impl_blocks() -> Vec<(PathBuf, Vec<ImplBlock>)> {
     rust_sources(Path::new(SRC_DIR))
         .into_iter()
         .map(|file| {
-            let text = fs::read_to_string(&file).expect("ソースを読めること");
+            let text = fs::read_to_string(&file).expect("the source must be readable");
             let blocks = parse_impl_blocks(&text, &file);
             (file, blocks)
         })
         .collect()
 }
 
-/// `syn` の AST から `WritableFileSystem` トレイトの実装を拾う。
+/// Picks up the implementations of the `WritableFileSystem` trait from the `syn` AST.
 ///
-/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そのファイルに入った
-/// 実装が検査対象から消えたまま緑になる。
+/// **A syntax error is not silently skipped.** If an unreadable file is skipped, the
+/// implementations in that file vanish from the check target and it stays green.
 fn parse_impl_blocks(text: &str, file: &Path) -> Vec<ImplBlock> {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("cannot parse {} as Rust: {e}", file.display()));
     let mut visitor = ImplVisitor { blocks: Vec::new() };
     visitor.visit_file(&ast);
     visitor.blocks
@@ -177,7 +186,8 @@ struct ImplVisitor {
 
 impl<'ast> Visit<'ast> for ImplVisitor {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
+        // Nested `mod`s and `impl`s inside functions are walked too, so run the default traversal
+        // first.
         syn::visit::visit_item_impl(self, node);
 
         let (Some((path, _)), None) = (&node.trait_, &node.modifiers.polarity) else {
@@ -205,7 +215,8 @@ impl<'ast> Visit<'ast> for ImplVisitor {
     }
 }
 
-/// 実装対象の型名（メッセージ用）。ジェネリック引数は落として末尾の識別子だけにする。
+/// The type name being implemented (for messages). Generic arguments are dropped, leaving only
+/// the trailing identifier.
 fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p
@@ -213,17 +224,18 @@ fn type_name(ty: &syn::Type) -> String {
             .segments
             .last()
             .map(|s| s.ident.to_string())
-            .unwrap_or_else(|| "<型>".into()),
-        _ => "<型>".into(),
+            .unwrap_or_else(|| "<type>".into()),
+        _ => "<type>".into(),
     }
 }
 
-/// `dir` 配下の `.rs` を全部集める。
+/// Collects all `.rs` files under `dir`.
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("directory entry").path();
         if path.is_dir() {
             out.extend(rust_sources(&path));
         } else if path.extension().is_some_and(|e| e == "rs") {

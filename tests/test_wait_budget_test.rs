@@ -1,39 +1,46 @@
-//! 非同期の結果を待つ締切を、テストごとに秒で書かせない（#1689）。
+//! Do not let each test write the deadline for waiting on an asynchronous result in seconds
+//! (#1689).
 //!
-//! # なぜ機械で押さえるか
+//! # Why a machine enforces this
 //!
-//! ワーカースレッドの結果を待つ `recv_timeout(Duration::from_secs(5))` は、書いた本人の意図は
-//! 「壊れていたら永久に待たない」だけなのに、**実際には「5 秒以内に届くこと」という遅延の
-//! 検査**になっている。20 コア機の実測で、完了通知が届くまでの時間は無負荷なら最大 92ms、
-//! CPU を飽和させると 2.3s まで伸び、さらに負荷を上げると 5 秒を超えて**実際にテストが落ちた**。
+//! With `recv_timeout(Duration::from_secs(5))` waiting for a worker thread's result, the writer's
+//! intent is only "do not wait forever if it is broken", but **in practice it is a latency check
+//! of "it must arrive within 5 seconds"**. Measured on a 20-core machine, the time until the
+//! completion notification arrives is at most 92ms with no load, stretches to 2.3s when the CPU is
+//! saturated, and with still more load it exceeded 5 seconds and **the test actually failed**.
 //!
-//! 落ちる顔ぶれは実行ごとに変わり、単独実行では必ず緑になるので、この形の赤は原因の切り分けに
-//! 一番手間が掛かる。1 か所直しても**次に同じ書き方をした 1 行から同じ確率で戻る**ので、
-//! 書き方のほうを縛る。
+//! The set of tests that fail changes from run to run, and a run in isolation is always green, so
+//! a red of this shape takes the most effort to isolate the cause of. Even if one place is fixed,
+//! **it comes back with the same probability from the next line written the same way**, so the
+//! way of writing is what gets restricted.
 //!
-//! # 縛りの形
+//! # The shape of the restriction
 //!
-//! - **`recv_timeout` に `Duration::from_secs(<リテラル>)` を渡さない。** 秒単位で待つのは
-//!   「結果が届くのを待つ」用途しかなく、その上限は
-//!   [`nextfiler::tests::wait::ASYNC_RESULT_TIMEOUT`] に集約してある。
-//! - **`Instant::now() + Duration::from_secs(<リテラル>)` で締切を作らない。** 手書きの
-//!   ポーリングループも同じ上限を使い、締切は経過時間で測る（加算はオーバーフローで panic
-//!   しうる。#1155）。[`nextfiler::tests::wait::until`] がその形。
+//! - **Do not pass `Duration::from_secs(<literal>)` to `recv_timeout`.** Waiting in seconds has
+//!   no use other than "waiting for a result to arrive", and its upper bound is consolidated in
+//!   [`nextfiler::tests::wait::ASYNC_RESULT_TIMEOUT`].
+//! - **Do not build a deadline with `Instant::now() + Duration::from_secs(<literal>)`.** A
+//!   hand-written polling loop also uses the same upper bound and measures the deadline by elapsed
+//!   time (addition can panic on overflow; #1155). [`nextfiler::tests::wait::until`] is that form.
 //!
-//! # 何を対象にしないか
+//! # What it does not cover
 //!
-//! - **`from_millis` の待ち。** 「来ないこと」を見る負の確認（`recv_timeout(200ms)` で
-//!   `Err(Timeout)` を期待する）は、**待ち時間そのものが検査の中身**なので延ばしてはいけない。
-//! - **変数で渡す締切**（`recv_timeout(Duration::from_secs(secs))` / `recv_timeout(remaining)`）。
-//!   呼び出し側が「何秒で諦めるか」を検査対象にしている（#1516 の junction cycle 検出など）か、
-//!   実行時に決まる残り時間。どちらもリテラルの直書きとは意図が違う。
-//! - **`wait_until_armed(Duration::from_secs(10))`。** 監視が**立ち上がらないこと**を言う否定側
-//!   （`assert!(!watcher.wait_until_armed(…))`）があり、そこは短い上限が検査の中身。
+//! - **Waits with `from_millis`.** A negative check that looks for "does not come" (expecting
+//!   `Err(Timeout)` from `recv_timeout(200ms)`) has **the wait time itself as the content of the
+//!   check**, so it must not be extended.
+//! - **A deadline passed as a variable** (`recv_timeout(Duration::from_secs(secs))` /
+//!   `recv_timeout(remaining)`). Either the caller makes "after how many seconds it gives up" the
+//!   subject of the check (the junction cycle detection of #1516, for one), or it is a remaining
+//!   time decided at run time. Both differ in intent from a hard-coded literal.
+//! - **`wait_until_armed(Duration::from_secs(10))`.** There is a negative side that says the
+//!   watcher **does not start up** (`assert!(!watcher.wait_until_armed(…))`), and there the short
+//!   upper bound is the content of the check.
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
 
-/// `haystack` の `from` 以降で、`open` の対応が閉じる位置（`)` の index）を返す。
+/// Returns the position (the index of `)`) where the match of `open` closes, in `haystack` from
+/// `from` on.
 fn matching_paren(haystack: &str, open: usize) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let mut depth = 0usize;
@@ -52,12 +59,14 @@ fn matching_paren(haystack: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// 空白をすべて落とした形。`Duration :: from_secs ( 5 )` のような書き方でも同じ形になる。
+/// The form with all whitespace dropped. Spellings like `Duration :: from_secs ( 5 )` give the same
+/// form.
 fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// 引数が `Duration::from_secs(<数値リテラル>)` か（`std::time::` 付きも見る）。
+/// Whether the argument is `Duration::from_secs(<numeric literal>)` (the `std::time::` prefixed
+/// form is also checked).
 fn is_literal_secs(arg: &str) -> bool {
     let arg = squeeze(arg);
     let arg = arg.strip_prefix("std::time::").unwrap_or(&arg);
@@ -70,7 +79,7 @@ fn is_literal_secs(arg: &str) -> bool {
     !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '_')
 }
 
-/// `masked` から `recv_timeout(…)` の引数を列挙する（`(位置, 引数)`）。
+/// Lists the arguments of `recv_timeout(…)` from `masked` (`(position, argument)`).
 fn recv_timeout_args(masked: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut from = 0usize;
@@ -86,12 +95,12 @@ fn recv_timeout_args(masked: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// 秒単位のリテラル締切を `recv_timeout` へ直に渡していないこと。
+/// No literal deadline in seconds is passed straight to `recv_timeout`.
 #[test]
 fn recv_timeout_does_not_take_a_literal_second_budget() {
     let mut violations = Vec::new();
     for path in rust_files() {
-        let src = std::fs::read_to_string(&path).expect("Rust ソースを読めない");
+        let src = std::fs::read_to_string(&path).expect("cannot read the Rust source");
         let lexed = lex(&src);
         for (at, arg) in recv_timeout_args(&lexed.masked) {
             if is_literal_secs(&arg) {
@@ -106,21 +115,23 @@ fn recv_timeout_does_not_take_a_literal_second_budget() {
     }
     assert!(
         violations.is_empty(),
-        "結果の到着を待つ締切を秒で直書きしている（負荷で落ちる）。\
-         `nextfiler::tests::wait::ASYNC_RESULT_TIMEOUT` を使うこと:\n  {}",
+        "the deadline for waiting on a result is hard-coded in seconds (fails under load). \
+         Use `nextfiler::tests::wait::ASYNC_RESULT_TIMEOUT`:\n  {}",
         violations.join("\n  ")
     );
 }
 
-/// 手書きのポーリングループが `Instant::now() + <秒リテラル>` で締切を作っていないこと。
+/// A hand-written polling loop does not build its deadline with `Instant::now() + <seconds
+/// literal>`.
 #[test]
 fn hand_rolled_deadlines_do_not_add_a_literal_second_budget() {
     let mut violations = Vec::new();
     for path in rust_files() {
-        let src = std::fs::read_to_string(&path).expect("Rust ソースを読めない");
+        let src = std::fs::read_to_string(&path).expect("cannot read the Rust source");
         let lexed = lex(&src);
         let squeezed = squeeze(&lexed.masked);
-        // 空白を落とした形で探し、見つかったら元ソース側の行を出すために元の並びも当たる。
+        // Search the whitespace-dropped form, and on a hit look through the original sequence too,
+        // to print the line on the original source side.
         if !squeezed.contains("Instant::now()+Duration::from_secs(")
             && !squeezed.contains("Instant::now()+std::time::Duration::from_secs(")
         {
@@ -129,8 +140,9 @@ fn hand_rolled_deadlines_do_not_add_a_literal_second_budget() {
         let mut from = 0usize;
         while let Some(hit) = lexed.masked[from..].find("Instant::now()") {
             let at = from + hit;
-            // `masked` はコメント・リテラルを空白へ潰した結果なので実質 ASCII だが、切り出しは
-            // 文字境界まで戻してから行う（境界を割ると panic する）。
+            // `masked` is the result of collapsing comments and literals into blanks, so it is
+            // effectively ASCII, but the slice is cut after backing up to a character boundary
+            // (splitting a boundary panics).
             let mut end = (at + 80).min(lexed.masked.len());
             while !lexed.masked.is_char_boundary(end) {
                 end -= 1;
@@ -151,14 +163,14 @@ fn hand_rolled_deadlines_do_not_add_a_literal_second_budget() {
     }
     assert!(
         violations.is_empty(),
-        "締切を `Instant::now() + <秒>` で作っている。`nextfiler::tests::wait::until` を使うこと\
-         （上限は共通、締切は経過時間で測る）:\n  {}",
+        "a deadline is built with `Instant::now() + <seconds>`. Use `nextfiler::tests::wait::until` \
+         (the upper bound is shared, and the deadline is measured by elapsed time):\n  {}",
         violations.join("\n  ")
     );
 }
 
-/// 走査そのものの固定テスト。**通す形と落とす形を両方**押さえる——落とす側だけだと、
-/// 判定を「常に false」にしても緑になる。
+/// A pinning test for the scan itself. It pins **both the forms that pass and the forms that
+/// fail** — with only the failing side, making the decision "always false" would still be green.
 #[test]
 fn the_scan_distinguishes_literal_budgets_from_the_allowed_forms() {
     let bad = "rx.recv_timeout(Duration::from_secs(5)).unwrap();";
@@ -169,24 +181,24 @@ fn the_scan_distinguishes_literal_budgets_from_the_allowed_forms() {
     );
 
     for good in [
-        // 共通の上限
+        // The shared upper bound
         "rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).unwrap();",
-        // 負の確認（来ないことを見る）
+        // A negative check (looking for "does not come")
         "rx.recv_timeout(Duration::from_millis(200)).unwrap_err();",
-        // 呼び出し側が秒数を決める
+        // The caller decides the number of seconds
         "rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap();",
-        // 実行時に決まる残り時間
+        // A remaining time decided at run time
         "rx.recv_timeout(remaining).ok();",
     ] {
         assert!(
             !recv_timeout_args(&lex(good).masked)
                 .iter()
                 .any(|(_, arg)| is_literal_secs(arg)),
-            "通すべき形を違反として挙げた: {good}"
+            "a form that should pass was reported as a violation: {good}"
         );
     }
 
-    // コメントの中の例は潰されている（`lex` の役目）。
+    // An example inside a comment is masked out (the job of `lex`).
     let commented = "// rx.recv_timeout(Duration::from_secs(5));";
     assert!(recv_timeout_args(&lex(commented).masked).is_empty());
 }

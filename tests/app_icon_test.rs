@@ -1,15 +1,16 @@
-//! アプリアイコン `.ico` が壊れていないこと（#2193）。
+//! The app icon `.ico` is not broken (#2193).
 //!
-//! # 何が壊れると危ないか
+//! # What is dangerous when broken
 //!
-//! - **`.ico` が手描きで差し替えられる。** 原本は SVG（`assets/icons/nextfiler.svg`）で、
-//!   `.ico` は `cargo run --bin gen_app_icon` の生成物。手で作ったファイルへ差し替えると、
-//!   シェルが要求するサイズが欠けたり、ビット深度が揃わなかったりしても誰も気付けない。
-//! - **SVG だけ直して再生成を忘れる。** アイコンのデザインを変えたつもりが、
-//!   コミットされた `.ico` は古いラスタのままになる。
-//! - **乗算済みアルファのまま書いて縁が暗く光る。** tiny-skia の画素は premultiplied
-//!   だが、BMP アイコンエントリは straight alpha を要求する。戻し忘れると、半透明の
-//!   縁が本来より暗い色で描画される。
+//! - **The `.ico` is replaced by a hand-drawn one.** The original is the SVG
+//!   (`assets/icons/nextfiler.svg`), and the `.ico` is the product of
+//!   `cargo run --bin gen_app_icon`. If it is replaced by a hand-made file, nobody notices even
+//!   when sizes the shell asks for are missing or the bit depths are not uniform.
+//! - **Only the SVG is fixed and regeneration is forgotten.** Although the icon design was meant
+//!   to change, the committed `.ico` stays the old raster.
+//! - **Writing premultiplied alpha as is makes the edges glow dark.** The pixels of tiny-skia are
+//!   premultiplied, but a BMP icon entry requires straight alpha. If the conversion back is
+//!   forgotten, the semi-transparent edges are drawn in a darker color than they should be.
 
 use nextfiler::app_icon::{PNG_THRESHOLD, SIZES, bmp_entry, build_ico, parse_directory};
 
@@ -17,42 +18,42 @@ fn repo_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// コミット済みの `.ico` が、シェルが要求する全サイズを備えていること。
+/// The committed `.ico` holds every size the shell asks for.
 ///
-/// 落ちる条件: 手描きの `.ico` で差し替えた／サイズを減らした。
+/// Fails when: it was replaced by a hand-drawn `.ico` / sizes were reduced.
 #[test]
 fn the_committed_ico_holds_every_size_the_shell_asks_for() {
     let ico = std::fs::read(repo_root().join("assets/icons/nextfiler.ico"))
-        .expect("assets/icons/nextfiler.ico を読めない");
-    let entries = parse_directory(&ico).expect("ICO ディレクトリを読めない");
+        .expect("cannot read assets/icons/nextfiler.ico");
+    let entries = parse_directory(&ico).expect("cannot read the ICO directory");
 
     let got: std::collections::BTreeSet<(u32, u32)> =
         entries.iter().map(|e| (e.width, e.height)).collect();
     let want: std::collections::BTreeSet<(u32, u32)> = SIZES.iter().map(|&s| (s, s)).collect();
-    assert_eq!(got, want, "ICO が備えるサイズが SIZES と一致しない");
+    assert_eq!(got, want, "the sizes the ICO holds do not match SIZES");
 
     for entry in &entries {
         assert_eq!(
             entry.bit_count, 32,
-            "{}x{} のビット深度が 32 でない: {}",
+            "{}x{} has a bit depth other than 32: {}",
             entry.width, entry.height, entry.bit_count
         );
         if entry.width >= PNG_THRESHOLD {
             assert!(
                 entry.is_png,
-                "{}x{} は PNG_THRESHOLD 以上なのに PNG エントリでない",
+                "{}x{} is at least PNG_THRESHOLD but is not a PNG entry",
                 entry.width, entry.height
             );
         } else {
             assert!(
                 !entry.is_png,
-                "{}x{} は PNG_THRESHOLD 未満なのに PNG エントリになっている",
+                "{}x{} is below PNG_THRESHOLD but is a PNG entry",
                 entry.width, entry.height
             );
             assert_eq!(
                 entry.bmp_height_doubled,
                 Some(true),
-                "{}x{} の BITMAPINFOHEADER.biHeight が 2 倍になっていない",
+                "{}x{} has a BITMAPINFOHEADER.biHeight that is not doubled",
                 entry.width,
                 entry.height
             );
@@ -60,68 +61,77 @@ fn the_committed_ico_holds_every_size_the_shell_asks_for() {
     }
 }
 
-/// コミット済みの `.ico` が、今の SVG からジェネレーターがそのまま作る内容と一致すること。
+/// The committed `.ico` matches what the generator makes from the current SVG as it is.
 ///
-/// resvg/tiny-skia の更新でラスタが変わればここが落ちる——そのときは
-/// `cargo run --bin gen_app_icon` で作り直す。
+/// If the raster changes with an update of resvg/tiny-skia, this fails — then regenerate with
+/// `cargo run --bin gen_app_icon`.
 ///
-/// 落ちる条件: SVG だけ直して再生成を忘れた。
+/// Fails when: only the SVG was fixed and regeneration was forgotten.
 #[test]
 fn the_committed_ico_is_what_the_generator_writes_from_the_svg() {
     let svg = std::fs::read(repo_root().join("assets/icons/nextfiler.svg"))
-        .expect("assets/icons/nextfiler.svg を読めない");
-    let generated = build_ico(&svg).expect("SVG から ICO を組めない");
+        .expect("cannot read assets/icons/nextfiler.svg");
+    let generated = build_ico(&svg).expect("cannot build the ICO from the SVG");
     let committed = std::fs::read(repo_root().join("assets/icons/nextfiler.ico"))
-        .expect("assets/icons/nextfiler.ico を読めない");
+        .expect("cannot read assets/icons/nextfiler.ico");
 
     assert_eq!(
         generated, committed,
-        "コミット済みの .ico が今のジェネレーターの出力と一致しない。\
-         `cargo run --bin gen_app_icon` で作り直したか確認する"
+        "the committed .ico does not match the output of the current generator. \
+         Check whether it was regenerated with `cargo run --bin gen_app_icon`"
     );
 }
 
-/// BMP エントリが straight alpha・ボトムアップで書かれていること。
+/// The BMP entries are written as straight alpha, bottom-up.
 ///
-/// 落ちる条件: 乗算済みのまま書いた／上下逆／AND マスクの行詰めを忘れた。
+/// Fails when: written as premultiplied / upside down / the row padding of the AND mask was
+/// forgotten.
 #[test]
 fn the_bmp_entries_store_straight_alpha_bottom_up() {
-    let mut pixmap = tiny_skia::Pixmap::new(2, 2).expect("2x2 のピクスマップを作れない");
+    let mut pixmap = tiny_skia::Pixmap::new(2, 2).expect("cannot create a 2x2 pixmap");
     let px = pixmap.pixels_mut();
-    // 左上 (0, 0) は premultiplied の赤、A=128。straight に戻すと R=255 になるはず。
+    // The top-left (0, 0) is premultiplied red, A=128. Converted back to straight, R should be
+    // 255.
     px[0] = tiny_skia::PremultipliedColorU8::from_rgba(128, 0, 0, 128)
-        .expect("premultiplied 色を作れない");
-    // 残り 3 画素は透明のまま（Pixmap::new の既定値）。
+        .expect("cannot create a premultiplied color");
+    // The remaining 3 pixels stay transparent (the default of Pixmap::new).
 
     let entry = bmp_entry(&pixmap);
 
-    assert_eq!(&entry[0..4], &40u32.to_le_bytes(), "biSize が 40 でない");
+    assert_eq!(&entry[0..4], &40u32.to_le_bytes(), "biSize is not 40");
     let header = &entry[0..40];
     let xor = &entry[40..40 + 16];
     let and = &entry[40 + 16..40 + 16 + 8];
 
     let bi_size_image = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
-    assert_eq!(bi_size_image, 16 + 8, "biSizeImage が XOR+AND の合計でない");
+    assert_eq!(
+        bi_size_image,
+        16 + 8,
+        "biSizeImage is not the sum of XOR+AND"
+    );
 
-    // ボトムアップ: 最下行 (y=1) が先頭に来る。y=1 の画素は 2 つとも透明のはずなので
-    // 先頭 8 バイトは全 0。
+    // Bottom-up: the bottom row (y=1) comes first. Both pixels of y=1 should be transparent, so
+    // the first 8 bytes are all 0.
     assert_eq!(
         &xor[0..8],
         &[0, 0, 0, 0, 0, 0, 0, 0],
-        "最下行が先頭に来ていない（ボトムアップでない）"
+        "the bottom row does not come first (not bottom-up)"
     );
-    // 次の行 (y=0) の先頭 4 バイトが (0,0) の画素。BGRA straight alpha で
-    // [0, 0, 255, 128] のはず（premultiplied の R=128, A=128 から R=255 へ戻る）。
+    // The first 4 bytes of the next row (y=0) are the pixel (0,0). In BGRA straight alpha it
+    // should be [0, 0, 255, 128] (premultiplied R=128, A=128 converts back to R=255).
     assert_eq!(
         &xor[8..12],
         &[0, 0, 255, 128],
-        "straight alpha への戻しが違う（B,G,R,A の順で [0,0,255,128] のはず）"
+        "the conversion back to straight alpha is wrong (in B,G,R,A order it should be [0,0,255,128])"
     );
 
     assert_eq!(
         and.len(),
         8,
-        "AND マスクが 2 行 x 4 バイト境界の 8 バイトでない"
+        "the AND mask is not 8 bytes (2 rows x 4-byte boundary)"
     );
-    assert!(and.iter().all(|&b| b == 0), "AND マスクが全ビット 0 でない");
+    assert!(
+        and.iter().all(|&b| b == 0),
+        "the AND mask does not have all bits 0"
+    );
 }

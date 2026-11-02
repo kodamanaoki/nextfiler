@@ -37,7 +37,8 @@ mod tests {
 
     #[test]
     fn test_input_history_and_registered_persistence() {
-        // add_history / add API で積んだ状態が to_config → load_state を経て正確に復元される
+        // The state built up through the add_history / add API is restored exactly via
+        // to_config → load_state
         let history_manager = HistoryManager::new();
         history_manager.add_history("C:\\Work".to_string()).unwrap();
         history_manager
@@ -52,7 +53,7 @@ mod tests {
         let config = history_manager.to_config().unwrap();
         let folders = folder_manager.to_vec();
 
-        // 新しいマネージャーにリストア
+        // Restore into new managers
         let restored_history = HistoryManager::new();
         restored_history.load_state(&config).unwrap();
         let restored_folders = RegisteredFolderManager::new();
@@ -60,7 +61,7 @@ mod tests {
 
         let input = restored_history.get_history().unwrap();
         assert_eq!(input.len(), 3);
-        // add_history は最後に追加したものが先頭
+        // With add_history, the one added last comes first
         assert_eq!(input[0], "C:\\Temp");
         assert_eq!(input[1], "C:\\Projects");
         assert_eq!(input[2], "C:\\Work");
@@ -73,7 +74,8 @@ mod tests {
 
     #[test]
     fn test_all_history_types_persist_together() {
-        // ナビ履歴・入力履歴・登録フォルダーの3種類が同時に正しく永続化される
+        // All 3 kinds — navigation history, input history and bookmarks — are persisted correctly
+        // at the same time
         let history_manager = HistoryManager::new();
         history_manager
             .save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1)

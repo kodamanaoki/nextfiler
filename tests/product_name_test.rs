@@ -1,26 +1,31 @@
-//! 製品名の綴りがリポジトリ全体で揃っていること（#1662）。
+//! The spelling of the product name is uniform across the whole repository (#1662).
 //!
-//! # なぜ機械で押さえるか
+//! # Why a machine enforces this
 //!
-//! 製品名は固有名詞なので訳さず、コードにも文書にも**値として直書きする**しかない。書ける
-//! ということは間違って書けるということで、#1662 の起票時点では f が小文字の綴りが 92 か所
-//! あった——うち 6 件はウィンドウクラス名、1 件は自己ドラッグ判定に使うクリップボード形式名で、
-//! 残りは doc コメントと文書の地の文。**割れていること自体は誰も気付けない**（#1595 / #1607 /
-//! #1637 が押さえてきた形と同じ）。
+//! The product name is a proper noun, so it is not translated and can only be **written
+//! literally as a value** in both code and documents. Being writable means being writable wrongly,
+//! and when #1662 was filed there were 92 places with a lowercase f in the spelling — 6 of them
+//! window class names, 1 a clipboard format name used for the self-drag decision, and the rest
+//! doc comments and the running text of documents. **Nobody can notice that it has split on their
+//! own** (the same shape that #1595 / #1607 / #1637 have been blocking).
 //!
-//! # なぜ除外を持たないか
+//! # Why there is no exclusion
 //!
-//! この語には**大小が違う 3 つの正しい姿**があり、どれも文脈ではなく形で決まる（[`ALLOWED`]）。
-//! 3 つを認めてしまえば残りは全部間違いなので、許可リストは 1 件も要らない。#1662 は
-//! 「登録済みの識別子だから触らない」という選択も検討したうえで**識別子ごと `NextFiler` へ
-//! 揃えた**——据え置くと誤形が正当な用途として残り、この検査が個別の許可リストを持つことに
-//! なるためで、**許可リストへ入れた項目はそのあと黙って壊せる**（#1666 の教訓）。
+//! This word has **3 correct forms that differ in case**, and each is decided by its form, not by
+//! context ([`ALLOWED`]). Once the 3 are accepted, everything else is wrong, so not a single
+//! allowlist entry is needed. #1662 also considered the choice "do not touch it because it is a
+//! registered identifier", and then **aligned even the identifiers to `NextFiler`** — leaving
+//! them would keep the wrong form as a legitimate use and give this check an individual
+//! allowlist, and **an item put into an allowlist can be silently broken afterwards** (the lesson
+//! of #1666).
 //!
-//! # 走査の外へ落ちないこと
+//! # Not falling out of the scan
 //!
-//! 対象は拡張子で絞らない。テキストとして読めなかったファイルだけを外し、その全部が
-//! [`common::BINARY_PLACES`] の下にあることと、走査数 + 除外数 == 総数を等式で確かめる（#1544 の教訓。
-//! 除外は *捨てる* 操作なので、間違えると検出漏れ＝黙って通る危険側へ倒れる）。
+//! The target is not narrowed by extension. Only files that could not be read as text are
+//! excluded, and the test confirms that all of them are under [`common::BINARY_PLACES`], and that
+//! scanned count + excluded count == total count by an equation (the lesson of #1544. An
+//! exclusion is an operation that *discards*, so a mistake tips toward the dangerous side of a
+//! missed detection = silently passing).
 
 mod common;
 
@@ -29,53 +34,57 @@ use std::fs;
 
 use nextfiler::infrastructure::i18n::{APP_NAME, spellings_of};
 
-/// 正しい綴りと、その姿が要る理由。
+/// The correct spellings, and the reason each form is needed.
 ///
-/// 3 つとも [`APP_NAME`] の大小違いで、**用途が重ならない**：
+/// All 3 are case variants of [`APP_NAME`], and **their uses do not overlap**:
 ///
-/// - `NextFiler` — 製品名そのもの（画面・文書の地の文）と、その接頭辞を持つ識別子
-///   （`NextFilerMainWindow` などのウィンドウクラス名すべてと `NextFilerVirtualSource`）
-/// - `nextfiler` — クレート名 `nextfiler::`・`nextfiler.exe`・`%APPDATA%\nextfiler\`・
-///   GitHub の URL。小文字が正しい場所で `NextFiler` と書くと**動かなくなる**
-/// - `NEXTFILER` — 環境変数名の接頭辞（`NEXTFILER_WEBDAV_HOST` など検証用）
+/// - `NextFiler` — the product name itself (on screen and in the running text of documents), and
+///   identifiers carrying it as a prefix (all window class names such as `NextFilerMainWindow`,
+///   and `NextFilerVirtualSource`)
+/// - `nextfiler` — the crate name `nextfiler::`, `nextfiler.exe`, `%APPDATA%\nextfiler\`, and the
+///   GitHub URL. Writing `NextFiler` where lowercase is correct **stops it from working**
+/// - `NEXTFILER` — the prefix of environment variable names (`NEXTFILER_WEBDAV_HOST` etc., for
+///   verification)
 const ALLOWED: &[(&str, &str)] = &[
     (
         APP_NAME,
-        "製品名そのもの。ウィンドウクラス名・クリップボード形式名の接頭辞もこれ",
+        "the product name itself; also the prefix of window class names and clipboard format names",
     ),
     (
         "nextfiler",
-        "クレート名・実行ファイル名・設定フォルダー名・GitHub の URL",
+        "crate name, executable name, settings folder name, GitHub URL",
     ),
     (
         "NEXTFILER",
-        "環境変数名の接頭辞（NEXTFILER_WEBDAV_HOST など）",
+        "prefix of environment variable names (NEXTFILER_WEBDAV_HOST etc.)",
     ),
 ];
 
-/// リポジトリ内の製品名が [`ALLOWED`] の 3 つのどれかで書かれていること。
+/// The product name in the repository is written as one of the 3 of [`ALLOWED`].
 #[test]
 fn the_product_name_is_spelled_one_of_three_ways() {
-    // 表の書き間違いはここで落とす。大小違いでない語を足すと、その語は「正しい綴り」として
-    // 素通りしてしまう（呼び出し側では気付けない）。
+    // A mistake in the table fails here. If a word that is not a case variant is added, that word
+    // would pass through as a "correct spelling" (the caller cannot notice).
     for (spelling, why) in ALLOWED {
         assert!(
             spelling.eq_ignore_ascii_case(APP_NAME),
-            "ALLOWED の `{spelling}`（{why}）が `{APP_NAME}` の大小違いになっていない"
+            "`{spelling}` ({why}) of ALLOWED is not a case variant of `{APP_NAME}`"
         );
     }
 
     let files = common::all_files();
     let mut scanned = 0usize;
     let mut skipped = Vec::new();
-    // 綴りごとの出現数。0 のまま終わる姿があれば、その行はもう要らないか検査が空回りしている。
+    // The number of occurrences per spelling. If a form ends at 0, that row is no longer needed or
+    // the check is vacuous.
     let mut occurrences = vec![0usize; ALLOWED.len()];
     let mut wrong = String::new();
 
     for path in &files {
         let bytes =
-            fs::read(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", common::rel(path)));
-        // NUL を含む UTF-8 は書庫やディスクイメージ。拡張子ではなく中身で切り分ける。
+            fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", common::rel(path)));
+        // UTF-8 containing NUL is an archive or a disk image. Tell them apart by content, not by
+        // extension.
         let text = match String::from_utf8(bytes) {
             Ok(text) if !text.contains('\0') => text,
             _ => {
@@ -102,7 +111,7 @@ fn the_product_name_is_spelled_one_of_three_ways() {
     assert_eq!(
         scanned + skipped.len(),
         files.len(),
-        "走査から外れたファイルを数え損ねている"
+        "files dropped out of the scan were miscounted"
     );
     let stray: Vec<&String> = skipped
         .iter()
@@ -110,20 +119,20 @@ fn the_product_name_is_spelled_one_of_three_ways() {
         .collect();
     assert!(
         stray.is_empty(),
-        "テキストとして読めないファイルが {:?} の外にある。\
-         走査しなくてよいものか確かめること:\n{stray:#?}",
+        "files that cannot be read as text are outside {:?}. \
+         Check whether they need no scan:\n{stray:#?}",
         common::BINARY_PLACES
     );
     for (i, (spelling, why)) in ALLOWED.iter().enumerate() {
         assert!(
             occurrences[i] > 0,
-            "`{spelling}`（{why}）がリポジトリに 1 件も無い。\
-             その用途が消えたなら ALLOWED からも消すこと"
+            "`{spelling}` ({why}) does not appear anywhere in the repository. \
+             If that use is gone, remove it from ALLOWED too"
         );
     }
     assert!(
         wrong.is_empty(),
-        "製品名の綴りが揃っていない。正しいのは次の 3 つだけ:\n{}\n\n{wrong}",
+        "the spelling of the product name is not uniform. Only these 3 are correct:\n{}\n\n{wrong}",
         ALLOWED
             .iter()
             .map(|(spelling, why)| format!("  {spelling} — {why}"))
@@ -132,14 +141,16 @@ fn the_product_name_is_spelled_one_of_three_ways() {
     );
 }
 
-/// 走査器（[`spellings_of`]）が、語の途中に埋まった綴りも位置つきで拾えること。
+/// The scanner ([`spellings_of`]) can also pick up, with positions, a spelling embedded in the
+/// middle of a word.
 ///
-/// 実際の違反はほとんどが識別子の一部（ウィンドウクラス名の接頭辞）か文中の 1 語なので、
-/// 単語境界で切る実装に変えると**本番の違反だけ静かに落ちる**。固定テストで留める。
+/// Most real violations are a part of an identifier (the prefix of a window class name) or a
+/// single word in a sentence, so switching to an implementation that cuts at word boundaries
+/// would **silently drop only the production violations**. Pinned with a fixed test.
 #[test]
 fn the_reader_finds_the_name_inside_identifiers_and_sentences() {
-    // 誤形は組み立てる。ソースへ直書きすると、このファイル自身が
-    // `the_product_name_is_spelled_one_of_three_ways` の違反になる。
+    // The wrong form is assembled. Writing it in the source would make this file itself a
+    // violation of `the_product_name_is_spelled_one_of_three_ways`.
     let odd = format!("{}{}", APP_NAME[..5].to_uppercase(), &APP_NAME[5..]);
     let text = format!("ここは {APP_NAME} です\nconst C: &str = \"{odd}_BAR\";\n");
 
