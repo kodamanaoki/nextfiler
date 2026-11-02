@@ -130,12 +130,20 @@ reversing them by hand.
 
 When the dialog closes after at least one Add, Edit or Delete was accepted, `open_cloud_manage`:
 
-1. replaces the manager's whole list with the copy (`RegisteredFolderManager::load_state`, which
-   also re-validates the aliases),
+1. applies the dialog's accepted operations, in order, to the manager's **current** list
+   (`RegisteredFolderManager::apply_edits`, #2947). It does not replace the list with the copy, so a
+   bookmark added, removed or renamed elsewhere while the dialog was open — in another main window,
+   or by a SharePoint site registration — survives. Each operation names its bookmark by path:
+   - *Add* appends the path unless it is already a bookmark,
+   - *Edit* finds the bookmark by the path it had when the dialog showed it and replaces its `path`
+     and `label` in place; it is skipped if that bookmark has since been removed, or if the new path
+     has since become another bookmark,
+   - *Delete* removes the bookmark with that path, if it is still there,
 2. writes the config file (`LayoutController::save_config`),
-3. resets the cloud roots of **this window's** tree (`TreeController::refresh_cloud_roots`): the
-   SharePoint, Google Drive, Box and pCloud roots and the OneDrive root are collapsed back to
-   unloaded, so their children are rebuilt on the next expansion,
+3. broadcasts `CloudBookmarksChanged` to every main window, and each one resets the cloud roots of
+   its tree (`TreeController::refresh_cloud_roots`): the SharePoint, Google Drive, Box and pCloud
+   roots and the OneDrive root are collapsed back to unloaded, so their children are rebuilt on the
+   next expansion,
 4. broadcasts `RegisteredFoldersChanged` to every main window so that each folder bar is rebuilt
    (`FolderBarController::notify_changed`).
 
@@ -182,12 +190,9 @@ to Home (`FsInvalidationController::invalidate_logged_out`; see
 
 ## 7. Known limitations
 
-- **Concurrent bookmark changes are overwritten.** The copy is taken when the dialog opens and
-  replaces the whole list when it closes with a change. A bookmark added or removed in the meantime
-  — from another main window (they share one `RegisteredFolderManager`), or by a SharePoint site
-  registration that completes while the dialog is open — is undone.
-- **Other windows' trees are not reset.** Step 3 of §4.4 runs only for the window that opened the
-  dialog; the SharePoint node of another window keeps its old children until it is reloaded.
+- **The list is not refreshed while the dialog is open.** It shows the bookmarks as they were when
+  it opened; a change made elsewhere in the meantime appears the next time it is opened (it is kept,
+  §4.4 step 1).
 - **Silent rejections.** A duplicate on Add or Edit gives no feedback, and an invalid URL loses the
   form's input.
 - **The empty-URL message names SharePoint** and uses the *Add Connection* title in Edit mode.

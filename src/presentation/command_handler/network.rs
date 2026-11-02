@@ -12,7 +12,6 @@ use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
-use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{FsInvalidation, FsInvalidationController};
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
@@ -706,7 +705,11 @@ impl NetworkHandler {
         };
         if changed {
             LayoutController::save_config(state, None);
-            TreeController::refresh_cloud_roots(state);
+            // Every window's tree, not only this one's (#2947): each resets its cloud roots when
+            // the post arrives.
+            crate::presentation::windows::window_registry::broadcast(|| {
+                crate::presentation::windows::main_window::app_message::AppMessage::CloudBookmarksChanged
+            });
             // A cloud connection is held as a bookmark (it also lines up in the folder bar,
             // #1431).
             crate::presentation::windows::window_state::FolderBarController::notify_changed();

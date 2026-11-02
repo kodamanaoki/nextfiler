@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::application::registered_folder_manager::{BookmarkEdit, RegisteredFolderManager};
 use crate::domain::config::RegisteredFolder;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
@@ -118,9 +118,55 @@ fn cloud_entries(folders: &[RegisteredFolder]) -> Vec<(usize, RegisteredFolder)>
         .collect()
 }
 
+/// Appends `path` to the copy and records the edit. `false` (nothing recorded) when `path` is
+/// already a bookmark.
+fn record_add(
+    working: &mut Vec<RegisteredFolder>,
+    edits: &mut Vec<BookmarkEdit>,
+    path: String,
+    label: Option<String>,
+) -> bool {
+    if working.iter().any(|f| f.path == path) {
+        return false;
+    }
+    let mut folder = RegisteredFolder::new(path.clone());
+    folder.label = label.clone();
+    working.push(folder);
+    edits.push(BookmarkEdit::Add { path, label });
+    true
+}
+
+/// Replaces `path` and `label` of row `index` of the copy and records the edit, keyed by the row's
+/// old path. `false` when the new path is already another bookmark.
+fn record_update(
+    working: &mut [RegisteredFolder],
+    edits: &mut Vec<BookmarkEdit>,
+    index: usize,
+    path: String,
+    label: Option<String>,
+) -> bool {
+    let from = working[index].path.clone();
+    if path != from && working.iter().any(|f| f.path == path) {
+        return false;
+    }
+    working[index].path = path.clone();
+    working[index].label = label.clone();
+    edits.push(BookmarkEdit::Update { from, path, label });
+    true
+}
+
+/// Removes row `index` of the copy and records the edit.
+fn record_remove(working: &mut Vec<RegisteredFolder>, edits: &mut Vec<BookmarkEdit>, index: usize) {
+    let removed = working.remove(index);
+    edits.push(BookmarkEdit::Remove { path: removed.path });
+}
+
 struct DialogState {
+    /// The copy shown in the list. Every change to it goes through `record_*`, which also appends
+    /// to `edits`.
     working_folders: Vec<RegisteredFolder>,
-    changed: bool,
+    /// The accepted edits, applied to the current list when the dialog closes (#2947).
+    edits: Vec<BookmarkEdit>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -387,14 +433,12 @@ impl DialogState {
                 );
                 return;
             }
-            let normalized = vpath.to_canonical_url();
-            if self.working_folders.iter().any(|f| f.path == normalized) {
-                return;
-            }
-            let mut folder = RegisteredFolder::new(normalized);
-            folder.label = new_label;
-            self.working_folders.push(folder);
-            self.changed = true;
+            record_add(
+                &mut self.working_folders,
+                &mut self.edits,
+                vpath.to_canonical_url(),
+                new_label,
+            );
         }
     }
 
@@ -423,15 +467,13 @@ impl DialogState {
                 );
                 return;
             }
-            let normalized = vpath.to_canonical_url();
-            if normalized != self.working_folders[working_idx].path
-                && self.working_folders.iter().any(|f| f.path == normalized)
-            {
-                return;
-            }
-            self.working_folders[working_idx].path = normalized;
-            self.working_folders[working_idx].label = new_label;
-            self.changed = true;
+            record_update(
+                &mut self.working_folders,
+                &mut self.edits,
+                working_idx,
+                vpath.to_canonical_url(),
+                new_label,
+            );
         }
     }
 
@@ -441,8 +483,7 @@ impl DialogState {
         };
         let entries = cloud_entries(&self.working_folders);
         if let Some((working_idx, _)) = entries.get(sel_row) {
-            self.working_folders.remove(*working_idx);
-            self.changed = true;
+            record_remove(&mut self.working_folders, &mut self.edits, *working_idx);
         }
     }
 }
@@ -584,7 +625,10 @@ pub struct CloudConnectionsDialog;
 
 impl CloudConnectionsDialog {
     /// Shows the management dialog for cloud storage destinations modally.
-    /// If there was a change, it is reflected with `manager.load_state()` and `true` is returned.
+    /// When it closes, the accepted Add / Edit / Delete operations are applied to the manager's
+    /// current list with `manager.apply_edits()` — not by replacing the list with the copy, which
+    /// would undo bookmark changes made elsewhere while the dialog was open (#2947). Returns
+    /// whether any operation was accepted.
     pub fn show(parent: HWND, h_font: HFONT, manager: &RegisteredFolderManager) -> bool {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -592,7 +636,7 @@ impl CloudConnectionsDialog {
         let working_folders = manager.get();
         let state = Rc::new(RefCell::new(DialogState {
             working_folders,
-            changed: false,
+            edits: Vec::new(),
             h_font,
             owned_font: None,
             dpi,
@@ -620,10 +664,11 @@ impl CloudConnectionsDialog {
                 DialogHelper::run_modal_loop(parent, hwnd);
                 let state = unsafe { Rc::from_raw(state_ptr) };
                 let st = state.borrow();
-                if st.changed {
-                    manager.load_state(&st.working_folders);
+                if st.edits.is_empty() {
+                    return false;
                 }
-                st.changed
+                manager.apply_edits(&st.edits);
+                true
             }
             Err(e) => {
                 log::error!("CloudConnectionsDialog: failed to create window: {}", e);
@@ -638,7 +683,70 @@ impl CloudConnectionsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cloud_path, service_name};
+    use super::{is_cloud_path, record_add, record_remove, record_update, service_name};
+    use crate::application::registered_folder_manager::RegisteredFolderManager;
+    use crate::domain::config::RegisteredFolder;
+
+    /// The recorded edits, replayed on the list the dialog opened with, give exactly the dialog's
+    /// copy (#2947). A change to the copy that is not recorded, or recorded with the wrong key,
+    /// makes the two differ — and then closing would apply something other than what the list
+    /// showed.
+    #[test]
+    fn recorded_edits_replay_to_working_copy() {
+        let opened = vec![
+            RegisteredFolder::new("C:\\local".into()),
+            RegisteredFolder::new("gdrive://root".into()),
+            RegisteredFolder::new("box://0".into()),
+        ];
+        let mut working = opened.clone();
+        let mut edits = Vec::new();
+        assert!(record_add(
+            &mut working,
+            &mut edits,
+            "https://www.dropbox.com/home/A".into(),
+            Some("a".into()),
+        ));
+        // Duplicates are rejected and not recorded.
+        assert!(!record_add(
+            &mut working,
+            &mut edits,
+            "box://0".into(),
+            None
+        ));
+        assert!(!record_update(
+            &mut working,
+            &mut edits,
+            1,
+            "box://0".into(),
+            None
+        ));
+        assert!(record_update(
+            &mut working,
+            &mut edits,
+            3,
+            "https://www.dropbox.com/home/B".into(),
+            Some("b".into()),
+        ));
+        record_remove(&mut working, &mut edits, 1);
+        assert!(record_update(
+            &mut working,
+            &mut edits,
+            1,
+            "box://0".into(),
+            Some("box".into()),
+        ));
+
+        let manager = RegisteredFolderManager::new();
+        manager.load_state(&opened);
+        manager.apply_edits(&edits);
+        let replayed: Vec<_> = manager
+            .get()
+            .into_iter()
+            .map(|f| (f.path, f.label))
+            .collect();
+        let expected: Vec<_> = working.into_iter().map(|f| (f.path, f.label)).collect();
+        assert_eq!(replayed, expected);
+    }
 
     // is_cloud_path / service_name must recognize all 5 clouds (regression of the #777 bug).
     // It used to be limited to 3 variants, missing Dropbox/Box, and service_name fell to "other".

@@ -46,6 +46,26 @@ fn check_alias(
     Ok(())
 }
 
+/// One accepted change of a dialog that edits a copy of the bookmarks (#2947).
+///
+/// A row is identified by its path (paths are unique in the list), not by its index: the list can
+/// change elsewhere while the copy is being edited, so an index taken from the copy may point at a
+/// different bookmark by the time the change is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkEdit {
+    /// Appends a bookmark, unless that path is already one.
+    Add { path: String, label: Option<String> },
+    /// Replaces `path` and `label` of the bookmark at `from`, keeping its position, `cascade` and
+    /// `alias`. Skipped when `from` is gone, or when the new path is already another bookmark.
+    Update {
+        from: String,
+        path: String,
+        label: Option<String>,
+    },
+    /// Removes the bookmark at that path, if there is one.
+    Remove { path: String },
+}
+
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
     registered_cursor: Mutex<usize>,
@@ -219,6 +239,54 @@ impl RegisteredFolderManager {
         self.bump();
     }
 
+    /// Applies a dialog's edits to the **current** list, in order, under one lock (#2947).
+    ///
+    /// Unlike [`Self::load_state`] it does not replace the list, so a change made elsewhere while
+    /// the dialog was open (another main window, a SharePoint site registration) survives. An edit
+    /// whose premise no longer holds is skipped by the same rules as the dialog's own duplicate
+    /// check (see [`BookmarkEdit`]). Returns whether the contents changed; the generation advances
+    /// only then.
+    pub fn apply_edits(&self, edits: &[BookmarkEdit]) -> bool {
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        // Only `path` and `label` are touched, so comparing those two is enough to tell a real
+        // change (an Add that is removed again is none).
+        let before: Vec<(String, Option<String>)> = folders
+            .iter()
+            .map(|f| (f.path.clone(), f.label.clone()))
+            .collect();
+        for edit in edits {
+            match edit {
+                BookmarkEdit::Add { path, label } => {
+                    if !folders.iter().any(|f| &f.path == path) {
+                        let mut folder = RegisteredFolder::new(path.clone());
+                        folder.label = label.clone();
+                        folders.push(folder);
+                    }
+                }
+                BookmarkEdit::Update { from, path, label } => {
+                    let Some(index) = folders.iter().position(|f| &f.path == from) else {
+                        continue;
+                    };
+                    if path != from && folders.iter().any(|f| &f.path == path) {
+                        continue;
+                    }
+                    folders[index].path = path.clone();
+                    folders[index].label = label.clone();
+                }
+                BookmarkEdit::Remove { path } => folders.retain(|f| &f.path != path),
+            }
+        }
+        let changed = folders.len() != before.len()
+            || folders
+                .iter()
+                .zip(&before)
+                .any(|(f, (path, label))| &f.path != path || &f.label != label);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Advances the cursor by one and returns the path of the corresponding folder. A cycle that
     /// returns to the start at the end. None if there are 0 registrations.
     pub fn next_registered(&self) -> Option<String> {
@@ -312,6 +380,134 @@ mod tests {
         step("remove", &m);
         m.load_state(&[]);
         step("load_state", &m);
+        m.apply_edits(&[BookmarkEdit::Add {
+            path: "C:\\E".into(),
+            label: None,
+        }]);
+        step("apply_edits", &m);
+    }
+
+    fn paths(m: &RegisteredFolderManager) -> Vec<String> {
+        m.get().into_iter().map(|f| f.path).collect()
+    }
+
+    /// A bookmark added elsewhere while the dialog was open survives its close (#2947). Replacing
+    /// the list with the dialog's copy (`load_state`) loses `B`.
+    #[test]
+    fn apply_edits_keeps_concurrent_add() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        // The dialog opens here, then another window adds B.
+        m.add("B".into());
+        assert!(m.apply_edits(&[BookmarkEdit::Add {
+            path: "C".into(),
+            label: Some("c".into()),
+        }]));
+        assert_eq!(paths(&m), ["A", "B", "C"]);
+        assert_eq!(m.get()[2].label.as_deref(), Some("c"));
+    }
+
+    /// A bookmark removed elsewhere while the dialog was open is not brought back (#2947).
+    #[test]
+    fn apply_edits_does_not_resurrect_concurrent_remove() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.remove("A");
+        m.apply_edits(&[BookmarkEdit::Add {
+            path: "C".into(),
+            label: None,
+        }]);
+        assert_eq!(paths(&m), ["B", "C"]);
+    }
+
+    /// Update is keyed by the old path and keeps the row's position, `cascade` and `alias`, even
+    /// when the row moved because of a change made elsewhere.
+    #[test]
+    fn apply_edits_update_keeps_position_cascade_alias() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.set_cascade(1, true);
+        m.set_alias(1, Some("bee".into())).unwrap();
+        // Elsewhere: a row is inserted in front, so B's index in the dialog's copy is stale.
+        m.load_state(&[
+            RegisteredFolder::new("Z".into()),
+            m.get()[0].clone(),
+            m.get()[1].clone(),
+        ]);
+        assert!(m.apply_edits(&[BookmarkEdit::Update {
+            from: "B".into(),
+            path: "B2".into(),
+            label: Some("b2".into()),
+        }]));
+        let folders = m.get();
+        assert_eq!(paths(&m), ["Z", "A", "B2"]);
+        assert_eq!(folders[2].label.as_deref(), Some("b2"));
+        assert!(folders[2].cascade);
+        assert_eq!(folders[2].alias.as_deref(), Some("bee"));
+    }
+
+    /// An Update whose source was removed elsewhere is skipped; it does not touch another row.
+    #[test]
+    fn apply_edits_skips_update_whose_source_vanished() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.remove("B");
+        assert!(!m.apply_edits(&[BookmarkEdit::Update {
+            from: "B".into(),
+            path: "B2".into(),
+            label: None,
+        }]));
+        assert_eq!(paths(&m), ["A"]);
+    }
+
+    /// An Add or Update onto a path that became a bookmark elsewhere is skipped, as the dialog's
+    /// own duplicate check would have done.
+    #[test]
+    fn apply_edits_skips_update_and_add_onto_taken_path() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add_with_label("X".into(), Some("other".into()));
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "X".into(),
+                label: Some("mine".into()),
+            },
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "X".into(),
+                label: Some("mine".into()),
+            },
+        ]));
+        assert_eq!(paths(&m), ["A", "X"]);
+        assert_eq!(m.get()[0].label, None);
+        assert_eq!(m.get()[1].label.as_deref(), Some("other"));
+    }
+
+    /// Edits that cancel out (an Add removed again, an Update to the same values) change nothing:
+    /// `false`, and the generation does not advance.
+    #[test]
+    fn apply_edits_reports_no_change_and_keeps_generation() {
+        let m = RegisteredFolderManager::new();
+        m.add_with_label("A".into(), Some("a".into()));
+        let g = m.generation();
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "C".into(),
+                label: None,
+            },
+            BookmarkEdit::Remove { path: "C".into() },
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "A".into(),
+                label: Some("a".into()),
+            },
+        ]));
+        assert_eq!(m.generation(), g);
+        assert!(!m.apply_edits(&[]));
+        assert_eq!(m.generation(), g);
     }
 
     /// A call that changes nothing does not advance the generation (no needless rebuild).
