@@ -3,7 +3,7 @@
 //!
 //! Called from each `WM_*` of `wnd_proc`, it updates the selection, check and expansion state of
 //! [`ViewState`](super::ViewState) via [`ItemListController`](super::ItemListController). The hit
-//! tests (checkbox / expand toggle glyph) and the List / Tree key assignments are gathered here,
+//! tests (checkbox / expand toggle glyph) and the List / Tree key bindings are gathered here,
 //! separated from drawing and D&D. Notifications to the parent (`ILVN_*`) go through state flags,
 //! and the parent's `notify_*` sends them after the borrow is released.
 

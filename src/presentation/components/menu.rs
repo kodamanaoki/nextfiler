@@ -418,7 +418,7 @@ define_menu_ids! {
     IDM_SETTINGS_OPEN;
     /// Exports the whole set of settings to an archive (#1504). The same flow as the "Backup"
     /// panel of the settings dialog is called directly from the menu / command palette / key
-    /// assignment.
+    /// binding.
     IDM_SETTINGS_EXPORT;
     /// Imports the whole set of settings from an archive (#1504). Asks for confirmation before
     /// replacing.
@@ -472,7 +472,7 @@ define_menu_ids! {
     /// Opens the Recycle Bin in the active pane. Has no default key binding (#1381).
     IDM_GO_RECYCLE_BIN;
     /// Opens the set-aside folder of the Virtual Trash (#1434) in the active pane. Has no key
-    /// assignment.
+    /// binding.
     IDM_GO_VIRTUAL_TRASH;
     /// Restores all items of the Recycle Bin to their original locations. Enabled only while the
     /// Recycle Bin is open.
@@ -514,7 +514,7 @@ define_menu_ids! {
     /// `U`: Extracts the selected archives.
     IDM_FILE_EXTRACT;
     /// Splits the selected file into parts of a specified size (#868). Has no default key
-    /// assignment.
+    /// binding.
     IDM_FILE_SPLIT;
     /// Joins the original file from the first of the selected numbered parts (`.001`) (#868). Has
     /// no default key binding.
