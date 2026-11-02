@@ -1,42 +1,51 @@
-//! 能力を基底 FS へ委譲する FS が、**同一性判定でも基底を名乗る**ことを書き方の側で縛る（#1763）。
+//! Constrain, on the writing side, that a file system that delegates capabilities to a base file
+//! system **also names the base in the identity judgment** (#1763).
 //!
-//! `is_same_filesystem` はインスタンス同一性（`std::ptr::eq`）で答える。別アカウントの
-//! サーバーサイド copy を防ぐための意図的な規約だが、`as_writable` / `as_shell_actionable` /
-//! `as_web_openable` / `as_exportable` を**別の FS インスタンスへ丸ごと転送する**ラッパー——検索結果の
-//! `SearchFileSystem`——にとっては、読み書きも OS シェル操作も実際に行うのは基底 FS である。
-//! それでもラッパー自身の番地で答えていたため、基底がまったく同じローカル FS でも常に
-//! 「別の FS」になり、冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・
-//! ネイティブ転送の振り分けが、検索結果を出所にした途端に軒並み効かなくなっていた。
+//! `is_same_filesystem` answers by instance identity (`std::ptr::eq`). That is an intentional
+//! convention to prevent a server-side copy across different accounts, but for a wrapper that
+//! **forwards `as_writable` / `as_shell_actionable` / `as_web_openable` / `as_exportable` wholesale
+//! to another file system instance** — the `SearchFileSystem` of search results — the base file
+//! system is what actually does the reading, writing and OS shell operations. Yet it answered with
+//! the wrapper's own address, so even when the base was exactly the same local file system it was
+//! always "a different file system", and the redundancy (no-op) guard, the rejection of a move
+//! onto itself or a descendant, the default move of D&D and the dispatch of native transfers all
+//! stopped working across the board as soon as the source was a search result.
 //!
-//! この事故は 2 度目である。#1278 は同じ漏れの**シェル委譲の部分だけ**を
-//! `is_same_shell_backend` で塞いだもので、残り全部が #1763 として出てきた。次に委譲ラッパーを
-//! 足す人が `delegation_base` を書き忘れても、症状は「検索結果からの転送だけ振る舞いが違う」
-//! という気付きにくい形で出る——だから場所を名指しせず、**委譲していることそれ自体**から要求する。
+//! This is the second accident of this kind. #1278 plugged **only the shell-delegation part** of
+//! the same leak with `is_same_shell_backend`, and everything else came out as #1763. Even if the
+//! next person who adds a delegating wrapper forgets to write `delegation_base`, the symptom
+//! appears in a hard-to-notice form, "only transfers from search results behave differently" — so
+//! it is required not by naming places but from **the fact of delegating itself**.
 //!
-//! # なぜ実際の Rust パーサーを使うか
+//! # Why a real Rust parser is used
 //!
-//! 最初の実装は行ベースだった。`impl` で始まり `FileSystem for ` を含む**同じ 1 行**しか数えず、
-//! 正規表現版はジェネリック（`impl<P: CloudProvider> FileSystem for …`）とパス修飾
-//! （`impl crate::domain::FileSystem for …`）を落としていた。行判定へ替えてそこは通ったが、
-//! **ヘッダーが改行で折れた形は数える側と本文を取る側が揃って空振りする**——両方が同じ行述語を
-//! 共有しているので、件数の一致テストまで緑のまま素通りする（PR#1767 レビュー P2）。
-//! 書き方の揺れを数え上げる代わりに `syn` の AST を辿る。構文エラーも同じ経路で失敗になる。
+//! The first implementation was line-based. It counted only **the same 1 line** that starts with
+//! `impl` and contains `FileSystem for `, and the regular-expression version dropped generics
+//! (`impl<P: CloudProvider> FileSystem for …`) and path qualification
+//! (`impl crate::domain::FileSystem for …`). Switching to a line judgment got past those, but
+//! **in a form where the header is broken across lines, the side that counts and the side that
+//! takes the body both come up empty together** — both share the same line predicate, so even the
+//! count-match test passes straight through, staying green (PR#1767 review P2). Instead of
+//! enumerating the variations in how it can be written, the `syn` AST is walked. A syntax error
+//! also fails through the same route.
 //!
-//! 剥がすのは委譲の層だけで、剥がした後の基底どうしには従来の規約がそのまま効くこと
-//! （基底が違えば別 FS）は `src/domain/file_system.rs` と
-//! `src/infrastructure/search_filesystem.rs` の単体テストが測っている。
+//! Only the delegation layer is stripped; that the existing convention applies as is between the
+//! bases left after stripping (different bases mean different file systems) is measured by the
+//! unit tests of `src/domain/file_system.rs` and `src/infrastructure/search_filesystem.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
-/// 検査対象。`impl FileSystem for …` はすべてこの下にある。
+/// The check target. Every `impl FileSystem for …` is under this.
 const SRC_DIR: &str = "src";
 
-/// 委譲していると見なす能力アクセサ。**転送・実行が実際に通る入口**だけを載せる。
+/// The capability accessors regarded as delegating. Only **the entry points through which
+/// transfer and execution actually pass** are listed.
 ///
-/// `as_compressible` は入れない。`SearchFileSystem` はこれを**わざと委譲していない**
-/// （圧縮の宛先既定が検索 URL になり実体を持たないため）ので、委譲の有無の判別材料にならない。
+/// `as_compressible` is not included. `SearchFileSystem` **deliberately does not delegate** it
+/// (the default destination of compression would become a search URL, which has no real entity),
+/// so it is no material for telling whether something delegates.
 const DELEGATED_CAPABILITIES: [&str; 4] = [
     "as_writable",
     "as_shell_actionable",
@@ -44,7 +53,7 @@ const DELEGATED_CAPABILITIES: [&str; 4] = [
     "as_exportable",
 ];
 
-/// 委譲ラッパーが基底を名乗るためのフック（`FileSystem::delegation_base`）。
+/// The hook by which a delegating wrapper names its base (`FileSystem::delegation_base`).
 const IDENTITY_HOOK: &str = "delegation_base";
 
 #[test]
@@ -57,8 +66,8 @@ fn every_delegating_filesystem_declares_its_identity_base() {
             };
             if !block.declares_identity_base {
                 offenders.push(format!(
-                    "{}: `impl FileSystem for {}` は `{}` を基底 FS へ委譲しているのに \
-                     `{}` を実装していない",
+                    "{}: `impl FileSystem for {}` delegates `{}` to the base file system but does \
+                     not implement `{}`",
                     file.display(),
                     block.type_name,
                     capability,
@@ -70,15 +79,16 @@ fn every_delegating_filesystem_declares_its_identity_base() {
 
     assert!(
         offenders.is_empty(),
-        "能力を基底 FS へ委譲する FS は、同一性判定でも基底を名乗ること（#1763）。\n\
-         `fn delegation_base(&self) -> Option<&dyn FileSystem> {{ Some(self.<基底>.as_ref()) }}` \
-         を実装する。\n{}",
+        "a file system that delegates capabilities to a base file system must also name the base \
+         in the identity judgment (#1763).\n\
+         Implement `fn delegation_base(&self) -> Option<&dyn FileSystem> {{ \
+         Some(self.<base>.as_ref()) }}`.\n{}",
         offenders.join("\n")
     );
 }
 
-/// 委譲ラッパーが実在することを確かめる。0 件なら上のテストは何も見ていない（#1663 の
-/// 「常に真」を作らないための対）。
+/// Confirms that a delegating wrapper really exists. With 0, the test above looks at nothing (the
+/// counterpart that keeps the "always true" of #1663 from being made).
 #[test]
 fn at_least_one_delegating_filesystem_exists_to_be_checked() {
     let found: Vec<String> = collect_impl_blocks()
@@ -90,14 +100,16 @@ fn at_least_one_delegating_filesystem_exists_to_be_checked() {
 
     assert!(
         !found.is_empty(),
-        "委譲ラッパーが 1 つも見つからない。判別条件（{DELEGATED_CAPABILITIES:?}）が実装の書き方とずれている"
+        "not a single delegating wrapper was found. The criterion ({DELEGATED_CAPABILITIES:?}) is off from how the implementation is written"
     );
 }
 
-/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る（PR#1767 レビュー P2）。
+/// Directly measures, with a sample that lines up the ways of writing, that **variations in how
+/// it is written are not overlooked** (PR#1767 review P2).
 ///
-/// 実ツリーに今その形が無くても、次に足された 1 件を落とさないためにここで固定する。
-/// 素朴に「1 行を見る」実装なら、少なくとも複数行ヘッダーの 1 件でここが落ちる。
+/// Even if the actual tree has no such form right now, it is pinned here so as not to miss the
+/// next one that gets added. A naive "look at one line" implementation would fail here on at
+/// least the one with a multi-line header.
 #[test]
 fn the_parser_handles_every_header_shape() {
     const SAMPLE: &str = r#"
@@ -123,7 +135,7 @@ fn the_parser_handles_every_header_shape() {
             fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> { self.inner.as_web_openable() }
         }
 
-        // 別トレイトと、委譲していない実装は対象外。
+        // Another trait, and an implementation that does not delegate, are out of scope.
         impl WritableFileSystem for A {
             fn as_writable(&self) -> Option<&dyn WritableFileSystem> { self.base.as_writable() }
         }
@@ -142,18 +154,18 @@ fn the_parser_handles_every_header_shape() {
     assert_eq!(
         delegating,
         vec!["A", "B", "C", "D"],
-        "1 行・パス修飾・ジェネリック・複数行ヘッダーの 4 形すべてを委譲ラッパーとして拾うこと"
+        "all 4 forms — one line, path-qualified, generic and multi-line header — must be picked up as delegating wrappers"
     );
     assert!(
         blocks.iter().all(|b| !b.declares_identity_base),
-        "見本はどれも `delegation_base` を持たない（門番が反応する側の材料）"
+        "none of the samples has `delegation_base` (material for the side the gatekeeper reacts to)"
     );
 }
 
-/// `impl … FileSystem for <型> { … }` 1 つ分。
+/// One `impl … FileSystem for <type> { … }`.
 struct ImplBlock {
     type_name: String,
-    /// 基底 FS へ委譲している能力アクセサ（無ければ `None`）。
+    /// The capability accessor that delegates to the base file system (`None` if none).
     delegated: Option<&'static str>,
     declares_identity_base: bool,
 }
@@ -162,20 +174,20 @@ fn collect_impl_blocks() -> Vec<(PathBuf, Vec<ImplBlock>)> {
     rust_sources(Path::new(SRC_DIR))
         .into_iter()
         .map(|file| {
-            let text = fs::read_to_string(&file).expect("ソースを読めること");
+            let text = fs::read_to_string(&file).expect("the source must be readable");
             let blocks = parse_impl_blocks(&text, &file);
             (file, blocks)
         })
         .collect()
 }
 
-/// `syn` の AST から `FileSystem` トレイトの実装を拾う。
+/// Picks up implementations of the `FileSystem` trait from the `syn` AST.
 ///
-/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そのファイルに入った
-/// 委譲ラッパーが検査対象から消えたまま緑になる。
+/// **A syntax error is not silently skipped.** If a file that cannot be read were skipped, the
+/// delegating wrapper in that file would vanish from the check target and it would stay green.
 fn parse_impl_blocks(text: &str, file: &Path) -> Vec<ImplBlock> {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("cannot parse {} as Rust: {e}", file.display()));
     let mut visitor = ImplVisitor { blocks: Vec::new() };
     visitor.visit_file(&ast);
     visitor.blocks
@@ -187,7 +199,8 @@ struct ImplVisitor {
 
 impl<'ast> Visit<'ast> for ImplVisitor {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
+        // Nested `mod`s and `impl`s inside functions are also visited, so run the default
+        // traversal first.
         syn::visit::visit_item_impl(self, node);
 
         let (Some((path, _)), None) = (&node.trait_, &node.modifiers.polarity) else {
@@ -217,10 +230,11 @@ impl<'ast> Visit<'ast> for ImplVisitor {
     }
 }
 
-/// `self.<フィールド>.<能力>()` の呼び出しを探す。
+/// Looks for calls of `self.<field>.<capability>()`.
 ///
-/// 受け手を `self` のフィールドに限る——`Some(self)` を返す普通の FS（自分自身が
-/// `WritableFileSystem`）と、別インスタンスへ丸投げするラッパーを分けるのがここの役目。
+/// The receiver is limited to a field of `self` — the job here is to separate an ordinary file
+/// system that returns `Some(self)` (itself a `WritableFileSystem`) from a wrapper that hands
+/// everything off to another instance.
 struct DelegationVisitor {
     found: Option<&'static str>,
 }
@@ -239,7 +253,7 @@ impl<'ast> Visit<'ast> for DelegationVisitor {
         else {
             return;
         };
-        // 受け手が `self.<フィールド>`（名前付き・タプルどちらも）か。
+        // Whether the receiver is `self.<field>` (named or tuple alike).
         if let syn::Expr::Field(field) = node.receiver.as_ref()
             && let syn::Expr::Path(base) = field.base.as_ref()
             && base.path.is_ident("self")
@@ -249,7 +263,8 @@ impl<'ast> Visit<'ast> for DelegationVisitor {
     }
 }
 
-/// 実装対象の型名（メッセージ用）。ジェネリック引数は落として末尾の識別子だけにする。
+/// The type name that is the target of the implementation (for messages). Generic arguments are
+/// dropped, leaving only the trailing identifier.
 fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p
@@ -257,17 +272,18 @@ fn type_name(ty: &syn::Type) -> String {
             .segments
             .last()
             .map(|s| s.ident.to_string())
-            .unwrap_or_else(|| "<型>".into()),
-        _ => "<型>".into(),
+            .unwrap_or_else(|| "<type>".into()),
+        _ => "<type>".into(),
     }
 }
 
-/// `dir` 配下の `.rs` を全部集める。
+/// Collects every `.rs` under `dir`.
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("directory entry").path();
         if path.is_dir() {
             out.extend(rust_sources(&path));
         } else if path.extension().is_some_and(|e| e == "rs") {

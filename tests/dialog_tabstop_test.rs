@@ -1,89 +1,104 @@
-//! ダイアログのコントロールが Tab 巡回から外れるのを、書き方の側で防げていることを検証する（#1682）。
+//! Verifies that, on the writing side, a dialog's controls are prevented from dropping out of the
+//! Tab cycle (#1682).
 //!
-//! #1665（共通ヘルパーの OK / キャンセル）と #1682（ヘルパーを使わない 25 か所）は同じ事故だった
-//! ——`WS_TABSTOP` を `.style()` の一部として手で書く決まりだったので、書き忘れが黙って通った。
-//! しかも「対話コントロールなのに連鎖内に `WS_TABSTOP` が無い」を機械で数えても使えない。
-//! スタイルを変数へ組んでから `.style(edit_style)` と渡す書き方（`sftp_connect_dialog.rs` ほか）を
-//! 拾えず、**変数側には付いている**ものを偽陽性として数えるからだった。
+//! #1665 (OK / Cancel of the shared helper) and #1682 (25 places that do not use the helper) were
+//! the same accident — the convention was to write `WS_TABSTOP` by hand as part of `.style()`, so
+//! forgetting to write it passed silently. Also, counting "an interactive control without
+//! `WS_TABSTOP` in its chain" by machine is not usable either. It could not pick up the form that
+//! builds the style into a variable and then passes it as `.style(edit_style)`
+//! (`sftp_connect_dialog.rs` and others), and counted as false positives those that **do have it on
+//! the variable side**.
 //!
-//! そこで `ControlBuilder` は `WS_TABSTOP` を**クラスから自動で付ける**ようにし、外すときだけ
-//! `.no_tab_stop(理由)` を書く形にした。ここで縛るのはその前提——ビルダーが持つビットを
-//! `.style()` / `.ex_style()` へ書き戻す裏口が開いていないこと
-//! （`the_style_bag_no_longer_carries_builder_owned_bits`）と、クラスがビルダーの判断できる形で
-//! 渡されていること（`every_class_is_one_the_builder_can_judge`）の 2 つ。
-//! 場所を名指ししないので、次に足されるダイアログにもそのまま効く。
+//! So `ControlBuilder` now sets `WS_TABSTOP` **automatically from the class**, and only when
+//! removing it does one write `.no_tab_stop(reason)`. What is constrained here is that premise —
+//! that no back door is open that writes the bits the builder owns back into `.style()` /
+//! `.ex_style()` (`the_style_bag_no_longer_carries_builder_owned_bits`), and that the class is
+//! passed in a form the builder can judge (`every_class_is_one_the_builder_can_judge`). It does not
+//! name places, so it applies as is to dialogs added next.
 //!
-//! #1681 の `WS_EX_CONTROLPARENT`（子を載せる入れ物の宣言）も同じ表に載せてある——こちらは
-//! 「付け忘れ」ですらなく、**子は `WS_TABSTOP` を持っているのに親が到達経路を塞ぐ**形だった。
+//! The `WS_EX_CONTROLPARENT` of #1681 (the declaration of a container that hosts children) is on
+//! the same table — that one was not even a "forgot to set it"; it was the form where **the
+//! children have `WS_TABSTOP` but the parent blocks the route to them**.
 //!
-//! #1697 の `WS_GROUP`（矢印キーの群の境界）も同じ表にある。こちらの事故は**閉じ忘れ**で、
-//! 境界が無いと群はコンテナを越えて伸び、設定パネルの末尾から下矢印で OK / キャンセル /
-//! カテゴリツリーへ抜けていた。閉じる位置を 1 か所ずつ手で決める形だと、パネルを足すたびに
-//! 同じ判断が要る——既定を「閉じる」にして、続けるものだけが `.group_member(理由)` を書く。
+//! The `WS_GROUP` of #1697 (the boundary of a group of arrow keys) is also on the same table. The
+//! accident there was **forgetting to close**: without a boundary the group extended across the
+//! container, and from the end of a settings panel the down arrow escaped to OK / Cancel / the
+//! category tree. If the closing position is decided by hand one place at a time, the same
+//! judgment is needed every time a panel is added — make the default "close", and only those that
+//! continue write `.group_member(reason)`.
 //!
-//! 「付けたビットが実際にウィンドウへ乗るか」は
-//! `src/presentation/dialogs/control_builder.rs` の単体テストが実物の `HWND` で測っている。
+//! Whether "the bit that was set actually lands on the window" is measured with a real `HWND` by
+//! the unit tests of `src/presentation/dialogs/control_builder.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 検査対象。`ControlBuilder` の呼び出しはすべてこの下にある。
+/// The check target. All calls of `ControlBuilder` are under this.
 const DIALOGS_DIR: &str = "src/presentation/dialogs";
 
-/// ビルダーが持つビットを書いてよい唯一の場所（付与の実装そのもの）。
+/// The only place where the bits the builder owns may be written (the implementation of the
+/// setting itself).
 const STYLE_BIT_OWNER: &str = "control_builder.rs";
 
-/// `ControlBuilder` の外で書いてはいけないスタイルビットと、代わりに使う書き方。
+/// The style bits that must not be written outside `ControlBuilder`, and the way to write it
+/// instead.
 ///
-/// どれも**スタイルの袋に紛れると判別できなくなる**ものだけを載せる。ビルダーが宣言的な
-/// API で面倒を見るので、呼び出し側はビットを知らなくてよい。
+/// Only those that **can no longer be told apart once they get mixed into the style bag** are
+/// listed. The builder takes care of them through a declarative API, so the caller need not know
+/// the bits.
 const BUILDER_OWNED_BITS: [(&str, &str); 3] = [
     (
         "WS_TABSTOP",
-        "クラスから自動で付く。巡回から外すときだけ `.no_tab_stop(理由)` を書く（#1682）",
+        "set automatically from the class. Write `.no_tab_stop(reason)` only when removing it from the cycle (#1682)",
     ),
     (
         "WS_EX_CONTROLPARENT",
-        "子コントロールを載せる入れ物は `.hosts_controls()` で宣言する（#1681）",
+        "declare a container that hosts child controls with `.hosts_controls()` (#1681)",
     ),
     (
         "WS_GROUP",
-        "既定で付いて群を閉じる。前の群に続けるときだけ `.group_member(理由)` を書く（#1697）",
+        "set by default and closes the group. Write `.group_member(reason)` only when continuing the previous group (#1697)",
     ),
 ];
 
-/// 右揃えのボタン帯を組むときに必ず通る関数。**帯を作った証拠**として使う。
+/// The function that is always passed through when building a right-aligned button row. Used as
+/// **evidence that a row was built**.
 const BUTTON_ROW_MARKER: &str = "calc_right_aligned_buttons";
 
-/// ボタン帯の 2 個目以降が宣言すべきもの。共通ヘルパーは自分で宣言しているので、
-/// それを呼んでいるファイルは自分で書く必要が無い。
+/// What the 2nd and later buttons of a button row must declare. The shared helper declares it
+/// itself, so a file that calls it need not write it.
 const BUTTON_ROW_DECLARATIONS: [&str; 2] = ["GroupMember::Button", "create_ok_cancel_buttons"];
 
-/// [`BUTTON_ROW_MARKER`] を使わず、x 座標を自前で計算してボタンを並べているダイアログ。
+/// Dialogs that line up buttons by computing the x coordinates themselves, without using
+/// [`BUTTON_ROW_MARKER`].
 ///
-/// マーカーで拾えないので名指しで押さえる。**この一覧は「拾い漏らす側」へ倒れる**
-/// （新しく手組みの帯を作った人が足し忘れると無検査になる）ため、
-/// [`a_row_of_buttons_declares_which_ones_continue_the_group`] のほうで「マーカーで拾えた
-/// ファイル数」の下限も併せて見て、走査そのものが死んだ場合に気付けるようにしてある。
+/// They cannot be picked up by the marker, so they are guarded by name. **This list falls to the
+/// side of "missing things"** (if someone who builds a new hand-assembled row forgets to add it,
+/// it goes unchecked), so [`a_row_of_buttons_declares_which_ones_continue_the_group`] also checks
+/// the lower bound of "the number of files picked up by the marker", so that the death of the scan
+/// itself can be noticed.
 ///
-/// 幅の揃わない帯（`about_dialog` の「リポジトリを開く」＋「閉じる」）や、本体の帯とは別に
-/// 小さなボタンを横並びにするもの（`tag_manage_dialog`）がここに入る。
+/// Rows of uneven width (the "Open Repository" + "Close" of `about_dialog`) and those that line up
+/// small buttons side by side separately from the main row (`tag_manage_dialog`) go here.
 const MANUAL_BUTTON_ROWS: [&str; 3] = [
     "about_dialog.rs",
     "registered_folder_dialog.rs",
     "tag_manage_dialog.rs",
 ];
 
-/// [`BUTTON_ROW_MARKER`] で帯と判定できるファイル数の下限（実測 25）。
+/// The lower bound of the number of files that can be judged to have a row by
+/// [`BUTTON_ROW_MARKER`] (measured: 25).
 ///
-/// 陽性対照。`only_in_comment` の行境界計算が壊れて全ファイルが「帯ではない」に倒れても、
-/// `offenders.is_empty()` だけでは緑のまま通ってしまう（#1411 でこの検査の拾う範囲を
-/// **狭める**変更を入れたので、次に触るときの安全網として置く）。
+/// A positive control. Even if the line-boundary computation of `only_in_comment` breaks and every
+/// file falls to "no row", `offenders.is_empty()` alone would pass green (#1411 introduced a
+/// change that **narrows** what this check picks up, so this is placed as a safety net for the
+/// next time it is touched).
 const MIN_DETECTED_BUTTON_ROWS: usize = 20;
 
-/// `.class()` へ渡してよい値。ビルダーは**クラス名**で巡回対象かを決めるので、
-/// ここに無い形（変数渡しなど）が現れたら判断が効かなくなる。増やすときは
-/// `control_builder.rs` の `TAB_STOP_CLASSES` を一緒に見直すこと。
+/// The values that may be passed to `.class()`. The builder decides by **class name** whether a
+/// control takes part in the cycle, so if a form not listed here (passed through a variable, etc.)
+/// appears, the judgment stops working. When adding to it, review `TAB_STOP_CLASSES` in
+/// `control_builder.rs` together.
 const KNOWN_CLASSES: [&str; 10] = [
     "w!(\"BUTTON\")",
     "w!(\"EDIT\")",
@@ -102,8 +117,8 @@ fn dialogs_dir() -> PathBuf {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("ダイアログのディレクトリを読めない") {
-        let path = entry.expect("ディレクトリ項目を読めない").path();
+    for entry in fs::read_dir(dir).expect("cannot read the dialogs directory") {
+        let path = entry.expect("cannot read the directory entry").path();
         if path.is_dir() {
             collect_rs_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
@@ -118,7 +133,7 @@ fn dialog_sources() -> Vec<(String, String)> {
     collect_rs_files(&dir, &mut files);
     assert!(
         files.len() > 30,
-        "ダイアログのソースが {} 件しか見つからない。検査対象のパスがずれている",
+        "only {} dialog sources were found. The path of the check target is off",
         files.len()
     );
     files
@@ -126,21 +141,21 @@ fn dialog_sources() -> Vec<(String, String)> {
         .map(|p| {
             let name = p
                 .strip_prefix(&dir)
-                .expect("対象ディレクトリ配下でない")
+                .expect("not under the target directory")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let text = fs::read_to_string(&p).expect("ソースを読めない");
+            let text = fs::read_to_string(&p).expect("cannot read the source");
             (name, text)
         })
         .collect()
 }
 
-/// テストモジュールを落とした製品コード部分。検証用の窓を素の `CreateWindowExW` で建てている
-/// テストは `WS_TABSTOP` を自分で書く必要があるので、対象から外す。
+/// The production-code part with the test modules cut off. Tests that build a verification window
+/// with a plain `CreateWindowExW` have to write `WS_TABSTOP` themselves, so they are excluded.
 ///
-/// 関数に付いた `#[cfg(test)]` で切ってしまわないよう、`mod` が続くものだけを境界にする。
-/// `pub mod` も同じ扱い——検証用の足場を他のテストへ配るときはこの形になる
-/// （`settings_dialog/panel.rs` の `test_support`）。
+/// So as not to cut at a `#[cfg(test)]` attached to a function, only one followed by `mod` is
+/// taken as the boundary. `pub mod` is treated the same — that is the form used when handing out
+/// scaffolding for verification to other tests (`test_support` in `settings_dialog/panel.rs`).
 fn production_part(text: &str) -> Vec<&str> {
     let all: Vec<&str> = text.lines().collect();
     let is_test_mod = |line: &str| {
@@ -156,13 +171,15 @@ fn production_part(text: &str) -> Vec<&str> {
     }
 }
 
-/// 行のその位置がコメントの中か。文書としての言及は禁じない。
+/// Whether that position of the line is inside a comment. Mentions in documentation are not
+/// forbidden.
 fn only_in_comment(line: &str, needle_at: usize) -> bool {
     line.find("//").is_some_and(|c| c < needle_at)
 }
 
-/// ビルダーが持つビットをスタイルへ書き戻せてしまうと、変数に隠れて判別できない元の状態に
-/// 戻る。付与と二重になっても動いてしまうぶん、気付く機会が無い。
+/// If the bits the builder owns can be written back into the style, it returns to the original
+/// state, hidden in a variable and indistinguishable. Since it works even when doubled with the
+/// automatic setting, there is no chance to notice.
 #[test]
 fn the_style_bag_no_longer_carries_builder_owned_bits() {
     let mut offenders = Vec::new();
@@ -186,13 +203,14 @@ fn the_style_bag_no_longer_carries_builder_owned_bits() {
 
     assert!(
         offenders.is_empty(),
-        "`ControlBuilder` が持つスタイルビットを呼び出し側で書いている:\n{}",
+        "the caller writes style bits that `ControlBuilder` owns:\n{}",
         offenders.join("\n")
     );
 }
 
-/// ビルダーの自動付与はクラス名を見て決める。判断できない形でクラスが渡されると、
-/// 対話コントロールが黙って巡回から外れる（`takes_tab_stop` が `false` を返す）。
+/// The builder's automatic setting is decided by looking at the class name. If a class is passed
+/// in a form it cannot judge, an interactive control silently drops out of the cycle
+/// (`takes_tab_stop` returns `false`).
 #[test]
 fn every_class_is_one_the_builder_can_judge() {
     let mut unknown = Vec::new();
@@ -207,7 +225,7 @@ fn every_class_is_one_the_builder_can_judge() {
             }
             let rest = &line[at + ".class(".len()..];
             let Some(end) = matching_paren(rest) else {
-                unknown.push(format!("{name}:{}: 括弧の対応を取れない", i + 1));
+                unknown.push(format!("{name}:{}: cannot pair the parentheses", i + 1));
                 continue;
             };
             let arg = rest[..end].trim().trim_start_matches("windows::core::");
@@ -219,33 +237,37 @@ fn every_class_is_one_the_builder_can_judge() {
 
     assert!(
         unknown.is_empty(),
-        "`.class()` にビルダーの知らない値が渡っている。`control_builder.rs` の \
-         `TAB_STOP_CLASSES` と、このテストの `KNOWN_CLASSES` を更新すること:\n{}",
+        "a value the builder does not know is passed to `.class()`. Update `TAB_STOP_CLASSES` in \
+         `control_builder.rs` and `KNOWN_CLASSES` in this test:\n{}",
         unknown.join("\n")
     );
 }
 
-/// ボタンを 2 個以上並べたダイアログは、2 個目以降が同じ群に属することを宣言している（#1697）。
+/// A dialog that lines up 2 or more buttons declares that the 2nd and later ones belong to the
+/// same group (#1697).
 ///
-/// `WS_GROUP` の既定化は**全コントロール**に効くので、宣言を書かないと帯の各ボタンが
-/// 1 要素の群になり、**矢印キーで隣のボタンへ移れなくなる**（Win32 の作法から外れる）。
-/// 数え方は `calc_right_aligned_buttons` の**個数引数**——帯を右揃えに置く唯一の関数なので、
-/// 場所を名指しせずに「帯を作ったファイル」を拾える。
+/// Making `WS_GROUP` the default affects **every control**, so without the declaration each button
+/// of the row becomes a group of one element, and **the arrow keys can no longer move to the
+/// neighboring button** (a departure from Win32 convention). The counting uses the **count
+/// argument** of `calc_right_aligned_buttons` — it is the only function that places a row
+/// right-aligned, so "files that built a row" can be picked up without naming places.
 ///
-/// この関数を使わずに x 座標を自前で計算する帯（`about_dialog` のように幅が不揃いなもの）は
-/// マーカーで拾えないので、[`MANUAL_BUTTON_ROWS`] に名指しで並べて同じ宣言を要求する。
+/// A row that computes the x coordinates itself without using this function (one of uneven width
+/// such as `about_dialog`) cannot be picked up by the marker, so it is lined up by name in
+/// [`MANUAL_BUTTON_ROWS`] and required to make the same declaration.
 ///
-/// **文書としての言及は帯ではない**（#1411）。`BUTTON_W` の doc コメントはこの関数を
-/// 名指しして「幅を 2 か所に持つな」と書いてあるが、そこにも綴りが現れる。その位置では
-/// `button_count_arg` が個数を取り出せず `None`（= 1 個ではない）に倒れるため、
-/// **ボタンが 1 個しかないダイアログまで帯と誤認**していた。他の 2 つの検査と同じく
-/// [`only_in_comment`] を通す——落とすのはコメント中の綴りだけなので、実際の呼び出しは
-/// 従来どおり全部見る。
+/// **A mention in documentation is not a row** (#1411). The doc comment of `BUTTON_W` names this
+/// function and says "do not hold the width in 2 places", and the spelling appears there too. At
+/// that position `button_count_arg` cannot extract the count and falls to `None` (= not 1), so
+/// **even a dialog with only 1 button was mistaken for having a row**. It is passed through
+/// [`only_in_comment`] like the other 2 checks — what is dropped is only the spelling inside
+/// comments, so every actual call is still looked at as before.
 ///
-/// ただしこの除外で `about_dialog` は「帯を持つファイル」の集合から外れた。以前は
-/// **doc コメントの言及だけで偶然拾われていた**（`GroupMember::Button` を消せば赤になった）
-/// ので、名指しの一覧はその偶然を意図に置き換えたもの。走査そのものが死んだ場合に
-/// 気付けるよう、拾えたファイル数の下限（[`MIN_DETECTED_BUTTON_ROWS`]）も併せて見る。
+/// However, with this exclusion `about_dialog` dropped out of the set of "files that have a row".
+/// It used to be **picked up by accident from the mention in a doc comment alone** (deleting
+/// `GroupMember::Button` turned it red), so the named list replaces that accident with intent. So
+/// that the death of the scan itself can be noticed, the lower bound of the number of files picked
+/// up ([`MIN_DETECTED_BUTTON_ROWS`]) is also checked.
 #[test]
 fn a_row_of_buttons_declares_which_ones_continue_the_group() {
     let mut offenders = Vec::new();
@@ -254,7 +276,7 @@ fn a_row_of_buttons_declares_which_ones_continue_the_group() {
 
     for (name, text) in dialog_sources() {
         if name == "dialog_helper.rs" {
-            continue; // 帯を組む関数そのもの（個数は呼び出し側が決める）
+            continue; // The function that builds the row itself (the caller decides the count)
         }
         let production = production_part(&text).join("\n");
         let has_marker_row = production.match_indices(BUTTON_ROW_MARKER).any(|(at, _)| {
@@ -288,31 +310,34 @@ fn a_row_of_buttons_declares_which_ones_continue_the_group() {
 
     assert!(
         offenders.is_empty(),
-        "ボタンを 2 個以上並べているのに、2 個目以降の `.group_member(GroupMember::Button)` が \
-         書かれていない（矢印キーで隣のボタンへ移れなくなる。#1697）:\n{}",
+        "2 or more buttons are lined up, but the `.group_member(GroupMember::Button)` of the 2nd \
+         and later ones is not written (the arrow keys can no longer move to the neighboring \
+         button. #1697):\n{}",
         offenders.join("\n")
     );
-    // 名指しの一覧が実在のファイルを指していること。改名・移設で綴りが外れると、
-    // そのファイルは黙って無検査になる。
+    // The named list points to files that really exist. If a rename or move knocks the spelling
+    // out, that file silently goes unchecked.
     seen_manual.sort();
     let mut expected: Vec<String> = MANUAL_BUTTON_ROWS.iter().map(|s| s.to_string()).collect();
     expected.sort();
     assert_eq!(
         seen_manual, expected,
-        "`MANUAL_BUTTON_ROWS` が実在しないファイルを指している（改名・移設の取り残し）"
+        "`MANUAL_BUTTON_ROWS` points to a file that does not exist (left behind by a rename or move)"
     );
-    // 陽性対照。走査が壊れて全ファイルが「帯ではない」に倒れても上の assert は緑になる。
+    // A positive control. Even if the scan breaks and every file falls to "no row", the assert
+    // above stays green.
     assert!(
         detected >= MIN_DETECTED_BUTTON_ROWS,
-        "マーカーで帯と判定できたのが {detected} 件しかない（下限 {MIN_DETECTED_BUTTON_ROWS}）。\
-         走査が壊れて何も見ていない可能性がある"
+        "only {detected} files were judged to have a row by the marker (minimum \
+         {MIN_DETECTED_BUTTON_ROWS}). The scan may be broken and seeing nothing"
     );
 }
 
-/// `calc_right_aligned_buttons(...)` の 2 番目の引数（ボタンの個数）を返す。
+/// Returns the 2nd argument of `calc_right_aligned_buttons(...)` (the number of buttons).
 ///
-/// 引数自身が `s(DIALOG_WIDTH, dpi)` のように括弧とカンマを含むので、**入れ子を数えて**
-/// 最上位のカンマだけで割る（最初の `)` で切ると幅の引数の途中で切れる）。
+/// The arguments themselves contain parentheses and commas, as in `s(DIALOG_WIDTH, dpi)`, so it
+/// **counts the nesting** and splits only at top-level commas (cutting at the first `)` would cut
+/// in the middle of the width argument).
 fn button_count_arg(from_marker: &str) -> Option<&str> {
     let open = from_marker.find('(')?;
     let args = &from_marker[open + 1..];
@@ -337,7 +362,7 @@ fn button_count_arg(from_marker: &str) -> Option<&str> {
     parts.get(1).copied()
 }
 
-/// `.class(` の直後から数えて、対応する `)` の位置を返す。
+/// Counting from just after `.class(`, returns the position of the matching `)`.
 fn matching_paren(s: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (i, c) in s.char_indices() {
