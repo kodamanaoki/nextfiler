@@ -3,7 +3,7 @@
 NextFiler is built so that you can operate it with the keyboard alone. This page introduces the
 **out-of-the-box state, that is, the default key bindings**.
 
-> **You can also open the list inside the app with `F1`.** That list shows the assignments actually
+> **You can also open the list inside the app with `F1`.** That list shows the bindings actually
 > in use as they are, so after you change a key it is the accurate one (close it with `Esc`).
 
 For an operation whose key you do not remember, open the **command palette with `:`** and type part
@@ -69,7 +69,7 @@ bar.
 | `Shift+Enter` (while typing a filter) | Holds the current filter term (press it with the input empty to clear it). While held, the same filter keeps applying when you move to other folders. While held, folders are exempt from the filter and always shown (while typing, folders are filtered as before). The way to release the hold is a mode-less `Esc` |
 | `S` / `Ctrl+F` | Searches. The results can be opened and operated like a folder |
 | `:` | Command palette. Finds an operation by name and runs it |
-| `F1` | Opens the list of shortcuts inside the app (close it with `Esc`. It shows the assignments actually in use) |
+| `F1` | Opens the list of shortcuts inside the app (close it with `Esc`. It shows the bindings actually in use) |
 | `Shift` + letter | Jumps to the item that starts with the typed letter (press the same key repeatedly to go to the next item). `Shift` can be changed to another modifier key ([Changing the modifier key of jump-to-item search](#changing-the-modifier-key-of-jump-to-item-search)). The keys you can use during a search are in [What you can do during jump-to-item search](#what-you-can-do-during-jump-to-item-search) |
 | `Ctrl+Shift` + letter | Same as above. Goes back to the previous item |
 
@@ -401,7 +401,7 @@ with the method described later.
 
 ## Changing key bindings
 
-In *Customize > Key bindings* in the Settings dialog, you can check the current assignments as a list
+In *Customize > Key bindings* in the Settings dialog, you can check the current bindings as a list
 and edit them as they are. You can narrow by command name or key, press the key you want to assign
 for real and have it captured with "Add...", remove with "Delete", and go back with "Reset" and
 "Reset all". With "Applies in", you can choose both the list and the tree, the list only, or the tree
@@ -419,10 +419,10 @@ before you assign it.
 > **If you change keys in the dialog, `[keybindings]` is rewritten.** If you press "OK" without
 > changing anything, `[keybindings]` in `config.toml` is not touched. If you change even one, it is
 > rewritten from the differences from the defaults, so hand-written lines that were not taking effect
-> to begin with (a command name that does not exist, an assignment to a key that cannot be changed,
+> to begin with (a command name that does not exist, a binding to a key that cannot be changed,
 > and so on) and comments are erased.
 
-You can also make the same assignments by writing `[keybindings]` directly in `config.toml`. The
+You can also make the same bindings by writing `[keybindings]` directly in `config.toml`. The
 format is `"key" = "command name"`. **Content you rewrote directly takes effect when you open the
 Settings dialog and press "OK"** (changes to the file are not watched, so otherwise it takes effect
 after you restart NextFiler).
@@ -465,7 +465,7 @@ tree).
 "H" = "toggle-hidden"      # assign H in the tree only
 ```
 
-- A key written in a section replaces only that side. The assignments on the opposite side do not
+- A key written in a section replaces only that side. The bindings on the opposite side do not
   change.
 - They are layered in the order `list`, then `tree`, after what is written directly in
   `[keybindings]`. If you write the same key in both, the section takes priority.
@@ -475,7 +475,7 @@ tree).
 
 ### Keys pressed in two steps (two-stroke)
 
-If you write two keys separated by a space, it becomes an assignment of "press the first, then press
+If you write two keys separated by a space, it becomes a binding of "press the first, then press
 the second" (up to two).
 
 ```toml
@@ -486,8 +486,8 @@ the second" (up to two).
 
 - When you press the first key, "waiting for the next key (Esc to cancel)" appears at the left end of
   the status bar. You can cancel with `Esc`. There is no timeout.
-- If you press a key with no assignment as the second, "… is not assigned to anything" is shown and
-  it ends. The second key never acts as an assignment of its own.
+- If you press a key with no binding as the second, "… is not assigned to anything" is shown and
+  it ends. The second key never acts as a binding of its own.
 - The wait is also released if you operate something other than the list or tree such as the address
   bar, move focus to the list or tree, or switch windows.
 - **A single-key binding that starts with the same key can no longer be used.** For example, if you write
@@ -519,7 +519,7 @@ The following keys have nothing assigned by default and can be used as they are.
 | Kind | Keys |
 | --- | --- |
 | Letters | `F` `H` `J` `W` `Y` `Z` (together with `Shift` they start jump-to-item search) |
-| `Ctrl` + letter | `E` `G` `H` `I` `J` `N` `P` `Q` `R` `S` (the 10 with `Ctrl`. They do not fall through to the command of the bare letter, and nothing happens when pressed. The 16 `Ctrl+A` `Ctrl+B` `Ctrl+C` `Ctrl+D` `Ctrl+F` `Ctrl+K` `Ctrl+L` `Ctrl+M` `Ctrl+O` `Ctrl+T` `Ctrl+U` `Ctrl+V` `Ctrl+W` `Ctrl+X` `Ctrl+Y` `Ctrl+Z` have default assignments) |
+| `Ctrl` + letter | `E` `G` `H` `I` `J` `N` `P` `Q` `R` `S` (the 10 with `Ctrl`. They do not fall through to the command of the bare letter, and nothing happens when pressed. The 16 `Ctrl+A` `Ctrl+B` `Ctrl+C` `Ctrl+D` `Ctrl+F` `Ctrl+K` `Ctrl+L` `Ctrl+M` `Ctrl+O` `Ctrl+T` `Ctrl+U` `Ctrl+V` `Ctrl+W` `Ctrl+X` `Ctrl+Y` `Ctrl+Z` have default bindings) |
 | Digits | `0` `4` `5` `6` `7` `8` `9` (also with `Shift`) |
 | Function | `F4` `F7` `F8` `F9` `F10` `F11` `F12` (also with `Shift`. However, `Shift+F4` is used to open a terminal. `F6` is the key that moves to the opposite pane) |
 | Symbols | `=` (also with `Shift`. On a Japanese (JIS) layout, the `;` key) |
@@ -538,12 +538,12 @@ NextFiler checks whether the keyboard you use is a Japanese (JIS) or an English 
 - Other keys are the same regardless of the layout. On a layout that is neither JIS nor US, the
   defaults are the same as JIS.
 - Replacing the keyboard does not change it automatically. To change it, rewrite the value of
-  `keyboard_layout`, or delete that line and start again. Assignments you wrote in `[keybindings]`
+  `keyboard_layout`, or delete that line and start again. Bindings you wrote in `[keybindings]`
   always take priority over these defaults.
 
 > **Even if you assign only a `Shift` combination, the bare press without `Shift` stays as it is.**
 > For example, even if you write only `"Shift+F7"`, `F7` can still be used as before. The same goes
-> for an assignment with `Ctrl`. However, when you write only a `Ctrl+Shift` combination, the
+> for a binding with `Ctrl`. However, when you write only a `Ctrl+Shift` combination, the
 > combination with `Ctrl` alone does nothing.
 
 #### Arrow keys, page keys and F10 work only as written
@@ -558,7 +558,7 @@ important, so they become a command **only when you press exactly the combinatio
   menu bar (you can still open it with `Alt`), and assigning `"Shift+F10"` loses the right-click
   menu.
 - **In details view, `←` `→` do nothing to begin with.** That makes it a good place to put the kind
-  of assignment other file managers often have, such as "`←` to the parent folder, `→` to open".
+  of binding other file managers often have, such as "`←` to the parent folder, `→` to open".
 - A combination with `Alt` is treated the same way. The default `Alt+←` / `Alt+→` (history back /
   forward) can still be used, but a combination you have not assigned, such as `Shift+Alt+←`, does
   not work.
@@ -586,9 +586,9 @@ backward = "Alt+Shift"  # to the previous item (default is "Ctrl+Shift")
   delete), `Ctrl+U` (user command), `Ctrl+K` (copy to a bookmark) and the like only starts a search
   (they can still be used from the menu or the command palette. The 6 that go back to the `Shift`
   side can be used with `Shift` only when `Shift` is no longer reserved for search. See the next
-  bullet). The new default assignments such as `Ctrl+C` / `Ctrl+X` / `Ctrl+V` (clipboard), `Ctrl+A`,
+  bullet). The new default bindings such as `Ctrl+C` / `Ctrl+X` / `Ctrl+V` (clipboard), `Ctrl+A`,
   `Ctrl+Z` / `Ctrl+Y`, `Ctrl+L`, `Ctrl+T` / `Ctrl+W` and `Ctrl+F` also become unusable in the same
-  way. A bare `Z` / `Y` has no Undo / Redo assignment, so in this case you do Undo / Redo from the
+  way. A bare `Z` / `Y` has no Undo / Redo binding, so in this case you do Undo / Redo from the
   Edit menu or the command palette (`undo` / `redo`). The same applies if you write only
   `backward = "Shift"` without `forward`, because the next item then becomes `Ctrl`.
 - **If you write `forward = "Ctrl"`, you can start a search with `Ctrl` + letter as before.** In that

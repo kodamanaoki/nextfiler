@@ -1,5 +1,5 @@
 //! The "Customize > Key bindings" panel (#1409). It checks, adds, deletes and resets to the
-//! default the assignments of each command.
+//! default the bindings of each command.
 //!
 //! The upper list (ListView) lines up the commands, their current keys and their default keys,
 //! and the keys of the selected command appear one per row in the lower list. Adding one entry is
@@ -10,13 +10,13 @@
 //! `[keybindings]` (comments, order, lines that have no effect) is not reformatted and broken.
 //! When something was changed, it is rebuilt from the difference against the default, so
 //! hand-written lines that had no effect to begin with (such as unknown command names) do not
-//! remain. The saved assignments take effect without a restart (`SettingsChanged` →
+//! remain. The saved bindings take effect without a restart (`SettingsChanged` →
 //! `binding::reload_from_config`).
 //!
 //! **The rows of user-defined commands are built from the registrations at the time the dialog
 //! was opened.** The panels do not share values until OK, so a registration to which an alias was
 //! added in the "User commands" panel of the same dialog does not appear in the list until it is
-//! reopened, and the assignment of a registration whose alias was changed is written back with the
+//! reopened, and the binding of a registration whose alias was changed is written back with the
 //! old alias (it is ignored on load as an "unknown command name" — the same as when the alias is
 //! changed by hand).
 //!
@@ -101,7 +101,7 @@ const CATEGORY_ORDER: [Category; 6] = [
     Category::Misc,
 ];
 
-/// All the commands that can hold an assignment. The built-in commands in category order and
+/// All the commands that can hold a binding. The built-in commands in category order and
 /// declaration order, followed by the user-defined commands that have an alias (#1344; only a
 /// registration with an alias can be named from `[keybindings]`).
 fn bindable_targets(config: &Config) -> Vec<Target> {
@@ -122,8 +122,8 @@ fn bindable_targets(config: &Config) -> Vec<Target> {
     targets
 }
 
-/// The notation of one assignment. Only an assignment written in a per-context section
-/// (`strict`) gets "(list only)" / "(tree only)" appended (a flat assignment takes effect in the
+/// The notation of one binding. Only a binding written in a per-context section
+/// (`strict`) gets "(list only)" / "(tree only)" appended (a flat binding takes effect in the
 /// command's own context, so appending it would turn every list-only command into "(list only)"
 /// and make it hard to read).
 fn binding_label(b: &DraftBinding) -> String {
@@ -188,9 +188,9 @@ pub struct KeybindingsPanel {
     h_font: HFONT,
     draft: RefCell<KeymapDraft>,
     targets: Vec<Target>,
-    /// The assignment targets of the rows currently shown in the list (in row order).
+    /// The binding targets of the rows currently shown in the list (in row order).
     shown: RefCell<Vec<Target>>,
-    /// The assignments currently shown in the lower list (in row order).
+    /// The bindings currently shown in the lower list (in row order).
     shown_keys: RefCell<Vec<DraftBinding>>,
     /// The list is being rebuilt. The `LVN_ITEMCHANGED` that the rebuild causes is gathered into
     /// a single one at the end of the rebuild.
@@ -480,7 +480,7 @@ impl KeybindingsPanel {
         if let Err(rejection) = self.draft.borrow_mut().assign(seq, choice, target.clone()) {
             // The dialog stops OK with the same check, so we get here only when the checks
             // disagree.
-            log::warn!("keybindings panel: the assignment was not accepted: {rejection:?}");
+            log::warn!("keybindings panel: the binding was not accepted: {rejection:?}");
         }
         self.populate(Some(target));
     }
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(rows(&draft, &targets, "").len(), targets.len());
     }
 
-    /// Only an assignment written in a per-context section gets "(list only)" / "(tree only)"
+    /// Only a binding written in a per-context section gets "(list only)" / "(tree only)"
     /// appended.
     #[test]
     fn only_scoped_bindings_carry_a_suffix() {

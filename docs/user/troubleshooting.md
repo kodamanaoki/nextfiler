@@ -174,7 +174,7 @@ Check in this order.
 3. **Is the command name correct?** Open the command palette (`:`) and the correct name is shown
    next to each item.
 4. **Did you assign only a `Ctrl+Shift` combination?** For example, writing only `"Ctrl+Shift+F7"`
-   makes `Ctrl+F7` do nothing (an assignment with `Shift` alone does not have this side effect).
+   makes `Ctrl+F7` do nothing (a binding with `Shift` alone does not have this side effect).
 5. **Are you pressing arrows, `PageUp` / `PageDown` or `F10` in a different combination from the
    one you wrote?** These three kinds work only when you press exactly the combination you wrote
    (if you write `"Up"` and press `Shift+↑`, nothing happens). Also, a command for the list does not

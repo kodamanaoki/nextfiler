@@ -410,7 +410,7 @@ pub struct AppConfig {
     /// context, use the `[keybindings.list]` / `[keybindings.tree]` subtables
     /// ([`KeybindingEntry::Section`]). A section's chords replace **only that context** and are
     /// layered on top of the flat values (if both touch the same chord, the section wins).
-    /// An assignment to an invalid command name, an unparseable chord, or a reserved key (`/`
+    /// A binding to an invalid command name, an unparseable chord, or a reserved key (`/`
     /// `:` `S` without `Ctrl` (including with `Shift` / `Alt`), the launch modifier of
     /// incremental search plus a letter (by default `Shift`+letter / `Ctrl+Shift`+letter),
     /// `Ctrl+Alt`+letter, `Enter`/`Esc`/`Tab`/`Backspace` regardless of modifiers,
@@ -615,7 +615,7 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
     /// Mouse gestures (#1436). An old config without the section is treated as the default
-    /// (enabled, the default L/R/U assignments, right-drag takes priority over a row).
+    /// (enabled, the default L/R/U bindings, right-drag takes priority over a row).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_gestures: Option<MouseGestureConfig>,
     /// The command bar layout (#2604). An old config without the section is treated as the
@@ -2483,7 +2483,7 @@ impl MigemoConfig {
 ///
 /// The value is a non-empty combination of `Ctrl`/`Alt`/`Shift` (case-insensitive, any order,
 /// `Control` allowed as an alias, the same modifier tokens as the chord strings of
-/// `[keybindings]`), or `"none"`/`""` meaning no assignment. **It is held as a string, not an
+/// `[keybindings]`), or `"none"`/`""` meaning disabled. **It is held as a string, not an
 /// enum** — even a misspelling makes only that value fall to the default and does not drag the
 /// deserialization of the whole `AppConfig` down with it (the same reason as #1446).
 /// Interpretation is done by
@@ -3458,7 +3458,7 @@ pub struct NavigationConfig {
 
     /// Assigns the command name to run on a double-click on an item according to the modifier keys
     /// held (notation such as `"Ctrl"` / `"Alt+Shift"`) (#1737). `None`/unset is **empty** (by
-    /// default only open/navigate as before, with no per-modifier assignment). The vocabulary of
+    /// default only open/navigate as before, with no per-modifier binding). The vocabulary of
     /// command names is shared with `[keybindings]` / `[mouse_gestures]` (aliases of the user
     /// commands of #1344 are resolved in the same frame).
     #[serde(default)]
@@ -3518,8 +3518,8 @@ pub struct MouseGestureConfig {
     #[serde(default)]
     pub on_items: Option<String>,
     /// A map of gesture notation (`"L"` / `"UD"`, etc.) → command name. It is layered on top of
-    /// the default assignments ([`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`]). An
-    /// entry whose value is an empty string removes the assignment of that direction sequence.
+    /// the default bindings ([`crate::domain::mouse_gesture::DEFAULT_GESTURE_BINDINGS`]). An
+    /// entry whose value is an empty string removes the binding of that direction sequence.
     #[serde(default)]
     pub bindings: Option<BTreeMap<String, String>>,
 }
@@ -9566,7 +9566,7 @@ parallel_transfers = true
         }
     }
 
-    // ===== Command assignment per modifier key for double-click (#1737) =====
+    // ===== Command binding per modifier key for double-click (#1737) =====
 
     #[test]
     fn navigation_double_click_roundtrip() {

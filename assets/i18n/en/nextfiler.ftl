@@ -972,7 +972,7 @@ folder-bar-empty-hint = No bookmarks. Bookmarked folders appear here.
 shortcut-help-title = Keyboard Shortcuts
 shortcut-help-column-keys = Key
 shortcut-help-column-action = Action
-shortcut-help-hint = Assignments can be changed in the [keybindings] section of config.toml.
+shortcut-help-hint = Key bindings can be changed in the [keybindings] section of config.toml.
 # How the action column joins the description with the focus note. Punctuation differs per
 # language, so the brackets belong here rather than in the code.
 shortcut-entry-note = {$description} ({$note})

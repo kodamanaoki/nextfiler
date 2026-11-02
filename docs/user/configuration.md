@@ -275,7 +275,7 @@ the folder tree.
 
 When you double-click **on a row** of the list (details view, icon view) while holding `Ctrl` /
 `Shift` / `Alt` (or a combination), the command assigned here is run instead of the usual "open".
-A modifier key with no assignment (including when nothing is held) opens as before.
+A modifier key with no binding (including when nothing is held) opens as before.
 
 The target of the command is the row you double-clicked. When you double-click one of the checked
 items, all the checked items are the target. When you double-click a row that is not checked, the
@@ -337,7 +337,7 @@ item. The cursor positions of the tabs that were open at exit are also restored 
 ### Mouse gestures
 
 In an empty area of the list or the folder tree, hold the right button and move up, down, left or
-right, then release, and the command assigned to that movement runs. The default assignments are as
+right, then release, and the command assigned to that movement runs. The default bindings are as
 follows.
 
 | Movement | Command |
@@ -347,8 +347,8 @@ follows.
 | Up once | Up |
 
 While you are moving, the direction of the movement and the name of the assigned command ("(Not
-assigned)" if there is no assignment) are shown small near the mouse. If you release without moving
-even once, the right-click menu opens as usual. If you moved but the movement has no assignment,
+assigned)" if there is no binding) are shown small near the mouse. If you release without moving
+even once, the right-click menu opens as usual. If you moved but the movement has no binding,
 nothing happens (the menu does not open either).
 
 ```toml
@@ -369,14 +369,14 @@ on_items = "drag"
   default `"drag"` keeps giving priority to right-button dragging (copy / move) as before, and a
   gesture does not start on a row. With `"gesture"`, a gesture also starts on a row, but in exchange
   right-button dragging from a row is no longer possible.
-- With `[mouse_gestures.bindings]` you can change or add assignments. Movements in sequence, such as
+- With `[mouse_gestures.bindings]` you can change or add bindings. Movements in sequence, such as
   `"UD"` (up, then down), can also be assigned (in the example, "Refresh"). Setting the value to an
-  empty string removes the default assignment of that movement (example: `"U" = ""`). Command names
+  empty string removes the default binding of that movement (example: `"U" = ""`). Command names
   are written the same way as key bindings (`[keybindings]`), and the names shown in the command
   palette (`:`) can be used as they are.
 - If you draw an operation that can be used only in the list over the folder tree (or the reverse),
   nothing happens (the same as key bindings). To cancel partway, move in a direction with no
-  assignment and then release.
+  binding and then release.
 - It does not work on the tab strip or the breadcrumbs. The setting takes effect **from the next
   launch** (the same as key bindings).
 

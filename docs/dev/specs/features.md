@@ -505,7 +505,7 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
   [address_bar.md §12](ui/address_bar.md#12-folder-aliases-1461)).
 - **Move to the start / end** (`Ctrl+Home` / `Ctrl+End`): moves the cursor to the start / end of the
   list or tree. Together with `Ctrl+Shift` it becomes range selection (#1390).
-- **Per-modifier assignment of double-click** (`[navigation.double_click]`): you can assign a command
+- **Per-modifier binding of double-click** (`[navigation.double_click]`): you can assign a command
   to a double-click on a row for each combination of `Ctrl` / `Shift` / `Alt` (#1737).
 - **Location opened at startup** (`[window] startup_location`): choose from restoring the previous
   session (default), a fixed folder, and the Home view (#1472).
@@ -846,7 +846,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   time; #1358 / #1919), routing per extension of the viewer (`V`) (#1384), and explicit specification
   of the external editor opened with `E` (#1490).
 - **Key bindings**: the key binding editor of the settings dialog (check, edit and conflict warnings,
-  reflected without a restart, #1409), assignments per context (`[keybindings.list]` /
+  reflected without a restart, #1409), bindings per context (`[keybindings.list]` /
   `[keybindings.tree]`) and two-stroke sequences (#1351).
 - **Notification history** (the command `notifications`): lets you look back at toasts that have
   disappeared, as a list (#1411).

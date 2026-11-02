@@ -3,7 +3,7 @@
 //! It is opened from the "Key bindings" panel of the settings dialog ([`panel_keybindings`]). It
 //! has the user pick fields that take the pressed key as is (the first stroke and the second
 //! stroke) and where it applies (both the list and the tree / the list only / the tree only), and
-//! tells **on the spot** about assignments that would be reserved keys or replacements. All the
+//! tells **on the spot** about bindings that would be reserved keys or replacements. All the
 //! judgment is left to [`KeymapDraft::check`], and this module holds only the display and the
 //! receiver of the input.
 //!
@@ -208,7 +208,7 @@ fn capture_wants(vk: u16, alt: bool, second: bool) -> bool {
     true
 }
 
-/// The display name of the assignment target. For a built-in it is the registry's display name,
+/// The display name of the binding target. For a built-in it is the registry's display name,
 /// and for a user-defined one the alias (written the same way as the F1 list).
 ///
 /// [`command_registry::display_name`] is not used. That one is for menus and appends a tab and
@@ -294,7 +294,7 @@ fn status_for(
             Some(seq),
         );
     }
-    // Nothing needs to be moved only when an assignment with the same key and the same place where
+    // Nothing needs to be moved only when a binding with the same key and the same place where
     // it applies already exists.
     let scope = match choice {
         ScopeChoice::Both => target.intrinsic_scope(),
@@ -386,7 +386,7 @@ fn notify_parent(edit: HWND, ctrl_id: i32) {
 /// It is not judged by the kind of message (`WM_SYSKEYDOWN`) or bit 29 of `lParam`. An `Alt`
 /// pressed together with `Ctrl` (the AltGr equivalent) arrives as `WM_KEYDOWN`, and bit 29 is not
 /// set either — judging by that would capture `Ctrl+Alt+F5` as `Ctrl+F5`, replacing another
-/// assignment, and pressing the key would do nothing. As in the real judgment at key press time
+/// binding, and pressing the key would do nothing. As in the real judgment at key press time
 /// (`key_event_filter` / each view's handler), it is read with `GetKeyState(VK_MENU)`.
 fn alt_pressed() -> bool {
     unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
@@ -964,7 +964,7 @@ mod tests {
         }
     }
 
-    /// The display name of the assignment target carries no menu key notation.
+    /// The display name of the binding target carries no menu key notation.
     ///
     /// Fails when the menu's `display_name` (name + tab + the key notation **of the default
     /// table**) is used — the screen for re-assigning keys would list the old keys, and the

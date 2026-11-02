@@ -4,7 +4,7 @@ A list of the keyboard shortcuts available in NextFiler.
 
 **The same list can also be opened inside the app with `F1`** (#906). That list is grouped by
 category, available in Japanese and English, and reflects keys reassigned in `[keybindings]` of
-`config.toml` as they are. This document is a reading aid that explains the default assignments and
+`config.toml` as they are. This document is a reading aid that explains the default bindings and
 their background (the fallback rules and the breakdown of what happens in the tree).
 
 ## General / Navigation
@@ -66,7 +66,7 @@ of `config.toml`.
 registrations, so it does not take a bare key from the start.
 
 **Note**: With this removal **End** went back to the control's default **move to the end**, but
-because **Home** keeps its "mark all / unmark all" assignment, it **does not move to the beginning**
+because **Home** keeps its "mark all / unmark all" binding, it **does not move to the beginning**
 (the bare keys are asymmetric). This follows the decision (#1379) to keep the FD /
 AFx-style marking system as the core; the cursor jumps to the first / last item are provided
 symmetrically as **Ctrl+Home** / **Ctrl+End** (a range selection with `Shift`) (#1390).
@@ -107,7 +107,7 @@ be renamed. Both **R** and **F2** do nothing (a Pinned item holds the path of a 
 dialog side blocks it as well). The Rename and Batch Rename entries of the menu bar, the command bar
 and the palette are grayed out on these nodes (#2461).
 
-**Note**: **Shift+F4** ([Open Terminal Here](commands.md#open-terminal-here)) is an assignment modeled on Dolphin's
+**Note**: **Shift+F4** ([Open Terminal Here](commands.md#open-terminal-here)) is a binding modeled on Dolphin's
 "Tools > Open Terminal" (#1494). It is the first application of the policy decided in the #1379
 inventory, "do not hand out bare alphanumeric keys; take them from the `Shift` tier and the function
 tier", and **the bare `F4` stays free** ([§ Keys that are free by default](#keys-that-are-free-by-default-1381),
@@ -154,7 +154,7 @@ palette (`:`), or assign it to an individual key in `[keybindings]` (#1344). For
 [§ User-Defined Commands (#1344)](commands.md#user-defined-commands-1344).
 
 **Note**: In #2587 clipboard copy / cut / paste got **`Ctrl+C` / `Ctrl+X` / `Ctrl+V`** as their
-defaults (the same spelling as Explorer, but an assignment chosen because of how frequently they are
+defaults (the same spelling as Explorer, but a binding chosen because of how frequently they are
 used; principle 3). When the tree has the focus, `Ctrl+C` / `Ctrl+X` target **the node selected in
 the tree**, and the destination of `Ctrl+V` is **the current folder of the active pane** in both the
 tree and the list (the same as the menu). When the address bar, the preview or an input field has the
@@ -358,7 +358,7 @@ The following key operations are available when the folder tree has the focus.
 - **Ctrl+K** / **Ctrl+M** (forward to a bookmark) are list-only, and nothing happens in the tree.
   Because a `Ctrl`+letter does not fall back to the bare letter, they do not work as **C** / **M**
   (copy / move) (before #2585, `Shift+C` / `Shift+M` worked in the tree as **C** / **M**).
-- **End** / **W** lost their default assignments in #1525, and **4** in #1526, so they are **not
+- **End** / **W** lost their default bindings in #1525, and **4** in #1526, so they are **not
   forwarded** in the first place. In the tree **End** moves to the last node (**Ctrl+End** got a
   binding in #1390 and so is forwarded, but its destination is the same last node), and **W** passes
   through to the tree but **nothing happens** (treated the same as a letter with no binding; in the
@@ -456,7 +456,7 @@ The following key operations are available when the folder tree has the focus.
 
 ## Customizing key bindings (#41)
 
-The assignments above are the defaults, and can be overridden in the `[keybindings]` section of
+The bindings above are the defaults, and can be overridden in the `[keybindings]` section of
 `config.toml`. The format is `"chord" = "command name"` (for example `"F3" = "rename"`). They can be
 edited from "Customize › Key bindings" in the settings dialog ([§ GUI editor](#gui-editor-1409)),
 and the effective values of `[keybindings]` are swapped in at startup and on OK in the settings
@@ -476,7 +476,7 @@ restart).
 - **Unit of redefinition** (#1351): there are two ways, depending on where you write it. The same
   command can be assigned to multiple keys, and the value `""` disables.
   - **The flat `[keybindings]`**: writing a chord there redefines it, as before, in **every focus
-    context** (list and tree) (the default assignment is released and reassigned; the scope is
+    context** (list and tree) (the default binding is released and reassigned; the scope is
     derived from the command name).
   - **The per-context subtables `[keybindings.list]` / `[keybindings.tree]`**: a chord written in a
     section replaces **only that scope**. They are layered on the flat section in the order `list` →
@@ -486,7 +486,7 @@ restart).
     A command specific to the opposite side (for example a list-only command in
     `[keybindings.tree]`) and a section name other than `list` / `tree` are ignored with a warning
     log.
-  - **Scope of interception**: an assignment written in a section (and the other half that was moved)
+  - **Scope of interception**: a binding written in a section (and the other half that was moved)
     intercepts the key **only in the view of the context it was written for** (the binding's
     `strict_scope`). The default table and the flat section intercept in both views as before, so in
     the tree the keys of List-only bindings are swallowed while unbound. This asymmetry is deliberate,
@@ -494,7 +494,7 @@ restart).
 - **Reserved keys** (assigning them has no effect): `/` `:` `S` without `Ctrl` (including with
   `Shift` / `Alt`), the incremental search's modifier + letter (by default `Shift`+letter and
   `Ctrl+Shift`+letter. It follows the `[incremental_search]` setting, and a direction set to no
-  assignment is released from the reservation; #1380), `Ctrl+Alt`+letter (AltGr; always reserved),
+  binding is released from the reservation; #1380), `Ctrl+Alt`+letter (AltGr; always reserved),
   `Enter` / `Esc` / `Tab` / `Backspace`, `Alt+F4` (close the window) and `Alt+Space` (system menu).
   `Enter` / `Esc` / `Tab` also have a meaning in in-place editing in the view (`F2`), but that is
   before the binding table (a stage that the overlaid `EDIT` receives directly), so it is a layer
@@ -525,7 +525,7 @@ restart).
   then OK in the settings dialog or restart). The only thing that changes in US is the Pinned `^` →
   `=` (1 item; [§ Symbol keys and physical layouts](#symbol-keys-and-physical-layouts)). `[keybindings]` is laid
   **over** these layout-specific defaults, so an explicit specification always wins.
-- An invalid command name, an unparsable chord, and an assignment to a reserved key are skipped with a
+- An invalid command name, an unparsable chord, and a binding to a reserved key are skipped with a
   warning log at startup and fall back to the default (startup is not prevented).
 
 For a configuration example and the format see the `[keybindings]` section of
@@ -539,7 +539,7 @@ default table, the parser and the merge is in
 ### Two-stroke sequences (#1351)
 
 If you write **two chords separated by a space**, as in `"X K" = "command name"`, it becomes an
-assignment that runs when the second stroke is pressed after the first (the prefix) (up to two
+binding that runs when the second stroke is pressed after the first (the prefix) (up to two
 strokes). It can be written in the flat `[keybindings]` and in `[keybindings.list]` /
 `[keybindings.tree]`.
 
@@ -589,7 +589,7 @@ conflicts, replacement and writing back are made by the Win32-independent pure m
 
 - **Editing model**: `KeymapDraft` copies the effective table (the result of
   `merge::build_effective`) as a sequence of `DraftBinding`, and applies assign, delete and
-  return-to-default to that sequence. A new assignment wins, and a key that was hit by a different
+  return-to-default to that sequence. A new binding wins, and a key that was hit by a different
   command is replaced (a single-stroke conflict with the same first stroke as a two-stroke prefix is
   also replaced). "List only" / "Tree only" in the "Applies in" list correspond to
   `[keybindings.list]` / `[keybindings.tree]`, and can be chosen only when the command's own scope is
@@ -606,7 +606,7 @@ conflicts, replacement and writing back are made by the Win32-independent pure m
 - **Do not write if unchanged**: if `is_dirty` is false, `[keybindings]` is not touched at all (so a
   handwritten section is not reformatted and broken). When something was changed, it is rebuilt from
   the difference, so **handwritten lines that had no effect to begin with** (an unknown command name,
-  an assignment to a reserved key and so on) do not remain. Comments do not remain either (the same
+  a binding to a reserved key and so on) do not remain. Comments do not remain either (the same
   as config saving in general).
 - **Immediate reflection**: `SettingsChanged` calls `binding::reload_from_config`, which swaps in the
   effective values of `[keybindings]`, `[mouse_gestures]`, double-click and `[incremental_search]`
@@ -627,9 +627,9 @@ We examined whether the "modifier + A-Z reservation" (#1379; the start modifier 
 `Ctrl`) could be loosened to reduce conflicts with Explorer and others, and concluded that **the
 reservation is not reduced**. The reason is that the 26 modifier + letter keys are the heart of
 incremental search (browsing the directory hierarchy), and principle 2 of #1379, that we do not adopt
-a design that punches holes in only some of them, has not changed. The shortage of assignment targets
+a design that punches holes in only some of them, has not changed. The shortage of binding targets
 is compensated for by two-stroke sequences, which **increase the combinations of keys that can be
-assigned** (if one free letter is used as the first stroke, there are as many assignment targets as
+assigned** (if one free letter is used as the first stroke, there are as many binding targets as
 there are second strokes). Note that #2585 moved the forward default start modifier from `Ctrl` to
 `Shift`, but the principle itself of "reserving the chosen modifier + all 26" has not changed (the
 reserved band became `Shift`+letter, and `Ctrl`+letter became free).
@@ -640,7 +640,7 @@ A list of the "keys not filled by default" that can be used in `[keybindings]`. 
 below have tests that check them against a set derived mechanically from `BINDINGS`** (the
 `free_keys` module of [`binding.rs`](../../../../src/presentation/keyboard/binding.rs); one test per
 table, and it fails if any chord appears in only one of the two), and they always fail when the
-default assignments are increased or decreased. The tables can never become older than the
+default bindings are increased or decreased. The tables can never become older than the
 implementation.
 
 The scope is the two tiers **no modifier** and **`Shift` combined**. The `Ctrl` tier and the `Alt`
@@ -744,7 +744,7 @@ time did not look at modifiers) it became free.
 (#1494). Interception is divided into lanes by the modifier being pressed, and the `Shift` binding is
 looked up by [`intercept_shift_in_view()`](../../../../src/presentation/keyboard/binding.rs)
 **only when `Shift` is pressed**. Even if you assign `"Shift+F7"`, the bare `F7` stays a free key
-(a different assignment can be written as is), and the default `Shift+F4` (open the terminal here)
+(a different binding can be written as is), and the default `Shift+F4` (open the terminal here)
 also leaves the bare `F4` free.
 
 Before #1494 the decision was per key and did not look at `Shift`, so the moment you wrote
@@ -754,7 +754,7 @@ hole of the same shape remains in the `Ctrl+Shift` tier: assigning only `"Ctrl+S
 
 ### 2. Keys that can be assigned but currently run a different command
 
-A key with no `Shift`-specific binding falls to the assignment with `Shift` removed by the
+A key with no `Shift`-specific binding falls to the binding with `Shift` removed by the
 **modifier fallback** (`Shift+1` is `1` = single-pane display. `Shift`+letter is a search start from
 #2585, so it does not fall). The following keys are therefore "unassigned but not unresponsive".
 Writing them in `[keybindings]` cuts that fallback and lets you assign an independent command.
@@ -802,32 +802,32 @@ stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
 - **`Ctrl`+letters are not reserved by default** (#2585. Only when `[incremental_search] forward` is
   `Ctrl` are all 26 letters reserved as incremental search starts). What can be assigned is only
   `Ctrl`-only chords, and `Ctrl+Shift`+letters remain reserved as the start of the reverse direction.
-  The default assignments are the 16 of `Ctrl+A` / `Ctrl+B` / `Ctrl+C` / `Ctrl+D` / `Ctrl+F` /
+  The default bindings are the 16 of `Ctrl+A` / `Ctrl+B` / `Ctrl+C` / `Ctrl+D` / `Ctrl+F` /
   `Ctrl+K` / `Ctrl+L` / `Ctrl+M` / `Ctrl+O` / `Ctrl+T` / `Ctrl+U` / `Ctrl+V` / `Ctrl+W` / `Ctrl+X` /
   `Ctrl+Y` / `Ctrl+Z`, and the remaining 10 (`Ctrl+E` / `Ctrl+G` / `Ctrl+H` / `Ctrl+I` / `Ctrl+J` /
   `Ctrl+N` / `Ctrl+P` / `Ctrl+Q` / `Ctrl+R` / `Ctrl+S`) are free
   ([§ 1](#1-keys-that-are-completely-free)).
   **A `Ctrl`+letter that is not assigned does not fall through to the bare-letter command and does
   nothing.**
-- **An assignment specific to `Ctrl` works normally** (#1574). Interception is divided into lanes by
+- **A binding specific to `Ctrl` works normally** (#1574). Interception is divided into lanes by
   the modifier being pressed, and for the `Ctrl` tier
   [`intercept_ctrl_in_view()`](../../../../src/presentation/keyboard/binding.rs) derives it from the
   binding table. It looks up only when `Ctrl` is pressed, so even if you assign `"Ctrl+F7"`, **the
   bare `F7` still passes through to the control default as before** (the `Shift` tier took the same
   form in #1494).
-  - **Only an assignment specific to `Ctrl+Shift` drags in the bare `Ctrl` tier.** This lane does not
+  - **Only a binding specific to `Ctrl+Shift` drags in the bare `Ctrl` tier.** This lane does not
     look at `Shift` per vkey, so writing `"Ctrl+Shift+F7"` also makes `Ctrl+F7` a target of
     interception and, unbound, it is swallowed (the same hole the `Shift` tier had before #1494). The
     `Ctrl+Shift` bindings of the default table (`Ctrl+Shift+Home` / `Ctrl+Shift+End`, #1390) also
     have bindings on the `Ctrl`-only side of the same keys, so no collateral damage occurs, and this
-    hole appears **only when you write a `Ctrl+Shift`-specific assignment for a key whose `Ctrl`-only
+    hole appears **only when you write a `Ctrl+Shift`-specific binding for a key whose `Ctrl`-only
     side is unbound**.
   - **`Ctrl`+arrows, `Ctrl+PageUp` and so on work not in this lane but in the exact-match lane**
     (#1575). The reason is that the keys in the pass-through set are decided by the per-control
-    handler before this lane; the fact that the assignment takes effect does not change
+    handler before this lane; the fact that the binding takes effect does not change
     (`Ctrl+PageUp` / `Ctrl+PageDown` are filled by tab switching by default, and `Ctrl+←` /
     `Ctrl+→` by drive cycling).
-  - Before #1574 there was no `Ctrl` lane, and an assignment specific to `Ctrl` did not arrive at all
+  - Before #1574 there was no `Ctrl` lane, and a binding specific to `Ctrl` did not arrive at all
     unless that key had a separate non-`Ctrl` binding (only the 4 tab-operation keys worked, because
     `GlobalKeyHandler` picks them up separately). It is not a reserved key either, so no warning
     appeared.
@@ -838,7 +838,7 @@ stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
   This is the reason the numbered tab selection `Ctrl+1` to `Ctrl+9` used by other file managers
   (#1428) is not the default: handing out only the free `4` to `9` would shift the numbers and the
   digits. Writing `"Ctrl+4" = "select-tab-4"` in `[keybindings]` lets the exact match take priority,
-  so the assignment itself is possible. What is lost when writing to `Ctrl+1` to `Ctrl+3` is **only
+  so the binding itself is possible. What is lost when writing to `Ctrl+1` to `Ctrl+3` is **only
   the fallback route of that chord**: the override is per chord, so **the display mode switching with
   the bare `1` / `2` / `3` can be pressed as before**.
 - **The `Alt` tier is derived from the table, so it works normally** (the interception with `Alt` is
@@ -847,8 +847,8 @@ stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
   (system menu) are reserved.
   - **Only the keys in the pass-through set (arrows / `PageUp` / `PageDown` / `F10`) are also
     decided by the exact-match lane in the `Alt` tier** (#1575). `intercept_alt_in_view()` looks at
-    neither `Shift` nor scope per vkey, so passing them there would make an assignment of
-    `"Alt+PageUp"` drag in even `Shift+Alt+PageUp`, and a list-only assignment would swallow the
+    neither `Shift` nor scope per vkey, so passing them there would make a binding of
+    `"Alt+PageUp"` drag in even `Shift+Alt+PageUp`, and a list-only binding would swallow the
     tree's `Alt+←`. The default history navigation (`Alt+←` / `Alt+→`, shared by all focuses) can be
     looked up by exact match, so it is unchanged.
 

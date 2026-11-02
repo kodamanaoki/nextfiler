@@ -50,7 +50,7 @@ src/presentation/keyboard/
 | `binding.rs` | **The single source of key bindings.** The default table `BINDINGS`, the command name lookup `command_for_name`, the chord lookup `command_for` / the interception decisions `intercept_in_view`, `intercept_shift_in_view`, `intercept_ctrl_in_view` and `intercept_alt_in_view`, and the resolution of the effective table `init_from_config` / `table()`. The `scope` / `category` of each command is held by `command_registry` (#1530). |
 | `binding/parse.rs` | Mutual conversion between chord strings and `Chord`, and the reserved key decision `is_reserved`. |
 | `binding/merge.rs` | Lays `[keybindings]` of `config.toml` over the default table to build the effective binding table (`build_effective`). Validation and warnings. |
-| `key_mapping.rs` | The decisions of "keys that pass through to the control default" (`is_navigation_key` / `is_tree_navigation_key`; if there is an exact-match assignment, `intercept_pass_through_key` redirects it to interception, #1575) and "whether to intercept that key as a command" (`should_handle_in_list_view`, derived from the binding table; it looks up three lanes: no modifier, `Shift` and `Ctrl`). |
+| `key_mapping.rs` | The decisions of "keys that pass through to the control default" (`is_navigation_key` / `is_tree_navigation_key`; if there is an exact-match binding, `intercept_pass_through_key` redirects it to interception, #1575) and "whether to intercept that key as a command" (`should_handle_in_list_view`, derived from the binding table; it looks up three lanes: no modifier, `Shift` and `Ctrl`). |
 | `cheat_sheet.rs` | A content model that does not touch Win32, which assembles the "category → rows" of the shortcut list dialog opened with `F1` (`IDM_HELP_SHORTCUTS`) (#906). |
 | `global_hotkey.rs` | The interpretation and validation of the chord of the bring-to-front global hotkey (`RegisterHotKey`, #1441), and conversion to Win32's two representations. The set it accepts is the same parser and reserved predicate as `[keybindings]` with the condition "contains `Ctrl` or `Alt`" added. |
 | `binding/keymap_draft.rs` | The editing state (`KeymapDraft`) of the key binding editing panel (#1409). It duplicates the binding table currently in effect and applies assign, delete and reset to default, and decides conflict detection and replacement. What is saved is only the difference from the default table. |
@@ -147,14 +147,14 @@ Every lane is derived from the binding table, so editing `BINDINGS` is followed 
 | With `Alt` | `binding::intercept_alt_in_view` | `KeyEventFilter` (the `KF_ALTDOWN` side of `WM_SYSKEYDOWN`) |
 | Keys in the pass-through set (**regardless of the modifier stage**) | `binding::intercept_exact_in_view` | The per-control handlers (before pass-through) and `KeyEventFilter` (all of `WM_SYSKEYDOWN`) |
 
-Assignments originating from the `[keybindings.list]` / `[keybindings.tree]` sections (`Binding::strict_scope`) are, in the lane decision,
+Bindings originating from the `[keybindings.list]` / `[keybindings.tree]` sections (`Binding::strict_scope`) are, in the lane decision,
 made to hit by `Binding::lane_applies` **only in the view of the context they were written for**. The default table and the flat
 `[keybindings]` intercept in both views as before (this asymmetry is intentional, so as not to change the default behavior).
 For the first stroke of a two-stroke sequence, the lane is decided by the chord of the first stroke.
 
-The reason for splitting the lanes is **so that a modifier-only assignment does not steal a lone keypress**. If a `Ctrl` binding were mixed into the
+The reason for splitting the lanes is **so that a modifier-only binding does not steal a lone keypress**. If a `Ctrl` binding were mixed into the
 no-modifier lane, the mere existence of `Ctrl+PageUp` (tab switching) would make a plain `PageUp`
-lose the control's default page movement. Conversely, without lanes, that modifier-only assignment would not reach the key
+lose the control's default page movement. Conversely, without lanes, that modifier-only binding would not reach the key
 unless the key had another binding (a hole closed in #1574. `Alt` worked from the start because it had a dedicated lane,
 which made it asymmetric). The `Shift` lane was split in #1494 for the same reason — so that the default
 `Shift+F4` (open terminal here) does not swallow a plain `F4`, and `F4` had just been
@@ -177,8 +177,8 @@ it takes over **only when there is one entry explicitly written for the modifier
 (`Tab` / `Enter` / `Backspace`) do not get mixed in because `merge` does not put reserved keys into the table.
 
 **This lane does not split by modifier stage.** For keys in the pass-through set, the `Alt`-combined case is also
-decided here rather than by the above four. If it were handed to the `Alt` lane, the promise would break only at the `Alt` stage: an assignment of `"Alt+PageUp"` would
-also catch `Shift+Alt+PageUp`, and an assignment specific to the list would swallow the same key on the tree side. The default
+decided here rather than by the above four. If it were handed to the `Alt` lane, the promise would break only at the `Alt` stage: a binding of `"Alt+PageUp"` would
+also catch `Shift+Alt+PageUp`, and a binding specific to the list would swallow the same key on the tree side. The default
 history navigation (`Alt+←` / `Alt+→` are `Scope::Any`) can be looked up by exact match so it is unharmed, but a keystroke by way of fallback such as `Shift+Alt+←`
 stops working. **What `intercept_alt_in_view` actually looks up now is
 only the non-pass-through keys to which the user assigned an `Alt` combination.**
@@ -264,7 +264,7 @@ pub const KEY_H: u16 = 0x48;
 
 ### Step 3: Register it in the binding table
 
-Add one default assignment line to `BINDINGS` in
+Add one default binding line to `BINDINGS` in
 [src/presentation/keyboard/binding.rs](../../../src/presentation/keyboard/binding.rs).
 
 ```rust
@@ -284,7 +284,7 @@ For a keyboard-only command that is not shown in menus or the palette, register 
 
 > **The key notation of command bar tooltips and the "…" overflow menu is derived automatically from the effective binding table
 > (#2372, `command_registry::shortcut_label`).** Even if you move a key, there is no need to maintain the notation,
-> and it follows reassignment in `[keybindings]` too (a leftover like when `V` was given up in #855 does not
+> and it follows changes to the bindings in `[keybindings]` too (a leftover like when `V` was given up in #855 does not
 > occur). Only keys that take effect without going through the binding table (`Backspace` of `IDM_NAV_UP`) are
 > listed with a reason in `KEYS_OUTSIDE_TABLE` of `command_registry`.
 
@@ -308,9 +308,9 @@ The individual registrations in `is_command_key` / `should_handle_in_list_view` 
 > Conversely, keys for which you want to keep the control default (`↑`/`↓`/`PageUp`/`PageDown`, etc.) are listed here.
 >
 > **However, it is not "never becomes a command" (#1575).** Before pass-through there is an exact-match lane
-> (`intercept_exact_in_view`), which stops passing through **only when the user writes an assignment that matches the modifier being pressed and the scope exactly**.
+> (`intercept_exact_in_view`), which stops passing through **only when the user writes a binding that matches the modifier being pressed and the scope exactly**.
 > `is_(tree_)navigation_key` is, precisely, the set of
-> "**keys that yield unless there is an exact-match assignment**". The reason the default table must not list them here is that
+> "**keys that yield unless there is an exact-match binding**". The reason the default table must not list them here is that
 > they take effect only by exact match, which creates the asymmetry that the default remains only at the other modifier stages.
 
 ### Step 4: Wire up the implementation in `CommandHandler`
@@ -349,7 +349,7 @@ and `in_palette` decides only whether to list it in the palette.
 
 ## Customization via the settings file (#41)
 
-The user can override the default assignments with `[keybindings]` in `config.toml`.
+The user can override the default bindings with `[keybindings]` in `config.toml`.
 
 ```toml
 [keybindings]
@@ -368,7 +368,7 @@ The user can override the default assignments with `[keybindings]` in `config.to
 - For the format of chord strings, see [`config.toml.example`](../../../config.toml.example) and
   [keyboard.md](../specs/operations/keyboard.md#customizing-key-bindings-41) (#41), and for the list of command names that can be written as values, see [commands.md](../specs/operations/commands.md)
   (since #1530, **every command** is a target).
-- An invalid command name, an unparsable chord, or an assignment to a reserved key is skipped with a `log::warn!`,
+- An invalid command name, an unparsable chord, or a binding to a reserved key is skipped with a `log::warn!`,
   and falls back to the default (startup is not prevented).
 - There is no hot reload by file watching, and what was rewritten by hand is reflected by OK in the settings dialog or by restarting.
 - **GUI editor (#1409)**: "Customize › Key bindings" in the settings dialog (`panel_keybindings.rs`, with adding done in
@@ -420,7 +420,7 @@ command, and the return values of `command_for` could not be compared with each 
 
 ### Design notes
 
-- **Reserved keys**: an assignment has no effect, so `parse::is_reserved` warns. Four systems:
+- **Reserved keys**: a binding has no effect, so `parse::is_reserved` warns. Four systems:
   (A) `/`, `:`, `S` (alone) and the incremental search start keys consumed by the special stage
   (an exact match of the modifier + letter for the forward / backward directions of `[incremental_search]`; the defaults are `Shift`+letter and
   `Ctrl+Shift`+letter, #1380 / #2585), and `Enter`/`Esc`/`Tab`/`Backspace`;

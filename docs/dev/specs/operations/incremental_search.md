@@ -220,7 +220,7 @@ backward = "Ctrl+Shift"  # backward (default)
 ```
 
 - **Values**: the 7 non-empty combinations of `Ctrl` / `Alt` / `Shift` (written the same way as the
-  modifiers of `[keybindings]`; case and order are free), or `"none"` / `""` for no assignment. Unset
+  modifiers of `[keybindings]`; case and order are free), or `"none"` / `""` to disable it. Unset
   means the default. A value that cannot be interpreted is returned to the default with a warning log. It is
   re-read at startup and at OK in the settings dialog (#1409. The file is not watched, so when rewritten
   by hand it takes effect at OK in the settings dialog or on restart).
@@ -229,7 +229,7 @@ backward = "Ctrl+Shift"  # backward (default)
 - **The decision is an exact match of the modifiers.** `Shift` and `Ctrl+Shift`, `Ctrl` and `Ctrl+Shift`,
   and `Ctrl` and `Ctrl+Alt` are different combinations.
 - **Reservation**: the chosen combination + `A` to `Z`, 26 keys each, is reserved as a whole (the principle
-  of #1379. Part of it is not given up). The 26 keys of a direction set to no assignment are released from
+  of #1379. Part of it is not given up). The 26 keys of a direction set to `"none"` are released from
   the reservation and can be assigned in `[keybindings]`. Default commands are not redistributed into the
   freed letter band.
   `Ctrl+Alt` + letter (AltGr) is always reserved regardless of the settings. `Ctrl+Alt` can also be chosen

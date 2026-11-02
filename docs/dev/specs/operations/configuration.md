@@ -38,7 +38,7 @@ application. It is serialized to and deserialized from TOML directly.
 | `pinned_folders` | `Option<Vec<String>>` | The list of pins in the left pane's Pinned section (canonical URL strings of `VirtualPath`). Managed separately and independently of the bookmarks. See [1.2](#12-sub-structs) |
 | `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | The per-folder view settings. The key is `VirtualPath::to_canonical_url()`. See [1.2](#12-sub-structs) |
 | `view_defaults` | `Option<ViewProperties>` | The global default of the view settings (the fallback one level above `folder_views`). See [1.2](#12-sub-structs) |
-| `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | The customization of the key bindings. It overrides the default assignments with a map of `"chord" = "command name"` (`KeybindingEntry::Command`, redefined in every context; a space-separated `"X K"` is a two-stroke sequence) and the sub-tables `[keybindings.list]` / `[keybindings.tree]` (`KeybindingEntry::Section`, which replace only that scope; `#[serde(untagged)]`) (#1351). See the [keyboard operation specification](keyboard.md) |
+| `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | The customization of the key bindings. It overrides the default bindings with a map of `"chord" = "command name"` (`KeybindingEntry::Command`, redefined in every context; a space-separated `"X K"` is a two-stroke sequence) and the sub-tables `[keybindings.list]` / `[keybindings.tree]` (`KeybindingEntry::Section`, which replace only that scope; `#[serde(untagged)]`) (#1351). See the [keyboard operation specification](keyboard.md) |
 | `keyboard_layout` | `Option<String>` | The layout that selects the layout differences of the default key bindings (`"jis"` / `"us"`; an unknown value is JIS). With `None` it is determined and saved on the first launch, and from then on the saved value is followed (#1529). See [keyboard.md § Customizing key bindings](keyboard.md#customizing-key-bindings-41) |
 | `incremental_search` | `Option<IncrementalSearchConfig>` | The modifier keys that start incremental search (`forward` / `backward` in `[incremental_search]`; a combination of `Ctrl` / `Alt` / `Shift`, or `"none"`. When unset they are `Shift` / `Ctrl+Shift`; #2585 moved the forward default from `Ctrl`). The reserved band follows it (#1380). See [incremental_search.md § Configuring the start modifier keys](incremental_search.md#setting-the-start-modifier-keys-1380). The `match_mode` of the same section selects the match method (`"prefix"` prefix match, the default / `"substring"` substring match) (#1469, [§ Configuring the match method](incremental_search.md#setting-the-match-mode-1469)) |
 | `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-initial-determination-of-zip_filename_encoding) |
@@ -68,7 +68,7 @@ application. It is serialized to and deserialized from TOML directly.
 | `filter` | `Option<FilterConfig>` | The common settings of the quick filter (whether "Up" first clears it) and the always-hidden patterns shared by all folders. See [1.13](#113-quick-filter-and-always-hidden-filter) |
 | `columns` | `Option<ColumnsConfig>` | The common settings of the columns of the details view (always auto-fit, and automatic hiding of columns). See [1.26](#126-columns-of-the-details-view-columns) |
 | `navigation` | `Option<NavigationConfig>` | The default behavior of navigation by mouse and cursor ("Up" on a double-click in the blank area). See [1.17](#117-default-navigation-behavior-navigation) |
-| `mouse_gestures` | `Option<MouseGestureConfig>` | The mouse gestures by right-drag in the list and the tree (enabled / disabled, the default behavior over a row, and the assignment of direction sequences to commands). See [1.34](#134-mouse-gestures-mouse_gestures) |
+| `mouse_gestures` | `Option<MouseGestureConfig>` | The mouse gestures by right-drag in the list and the tree (enabled / disabled, the default behavior over a row, and the binding of direction sequences to commands). See [1.34](#134-mouse-gestures-mouse_gestures) |
 | `command_bar` | `Option<CommandBarConfig>` | The commands listed in the command bar (the ones placed directly on the band and the ones stored under "..."). See [1.38](#138-command-bar-command_bar) |
 | `preview` | `Option<PreviewConfig>` | Whether, when file stepping in the preview reaches the end of a folder, browsing continues into the adjacent folder (opt-in), the slideshow interval, and the exclude patterns for auto-loading. See [1.30](#130-preview-preview) |
 | `file_operations` | `Option<FileOperationsConfig>` | The behavior of copy / move (permissions, folder modification times, unattended mode). See [1.18](#118-copy--move-behavior-file_operations) |
@@ -1504,7 +1504,7 @@ used).
 | `wrap_cursor` | `Option<bool>` | Whether pressing `↑` / `↓` at an edge of the list wraps around to the opposite edge (#1482). Unset is **disabled** (stops at the edge) |
 | `side_arrow_go_up` | `Option<bool>` | In a details view that is not grouped, whether **`←` in the left pane / `→` in the right pane** is used to move to the parent folder (#1482). Unset is **disabled** |
 | `root_backspace_drives` | `Option<bool>` | Whether pressing `Backspace` in the list at a place with no parent (a root) moves to `drives://` (the drive list) (#1482). Unset is **disabled** (it only re-reads that place) |
-| `double_click` | `Option<BTreeMap<String, String>>` | The effective table of held modifier keys (a combination of Ctrl/Shift/Alt) -> command name for a double-click **on a row** of the list (#1737). Unset, and a combination with no assignment, are **disabled** (it opens with `ILVN_ITEM_ACTIVATED` as before) |
+| `double_click` | `Option<BTreeMap<String, String>>` | The effective table of held modifier keys (a combination of Ctrl/Shift/Alt) -> command name for a double-click **on a row** of the list (#1737). Unset, and a combination with no binding, are **disabled** (it opens with `ILVN_ITEM_ACTIVATED` as before) |
 | `remember_drive_dirs` | `Option<bool>` | Whether to **use** the last visited directory per drive (#1350, `[history] drive_last_dirs`). Unset is **enabled** |
 | `remember_cursor_positions` | `Option<bool>` | Whether to **use** the memory of the cursor position per folder (#1405, `[history] cursor_positions`). Unset is **enabled**. It is not in the settings dialog (the "Tabs" panel has no room for a row) |
 
@@ -1549,15 +1549,15 @@ remember_cursor_positions = true
 - **`double_click` (#1737) takes effect only on a row, and not on the blank area, the column header
   band or the folder tree.** A double-click with no modifier key held does not consult the table and
   sends `ILVN_ITEM_ACTIVATED` as before. Even with a modifier key held, if the table has no
-  assignment it falls back to activation in the same way. The table is consulted only on an exact
-  match (all three of Ctrl/Shift/Alt matching), so an assignment for `"Ctrl"` does not work for
+  binding it falls back to activation in the same way. The table is consulted only on an exact
+  match (all three of Ctrl/Shift/Alt matching), so a binding for `"Ctrl"` does not work for
   `Ctrl+Shift`. The target of the command **always includes the double-clicked row** — if that row
   was checked before the click it is the checked set, and if it was outside the checks the checks are
   cleared and it is that one row (making it "if there are checks, the checks are the target" as in
   key operations would make a different item from the pointed row be operated on, between commands
   that take their target from focus and those, such as Properties and Delete, that take it from the
   checks). Because the `WM_LBUTTONDOWN` of the first click rewrites even **the checks** (Ctrl toggles
-  the selection and Shift selects a range; #600), for a modifier combination that has an assignment
+  the selection and Shift selects a range; #600), for a modifier combination that has a binding
   the selection state is saved just before the first click (`pre_modifier_click`), and at the second
   click it is restored and then that row alone is highlighted
   (`ItemListController::on_modifier_dblclick_command`). When the same modifier combination is
@@ -1597,8 +1597,8 @@ keystroke). All take effect right after OK in the settings dialog, with no resta
   technology in listview.md](../ui/listview.md)). With a modifier key (`Shift` / `Ctrl`) it is out of
   scope, and it also does nothing during incremental search. What is called is the same
   `navigate_go_up` as `Backspace`, so the two steps of `filter` also take effect. When `Left` /
-  `Right` is assigned in `[keybindings]`, **the user's assignment takes priority** (an exact-match
-  assignment is intercepted before it reaches the list). The view only sends the fact of the press
+  `Right` is assigned in `[keybindings]`, **the user's binding takes priority** (an exact-match
+  binding is intercepted before it reaches the list). The view only sends the fact of the press
   with `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW`, and the judgment of the pane's left/right and of the
   setting is done by `listview_notify_handler` (`side_arrow_goes_up`). Key bindings cannot express a
   conditional split such as "a different key goes to the parent in the left and right panes", so it
@@ -3214,14 +3214,14 @@ Implementation: `src/domain/config.rs` (`SavedFilterConfig`) · `src/domain/name
 Assigns commands to the sequence of directions made by moving up, down, left or right while
 holding the right button on the margin of the list / tree (`ItemListView`) (by default; with
 `on_items = "gesture"`, also over a row) (#1436). A config file that lacks the whole section is
-treated as the default (enabled, the default L/R/U assignments, right-drag takes priority over a
+treated as the default (enabled, the default L/R/U bindings, right-drag takes priority over a
 row).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `enabled` | `Option<bool>` | Whether to enable mouse gestures. Unset is **enabled** |
 | `on_items` | `Option<String>` | The default behavior when the right button is pressed over a row. `"drag"` (default; right-drag D&D as before) / `"gesture"` (a press over a row is also a gesture; in that case right-drag D&D from a row is not possible). Unset or an unknown value is `"drag"` |
-| `bindings` | `Option<BTreeMap<String, String>>` | A map from gesture notation (`"L"` / `"UD"` etc., a sequence of `U`/`D`/`L`/`R`) to command name. Laid over the default assignments |
+| `bindings` | `Option<BTreeMap<String, String>>` | A map from gesture notation (`"L"` / `"UD"` etc., a sequence of `U`/`D`/`L`/`R`) to command name. Laid over the default bindings |
 
 ```toml
 [mouse_gestures]
@@ -3235,7 +3235,7 @@ on_items = "drag"
 "LR" = "refresh"
 ```
 
-- **The default assignments are one stroke each: `L` = back (`go-back`), `R` = forward
+- **The default bindings are one stroke each: `L` = back (`go-back`), `R` = forward
   (`go-forward`), `U` = up (`go-up`).** `bindings` is **laid over** the defaults — writing the same
   gesture notation overrides, and making the value an empty string removes that default. Gestures
   that are not written stay at the default.
@@ -3252,24 +3252,24 @@ on_items = "drag"
 - **The decision distance is 24px at 96DPI** (`domain::mouse_gesture::DEFAULT_STROKE_PX_96DPI`,
   scaled in proportion to DPI), and the direction of the larger axis is taken as one stroke.
   **Releasing without a single stroke being established is a normal right-click** (the context menu
-  at the press point), and **with one or more strokes but no assignment, nothing happens** (no menu
+  at the press point), and **with one or more strokes but no binding, nothing happens** (no menu
   either).
 - **If the press position is on a row that is a drag candidate (a row other than the checkbox, the
   expand glyph and `..`), by default (`on_items = "drag"`) right-drag (D&D) takes priority and a
   gesture does not start.** With `on_items = "gesture"`, a press over a row also goes to the
   gesture, and in exchange right-drag D&D from a row is no longer possible (right-drag from the
   margin never existed under either setting).
-- **If not a single assignment remains (including when all the defaults are removed with empty
+- **If not a single binding remains (including when all the defaults are removed with empty
   strings), a gesture does not start even with `enabled = true`**, and the right button returns
   to the conventional route (right-drag over a row, the default-handling menu on the margin).
 - **A list-only (`Scope::List`) command is not looked up in the tree, and a tree-only
   (`Scope::Tree`) command is not looked up in the list** (aligned with `[keybindings]`, where "a
   list-only operation does nothing in the tree"). In that case nothing happens, the same as having no
-  assignment, and the trail chip shows "(Not assigned)". User-defined commands work in both.
+  binding, and the trail chip shows "(Not assigned)". User-defined commands work in both.
 - A second press made quickly (`WM_RBUTTONDBLCLK` under `CS_DBLCLKS`) is treated the same as a
   press.
 - **There is no key to cancel midway (Esc, etc.).** If you have moved in a direction that has an
-  assignment, move further in a direction with no assignment and then release, and nothing
+  binding, move further in a direction with no binding and then release, and nothing
   happens.
 - While tracking, the same window as the info chip (the trail chip) shows the confirmed direction
   sequence (arrows) and the name of the assigned command ("(Not assigned)" if none).
