@@ -5,7 +5,8 @@ parallelization of the copy queue). The two look like independent features, but 
 found that **the premise of one is the other**, so they are put into one document (details in the
 section "Conclusion of #1475").
 
-For the current implementation itself, see [file_operation_jobs.md](file_operation_jobs.md). This
+For the current implementation itself, see [file_operation_jobs.md](file_operation_jobs.md). The
+specification as the user sees it today is in [Job Management](../specs/operations/jobs.md), and this
 document is **a record of examination and decisions**, and #2018 to #2022 and #1475 are implemented
 (each section carries "done" or "resolved"). Passages that say "at filing" or "at the time" are
 measurements from that point and do not describe today's code. When something is added from here on,

@@ -874,7 +874,8 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // unfinished jobs in su
   `pending_op_labels` noted at submission, so a row is built by matching those two
   (`presentation/components/job_list.rs`). Canceling from the list falls into the same
   `AppMessage::FileOpCancel` as the cancel button of the progress dialog, and the merge point remains
-  the single `handle_file_op_cancel`.
+  the single `handle_file_op_cancel`. The specification of the screen is
+  [Job Management §3](../specs/operations/jobs.md#3-job-list).
   - Whether the flag reaches **the inside of an item** is decided by the FS-side wiring. Duplicate
     (`DuplicateJob` → `WritableFileSystem::duplicate_item`) had no flag argument until #2066 and could
     stop only between items—since the user usually selects one item, a form in which "cancel the job"
@@ -892,7 +893,8 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // unfinished jobs in su
   `UIState::job_history` (#2020, `presentation/components/job_history.rs`; the latest 100 entries,
   within the session only), and the "Completed jobs" section in the lower part of the job list shows them
   newest first. The record of the decision is in "History of completed jobs" of
-  [`job_queue_visibility.md`](job_queue_visibility.md).
+  [`job_queue_visibility.md`](job_queue_visibility.md), and the specification of the screen is
+  [Job Management §4](../specs/operations/jobs.md#4-completed-jobs).
 
 ### The ledger of completion actions (#1460)
 
@@ -921,14 +923,14 @@ copying. So each window writes its own "processing" state
   `AppMessage::FinishActionNotice`.
 - There is only one reservation in the ledger and it is not written to the config; execution or
   cancellation returns it to "do nothing".
-- UI specification: [progress.md §12](../specs/ui/dialogs/progress.md)
+- UI specification: [Job Management §6](../specs/operations/jobs.md#6-finish-action)
 - On the **per-window** "processing → settled" transition of the same ledger, it also posts the
   `AppMessage::RequestAttention` of the attention call (#2669, flashing the taskbar and restoring from
   minimized). This one does not wait for all windows, and rechecks at the delivery destination "whether
   that window is still settled". When a job waits for input (the overwrite confirmation and the archive
   password of `Win32JobUiDelegate`), the same message is posted from the worker thread. The decision is
   in `presentation/windows/attention.rs`, and the UI specification is
-  [progress.md §13](../specs/ui/dialogs/progress.md)
+  [Job Management §5](../specs/operations/jobs.md#5-attention-request)
 
 ## Out of scope for the follow-up child Issues
 

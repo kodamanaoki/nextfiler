@@ -342,7 +342,7 @@ remains (the same meaning as Explorer's progress window. Formerly the default `o
 the transfer ran to completion unseen).
 
 There is one merge point of cancellation (`handle_file_op_cancel`), and "Cancel Job" of the job list (#2019) is also posted
-to the same place.
+to the same place ([Job Management §3.4](../../operations/jobs.md#34-canceling-from-the-list)).
 
 ---
 
@@ -431,7 +431,7 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 | [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | The definition and carrying of `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` |
 | [src/domain/finish_action.rs](../../../../../src/domain/finish_action.rs) | `FinishAction` (do nothing / sleep / hibernate / shut down) and `FinishAction::ALL` |
 | [src/presentation/windows/finish_action.rs](../../../../../src/presentation/windows/finish_action.rs) | Reservation of the finish action, the ledger of "processing" across all windows, syncing the combo, `tick_decision` (#1460) |
-| [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | The judgment `decide` and application of the attention request (taskbar flash, restoring from minimized) (#2669, §13) |
+| [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | The judgment `decide` and application of the attention request (taskbar flash, restoring from minimized) (#2669, [Job Management §5](../../operations/jobs.md#5-attention-request)) |
 | [src/presentation/dialogs/finish_action_countdown_dialog.rs](../../../../../src/presentation/dialogs/finish_action_countdown_dialog.rs) | The countdown window (`NextFilerFinishActionWindow`) |
 | [src/infrastructure/power.rs](../../../../../src/infrastructure/power.rs) | Availability of power operations (`is_available`) and execution (`execute`) |
 
@@ -442,99 +442,11 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 A "When done" combo is placed in the progress dialog (both for a single file and for multiple files) as an **independent row outside the button band** above the cancel button (§2-1), and
 a power operation to be performed after all jobs have finished can be reserved.
 
-### Items and reservation
-
-- The items are **Do nothing / Sleep / Hibernate / Shut down**. Operations that cannot be used on this machine are not put in the items
-  (the items of a combo cannot be disabled individually, and if put in they could be chosen and fail in 0 seconds). Availability is decided by
-  `power::is_available` (`GetPwrCapabilities`): sleep needs S1 to S3 or Modern Standby (AoAc), and
-  hibernate needs S4 and a hibernation file. The position of an item does not match its position in `FinishAction::ALL`, so
-  the item data holds the position in `ALL` and it is read and written through that.
-- The reservation is **one per process**. Whichever dialog changes it, `finish_action::set_reservation` reflects it to
-  all registered combos with `CB_SETCURSEL`. It is not saved in the config.
-- After execution or cancellation it returns to "Do nothing" (one-shot).
-
-### Judging "all jobs finished"
-
-- The judgment covers the whole process (all windows). Each window writes `processing_tasks_count > 0 || command_sequence.is_some()` to
-  the ledger (a thread-local in `finish_action.rs`), and the moment all windows become empty is "finished".
-- The points that write are the submission merge point `record_job_submission`, the completion merge point `handle_file_op_complete`,
-  the start and end of a built-in command sequence (#1536), and the window's `WM_DESTROY` (`forget_window`).
-  **A window that was destroyed while still processing is not counted as "settled"**—closing a window does not make `JobManager` stop a running job, and
-  the completion does not reach the destroyed window, so it cannot be counted. Such a window keeps being counted as an orphan, and in that process the reservation is not made to fire (the safe side).
-  When an orphan appears, if there is a reservation it is removed (the display of all combos also returns to "Do nothing"), and the remaining windows are told by a toast
-  (`finish-action-orphaned`). Afterwards, even if a reservation is chosen in the combo it is returned to "Do nothing" and the user is told that it cannot be reserved
-  (`finish-action-unavailable`).
-  Jobs of the `Dedicated` route (such as fetching a listing) are not counted.
-- At the moment all windows settle, if there is a reservation, `AppMessage::CheckFinishAction` is **posted**, and
-  after rechecking at the destination, the countdown window is opened. The settling point is in the middle of completion handling or of the judgment of a sequence, and
-  this is so as not to fix the judgment before the rest of it (the next submission).
-
-### Countdown
-
-- A modeless, topmost window (`NextFilerFinishActionWindow`), 60 seconds (`COUNTDOWN_SECONDS`).
-- Every second, `tick_decision`:
-  - The reservation was removed / a job ran again → close the window and return to waiting (the reservation is kept). "Ran" is looked at not only by state but also by
-    the generation of the ledger (the number of times a window entered processing)—a short job that starts and ends within the 1 second (a rename, etc.) looks
-    settled at the time of the review. If another review arrives while it is open, it counts again from
-    60 seconds with the operation of the reservation at that time (even if the reservation was changed while it was open, it is replaced with the new operation)
-  - Some main window is disabled by a modal → stop the seconds (while there is a screen waiting for the user's decision, such as an error, a transfer report or a
-    sync preview owned by the main window, it does not execute. A modal owned by something other than the main window does not
-    disable the main window, so it is not caught by this judgment)
-  - 0 seconds → execute
-- [Run now] executes without waiting, and [Cancel] (the default button. Enter and × also cancel) cancels together with the reservation.
-  [Run now] also goes through the same conditions as the review every second. If a job ran again or the reservation changed, it closes without executing and
-  returns to waiting, and if there is a modal waiting for a decision it does nothing (if it were pressed without waiting for the review, the power could be cut during the write of
-  a copy started in another window).
-  Esc (`IDCANCEL`) works only during the main window's ordinary message loop (it does not go through
-  `pretranslate` inside a modal loop. During that time the countdown itself is stopped).
-- The countdown window is owned by the main window, so closing the main window destroys it together. A destruction other than closing it by itself (cancel, execute,
-  abort) is treated as a cancellation, the reservation is removed, and the remaining windows are told by a toast
-  (`finish-action-cancelled-window-closed`). Minimizing the main window hides it together (`WS_EX_TOPMOST` only
-  changes the Z order), but the countdown goes on during that time too.
-
-### Execution
-
-- Sleep and hibernate use `SetSuspendState`. Shut down enables `SeShutdownPrivilege` and calls
-  `ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)`. The settings are saved by the existing `WM_ENDSESSION` (#2194).
-- Failures and the cancellation of the reservation are shown as a toast with `AppMessage::FinishActionNotice`.
-- A debug build **runs empty by default**. Unless the environment variable `NEXTFILER_FINISH_ACTION_LIVE` is set, it writes
-  `finish action: would execute <X>` to the log instead of executing (a release build does not read it and always executes). On the development machine several
-  sessions verify debug builds at the same time, so the default is put on the safe side so that a forgotten flag does not take down the whole development machine.
+The reservation, the judgment of "all jobs ended", the countdown and the execution are specified in
+[Job Management §6](../../operations/jobs.md#6-finish-action). This dialog only hosts the combo.
 
 ## 13. Attention request (#2669)
 
-When a job ends, or when a job pauses to wait for the user's response, the user's attention is drawn to the window.
-Unlike the power operation (§12), this is a **permanent setting** (`attention_flash_taskbar` /
-`attention_restore_minimized` of `[file_operations]`, both off by default), switched from "Jobs › Attention" of the settings dialog.
-The judgment and application are in `presentation/windows/attention.rs`.
-
-### Triggers
-
-- **The window settled**: with the same ledger as §12, the moment **that window's** `processing_tasks_count > 0 || command_sequence.is_some()` changed
-  from true to false. It does not wait for all windows (even if another window is processing, the completion of this window is announced). It is not per job,
-  so between the steps of a built-in command sequence (#1536) or in the middle of parallel jobs it does not sound, and it sounds once when the last job of the sequence or the last job of the window ends.
-- **Waiting for input**: the overwrite confirmation and the archive password. The only routes by which a job asks are `ask_overwrite` /
-  `ask_archive_password` of `Win32JobUiDelegate`, so it is requested right before the dialog is shown there
-  (inside the gate of job-originated modals—while waiting at the gate, it has not yet asked).
-- Confirmations that the UI shows before submission (such as the confirmation of a delete) are out of scope (the user is operating at that time).
-
-Both **post** `AppMessage::RequestAttention` and apply it on the UI thread. For a post from the settled transition,
-whether "that window is still settled" is checked again at the destination—if a job is submitted right after the completion handling
-(a move to a new folder, the next step of a sequence), it does not sound, and sounds at the completion of that job.
-
-### Behavior
-
-- Minimized and `attention_restore_minimized` is on → `ShowWindow(SW_SHOWNOACTIVATE)`. It restores **without activating**.
-  `SW_RESTORE` activates the window and takes the foreground even if the foreground is another process (measurement), and since all main windows
-  ride on the same UI thread (#798), it takes it even from another main window—keys the user was typing elsewhere (Del, Enter) would
-  hit the selection of the restored window. `SW_SHOWNOACTIVATE` does not move the foreground, and a window that was maximized before being minimized comes back maximized (measurement).
-  However, at the completion of a job, `restore_parent_and_close`, which closes the progress dialog, makes the minimized main window the thread's
-  active window, so the moment it is restored it comes to the foreground (measured by the backtrace of `WM_ACTIVATE`). If the foreground moved, it is
-  returned to the previous foreground window with `SetForegroundWindow` (it passes because this process has just become the foreground. The log
-  `attention: restored window took the foreground; returned=…`).
-- `attention_flash_taskbar` is on, and the foreground window is not this main window (or its owned window) →
-  `FlashWindowEx(FLASHW_TRAY | FLASHW_TIMERNOFG)`. The OS stops it when the window comes to the foreground. Merely restoring from minimized does not
-  bring it to the foreground, so it flashes after restoring too. The condition to flash is `flash_enabled && (foreground != ThisWindow || iconic)`
-  (`attention::decide`), and **a minimized window flashes even if it appears to be the foreground**—because it is not visible to the user.
-- The judgment is written to the log as `attention: reason=… iconic=… foreground=… restore=… flash=…`.
-- A window hidden in the tray by residency (`IsWindowVisible` is false. It has no taskbar button) gets nothing.
+When a job ends, or when a job pauses to wait for the user's response, the main window can flash its
+taskbar button and restore itself from minimized. It is not a part of this dialog; see
+[Job Management §5](../../operations/jobs.md#5-attention-request).
