@@ -185,6 +185,9 @@ each window, so the same number names unrelated jobs in two windows. Each main w
   `set_rows_for(owner, …)`, which finds only the owner's list, and a list also refuses rows whose
   sender is not its owner.
 - Closing a main window destroys only its own list (it is an owned popup of that window).
+- The lists of all windows share one title. A list opens centered on its owner and, as an owned popup,
+  stays above that window and is minimized with it, which is what tells two lists apart; the title
+  does not name the window.
 
 Before #2938 the list was one per process and always read from the window that first opened it: `jobs`
 from a second window showed that window's rows for one refresh only, and Cancel Job pressed in that

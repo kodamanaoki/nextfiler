@@ -314,6 +314,12 @@ pub fn active_for(owner: HWND) -> Option<HWND> {
 
 /// Whether a list may take the rows that `sender` built. Only its own owner's rows are taken —
 /// the `JobId`s of another window would be canceled in the owner by [Cancel Job] (#2938).
+///
+/// **Defense in depth; no current route reaches the refusal.** [`set_rows_for`] finds the list by
+/// the same `owner` it sends, so the comparison is always true today. What actually keeps the rows
+/// apart is that every caller names its own window (pinned by
+/// `every_route_names_its_own_window`); this check makes a future route that bypasses the lookup
+/// drop the rows instead of showing another window's `JobId`s.
 fn accepts_rows_from(owner: HWND, sender: HWND) -> bool {
     owner == sender
 }
@@ -1383,5 +1389,55 @@ mod tests {
         let other = HWND(0x200 as *mut _);
         assert!(accepts_rows_from(owner, owner));
         assert!(!accepts_rows_from(owner, other));
+    }
+
+    /// **Every route names the main window whose state it reads** (#2938). The pairing in
+    /// `OpenLists` only helps if the list is registered under its owner, removed by its own handle,
+    /// and the opening and refreshing routes pass the `hwnd` of the window whose `WindowState` built
+    /// the rows. Before #2938 the refresh took no `hwnd` and pushed into the one list of the process.
+    #[test]
+    fn every_route_names_its_own_window() {
+        let whole = crate::source_of!("job_list_dialog.rs");
+        // Only the production part: the needles below are spelled out in this test too.
+        let dialog = whole
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split returns at least one part")
+            .to_owned();
+        let handler = crate::source_of!("../windows/main_window/app_messages.rs");
+        for (source, needle, what) in [
+            (
+                &dialog,
+                ".insert(self.owner.0 as isize, window.0 as isize)",
+                "a list registers under its owner",
+            ),
+            (
+                &dialog,
+                ".remove_list(window.0 as isize)",
+                "a list removes itself by its own handle",
+            ),
+            (
+                &dialog,
+                "post_app_message(self.owner, AppMessage::FileOpCancel { job_id })",
+                "Cancel Job goes to the owner",
+            ),
+            (
+                &handler,
+                "refresh_job_list(hwnd, state_ptr)",
+                "the refresh is delivered with the receiving window",
+            ),
+            (
+                &handler,
+                "job_list_dialog::set_rows_for(hwnd, rows)",
+                "the refresh pushes into the receiving window's list",
+            ),
+            (
+                &handler,
+                "job_list_dialog::open(hwnd, rows, ui_font)",
+                "the list opens for the window that built the rows",
+            ),
+        ] {
+            assert!(source.contains(needle), "{what}: `{needle}` is gone");
+        }
     }
 }
