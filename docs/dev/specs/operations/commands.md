@@ -89,8 +89,8 @@ An entry of `[[user_commands]]` that has an `alias` is placed in **the same word
 commands**: it is a palette candidate and can be named from `[keybindings]` and the other binding
 tables, and typing it in the address bar launches it (#1538). A conflicting alias loses to the
 built-in command. The rules of aliases, why every named launch is resolved by alias rather than by
-position, and the sequences of built-in commands (`steps`, #1536) are specified in the
-[user command specification](user_commands.md#4-aliases-1344).
+position, and the sequences of built-in commands (`steps`, #1536) are specified in the user command
+specification, [§4](user_commands.md#4-aliases-1344) and [§8](user_commands.md#8-sequences-of-built-in-commands-1536).
 
 ### Command Name List
 

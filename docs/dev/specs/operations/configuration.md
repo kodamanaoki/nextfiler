@@ -599,13 +599,14 @@ How the keys are read:
   ([1.6](#16-viewer-viewer)), which is "one prefix, quoting is the user's responsibility".
 - A registration without a display name, and a registration that does not have exactly one of an
   executable and `steps` (`is_runnable`), are dropped by `AppConfig::user_commands()` (the settings
-  dialog keeps a half-typed registration while editing, so the judgment is gathered in one place).
+  dialog writes the registrations back as they are, a half-typed one included, so the judgment is
+  gathered in one place on the reading side).
 - Deleting everything in the settings dialog saves `user_commands = []` (because deleting the key
   itself would leave the old value).
-- An `alias` whose word form is outside the convention, or one that collides with a built-in
-  command or an earlier registration, is not adopted and falls to `log::warn!` (the settings dialog
-  gives the reason when typing and refuses it). The registration itself stays usable from the
-  launcher.
+- An `alias` whose word form is outside the convention, one that collides with a built-in command
+  or an earlier registration, or one on a registration beyond the 64th runnable one, is not adopted
+  and falls to `log::warn!` (the edit dialog refuses it with the reason when OK is pressed). The
+  registration itself stays usable from the launcher.
 - The spellings of `context_menus` ignore case and leading/trailing whitespace. **An unknown
   spelling drops only that one entry, and the parsing of the settings does not fail** — if it were
   made a `Vec<ContextMenuScope>` and left to serde to judge, a single misspelling would drop the

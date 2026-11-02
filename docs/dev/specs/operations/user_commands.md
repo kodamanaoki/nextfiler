@@ -66,7 +66,8 @@ setting that applies to all entries, `[user_command] confirm_threshold`, is in
 
 ### 1.2 Which entries exist
 
-Every consumer reads the entries through `AppConfig::user_commands()`, which keeps only **runnable**
+Every route that lists, names or launches entries reads them through `AppConfig::user_commands()`
+(only the settings dialog holds the raw array, §9), which keeps only **runnable**
 entries (`UserCommandConfig::is_runnable`): a non-blank `name`, and exactly one of `program` and
 `steps`. An entry with neither, or with both, is dropped there and appears nowhere. The settings dialog
 refuses to save such an entry (§9), but a hand-edited `config.toml` can hold one, and the judgment is
@@ -94,7 +95,9 @@ its position in the current settings, never its identity; how each entry point c
 | Address bar, `Edit` mode, `Enter` (#1538) | The typed word, if it is an adopted alias | The alias | No |
 
 Two places show user commands without launching them: the shortcut list (`cheat_sheet.rs`) has a row
-per alias bound to a key, and the command bar shows the alias as the button label.
+per alias bound to a key, and the command bar draws a user command button with a terminal glyph and
+uses the alias as its tooltip, accessible name and row text in the "…" menu
+([toolbar.md](../ui/toolbar.md)).
 
 **Individual entries are never placed in the menu bar.** The menu bar is built once at startup
 (`menu::create_menu`), so an entry added in the settings dialog would not appear until the next
@@ -118,8 +121,9 @@ and never looks it up again:
 Launcher (open_launcher) ───────────────────────────────┐
 Right-click: list item / background / tree / tab ───────┤  MenuEntries::entry_for_command_id
                                                         ├──→ run_entry(entry, MacroTarget)
-[keybindings] / [command_bar]  → WM_COMMAND (file_ops) ─┤
-[mouse_gestures] / [double_click]                       │
+[keybindings] / [command_bar] buttons                   │
+          → WM_COMMAND (file_ops) ──────────────────────┤
+[mouse_gestures] / [double_click] / command bar "…" menu│
           → AppMessage::RunUserCommandAlias ────────────┤  run_by_alias
 Palette (omnibar_controller) ───────────────────────────┤    → entry_for_alias (one config read)
 Address bar (navigation.rs) ────────────────────────────┘
@@ -188,6 +192,10 @@ is a partial match.
 A pattern that cannot be read (whitespace only) is treated as **no narrowing**, so a typo does not make
 the entry vanish from everywhere with no clue left (`matches_target`).
 
+The tree and tab name is the path's file name, so a node without one — a drive root (`C:\`) or a UNC
+share root — has no name to match, and an entry with `patterns` is not listed there (unlike `$N`, which
+falls back to the prefix, §5.4).
+
 ### 3.3 `when` — an item condition (#1736)
 
 Written in the search token grammar of `ItemCondition` (`type:image`, `size:>1MB`, `attr:hidden`,
@@ -196,9 +204,9 @@ Written in the search token grammar of `ItemCondition` (`type:image`, `size:>1MB
 
 | Where | What must match |
 | --- | --- |
-| Launcher, right-click on a list item | **Every** item of the same selection set as `$MF` (the checked items, or the cursor row if none). If one does not match, the entry is not listed |
+| Launcher, right-click on a list item | **Every** item of the same selection set as `$MF` (the checked items, or the cursor row if none). If one does not match, the entry is not listed; neither is it when the set is empty (the cursor on `..` with nothing checked) |
 | Right-click on the list background | Nothing — an entry with `when` is not listed |
-| Right-click on the tree or a tab | The node or tab as a **place**: a synthetic folder item with only a name. A `when` that needs more than the name and the kind (size, dates, attributes; `reads_only_name_and_kind` is false) is not listed there. The kind is always a folder, so a tab on the root of `a.zip` does not match `type:archive` (it does match `*.zip`) |
+| Right-click on the tree or a tab | The node or tab as a **place**: a synthetic folder item with only a name. A `when` that needs more than the name and the kind (size, dates, attributes; `reads_only_name_and_kind` is false) is not listed there, nor is a `when` with a name condition on a node that has no file name (a drive or share root). The kind is always a folder, so a tab on the root of `a.zip` does not match `type:archive` (it does match `*.zip`) |
 
 - **Metadata conditions** (`width:`, `taken:`, `artist:`, …, #2578) are kept and evaluated with the
   values the list model has **already scanned** (by a metadata sort or grouping, the instant filter, or
@@ -274,9 +282,15 @@ alias → the entry in the settings of that moment, so the target follows the re
 
 The order of slots can change at every rebuild, so the binding table, the gestures, the double-click
 table, the command bar and the alias table are swapped together as one version, and band ids are never
-carried across versions. Gestures and double-click, which run later through a posted message, resolve
-the alias **before posting** and carry the string (`AppMessage::RunUserCommandAlias`). Key presses and
-command bar clicks arrive as `WM_COMMAND` and are resolved in `command_handler/file_ops.rs`.
+carried across versions. Gestures, double-click and the command bar's "…" overflow menu (#2604), which
+run later through a posted message or after a modal menu loop in which another window may rebuild the
+table, resolve the alias **before posting** — the overflow menu with the table of the moment it opened
+(`StatusUiController::show_command_overflow`) — and carry the string
+(`AppMessage::RunUserCommandAlias`). Key presses and clicks on the command bar's own buttons arrive as
+`WM_COMMAND` and are resolved in `command_handler/file_ops.rs`.
+
+A 65th distinct alias named by these tables gets no slot: it is ignored with `log::warn!`, and that key,
+gesture or button does nothing.
 
 The settings dialog's key binding panel lists aliases from the registrations as they were when the
 dialog opened; an alias added in the same session of the dialog can be bound after OK and reopening.
@@ -342,7 +356,8 @@ and `$D` does not.
   and `%$F%` keeps `$F` as a macro. `%%` has no escape meaning.
 - **NextFiler does all the quoting** (`infrastructure/user_command_launch.rs`). The executable and every
   inserted path are quoted as one argument each; the literal parts are not, so `--input=$F` stays intact.
-  Writing `"$F"` in the template quotes twice. An executable the user already enclosed in `"` is passed
+  Every value a macro inserts in `args` — paths, names (`$N`, `$OC`, `$OX`) and the `$I` input — is one
+  quoted argument, so writing `"$F"` in the template quotes twice. An executable the user already enclosed in `"` is passed
   as it is. The working directory is not a command-line argument and is not quoted. This is the opposite
   of the viewer's `command`, which is one prefix quoted by the user.
 
@@ -354,7 +369,7 @@ entry point must decide):
 | `MacroTarget` | Entry points |
 | --- | --- |
 | `ActivePane` | Launcher, right-click in the list, every named entry point |
-| `TreeNode` | Right-click in the tree (#1735). The node is the tree's selected node: a right-click on a row has already selected it, and a right-click on the blank area keeps the existing selection |
+| `TreeNode` | Right-click in the tree (#1735). The node is decided by `context_menu_target` (#1742): with the mouse, the node under the pressed point; with the keyboard (`Shift+F10`), the selected node. The blank area below the rows has no node and opens a separate menu without user commands (#1752); the selected node never stands in for the pressed one ([treeview.md](../ui/treeview.md#right-click-menu)) |
 | `Tab { pane_index, path }` | Right-click on a tab (#1734). The clicked tab, which need not be the active one |
 
 A tree node or a tab is both an item and a place, so (`place_macro_values`):
@@ -456,8 +471,9 @@ All user command toasts are warnings and carry no "go to Settings > …" pointer
 and longer text is cut with an ellipsis (measured in #855). The i18n keys are in
 `assets/i18n/*/nextfiler.ftl`: the `toast-user-command-*` family (§3.4, §6.4), `user-commands-truncated`
 (§2.4), `user-command-input-title` (§6.3), `confirm-user-command-many-*` (§6.3), the
-`toast-command-sequence-*` family of `steps` (§8), and for the settings dialog `user-command-alias-*`,
-`user-command-step-*` and `user-command-edit-*` (§9).
+`toast-command-sequence-*` family of `steps` (§8), `user-command-step-*` (shared by a `steps` launch,
+§8, and the settings dialog), and for the settings dialog `user-command-alias-*` and
+`user-command-edit-*` (§9).
 
 ---
 
@@ -470,7 +486,7 @@ With `steps` instead of `program`, the entry runs built-in commands in order
 | --- | --- |
 | What can be written | Built-in command names listed in the palette, matched like the palette and `[keybindings]` (separators and case ignored, built-in aliases accepted). User command aliases cannot be written — no recursion |
 | Relation to `program` | Exactly one of them (`is_runnable`). The settings dialog also refuses `args`, `working_dir` or `per_item` together with `steps` |
-| Name resolution | All at once at launch (`user_entries::resolve_steps`). If one name cannot be resolved (`StepProblem::Unknown`) or names a command that cannot run by name (`StepProblem::NotRunnable`), no step starts |
+| Name resolution | All at once at launch (`user_entries::resolve_steps`). If one name cannot be resolved (`StepProblem::Unknown`) or names a command that cannot run by name (`StepProblem::NotRunnable`), no step starts and a toast names the step (`user-command-step-*`, the same messages the settings dialog uses) |
 | Condition to advance | The previous step has settled: (1) no job numbered after the step started is still registered (any kind, `JobManager::has_pending_since`); (2) the outcome of a generic job the step submitted is in (`record_job_submission` / `handle_file_op_complete`); (3) a modal or popup the step posted has been delivered (the `WPARAM_COUNTED_MODAL` mark of `try_post_app_message`, counted per window); (4) each pane's re-listing has been applied (`in_flight_listing`). (1) counts every kind because some commands, like `duplicate`, submit the body only after a dedicated-route job (resolving the duplicate name) |
 | Condition to stop | A job fails or is canceled; the step is disabled just before it runs (`Command::enabled`); a modal closes without causing a job or another modal during its delivery — treated as a cancel, with its own toast (`toast-command-sequence-after-dialog`, "Stopped after the { $step } dialog") so it is not read as a canceled job. The modal judgment is made **per delivery** (jobs submitted and posts counted before and after), not over the whole step, so canceling a confirmation that opens after a scan job still stops the sequence |
 | Known limitation | A modal that completes synchronously on OK, without causing a job, is also treated as a cancel |
@@ -485,9 +501,9 @@ With `steps` instead of `program`, the entry runs built-in commands in order
 and the count: add, edit, delete, and up / down, which reorder the launcher for real. The same panel
 holds the field of `[user_command] confirm_threshold`. One entry is edited in
 `dialogs/user_command_edit_dialog.rs`. Nothing is written until OK in the settings dialog; the panel
-keeps incomplete entries as they are while editing (the runnable judgment stays in
-`AppConfig::user_commands()`), and deleting every entry saves `user_commands = []`, because removing
-the key would leave the old value.
+holds the raw array and writes it back on OK as it is, incomplete entries included (the runnable
+judgment stays in `AppConfig::user_commands()`), and deleting every entry saves `user_commands = []`,
+because removing the key would leave the old value.
 
 The edit dialog's checks (`validate_and_collect`), in order:
 
@@ -521,6 +537,7 @@ written as `false`.
 | `src/presentation/windows/main_window_actions.rs` | The right-click menus of the list, the tree and the tabs |
 | `src/presentation/keyboard/binding.rs`, `binding/merge.rs` | The alias slots of `[keybindings]`, gestures, double-click and the command bar |
 | `src/presentation/command_handler/file_ops.rs` | `WM_COMMAND` in the alias band → `run_by_alias` |
+| `src/presentation/windows/window_state/status_ui_controller.rs` | The command bar's "…" overflow menu (`show_command_overflow`) → `AppMessage::RunUserCommandAlias` |
 | `src/presentation/windows/window_state/omnibar_controller.rs` | Palette candidates for aliases |
 | `src/presentation/keyboard/navigation.rs` | Launching from the address bar |
 | `src/presentation/itemviews/item_list_view/gesture.rs` | Gestures and double-click → `AppMessage::RunUserCommandAlias` |
