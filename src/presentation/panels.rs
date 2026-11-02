@@ -1,9 +1,10 @@
-//! サイドバー Panel 共通基底抽象（Issue #483）。
+//! The common base abstraction of side-pane Panels (Issue #483).
 //!
-//! Dolphin の `Panel`（`src/panels/panel.h`）に倣い、アクティブ ViewContainer の URL 変更を
-//! 受けて自身を更新する要素を共通の [`Panel`] トレイトへ統一する。これまで TreeView /
-//! アドレスバー等が個別に実装していた「アクティブ URL の追従」を [`PanelHost`] が一元的に
-//! 全 Panel へ通知する。将来 Properties パネル・タグパネル等を足す際の足場にもなる。
+//! Following Dolphin's `Panel` (`src/panels/panel.h`), elements that update themselves on receiving
+//! a URL change of the active ViewContainer are unified under the common [`Panel`] trait. The
+//! "following of the active URL" that TreeView, the address bar and others implemented separately
+//! until now is notified to all Panels centrally by [`PanelHost`]. It is also a scaffold for adding
+//! a Properties panel, a tag panel and the like in the future.
 
 mod address_bar_panel;
 mod tree_view_panel;
@@ -16,38 +17,43 @@ use crate::presentation::windows::window_state::StatusUiController;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 
-/// Panel のメソッドへ渡す可変コンテキスト。`WindowState` 全体と対象ウィンドウを束ねる。
+/// The mutable context passed to Panel methods. It bundles the whole `WindowState` and the target
+/// window.
 ///
-/// `WindowState` が `panels` を所有するため、ディスパッチ時は [`PanelHost`] が一旦
-/// `panels` を取り出してから本コンテキストを構築する（借用の二重化を避ける）。
+/// `WindowState` owns `panels`, so at dispatch time [`PanelHost`] first takes `panels` out and then
+/// builds this context (avoiding a double borrow).
 pub struct PanelContext<'a> {
     pub state: &'a mut WindowState,
     pub window: HWND,
 }
 
-/// Panel がコンテキストメニューへ提供するカスタムアクション（Dolphin の
-/// `customContextMenuActions()` 相当）。現状は Panel 実装が空 Vec を返すのみで、
-/// 将来 Properties/タグパネル等が利用する拡張口（Issue #483 の足場）。
+/// A custom action a Panel offers to the context menu (the equivalent of Dolphin's
+/// `customContextMenuActions()`). At present the Panel implementations only return an empty Vec;
+/// it is an extension point for a future Properties/tag panel and the like (a scaffold of
+/// Issue #483).
 #[allow(dead_code)]
 pub struct PanelAction {
     pub id: u32,
     pub label: String,
 }
 
-/// サイドバー Panel 共通基底（Dolphin の `Panel`）。
+/// The common base of side-pane Panels (Dolphin's `Panel`).
 ///
-/// 派生は [`Panel::on_url_changed`] のみ実装すれば、アクティブ URL の変更追従に乗れる。
-/// `set_url` の既定実装が「URL が変化したときだけ `on_url_changed` を呼ぶ」差分判定を担う。
+/// A derived Panel only needs to implement [`Panel::on_url_changed`] to take part in following
+/// changes of the active URL. The default implementation of `set_url` handles the diff check
+/// "call `on_url_changed` only when the URL changes".
 pub trait Panel {
-    /// この Panel が最後に受け取った URL（Dolphin の `Panel::url()`）。
+    /// The URL this Panel received last (Dolphin's `Panel::url()`).
     fn url(&self) -> Option<&VirtualPath>;
 
-    /// 内部に保持する URL を更新する（差分判定や強制再同期で [`PanelHost`] が使う）。
+    /// Updates the URL held internally ([`PanelHost`] uses it for the diff check and the forced
+    /// resync).
     fn set_stored_url(&mut self, url: VirtualPath);
 
-    /// 新しい URL を設定する（Dolphin の `Panel::setUrl` スロット相当）。
-    /// 既存 URL と異なる場合のみ保持値を更新して [`Panel::on_url_changed`] を呼ぶ。
-    /// 実際に追従処理が走ったら `true` を返す。
+    /// Sets a new URL (the equivalent of Dolphin's `Panel::setUrl` slot).
+    /// Only when it differs from the existing URL, it updates the held value and calls
+    /// [`Panel::on_url_changed`].
+    /// Returns `true` if the following process actually ran.
     fn set_url(&mut self, url: VirtualPath, ctx: &mut PanelContext) -> bool {
         if self.url() == Some(&url) {
             return false;
@@ -56,35 +62,38 @@ pub trait Panel {
         self.on_url_changed(ctx)
     }
 
-    /// URL 変更に追従して自身を更新する（Dolphin の純粋仮想 `urlChanged()`）。
+    /// Updates itself to follow the URL change (Dolphin's pure virtual `urlChanged()`).
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool;
 
-    /// 同一 URL のままでも表示内容が変わり得るため、強制再同期 ([`PanelHost::reload`]) の
-    /// 対象にすべきかどうか。既定は `false`（表示内容が URL の純粋な関数である Panel、
-    /// 例: アドレスバーは同一 URL での再同期が無意味、かつ入力中テキストを上書きし得るため
-    /// 除外する）。ツリービューのようにフォルダー内容が URL と独立に変わる Panel は `true`。
+    /// Whether this Panel should be a target of the forced resync ([`PanelHost::reload`]), because
+    /// its displayed content can change even with the same URL. The default is `false` (a Panel
+    /// whose displayed content is a pure function of the URL; for example the address bar is
+    /// excluded because a resync with the same URL is meaningless and could overwrite the text
+    /// being typed). A Panel whose folder content changes independently of the URL, like the tree
+    /// view, returns `true`.
     fn supports_forced_reload(&self) -> bool {
         false
     }
 
-    /// コンテキストメニューへ追加するカスタムアクション（既定は無し）。
+    /// Custom actions to add to the context menu (none by default).
     fn custom_context_menu_actions(&self) -> Vec<PanelAction> {
         Vec::new()
     }
 
-    /// 設定変更時に呼ばれる（既定は無処理）。
+    /// Called when the settings change (does nothing by default).
     fn refresh_settings(&mut self, _ctx: &mut PanelContext) {}
 }
 
-/// 登録された Panel 群を束ね、アクティブ URL の変更を一括通知する窓口。
+/// The gateway that bundles the registered Panels and notifies a change of the active URL to all
+/// of them at once.
 ///
-/// `Vec<Box<dyn Panel>>` は `WindowState.ui.panels` に保持される。各ディスパッチでは
-/// `std::mem::take` で一旦取り出し、`PanelContext` 経由で `&mut WindowState` を渡して
-/// 反復し、終わったら戻す（Rust の借用規則に沿った定番パターン）。
+/// The `Vec<Box<dyn Panel>>` is held in `WindowState.ui.panels`. Each dispatch takes it out once
+/// with `std::mem::take`, iterates passing `&mut WindowState` through `PanelContext`, and puts it
+/// back when done (a standard pattern that follows Rust's borrowing rules).
 pub struct PanelHost;
 
 impl PanelHost {
-    /// アクティブペインの現在パスを返す。
+    /// Returns the current path of the active pane.
     fn active_url(state: &WindowState) -> Option<VirtualPath> {
         state
             .ui
@@ -94,12 +103,13 @@ impl PanelHost {
             .map(|p| p.get_current_path().clone())
     }
 
-    /// アクティブ URL の変更を全 Panel へ通知する（差分判定あり）。併せてステータスバーを更新する。
-    /// 同一 URL のときは各 Panel の `set_url` が追従をスキップする。
+    /// Notifies all Panels of a change of the active URL (with the diff check). It also updates the
+    /// status bar. For the same URL, each Panel's `set_url` skips the following.
     pub fn url_changed(state: &mut WindowState, window: HWND) {
-        // 一覧側のマウスでのタブ / ペイン切り替えはすべてここを通る（#2296。ホームビューへの
-        // 切り替えは通らず、`HVN_GOT_FOCUS` 側で同じ判定をする）。検索を始めたビューから
-        // 離れていたら検索を終え、元のビューに一致ハイライトを残さない。
+        // Every tab / pane switch by mouse on the list side passes through here (#2296. A switch to
+        // the Home view does not pass here, and the same check is made on the `HVN_GOT_FOCUS`
+        // side). If the view where the search was started has been left, end the search so that no
+        // match highlight is left in the original view.
         crate::presentation::windows::window_state::SearchController::end_search_if_active_view_changed(
             state, window,
         );
@@ -117,17 +127,18 @@ impl PanelHost {
             }
         }
         state.ui.panels = panels;
-        // ステータスバー（件数）/クラウド接続アイコンは URL 追従要素ではないため Panel 化せず、
-        // ここで明示的に更新する。
+        // The status bar (item count) / cloud connection icon are not URL-following elements, so
+        // they are not made Panels and are updated explicitly here.
         StatusUiController::update_status_bar(state);
     }
 
-    /// 同一 URL でも内容が変わり得る Panel を強制的に再同期する（差分判定をバイパス）。
-    /// ツリービュー表示の ON 切替・ファイル操作後の再描画・明示的なツリー同期要求などで使う。
+    /// Forcibly resyncs the Panels whose content can change even with the same URL (bypassing the
+    /// diff check). Used when the tree view display is switched ON, for the redraw after a file
+    /// operation, for an explicit tree sync request, and so on.
     ///
-    /// アドレスバーのように表示内容が URL の純粋な関数である Panel
-    /// ([`Panel::supports_forced_reload`] が `false`) は対象外。これにより、ファイル操作完了が
-    /// アドレスバー入力中に割り込んでもユーザー入力を上書きしない。
+    /// Panels whose displayed content is a pure function of the URL, like the address bar
+    /// ([`Panel::supports_forced_reload`] is `false`), are excluded. This way, a file operation
+    /// completing while the address bar is being typed into does not overwrite the user's input.
     pub fn reload(state: &mut WindowState, window: HWND) {
         let Some(url) = Self::active_url(state) else {
             return;
@@ -149,7 +160,7 @@ impl PanelHost {
         state.ui.panels = panels;
     }
 
-    /// 設定変更を全 Panel へ通知する。
+    /// Notifies all Panels of a settings change.
     pub fn refresh_settings(state: &mut WindowState, window: HWND) {
         let mut panels = std::mem::take(&mut state.ui.panels);
         {

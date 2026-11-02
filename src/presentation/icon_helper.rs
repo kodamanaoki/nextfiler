@@ -34,24 +34,25 @@ pub fn get_system_image_list(small: bool) -> HIMAGELIST {
     }
 }
 
-/// 物理パスのタブアイコンをどこから取るか（#1376）。
+/// Where the tab icon of a physical path is taken from (#1376).
 #[derive(Debug, PartialEq, Eq)]
 enum TabIconSource {
-    /// 実パスへ `SHGetFileInfoW` で問い合わせる（ローカル）。
+    /// Query the real path with `SHGetFileInfoW` (local).
     RealPath,
-    /// ネットワーク越しのドライブルート（`L:\` 等）。標準のネットワークドライブアイコン。
+    /// A drive root over the network (`L:\` etc.). The standard network drive icon.
     NetworkDriveRoot,
-    /// ネットワーク越しのそれ以外。属性だけから決まる汎用フォルダーアイコン。
+    /// Anything else over the network. A generic folder icon determined by the attributes alone.
     GenericFolder,
 }
 
-/// ネットワーク越しの物理パスでは実体に問い合わせない（#1376）。
+/// Do not query the real entity for a physical path over the network (#1376).
 ///
-/// タブを足すたびに UI スレッドから呼ばれる。実パスの `SHGetFileInfoW` はシェルが
-/// `WNetGetResourceInformationW` を経て各ネットワークプロバイダー（WebDAV の WinHTTP を含む）へ
-/// 問い合わせるので、到達不能なサーバーでは約 21 秒返らない（停止中のスタックで実測）。
-/// 起動時の復元タブ・argv のタブはまさにここで窓ごと止まっていた。ネットワーク越しの判定
-/// （`is_network_path`）は文字列とドライブ種別だけで実体に触らない。
+/// It is called from the UI thread every time a tab is added. `SHGetFileInfoW` on a real path
+/// makes the shell go through `WNetGetResourceInformationW` to each network provider (including
+/// WebDAV's WinHTTP), so on an unreachable server it does not return for about 21 seconds
+/// (measured with a stopped stack). The restored tabs at startup and the tabs from argv were
+/// exactly where the whole window froze. The network check (`is_network_path`) uses only the
+/// string and the drive type and does not touch the real entity.
 fn tab_icon_source(path: &str, is_network: bool) -> TabIconSource {
     if !is_network {
         return TabIconSource::RealPath;
@@ -65,25 +66,26 @@ fn tab_icon_source(path: &str, is_network: bool) -> TabIconSource {
     }
 }
 
-/// タブ表示用アイコンを取得する。
+/// Gets the icon for tab display.
 ///
-/// 戻り値は呼び出し元が所有する `HICON`。
-/// ImageList に追加した後は `DestroyIcon` で解放すること。
+/// The return value is an `HICON` owned by the caller.
+/// Release it with `DestroyIcon` after adding it to the ImageList.
 pub fn get_tab_icon(path: &VirtualPath) -> HICON {
     unsafe {
         match path {
             VirtualPath::Physical(p) => {
                 let path_str = p.to_string_lossy();
-                // セクション疑似ルート（#656 / #657）は実パス解決できずフォルダーアイコンに
-                // 落ちるため、ツリーのセクション見出しと同じアイコンを使う。使用リソースは
-                // section_header_icon の単一ソースから引く（ツリー見出しと共有, #664）。
+                // Section pseudo roots (#656 / #657) cannot be resolved as real paths and would
+                // fall to the folder icon, so use the same icon as the tree's section heading.
+                // The resource is taken from the single source section_header_icon (shared with
+                // the tree heading, #664).
                 if let Some(icon) = section_header_icon(&path_str) {
                     return match icon {
                         SectionHeaderIcon::Svg { res_id, stock } => {
                             load_svg_icon_or_stock(res_id, stock)
                         }
                         SectionHeaderIcon::Stock(stock) => load_stock_icon_copy(stock),
-                        // 「ドライブ」は PC シェルフォルダーのアイコンを流用（ツリーと同一）。
+                        // "Drives" reuses the icon of the PC shell folder (same as the tree).
                         SectionHeaderIcon::ShellFolder(parsing_name) => {
                             get_tab_icon(&VirtualPath::Shell(parsing_name.to_string()))
                         }
@@ -94,13 +96,15 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     &path_str,
                     crate::infrastructure::network_path::is_network_path(p),
                 ) {
-                    // ネットワーク越しのドライブルートは標準のネットワークドライブアイコン。
+                    // A drive root over the network gets the standard network drive icon.
                     TabIconSource::NetworkDriveRoot => return load_stock_icon_copy(SIID_DRIVENET),
-                    // それ以外のネットワーク越しは実体に問わず、下の汎用フォルダーへ落とす。
+                    // Anything else over the network does not query the real entity and falls to
+                    // the generic folder below.
                     TabIconSource::GenericFolder => {}
                     TabIconSource::RealPath => {
-                        // 実パスから本来のアイコンを取得する。
-                        // ドライブルート (C:\) はドライブアイコン、通常フォルダーはフォルダーアイコンになる。
+                        // Get the proper icon from the real path.
+                        // A drive root (C:\) gets the drive icon, an ordinary folder the folder
+                        // icon.
                         let mut shfi: SHFILEINFOW = std::mem::zeroed();
                         let result = SHGetFileInfoW(
                             PCWSTR(path_hstring.as_ptr()),
@@ -114,7 +118,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                         }
                     }
                 }
-                // 実パスにアクセスできない場合は汎用フォルダーアイコンにフォールバック
+                // Fall back to the generic folder icon when the real path is not accessible
                 let mut shfi: SHFILEINFOW = std::mem::zeroed();
                 let result = SHGetFileInfoW(
                     PCWSTR(path_hstring.as_ptr()),
@@ -129,7 +133,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Archive { archive_path, .. } => {
-                // アイコンは最外の実アーカイブファイルから取得する。
+                // Take the icon from the outermost real archive file.
                 let path_str = archive_path
                     .outermost_physical_path()
                     .map(|p| p.to_string_lossy().to_string())
@@ -149,8 +153,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Shell(shell_str) => {
-                // シェル仮想フォルダー (::{GUID}) はファイルシステム上に存在しないため、
-                // SHParseDisplayName で PIDL を取得してから SHGFI_PIDL 経由で正規アイコンを取得する。
+                // A shell virtual folder (::{GUID}) does not exist on the file system, so get its
+                // PIDL with SHParseDisplayName and then get the proper icon via SHGFI_PIDL.
                 let hstring = windows::core::HSTRING::from(shell_str.as_str());
                 let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                 if SHParseDisplayName(PCWSTR(hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
@@ -171,9 +175,10 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 }
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
-            // クラウド 5 種は SVG リソース ID を統合スキームレジストリの単一ソースから引く
-            // （旧・バリアント別ハードコード 107/108/109/111/112 を集約, #780）。新クラウド追加は
-            // このパターンへ 1 行足すだけで済む（レジストリ側 svg_res_id と対で追加）。
+            // The 5 clouds take the SVG resource ID from the single source of the unified scheme
+            // registry (consolidating the old per-variant hard-coded 107/108/109/111/112, #780).
+            // Adding a new cloud only needs one more line in this pattern (added as a pair with
+            // svg_res_id on the registry side).
             VirtualPath::SharePoint { .. }
             | VirtualPath::OneDrive { .. }
             | VirtualPath::GoogleDrive { .. }
@@ -188,27 +193,29 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     None => load_stock_icon_copy(SIID_MYNETWORK),
                 }
             }
-            // SFTP / FTP / WebDAV / S3 はリモートサーバーを表すネットワークのストックアイコン。
-            // S3 は接続型ファミリー（エンドポイント + 資格情報）なので、OAuth クラウド 5 種の
-            // ようなサービスロゴは持たせず兄弟と揃える。
+            // SFTP / FTP / WebDAV / S3 get the network stock icon that stands for a remote server.
+            // S3 belongs to the connection family (endpoint + credentials), so it is given no
+            // service logo like the 5 OAuth clouds and is aligned with its siblings.
             VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
             | VirtualPath::Seafile { .. }
             | VirtualPath::Mega { .. } => load_stock_icon_copy(SIID_MYNETWORK),
-            // WPD デバイス（スマホ・カメラ、#1401）は携帯 PC のストックアイコン。
+            // A WPD device (phone, camera, #1401) gets the portable PC stock icon.
             VirtualPath::Wpd { .. } => load_stock_icon_copy(DEVICE_STOCK_ICON),
-            // 検索結果タブは検索のストックアイコン（虫めがね）
+            // The search result tab gets the search stock icon (a magnifying glass)
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
-            // タグ集約タブは「タグ」セクション見出しと同じ値札 SVG（#1318）。見出しと同じ絵に
-            // することで「いまタグの中に居る」がタブだけで読める。
+            // The tag aggregate tab gets the same price tag SVG as the "Tags" section heading
+            // (#1318). With the same picture as the heading, "we are inside a tag now" can be read
+            // from the tab alone.
             //
-            // **タブだけはタグの色を出さない**（#1771 でツリーと一覧には出した）。この関数が
-            // 受け取るのは `VirtualPath` 1 つで、色表（`TagState`）へ手が届かない——`tag://{id}`
-            // から色を引くには、タブアイコンの取得口そのものに色表を配る必要がある。
-            // タブは 1 枚で場所を表し、名前（`タグ: 作業中`）が既に「どのタグか」を出しているので、
-            // 配線を増やしてまで色を足す理由は今のところ無い。
+            // **Only the tab does not show the tag color** (#1771 added it to the tree and the
+            // list). What this function receives is a single `VirtualPath`, and it cannot reach
+            // the color table (`TagState`) — to look up a color from `tag://{id}`, the color table
+            // would have to be distributed to the tab icon's entry point itself. A tab stands for
+            // a location by itself, and its name (`タグ: 作業中`) already says "which tag", so
+            // there is no reason for now to add the color at the cost of more wiring.
             VirtualPath::TagQuery { .. } => {
                 load_svg_icon_or_stock(TAG_SECTION_SVG_RES_ID, SIID_FOLDER)
             }
@@ -221,31 +228,36 @@ fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
         .unwrap_or_else(|_| unsafe { load_stock_icon_copy(fallback) })
 }
 
-/// セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）のアイコン指定（#664）。
+/// Icon specification of a section heading (`pinned://` / `drives://` / `cloud://` / `wsl://`)
+/// (#664).
 ///
-/// タブ（`HICON`）とツリー見出し（イメージリスト索引）で解決方法は異なるが、
-/// 「どのリソースを使うか」の対応はここへ集約し、両呼び出し元が
-/// [`section_header_icon`] から引く。
-/// 「タグ」セクション見出しと `tag://{id}` タブが共有する値札 SVG のリソース ID（#1318）。
+/// The tab (`HICON`) and the tree heading (image list index) resolve it differently, but the
+/// mapping of "which resource to use" is gathered here, and both callers take it from
+/// [`section_header_icon`].
+/// Resource ID of the price tag SVG shared by the "Tags" section heading and the `tag://{id}` tab
+/// (#1318).
 ///
-/// [`section_header_icon`] とタブアイコンの両方から引く。片方にリテラルを書くと、絵を
-/// 差し替えた日に見出しとタブで別の絵が出る。
+/// Taken from both [`section_header_icon`] and the tab icon. If a literal were written in only one
+/// of them, the heading and the tab would show different pictures on the day the picture is
+/// swapped.
 pub const TAG_SECTION_SVG_RES_ID: u16 = 116;
 
-/// 「同期フォルダー」セクション見出しの SVG リソース ID（#1508）。
+/// SVG resource ID of the "Synced folders" section heading (#1508).
 pub const SYNCED_SECTION_SVG_RES_ID: u16 = 117;
 
 pub enum SectionHeaderIcon {
-    /// カスタム SVG リソース（`res_id`）。取得不能時は `stock` ストックアイコンへ。
+    /// A custom SVG resource (`res_id`). Falls to the `stock` stock icon when it cannot be
+    /// obtained.
     Svg { res_id: u16, stock: SHSTOCKICONID },
-    /// ストックアイコンそのもの（専用 SVG を持たない見出し。「デバイス」, #1401）。
+    /// The stock icon itself (a heading without a dedicated SVG. "Devices", #1401).
     Stock(SHSTOCKICONID),
-    /// PC シェルフォルダー（parsing name）のシステムアイコンを流用する（ドライブ見出し）。
+    /// Reuses the system icon of the PC shell folder (parsing name) (the drives heading).
     ShellFolder(&'static str),
 }
 
-/// パス文字列がセクション見出しなら、その見出しアイコン指定を返す（該当なしは `None`）。
-/// 表示名/ルート解決の単一ソース（`section_spec`）と対を成す、アイコンの単一ソース。
+/// If the path string is a section heading, returns that heading's icon specification (`None` if
+/// not applicable). The single source of icons, paired with the single source for display names
+/// and root resolution (`section_spec`).
 pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
@@ -255,14 +267,14 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
     if path_str == HOME_ROOT_PATH {
-        // 「ホーム」は UsersFiles シェルフォルダーのアイコンを流用する（#681）。ホームノードは
-        // #656 以来この見た目で、疑似ルート化（`home://`）でアイコンを変えるとツリー上の
-        // 同じ項目が別物に見えてしまう。
+        // "Home" reuses the icon of the UsersFiles shell folder (#681). The Home node has looked
+        // like this since #656, and changing the icon with the pseudo-root conversion (`home://`)
+        // would make the same item look different in the tree.
         Some(SectionHeaderIcon::ShellFolder(
             crate::presentation::utils::HOME_PARSING_NAME,
         ))
     } else if path_str == PINNED_ROOT_PATH {
-        // 「ピン留め」は専用の押しピン SVG（res 114）。
+        // "Pinned" has a dedicated push pin SVG (res 114).
         Some(SectionHeaderIcon::Svg {
             res_id: 114,
             stock: SIID_FOLDER,
@@ -277,42 +289,45 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ))
     } else if path_str == crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH {
-        // 「タグ」は値札 SVG（res 116, #1318）。集約ビューのタブと同じリソースを引く。
+        // "Tags" has the price tag SVG (res 116, #1318). It takes the same resource as the
+        // aggregate view's tab.
         Some(SectionHeaderIcon::Svg {
             res_id: TAG_SECTION_SVG_RES_ID,
             stock: SIID_FOLDER,
         })
     } else if path_str == SYNCED_ROOT_PATH {
-        // 「同期フォルダー」は雲＋同期矢印の SVG（res 117, #1508）。
+        // "Synced folders" has an SVG of a cloud + sync arrows (res 117, #1508).
         Some(SectionHeaderIcon::Svg {
             res_id: SYNCED_SECTION_SVG_RES_ID,
             stock: SIID_FOLDER,
         })
     } else if path_str == WSL_ROOT_PATH {
-        // 「WSL」はペンギン SVG（res 115, #658）。実 UNC パスのシェルアイコンを引くと
-        // 9P マウントでディストリビューションが起動してしまうため、パスには触らない。
+        // "WSL" has a penguin SVG (res 115, #658). Fetching the shell icon of a real UNC path
+        // would start the distribution through the 9P mount, so the path is not touched.
         Some(SectionHeaderIcon::Svg {
             res_id: 115,
             stock: SIID_FOLDER,
         })
     } else if path_str == DEVICES_ROOT_PATH {
-        // 「デバイス」は携帯 PC のストックアイコン（#1401）。専用 SVG は持たない。
+        // "Devices" has the portable PC stock icon (#1401). It has no dedicated SVG.
         Some(SectionHeaderIcon::Stock(DEVICE_STOCK_ICON))
     } else {
         None
     }
 }
 
-/// WPD デバイス（`devices://` 見出し・各デバイス・`wpd://` のタブ）に使うストックアイコン。
+/// The stock icon used for WPD devices (the `devices://` heading, each device, and `wpd://` tabs).
 ///
-/// `SIID_MOBILEPC` は Windows 11 で中身の無いアイコン（不透明な画素 0。ツリーとタブで黒い四角に
-/// なった）を返すので使わない。`SIID_DEVICECELLPHONE`（imageres.dll,-47）は描画される（#1401 で実測）。
+/// `SIID_MOBILEPC` is not used because on Windows 11 it returns an icon with no content (0 opaque
+/// pixels; it became a black square in the tree and the tabs). `SIID_DEVICECELLPHONE`
+/// (imageres.dll,-47) is drawn (measured in #1401).
 pub const DEVICE_STOCK_ICON: SHSTOCKICONID = SIID_DEVICECELLPHONE;
 
-/// ストックアイコンの**システムイメージリスト上の索引**を返す（取得できなければ `None`）。
+/// Returns the **index of the stock icon in the system image list** (`None` if it cannot be
+/// obtained).
 ///
-/// ツリーのノードアイコンはシステムイメージリストの索引で持つので、`HICON` を
-/// カスタムリストへ積み増さずに済む（ツリー再構築のたびにリストが育たない）。
+/// The tree's node icons are held as indexes into the system image list, so an `HICON` need not
+/// be piled onto a custom list (the list does not grow with every tree rebuild).
 pub fn stock_icon_system_index(siid: SHSTOCKICONID) -> Option<i32> {
     unsafe {
         let mut info: SHSTOCKICONINFO = std::mem::zeroed();
@@ -322,8 +337,8 @@ pub fn stock_icon_system_index(siid: SHSTOCKICONID) -> Option<i32> {
     }
 }
 
-/// `SHGetStockIconInfo` でストックアイコンを取得して返す。
-/// 戻り値は `DestroyIcon` で解放可能な所有済み `HICON`。
+/// Gets and returns a stock icon with `SHGetStockIconInfo`.
+/// The return value is an owned `HICON` that can be released with `DestroyIcon`.
 unsafe fn load_stock_icon_copy(siid: SHSTOCKICONID) -> HICON {
     unsafe {
         let mut info: SHSTOCKICONINFO = std::mem::zeroed();
@@ -341,39 +356,42 @@ unsafe fn load_stock_icon_copy(siid: SHSTOCKICONID) -> HICON {
     }
 }
 
-// アイコン索引解決（`get_file_icon_index` / `get_file_icon_index_virtual` /
-// `placeholder_icon_index`）は #694 で `infrastructure::system_icon` へ移設した。
-// application 層（`item_model` / ロール解決）も参照するため、UI 部品を持たず OS 機能への
-// 接続のみを担うこれらの関数は infrastructure が定義元となる。
+// The icon index resolution (`get_file_icon_index` / `get_file_icon_index_virtual` /
+// `placeholder_icon_index`) was moved to `infrastructure::system_icon` in #694.
+// The application layer (`item_model` / role resolution) refers to them too, so these functions,
+// which have no UI parts and only connect to OS features, are defined in infrastructure.
 
 // ---------------------------------------------------------------------------
-// アプリアイコン（#2193）
+// App icon (#2193)
 // ---------------------------------------------------------------------------
 
-/// アプリアイコンのリソース ID（`resources.rc` の `1 ICON "assets/icons/nextfiler.ico"`）。
+/// Resource ID of the app icon (`1 ICON "assets/icons/nextfiler.ico"` in `resources.rc`).
 ///
-/// `RT_GROUP_ICON` の最小 ID なので、Explorer・ジャンプリスト・スタートアップ登録が見る
-/// **exe 自身の既定アイコン**でもある。主窓・ダイアログ・トレイが実行時に引くのも同じ資源。
+/// It is the smallest ID of `RT_GROUP_ICON`, so it is also the **exe's own default icon** that
+/// Explorer, the Jump List and the startup registration look at. The main window, the dialogs and
+/// the tray fetch the same resource at run time.
 pub const APP_ICON_RESOURCE_ID: u16 = 1;
 
-/// アプリアイコンを一辺 `size_px` で引く。**主窓・ダイアログ・トレイの全入口はここから引く**
-/// （`resources.rc` の ID と `LoadImageW` を書く場所はここだけ）。
+/// Fetches the app icon at `size_px` on a side. **Every entry point of the main window, the
+/// dialogs and the tray fetches it from here** (this is the only place that writes the ID of
+/// `resources.rc` and `LoadImageW`).
 ///
-/// `LR_SHARED` で読むので (リソース, サイズ) ごとに OS がキャッシュし、呼び出し側は
-/// `DestroyIcon` **しない**（共有ハンドルを壊すと次の呼び出しが壊れる）。`.ico` に無い
-/// サイズを頼むと近いエントリから拡縮されるので、頼む値は `SM_CXSMICON` / `SM_CXICON` を
-/// 対象 DPI で引いたものに限る（[`crate::app_icon::SIZES`] に揃えてあるのは小アイコンの
-/// 100 / 125 / 150% と大アイコンの 100 / 150%。大アイコンの 125%＝40px は 48 からの縮小）。
+/// It is loaded with `LR_SHARED`, so the OS caches it per (resource, size), and the caller does
+/// **not** call `DestroyIcon` (destroying a shared handle would break the next call). Asking for a
+/// size that is not in the `.ico` scales it from a nearby entry, so the requested value is limited
+/// to what `SM_CXSMICON` / `SM_CXICON` give for the target DPI (what [`crate::app_icon::SIZES`]
+/// covers is 100 / 125 / 150% for the small icon and 100 / 150% for the large icon. The large
+/// icon's 125%, i.e. 40px, is a reduction from 48).
 ///
-/// 引けないのはリソースが無い（`resources.rc` から `ICON` 行が消えた）ときだけ。`None` を
-/// 返し、呼び出し側は OS 既定のアプリケーションアイコンへ倒す。
+/// It cannot be fetched only when the resource is missing (the `ICON` line disappeared from
+/// `resources.rc`). It returns `None`, and the caller falls to the OS default application icon.
 pub fn app_icon(size_px: i32) -> Option<HICON> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_SHARED, LoadImageW};
 
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
-        // `MAKEINTRESOURCE(id)`: 上位語 0 のポインタは ID とみなされる。
+        // `MAKEINTRESOURCE(id)`: a pointer whose high word is 0 is taken as an ID.
         let name = PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16);
         match LoadImageW(
             Some(instance.into()),
@@ -394,15 +412,16 @@ pub fn app_icon(size_px: i32) -> Option<HICON> {
     }
 }
 
-/// トップレベル窓のタイトルバー（`ICON_SMALL`）とタスクバー・Alt+Tab（`ICON_BIG`）の
-/// アイコンを、その窓がいるモニターの `dpi` に合う大きさで付け直す。
+/// Re-attaches the icons of a top-level window's title bar (`ICON_SMALL`) and of the taskbar and
+/// Alt+Tab (`ICON_BIG`) at the size that fits the `dpi` of the monitor the window is on.
 ///
-/// クラス登録の `hIcon` / `hIconSm` はシステム DPI の大きさなので、別 DPI のモニターに
-/// 建った窓や `WM_DPICHANGED` で移った窓では拡縮されてぼける。生成直後と `WM_DPICHANGED` の
-/// 2 か所から呼ぶ。引けなければ何もしない（クラスのアイコンのまま）。
+/// The `hIcon` / `hIconSm` of the class registration are at the system DPI size, so a window
+/// created on a monitor of another DPI or moved there by `WM_DPICHANGED` is scaled and blurred. It
+/// is called from 2 places: right after creation and on `WM_DPICHANGED`. If the icon cannot be
+/// fetched it does nothing (the class icon stays).
 ///
 /// # Safety
-/// `hwnd` が生きているトップレベル窓で、UI スレッドから呼ぶこと。
+/// `hwnd` must be a live top-level window, and this must be called from the UI thread.
 pub unsafe fn apply_app_icon(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
@@ -413,7 +432,7 @@ pub unsafe fn apply_app_icon(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
     for (which, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
         let size = unsafe { GetSystemMetricsForDpi(metric, dpi) };
         if let Some(icon) = app_icon(size) {
-            // 戻り値は前のアイコン。共有ハンドルなので破棄しない。
+            // The return value is the previous icon. It is a shared handle, so do not destroy it.
             unsafe {
                 SendMessageW(
                     hwnd,
@@ -430,7 +449,8 @@ pub unsafe fn apply_app_icon(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
 mod tab_icon_source_tests {
     use super::{TabIconSource, tab_icon_source};
 
-    /// ネットワーク越しのタブでは実体へ問い合わせない（#1376。到達不能なら約 21 秒止まる）。
+    /// A tab over the network does not query the real entity (#1376. If unreachable, it stalls for
+    /// about 21 seconds).
     #[test]
     fn network_tab_icon_never_queries_the_real_path() {
         assert_eq!(
@@ -446,7 +466,7 @@ mod tab_icon_source_tests {
             TabIconSource::NetworkDriveRoot
         );
         assert_eq!(tab_icon_source("L:", true), TabIconSource::NetworkDriveRoot);
-        // ローカルは従来どおり実パスから。
+        // Local is from the real path as before.
         assert_eq!(tab_icon_source(r"C:\", false), TabIconSource::RealPath);
         assert_eq!(tab_icon_source(r"C:\home", false), TabIconSource::RealPath);
     }
@@ -458,17 +478,17 @@ mod app_icon_tests {
     use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
-    /// `resources.rc` の `ICON 1` がテストバイナリにも載っていて（`build.rs` の
-    /// `compile_for_everything`）、シェルが要求する全サイズで引けること。
+    /// `ICON 1` of `resources.rc` is also in the test binary (`compile_for_everything` of
+    /// `build.rs`), and can be fetched at every size the shell asks for.
     ///
-    /// 落ちる条件: `resources.rc` の `ICON` 行が消えた／ID が変わった。`LR_SHARED` は近い
-    /// エントリから拡縮するので、サイズの一致は「そのエントリが `.ico` にある」の検査には
-    /// ならない——そこは `tests/app_icon_test.rs` が `.ico` のディレクトリで守る。
+    /// Fails when: the `ICON` line of `resources.rc` disappears / the ID changes. `LR_SHARED`
+    /// scales from a nearby entry, so a match of size is not a check that "that entry is in the
+    /// `.ico`" — `tests/app_icon_test.rs` guards that with the `.ico` directory.
     #[test]
     fn the_app_icon_resource_is_loadable_at_every_shell_size() {
         for &size in crate::app_icon::SIZES.iter() {
             let icon = app_icon(size as i32)
-                .unwrap_or_else(|| panic!("{size}px のアプリアイコンを引けない"));
+                .unwrap_or_else(|| panic!("cannot load the app icon at {size}px"));
             let mut info = ICONINFO::default();
             unsafe { GetIconInfo(icon, &mut info) }.expect("GetIconInfo");
             let mut bmp = BITMAP::default();
@@ -479,16 +499,17 @@ mod app_icon_tests {
                     Some(&mut bmp as *mut BITMAP as *mut _),
                 )
             };
-            // `GetIconInfo` が作るビットマップは呼び出し側が消す（アイコン自体は共有なので消さない）。
+            // The caller deletes the bitmaps `GetIconInfo` creates (the icon itself is shared, so
+            // it is not deleted).
             unsafe {
                 let _ = DeleteObject(info.hbmColor.into());
                 let _ = DeleteObject(info.hbmMask.into());
             }
-            assert!(got > 0, "{size}px: GetObjectW(hbmColor) が失敗");
+            assert!(got > 0, "{size}px: GetObjectW(hbmColor) failed");
             assert_eq!(
                 (bmp.bmWidth, bmp.bmHeight),
                 (size as i32, size as i32),
-                "{size}px で頼んだアイコンの実寸が違う"
+                "the actual size of the icon requested at {size}px differs"
             );
         }
     }

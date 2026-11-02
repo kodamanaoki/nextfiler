@@ -3,26 +3,26 @@ use crate::presentation::components::toast_notification::{ToastManager, ToastOpt
 use crate::presentation::dialogs::service::DialogService;
 use windows::Win32::Foundation::HWND;
 
-/// UI へのエラー通知を担当するプレゼンター
+/// The presenter in charge of error notifications to the UI
 pub struct ErrorPresenter;
 
 impl ErrorPresenter {
-    /// `AppError` をローカライズ済みメッセージへ変換する。
-    /// バリアント→(キー, 引数) の写像は `AppError::message_key()` / `message_args()` を
-    /// 唯一の源とし、ここでは再列挙しない。
+    /// Converts an `AppError` into a localized message.
+    /// The mapping variant → (key, arguments) takes `AppError::message_key()` /
+    /// `message_args()` as its only source and is not enumerated again here.
     ///
-    /// ダイアログ／トースト以外の見せ方（ビュー内プレースホルダーの要因表示, #897）でも
-    /// 同じ文言を使うため公開している。
+    /// It is public because presentations other than dialogs and toasts (showing the cause in a
+    /// placeholder inside a view, #897) use the same wording.
     pub fn localize(error: &AppError) -> String {
         Self::localize_parts(error.message_key(), &error.message_args())
     }
 
-    /// メッセージキーと引数を**現在のロケールで**解決する（#1652）。
+    /// Resolves a message key and arguments **in the current locale** (#1652).
     ///
-    /// `AppError` そのものを保持できない消費先——[`ViewPlaceholder`] は `Clone + PartialEq` を
-    /// 要求するが `AppError` は `io::Error` を含むため満たせない——が、描画のたびにこれを
-    /// 呼んで追随する。解決を**表示のたびに**行うのが要点で、結果の文字列を持ち回ると
-    /// 言語切り替えに追随しなくなる。
+    /// Consumers that cannot hold the `AppError` itself — [`ViewPlaceholder`] requires
+    /// `Clone + PartialEq`, which `AppError` cannot satisfy because it contains an `io::Error` —
+    /// call this on every draw and thereby follow the locale. The point is to resolve **on every
+    /// display**; carrying the resulting string around would stop it following a language switch.
     ///
     /// [`ViewPlaceholder`]: crate::presentation::itemviews::item_list_view::ViewPlaceholder
     pub fn localize_parts(key: &str, args: &[(&'static str, ErrorDetail)]) -> String {
@@ -33,8 +33,9 @@ impl ErrorPresenter {
         crate::infrastructure::i18n::tr_args(key, &resolved)
     }
 
-    /// 詳細文を現在のロケールで解決する。`Raw` は OS／外部由来で訳せないのでそのまま。
-    /// 引数に入れ子の詳細文（包まれたエラーの文言, #2363）があれば、それも同じロケールで解決する。
+    /// Resolves a detail text in the current locale. `Raw` comes from the OS or outside and cannot
+    /// be translated, so it is left as is. If an argument holds a nested detail text (the wording
+    /// of a wrapped error, #2363), that is resolved in the same locale too.
     pub fn localize_detail(detail: &ErrorDetail) -> String {
         match detail {
             ErrorDetail::Raw(text) => text.clone(),
@@ -42,20 +43,21 @@ impl ErrorPresenter {
         }
     }
 
-    /// severity に基づき通知経路（トースト / モーダルダイアログ）を選択して知らせる。
+    /// Notifies by choosing the notification route (toast / modal dialog) based on severity.
     ///
-    /// - `Notice`（キャンセル等）: 情報トースト。
-    /// - `Recoverable`（別名再試行・非対応等）: エラートースト。
-    /// - `Blocking`（続行不能）: モーダルダイアログ。
-    /// - `None`（`AppError` を持たない通知）: 常にモーダルダイアログ。
+    /// - `Notice` (cancellation etc.): an info toast.
+    /// - `Recoverable` (retry under another name, unsupported, etc.): an error toast.
+    /// - `Blocking` (cannot continue): a modal dialog.
+    /// - `None` (a notification without an `AppError`): always a modal dialog.
     ///
-    /// トースト経路でも `toast_manager` が未設定なら、通知を落とさずダイアログにフォールバックする。
-    /// `title` はダイアログ経路でのみ使われる。
+    /// Even on the toast route, if `toast_manager` is not set, it falls back to a dialog without
+    /// dropping the notification. `title` is used only on the dialog route.
     ///
-    /// **`AppError` ではなく解決済みの文言と深刻度を受ける。** `AppError` は `io::Error` を
-    /// 含むので `Clone` でも `Send` でもなく、[`AppMessage::NotifyUser`] に載せて投函できない
-    /// （#1957）。投函する側もその受信側も、この形まで落としてからここへ来る——`AppError` を
-    /// 受ける版を別に置くと、**経路の選び方が 2 本**になる。
+    /// **It takes the resolved wording and the severity, not an `AppError`.** `AppError` contains
+    /// an `io::Error`, so it is neither `Clone` nor `Send` and cannot be posted in
+    /// [`AppMessage::NotifyUser`] (#1957). Both the poster and the receiver reduce it to this shape
+    /// before coming here — a separate version that takes an `AppError` would make **two ways of
+    /// choosing the route**.
     ///
     /// [`AppMessage::NotifyUser`]: crate::presentation::windows::main_window::app_message::AppMessage::NotifyUser
     pub fn notify_parts(
@@ -79,11 +81,12 @@ impl ErrorPresenter {
         dialog_service.show_error_message(parent, title, message);
     }
 
-    /// この通知がトーストで出るか（＝モーダルループを回さないか, #1957）。
+    /// Whether this notification is shown as a toast (i.e. does not run a modal loop, #1957).
     ///
-    /// [`notify_parts`](Self::notify_parts) の分岐と、投函の配送先が「借用を閉じる必要が
-    /// あるか」を決めるのに使う。**判定を 2 か所に書くと片方だけ直したときに配送先が
-    /// 借用を握ったままモーダルを開く**ので、述語をここへ出してある。
+    /// Used by the branch of [`notify_parts`](Self::notify_parts) and by the delivery target of the
+    /// post to decide "whether the borrow must be closed". **If the check were written in 2 places,
+    /// fixing only one would make the delivery target open a modal while still holding the
+    /// borrow**, so the predicate is factored out here.
     pub fn routes_to_toast(severity: Option<ErrorSeverity>, has_toast_manager: bool) -> bool {
         has_toast_manager
             && matches!(
@@ -92,22 +95,23 @@ impl ErrorPresenter {
             )
     }
 
-    /// `WindowState` を借用している最中の通知を**投函**する（#1957）。
+    /// **Posts** a notification made while `WindowState` is borrowed (#1957).
     ///
-    /// `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送
-    /// するので、`&mut WindowState` を握ったまま `notify` を呼ぶと、再入した `wnd_proc` が
-    /// `GWLP_USERDATA` から作る `&mut WindowState` と排他参照が重なる。ここは `state` を
-    /// **引数に取らない**——取った時点で呼び出し元が握ったままになり閉じない
-    /// （`popup_host` のモジュールコメント）。
+    /// `MessageBoxW` also makes the OS deliver an already posted `AppMessage` to the `wnd_proc` of
+    /// the same thread, so calling `notify` while holding `&mut WindowState` makes the re-entered
+    /// `wnd_proc` create from `GWLP_USERDATA` a `&mut WindowState` that overlaps with the
+    /// exclusive reference. This function **does not take `state` as an argument** — once it did,
+    /// the caller would keep holding it and could not close it (the module comment of
+    /// `popup_host`).
     ///
-    /// トーストで済む深刻度でも投函するのは、出す側が「今どちらになるか」を知らずに済ませる
-    /// ため（`toast_manager` の有無は `WindowState` を見ないと分からない）。トーストが
-    /// 1 メッセージ遅れて出ることに実害は無い。
+    /// It posts even for a severity that ends in a toast so that the sender need not know "which
+    /// one it will be now" (whether there is a `toast_manager` cannot be known without looking at
+    /// `WindowState`). A toast appearing one message late does no real harm.
     pub fn post_notify(window: HWND, title: &str, error: &AppError) {
         Self::post_notification(window, title, Self::localize(error), Some(error.severity()));
     }
 
-    /// `AppError` を持たない通知を投函する（#1957）。常にモーダルで出る。
+    /// Posts a notification without an `AppError` (#1957). Always shown as a modal.
     pub fn post_message(window: HWND, title: &str, message: &str) {
         Self::post_notification(window, title, message.to_string(), None);
     }
@@ -131,7 +135,7 @@ impl ErrorPresenter {
         );
     }
 
-    /// エラーダイアログを表示する（severity を問わず常にモーダル）。
+    /// Shows an error dialog (always modal, regardless of severity).
     pub fn show_error(
         dialog_service: &dyn DialogService,
         parent: Option<HWND>,
@@ -142,7 +146,7 @@ impl ErrorPresenter {
         dialog_service.show_error_message(parent, title, &message);
     }
 
-    /// エラーダイアログを表示する（タイトルも自動生成）
+    /// Shows an error dialog (the title is also generated automatically)
     pub fn show_error_with_default_title(
         dialog_service: &dyn DialogService,
         parent: Option<HWND>,
@@ -163,11 +167,11 @@ mod tests {
         crate::tests::i18n::init_i18n();
     }
 
-    /// モックが記録する `(title, message)`。
+    /// The `(title, message)` the mock records.
     ///
-    /// 親 `HWND` は記録しない（#2044）。どのテストも読まないうえ、`HWND` は生ポインタなので
-    /// 持つと `DialogService: Send + Sync` を満たすために `unsafe impl` が要る。検査だけを
-    /// 黙らせる `unsafe` を、読まれない値のために置かない。
+    /// The parent `HWND` is not recorded (#2044). No test reads it, and `HWND` is a raw pointer, so
+    /// holding it would need an `unsafe impl` to satisfy `DialogService: Send + Sync`. Do not put
+    /// an `unsafe` that only silences the check there for a value nobody reads.
     type ErrorCall = (String, String);
 
     struct MockProgressDialog;
@@ -543,8 +547,9 @@ mod tests {
         }
     }
 
-    /// 包み型の `cause` に訳す文言が入れ子になっていても、内側まで同じロケールで解決する（#2363）。
-    /// 以前はログ用の `Display`（`Authentication error: error-detail-not-signed-in`）が差し込まれていた。
+    /// Even if a translatable text is nested in the `cause` of a wrapper type, it is resolved in
+    /// the same locale down to the innermost (#2363). Previously the `Display` for logs
+    /// (`Authentication error: error-detail-not-signed-in`) was inserted.
     #[test]
     fn localize_resolves_nested_detail() {
         setup();
@@ -560,11 +565,11 @@ mod tests {
         let message = ErrorPresenter::localize(&wrapped);
         assert!(
             message.contains(&resolved_inner),
-            "入れ子の原因が解決されていない: {message}"
+            "the nested cause is not resolved: {message}"
         );
         assert!(
             !message.contains(&log_inner) && !message.contains("error-detail-"),
-            "ログ用の文言（生のキー）が出ている: {message}"
+            "the wording for logs (a raw key) appears: {message}"
         );
     }
 
@@ -633,40 +638,42 @@ mod tests {
         }
     }
 
-    /// 経路の判定（トーストか、モーダルか）を直に固定する（#1957）。
+    /// Pins the route decision (toast or modal) directly (#1957).
     ///
-    /// この述語は [`ErrorPresenter::notify_parts`] と、投函の配送先
-    /// （`app_messages::notify_user` の区間 1）の**両方**が引く。配送先はここが偽を返す
-    /// ときだけ借用を閉じてからモーダルへ行くので、**反転すると借用を握ったまま
-    /// `MessageBoxW` を開く**——`tests/modal_dialog_borrow_test.rs` は関数のシグネチャしか
-    /// 見ないので、そちらでは捕まらない。
+    /// This predicate is consulted by **both** [`ErrorPresenter::notify_parts`] and the delivery
+    /// target of the post (segment 1 of `app_messages::notify_user`). The delivery target closes
+    /// the borrow and goes to the modal only when this returns false, so **if it were inverted it
+    /// would open `MessageBoxW` while still holding the borrow** —
+    /// `tests/modal_dialog_borrow_test.rs` looks only at function signatures, so it would not
+    /// catch that.
     ///
-    /// 通し（`notify_parts` 越し）で測れないのは、テスト用の `WindowState` が
-    /// `toast_manager: None` 固定だから（載せるのは `main_window.rs` の 1 か所だけ）。
-    /// **トーストへ行く枝はどのテストも通らない**ので、述語の側を直に見る。
+    /// It cannot be measured end to end (through `notify_parts`) because the test `WindowState` has
+    /// `toast_manager: None` fixed (the only place that sets it is one spot in `main_window.rs`).
+    /// **No test passes through the branch that goes to the toast**, so the predicate is examined
+    /// directly.
     #[test]
     fn routes_to_toast_only_for_non_blocking_with_a_toast_manager() {
         for severity in [ErrorSeverity::Notice, ErrorSeverity::Recoverable] {
             assert!(
                 ErrorPresenter::routes_to_toast(Some(severity), true),
-                "{severity:?} はトーストで出す"
+                "{severity:?} is shown as a toast"
             );
             assert!(
                 !ErrorPresenter::routes_to_toast(Some(severity), false),
-                "{severity:?} でも `ToastManager` が無ければダイアログへ落とす"
+                "even {severity:?} falls to a dialog without a `ToastManager`"
             );
         }
         assert!(
             !ErrorPresenter::routes_to_toast(Some(ErrorSeverity::Blocking), true),
-            "続行不能はトーストで流さない"
+            "a blocking error is not passed off as a toast"
         );
         assert!(
             !ErrorPresenter::routes_to_toast(None, true),
-            "深刻度を持たない通知（生の `show_error_message` 由来）は常にモーダル"
+            "a notification without a severity (from a raw `show_error_message`) is always modal"
         );
     }
 
-    /// 投函する側と同じ落とし方（`localize` + `severity`）で `notify_parts` を呼ぶ。
+    /// Calls `notify_parts` with the same reduction as the poster (`localize` + `severity`).
     fn notify(service: &dyn DialogService, title: &str, error: &AppError) {
         ErrorPresenter::notify_parts(
             service,
@@ -682,7 +689,7 @@ mod tests {
     fn notify_routes_blocking_to_dialog() {
         setup();
         let (service, last_error) = MockDialogService::new();
-        // Blocking かつ toast_manager 未設定 → ダイアログへ。
+        // Blocking and toast_manager not set → to the dialog.
         notify(
             &service,
             "Title",
@@ -697,7 +704,8 @@ mod tests {
     fn notify_falls_back_to_dialog_when_no_toast_manager() {
         setup();
         let (service, last_error) = MockDialogService::new();
-        // Recoverable でも toast_manager 未設定なら通知を落とさずダイアログへフォールバック。
+        // Even for Recoverable, if toast_manager is not set it falls back to the dialog without
+        // dropping the notification.
         notify(
             &service,
             "Title",
