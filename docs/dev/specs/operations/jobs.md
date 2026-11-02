@@ -155,7 +155,10 @@ The upper list has four columns:
 
 **Cancel Job** is enabled only while a row of the upper list is selected. It posts
 `FileOpCancel` for the selected `JobId` (§1.4). The row then shows **Canceling** until the job ends and
-moves to the completed section as **Canceled**.
+moves to the completed section as **Canceled**. A queued job ends only when a worker takes it out, so
+in the Exclusive lane its row stays **Canceling** until the job ahead of it has finished (measured in
+#2837: a queued copy behind an 8 GiB copy showed Canceling within 155 ms of the click and left the
+list together with the running copy, about 12 seconds later; nothing was written for it).
 
 ### 3.5 Refresh
 
