@@ -260,7 +260,8 @@ fn collect_messages(tokens: proc_macro2::TokenStream, out: &mut Vec<Message>) {
     use proc_macro2::{Delimiter, TokenTree};
 
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    let punct_at = |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let punct_at =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
     for (i, tree) in trees.iter().enumerate() {
         let TokenTree::Ident(ident) = tree else {
             if let TokenTree::Group(g) = tree {
@@ -484,8 +485,14 @@ fn f() {
         ("assert!(ok, \"`決算` 日本語\");\n", 1),
         // Calls inside other macros and closures are found.
         ("let v = vec![x.expect(\"日本語\")];\n", 1),
-        ("macro_rules! m {\n    () => {\n        panic!(\"日本語\")\n    };\n}\n", 3),
-        ("thread::spawn(move || {\n    assert!(ok, \"日本語\");\n});\n", 2),
+        (
+            "macro_rules! m {\n    () => {\n        panic!(\"日本語\")\n    };\n}\n",
+            3,
+        ),
+        (
+            "thread::spawn(move || {\n    assert!(ok, \"日本語\");\n});\n",
+            2,
+        ),
     ] {
         assert_eq!(
             japanese_message_lines(src),
