@@ -12,20 +12,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// [`MockFileSystem::rename_batch_script`] の中身: `(改名できた添字, エラー文言)`。
+/// The content of [`MockFileSystem::rename_batch_script`]: `(indices that could be renamed,
+/// error text)`.
 pub type RenameBatchScript = (Vec<usize>, String);
 
-/// [`MockFileSystem::attribute_errors`] に注入するエラーの作り方（`AppError` は `Clone` でない）。
+/// How to build the error injected into [`MockFileSystem::attribute_errors`] (`AppError` is not
+/// `Clone`).
 pub type MakeError = fn() -> AppError;
 
-/// [`MockFileSystem::script_get_item`] の 1 回分（#2362）。
+/// One step of [`MockFileSystem::script_get_item`] (#2362).
 #[derive(Debug, Clone)]
 pub enum GetItemStep {
-    /// 在る。作成日時をこの値にした項目を返す。
+    /// It exists. Returns an item whose creation time is this value.
     Created(std::time::SystemTime),
-    /// 確かに無い（`PathNotFound`）。
+    /// It definitely does not exist (`PathNotFound`).
     NotFound,
-    /// 照会自体が失敗する（判定不能）。
+    /// The query itself fails (indeterminate).
     Fail(String),
 }
 
@@ -33,105 +35,129 @@ pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<Mutex<Vec<CallLog>>>,
     pub should_fail: Arc<Mutex<bool>>,
-    /// 恒久削除に対応すると宣言するか（#862）。既定は `true`（ローカル FS 相当）。
-    /// クラウド相当（ごみ箱送り）の挙動を再現したいテストは `set_permanent_delete_support(false)`。
+    /// Whether it declares support for permanent deletion (#862). Defaults to `true` (the
+    /// equivalent of the local FS). A test that wants to reproduce the behavior of a cloud
+    /// equivalent (sending to the Recycle Bin) uses `set_permanent_delete_support(false)`.
     pub permanent_delete_supported: Arc<Mutex<bool>>,
-    /// `create_file` が排他的な新規作成だと宣言するか（#1391）。既定は `true`（ローカル FS 相当）。
-    /// SFTP / クラウド相当（既存を上書きする作成）を再現したいテストは `set_exclusive_create_support(false)`。
+    /// Whether it declares that `create_file` is an exclusive new creation (#1391). Defaults to
+    /// `true` (the equivalent of the local FS). A test that wants to reproduce the SFTP / cloud
+    /// equivalent (a creation that overwrites an existing one) uses
+    /// `set_exclusive_create_support(false)`.
     pub exclusive_create_supported: Arc<Mutex<bool>>,
-    /// 仮想ごみ箱（#1434）の対象だと宣言するか。既定は `false`（既定実装と同じ）。
+    /// Whether it declares itself a target of the Virtual Trash (#1434). Defaults to `false`
+    /// (the same as the default implementation).
     pub virtual_trash_supported: Arc<Mutex<bool>>,
-    /// `supports_trash_restore`（#2712）の宣言。既定は `false`（既定実装と同じ）。
-    /// `true` のとき `restore_trashed` が [`CallLog::RestoreTrashed`] を記録して成功する。
+    /// The declaration of `supports_trash_restore` (#2712). Defaults to `false` (the same as the
+    /// default implementation). When `true`, `restore_trashed` records
+    /// [`CallLog::RestoreTrashed`] and succeeds.
     pub trash_restore_supported: Arc<Mutex<bool>>,
-    /// `restore_trashed` が「ごみ箱にも無い」(`PathNotFound`) と返すパス(#2712)。既定は空＝全件戻る。
+    /// The paths for which `restore_trashed` answers "not in the Recycle Bin either"
+    /// (`PathNotFound`) (#2712). Defaults to empty = all of them are restored.
     pub trash_restore_gone: Arc<Mutex<Vec<PathBuf>>>,
-    /// `restore_trashed` が受け取った `TrashedItem` 列の記録（呼び出し 1 回につき 1 要素。#2713）。
+    /// The record of the `TrashedItem` lists that `restore_trashed` received (one element per
+    /// call. #2713).
     pub restored_items: Arc<Mutex<Vec<Vec<TrashedItem>>>>,
-    /// `item_location`（#2714）の基準。`Some(base)` なら `base.sibling_from_fs_path(path)` を返す。
-    /// 既定は `None`（既定実装と同じ）。
+    /// The basis of `item_location` (#2714). With `Some(base)`, it returns
+    /// `base.sibling_from_fs_path(path)`. Defaults to `None` (the same as the default
+    /// implementation).
     pub item_location_base: Arc<Mutex<Option<crate::domain::virtual_path::VirtualPath>>>,
-    /// ごみ箱へ送れないと宣言するパス（#1706）。既定は空＝全部送れる。
+    /// The paths declared as unable to be sent to the Recycle Bin (#1706). Defaults to empty =
+    /// all of them can be sent.
     ///
-    /// **名前の形から自分で判定させない。** 判定そのものは実 FS
-    /// （`LocalFileSystem::can_move_to_trash`）の検査が持っており、モックが同じ規則を
-    /// 持つと UI の検査がモックの賢さで緑になる。ここは「この項目は送れない」という
-    /// 事実だけをテストが宣言する。
+    /// **Do not let the mock decide from the shape of a name.** The decision itself lives in the
+    /// check of the real FS (`LocalFileSystem::can_move_to_trash`); if the mock held the same
+    /// rule, the UI's check would go green thanks to the mock's cleverness. Here the test only
+    /// declares the fact "this item cannot be sent".
     pub untrashable_paths: Arc<Mutex<Vec<PathBuf>>>,
-    /// `try_exists` が `Err(AppError::Io(os error 59))` を返すパス（#2140）。ローカル FS が
-    /// NAS の瞬断で「分からない」を返す状態を模す。`exists` は登録が無いので `false`＝本番の
-    /// `exists` が `Err` を畳むのと同じ答えになる。
+    /// The paths for which `try_exists` returns `Err(AppError::Io(os error 59))` (#2140).
+    /// Imitates the state where the local FS answers "unknown" on a momentary NAS drop. `exists`
+    /// has no registration, so it is `false` = the same answer as the production `exists`, which
+    /// folds an `Err`.
     pub unknown_presence: Arc<Mutex<Vec<PathBuf>>>,
-    /// `delete_items` がごみ箱内パスを捕捉して返すか（#563 / #1757）。既定は `false`
-    /// ＝捕捉非対応（クラウド相当）で空 Vec を返す。`true` にすると 1 件ごとに
-    /// `$Recycle.Bin` 風のパスを作って返し、ローカル FS 相当の「可逆な削除」を模す。
+    /// Whether `delete_items` captures and returns the paths inside the Recycle Bin (#563 /
+    /// #1757). Defaults to `false` = capture is unsupported (the cloud equivalent) and it
+    /// returns an empty Vec. With `true`, it makes and returns a `$Recycle.Bin`-style path per
+    /// item, imitating the local FS's "reversible deletion".
     ///
-    /// 捕捉するパスの綴りに意味は無い（呼び出し側は往復させるだけ）。ここで作るのは
-    /// **件数と対応関係**だけで、実 FS の捕捉規則はローカル FS 側の検査が持つ。
+    /// The spelling of the captured path means nothing (the caller only round-trips it). What is
+    /// made here is only **the count and the correspondence**; the capture rules of the real FS
+    /// are checked on the local FS side.
     pub trash_capture: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// `rename` / `rename_batch` が受け取った `owner`（呼び出しごとに 1 要素、#2346）。
-    /// `rename_batch` の既定実装は項目ごとに `rename` を呼ぶので、そちらの分も入る。
+    /// The `owner` that `rename` / `rename_batch` received (one element per call, #2346). The
+    /// default implementation of `rename_batch` calls `rename` per item, so those are included
+    /// too.
     pub rename_owners: Arc<Mutex<Vec<Option<isize>>>>,
-    /// `create_file` が受け取った `owner`（呼び出しごとに 1 要素、#2344）。
+    /// The `owner` that `create_file` received (one element per call, #2344).
     pub create_file_owners: Arc<Mutex<Vec<Option<isize>>>>,
-    /// 仕込むと `rename_batch` が既定実装の代わりにこの結果を返す（#2346）。
-    /// `(改名できた添字, エラー文言)`。ローカル FS の「失敗しても止まらず一部だけ改名」を模す。
+    /// When set, `rename_batch` returns this result instead of the default implementation
+    /// (#2346). `(indices that could be renamed, error text)`. Imitates the local FS's "does not
+    /// stop on a failure and renames only some".
     pub rename_batch_script: Arc<Mutex<Option<RenameBatchScript>>>,
-    /// `rename_batch` が受け取った `intent`（呼び出しごとに 1 要素、#2366）。
+    /// The `intent` that `rename_batch` received (one element per call, #2366).
     pub rename_batch_intents: Arc<Mutex<Vec<crate::domain::file_system::RenameIntent>>>,
-    /// `set_attributes_masked` が受け取った `(パス, mask)`（呼び出しごとに 1 要素、#1464）。
-    /// 値の側は従来どおり [`CallLog::SetAttributes`] に積む——「呼ばれていない」を表明する
-    /// 既存のテストが、記録先が変わって素通りにならないため。
+    /// The `(path, mask)` that `set_attributes_masked` received (one element per call, #1464).
+    /// The value side is still pushed into [`CallLog::SetAttributes`] as before — so that
+    /// existing tests that assert "was not called" do not pass vacuously because the place
+    /// where it is recorded changed.
     pub attribute_masks: Arc<Mutex<Vec<(PathBuf, u32)>>>,
-    /// `set_attributes_masked` を項目別に失敗させる（#2668）。呼び出しの記録の後でその関数の
-    /// 結果を `Err` で返す。`should_fail` の全体失敗とは独立。
+    /// Makes `set_attributes_masked` fail per item (#2668). After the call is recorded, the
+    /// function's result is returned as `Err`. Independent of the whole-FS failure of
+    /// `should_fail`.
     pub attribute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
-    /// `update_timestamps` を項目別に失敗させる（#2672）。`attribute_errors` と同じ形で、
-    /// 呼び出しの記録の後に `Err` を返す。型を持てるので `Io` の種別などを注入できる。
+    /// Makes `update_timestamps` fail per item (#2672). The same shape as `attribute_errors`:
+    /// it returns `Err` after the call is recorded. Because it can hold a type, a kind of `Io`
+    /// and the like can be injected.
     pub timestamp_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
-    /// `execute`（既定の動作で開く）を項目別に失敗させる（#2904）。`attribute_errors` と同じ形で、
-    /// 呼び出しの記録の後に `Err` を返す。型を持てるので、セキュリティ警告のキャンセル
-    /// （`OperationCancelled`）と本物の起動失敗（`Io`）を打ち分けられる。
+    /// Makes `execute` (open with the default action) fail per item (#2904). The same shape as
+    /// `attribute_errors`: it returns `Err` after the call is recorded. Because it can hold a
+    /// type, the cancellation of a security warning (`OperationCancelled`) and a genuine launch
+    /// failure (`Io`) can be told apart.
     pub execute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
-    /// `get_item(path)` を失敗させるパス（#1984）。
+    /// The paths for which `get_item(path)` fails (#1984).
     ///
-    /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
-    /// 既存 22 か所の `set_error` 呼び出しの意味が変わるため（多くは書き込み側を失敗させる
-    /// 意図で、出所の `get_item` は成功する前提で書かれている）。
+    /// It is a **separate slot** from [`errors`](Self::errors) because making that one apply to
+    /// `get_item` too would change the meaning of the existing 22 `set_error` calls (most are
+    /// meant to fail the write side, and are written on the premise that the source's
+    /// `get_item` succeeds).
     pub get_item_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// `delete_items_permanently(path)` だけを失敗させるパス（#2362）。
+    /// The paths for which only `delete_items_permanently(path)` fails (#2362).
     ///
-    /// [`errors`](Self::errors) は同じパスの改名にも効くので、「改名はできるが恒久削除は
-    /// できない」（作成はできるが削除できない ACL の下で作ったリンク）を表せない。
+    /// [`errors`](Self::errors) also applies to renaming the same path, so it cannot express
+    /// "it can be renamed but cannot be permanently deleted" (a link made under an ACL that
+    /// allows creation but not deletion).
     pub permanent_delete_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// `get_item(path)` が呼ばれるたびに先頭から 1 つずつ返す結果（#2362）。尽きたら通常の
-    /// 振る舞いへ戻る。同じパスの項目が途中で入れ替わる・消える・照会できなくなる、を演じる。
+    /// The results returned one at a time from the front each time `get_item(path)` is called
+    /// (#2362). When exhausted, it goes back to the normal behavior. It plays out the item at
+    /// the same path being swapped, disappearing or becoming unqueryable midway.
     pub get_item_script: Arc<Mutex<HashMap<PathBuf, std::collections::VecDeque<GetItemStep>>>>,
-    /// `list_directory` が**中断トークンを渡されたか**（呼び出しごとに 1 要素、#1984）。
+    /// Whether `list_directory` **was passed a cancel token** (one element per call, #1984).
     ///
-    /// 渡されたかだけを記録して、モック側では見ない。「トークンを FS まで届けているか」は
-    /// 呼び出し側の責任で、**届いた後にどう効かせるかは各 FS の契約**だから
-    /// （`local_filesystem::query` は列挙ループの中で見ている）。
+    /// It records only whether it was passed and the mock does not look at it. "Does it carry
+    /// the token as far as the FS" is the caller's responsibility, and **how it takes effect
+    /// after arriving is each FS's contract** (`local_filesystem::query` looks at it inside the
+    /// listing loop).
     pub list_cancel_supplied: Arc<Mutex<Vec<bool>>>,
-    /// `open_read_bounded` が中断トークンを渡されたか（呼び出しごとに 1 要素、#2108）。
+    /// Whether `open_read_bounded` was passed a cancel token (one element per call, #2108).
     ///
-    /// 渡されたかだけを記録して、モック側では見ない。
+    /// It records only whether it was passed and the mock does not look at it.
     pub open_read_bounded_cancel_supplied: Arc<Mutex<Vec<bool>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
-    /// `open_read_bounded()` が [`AppError::ArchiveEntryTooLarge`] を返すパス（#1094）。
+    /// The paths for which `open_read_bounded()` returns [`AppError::ArchiveEntryTooLarge`]
+    /// (#1094).
     ///
-    /// 逐次読みできない形式（RAR）は上限を超えるエントリの先頭だけを取り出せず、この型で
-    /// 「先頭だけは読めない」と伝える契約。**「読めない」ではない**ので、呼び出し側が
-    /// 全体読みへフォールバックするかどうかはここを仕込まないと検証できない。
+    /// A format that cannot be read sequentially (RAR) cannot extract only the head of an entry
+    /// over the limit, and the contract is to say "only the head cannot be read" with this type.
+    /// It is **not "cannot be read"**, so whether the caller falls back to reading the whole
+    /// entry cannot be verified unless this is set up.
     pub bounded_too_large: Arc<Mutex<Vec<PathBuf>>>,
-    /// `open_read()` が [`AppError::Unsupported`] を返すパス（#1878）。
+    /// The paths for which `open_read()` returns [`AppError::Unsupported`] (#1878).
     ///
-    /// 本体バイトを持たない項目——Box の `web_link`（#1864）や Google Drive のネイティブ形式
-    /// （#1868）——を模す。`read_data` を仕込まないだけでも `open_read` は失敗するが、それは
-    /// 「テストの仕込み漏れ」と区別が付かない。**意図した失敗であること**を綴りで示すために
-    /// 別の口にしてある。
+    /// Imitates items that have no body bytes — Box's `web_link` (#1864) and Google Drive's
+    /// native formats (#1868). `open_read` also fails merely by not setting up `read_data`, but
+    /// that cannot be told apart from "the test forgot to set it up". It is a separate slot to
+    /// show in its spelling that **the failure is intended**.
     pub open_read_unsupported: Arc<Mutex<Vec<PathBuf>>>,
     /// Byte data written via `open_write()` / `MockWriter::flush()`.
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
@@ -139,8 +165,9 @@ pub struct MockFileSystem {
     pub open_write_fail: Arc<Mutex<bool>>,
     /// When true, `begin_write_batch()` fails (#1477).
     pub begin_batch_fail: Arc<Mutex<bool>>,
-    /// `begin_write_batch()` / `commit_write_batch()` の呼び出し回数（#1477）。`calls` へ積むと
-    /// 呼び出し列を厳密に比べる既存テストが崩れるので別枠。
+    /// The number of calls to `begin_write_batch()` / `commit_write_batch()` (#1477). It is a
+    /// separate slot because pushing them into `calls` would break existing tests that compare
+    /// the call list strictly.
     pub begin_batch_calls: Arc<Mutex<usize>>,
     pub commit_batch_calls: Arc<Mutex<usize>>,
     /// When true, `commit_write_batch()` fails (#1477).
@@ -150,210 +177,250 @@ pub struct MockFileSystem {
     pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
     /// Paths that `get_item()` should report as `FileType::Dir`.
     pub dir_paths: Arc<Mutex<Vec<PathBuf>>>,
-    /// `get_item()` が `FileType::Symlink` を返すパス（#2879）。リンクをたどらない FS
-    /// （FTP の `stat` は親の LIST から引く）を再現する。
+    /// The paths for which `get_item()` returns `FileType::Symlink` (#2879). Reproduces an FS
+    /// that does not follow links (FTP's `stat` is looked up from the parent's LIST).
     pub symlink_paths: Arc<Mutex<Vec<PathBuf>>>,
-    /// `get_item()` が返す**表示名**の上書き（#1855）。
+    /// An override of the **display name** that `get_item()` returns (#1855).
     ///
-    /// 既定は `path.file_name()` だが、それでは**パスの綴りに書けない名前**を持つ FS を模せない
-    /// ——Google Drive は項目名に `/` と `\` を許す一方、Windows の `Path` はどちらも区切りとして
-    /// 割る。名前とパスが 1 対 1 でない FS（フラット id 系）が出所になる経路は、ここを仕込んで
-    /// 初めて再現できる。
+    /// The default is `path.file_name()`, but that cannot imitate an FS that has **names that
+    /// cannot be written in the spelling of a path** — Google Drive allows `/` and `\` in an
+    /// item name, while Windows' `Path` splits on both as separators. A route whose source is an
+    /// FS where names and paths are not one-to-one (flat-id systems) can only be reproduced by
+    /// setting this up.
     pub item_names: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// `file_identity()` が返す実体の識別子（#1466）。仕込んでいないパスは `None`（クラウド等、
-    /// 識別子を取れない FS 相当）。別パスに同じ値を仕込むと「別名」を模せる。
+    /// The identifier of the real entity that `file_identity()` returns (#1466). A path that is
+    /// not set up gives `None` (the equivalent of an FS that cannot obtain an identifier, such
+    /// as the cloud). Setting the same value on another path imitates an "alias".
     pub file_identities: Arc<Mutex<HashMap<PathBuf, FileIdentity>>>,
-    /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
-    /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
+    /// When true, `as_shell_actionable()` returns `Some(self)` (regarded as having the
+    /// Recycle Bin capability of the local FS). For the reversibility tests of the Undo
+    /// foundation (#560).
     pub shell_actionable: bool,
-    /// When true, ごみ箱の恒久削除（`empty_recycle_bin` / `delete_recycle_bin_items`）が
-    /// **実体を 1 件も消さずに `Ok` で返る**（#1765）。実機ではシェルの確認ダイアログを
-    /// 「いいえ」で閉じたときがこれで、戻り値からは成功と区別できない。
+    /// When true, the permanent deletion of the Recycle Bin (`empty_recycle_bin` /
+    /// `delete_recycle_bin_items`) **returns `Ok` without deleting a single real entity**
+    /// (#1765). On a real machine this is what happens when the shell's confirm dialog is
+    /// closed with [No], and the return value cannot be told apart from a success.
     pub shell_delete_cancelled: bool,
-    /// 0 でなければ `delete_recycle_bin_items` が「**渡した分は消えたが n 件はごみ箱に
-    /// 見つからなかった**」を返す（#1765）。実績（消えた分）と `Err` が同時に返る形で、
-    /// どちらか一方しか運べない実装だと消えた分が履歴から落ちる（#1764 と同じ失敗）。
+    /// When not 0, `delete_recycle_bin_items` returns "**what was passed was deleted but n items
+    /// were not found in the Recycle Bin**" (#1765). The results (what was deleted) and an `Err`
+    /// come back at the same time, and an implementation that can carry only one of them drops
+    /// the deleted part from the history (the same failure as #1764).
     ///
-    /// どの項目が見つからなかったかまではモデル化しない（実装は突き合わせで決める）。
+    /// It does not model which items were not found (the implementation decides that by
+    /// matching).
     pub shell_delete_missing: usize,
-    /// When true, ごみ箱からの復元（`restore_items` / `restore_all_items`）が**実体を 1 件も
-    /// 戻さずに `Ok` で返る**（#1784）。実機では空のごみ箱で「すべて元に戻す」を実行した場合と、
-    /// 衝突ダイアログを「キャンセル」で閉じた場合がこれで、戻り値からは成功と区別できない。
+    /// When true, restoring from the Recycle Bin (`restore_items` / `restore_all_items`)
+    /// **returns `Ok` without restoring a single real entity** (#1784). On a real machine this
+    /// is what happens when "Restore all items" is run on an empty Recycle Bin, and when the
+    /// conflict dialog is closed with [Cancel]; the return value cannot be told apart from a
+    /// success.
     pub shell_restore_nothing: bool,
-    /// When true, `as_web_openable()` returns `Some(self)`（クラウド相当、#857）。
-    /// `document_url()` / `browser_url()` は対応するマップに登録が無ければ
-    /// `PathNotFound` を返す。
+    /// When true, `as_web_openable()` returns `Some(self)` (the cloud equivalent, #857).
+    /// `document_url()` / `browser_url()` return `PathNotFound` if the corresponding map has no
+    /// registration.
     ///
-    /// 注意: URL を登録して実行経路を通すと、presentation 側は実際に `ShellExecuteW`
-    /// を呼ぶ。CI で外部アプリを起動しないよう、分岐の検証は**未登録（＝失敗）**の
-    /// まま行うこと。
+    /// Note: if a URL is registered and the execute route is taken, the presentation side
+    /// actually calls `ShellExecuteW`. So that CI does not launch an external app, verify the
+    /// branches while leaving it **unregistered (= failing)**.
     pub web_openable: bool,
-    /// `as_exportable()` を `Some` にするか（#1874）。
+    /// Whether `as_exportable()` is `Some` (#1874).
     pub exportable: bool,
-    /// 書き出し形式の選択（#1885）。既定は Drive 自身のダウンロード既定（＝#1874 の固定値）。
+    /// The choice of export formats (#1885). Defaults to Drive's own download default (= the
+    /// fixed value of #1874).
     pub export_formats: crate::domain::google_export::GoogleExportFormats,
-    /// `document_url()` が返す URL。パス→URL（#858）。
+    /// The URL that `document_url()` returns. Path -> URL (#858).
     pub document_urls: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// `browser_url()` が返す URL。パス→URL（#858）。
+    /// The URL that `browser_url()` returns. Path -> URL (#858).
     pub browser_urls: Arc<Mutex<HashMap<PathBuf, String>>>,
-    /// フラットID系クラウド(Box/GD)模擬（#774）: `dir` → その直下に存在する名前の集合。
-    /// `resolve_existing` がこの集合を名前照合し、一致すれば実 id 相当のパスを返す。合成パスは
-    /// 有効な id にならないため、フラットID系では `exists` は（別途登録しない限り）false のまま。
+    /// A simulation of a flat-ID cloud (Box/GD) (#774): `dir` -> the set of names that exist
+    /// directly under it. `resolve_existing` checks names against this set and, on a match,
+    /// returns a path equivalent to a real id. A synthetic path never becomes a valid id, so for
+    /// flat-ID systems `exists` stays false (unless registered separately).
     pub flat_id_children: Arc<Mutex<HashMap<PathBuf, Vec<String>>>>,
-    /// `requires_create_before_write()` の戻り値。フラットID系模擬では `true`。
+    /// The return value of `requires_create_before_write()`. `true` in the flat-ID simulation.
     pub requires_create: bool,
-    /// `list_drives()` が返すドライブ一覧。既定は本番ローカル FS と同じ**末尾 `\` 付き**の
-    /// 1 台構成（`"C:\"`）。複数台やホットプラグ後の一覧は `with_drives` で差し替える。
+    /// The list of drives that `list_drives()` returns. Defaults to a one-drive configuration
+    /// (`"C:\"`) **with a trailing `\`**, the same as the production local FS. A list with
+    /// several drives or after a hot plug is swapped in with `with_drives`.
     pub drives: Arc<Mutex<Vec<String>>>,
-    /// `get_display_name` が返す表示名（パス → 名前）。登録の無いパスはトレイト既定と同じ答え（`file_name()`）。
-    /// Shell の表示名（`shell:Desktop` → 「デスクトップ」）を引く経路の結線を見るテストが使う（#2415）。
+    /// The display name that `get_display_name` returns (path -> name). A path with no
+    /// registration gets the same answer as the trait default (`file_name()`).
+    /// Used by tests that check the wiring of the route that looks up the shell's display name
+    /// (`shell:Desktop` -> `デスクトップ`) (#2415).
     pub display_names: HashMap<PathBuf, String>,
-    /// `timestamp_change_support()` の戻り値。既定は `None`（非対応）。
+    /// The return value of `timestamp_change_support()`. Defaults to `None` (unsupported).
     ///
-    /// 「更新日時だけ対応」（Google Drive 相当）は `read_timestamps` を持たないため、
-    /// ダイアログ初期値も Undo の旧値も `get_item` の `last_modified` だけが供給元になる。
-    /// その経路の分岐（#1527）を固定するために差し替えられるようにしてある。
+    /// "Only the modified time is supported" (the Google Drive equivalent) has no
+    /// `read_timestamps`, so the only source of both the dialog's initial values and the Undo's
+    /// old values is the `last_modified` of `get_item`. It can be swapped in to pin the branch
+    /// of that route (#1527).
     pub timestamp_support: TimestampSupport,
-    /// `get_item()` が返す `last_modified`。既定は `None`（＝更新日時を持たない FS 相当）。
+    /// The `last_modified` that `get_item()` returns. Defaults to `None` (= the equivalent of an
+    /// FS that has no modified time).
     pub item_last_modified: Option<std::time::SystemTime>,
-    /// `supports_attribute_change()` の戻り値。既定は `false`（非対応）。
+    /// The return value of `supports_attribute_change()`. Defaults to `false` (unsupported).
     pub attribute_change: bool,
-    /// `supports_zone_identifier_removal()` の戻り値。既定は `false`（非対応、#1373）。
+    /// The return value of `supports_zone_identifier_removal()`. Defaults to `false`
+    /// (unsupported, #1373).
     pub zone_identifier_removal: bool,
-    /// `fetched_copy_zone()` の戻り値。`None`（未設定）なら trait 既定（Internet、#2896）。
+    /// The return value of `fetched_copy_zone()`. `None` (unset) gives the trait default
+    /// (Internet, #2896).
     pub fetched_copy_zone: Option<Option<crate::domain::zone_identifier::ZoneId>>,
-    /// `as_watchable()` が `Some(self)` を返すか（ローカル FS 相当、#1375）。既定は `false`。
+    /// Whether `as_watchable()` returns `Some(self)` (the local FS equivalent, #1375). Defaults
+    /// to `false`.
     ///
-    /// 既定を偽にしてあるのは、ディレクトリ監視を持つのが本番でもローカル FS だけで、
-    /// 監視と無関係なテストの挙動を変えないため。監視の装着そのものを観測したいテストが
-    /// [`watchable`](Self::watchable) で開く。
+    /// The default is false because in production too only the local FS has directory watching,
+    /// and so as not to change the behavior of tests unrelated to watching. A test that wants to
+    /// observe the attachment of a watch itself opens it with [`watchable`](Self::watchable).
     pub watchable: bool,
-    /// `watch()` が受け取った `(パス, デバウンス窓)`（#1375）。
+    /// The `(path, debounce window)` that `watch()` received (#1375).
     ///
-    /// **監視を張ったかどうかは呼び出し側の状態だけでは分からない**（張らなかったときも
-    /// スロットは `None` のまま）ため、装着の有無・回数・渡されたデバウンス窓はここで観測する。
+    /// **Whether a watch was set up cannot be told from the caller's state alone** (the slot
+    /// stays `None` when none was set up either), so the presence, the count and the debounce
+    /// window passed of the attachment are observed here.
     pub watch_log: Arc<Mutex<Vec<(PathBuf, std::time::Duration)>>>,
-    /// `watch_subtree()` が受け取った `(パス, デバウンス窓)`（#2250 M1）。`watch_log` とは別に
-    /// 記録することで、テストが「再帰監視が要求されたか」を非再帰と区別して観測できる。
+    /// The `(path, debounce window)` that `watch_subtree()` received (#2250 M1). Recording it
+    /// separately from `watch_log` lets a test observe "was a recursive watch requested"
+    /// distinctly from a non-recursive one.
     pub watch_subtree_log: Arc<Mutex<Vec<(PathBuf, std::time::Duration)>>>,
-    /// `get_item()` が返す `attributes`。既定は 0。
+    /// The `attributes` that `get_item()` returns. Defaults to 0.
     ///
-    /// ツリー入口の属性変更（#1620）では `FileItem` が無いため、ここが Undo の旧属性の唯一の
-    /// 供給元になる。その経路を固定するために差し替えられるようにしてある。
+    /// An attribute change at the tree entrance (#1620) has no `FileItem`, so this is the only
+    /// source of the old attributes for the Undo. It can be swapped in to pin that route.
     pub item_attributes: u32,
-    /// `copy_items` が受け取った `ConflictResolver` が事前承認済みだったか（#940）。
+    /// Whether the `ConflictResolver` that `copy_items` received was already pre-approved
+    /// (#940).
     ///
-    /// 本番のローカル FS はこの宣言で OS の上書き確認 UI を出すかどうかを決める。ここを
-    /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
-    /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
+    /// The production local FS uses this declaration to decide whether to show the OS overwrite
+    /// confirm UI. Unless it is recorded here, a test cannot pin "does the sync transfer as
+    /// approved", and it would be noticed only on a real machine (an OS dialog appears for an
+    /// overwrite that should have been approved, and the sync stops).
     pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
-    /// `native_move_rewrites_data` の答え（#2621）。既定 `false`（同一ボリュームの付け替え相当）。
-    /// 真にするとボリュームをまたぐローカル移動の振る舞い（検証つきならコピー → 照合 → 削除）を測れる。
+    /// The answer of `native_move_rewrites_data` (#2621). Defaults to `false` (the equivalent of
+    /// re-pointing within the same volume). Setting it true lets a test measure the behavior of
+    /// a local move across volumes (with verification: copy -> check -> delete).
     pub native_move_rewrites: Arc<Mutex<bool>>,
-    /// `copy_items_partial(.., collect_verify_pairs = true)` で、着いたトップレベルの対を
-    /// `verify_pairs` へ返すか（#2621）。既定 `false`（控えない FS＝`None`）。ローカル FS の
-    /// シェル転送の捕捉を模す。
+    /// Whether `copy_items_partial(.., collect_verify_pairs = true)` returns the top-level pairs
+    /// that arrived into `verify_pairs` (#2621). Defaults to `false` (an FS that does not note
+    /// them = `None`). Imitates the capture of the local FS's shell transfer.
     pub reports_verify_pairs: Arc<Mutex<bool>>,
-    /// `copy_items_partial` が返す運ばれなかった行（#2621）。シェル転送の項目別の結末
-    /// （フォルダーの子のスキップ等）を模す。既定は空。
+    /// The rows not carried that `copy_items_partial` returns (#2621). Imitates the per-item
+    /// outcomes of a shell transfer (skipping the children of a folder, etc.). Defaults to
+    /// empty.
     pub copy_unfinished: Arc<Mutex<Vec<crate::domain::file_system::UnfinishedItem>>>,
-    /// `copy_items_partial` が返す着地を差し替える（#2621）。`Some` ならこれを返す——無人
-    /// モードが衝突したフォルダーへ降りて、頂点でなく子の着地だけを返す形を模す。
+    /// Replaces the landings that `copy_items_partial` returns (#2621). If `Some`, it returns
+    /// these — imitating the shape where the unattended mode descends into a conflicting folder
+    /// and returns only the landings of the children, not the top.
     pub copy_dests_override: Arc<Mutex<Option<Vec<TransferDest>>>>,
-    /// `copy_items` / `move_items` が受け取ったリゾルバの**無人モードの方針**
-    /// （`ConflictResolver::unattended()`）の列（#2017）。呼び出し 1 回につき 1 つ積む。
+    /// The list of **unattended-mode policies** (`ConflictResolver::unattended()`) of the
+    /// resolvers that `copy_items` / `move_items` received (#2017). One is pushed per call.
     ///
-    /// 設定の値でもダイアログの選択でも、ジョブへ届く形はこの 1 つなので、「どちらが勝った
-    /// か」はここで測る。`copy_preapproved` と同じく [`CallLog`] へ足さない（既存の突き合わせ
-    /// に方針まで主張させない）。
+    /// Whether it comes from the settings value or from the dialog choice, the form that
+    /// reaches the job is this single one, so "which one won" is measured here. Like
+    /// `copy_preapproved`, it is not added to [`CallLog`] (so that the existing matching does
+    /// not have to assert the policy too).
     pub transfer_unattended: Arc<Mutex<Vec<Option<crate::domain::job_ui::UnattendedPolicy>>>>,
-    /// `copy_items` / `move_items` が受け取った**宛先で名乗る名前**の列（#1479）。呼び出し
-    /// 1 回につき 1 本積む（`None` で呼ばれたら空の列）。
+    /// The list of **names to go by at the destination** that `copy_items` / `move_items`
+    /// received (#1479). One list is pushed per call (an empty list if called with `None`).
     ///
-    /// [`CallLog`] へ足さずに別の口にしてあるのは、`CallLog::CopyItems` を突き合わせている
-    /// 既存のテストが**改名を渡していないこと**まで主張してしまわないようにするため——
-    /// 集中複写（#1479）と関係の無い経路の期待値を書き換えると、そちらの変異が見えなくなる。
+    /// It is a separate slot instead of being added to [`CallLog`] so that existing tests that
+    /// match `CallLog::CopyItems` do not end up asserting that **no rename was passed** —
+    /// rewriting the expectations of a route unrelated to the flatten copy (#1479) would hide
+    /// the mutation on that side.
     pub transfer_dest_names: Arc<Mutex<Vec<Vec<Option<String>>>>>,
-    /// `copy_items` / `move_items` が実宛先（[`TransferDest`]）を捕捉して返すか（#1645）。
+    /// Whether `copy_items` / `move_items` capture and return the actual destinations
+    /// ([`TransferDest`]) (#1645).
     ///
-    /// 既定は `false`（クラウド相当＝捕捉非対応で空 `Vec`）。`true` にするとローカル FS 相当に
-    /// なり、src と同数の `TransferDest` を返す。**Undo の可逆判定（`clean`）は件数の一致で
-    /// 決まる**ので、捕捉しないままではその判定を検証できない。
+    /// Defaults to `false` (the cloud equivalent = capture unsupported, an empty `Vec`). With
+    /// `true` it becomes the local FS equivalent and returns as many `TransferDest`s as src.
+    /// **The reversibility decision of the Undo (`clean`) is decided by the counts matching**,
+    /// so that decision cannot be verified while nothing is captured.
     pub capture_transfer_dests: bool,
-    /// `remove_empty_dir` を `Err` で拒むパス（#2029）。
+    /// The paths for which `remove_empty_dir` refuses with an `Err` (#2029).
     ///
-    /// 実 FS では「空でない」が失敗理由だが、モックは `directory_listings` を転送で更新しない
-    /// ので、そこから判定させると全部が失敗する。ここは「このフォルダーは空でない」という
-    /// 事実だけをテストが宣言する。
+    /// On a real FS the reason for failing is "not empty", but the mock does not update
+    /// `directory_listings` on a transfer, so deciding from that would fail everything. Here the
+    /// test declares only the fact "this folder is not empty".
     pub nonempty_dirs: Arc<Mutex<Vec<PathBuf>>>,
-    /// `duplicate_item` が受け取った `cancellation_token` へ旗を立てるか（#2066）。
+    /// Whether `duplicate_item` raises the flag of the `cancellation_token` it received (#2066).
     ///
-    /// 受け取った旗が本物かを測るためのレバー。`true` にすると `duplicate_item` の呼び出し
-    /// 自身が成功しつつ、渡された旗を立てて次の項目の前で止まるかを検証できる。
+    /// A lever for measuring whether the flag it received is the real one. With `true`, the
+    /// `duplicate_item` call itself succeeds, and a test can verify that the flag it was passed
+    /// is raised and the job stops before the next item.
     pub raise_cancel_on_duplicate: Arc<Mutex<bool>>,
-    /// `duplicate_item` が**部分生成物を残して** `OperationCancelled` を返すか（#2066。
-    /// PR#2067 レビュー P1 で帰属を FS の戻り値へ移した）。
+    /// Whether `duplicate_item` returns `OperationCancelled` **leaving a partial product**
+    /// (#2066. Attribution moved to the FS's return value in the PR#2067 review P1).
     ///
-    /// 立てると `(Some(合成できない実 id を含むパス), Err(OperationCancelled))` を返す——
-    /// 合成パス（`join_child`）では表せない「FS が実際に作った器」を戻り値がそのまま運ぶ形を
-    /// 測るためのレバー。ジョブ層が `exists` の前後比較でなく戻り値をそのまま使うことを縛る。
+    /// When set, it returns `(Some(a path containing a real id that cannot be synthesized),
+    /// Err(OperationCancelled))` — a lever for measuring the shape where the return value
+    /// carries as is "the container the FS actually made", which a synthetic path
+    /// (`join_child`) cannot express. It binds the job layer to use the return value as is
+    /// rather than comparing `exists` before and after.
     pub cancel_inside_duplicate_leaving_partial: Arc<Mutex<bool>>,
-    /// `supports_link_creation()` の戻り値（#1342）。既定は `true`。
+    /// The return value of `supports_link_creation()` (#1342). Defaults to `true`.
     pub link_creation_supported: Arc<Mutex<bool>>,
-    /// `name_equivalence()` が返す値（既定は `IgnoreCase`、#1459 セルフレビュー）。
+    /// The value that `name_equivalence()` returns (defaults to `IgnoreCase`, #1459
+    /// self-review).
     ///
-    /// 逆ペイン転写（`mark_copy_controller`）のような「両ペインの FS の厳しい方に従う」照合を
-    /// 検査するとき、片方のペインだけ [`NameEquivalence::Exact`] を宣言させるために使う。
+    /// Used to make only one pane declare [`NameEquivalence::Exact`] when checking a comparison
+    /// that "follows the stricter of the two panes' FS", such as copying marks to the opposite pane
+    /// (`mark_copy_controller`).
     pub name_equivalence: Arc<Mutex<NameEquivalence>>,
-    /// `filesystem_location()` の戻り値（`from` → `to`、#2299）。既定は空＝全て `None`
-    /// （実フォルダーへ解決しない Shell の場所を模す）。`with_filesystem_location` で登録した
-    /// パスだけ `Some` を返す。
+    /// The return value of `filesystem_location()` (`from` -> `to`, #2299). Defaults to empty =
+    /// all `None` (imitating a Shell location that does not resolve to a real folder). Only
+    /// paths registered with `with_filesystem_location` return `Some`.
     pub filesystem_locations: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
-    /// [`FileSystem::namespace_parsing_name`] が返す正規の解析名（#2416）。既定は空
-    /// （別名を持たない場所を模す）。`with_namespace_parsing_name` で登録したパスだけ `Some`。
+    /// The canonical parsing name that [`FileSystem::namespace_parsing_name`] returns (#2416).
+    /// Defaults to empty (imitating a location with no alias). Only paths registered with
+    /// `with_namespace_parsing_name` give `Some`.
     pub namespace_parsing_names: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallLog {
     ListDirectory(PathBuf),
-    /// 存在確認 1 回。`exists` と `try_exists` の**どちらも**積む（#2138）——「存在を確かめて
-    /// いない」を固定するテストが、被テストがどちらの口を引くかに依存しないため。
+    /// One existence check. Both `exists` and `try_exists` push it (#2138) — so that a test that
+    /// pins "existence was not checked" does not depend on which entry point the code under
+    /// test goes through.
     Exists(PathBuf),
     SetAttributes(PathBuf, u32),
-    /// `WritableFileSystem::remove_zone_identifier`（#1373）。
+    /// `WritableFileSystem::remove_zone_identifier` (#1373).
     RemoveZoneIdentifier(PathBuf),
-    /// `(親, 名前)`（#1855）。`CreateFile` と同じ対で記録する——連結した 1 本で持つと、
-    /// 名前に区切りを含むときにどちらの綴りだったかがログから消える。
+    /// `(parent, name)` (#1855). Recorded as the same pair as `CreateFile` — if kept as one
+    /// joined path, which spelling it was would vanish from the log when the name contains a
+    /// separator.
     CreateDir(PathBuf, String),
     CreateFile(PathBuf, String),
     Rename(PathBuf, String),
-    /// `WritableFileSystem::rename_without_elevation`（#2347）。[`Rename`](Self::Rename) と分けて
-    /// 記録するのは、昇格の UI を出しうる改名を使っていないことをテストで言うため。
+    /// `WritableFileSystem::rename_without_elevation` (#2347). It is recorded apart from
+    /// [`Rename`](Self::Rename) so that a test can say that a rename that may show the elevation
+    /// UI was not used.
     RenameWithoutElevation(PathBuf, String),
     DeleteItems(Vec<PathBuf>),
-    /// ごみ箱を経由しない恒久削除（#862）。
+    /// Permanent deletion that does not go through the Recycle Bin (#862).
     DeleteItemsPermanently(Vec<PathBuf>),
-    /// `WritableFileSystem::delete_permanently_without_elevation`（#2368）。
-    /// [`DeleteItemsPermanently`](Self::DeleteItemsPermanently) と分けて記録するのは、昇格の
-    /// UI を出しうる恒久削除を使っていないことをテストで言うため。
+    /// `WritableFileSystem::delete_permanently_without_elevation` (#2368).
+    /// It is recorded apart from [`DeleteItemsPermanently`](Self::DeleteItemsPermanently) so that
+    /// a test can say that a permanent deletion that may show the elevation UI was not used.
     DeletePermanentlyWithoutElevation(Vec<PathBuf>),
-    /// `WritableFileSystem::remove_empty_dir`（#2029）。呼ばれた順が深い順であることを
-    /// テストで見る。
+    /// `WritableFileSystem::remove_empty_dir` (#2029). A test checks that the order of calls is
+    /// deepest first.
     RemoveEmptyDir(PathBuf),
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
-    /// `WritableFileSystem::duplicate_item`。`(複製元, 複製先ディレクトリ, 生成する名前)`。
-    /// 宛先まで記録する（#2261）のは、項目ごとに違う宛先が実際に FS へ届いたことを見るため。
+    /// `WritableFileSystem::duplicate_item`. `(duplicate source, destination directory, name to
+    /// create)`. The destination is recorded too (#2261) to see that the destination, which
+    /// differs per item, actually reached the FS.
     DuplicateItem(PathBuf, PathBuf, String),
-    /// `WritableFileSystem::create_link`（#1342）。`(宛先ディレクトリ, 名前, リンク先, 種別)`。
-    /// **種別まで記録する**のは、`LinkMode` → `LinkKind` の落とし方がジョブを通って FS まで
-    /// 届いたことをテストで突き合わせるため。
+    /// `WritableFileSystem::create_link` (#1342). `(destination directory, name, link target,
+    /// kind)`. **The kind is recorded too** so that a test can match that the way `LinkMode` is
+    /// lowered to `LinkKind` reached the FS through the job.
     CreateLink(PathBuf, String, PathBuf, crate::domain::link::LinkKind),
     UpdateTimestamps(PathBuf),
-    /// 圧縮要求（元パス群, 宛先, 形式, パスワード, 圧縮レベル）。**形式・鍵・レベルまで
-    /// 記録する**のは、UI で選んだ指定がジョブを通って FS まで届いたことをテストで
-    /// 突き合わせるため（#866 / #1650 / #1454）。記録しない引数は取り違えても素通りする。
+    /// A compress request (source paths, destination, format, password, compression level).
+    /// **The format, key and level are recorded too** so that a test can match that the choices
+    /// made in the UI reached the FS through the job (#866 / #1650 / #1454). An argument that is
+    /// not recorded would slip through even if mixed up.
     CompressItems(
         Vec<PathBuf>,
         PathBuf,
@@ -361,57 +428,64 @@ pub enum CallLog {
         Option<String>,
         CompressionLevel,
     ),
-    /// 展開要求（書庫, 展開先, UI で選ばれた指定）。**指定まで記録する**のは
-    /// [`CallLog::CompressItems`] と同じ理由——記録しない引数は取り違えても素通りするので、
-    /// 「ダイアログのチェックが FS まで届いたか」（#1364）をテストから区別できなくなる。
+    /// An extract request (archive, extract destination, the choices made in the UI). **The
+    /// choices are recorded too** for the same reason as [`CallLog::CompressItems`] — an
+    /// argument that is not recorded slips through even if mixed up, so a test could no longer
+    /// tell "did the dialog's check reach the FS" (#1364).
     ExtractItems(
         PathBuf,
         PathBuf,
         crate::domain::archive_format::ExtractOptions,
     ),
     OpenRead(PathBuf),
-    /// `FileSystem::open_read_bounded`（上限付き読み取り、#1091）。上限を検証できるよう
-    /// `OpenRead` とは別に記録する（呼び出し側が上限を FS へ渡しているかは、読んだバイト数
-    /// だけでは区別できない）。
+    /// `FileSystem::open_read_bounded` (bounded read, #1091). Recorded apart from `OpenRead` so
+    /// that the limit can be verified (whether the caller passes the limit to the FS cannot be
+    /// told from the number of bytes read alone).
     OpenReadBounded(PathBuf, u64),
-    /// `(宛先, サイズヒント)`。**ヒントまで記録する**のは、これが誤ると宛先のクラウドが
-    /// 誤った総量で `Content-Range` を組むため（#1874。変換して書き出す項目では一覧の
-    /// `size` が本体バイトの量ではない）。宛先のパスだけでは取り違えを区別できない。
+    /// `(destination, size hint)`. **The hint is recorded too** because if it is wrong, the
+    /// destination cloud builds `Content-Range` with a wrong total (#1874. For an item that is
+    /// converted and written out, the listing's `size` is not the amount of body bytes). The
+    /// destination path alone cannot tell the mix-up.
     OpenWrite(PathBuf, Option<u64>),
-    /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
+    /// `ShellActionFileSystem::execute` (to verify the branch of the execute route, #857).
     Execute(PathBuf),
-    /// `ShellActionFileSystem::edit`（`E` の分岐検証用、#1886）。[`CallLog::Execute`] と
-    /// **別に記録する**——`E` と `X` はどちらもシェルへ渡すが、対象の FS を決める経路が
-    /// 分かれていたのが本 Issue なので、同じ記録に畳むと取り違えが素通りする。
+    /// `ShellActionFileSystem::edit` (to verify the branch of `E`, #1886). **Recorded
+    /// separately** from [`CallLog::Execute`] — both `E` and `X` hand over to the shell, but this
+    /// Issue was about the routes that decide the target FS having split, so folding them into
+    /// the same record would let a mix-up slip through.
     Edit(PathBuf),
-    /// `ShellActionFileSystem::show_properties`（入口ガードの検証用、#1113）。呼び出しは
-    /// 戻り値を捨てる（`let _ =`）ので、記録しないと「シェルのプロパティシートを開いたか」を
-    /// テストから区別できない。
+    /// `ShellActionFileSystem::show_properties` (to verify the entrance guard, #1113). The
+    /// caller discards the return value (`let _ =`), so unless it is recorded a test cannot tell
+    /// "was the shell's property sheet opened".
     ShowProperties(PathBuf),
-    /// `ShellActionFileSystem::restore_items`（ごみ箱からの復元、#1326）。
+    /// `ShellActionFileSystem::restore_items` (restoring from the Recycle Bin, #1326).
     RestoreItems(Vec<PathBuf>),
-    /// `ShellActionFileSystem::restore_all_items`（ごみ箱の全復元、#1326）。パスを取らない
-    /// 呼び出しなので、記録しないと「呼ばれたか」をテストから区別できない。
+    /// `ShellActionFileSystem::restore_all_items` (restoring everything in the Recycle Bin,
+    /// #1326). It is a call that takes no path, so unless it is recorded a test cannot tell
+    /// "was it called".
     RestoreAllItems,
-    /// `ShellActionFileSystem::empty_recycle_bin`（ごみ箱を空にする、#1326）。
+    /// `ShellActionFileSystem::empty_recycle_bin` (emptying the Recycle Bin, #1326).
     EmptyRecycleBin,
-    /// `ShellActionFileSystem::delete_recycle_bin_items`（ごみ箱の項目の恒久削除、#1600）。
-    /// [`CallLog::DeleteItemsPermanently`] とは別物——あちらは `WritableFileSystem` 経由で
-    /// ごみ箱を経由せず消す操作で、ごみ箱の中では成立しない（`ShellFileSystem` は
-    /// `as_writable()` を持たない）。どちらが呼ばれたかを取り違えないよう別の記録にする。
+    /// `ShellActionFileSystem::delete_recycle_bin_items` (permanent deletion of items in the
+    /// Recycle Bin, #1600). It is a different thing from [`CallLog::DeleteItemsPermanently`] —
+    /// that one deletes through `WritableFileSystem` without going through the Recycle Bin and
+    /// does not hold inside the Recycle Bin (`ShellFileSystem` has no `as_writable()`). They
+    /// are separate records so that which one was called is not mixed up.
     RecycleBinDelete(Vec<PathBuf>),
-    /// `WritableFileSystem::restore_trashed`（サーバー側ごみ箱の復元、#2712）。`(paths, names)`。
+    /// `WritableFileSystem::restore_trashed` (restoring the server-side Recycle Bin, #2712).
+    /// `(paths, names)`.
     RestoreTrashed(Vec<PathBuf>, Option<Vec<String>>),
-    /// `WebOpenableFileSystem::document_url`（実行経路の分岐検証用、#858）。
+    /// `WebOpenableFileSystem::document_url` (to verify the branch of the execute route, #858).
     DocumentUrl(PathBuf),
-    /// `WebOpenableFileSystem::browser_url`（実行経路の分岐検証用、#858）。
+    /// `WebOpenableFileSystem::browser_url` (to verify the branch of the execute route, #858).
     BrowserUrl(PathBuf),
 }
 
-/// 本物の FS と同じく、処理した項目ごとに進捗を 1 回ずつ通知する。
+/// Like the real FS, notifies progress once per processed item.
 ///
-/// 進捗を流さないと、進捗をジョブ全体の通し番号へ組み直しているか（#940）のような
-/// 「呼び出しの積み重ね方」をテストから確かめられない。件数のみで、バイト量は扱わない。
+/// Unless progress is sent, a test cannot check "how the calls pile up", such as whether the
+/// progress is recomposed into a serial number across the whole job (#940). Counts only; bytes
+/// are not handled.
 fn report_item_progress(
     progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     paths: &[PathBuf],
@@ -458,7 +532,7 @@ impl std::io::Write for MockWriter {
 }
 
 impl MockFileSystem {
-    /// `rename_batch` が受け取った `intent` の履歴（呼び出し順。#2366）。
+    /// The history of the `intent` that `rename_batch` received (in call order. #2366).
     pub fn rename_batch_intents(&self) -> Vec<crate::domain::file_system::RenameIntent> {
         self.rename_batch_intents.lock().unwrap().clone()
     }
@@ -546,9 +620,10 @@ impl MockFileSystem {
         }
     }
 
-    /// `filesystem_location(from)` が `Some(to)` を返すよう登録する（#2299）。実フォルダーへ
-    /// 解決する Shell の場所（`shell:Downloads` 等）を模すためのノブ——登録が無いパスは
-    /// `None`（デスクトップのような名前空間のルートを模す既定）のまま。
+    /// Registers `filesystem_location(from)` to return `Some(to)` (#2299). A knob for imitating
+    /// a Shell location that resolves to a real folder (`shell:Downloads`, etc.) — a path with
+    /// no registration stays `None` (the default, imitating a namespace root such as the
+    /// desktop).
     pub fn with_filesystem_location(self, from: &str, to: &str) -> Self {
         self.filesystem_locations
             .lock()
@@ -557,8 +632,8 @@ impl MockFileSystem {
         self
     }
 
-    /// `namespace_parsing_name(from)` が `Some(to)` を返すよう登録する（#2416）。名前空間の
-    /// 場所の別名（`shell:RecycleBinFolder` 等）を模すためのノブ。
+    /// Registers `namespace_parsing_name(from)` to return `Some(to)` (#2416). A knob for
+    /// imitating an alias of a namespace location (`shell:RecycleBinFolder`, etc.).
     pub fn with_namespace_parsing_name(self, from: &str, to: &str) -> Self {
         self.namespace_parsing_names
             .lock()
@@ -567,41 +642,42 @@ impl MockFileSystem {
         self
     }
 
-    /// [`FileSystem::name_equivalence`] の戻り値を差し替える（#1459 セルフレビュー）。
+    /// Swaps in the return value of [`FileSystem::name_equivalence`] (#1459 self-review).
     pub fn set_name_equivalence(&self, value: NameEquivalence) {
         *self.name_equivalence.lock().unwrap() = value;
     }
 
-    /// このフォルダーは空でない、と `remove_empty_dir` に宣言させる（#2029）。
+    /// Makes `remove_empty_dir` declare that this folder is not empty (#2029).
     pub fn set_nonempty_dir(&self, path: PathBuf) {
         self.nonempty_dirs.lock().unwrap().push(path);
     }
 
-    /// `copy_items` / `move_items` に実宛先を捕捉させる（ローカル FS 相当, #1645）。
+    /// Makes `copy_items` / `move_items` capture the actual destinations (the local FS
+    /// equivalent, #1645).
     pub fn capture_transfer_dests(mut self) -> Self {
         self.capture_transfer_dests = true;
         self
     }
 
-    /// `timestamp_change_support()` の戻り値を差し替える（#1527）。
+    /// Swaps in the return value of `timestamp_change_support()` (#1527).
     pub fn timestamp_support(mut self, support: TimestampSupport) -> Self {
         self.timestamp_support = support;
         self
     }
 
-    /// `get_item()` が返す `last_modified` を差し替える（#1527）。
+    /// Swaps in the `last_modified` that `get_item()` returns (#1527).
     pub fn item_last_modified(mut self, t: std::time::SystemTime) -> Self {
         self.item_last_modified = Some(t);
         self
     }
 
-    /// `supports_attribute_change()` を `true` にする（#1620）。
+    /// Makes `supports_attribute_change()` `true` (#1620).
     pub fn attribute_change(mut self) -> Self {
         self.attribute_change = true;
         self
     }
 
-    /// `fetched_copy_zone()` の戻り値を固定する（#2896）。
+    /// Pins the return value of `fetched_copy_zone()` (#2896).
     pub fn with_fetched_copy_zone(
         mut self,
         zone: Option<crate::domain::zone_identifier::ZoneId>,
@@ -610,68 +686,73 @@ impl MockFileSystem {
         self
     }
 
-    /// `supports_zone_identifier_removal()` を `true` にする（#1373）。
+    /// Makes `supports_zone_identifier_removal()` `true` (#1373).
     pub fn zone_identifier_removal(mut self) -> Self {
         self.zone_identifier_removal = true;
         self
     }
 
-    /// `get_item()` が返す `attributes` を差し替える（#1620）。
+    /// Swaps in the `attributes` that `get_item()` returns (#1620).
     pub fn item_attributes(mut self, attributes: u32) -> Self {
         self.item_attributes = attributes;
         self
     }
 
-    /// `list_drives()` が返す一覧を差し替える。値は供給元の実装（`LocalFileSystem`）に
-    /// 合わせて `"C:\"` 形式で渡すこと（#972 はこの末尾 `\` の不一致で起きた）。
+    /// Swaps in the list that `list_drives()` returns. Pass values in the `"C:\"` form to match
+    /// the implementation of the supplier (`LocalFileSystem`) (#972 was caused by a mismatch of
+    /// this trailing `\`).
     pub fn with_drives(self, drives: Vec<&str>) -> Self {
         *self.drives.lock().unwrap() = drives.into_iter().map(String::from).collect();
         self
     }
 
-    /// `get_display_name(path)` が `name` を返すようにする（#2415）。
+    /// Makes `get_display_name(path)` return `name` (#2415).
     pub fn with_display_name(mut self, path: &str, name: &str) -> Self {
         self.display_names
             .insert(PathBuf::from(path), name.to_string());
         self
     }
 
-    /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
+    /// Makes this a mock whose `as_shell_actionable()` returns `Some` (the local FS equivalent).
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
         self
     }
 
-    /// これらのパスの存在確認を「分からない」（#2140）にする。`try_exists` が
-    /// `Err(AppError::Io(os error 59))` を返すようになる。NAS の瞬断を模すためのノブ。
+    /// Makes the existence check of these paths "unknown" (#2140). `try_exists` then returns
+    /// `Err(AppError::Io(os error 59))`. A knob for imitating a momentary NAS drop.
     pub fn presence_unknown(self, paths: Vec<&str>) -> Self {
         *self.unknown_presence.lock().unwrap() = paths.iter().map(PathBuf::from).collect();
         self
     }
 
-    /// ごみ箱の恒久削除が**キャンセルされた**（`Ok` だが実体は 1 件も消えていない）モックに
-    /// する（#1765）。シェルの確認ダイアログを「いいえ」で閉じた状態に相当する。
+    /// Makes a mock in which the permanent deletion of the Recycle Bin was **canceled** (`Ok`,
+    /// but not a single real entity was deleted) (#1765). Equivalent to the state where the
+    /// shell's confirm dialog was closed with [No].
     pub fn shell_delete_cancelled(mut self) -> Self {
         self.shell_delete_cancelled = true;
         self
     }
 
-    /// ごみ箱の恒久削除が**部分的に失敗する**（消えた分はあるが `n` 件はごみ箱に見つからず
-    /// `Err` も返る）モックにする（#1765）。
+    /// Makes a mock in which the permanent deletion of the Recycle Bin **partially fails** (some
+    /// were deleted, but `n` items were not found in the Recycle Bin and an `Err` is returned
+    /// too) (#1765).
     pub fn shell_delete_missing(mut self, count: usize) -> Self {
         self.shell_delete_missing = count;
         self
     }
 
-    /// ごみ箱からの復元が**1 件も戻さない**（`Ok` だが実績は空）モックにする（#1784）。
-    /// 空のごみ箱で「すべて元に戻す」を実行した状態に相当する。
+    /// Makes a mock in which restoring from the Recycle Bin **restores nothing** (`Ok`, but the
+    /// results are empty) (#1784). Equivalent to running "Restore all items" on an empty
+    /// Recycle Bin.
     pub fn shell_restore_nothing(mut self) -> Self {
         self.shell_restore_nothing = true;
         self
     }
 
-    /// 復元の実績（#1784）。選択復元も全復元も同じノブで決める——どちらも「1 件でも戻ったか」
-    /// しか返さないので、経路ごとに別の規則を持たせる理由がない。
+    /// The results of a restore (#1784). Both a selective restore and a full restore are decided
+    /// by the same knob — both return only "did even one come back", so there is no reason to
+    /// give each route a different rule.
     fn restore_outcome(&self) -> RestoreOutcome {
         if self.shell_restore_nothing {
             RestoreOutcome::none()
@@ -680,44 +761,47 @@ impl MockFileSystem {
         }
     }
 
-    /// `as_watchable()` が `Some` を返す（ローカル FS 相当）モックにする（#1375）。
-    /// 実際の監視は張らず、要求を [`watch_log`](Self::watch_log) へ記録するだけ。
+    /// Makes a mock whose `as_watchable()` returns `Some` (the local FS equivalent) (#1375).
+    /// It sets up no real watch; it only records the request into
+    /// [`watch_log`](Self::watch_log).
     pub fn watchable(mut self) -> Self {
         self.watchable = true;
         self
     }
 
-    /// これまでに要求された監視の `(パス, デバウンス窓)`（#1375）。
+    /// The `(path, debounce window)` of the watches requested so far (#1375).
     pub fn watch_requests(&self) -> Vec<(PathBuf, std::time::Duration)> {
         self.watch_log.lock().unwrap().clone()
     }
 
-    /// これまでに要求された**再帰**監視の `(パス, デバウンス窓)`（#2250 M1）。
+    /// The `(path, debounce window)` of the **recursive** watches requested so far (#2250 M1).
     pub fn watch_subtree_requests(&self) -> Vec<(PathBuf, std::time::Duration)> {
         self.watch_subtree_log.lock().unwrap().clone()
     }
 
-    /// `as_web_openable()` が `Some` を返す（クラウド相当）モックにする（#857）。
-    /// URL は既定で未登録＝`document_url()` / `browser_url()` は失敗するため、
-    /// 実行経路が外部アプリを起動しないまま分岐だけを検証できる。
+    /// Makes a mock whose `as_web_openable()` returns `Some` (the cloud equivalent) (#857).
+    /// URLs are unregistered by default, so `document_url()` / `browser_url()` fail, which lets
+    /// a test verify only the branches without the execute route launching an external app.
     pub fn web_openable(mut self) -> Self {
         self.web_openable = true;
         self
     }
 
-    /// `as_exportable()` が `Some` を返す（Google Drive 相当）モックにする（#1874）。
+    /// Makes a mock whose `as_exportable()` returns `Some` (the Google Drive equivalent) (#1874).
     ///
-    /// 変換するかは項目ごとに `subkind` が決める——`Some` を返すこと自体は「必ず変換する」
-    /// ではない。名前の作り方は実装と同じ単一ソース（`GoogleNativeKind::plan`）を通す。
+    /// Whether to convert is decided per item by `subkind` — returning `Some` does not itself
+    /// mean "always convert". Names are made through the same single source as the
+    /// implementation (`GoogleNativeKind::plan`).
     pub fn exportable(mut self) -> Self {
         self.exportable = true;
         self
     }
 
-    /// 書き出し形式の選択を差し替える（#1885）。`exportable()` と併せて使う。
+    /// Swaps in the choice of export formats (#1885). Used together with `exportable()`.
     ///
-    /// 実装（`GoogleDriveProvider`）が `ExportFormatCell` から読むのと同じ値をここに置くので、
-    /// 「設定を変えたときに宛先の名前がどう変わるか」を FS 越しに測れる。
+    /// The same value that the implementation (`GoogleDriveProvider`) reads from
+    /// `ExportFormatCell` is placed here, so "how does the destination name change when the
+    /// setting is changed" can be measured through the FS.
     pub fn with_export_formats(
         mut self,
         formats: crate::domain::google_export::GoogleExportFormats,
@@ -726,9 +810,10 @@ impl MockFileSystem {
         self
     }
 
-    /// フラットID系クラウド(Box/GD)を模擬する（#774）。`dir` 直下に `names` が存在するとみなし、
-    /// `resolve_existing` で名前照合・`requires_create_before_write()` を `true` にする。
-    /// `exists()` は（フラット id では合成パスを引けないため）別途登録しない限り false のまま。
+    /// Simulates a flat-ID cloud (Box/GD) (#774). Regards `names` as existing directly under
+    /// `dir`, matches names in `resolve_existing`, and makes `requires_create_before_write()`
+    /// `true`. `exists()` stays false unless registered separately (a flat id cannot look up a
+    /// synthetic path).
     pub fn with_flat_id_children(self, dir: &str, names: Vec<&str>) -> Self {
         self.flat_id_children.lock().unwrap().insert(
             PathBuf::from(dir),
@@ -744,7 +829,7 @@ impl MockFileSystem {
         self.calls.lock().unwrap().clone()
     }
 
-    /// 存在確認を [`CallLog::Exists`] として 1 回積む（`exists` / `try_exists` 共通）。
+    /// Pushes one existence check as [`CallLog::Exists`] (shared by `exists` / `try_exists`).
     fn record_exists(&self, path: &Path) {
         self.calls
             .lock()
@@ -752,7 +837,8 @@ impl MockFileSystem {
             .push(CallLog::Exists(path.to_path_buf()));
     }
 
-    /// 登録済みパスか（ルート相当の空パス・`.` は常に在る）。記録はしない。
+    /// Whether it is a registered path (an empty path equivalent to the root, and `.`, always
+    /// exist). Nothing is recorded.
     fn presence_of(&self, path: &Path) -> bool {
         let p = path.to_path_buf();
         let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
@@ -765,52 +851,56 @@ impl MockFileSystem {
         *self.should_fail.lock().unwrap() = fail;
     }
 
-    /// `duplicate_item` へ渡された `cancellation_token` を立てさせる（#2066）。
+    /// Makes `duplicate_item` raise the `cancellation_token` it was passed (#2066).
     pub fn set_raise_cancel_on_duplicate(&self, v: bool) {
         *self.raise_cancel_on_duplicate.lock().unwrap() = v;
     }
 
-    /// `duplicate_item` に「宛先を途中まで作ってから中止」を演じさせる（#2066）。
+    /// Makes `duplicate_item` play out "create the destination partway, then abort" (#2066).
     pub fn set_cancel_inside_duplicate_leaving_partial(&self, v: bool) {
         *self.cancel_inside_duplicate_leaving_partial.lock().unwrap() = v;
     }
 
-    /// 恒久削除の対応可否を切り替える（#862）。
+    /// Switches whether permanent deletion is supported (#862).
     pub fn set_permanent_delete_support(&self, supported: bool) {
         *self.permanent_delete_supported.lock().unwrap() = supported;
     }
 
-    /// 仮想ごみ箱（#1434）の対象かを切り替える。
+    /// Switches whether it is a target of the Virtual Trash (#1434).
     pub fn set_virtual_trash_support(&self, supported: bool) {
         *self.virtual_trash_supported.lock().unwrap() = supported;
     }
 
-    /// `restore_trashed` が「ごみ箱にも無い」と返す項目を設定する（#2712）。
+    /// Sets the items for which `restore_trashed` answers "not in the Recycle Bin either"
+    /// (#2712).
     pub fn set_trash_restore_gone(&self, paths: Vec<PathBuf>) {
         *self.trash_restore_gone.lock().unwrap() = paths;
     }
 
-    /// サーバー側ごみ箱の復元（#2712）に対応すると宣言するかを切り替える。
+    /// Switches whether it declares support for restoring from the server-side Recycle Bin
+    /// (#2712).
     pub fn set_trash_restore_support(&self, supported: bool) {
         *self.trash_restore_supported.lock().unwrap() = supported;
     }
 
-    /// `item_location`（#2714）が返す場所の基準を設定する。`base` の identity に境界パスを載せる。
+    /// Sets the basis of the location that `item_location` (#2714) returns. Puts the boundary
+    /// path on the identity of `base`.
     pub fn set_item_location_base(&self, base: Option<crate::domain::virtual_path::VirtualPath>) {
         *self.item_location_base.lock().unwrap() = base;
     }
 
-    /// 排他的な新規作成の対応可否を切り替える（#1391）。
+    /// Switches whether exclusive new creation is supported (#1391).
     pub fn set_exclusive_create_support(&self, supported: bool) {
         *self.exclusive_create_supported.lock().unwrap() = supported;
     }
 
-    /// この項目はごみ箱へ送れない、と宣言する（#1706）。
+    /// Declares that this item cannot be sent to the Recycle Bin (#1706).
     pub fn set_untrashable(&self, path: PathBuf) {
         self.untrashable_paths.lock().unwrap().push(path);
     }
 
-    /// `delete_items` にごみ箱内パスを捕捉させる（#563 / #1757）。ローカル FS 相当。
+    /// Makes `delete_items` capture the paths inside the Recycle Bin (#563 / #1757). The local
+    /// FS equivalent.
     pub fn set_trash_capture(&self, capture: bool) {
         *self.trash_capture.lock().unwrap() = capture;
     }
@@ -819,14 +909,14 @@ impl MockFileSystem {
         self.errors.lock().unwrap().insert(path, error);
     }
 
-    /// `get_item(path)` だけを失敗させる（#1984）。理由は
-    /// [`get_item_errors`](Self::get_item_errors) を参照。
+    /// Fails only `get_item(path)` (#1984). For the reason, see
+    /// [`get_item_errors`](Self::get_item_errors).
     pub fn set_get_item_error(&self, path: PathBuf, error: String) {
         self.get_item_errors.lock().unwrap().insert(path, error);
     }
 
-    /// `get_item(path)` の結果を呼び出し順に仕込む（#2362）。理由は
-    /// [`get_item_script`](Self::get_item_script) を参照。
+    /// Sets up the results of `get_item(path)` in call order (#2362). For the reason, see
+    /// [`get_item_script`](Self::get_item_script).
     pub fn script_get_item(&self, path: PathBuf, steps: Vec<GetItemStep>) {
         self.get_item_script
             .lock()
@@ -834,9 +924,9 @@ impl MockFileSystem {
             .insert(path, steps.into());
     }
 
-    /// 恒久削除（`delete_items_permanently` と、昇格しない
-    /// `delete_permanently_without_elevation`（#2368））の `path` だけを失敗させる（#2362）。
-    /// 理由は [`permanent_delete_errors`](Self::permanent_delete_errors) を参照。
+    /// Fails only `path` for permanent deletion (`delete_items_permanently` and the
+    /// non-elevating `delete_permanently_without_elevation` (#2368)) (#2362). For the reason,
+    /// see [`permanent_delete_errors`](Self::permanent_delete_errors).
     pub fn set_permanent_delete_error(&self, path: PathBuf, error: String) {
         self.permanent_delete_errors
             .lock()
@@ -844,15 +934,16 @@ impl MockFileSystem {
             .insert(path, error);
     }
 
-    /// 恒久削除の共通の振る舞い。`log` を記録し、`should_fail` を見て、`errors` と
-    /// `permanent_delete_errors` で失敗させ、1 件目の失敗で止まる。`delete_items_permanently*` と
-    /// `delete_permanently_without_elevation`（#2368）の違いは記録する variant だけ。
+    /// The shared behavior of permanent deletion. Records `log`, looks at `should_fail`, fails
+    /// by `errors` and `permanent_delete_errors`, and stops at the first failure. The only
+    /// difference between `delete_items_permanently*` and `delete_permanently_without_elevation`
+    /// (#2368) is the variant it records.
     fn permanent_delete_outcome(
         &self,
         paths: &[PathBuf],
         log: CallLog,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        // 失敗の文言でどちらの経路かを切り分けられるよう、呼ばれた variant を添える。
+        // Attach the variant that was called, so that the failure text tells which route it was.
         let which = match &log {
             CallLog::DeletePermanentlyWithoutElevation(_) => "delete_permanently_without_elevation",
             _ => "delete_items_permanently",
@@ -895,14 +986,15 @@ impl MockFileSystem {
         self.write_data.lock().unwrap().get(path).cloned()
     }
 
-    /// `open_read_bounded(path, _)` を [`AppError::ArchiveEntryTooLarge`] で失敗させる（#1094）。
-    /// `open_read()` は成功したままなので、「先頭だけ読めない」形式（RAR）を再現できる。
+    /// Fails `open_read_bounded(path, _)` with [`AppError::ArchiveEntryTooLarge`] (#1094).
+    /// `open_read()` still succeeds, so a format where "only the head cannot be read" (RAR) can
+    /// be reproduced.
     pub fn set_bounded_read_too_large(&self, path: PathBuf) {
         self.bounded_too_large.lock().unwrap().push(path);
     }
 
-    /// `open_read(path)` を [`AppError::Unsupported`] で失敗させる（#1878）。本体バイトを
-    /// 持たない項目（Box の `web_link` / Google Drive のネイティブ形式）を模す。
+    /// Fails `open_read(path)` with [`AppError::Unsupported`] (#1878). Imitates an item that has
+    /// no body bytes (Box's `web_link` / Google Drive's native formats).
     pub fn set_open_read_unsupported(&self, path: PathBuf) {
         self.open_read_unsupported.lock().unwrap().push(path);
     }
@@ -918,14 +1010,14 @@ impl MockFileSystem {
         self.dir_paths.lock().unwrap().push(path);
     }
 
-    /// `get_item()` が `path` に対して `FileType::Symlink` を返すようにする（#2879）。
+    /// Makes `get_item()` return `FileType::Symlink` for `path` (#2879).
     pub fn mark_as_symlink(&self, path: PathBuf) {
         self.symlink_paths.lock().unwrap().push(path);
     }
 
-    /// `get_item()` が `path` に対して返す名前を `name` にする（#1855）。
+    /// Makes the name that `get_item()` returns for `path` be `name` (#1855).
     ///
-    /// 詳細は [`item_names`](Self::item_names)。
+    /// For details, see [`item_names`](Self::item_names).
     pub fn set_file_identity(&self, path: PathBuf, identity: FileIdentity) {
         self.file_identities.lock().unwrap().insert(path, identity);
     }
@@ -1047,7 +1139,8 @@ impl FileSystem for MockFileSystem {
         if let Some(name) = self.display_names.get(path) {
             return Some(name.clone());
         }
-        // 登録が無ければトレイト既定と同じ答え（既存のテストの前提を変えない）。
+        // Without a registration, the same answer as the trait default (so as not to change the
+        // premises of existing tests).
         path.file_name()
             .map(|n| n.to_string_lossy().to_string())
             .or_else(|| {
@@ -1093,7 +1186,7 @@ impl FileSystem for MockFileSystem {
 
         // For pipe-format SharePoint paths ("site|drive|item/path"), Rust's Path
         // treats '/' as a separator so file_name() correctly returns the last segment.
-        // 明示的に仕込まれた名前があればそれを優先する（#1855。`item_names` 参照）。
+        // A name that was explicitly set up takes priority (#1855. See `item_names`).
         let name = self
             .item_names
             .lock()
@@ -1159,8 +1252,9 @@ impl FileSystem for MockFileSystem {
         Ok(Box::new(std::io::Cursor::new(data)))
     }
 
-    /// 上限付き読み取り（#1091）。`OpenRead` ではなく `OpenReadBounded` を記録し、実体は
-    /// 既定実装と同じく `take(limit)`（モックの `open_read` は Cursor なので遅延で足りる）。
+    /// Bounded read (#1091). Records `OpenReadBounded` rather than `OpenRead`, and the real
+    /// work is `take(limit)` as in the default implementation (the mock's `open_read` is a
+    /// Cursor, so lazy is enough).
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -1237,10 +1331,12 @@ impl FileSystem for MockFileSystem {
     }
 }
 
-/// 監視の**要求**だけを記録するスタブ（#1375）。実際のファイル監視は行わない。
+/// A stub that records only the **requests** for watching (#1375). It does no real file
+/// watching.
 ///
-/// 装着の可否（一時停止・除外・項目数閾値）と、渡されたデバウンス窓の検証に使う。イベントは
-/// 発生しないので `on_change` は呼ばれず、`events` にも何も積まれない。
+/// Used to verify whether a watch is attached (pause, exclusion, item-count threshold) and the
+/// debounce window that was passed. No events occur, so `on_change` is never called and nothing
+/// is pushed into `events`.
 impl WatchableFileSystem for MockFileSystem {
     fn watch(
         &self,
@@ -1271,7 +1367,8 @@ impl WatchableFileSystem for MockFileSystem {
     }
 }
 
-/// [`MockFileSystem::watch`] が返す稼働ハンドル。停止も arming も何もしない。
+/// The running handle that [`MockFileSystem::watch`] returns. Neither stopping nor arming does
+/// anything.
 struct StubDirectoryWatch;
 
 impl DirectoryWatch for StubDirectoryWatch {
@@ -1280,7 +1377,8 @@ impl DirectoryWatch for StubDirectoryWatch {
     }
 }
 
-/// 変換して書き出す能力（#1874）。判定は Google Drive の実装と同じく `subkind` だけを見る。
+/// The capability to convert and write out (#1874). As in the Google Drive implementation, the
+/// decision looks only at `subkind`.
 impl crate::domain::file_system::ExportableFileSystem for MockFileSystem {
     fn export_plan(
         &self,
@@ -1312,7 +1410,8 @@ impl crate::domain::file_system::ExportableFileSystem for MockFileSystem {
     }
 }
 
-/// 実行経路（#857 / #858）テスト用。登録された URL を返し、未登録なら失敗する。
+/// For the execute route (#857 / #858) tests. Returns the registered URL and fails if it is
+/// unregistered.
 impl WebOpenableFileSystem for MockFileSystem {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         self.calls
@@ -1332,10 +1431,11 @@ impl WebOpenableFileSystem for MockFileSystem {
 }
 
 impl MockFileSystem {
-    /// 転送の実宛先（#1645）。捕捉すると宣言していなければ空 `Vec`（クラウド相当＝Undo 対象外）。
-    /// 転送が受け取った宛先名の列を控える（#1479）。`None` は空の列として積む——
-    /// 「呼ばれたが改名を渡されなかった」と「そもそも呼ばれていない」は別の主張なので、
-    /// 呼ばれた回数だけは必ず 1 本残す。
+    /// The actual destinations of a transfer (#1645). An empty `Vec` unless it declares that it
+    /// captures (the cloud equivalent = outside the Undo's scope).
+    /// Notes the list of destination names that the transfer received (#1479). `None` is pushed
+    /// as an empty list — "it was called but no rename was passed" and "it was not called at
+    /// all" are different claims, so one list is always left per call.
     fn record_dest_names(&self, dest_names: Option<&[Option<String>]>) {
         self.transfer_dest_names.lock().unwrap().push(
             dest_names
@@ -1344,9 +1444,10 @@ impl MockFileSystem {
         );
     }
 
-    /// 実宛先を組む。**`dest_names` が指す名前で置く**（#1479）——本番の FS が改名して置く
-    /// のと同じ結果にしておかないと、Undo が記録する宛先だけがモックでは元の名前になり、
-    /// 集中複写の往復をテストで測れない。
+    /// Builds the actual destinations. **Places them under the names that `dest_names` points
+    /// to** (#1479) — unless the result is the same as the production FS renaming and placing,
+    /// only the destination that the Undo records would keep the original name in the mock, and
+    /// the round trip of a flatten copy could not be measured by a test.
     fn transfer_dests(
         &self,
         srcs: &[PathBuf],
@@ -1385,7 +1486,8 @@ impl MockFileSystem {
     }
 }
 
-/// 可逆判定（#560）テスト用の no-op 実装。実際のシェル操作は行わない。
+/// A no-op implementation for the reversibility decision (#560) tests. It does no real shell
+/// operations.
 impl ShellActionFileSystem for MockFileSystem {
     fn execute(&self, path: &Path, _window: Option<isize>) -> Result<(), AppError> {
         self.calls
@@ -1403,9 +1505,9 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Edit(path.to_path_buf()));
-        // 起動失敗（本番では `edit` 動詞に応えるアプリが無く `SE_ERR_NOASSOC`, #1886）を
-        // 再現できるようにする。呼び出し側が失敗を握り潰していないかは、記録だけでは
-        // 区別できない（`show_properties` と同じ理由, #1123）。
+        // Makes a launch failure reproducible (in production, no app answers the `edit` verb and
+        // it is `SE_ERR_NOASSOC`, #1886). Whether the caller swallows the failure cannot be told
+        // from the record alone (the same reason as `show_properties`, #1123).
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
         }
@@ -1417,8 +1519,9 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ShowProperties(path.to_path_buf()));
-        // 起動失敗（本番では `ShellExecuteExW` が FALSE を返す, #1514）を再現できるようにする。
-        // 呼び出し側が失敗を握り潰していないかは、記録だけでは区別できない（#1123）。
+        // Makes a launch failure reproducible (in production `ShellExecuteExW` returns FALSE,
+        // #1514). Whether the caller swallows the failure cannot be told from the record alone
+        // (#1123).
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
         }
@@ -1444,7 +1547,7 @@ impl ShellActionFileSystem for MockFileSystem {
 
     fn empty_recycle_bin(&self, _window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::EmptyRecycleBin);
-        // 対象を名指ししない操作なので、実績に載るのは印だけ（#1765）。
+        // The operation names no target, so only the mark goes into the results (#1765).
         let outcome = DeleteOutcome {
             deleted_any: !self.shell_delete_cancelled,
             ..DeleteOutcome::none()
@@ -1519,7 +1622,8 @@ impl WritableFileSystem for MockFileSystem {
         crate::domain::file_system::NativeCopyOutcome,
         Result<(), AppError>,
     ) {
-        // 既定実装と同じ変換（`split_transfer_result`）。違うのは対を返せることだけ。
+        // The same conversion as the default implementation (`split_transfer_result`). The only
+        // difference is that it can return pairs.
         let (mut dests, result) =
             crate::domain::file_system::split_transfer_result(self.copy_items(
                 srcs,
@@ -1578,9 +1682,10 @@ impl WritableFileSystem for MockFileSystem {
         Ok(true)
     }
 
-    /// `nonempty_dirs` に登録されたパスだけ `Err` を返す（#2029）。それ以外は常に
-    /// `Ok(EmptyDirRemoval::Removed)`——`should_fail` は見ない（#2029 のテストは
-    /// `should_fail` を使う既存の失敗系テストと独立させたい）。
+    /// Returns `Err` only for paths registered in `nonempty_dirs` (#2029). Otherwise it is
+    /// always `Ok(EmptyDirRemoval::Removed)` — it does not look at `should_fail` (the tests of
+    /// #2029 are meant to stay independent of the existing failure tests that use
+    /// `should_fail`).
     fn remove_empty_dir(
         &self,
         path: &Path,
@@ -1603,8 +1708,9 @@ impl WritableFileSystem for MockFileSystem {
         Ok(crate::domain::file_system::EmptyDirRemoval::Removed)
     }
 
-    /// フラットID系クラウド(Box/GD)模擬（#774）: `flat_id_children` に登録した名前一致を実 id
-    /// 相当のパスで返す。未登録なら `None`（階層パス系＝デフォルト挙動）。
+    /// A flat-ID cloud (Box/GD) simulation (#774): returns a name match registered in
+    /// `flat_id_children` as a path equivalent to a real id. If unregistered, `None`
+    /// (hierarchical-path systems = the default behavior).
     fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
         let map = self.flat_id_children.lock().unwrap();
         let hit = map
@@ -1656,8 +1762,9 @@ impl WritableFileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::CreateDir(path.to_path_buf(), name.to_string()));
 
-        // 連結は `join_child`（`Path::join` ではない）。このモックはローカルの物理パスにも
-        // FS 境界の URL / ID チェーンにも使われるので、後者に Windows の `\` を挿してはいけない。
+        // Joining is `join_child` (not `Path::join`). This mock is used both for local physical
+        // paths and for FS-boundary URL / ID chains, and a Windows `\` must not be inserted into
+        // the latter.
         let path = &crate::domain::fs_boundary_path::join_child(path, name);
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
@@ -1684,8 +1791,9 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::CreateFile(path.to_path_buf(), name.to_string()));
 
         let target_path = path.join(name);
-        // 排他的な新規作成を宣言しているなら、宣言どおり既存を拒否する（#1391）。宣言だけで
-        // 実装が既存を素通りすると、「既存なら止まる」ことに頼るジョブのテストが何も守らない。
+        // If it declares exclusive new creation, it refuses an existing one as declared (#1391).
+        // If it only declared that and the implementation let existing ones pass through, the
+        // tests of jobs that rely on "it stops if it exists" would guard nothing.
         if *self.exclusive_create_supported.lock().unwrap() && self.presence_of(&target_path) {
             return Err(AppError::AlreadyExists(name.to_string()));
         }
@@ -1758,7 +1866,8 @@ impl WritableFileSystem for MockFileSystem {
                 error: Some(AppError::Unknown(message.into())),
             };
         }
-        // 仕込みが無ければ既定実装そのもの（挙動を写さず本体へ委ねる）。
+        // Without a setup, it is the default implementation itself (it delegates to the real
+        // thing rather than copying its behavior).
         crate::domain::file_system::rename_batch_sequentially(self, items, owner, cancel, progress)
     }
 
@@ -1774,12 +1883,14 @@ impl WritableFileSystem for MockFileSystem {
         result.map(|()| outcome.trashed)
     }
 
-    /// 実体はこちら（`delete_items` は薄い包み）。**1 件ずつ独立に成否が決まる**形にしてある
-    /// ——名指しのエラーに当たったらそこで止め、**そこまでの実績**を返す（#1764）。
+    /// This is the real thing (`delete_items` is a thin wrapper). It is made so that **each
+    /// item's success or failure is decided independently** — on hitting a named error it stops
+    /// there and returns **the results up to that point** (#1764).
     ///
-    /// 実 FS もそう振る舞う（シェルは 1 件でも積めれば `PerformOperations()` が成功し、
-    /// クラウドは 1 件ずつ消していく途中で落ちる）。全件まとめて `Err` にするモックだと、
-    /// 部分失敗の欠陥をテストで再現できない。
+    /// The real FSs behave that way too (the shell's `PerformOperations()` succeeds as long as
+    /// even one item could be queued, and the cloud fails partway while deleting one by one). A
+    /// mock that makes the whole batch an `Err` cannot reproduce the defects of partial
+    /// failure in a test.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -1798,7 +1909,7 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::DeleteItems(paths.to_vec()));
 
         if *self.should_fail.lock().unwrap() {
-            // FS 全体が使えない（1 件も消えない）。
+            // The whole FS is unusable (not a single item is deleted).
             return (
                 DeleteOutcome::none(),
                 Err(AppError::Unknown(
@@ -1808,8 +1919,9 @@ impl WritableFileSystem for MockFileSystem {
         }
 
         let errors = self.errors.lock().unwrap();
-        // ローカル FS 相当（捕捉対応）なら `(元パス, ごみ箱内パス)` を返す＝可逆。捕捉非対応の
-        // モックはごみ箱内パスを持たないので空のまま（Undo 対象外）。
+        // The local FS equivalent (capture supported) returns `(original path, path inside the
+        // Recycle Bin)` = reversible. A mock without capture support has no path inside the
+        // Recycle Bin, so it stays empty (outside the Undo's scope).
         let capture = *self.trash_capture.lock().unwrap();
         let mut trashed: Vec<TrashedItem> = Vec::new();
         let mut deleted: Vec<PathBuf> = Vec::new();
@@ -1857,7 +1969,7 @@ impl WritableFileSystem for MockFileSystem {
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> (TrashRestoreOutcome, Result<(), AppError>) {
         self.restored_items.lock().unwrap().push(items.to_vec());
-        // 実績と記録は鍵（`trash`）で扱う。
+        // The results and the record are handled by the key (`trash`).
         let paths: Vec<PathBuf> = items.iter().map(|i| i.trash.clone()).collect();
         self.calls.lock().unwrap().push(CallLog::RestoreTrashed(
             paths.to_vec(),
@@ -1894,9 +2006,10 @@ impl WritableFileSystem for MockFileSystem {
             .1
     }
 
-    /// 実体はこちら（`delete_items_permanently` は薄い包み）。恒久削除も
-    /// [`Self::delete_items_partial`] と同じく**1 件ずつ独立に成否が決まる**（#1764）。
-    /// 復元の材料は生まれないので、返るのは「消えたか」の印だけ。
+    /// This is the real thing (`delete_items_permanently` is a thin wrapper). Permanent deletion,
+    /// like [`Self::delete_items_partial`], **decides each item's success or failure
+    /// independently** (#1764). No material for restoring is produced, so what is returned is
+    /// only the mark of "was it deleted".
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -1912,8 +2025,8 @@ impl WritableFileSystem for MockFileSystem {
         self.permanent_delete_outcome(paths, CallLog::DeleteItemsPermanently(paths.to_vec()))
     }
 
-    /// 昇格しない恒久削除（#2368）。記録する variant が違うだけで、失敗の仕込みは
-    /// [`Self::delete_items_permanently_partial`] と同じ。
+    /// Permanent deletion without elevation (#2368). Only the recorded variant differs; the
+    /// failure setup is the same as [`Self::delete_items_permanently_partial`].
     fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
         self.permanent_delete_outcome(
             paths,
@@ -1937,8 +2050,8 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
-        // 本番のローカル FS はこの宣言で OS の確認 UI の有無を決めるため、記録して
-        // テストから検証できるようにする（#940）。
+        // The production local FS uses this declaration to decide whether the OS confirm UI
+        // appears, so record it to let tests verify it (#940).
         self.copy_preapproved
             .lock()
             .unwrap()
@@ -2033,9 +2146,10 @@ impl WritableFileSystem for MockFileSystem {
             new_name.to_string(),
         ));
 
-        // 部分生成物を残して止められた形（#2066。PR#2067 レビュー P1）。合成パス
-        // （`join_child`）では表せない「FS が実際に作った器の実 id」を戻り値がそのまま
-        // 運ぶことを測るため、合成では作れない綴りを返す。
+        // The shape of being stopped leaving a partial product (#2066. PR#2067 review P1). To
+        // measure that the return value carries as is "the real id of the container the FS
+        // actually made", which a synthetic path (`join_child`) cannot express, it returns a
+        // spelling that synthesis cannot produce.
         if *self.cancel_inside_duplicate_leaving_partial.lock().unwrap() {
             return (
                 Some(PathBuf::from(format!("mock-real-id:{new_name}"))),
@@ -2046,8 +2160,9 @@ impl WritableFileSystem for MockFileSystem {
         if let Some(err) = self.errors.lock().unwrap().get(src) {
             return (None, Err(AppError::Unknown(err.clone().into())));
         }
-        // 生成先（`join_child(dest_dir, new_name)`）に仕込んだ失敗（#2677）。同じ複製元から
-        // 作る連番の**途中の 1 個だけ**を失敗させるために、複製元とは別に引く。
+        // A failure set up on the creation target (`join_child(dest_dir, new_name)`) (#2677).
+        // Looked up separately from the duplicate source, in order to fail **only one in the
+        // middle** of a numbered series made from the same duplicate source.
         let dest = crate::domain::fs_boundary_path::join_child(dest_dir, new_name);
         if let Some(err) = self.errors.lock().unwrap().get(&dest) {
             return (None, Err(AppError::Unknown(err.clone().into())));
@@ -2062,8 +2177,9 @@ impl WritableFileSystem for MockFileSystem {
             );
         }
 
-        // 受け取った旗が本物か測るためのレバー（#2066）。`DuplicateJob` が `ctx.cancellation_token`
-        // を渡していれば、ここで立てた旗を次の項目の前で見て止まる。
+        // A lever for measuring whether the flag it received is the real one (#2066). If
+        // `DuplicateJob` passes `ctx.cancellation_token`, it sees the flag raised here before the
+        // next item and stops.
         if *self.raise_cancel_on_duplicate.lock().unwrap()
             && let Some(token) = cancellation_token
         {
@@ -2190,7 +2306,8 @@ impl FileSystem for MockReadOnlyFs {
         self.0.open_read(path)
     }
 
-    /// 委譲先へ転送する（#1091）。既定実装にすると内側の記録が `OpenRead` になってしまう。
+    /// Forwards to the delegate (#1091). With the default implementation, the inner record would
+    /// become `OpenRead`.
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -2282,15 +2399,17 @@ impl CompressibleFileSystem for MockFileSystem {
     }
 }
 
-/// 能力を基底 FS へ丸ごと委譲するラッパー（検索結果の `SearchFileSystem` と同じ形, #1763）。
+/// A wrapper that delegates its capabilities wholesale to a base FS (the same shape as the
+/// search result's `SearchFileSystem`, #1763).
 ///
-/// 「同一 FS か」を見る述語（`is_same_filesystem` とその上に載る冗長ガード・自己/子孫判定・
-/// ネイティブ転送の振り分け）が、**ラッパー越しでも基底で答えるか**を測るために使う。
+/// Used to measure whether the predicate that checks "is it the same FS" (`is_same_filesystem`
+/// and the redundant guards, self/descendant decision and native transfer dispatch built on it)
+/// **answers with the base even through a wrapper**.
 ///
-/// `SearchFileSystem` と同じく、読み取りと `as_writable` はそのまま基底へ流し、
-/// [`FileSystem::delegation_base`] で基底を名乗る。**それ以上のことはしない**
-/// ——「検索かどうか」をモック自身に見分けさせると、被テスト側の判定を外してもモックが
-/// 肩代わりして緑になる。
+/// Like `SearchFileSystem`, it passes reads and `as_writable` straight to the base and claims
+/// the base through [`FileSystem::delegation_base`]. **It does nothing beyond that** — if the
+/// mock itself were made to tell "is it a search", then even with the decision on the code
+/// under test removed, the mock would cover for it and go green.
 pub struct MockDelegatingFs {
     base: Arc<dyn FileSystem>,
 }
@@ -2327,8 +2446,8 @@ impl FileSystem for MockDelegatingFs {
         self.base.open_read(path)
     }
 
-    /// 委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）のままだと、鍵を尋ねる経路
-    /// ごと消える。
+    /// Forwards as is to the delegate (#2187). With the default implementation (`open_read()`),
+    /// the route that asks for the key would vanish altogether.
     fn open_read_with_password(
         &self,
         path: &Path,
@@ -2346,10 +2465,12 @@ impl FileSystem for MockDelegatingFs {
     }
 }
 
-/// 物理ファイルの上に載った FS のモック（#1477）。物理書庫の書庫 FS が名乗る
-/// [`FileSystem::backing_file`] だけを足し、読み書きは基底へそのまま流す。
+/// A mock of an FS that sits on top of a physical file (#1477). It adds only the
+/// [`FileSystem::backing_file`] that the archive FS of a physical archive claims, and passes
+/// reads and writes straight to the base.
 ///
-/// 「同じ書庫を 2 つのペインで別インスタンスとして開いた」状況を、実書庫なしで作るために使う。
+/// Used to create the situation "the same archive was opened as separate instances in two
+/// panes" without a real archive.
 pub struct MockBackedFs {
     base: MockFileSystem,
     backing: PathBuf,
@@ -2360,7 +2481,7 @@ impl MockBackedFs {
         Self::with_base(backing, MockFileSystem::new(vec![]))
     }
 
-    /// 中身（項目・読み取りデータ）と呼び出し記録を持たせた基底の上に載せる。
+    /// Puts it on top of a base that already has contents (items, read data) and call records.
     pub fn with_base(backing: &str, base: MockFileSystem) -> Self {
         Self {
             base,
@@ -2399,8 +2520,9 @@ impl FileSystem for MockBackedFs {
         Some(self.backing.as_path())
     }
 
-    /// 書き込みを基底へ委譲するので、同一性も基底を名乗る（#1763 の規約）。同じ書庫かどうかは
-    /// 自分の `backing_file` で答える（`is_same_store` は剥がす前の名乗りも見る）。
+    /// Writes are delegated to the base, so the identity claims the base too (the convention of
+    /// #1763). Whether it is the same archive is answered by its own `backing_file`
+    /// (`is_same_store` also looks at the claim from before stripping).
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         Some(&self.base)
     }
@@ -2414,9 +2536,9 @@ impl FileSystem for MockBackedFs {
 mod zone_identifier_tests {
     use super::*;
 
-    /// `WritableFileSystem::remove_zone_identifier` を呼ぶと `CallLog::RemoveZoneIdentifier` に
-    /// 積まれること（#1373）。`UnblockJob` のテストはこの記録経路の上に立つので、モック単体で先に
-    /// 固定しておく。
+    /// Calling `WritableFileSystem::remove_zone_identifier` pushes into
+    /// `CallLog::RemoveZoneIdentifier` (#1373). The `UnblockJob` tests stand on this recording
+    /// route, so it is pinned first on the mock alone.
     #[test]
     fn remove_zone_identifier_is_recorded_in_call_log() {
         let fs = MockFileSystem::new(vec![]).zone_identifier_removal();

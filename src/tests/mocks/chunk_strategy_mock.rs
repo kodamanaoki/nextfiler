@@ -1,14 +1,15 @@
-//! [`ChunkUploadStrategy`] のテスト用モック。
+//! A test mock of [`ChunkUploadStrategy`].
 //!
-//! `ChunkUploader::run` のオーケストレーション（オフセット累積・is_last 判定・
-//! キャンセル・ACK・finalize 契約）を HTTP なしで検証するための記録型モック。
+//! A recording mock for verifying the orchestration of `ChunkUploader::run` (offset
+//! accumulation, the is_last decision, cancellation, ACK and the finalize contract) without
+//! HTTP.
 
 use crate::infrastructure::chunk_uploader::ChunkUploadStrategy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `upload_chunk` への呼び出し 1 件の記録。
+/// The record of one call to `upload_chunk`.
 #[derive(Debug, Clone)]
 pub struct RecordedChunk {
     pub data: Vec<u8>,
@@ -17,14 +18,15 @@ pub struct RecordedChunk {
     pub total_size: Option<u64>,
 }
 
-/// 呼び出しを記録し、指定回数目で失敗を注入できる [`ChunkUploadStrategy`] 実装。
+/// A [`ChunkUploadStrategy`] implementation that records the calls and can inject a failure at
+/// a given call count.
 ///
-/// `ChunkUploader::run` に move された後もテスト側から検証できるよう、
-/// 記録とカウンタは `Arc` ハンドル（[`Self::calls_handle`] /
-/// [`Self::finalize_calls_handle`]）で共有する。
+/// So that the test side can still verify after the mock is moved into `ChunkUploader::run`,
+/// the records and the counter are shared through `Arc` handles ([`Self::calls_handle`] /
+/// [`Self::finalize_calls_handle`]).
 pub struct MockChunkStrategy {
     calls: Arc<Mutex<Vec<RecordedChunk>>>,
-    /// key = 何回目の `upload_chunk` か（1 始まり）。該当呼び出しで Err を返す。
+    /// key = which `upload_chunk` call it is (1-based). That call returns an Err.
     fail_on: HashMap<usize, std::io::ErrorKind>,
     finalize_error: Option<std::io::ErrorKind>,
     finalize_calls: Arc<AtomicUsize>,
@@ -46,24 +48,24 @@ impl MockChunkStrategy {
         }
     }
 
-    /// `nth` 回目（1 始まり）の `upload_chunk` で `kind` のエラーを返す。
+    /// Returns an error of `kind` on the `nth` (1-based) `upload_chunk` call.
     pub fn fail_on_call(mut self, nth: usize, kind: std::io::ErrorKind) -> Self {
         self.fail_on.insert(nth, kind);
         self
     }
 
-    /// `finalize` で `kind` のエラーを返す。
+    /// Returns an error of `kind` from `finalize`.
     pub fn fail_finalize(mut self, kind: std::io::ErrorKind) -> Self {
         self.finalize_error = Some(kind);
         self
     }
 
-    /// `upload_chunk` 呼び出し記録への共有ハンドル。
+    /// A shared handle to the `upload_chunk` call records.
     pub fn calls_handle(&self) -> Arc<Mutex<Vec<RecordedChunk>>> {
         Arc::clone(&self.calls)
     }
 
-    /// `finalize` 呼び出し回数への共有ハンドル。
+    /// A shared handle to the number of `finalize` calls.
     pub fn finalize_calls_handle(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.finalize_calls)
     }
