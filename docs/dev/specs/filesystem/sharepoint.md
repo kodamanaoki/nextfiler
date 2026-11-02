@@ -117,6 +117,7 @@ the entity is the URL of a `VirtualPath::SharePoint` that goes into the **bookma
 - **Automatic registration by navigation**: When navigation to a SharePoint URL succeeds, if that URL is not yet registered it is added to the bookmarks and reflected in the tree as well (`directory_listing_controller.rs`).
 - **Tree shape**: An ordinary site (one whose `site_url` contains `/`) lines up as one node per site, `sharepoint-site://{site_url}`, and its libraries expand lazily under it. For the default site (one that does not contain `/sites/`), the libraries line up directly under the SharePoint node.
 - **Pseudo file system**: What `sharepoint-root://` / `sharepoint-site://{site_url}` contain when opened in the file list is enumerated from the bookmarks by a read-only pseudo file system (`sharepoint_root_filesystem.rs`, #609). It does no network access or authentication.
+- **Editing the registered sites**: the cloud rows of the bookmarks, SharePoint included, are listed, added, edited and deleted in the [Manage Cloud Connections dialog](../ui/dialogs/cloud_connections.md). After it closes with a change, the SharePoint node is collapsed back to unloaded so that its children are rebuilt from the bookmarks on the next expansion.
 
 The site search API (4.3) remains unimplemented.
 

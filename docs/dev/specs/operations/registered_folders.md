@@ -207,10 +207,18 @@ At OK, `config.registered_folders = manager.to_vec()` is reflected in the settin
 
 A permanent bar that always lines up the bookmarks in the 3rd row of the header band, one button per entry. A click moves the active pane, and dropping files copies / moves them to that folder. For the order of the buttons and the synchronization (generation matching using `generation` / `snapshot`), the change routes that call `notify_changed`, and the drop destination `DropDestination::RegisteredFolder`, see the [folder bar specification](../ui/folder_bar.md).
 
+### 3.6 Manage Cloud Connections dialog
+
+`src/presentation/dialogs/cloud_connections_dialog.rs`. Lists only the bookmarks whose path is a cloud
+location (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud) and adds, edits and deletes
+them; it edits a copy of the list and replaces the whole list when it closes with a change. See the
+[Manage Cloud Connections dialog specification](../ui/dialogs/cloud_connections.md).
+
 ---
 
 ## 4. Related documents
 
 - [Keyboard shortcuts](keyboard.md) — key operations of the address bar
 - [Folder bar](../ui/folder_bar.md) — the permanent bar of bookmarks (#1431)
+- [Manage Cloud Connections dialog](../ui/dialogs/cloud_connections.md) — the cloud rows of the bookmarks
 - [Address bar UI specification](../ui/address_bar.md) — the expansion rules of folder aliases (`/alias`, `/$label`, `~`, #1461) in §12

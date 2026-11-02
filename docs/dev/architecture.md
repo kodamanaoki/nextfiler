@@ -376,7 +376,7 @@ src/
 │   ├── dialogs/                   # Dialogs
 │   │   ├── auth_dialog.rs         # Authentication dialog
 │   │   ├── about_dialog.rs / shortcut_help_dialog.rs # About, and the list of shortcuts (cheat sheet)
-│   │   ├── cloud_connections_dialog.rs / cloud_connection_edit_dialog.rs # Managing cloud connections
+│   │   ├── cloud_connections_dialog.rs / cloud_connection_edit_dialog.rs # Managing the cloud bookmarks
 │   │   ├── sharepoint_site_dialog.rs # Entering a SharePoint site
 │   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB connections
 │   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # Connection file systems
@@ -976,7 +976,7 @@ each operation goes through, and how it handles the Recycle Bin, elevation and p
 | `timestamp_dialog.rs`                                 | The dialog for changing timestamps. Details: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
 | `settings_dialog.rs` (`settings_dialog/`)             | The settings dialog. The categories are canonically defined by `CATEGORIES` in `settings_dialog/category.rs`, and each panel is `settings_dialog/category/panel_*.rs` (the main ones: Appearance / View / Viewer / Font / Language / Theme / Bookmarks / Network / Google Drive / Box / Key bindings / File operations / Verification / Auto Update). For how to add a category, see the top of `category.rs` |
 | `auth_dialog.rs`                                      | The OAuth authentication dialog                    |
-| `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | List and editing of cloud connections  |
+| `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | List and editing of the cloud bookmarks ([spec](specs/ui/dialogs/cloud_connections.md)) |
 | `sharepoint_site_dialog.rs`                           | The SharePoint site input dialog                   |
 | `smb_connect_dialog.rs` / `smb_connections_dialog.rs` | SMB connection input and list dialogs              |
 | `sftp_connect_dialog.rs` / `ftp_connect_dialog.rs` / `webdav_connect_dialog.rs` | Connection input dialogs of SFTP / FTP / WebDAV |
