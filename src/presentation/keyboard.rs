@@ -1,6 +1,6 @@
-//! キーボード入力処理モジュール
+//! Keyboard input handling module.
 //!
-//! このモジュールはキーボードイベントの処理を担当します。
+//! This module is responsible for processing keyboard events.
 
 pub mod binding;
 pub mod cheat_sheet;
