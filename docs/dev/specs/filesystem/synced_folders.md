@@ -61,12 +61,15 @@ the display name (§4).
 
 A row's path is a `VirtualPath::Physical` local path, so opening it leaves the pseudo root and
 lands in the local file system; nothing below the row is specific to this section. In the tree the
-row's icon starts as the ordinary folder icon and is replaced by the shell's icon by role
-resolution (the same rule as the real-path rows of Pinned).
+row's first icon comes from `resolve_icon` on the real path, which follows the icon-fetch tuning
+(the shell's icon fetched synchronously, or the generic folder icon when fetching is simplified);
+the row is marked unresolved, so role resolution fetches it again (the same rule as the real-path
+rows of Pinned).
 
 The same folder can appear three times in the tree — in this section, in Pinned and in the real
-hierarchy under its drive. When the tree looks up a node by path, it prefers the node outside the
-Pinned and Synced sections, so that following a path selects the real hierarchy
+hierarchy under its drive. When the tree looks up a node by path, it keeps the selected node if
+that node matches; otherwise it prefers a node outside the Pinned and Synced sections, so that
+following a path selects the real hierarchy, and among equal candidates the smallest handle
 (`tree_controller.rs`).
 
 The listing of `sync://` is a cross-file-system listing (`is_cross_fs_listing`): each row looks up
@@ -77,8 +80,9 @@ its own (local) file system, so copying from it works (§5).
 ## 2. Detection sources
 
 Six sources are read. SyncRootManager is the primary one; the other five are auxiliary sources for
-clients that do not register there. No source does an existence check of its own; that happens
-once, after merging (§4.2).
+clients that do not register there. No source checks that the synced folder itself exists; that
+happens once, after merging (§4.2). The installed checks of §2.3–§2.6 look only at the client's
+executable.
 
 | # | Source | Clients it covers | Where the path is |
 | --- | --- | --- | --- |
@@ -137,7 +141,8 @@ of `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db`.
   `<Program Files>\Google\Drive File Stream\` (both Program Files roots, one level of version
   folders), the source is empty — the DB and the folders remain after uninstall.
 - **Reading.** The DB is opened read-only with the OS's `winsqlite3.dll` (§2.7) and a busy timeout
-  of 200 ms (`GOOGLE_DRIVE_BUSY_MS`), since the call is on the UI thread. It is in WAL mode and was
+  of 200 ms (`GOOGLE_DRIVE_BUSY_MS`), since one of its callers, the tree build, runs on the UI
+thread (§4.2). It is in WAL mode and was
   measured to be readable directly while DriveFS has it open.
 - **Query.** `SELECT r.title, r.last_seen_absolute_path FROM roots r LEFT JOIN media m ON
   m.media_id = r.media_id WHERE COALESCE(m.ignored, 0) = 0`. A root on media the user told DriveFS
@@ -215,7 +220,8 @@ it registers a delegate folder in Explorer's navigation pane, keyed by the sync 
 variables in the icon and target values, and `mega_folders` keeps an entry only if its icon names
 `MEGAsync.exe` (the file name is unchanged after the rename; quotes and an icon index are stripped)
 and that file exists. The display name is `MEGA` when the sync's name is `MEGA`, otherwise
-`MEGA - <name>`; without a name it is the folder name, then the path.
+`MEGA - <name>`; without a name, the folder name (or, failing that, the path) takes the place of
+`<name>`.
 
 - A sync and a backup register in the same shape, so both are shown and cannot be told apart.
 - If the user turns off "show in the navigation pane" in MEGA's settings, the registrations are
@@ -296,8 +302,9 @@ Cloud Files), the SyncRootManager row and its display name win.
 
 ### 4.2 Existence, without stalling the UI thread
 
-A row is kept only if its path is an existing local directory (`is_local_existing_dir`). The whole
-function runs on the UI thread, so:
+A row is kept only if its path is an existing local directory (`is_local_existing_dir`). Of the two
+callers (§1.2), the tree build runs on the UI thread (the listing runs in a listing job on a worker
+thread), so:
 
 - A relative path and a path over the network — UNC, or a mapped network drive — are dropped
   **without any I/O** (`is_network_path` decides from the path and the drive type). `Path::exists()`
@@ -348,10 +355,11 @@ There is one decision, `FileOperationController::synced_root_selection`, true wh
 - the list has focus and the active pane's current location is `sync://` (`is_synced_root`).
 
 Every gate uses it: delete and permanent delete, conditional delete, the move commands (including
-move to a bookmark), cut to the clipboard, the drop effect of drag and drop, and the sort into
-similarly named folders (#1368), which then offers copy only. Its value is also the `synced_root_target` input of the command context, so
-the same commands are grayed out in the menu bar, the command bar, the palette and the list's
-context menu. Rename is refused separately per row (`RenameRefusal::SyncedRow`), and in the tree by
+move to a bookmark, and, defensively, move to a new folder, which the section never reaches), cut
+to the clipboard, the drop effect of drag and drop, and the sort into similarly named folders
+(#1368), which then offers copy only. Its value is also the `synced_root_target` input of the
+command context, so the same commands are grayed out in the menu bar, the command bar, the palette
+and the list's context menu. Rename is refused separately per row (`RenameRefusal::SyncedRow`), and in the tree by
 the unrenamable-node table.
 
 Because the `sync://` listing resolves each row's own local file system (§1.3), copying works: to
