@@ -253,9 +253,9 @@ mode = "system"
 # excludes = ['\\unstable-server\share', 'Z:\*']
 
 # --- migemo (incremental search of Japanese file names in Latin letters) ----------------------
-# Lets an in-list search that starts with Ctrl+[A-Z] match Japanese file names while you keep
-# typing in Latin letters (typing kessan matches a file whose name is the Japanese word for
-# "financial results"). #864
+# Lets an in-list search that starts with Shift+[A-Z] (Shift is the default modifier key) match
+# Japanese file names while you keep typing in Latin letters (typing kessan matches a file whose
+# name is the Japanese word for "financial results"). #864
 #
 # No dictionary is bundled. The standard dictionary of C/Migemo is generated from the SKK
 # dictionary and is GPL, so it cannot be included in the distribution. For where to obtain a
