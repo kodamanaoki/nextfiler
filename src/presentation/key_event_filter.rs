@@ -1165,7 +1165,7 @@ mod tests {
                 default_keys,
                 binding::Scope::List
             ),
-            "Alt+F with the default setting (forward=Ctrl) does not steal the mnemonic"
+            "Alt+F with the default setting (forward=Shift) does not steal the mnemonic"
         );
 
         let alt_shift_keys = IncrementalSearchKeys {

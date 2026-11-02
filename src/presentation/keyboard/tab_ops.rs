@@ -740,7 +740,7 @@ pub(crate) fn next_active_after_close(
 /// pane if it is the last tab**, and after closing it **moves the active pane to that pane** (the
 /// side that was clicked becomes the operation target).
 ///
-/// There are three conventions:
+/// There are four conventions:
 ///
 /// - **`indices` need not be ascending or free of duplicates.** The caller passes a range such as
 ///   "left of the active tab", so normalization is done here. Out-of-range indices are dropped.
