@@ -72,7 +72,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 並べ替え | sort | `cmd-view-sort-name` | | |
 | グループ化 | group | `cmd-view-group-name` | | |
 | 隠しファイル | hidden files | `menu-view-show-hidden` | | |
-| キーバインド | key bindings | `dialog-settings-category-keybindings` | keymap, key assignment | *Hotkey* is only the global hotkey of resident mode. |
+| キーバインド | key bindings | `dialog-settings-category-keybindings` | keymap, key assignment, default assignment | *Hotkey* is only the global hotkey of resident mode. One entry is a *binding* (*default binding*, *no binding*), not an *assignment*; the bare noun cannot be listed under *Do not use* because tag assignments keep it (see 割り当て under Development terms). |
 | キーボードショートカット | keyboard shortcuts | `shortcut-help-title` | | |
 | ショートカットの作成 | create shortcut | `cmd-create-shortcut` | | ショートカット alone is a `.lnk` file; for keys say *keyboard shortcut*. |
 | ユーザーコマンド | user command | `cmd-user-commands` | custom command | |
@@ -105,6 +105,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 入口 | entry point | | A path by which the user reaches a behavior (a command, a key, a menu, a drop). |
 | 合流点 | merge point | | The place where all entry points meet; the right place for a fix or a check. |
 | 経路 | route | | A code path. Do not say *path* for it; *path* is a file path. |
+| 割り当て（キー・マウスジェスチャー・修飾キー付きダブルクリック） | binding | `Binding`, `BINDINGS`, `DEFAULT_GESTURE_BINDINGS`, `[mouse_gestures.bindings]`, `[navigation.double_click]` | An entry that maps a key, a gesture or a modified double-click to a command (#2934). Not *assignment*, which is kept for tag assignments, drive assignment (`subst` / `net use`) and Open with (assignment by extension). The verb stays *assign* (*Not assigned*). |
 | ジョブレーン | job lane | `JobLane` | |
 | オーナードロー | owner-draw | | A control that NextFiler paints itself. |
 | モーダルループ | modal loop | | A message loop nested inside a dialog or menu. |

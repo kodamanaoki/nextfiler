@@ -5,7 +5,7 @@ Undo and Redo of file operations are implemented on the policy that **every oper
 made undoable**. As a result, the range that can be undone is widened simply by adding more reverse implementations,
 and the stack structure itself does not need to be rebuilt.
 
-> Note: In the development docs (under `docs/dev/`) including this file, `Z` / `Y` is shorthand for the undo / redo commands (they are not the default keys. #2586 removed the assignment of the bare `Z` / `Y`, and #2587 made `Ctrl+Z` / `Ctrl+Y` the default).
+> Note: In the development docs (under `docs/dev/`) including this file, `Z` / `Y` is shorthand for the undo / redo commands (they are not the default keys. #2586 removed the binding of the bare `Z` / `Y`, and #2587 made `Ctrl+Z` / `Ctrl+Y` the default).
 
 The core is `src/presentation/windows/window_state/undo_controller.rs`. For operations such as copy/move/delete
 that need to know "the destination that was actually created" or "the path inside the Recycle Bin" after completion, the `TransferUndoInfo` on the `JobManager` side
@@ -859,7 +859,7 @@ The history is within the session only and is separate from the persistent opera
 
 ## Key Bindings and UI Integration
 
-- **Keys**: `Ctrl+Z` (undo) / `Ctrl+Y` (redo) (#2587. The successor to the bare `Z` / `Y` assignment that #2586 removed).
+- **Keys**: `Ctrl+Z` (undo) / `Ctrl+Y` (redo) (#2587. The successor to the bare `Z` / `Y` binding that #2586 removed).
   They can also be run from the Edit menu and the command palette (`undo` / `redo`).
 - **Menu**: "Undo" / "Redo" of the Edit menu (the mnemonics `Z` / `Y` are menu mnemonics, not keys. `IDM_EDIT_UNDO` /
   `IDM_EDIT_REDO`). `command_handler/file_ops.rs` calls the same `perform_undo`/`perform_redo`.

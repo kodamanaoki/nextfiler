@@ -1422,7 +1422,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     there is a target). It also appears when the tree has focus, but a tree selection has no location,
     so the result is the same as a plain [Copy](#copy) / [Move](#move).
   - It has no default key binding. To use it, call it from the command palette or `[keybindings]`.
-    When assigned in `[keybindings]`, the assignment works only when the file list has focus.
+    When assigned in `[keybindings]`, the binding works only when the file list has focus.
 
 #### Copy Flattening Folders / Move Flattening Folders
 
@@ -1509,7 +1509,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     there is a target). **When the tree has focus, it descends under the selected folder** (a tree
     selection has no location, so there is no location to put at the head of the name, and the
     flattening starts from the folder's own name).
-  - It has no default key binding. When assigned in `[keybindings]`, the assignment works only when
+  - It has no default key binding. When assigned in `[keybindings]`, the binding works only when
     the file list has focus.
 
 #### Copy As / Move As
@@ -2148,7 +2148,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     - Insertion of a date (`%Y-%m-%d`) / date-time (the default format of the date-time token of batch
       rename, `%Y%m%d_%H%M%S`).
     - Pasting the name at the time of opening: whole `Alt+F` / except the extension `Alt+W` / extension
-      only (without `.`) `Alt+E` (the same assignment as the extension rename of AFxW. They work only
+      only (without `.`) `Alt+E` (the same binding as the extension rename of AFxW. They work only
       inside the input field and are unrelated to the main window's key bindings).
     - Removal of a "copy" suffix (` - コピー` / ` - Copy` / ` (N)` / `~N`. N is 1 to 3 digits, and
       overlapping ones are removed completely).
@@ -3286,7 +3286,7 @@ differs in the following points.
 #### Open terminal here
 
 - **Behavior**: Opens a terminal with the current folder of the active pane as the working directory.
-- **Trigger**: `Shift+F4` (#1494. An assignment modeled on Dolphin's "Tools > Open Terminal"; the
+- **Trigger**: `Shift+F4` (#1494. A binding modeled on Dolphin's "Tools > Open Terminal"; the
   behavior is the same even when the tree has focus), "Tools > Open Terminal Here" in the menu bar, the
   right-click menu on the margin of the list, and the command palette.
 - **Details**:
@@ -5128,7 +5128,7 @@ local side is passed as it is.
   - Only the [spring transition](../ui/listview.md) of a drag dwell does not pass through this merge
     point. With a synthetic listing, the sign-in confirmation modal would appear during the drag, so the
     same judgment is looked up and it leans to the side of **not transitioning**.
-  - **If a modifier key (Ctrl/Shift/Alt) that has an assignment in `[navigation.double_click]` is held
+  - **If a modifier key (Ctrl/Shift/Alt) that has a binding in `[navigation.double_click]` is held
     during a double click on a row, that command is executed instead of the activation** (#1737). The
     target is the 1 row that was double-clicked (the check set, if that row was checked before the click).
     For details, see [Where a double click goes in
@@ -5390,7 +5390,7 @@ local side is passed as it is.
   `Ctrl+Shift+Home` (`extend-to-first`) and `Ctrl+Shift+End` (`extend-to-last`). It can also be executed
   from the command palette. It is not put in the menu bar.
 - **Details**:
-  - The mark assignments of a bare `Home` / `End` / `Shift+Home` (mark all / clear, invert) are kept by the
+  - The mark bindings of a bare `Home` / `End` / `Shift+Home` (mark all / clear, invert) are kept by the
     judgment of #1379, so the jumps are placed with `Ctrl`. `Ctrl+Home` / `Ctrl+End` are not letters, so
     they do not touch the reservation of modifier + letter (incremental search).
   - The 2 with `Shift` select a range while moving the cursor and also link the checks of the section
@@ -5405,7 +5405,7 @@ local side is passed as it is.
   - **When executed from the command palette, the list is always the target.** The palette returns the
     focus to the list before running the command (#2079 / #2087), so even if you choose `cursor-last` in
     the palette while leaving the focus on the tree, what moves is the list. The tree is moved from a key
-    (or an assignment in `[keybindings]`).
+    (or a binding in `[keybindings]`).
   - The move is an asynchronous message to the view (`ILVM_NAV_EDGE`), and goes through the same
     destination calculation as real key presses (the arrows and `End` of `WM_KEYDOWN`; including the grid
     of group display) and the same post-processing (the selection notification of the tree, icon
@@ -5492,7 +5492,7 @@ local side is passed as it is.
   - The reasons `F6` was chosen: it is the common Windows key for "moving between panes in a window"
     (Explorer / Office); `Tab` is reserved regardless of modifiers, so the `Ctrl+Tab` proposal of the Issue
     cannot be used; and focus switching in 2-pane work is more frequent than path sync (`O`), which fits
-    principle 1 of #1379 (hand out by frequency). An assignment from the function row is the 2nd example
+    principle 1 of #1379 (hand out by frequency). A binding from the function row is the 2nd example
     after `Shift+F4` (#1494).
 
 #### Exit Application
@@ -5688,8 +5688,8 @@ local side is passed as it is.
     by the command side (when pressed after confirming `-U`, what "undoing the clearing" would point to
     cannot be decided).
   - If no pattern has ever been confirmed, nothing is done.
-  - By removing the default assignment of `End`, `End` returned to the default behavior (move to the end)
-    in both the list and the tree. The assignment of [Mark All / Clear All](#mark-all--clear-all) (`Home`)
+  - By removing the default binding of `End`, `End` returned to the default behavior (move to the end)
+    in both the list and the tree. The binding of [Mark All / Clear All](#mark-all--clear-all) (`Home`)
     remains, so the head / end are asymmetric (the judgment of #1379. The arrangement of the head / end
     jumps is #1390).
 
@@ -6605,7 +6605,7 @@ local side is passed as it is.
 - **Trigger**: The command palette (`swap-panes` / `swap` / `exchange`). **It has no default key
   binding** — the `Ctrl+U` that Issue #1393 gave as an example was taken in #2585 by the launcher of
   user commands ([keyboard specification](keyboard.md)), and assigning a different free key was not adopted
-  either, because of the principle of default assignment (#1379) "choose by frequency of use, and do not
+  either, because of the principle of default binding (#1379) "choose by frequency of use, and do not
   hand out a key merely because it is free". To use it, assign `swap-panes` to a chord of your choice in
   `[keybindings]`.
 - **Details**:
