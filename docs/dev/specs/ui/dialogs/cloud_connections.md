@@ -1,0 +1,201 @@
+# Manage Cloud Connections Dialog: Detailed Specification
+
+The specification of *Manage Cloud Storage Connections*, the dialog that lists, adds, edits and
+deletes the cloud entries of the bookmarks, and of its *Add Connection* / *Edit Connection*
+sub-dialog.
+
+| File | Role |
+| --- | --- |
+| [`dialogs/cloud_connections_dialog.rs`](../../../../../src/presentation/dialogs/cloud_connections_dialog.rs) | `CloudConnectionsDialog` — the list and the Add / Edit / Delete / Close buttons |
+| [`dialogs/cloud_connection_edit_dialog.rs`](../../../../../src/presentation/dialogs/cloud_connection_edit_dialog.rs) | `CloudConnectionEditDialog` — the URL and display-name form used by Add and Edit |
+| [`command_handler/network.rs`](../../../../../src/presentation/command_handler/network.rs) | `NetworkHandler::open_cloud_manage` — opens the dialog and applies its result |
+
+---
+
+## 1. What a "cloud connection" is here
+
+**A cloud connection in this dialog is a bookmark whose path is a cloud location**, nothing more.
+The dialog has no data of its own: it edits the cloud rows of the bookmark list held by
+`RegisteredFolderManager` (`registered_folders` in the config file; see
+[Bookmarks](../../operations/registered_folders.md)).
+
+A row is a cloud row when `VirtualPath::from_string(path).is_cloud()` is true, that is, when the path
+parses as SharePoint, OneDrive, Google Drive, Dropbox, Box or pCloud. Local paths, archives and the
+connection file systems (SFTP, FTP, WebDAV, S3, Seafile, MEGA) are bookmarks too, but the dialog
+neither shows nor touches them.
+
+What the dialog does **not** manage:
+
+- **Sign-in state and credentials.** Signing in and out of a cloud service is done with the
+  sign-in / sign-out items of the Network menu ([commands](../../operations/commands.md#6-network-connection-commands)).
+  The dialog never reads or changes a token, and it works the same whether or not the service is
+  signed in.
+- **Open tabs.** Deleting or editing a row does not move, close or reload any tab (§5).
+- **Enabling or disabling a service.** Which services appear in the cloud section of the tree is
+  decided by the `enabled` key of each service's config section (`build_cloud_children` in
+  `scheme_registry.rs`), not by the bookmarks. Only the children of the SharePoint node are built
+  from the bookmarks ([SharePoint §2.4](../../filesystem/sharepoint.md#24-referring-to-pre-registered-sitesdrives)).
+
+The same rows can also be edited from the other bookmark screens — the Bookmarks dialog, the
+Bookmarks panel of the settings dialog, and the folder bar — because they all edit the one list.
+
+---
+
+## 2. Opening the dialog
+
+| Entry point | Where |
+| --- | --- |
+| *Network › Manage Cloud Connections...* | `menu.rs` (`IDM_CLOUD_MANAGE`, the last item of the Network menu) |
+| Command palette, `cloud-manage` (aliases `cloud-connections`, `cloud-accounts`) | `command_registry.rs` |
+| `[keybindings]` | No default key; `cloud-manage` can be bound (the hard-coded `Shift+Q` was removed in #2585) |
+| Tree context menu | Only on the SharePoint root, the OneDrive root and the Google Drive root node (`is_cloud_root_vpath` in `main_window_actions.rs`); not on the Dropbox, Box or pCloud roots |
+
+Every entry point sends `IDM_CLOUD_MANAGE`, which posts `ModalDialogKind::CloudManage`; the posted
+message is the one place that calls `NetworkHandler::open_cloud_manage`, and that is the only caller
+of `CloudConnectionsDialog::show`. The dialog is modal to the main window it was opened from.
+
+---
+
+## 3. The list
+
+A report-style list view with full-row selection and three columns:
+
+| Column | Content |
+| --- | --- |
+| Service | The service's display name from the scheme registry (`service_display_label`), the same text as the tree node: SharePoint, OneDrive, Google Drive, Dropbox, Box, pCloud. *Other* only as a fallback that cloud rows do not reach |
+| Name | The bookmark's `label` if set. Otherwise, for Google Drive, the name part of the last `id:name` segment; otherwise `RegisteredFolder::display_label()` (the last path component, URL-decoded for `https://`) |
+| Path / URL | The stored path, except that a Google Drive path is shown as its web URL: `https://drive.google.com/drive/my-drive` for the root, `https://drive.google.com/drive/folders/{id}` otherwise. Only the display changes; the stored path stays `gdrive://…` |
+
+- Rows appear in bookmark order. The dialog has no sorting or reordering; the order is changed in
+  the Bookmarks panel of the settings dialog.
+- On opening, the first row is selected and the list has focus.
+- *Edit* and *Delete* are enabled only while a row is selected (re-evaluated on every `WM_NOTIFY`
+  from the list). *Add* and *Close* are always enabled.
+- Double-clicking a row and the `Delete` key do nothing; the buttons are the only way to act.
+- The dialog is resizable. The list takes the space above the right-aligned button row, and the
+  layout follows DPI changes (`WM_DPICHANGED`).
+
+---
+
+## 4. Add, Edit, Delete and Close
+
+The dialog works on a **copy** of the whole bookmark list (`manager.get()`, taken when it opens).
+Add, Edit and Delete change only that copy; nothing is saved until the dialog closes (§4.4).
+
+### 4.1 The Add / Edit form
+
+`CloudConnectionEditDialog` has two single-line fields, *URL:* and *Display Name (optional):*, and
+OK / Cancel. *Add Connection* opens it empty; *Edit Connection* fills it with the row's stored path
+and label (an empty field if there is no label). The URL field has focus; `Enter` is OK.
+
+On OK:
+
+- Both fields are trimmed. An empty URL shows "Please enter the SharePoint site URL." and keeps the
+  form open. The message box title is *Add Connection* even when editing.
+- An empty display name means "no label" (`label = None`), so the Name column falls back to the
+  derived name.
+- Cancel (or `Esc`, or ×) returns nothing, and the list is unchanged.
+
+### 4.2 Validation after the form closes
+
+The URL is checked by the list dialog, **after** the form has closed:
+
+1. `VirtualPath::from_string(url)` must be a cloud path. If not, the error "The URL is not recognized
+   as a cloud storage path..." is shown and the operation ends; the form is not reopened, so what was
+   typed is lost. Local paths, connection-file-system URLs and the web URL of a Google Drive folder
+   (`https://drive.google.com/...`, which the parser does not recognise) all end here.
+2. The path is normalised with `to_canonical_url()`, so the stored form is the canonical URL of the
+   [boundary path](../../../glossary.md) (for example `gdrive://{id}:{name}/…`), not necessarily what
+   was typed.
+3. Duplicates are compared on that canonical string against **every** bookmark, local ones
+   included:
+   - *Add*: if the path is already a bookmark, nothing is added and **no message is shown**.
+   - *Edit*: if the path changed and another bookmark already has it, the whole edit (label
+     included) is dropped, again without a message.
+
+### 4.3 What each button changes
+
+| Button | Change to the copy |
+| --- | --- |
+| *Add* | Appends a new bookmark with the canonical path and the label. `cascade` and `alias` take their defaults (off / none) |
+| *Edit* | Replaces `path` and `label` of that bookmark in place. Its position, `cascade` and `alias` are kept |
+| *Delete* | Removes that bookmark at once. There is **no confirmation**, and the deletion cannot be cancelled inside the dialog |
+
+### 4.4 Closing: there is no Cancel
+
+*Close*, `Esc` (delivered as the Close button's id) and × all close the dialog the same way, and
+**all of them keep the changes**. There is no way to discard the edits made in the dialog other than
+reversing them by hand.
+
+When the dialog closes and at least one of Add / Edit / Delete changed the copy,
+`open_cloud_manage`:
+
+1. replaces the manager's whole list with the copy (`RegisteredFolderManager::load_state`, which
+   also re-validates the aliases),
+2. writes the config file (`LayoutController::save_config`),
+3. resets the cloud roots of **this window's** tree (`TreeController::refresh_cloud_roots`): the
+   SharePoint, Google Drive, Box and pCloud roots and the OneDrive root are collapsed back to
+   unloaded, so their children are rebuilt on the next expansion,
+4. broadcasts `RegisteredFoldersChanged` to every main window so that each folder bar is rebuilt
+   (`FolderBarController::notify_changed`).
+
+An Add that was rejected as a duplicate still counts as no change; an Add that succeeded and was then
+deleted again does count, so the config is rewritten with the same contents. Focus returns to the
+active pane in either case.
+
+---
+
+## 5. Open tabs
+
+**The dialog never changes a tab.** A tab whose location was a deleted or edited bookmark stays where
+it is and keeps working, because a bookmark is only a shortcut: removing it does not affect access to
+the location. Only the SharePoint pseudo roots (`sharepoint-root://`, `sharepoint-site://…`), whose
+contents are built from the bookmarks, show the change — on the next load of that tab, not at once.
+
+This is the main difference from the two other connection dialogs (§6), and from cloud sign-out:
+signing out of a service through the Network menu erases its token, so tabs on that service are moved
+to Home (`FsInvalidationController::invalidate_logged_out`; see
+[Manage Connections](../../operations/commands.md#manage-connections)).
+
+---
+
+## 6. Comparison with the other connection dialogs
+
+| | Manage Cloud Connections | [Manage Connections](../../operations/commands.md#manage-connections) | [Manage SMB connections](../../filesystem/smb.md) |
+| --- | --- | --- | --- |
+| Implementation | `CloudConnectionsDialog` | `ConnectionsDialog` + `ConnectFlow` (#1329) | `SmbConnectionsDialog` |
+| Targets | SharePoint, OneDrive, Google Drive, Dropbox, Box, pCloud | SFTP, FTP, WebDAV, S3, Seafile, MEGA | SMB shares |
+| What a row is | A bookmark with a cloud path | A saved connection profile (endpoint, user, credentials, trusted keys) | An OS network connection (WNet) |
+| Credentials | Not handled (sign-in is a separate menu command per service) | Entered, verified and saved by the connect dialog | Entered in the connect dialog |
+| Adding | Types a URL; no network access | Opens the protocol's connect dialog and connects | Opens the SMB connect dialog |
+| Columns | Service / Name / Path or URL | Protocol / Endpoint / Status | Server / Share / Status |
+| Status | None | "Connected" = the app holds a file system for the endpoint | Connected / disconnected |
+| Reconnect | None | Deliberately none (lazy connection) | *Reconnect* with the saved credentials |
+| Disconnect | None | *Disconnect*; keeps the profile | Only together with removal |
+| Delete | Removes the bookmark only, without confirmation | *Delete*: disconnects, then erases the profile, credentials and trust records after a confirmation | *Disconnect & Remove* (`SmbConnectionService::remove`) |
+| Open tabs | Untouched | Tabs of a released connection move to Home | Untouched by the dialog |
+| Applied when | The dialog closes | Each operation | Each operation |
+
+---
+
+## 7. Known limitations
+
+- **Concurrent bookmark changes are overwritten.** The copy is taken when the dialog opens and
+  replaces the whole list when it closes with a change. A bookmark added or removed in the meantime
+  — from another main window (they share one `RegisteredFolderManager`), or by a SharePoint site
+  registration that completes while the dialog is open — is undone.
+- **Other windows' trees are not reset.** Step 3 of §4.4 runs only for the window that opened the
+  dialog; the SharePoint node of another window keeps its old children until it is reloaded.
+- **Silent rejections.** A duplicate on Add or Edit gives no feedback, and an invalid URL loses the
+  form's input.
+- **The empty-URL message names SharePoint** and uses the *Add Connection* title in Edit mode.
+- **The tree context menu reaches the dialog from only three cloud roots** (§2).
+
+---
+
+## 8. Related documents
+
+- [Bookmarks](../../operations/registered_folders.md) — the data model and the other bookmark screens
+- [SharePoint §2.4](../../filesystem/sharepoint.md#24-referring-to-pre-registered-sitesdrives) — the bookmarks that build the SharePoint node
+- [Commands § Manage Cloud Connections](../../operations/commands.md#manage-cloud-connections)
+- [Folder bar](../folder_bar.md)
