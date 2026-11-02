@@ -293,7 +293,7 @@ fn cancellation_midway_stops_reading_further_files() {
 ///
 /// Unlike the other cancellations that exit at the check at the head of the loop, this is the
 /// route where `OperationCancelled` is returned from inside `hash_stream`. If folded, a row
-/// "Could not compute: Operation cancelled." would remain in the results, and **if it was the
+/// "Could not compute: Operation canceled." would remain in the results, and **if it was the
 /// last item the job ends with `Ok`, so even the result dialog opens** (what the user stopped
 /// themselves looks like a read failure).
 #[test]
