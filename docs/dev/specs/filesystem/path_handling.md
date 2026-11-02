@@ -64,7 +64,10 @@ A virtual folder of the Windows shell is represented by a CLSID or a shell path 
 | CLSID | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` (This PC) |
 | Shell path | `shell:Desktop` |
 
-- The parent of a `Physical` drive root (`C:\`) automatically becomes the Shell path of This PC.
+- The parent of a `Physical` drive root (`C:\`) is the "Drives" section, `Physical("drives://")` (#656).
+- The parent of a server-only UNC path (`\\HOST`) is the Shell path of the Network node (`NETWORK_SHELL_PARSING_NAME`, #1489).
+
+How these places are enumerated and opened: [Shell Namespace](shell.md)
 
 ### 2.4 SharePoint (SharePoint Online)
 

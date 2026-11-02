@@ -487,6 +487,8 @@ Opening in an external app, the viewer, the shell context menu and properties st
 
 ### RecycleBinSearchBackend (#1586)
 
+The specification of the `ShellFileSystem` side is in [Shell Namespace](../specs/filesystem/shell.md) §7.2.
+
 - **Supported base**: **only** the Recycle Bin's shell namespace `::{645FF040-…}` itself
   (`is_recycle_bin_root_parsing_name`). **It does not accept other shell namespaces (This PC / Network /
   Control Panel)** — accepting them would silently run a search that walks all drives through the shell. **It does not accept anything under the Recycle Bin either** (below).

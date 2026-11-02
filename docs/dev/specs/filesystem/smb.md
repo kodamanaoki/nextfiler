@@ -458,6 +458,7 @@ enumerated with `ShellFileSystem` (the same as Explorer's "Network". Discovery i
 = WSD / NetBIOS and so on). The approach of walking the workgroup with `NetServerEnum` or `WNetOpenEnum` depends on SMB1's
 Computer Browser, and on Windows 11 `net view` waits 9.9 seconds and gets 6118
 (`ERROR_NO_BROWSER_SERVERS_FOUND`) (measured), so it is not used.
+How `ShellFileSystem` enumerates it is in [Shell Namespace](shell.md) §3.
 
 When network discovery is disabled (Public profile, etc.), the shell's enumeration is 0 entries.
 

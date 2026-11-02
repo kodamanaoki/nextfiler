@@ -17,6 +17,7 @@ their own documents:
 | The Undo records each operation leaves | [Undo / Redo](../../architecture/undo_redo.md) |
 | What the user sees for each command | [Command Specification](../operations/commands.md) |
 | Compress and extract | [Archive Format Providers](../../development/archive_providers.md) |
+| The Recycle Bin and other shell places as a file system | [Shell Namespace](shell.md) |
 | The trait contract every file system meets | [FS Implementation Requirements](../../development/filesystem_requirements.md) |
 
 ---
@@ -313,6 +314,7 @@ The Recycle Bin is browsed through `ShellFileSystem`, but the operations on its 
 The rows are identified by the **real path** of the `$R…` file (`C:\$Recycle.Bin\<SID>\$R…`); the
 verbs exist only on items of the Recycle Bin namespace, so the bin is enumerated and its items
 matched to those paths as raw UTF-16 (#1785 / #1789).
+How the Recycle Bin is browsed, how its rows are built and how operations in it are dispatched is in [Shell Namespace](shell.md) §3 and §8.1.
 
 | Operation | Method | Route | Notes |
 | --- | --- | --- | --- |
