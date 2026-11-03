@@ -1492,6 +1492,12 @@ fn cross_volume_move_with_reinherit_records_nothing() {
     let src = cx.fx.src_dir("private");
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
+    // The pair passes the rule, so what is pinned below is the no-op of `ReinheritAtDest` itself
+    // (before #2968 the rule alone skipped it, and this test would pass for that reason).
+    assert!(
+        acl::is_adjustable_pair(&src, &cx.dest),
+        "a pair across two local volumes is out of scope"
+    );
 
     let dests = transfer::move_items(
         std::slice::from_ref(&src),

@@ -389,12 +389,14 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// Across two local volumes the shell copies (also for a move), so the destination gets only its
 /// own inheritance (measured in #1589). `"preserve"` restores the source's DACL there just as on
 /// one volume (the source still exists after a copy). `"reinherit"` finds nothing to drop and
-/// writes nothing. What stays out of reach is keeping the source's DACL on a cross-volume **move**:
-/// the adjustment runs after the transfer, when the source has already been deleted.
+/// writes nothing. A cross-volume **move** therefore keeps nothing whatever the setting: no
+/// `move_acl` choice brings the source's DACL over (`copy_acl` does not apply to a move). That is a
+/// matter of the choices offered, not of reach — a verified move adjusts before it deletes the
+/// source; only the shell's own move has already deleted it by then.
 ///
-/// Both decisions (local, keeps access rights) are derived from one query of [`volume_of`] per side
-/// (deriving them twice from the same material would forget one of them). If either volume cannot be resolved, it **falls to
-/// the side of not adjusting**.
+/// Both decisions (local, keeps access rights) are derived from one query of [`volume_of`] per
+/// side (deriving them twice from the same material would forget one of them). If either volume
+/// cannot be resolved, it **falls to the side of not adjusting**.
 pub(crate) fn is_adjustable_pair(src: &Path, dest: &Path) -> bool {
     pair_is_adjustable(volume_of(src).as_ref(), volume_of(dest).as_ref())
 }

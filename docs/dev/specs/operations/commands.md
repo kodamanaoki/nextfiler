@@ -1276,9 +1276,10 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     destination side.** "A move keeps the permissions" does not hold across a volume boundary. The
     result is the same whether or not verification after move (`verify_after_move`) is on, because
     the verified move is also decomposed into the shell's copy, compare and delete (measured in
-    #1589). **No setting keeps the permissions across volumes**: the adjustment runs after the
-    transfer, and by then the move source has already been deleted, so there is nothing to read them
-    from (`copy_acl` does not apply to a move). `move_acl = "keep"` keeps them only within one
+    #1589). **No setting keeps the permissions across volumes**: `move_acl` offers no choice that
+    carries the move source's permissions over, and `copy_acl` does not apply to a move (a verified
+    move adjusts before deleting the source, so this is a matter of the choices offered; only the
+    shell's own move has deleted it by then). `move_acl = "keep"` keeps them only within one
     volume, and `"reinherit"` finds nothing to drop across volumes, so it writes and records nothing
     there — the default already ends with the same result.
   - Choosing the setting `[file_operations] move_acl = "reinherit"`

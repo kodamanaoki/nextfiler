@@ -197,10 +197,12 @@ The adjustment is skipped silently, leaving what Windows did, for:
 
 - an item that **overwrote** an existing one at the destination (its rights are not this transfer's
   to change);
-- a pair that is not on **the same local volume that persists ACLs** (`acl::is_adjustable_pair`):
-  a transfer to another drive, a network location, or a FAT / exFAT volume.
+- a pair that is not **local on both sides, on volumes that persist ACLs**
+  (`acl::is_adjustable_pair`): a network location, or a FAT / exFAT volume (on either side).
 
-So `copy_acl` / `move_acl` take effect only within one local NTFS (or other ACL-persisting) volume.
+So `copy_acl` / `move_acl` take effect between local ACL-persisting volumes (the same one or two
+different ones); a move to another volume, however, ends with only the destination's inheritance
+whatever the setting.
 
 ---
 

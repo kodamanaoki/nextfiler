@@ -596,10 +596,10 @@ Either direction can be a problem, so you can override it with settings.
   within the same drive.
 
 You can also choose it from *File operations > Permissions* in the Settings dialog. It applies **only
-between local drives**, and is ignored in the cloud and in network locations. What
-is rewritten is the carried item itself; individual permissions are not set on each file inside it
-(the files inside inherit from the carried item). When you overwrite a file with the same name, the
-access permissions that were there are not rewritten.
+on local drives** (within one drive or between two), and is ignored in the cloud and in network
+locations. What is rewritten is the carried item itself; individual permissions are not set on each
+file inside it (the files inside inherit from the carried item). When you overwrite a file with the
+same name, the access permissions that were there are not rewritten.
 
 When a move rewrote the access permissions, **Undo (Ctrl+Z) also restores the access permissions**.
 

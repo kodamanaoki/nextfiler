@@ -1716,9 +1716,9 @@ clipboard_history_size = 15
   `"preserve"` (the blocking and the explicit ACEs are put back after the transfer, #2968). A move
   across volumes ends with only the inheritance of the destination folder whatever the setting
   (measured in #1589): it is a copy plus a delete in the shell, so it loses the explicit ACEs and the
-  blocking just like a copy, and the move source is already gone when the adjustment runs.
-  `move_acl = "reinherit"` does nothing there. **A private folder moved to another drive is
-  therefore not protected by any setting.**
+  blocking just like a copy, and `move_acl` has no choice that carries the move source's
+  permissions over (`copy_acl` does not apply to a move). `move_acl = "reinherit"` does nothing
+  there. **A private folder moved to another drive is therefore not protected by any setting.**
 - A move adjusted with `move_acl = "reinherit"` also **gets its permissions back with
   [Undo](commands.md#undo)**. The values to restore are those recorded
   at the time of transfer, and even if the setting is changed later, that move is restored as

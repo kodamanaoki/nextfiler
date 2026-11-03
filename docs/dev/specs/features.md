@@ -560,9 +560,9 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   the shared side's permissions, and moving it does not bring the shared side's permissions along**.
   Accidents run in both directions like this, so **the settings can cancel both**: choosing "Keep the
   source's permissions" for copy / duplicate, or "Inherit from the destination folder again" for move,
-  rewrites the access permissions of the carried items after the transfer (only between local folders
-  on the same drive; by default both stay the same as Windows). What a move rewrote is also restored by
-  Undo. The owner is never reassigned.
+  rewrites the access permissions of the carried items after the transfer (only on local drives — a
+  move to another drive always ends with the destination's permissions; by default both stay the same
+  as Windows). What a move rewrote is also restored by Undo. The owner is never reassigned.
 - **Places that need administrator permission**: copy / move / rename / duplicate / delete / new folder
   / new file into a place such as `C:\Program Files` can be elevated through UAC after Windows'
   "administrator permission is needed [Continue]" prompt, as in Explorer (for a new creation, "Destination

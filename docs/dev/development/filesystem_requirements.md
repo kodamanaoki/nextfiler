@@ -482,13 +482,16 @@ Declarations and entry points that have defaults and are overridden only by the 
     What `TransferDest` can capture is only the top-level part, so trying to rewrite what is underneath
     would match, by relative path, existing items that were skipped / renamed in a folder merge.
   - An item with `TransferDest::overwrote` set is **out of scope**. The destination is not "something this transfer created".
-  - It touches only when **the source and destination are on the same local volume** and that volume preserves access rights. The decision is
-    a match of the volume GUID (`GetVolumeNameForVolumeMountPointW`), and if it looked only at "does it preserve access rights",
-    **an SMB share backed by NTFS** would slip through — it would act more broadly than the scope promised to the user
-    (the settings description and `commands.md`). Between different volumes is outside that promised scope too. What
-    Windows does there was measured in #1589: the transfer becomes a copy (a move is the shell's copy plus delete),
-    so only the destination's inheritance applies — `"reinherit"` would change nothing, but `"preserve"` does not
-    take effect. **If you widen the scope, first align the contract of the UI and the user documentation.**
+  - It touches only when **the source and destination are both on local volumes that preserve access
+    rights** (the same volume or two different ones). The decision needs a volume GUID on both sides
+    (`GetVolumeNameForVolumeMountPointW`) and `FILE_PERSISTENT_ACLS` on both, and if it looked only at
+    "does it preserve access rights", **an SMB share backed by NTFS** would slip through (it has no
+    volume GUID) — it would act more broadly than the scope promised to the user (the settings
+    description and `commands.md`). Across volumes, what Windows does was measured in #1589: the
+    transfer becomes a copy (a move is the shell's copy plus delete), so only the destination's
+    inheritance applies. `"preserve"` puts the blocking and the explicit ACEs back for a copy there
+    (#2968); a move across volumes ends with only the destination's inheritance whatever the setting.
+    **If you widen the scope, first align the contract of the UI and the user documentation.**
   - **A partial failure returns the results** — returned as a pair `(snapshot, Result)`, and even if it fails midway
     what was rewritten up to that point is delivered to the caller (the same form as `copy_items_partial`). The
     error of the transfer itself is propagated with priority, and a failure of permissions alone is made into a form from which "the transfer has been done" can be seen, with `AppError::AclNotAdjusted`.
