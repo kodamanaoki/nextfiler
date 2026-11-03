@@ -97,6 +97,7 @@ pub struct RegisteredFolderManager {
 | `to_vec()` | Returns the current state as `Vec<RegisteredFolder>` (for saving the settings) |
 | `generation() -> u64` | The generation of the list (#1431). Advances only for those of `add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` **that actually changed the contents** (re-adding the same path, removing a nonexistent path, setting the same value and the like do not advance it. Only `load_state` takes no diff and always advances it) |
 | `snapshot() -> (u64, Vec<RegisteredFolder>)` | Reads the generation and the list **under the same lock**. The generation is advanced while holding the `folders` lock, so a pair of "a new list with an old generation" is never made |
+
 ---
 
 ## 3. UI and call routes
