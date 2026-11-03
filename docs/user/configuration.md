@@ -380,6 +380,8 @@ on_items = "drag"
 - It does not work on the tab strip or the breadcrumbs. The setting takes effect **from the next
   launch** (the same as key bindings).
 
+What the feature does and how to call it: [Feature guide](features.md#mouse-gestures).
+
 ### Commands on the command bar
 
 You can choose the commands placed on the command bar at the top of the window. `primary` are the
@@ -413,6 +415,8 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
   reorder, insert a separator, reset). If you change the arrangement on screen and press OK,
   `primary` / `overflow` are rewritten with canonical names, and ignored names disappear. If you
   change nothing, `config.toml` is not touched.
+
+What the feature does and how to call it: [Feature guide](features.md#command-bar).
 
 ### Open state of the folder tree
 
@@ -735,10 +739,10 @@ virtual_trash_days = 7       # default 7. 0 = do not use (max 3650)
 virtual_trash_max_mb = 1024  # default 1024 (1 to 1048576)
 ```
 
-For network shares, removable drives such as USB sticks, SFTP / FTP, WebDAV, S3, and phones and
-cameras connected over USB — places where the Windows Recycle Bin cannot be used — an item you
-delete (`Delete`) is first set aside in the `virtual-trash` folder next to NextFiler. A set-aside
-deletion can be put back with Undo.
+For network shares, removable drives such as USB sticks, SFTP / FTP, WebDAV (except servers that
+have their own trash bin, such as Nextcloud and ownCloud) and S3 — places where the Windows Recycle
+Bin cannot be used — an item you delete (`Delete`) is first set aside in the `virtual-trash` folder
+next to NextFiler. A set-aside deletion can be put back with Undo.
 
 - `virtual_trash_days`: The number of days to keep set-aside items. Items past the deadline are erased
   the next time something is set aside. **With `0`, Virtual Trash is not used**, and deletion in such
@@ -751,6 +755,8 @@ deletion can be put back with Undo.
 
 You can also change it from *File operations > Virtual Trash* in the Settings dialog. Emptying a field
 returns it to the default value.
+
+What the feature does and how to call it: [Feature guide](features.md#virtual-trash).
 
 ### Number of operation log entries to keep
 
@@ -767,6 +773,8 @@ is exceeded, the oldest records are erased first. **With `0`, nothing is recorde
 - Operations run from the shell's right-click menu, and operations done by other apps, are not
   included.
 - It is not included in the export of settings.
+
+What the feature does and how to call it: [Feature guide](features.md#operation-log).
 
 ### Separator when carrying with folders flattened
 
@@ -872,6 +880,8 @@ clipboard_history_size = 15   # default
 The number of generations you can choose from in "Paste from Clipboard History". The target is only
 NextFiler's "Copy to Clipboard / cut", and it is cleared when you quit the app. With `0`, no history is
 taken. The upper limit is 100.
+
+What the feature does and how to call it: [Feature guide](features.md#clipboard-history).
 
 ### Not asking when names are the same (unattended mode)
 
@@ -1475,6 +1485,8 @@ folder. Listing with a comma means "any" (`tag:work,read-later`), and repeating 
 Turning it off does not erase the tags; the display just stops. The "Tags" section of the tree also
 stops appearing.
 
+What the feature does and how to call it: [Feature guide](features.md#tagging-files).
+
 #### Attaching automatically to what matches a condition
 
 With "Tags" > "Auto-Tagging Rules...", you can automatically attach a tag to items that match a name or
@@ -1842,6 +1854,8 @@ confirm_threshold = 10
 - A registration with an empty name, and a registration that has neither an executable nor steps
   (`steps`) or has both, do not appear in the list.
 
+What the feature does and how to call it: [Feature guide](features.md#user-commands).
+
 #### Running built-in commands together
 
 If you write `steps` instead of `program`, it becomes a registration that runs **NextFiler's built-in
@@ -2018,6 +2032,9 @@ Windows' startup registration itself, and the Settings dialog reads and writes i
 Someone who registered "Start NextFiler when I sign in to Windows" in an earlier version can have it
 updated to the new form described above (starting without showing the window if tray storage is
 enabled) by opening the Settings dialog once and closing it again with OK.
+
+What the feature does and how to call it:
+[Feature guide](features.md#resident-mode-tray-and-global-hotkey).
 
 ### Key bindings
 
