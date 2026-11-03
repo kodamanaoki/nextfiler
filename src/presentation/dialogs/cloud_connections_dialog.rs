@@ -24,7 +24,9 @@ use crate::application::registered_folder_manager::{BookmarkEdit, RegisteredFold
 use crate::domain::config::RegisteredFolder;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::cloud_connection_edit_dialog::CloudConnectionEditDialog;
+use crate::presentation::dialogs::cloud_connection_edit_dialog::{
+    CloudConnectionEditDialog, UrlValidator,
+};
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
@@ -79,17 +81,54 @@ fn service_name(path: &str) -> String {
         .unwrap_or_else(|| crate::fl!("cloud-connections-service-other"))
 }
 
-/// Converts a Google Drive path to the web URL form. Any other path is returned as it is.
-fn cloud_path_display(folder: &RegisteredFolder) -> String {
-    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path)
-        && let Some((id, _)) = segments.last()
-    {
-        if id == "root" {
-            return "https://drive.google.com/drive/my-drive".to_string();
+/// Why the Add / Edit form rejects a URL (#2948).
+#[derive(Debug, PartialEq)]
+enum UrlRejection {
+    /// Not a cloud location.
+    NotCloud,
+    /// Already another bookmark.
+    Duplicate,
+}
+
+impl UrlRejection {
+    fn message(&self) -> String {
+        match self {
+            Self::NotCloud => crate::fl!("cloud-connection-edit-error-invalid-url"),
+            Self::Duplicate => crate::fl!("cloud-connection-edit-error-duplicate"),
         }
-        return format!("https://drive.google.com/drive/folders/{}", id);
     }
-    folder.path.clone()
+}
+
+/// Checks the URL typed into the Add / Edit form against the bookmark paths `taken` and returns
+/// the path to store, normally the canonical URL. `editing_from` is the stored path of the row
+/// being edited.
+///
+/// Locations are compared as `VirtualPath`s, not as strings: a stored path is not always in the
+/// canonical form (`box://0` is stored as typed, while its canonical URL is `box://0:Box`), so a
+/// string comparison let the same place be added twice. For the same reason an Edit that still
+/// points at the row's own location returns the stored path unchanged, so that confirming it does
+/// not rewrite the path into another spelling (#2948).
+///
+/// The Path / URL column shows the stored path as it is, so whatever the list shows is accepted
+/// back here — it used to show a Google Drive row as a web URL, which this rejected (#2948).
+fn check_connection_url(
+    taken: &[String],
+    url: &str,
+    editing_from: Option<&str>,
+) -> Result<String, UrlRejection> {
+    let vpath = VirtualPath::from_string(url);
+    if !vpath.is_cloud() {
+        return Err(UrlRejection::NotCloud);
+    }
+    if let Some(from) = editing_from
+        && VirtualPath::from_string(from) == vpath
+    {
+        return Ok(from.to_string());
+    }
+    if taken.iter().any(|t| VirtualPath::from_string(t) == vpath) {
+        return Err(UrlRejection::Duplicate);
+    }
+    Ok(vpath.to_canonical_url())
 }
 
 /// If a label is set, it takes priority. For Google Drive, the name is extracted from the id:name
@@ -138,6 +177,9 @@ fn record_add(
 
 /// Replaces `path` and `label` of row `index` of the copy and records the edit, keyed by the row's
 /// old path. `false` when the new path is already another bookmark.
+///
+/// An edit that changes neither is accepted but not recorded: replayed on close it would put the
+/// label the dialog showed back over one changed elsewhere in the meantime (#2948).
 fn record_update(
     working: &mut [RegisteredFolder],
     edits: &mut Vec<BookmarkEdit>,
@@ -148,6 +190,9 @@ fn record_update(
     let from = working[index].path.clone();
     if path != from && working.iter().any(|f| f.path == path) {
         return false;
+    }
+    if path == from && label == working[index].label {
+        return true;
     }
     working[index].path = path.clone();
     working[index].label = label.clone();
@@ -323,9 +368,7 @@ impl DialogState {
             for (row, (_, folder)) in entries.iter().enumerate() {
                 let svc = service_name(&folder.path);
                 let label = cloud_display_name(folder);
-                let path = cloud_path_display(folder);
-
-                let cols = [svc, label, path];
+                let cols = [svc, label, folder.path.clone()];
                 for (col_idx, text) in cols.iter().enumerate() {
                     let mut wide: Vec<u16> =
                         text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -419,24 +462,25 @@ impl DialogState {
         }
     }
 
+    /// The form's check of a typed URL (#2948). It takes a snapshot of the paths, so the copy is
+    /// not borrowed while the form runs its modal loop; nothing changes the copy meanwhile.
+    fn url_validator(&self, editing_from: Option<String>) -> UrlValidator {
+        let taken: Vec<String> = self.working_folders.iter().map(|f| f.path.clone()).collect();
+        Box::new(move |url| {
+            check_connection_url(&taken, url, editing_from.as_deref())
+                .map_err(|rejection| rejection.message())
+        })
+    }
+
     fn handle_add(&mut self, window: HWND) {
+        let validate = self.url_validator(None);
         if let Some((new_path, new_label)) =
-            CloudConnectionEditDialog::show(window, self.h_font, None, None)
+            CloudConnectionEditDialog::show(window, self.h_font, None, None, validate)
         {
-            let vpath = VirtualPath::from_string(&new_path);
-            if !vpath.is_cloud() {
-                use crate::presentation::dialogs::dialog_helper::DialogHelper;
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("cloud-connection-edit-title-add"),
-                    &crate::fl!("cloud-connection-edit-error-invalid-url"),
-                );
-                return;
-            }
             record_add(
                 &mut self.working_folders,
                 &mut self.edits,
-                vpath.to_canonical_url(),
+                new_path,
                 new_label,
             );
         }
@@ -451,27 +495,19 @@ impl DialogState {
             return;
         };
         let initial_label = folder.label.as_deref().unwrap_or("");
+        let validate = self.url_validator(Some(folder.path.clone()));
         if let Some((new_path, new_label)) = CloudConnectionEditDialog::show(
             window,
             self.h_font,
             Some(&folder.path),
             Some(initial_label),
+            validate,
         ) {
-            let vpath = VirtualPath::from_string(&new_path);
-            if !vpath.is_cloud() {
-                use crate::presentation::dialogs::dialog_helper::DialogHelper;
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("cloud-connection-edit-title-edit"),
-                    &crate::fl!("cloud-connection-edit-error-invalid-url"),
-                );
-                return;
-            }
             record_update(
                 &mut self.working_folders,
                 &mut self.edits,
                 working_idx,
-                vpath.to_canonical_url(),
+                new_path,
                 new_label,
             );
         }
@@ -680,9 +716,127 @@ impl CloudConnectionsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cloud_path, record_add, record_remove, record_update, service_name};
+    use super::{
+        UrlRejection, check_connection_url, cloud_entries, is_cloud_path, record_add,
+        record_remove, record_update, service_name,
+    };
     use crate::application::registered_folder_manager::RegisteredFolderManager;
     use crate::domain::config::RegisteredFolder;
+    use crate::domain::virtual_path::VirtualPath;
+
+    /// What is not a cloud location is rejected in the form, for Add and Edit alike (#2948).
+    #[test]
+    fn check_connection_url_rejects_non_cloud() {
+        for url in [r"C:\x", "sftp://host/dir", "https://example.com/x"] {
+            assert_eq!(
+                check_connection_url(&[], url, None),
+                Err(UrlRejection::NotCloud),
+                "{url}"
+            );
+            assert_eq!(
+                check_connection_url(&[], url, Some("box://0")),
+                Err(UrlRejection::NotCloud),
+                "{url}"
+            );
+        }
+    }
+
+    /// A location that is already another bookmark is rejected on Add and on Edit, while an Edit
+    /// may keep its own location (#2948). Locations are compared, not spellings: `box://0` is
+    /// stored as typed, while its canonical URL is `box://0:Box`.
+    #[test]
+    fn check_connection_url_rejects_duplicate_on_add_and_edit() {
+        let gdrive = VirtualPath::from_string("gdrive://root").to_canonical_url();
+        let taken = vec!["box://0".to_string(), gdrive.clone()];
+        assert_ne!(VirtualPath::from_string("box://0").to_canonical_url(), "box://0");
+        for url in ["box://0", "box://0:Box", "gdrive://root", &gdrive] {
+            assert_eq!(
+                check_connection_url(&taken, url, None),
+                Err(UrlRejection::Duplicate),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            check_connection_url(&taken, "box://0", Some(&gdrive)),
+            Err(UrlRejection::Duplicate)
+        );
+        // An Edit that still points at its own row keeps the stored spelling, so confirming it
+        // unchanged is not a change.
+        for url in ["box://0", "box://0:Box"] {
+            assert_eq!(
+                check_connection_url(&taken, url, Some("box://0")),
+                Ok("box://0".to_string()),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            check_connection_url(&taken, "pcloud://d0", None),
+            Ok(VirtualPath::from_string("pcloud://d0").to_canonical_url())
+        );
+    }
+
+    /// The Path / URL column shows the stored path, so the text of every row is accepted back by
+    /// the form as that same row (#2948: a Google Drive row used to show a web URL the form
+    /// rejected).
+    #[test]
+    fn listed_path_is_accepted_back_as_the_same_row() {
+        let folders: Vec<RegisteredFolder> = [
+            "gdrive://root",
+            "gdrive://root:Google%20Drive/1AbC:%E5%B9%B4%E6%AC%A1",
+            "box://0",
+            "pcloud://d0",
+            "https://www.dropbox.com/home/Work",
+        ]
+        .into_iter()
+        // Stored as typed, not canonicalized: older bookmarks are in either form.
+        .map(|p| RegisteredFolder::new(p.into()))
+        .collect();
+        let taken: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
+        for (_, folder) in cloud_entries(&folders) {
+            assert_eq!(
+                check_connection_url(&taken, &folder.path, Some(&folder.path)),
+                Ok(folder.path.clone()),
+                "{}",
+                folder.path
+            );
+        }
+    }
+
+    /// An Edit confirmed without a change records nothing, so closing does not write the label
+    /// the dialog showed over one changed elsewhere meanwhile (#2948).
+    #[test]
+    fn record_update_skips_unchanged() {
+        let mut folder = RegisteredFolder::new("box://0".into());
+        folder.label = Some("old".into());
+        let mut working = vec![folder];
+        let mut edits = Vec::new();
+        assert!(record_update(
+            &mut working,
+            &mut edits,
+            0,
+            "box://0".into(),
+            Some("old".into()),
+        ));
+        assert!(edits.is_empty());
+
+        // The dialog showed "old"; another window renamed it to "new" in the meantime.
+        let manager = RegisteredFolderManager::new();
+        let mut renamed = RegisteredFolder::new("box://0".into());
+        renamed.label = Some("new".into());
+        manager.load_state(&[renamed]);
+        assert!(!manager.apply_edits(&edits));
+        assert_eq!(manager.get()[0].label.as_deref(), Some("new"));
+
+        // A label change alone is still recorded.
+        assert!(record_update(
+            &mut working,
+            &mut edits,
+            0,
+            "box://0".into(),
+            None,
+        ));
+        assert_eq!(edits.len(), 1);
+    }
 
     /// The recorded edits, replayed on the list the dialog opened with, give exactly the dialog's
     /// copy (#2947). A change to the copy that is not recorded, or recorded with the wrong key,

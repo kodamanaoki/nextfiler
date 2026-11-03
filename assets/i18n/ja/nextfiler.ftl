@@ -2419,7 +2419,9 @@ cloud-connections-service-google-drive = Google Drive
 cloud-connections-service-dropbox = Dropbox
 cloud-connections-service-box = Box
 cloud-connections-service-other = その他
-cloud-connection-edit-error-invalid-url = このURLはクラウドストレージとして認識できません。SharePoint（.sharepoint.com/sites/…）またはOneDrive（onedrive.live.com 等）のURLを入力してください。Google DriveのパスはツリービューのGoogle Driveフォルダーから右クリックで登録してください。
+cloud-connection-edit-error-invalid-url = このURLはクラウドストレージの場所として認識できません。SharePoint・OneDrive・Dropbox の URL か、gdrive://・box://・pcloud:// のパスを入力してください。NextFiler で開けるフォルダーは「登録フォルダーの切替」でも追加できます。
+cloud-connection-edit-error-empty-url = URL を入力してください。
+cloud-connection-edit-error-duplicate = この場所はすでに登録フォルダーにあります。
 
 # 接続の管理ダイアログ（SFTP / FTP / WebDAV / S3、#1329）
 menu-connection-manage = 接続の管理(&N)...
