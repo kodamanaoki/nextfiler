@@ -37,7 +37,7 @@
 
 .EXAMPLE
     pwsh -NoProfile -File tools/mount_test_volume.ps1
-    $env:NEXTFILER_TEST_SECOND_VOLUME = 'V:\nextfiler-test'; cargo test acl_tests
+    $env:NEXTFILER_TEST_SECOND_VOLUME = 'V:\nextfiler-test'; cargo test --lib acl_tests
 .EXAMPLE
     pwsh -NoProfile -File tools/mount_test_volume.ps1 -Detach
 #>
@@ -162,6 +162,12 @@ if ($Detach) { $argList += '-Detach' }
 if (-not $Detach) {
     $used = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -eq $DriveLetter }
     if ($used -and -not (Test-Path -LiteralPath $TestDir)) {
+        # A previous run that failed after formatting leaves this VHDX on the letter without the
+        # test folder; -Detach clears that, and the next run finishes it.
+        $label = (Get-Volume -DriveLetter $DriveLetter -ErrorAction SilentlyContinue).FileSystemLabel
+        if ($label -eq 'NFTEST') {
+            throw "$DriveLetter`: holds an unfinished test volume; run with -Detach, then again"
+        }
         throw "drive $DriveLetter`: is already used by something else; pass -DriveLetter"
     }
     if (-not (Test-Path -LiteralPath $VhdxPath)) {

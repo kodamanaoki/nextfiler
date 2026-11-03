@@ -1699,9 +1699,10 @@ clipboard_history_size = 15
 - **Both default to the current behavior.** As the measurement of #1476 showed, accidents occur in
   both directions — on copy, the blocking of inheritance comes off and a private folder is exposed;
   on a move within the same volume, the explicit ACEs and the blocking are carried and the
-  permissions of the sharing side do not come along — **either choice has a direction of accident** (if it is re-inherited, the original
-  explicit ACEs are dropped; if it is brought over, an ACE that is too loose follows into a place with
-  strict restrictions). It is rewritten only when the user chooses.
+  permissions of the sharing side do not come along — **either choice has a direction of accident**
+  (if it is re-inherited, the original explicit ACEs are dropped; if it is brought over, an ACE that
+  is too loose follows into a place with strict restrictions). It is rewritten only when the user
+  chooses.
 - **An unknown spelling falls to the default.** The settings file can be written by hand, so a typo
   must not fall to the side of "rewriting the permissions without anyone knowing" (the same
   convention as `theme.backdrop` #1421). Case is also distinguished, so `"Preserve"` becomes the
@@ -1710,10 +1711,11 @@ clipboard_history_size = 15
   items that were not overwritten, and a source and a destination on the same local volume**. Of
   course clouds / connection file systems are out, and **an SMB share is out of scope even if it has
   NTFS as its backing** (the judgment is by a match of the volume GUID, and a path on the network has
-  no GUID). Between different volumes is also out of scope: such a transfer is not adjusted and
-  by default ends with only the inheritance of the destination folder (measured in #1589; a move
-  across volumes is a copy plus a delete in the shell, so it loses the explicit ACEs and the blocking
-  just like a copy).
+  no GUID). Between different volumes is also out of scope: such a transfer is not adjusted, so
+  whatever the setting, it ends with only the inheritance of the destination folder (measured in
+  #1589; a move across volumes is a copy plus a delete in the shell, so it loses the explicit ACEs
+  and the blocking just like a copy). **`copy_acl = "preserve"` therefore does not protect a private
+  folder copied or moved to another drive.**
 - A move adjusted with `move_acl = "reinherit"` also **gets its permissions back with
   [Undo](commands.md#undo)**. The values to restore are those recorded
   at the time of transfer, and even if the setting is changed later, that move is restored as

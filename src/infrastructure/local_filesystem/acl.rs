@@ -382,8 +382,10 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// folders on the same drive", so the decision is aligned with that. If only whether the
 /// destination returns `FILE_PERSISTENT_ACLS` were checked, **an SMB share backed by NTFS** would
 /// slip through — the DACL of a share that the user believes is "ignored" would be rewritten.
-/// Two different local volumes are not adjusted either: there the shell copies (also for a move),
-/// so the destination already gets only its own inheritance (measured in #1589).
+/// Two different local volumes are not adjusted either, because the scope promised to the user is
+/// "the same drive" — not because there is nothing to adjust. Across volumes the shell copies (also
+/// for a move), so the destination gets only its own inheritance (measured in #1589): `"reinherit"`
+/// would change nothing there, but `"preserve"` would, and it does not take effect.
 ///
 /// All three decisions are derived from one query of [`volume_of`] (deriving them twice from the
 /// same material would forget one of them). If either volume cannot be resolved, it **falls to the

@@ -1122,8 +1122,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **NextFiler does not change the owner**. A copy / duplicate creates a new object at the
     destination, so the owner becomes the user who operated, and a [Move](#move) within the same
     volume re-links the same object, so the owner stays as it is. A move across volumes creates a new
-    object at the destination just like a copy, so the owner becomes the user who operated (measured
-    for items owned by the operating user themselves). How it behaves when transferring an item owned
+    object at the destination just like a copy, so the owner is expected to become the user who
+    operated (inferred from the new object; what was measured is only items the operating user owns
+    already, where "kept" and "the operating user" cannot be told apart). How it behaves when transferring an item owned
     by another user has not been verified (setting the owner to another user itself requires
     administrator rights, so material cannot be created).
   - The ACL is specified for the case of **local NTFS to local NTFS**, both on the same volume and

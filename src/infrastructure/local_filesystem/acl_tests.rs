@@ -647,16 +647,15 @@ fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
 /// `tools/mount_test_volume.ps1` attaches a VHDX for it and prints the value to use.
 const SECOND_VOLUME_VAR: &str = "NEXTFILER_TEST_SECOND_VOLUME";
 
-/// Whether `dir` can serve as the second volume: it is a folder, it sits on a local volume that
-/// persists ACLs, and that volume is not the one `reference` (the `TempDir` side) sits on.
+/// Whether `dir` can serve as the second volume: it sits on a local volume that persists ACLs, it
+/// is an existing folder, and that volume is not the one `reference` (the `TempDir` side) sits on.
 ///
-/// A network share is rejected by the first condition already (it has no volume GUID), which is
-/// the point — an SMB share may not keep ACLs at all, so measuring against it would claim
-/// something about NTFS that was never measured.
+/// The volume is looked up **before the folder is touched**. A network share is rejected there (it
+/// has no volume GUID, and the lookup fails on the spelling alone without going out to the
+/// server — the same premise as [`only_a_pair_on_one_local_volume_is_adjusted`]), which is the
+/// point: an SMB share may not keep ACLs at all, so measuring against it would claim something
+/// about NTFS that was never measured.
 fn validate_second_volume(dir: &Path, reference: &Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err(format!("{} is not an existing folder", dir.display()));
-    }
     let far =
         acl::volume_of(dir).ok_or_else(|| format!("{} is not on a local volume", dir.display()))?;
     if !far.persists_acls {
@@ -664,6 +663,9 @@ fn validate_second_volume(dir: &Path, reference: &Path) -> Result<(), String> {
             "{} is on a volume that keeps no ACLs",
             dir.display()
         ));
+    }
+    if !dir.is_dir() {
+        return Err(format!("{} is not an existing folder", dir.display()));
     }
     let near = acl::volume_of(reference)
         .ok_or_else(|| format!("{} is not on a local volume", reference.display()))?;
@@ -733,23 +735,36 @@ impl CrossVolumeFixture {
     }
 }
 
-/// The guard of the skip itself: the folder of `%TEMP%` and a missing path must not be accepted
-/// as the second volume. Runs everywhere, so a validation that accepts anything cannot hide behind
-/// an environment without a second volume.
+/// The guard of the skip itself: the folder of `%TEMP%`, a missing path and a network path must
+/// not be accepted as the second volume. Runs everywhere, so a validation that accepts anything
+/// cannot hide behind an environment without a second volume.
+///
+/// Each case is pinned to **the condition that rejects it** (by the message), so that one check
+/// rejecting everything cannot stand in for the others.
 #[test]
 fn second_volume_validation_rejects_the_same_volume_and_a_missing_path() {
     let temp = TempDir::new().expect("temp dir");
+    let rejection = |dir: &Path| {
+        validate_second_volume(dir, temp.path()).expect_err(&format!(
+            "{} was accepted as the second volume",
+            dir.display()
+        ))
+    };
+
+    let same = rejection(temp.path());
+    assert!(same.contains("same volume"), "unexpected reason: {same}");
+
+    let missing = rejection(&temp.path().join("missing"));
     assert!(
-        validate_second_volume(temp.path(), temp.path()).is_err(),
-        "the volume of %TEMP% was accepted as the second volume"
+        missing.contains("not an existing folder"),
+        "unexpected reason: {missing}"
     );
+
+    // Rejected by the volume lookup, which fails on the spelling alone (no network access).
+    let network = rejection(Path::new(r"\\nf-1589-no-such-host\share"));
     assert!(
-        validate_second_volume(&temp.path().join("missing"), temp.path()).is_err(),
-        "a missing folder was accepted as the second volume"
-    );
-    assert!(
-        validate_second_volume(Path::new(r"\\nf-1589-no-such-host\share"), temp.path()).is_err(),
-        "a network path was accepted as the second volume"
+        network.contains("not on a local volume"),
+        "unexpected reason: {network}"
     );
 }
 
@@ -1317,7 +1332,9 @@ fn an_item_with_a_null_dacl_is_left_untouched() {
 /// NTFS** would slip through — both the setting's description and the
 /// [specification](../../../docs/dev/specs/operations/commands.md) promise "only between local
 /// folders on the same drive", so a pair outside that is not touched. Between different volumes
-/// is not adjusted either (#1589 measured that such a transfer already lands like a copy).
+/// is not adjusted either — the scope promised to the user is "the same drive". What Windows does
+/// there was measured in #1589 (it lands like a copy, so `"reinherit"` would change nothing but
+/// `"preserve"` does not take effect).
 ///
 /// **The judgment itself** ([`acl::pair_is_adjustable`]) is measured here, so that rejecting
 /// different volumes is covered even where no second local volume exists (CI). The sides that go
