@@ -14,14 +14,15 @@ The state at #2599, which every decision below starts from:
 
 | Item | State |
 | --- | --- |
-| Catalogs | `assets/i18n/en/nextfiler.ftl` and `assets/i18n/ja/nextfiler.ftl`, 2,559 messages each, about 24,000 English words |
+| Catalogs | `assets/i18n/en/nextfiler.ftl` and `assets/i18n/ja/nextfiler.ftl`, 2,559 messages each; the English values hold about 13,000 words (about 24,000 for the whole file, comments and message IDs included) |
 | Reference locale | `en` — the unit tests in `src/infrastructure/i18n.rs` compare every other locale against it (`REFERENCE_LOCALE`) |
-| Key parity | `all_locales_have_identical_message_keys` and `shared_messages_have_identical_variables` fail when a locale misses a key or uses other variables |
+| Key parity | `all_locales_have_identical_message_keys` and `shared_messages_have_identical_variables` fail when a locale misses a key or uses other variables. They already compare **every embedded locale** (`comparison_locales`), so a new catalog directory is checked the moment it exists |
+| Access keys | Menus put the key at the end as `(&X)` in every locale, and `menu_access_keys_agree_across_locales` binds the letter across locales — for `menu-*` only. Other English labels use the inline form (`&Overwrite`), which `ja` turns into a trailing `(&O)` with the same letter |
 | Run-time fallback | `fallback_language = "en"` in `i18n.toml`: a message missing from the selected locale is resolved in English |
 | Language resolution | `build_loader` takes the configured `language`, or the Windows display languages when it is unset; `language_code` reports **only the language subtag** (`zh-CN` → `zh`) |
 | Language panel | Two fixed entries: index 0 is `ja`, everything else is `en` (`panel_language.rs`) |
 | Plurals | English avoids them (`file(s)`); a handful of messages select on `0` / `other` |
-| Dates in the list | A fixed `%Y/%m/%d %H:%M` (`item_model.rs`), not the user's regional format |
+| Dates | Every date the app shows uses a fixed numeric form (`%Y/%m/%d %H:%M`, with `:%S` in some places): the file list, the overwrite and verification dialogs, the preview, the job and notification history and the operation log — not the user's regional format |
 | Fonts | The UI font (Segoe UI Variable) has no CJK glyphs; Japanese is drawn through GDI font linking, which the layout measurements already account for |
 
 ---
@@ -87,17 +88,25 @@ A new language is translated as a whole, in one PR per language:
   language — the translation of every UI term in the glossary — as a comment block at the top of
   the new catalog, and the catalog follows it. A term is chosen as Windows Explorer in that
   language names the same thing, unless the glossary's *Notes* say NextFiler means something else.
-- Access-key letters stay as they are in English (`(&F)`) in every language, as Japanese already
-  does; translating them would break the rule that the same operation has the same keystroke after
-  switching languages.
+- Access-key letters stay as they are in English in every language, as Japanese already does;
+  translating them would break the rule that the same operation has the same keystroke after
+  switching languages, and could make two buttons of one dialog share a key. Every translated label
+  carries its key **at the end**, `(&X)` with the English letter — also where English writes it
+  inline: `&Overwrite` becomes `Überschreiben(&O)`, never `&Überschreiben`. Only menus are bound
+  by a test today (§1); extending the check to the other labels is part of #2600.
 - The comment lines of the English catalog are not copied; the catalog of a translation carries
   only its own term list and comments about the translation itself.
+- **Japanese is the exception** that keeps the form it already has: its comments are translations
+  of the English ones, and its terms are held by the glossary's Japanese column and `JA_TERMS`
+  ([guide.md](guide.md) §1.2) instead of a term list in the catalog. Wherever this document says
+  "the term list of a catalog", for Japanese read those two.
 
 ### 3.3 Corrections
 
-Users who read the language are the reviewers. The feature request form is used for translation
-reports (a wrong term, a truncated label, a sentence that reads badly), with the language in the
-title. A correction changes the value in the catalog and, when it changes a term, the term list at
+Users who read the language are the reviewers, with the language in the title of the report. A
+wrong term or a sentence that reads badly is reported with the feature request form (it asks for an
+improvement); a truncated or overlapping label is a display defect and goes through the bug report
+form. A correction changes the value in the catalog and, when it changes a term, the term list at
 the top of that catalog in the same PR.
 
 ### 3.4 Adding or changing a message
@@ -131,8 +140,9 @@ the cost is what keeps the number of languages small (§2.1).
   its English name), so that adding a catalog adds the language without touching the panel.
 - **Choosing from the Windows display languages** needs to match `zh-Hans-CN` and similar tags
   that Windows reports to the `zh-CN` catalog.
-- **The missing-key check covers every locale**, and the new languages join `JA_TERMS`-style
-  spelling checks only when a language turns out to need one.
+- **The missing-key check needs no new test**: it already covers every embedded locale (§1).
+  What #2600 adds is the access-key check of the labels outside menus (§3.2). The new languages
+  join `JA_TERMS`-style spelling checks only when a language turns out to need one.
 - **Text outside the catalogs** (§3.3 of the English Migration Policy) is collected into them, so
   that a new language does not leave English or Japanese behind on some screen.
 
@@ -141,12 +151,19 @@ the cost is what keeps the number of languages small (§2.1).
 German is the measuring stick for length (expect labels 30–40% longer than English), and Korean
 and Simplified Chinese for glyph height and font linking. Fixed widths that were measured on
 English and Japanese text (for example the label columns of `batch_rename_dialog.rs` and
-`sharepoint_site_dialog.rs`) are the first places to check. RTL is out of scope (§2.4).
+`sharepoint_site_dialog.rs`) are the first places to check. Font linking depends on the system
+locale of Windows — on a Japanese system, Han characters shared with Japanese may be drawn with
+the Japanese face — so Korean and Chinese are measured with Windows set to that language as well.
+RTL is out of scope (§2.4).
 
 ### 4.3 Plurals and formats
 
 - Fluent chooses the plural category by the locale's CLDR rules, so a translation may select on a
-  count (`[one]`, `[few]`, `[many]`, `*[other]`) even where the English message does not. The
-  English `file(s)` style is not copied into languages whose grammar has a better form.
-- The dates in the file list stay in their fixed numeric form for now; making them follow the
-  regional format is a separate decision, not part of adding a language.
+  count (`[one]`, `[few]`, `[many]`, `*[other]`) even where the English message does not — on a
+  variable that the English message already uses, since `shared_messages_have_identical_variables`
+  fails on any other. Keeping a selector intact (§3.2) means not dropping one; adding one for the
+  language's grammar is allowed. The English `file(s)` style is not copied into languages whose
+  grammar has a better form.
+- The dates stay in their fixed numeric form everywhere for now; making them follow the regional
+  format is a separate decision, not part of adding a language, and it changes every place listed
+  in §1 at once, so that the list and the dialogs never disagree.
