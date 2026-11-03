@@ -79,7 +79,6 @@ bookmarks in a thread-safe way.
 ```rust
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
-    registered_cursor: Mutex<usize>,  // cursor position of next_registered / prev_registered (a remnant; see the table below)
     generation: AtomicU64,            // #1431: generation of the list. Advances only on a change that actually changed the contents
 }
 ```
@@ -98,7 +97,6 @@ pub struct RegisteredFolderManager {
 | `to_vec()` | Returns the current state as `Vec<RegisteredFolder>` (for saving the settings) |
 | `generation() -> u64` | The generation of the list (#1431). Advances only for those of `add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` **that actually changed the contents** (re-adding the same path, removing a nonexistent path, setting the same value and the like do not advance it. Only `load_state` takes no diff and always advances it) |
 | `snapshot() -> (u64, Vec<RegisteredFolder>)` | Reads the generation and the list **under the same lock**. The generation is advanced while holding the `folders` lock, so a pair of "a new list with an old generation" is never made |
-| `next_registered()` / `prev_registered()` | Advances/moves back the cursor and returns the corresponding path (wraps around at the ends). `None` when there are 0 registrations. **A remnant that the current build does not use** (the only references are the tests in this file. The address bar's stepping (stops at the ends and does not wrap) is done by `AddressBarMode::RegisteredFolder` of [§ 3.1](#31-calling-from-the-address-bar) with its own `cursor`) |
 
 ---
 
