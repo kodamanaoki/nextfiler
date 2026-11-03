@@ -19,6 +19,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Feature Specification](specs/features.md)      | File system support, execution model, etc. |
 | [Developer Guide](development/guide.md)         | Coding conventions (layer dependency direction, path abstraction, error handling, i18n, async), Git workflow, CI, test strategy |
 | [English Migration Policy](development/english_policy.md) | Scope and order of the move to English, handling of past records, how to translate (English) |
+| [Localization Policy](development/localization_policy.md) | The UI languages added beyond Japanese and English, and how their catalogs are translated and kept up to date |
 | [Glossary](glossary.md)                         | Japanese-English term correspondence and the translations not to use (English) |
 | [CONTRIBUTING](../../CONTRIBUTING.md)           | How bugs are reported and Pull Requests are accepted (repository root) |
 | [SECURITY](../../SECURITY.md)                   | How to report a vulnerability privately, and a summary of how credentials are stored (repository root) |

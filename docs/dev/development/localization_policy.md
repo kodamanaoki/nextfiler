@@ -1,0 +1,152 @@
+# Localization Policy
+
+This document decides which UI languages NextFiler adds beyond Japanese and English, and how their
+translations are made and kept up to date (#2599, parent #2583). It is the starting point of the
+two steps that follow it: the infrastructure for more than two languages (#2600) and the layout
+work for long text (#2601). How the documents themselves moved to English is a separate policy,
+the [English Migration Policy](english_policy.md); this document is about the catalogs only.
+
+---
+
+## 1. Where things stand
+
+The state at #2599, which every decision below starts from:
+
+| Item | State |
+| --- | --- |
+| Catalogs | `assets/i18n/en/nextfiler.ftl` and `assets/i18n/ja/nextfiler.ftl`, 2,559 messages each, about 24,000 English words |
+| Reference locale | `en` — the unit tests in `src/infrastructure/i18n.rs` compare every other locale against it (`REFERENCE_LOCALE`) |
+| Key parity | `all_locales_have_identical_message_keys` and `shared_messages_have_identical_variables` fail when a locale misses a key or uses other variables |
+| Run-time fallback | `fallback_language = "en"` in `i18n.toml`: a message missing from the selected locale is resolved in English |
+| Language resolution | `build_loader` takes the configured `language`, or the Windows display languages when it is unset; `language_code` reports **only the language subtag** (`zh-CN` → `zh`) |
+| Language panel | Two fixed entries: index 0 is `ja`, everything else is `en` (`panel_language.rs`) |
+| Plurals | English avoids them (`file(s)`); a handful of messages select on `0` / `other` |
+| Dates in the list | A fixed `%Y/%m/%d %H:%M` (`item_model.rs`), not the user's regional format |
+| Fonts | The UI font (Segoe UI Variable) has no CJK glyphs; Japanese is drawn through GDI font linking, which the layout measurements already account for |
+
+---
+
+## 2. Which languages
+
+### 2.1 Criteria
+
+1. **Who would use it.** NextFiler is a Windows-only desktop file manager. A language is worth
+   adding when a large group of Windows desktop users prefers it to English.
+2. **Whether we can keep it correct.** There is no native speaker on the project for any language
+   beyond Japanese and English. Every added language is text that cannot be proofread before it
+   ships (§3), so the number of languages is kept small until users start correcting them.
+3. **What it tests.** Each language of the first wave is also chosen for a technical property that
+   would otherwise go unchecked, so that #2600 and #2601 meet their hard cases with the first
+   languages rather than later ones.
+
+### 2.2 First wave
+
+| Language | Tag | Why |
+| --- | --- | --- |
+| Simplified Chinese | `zh-CN` | The largest group of Windows users after English. It is also the first tag with a region: it proves that #2600 keeps the region (`language_code` drops it today) and leaves room for `zh-TW` |
+| Korean | `ko` | A large desktop user base, and the first script (Hangul) that reaches the screen only through font linking and was never measured in the layout |
+| German | `de` | A large desktop user base in Europe, and the language whose text runs longest: it is the case that #2601 measures buttons, column headers and dialogs against |
+
+Each of them gets its own Issue under #2583 for the translation itself.
+
+### 2.3 Second wave
+
+French (`fr`), Spanish (`es`), Brazilian Portuguese (`pt-BR`), Traditional Chinese (`zh-TW`) and
+Russian (`ru`). They are filed once the first wave has shipped and at least one of its languages
+has received a correction from a user — that is the evidence that §3.3 works for languages nobody
+on the project reads. Russian is the first language whose plurals need more than `one` / `other`
+(§4.3).
+
+### 2.4 Not now
+
+- **Right-to-left languages** (Arabic, Hebrew, Persian). Mirroring a Win32 window
+  (`WS_EX_LAYOUTRTL`) changes the coordinates of every owner-drawn view, the tab bar, the tree and
+  the drag-and-drop hit tests. That is a project of its own, not a translation, and #2601 does not
+  take it on. Revisit it only when someone asks for a specific RTL language.
+- **Languages added on request without a reviewer.** A pull request that adds a whole new
+  language is welcome only from someone who reads it; otherwise the language waits for its wave.
+
+---
+
+## 3. How translations are made
+
+### 3.1 Source text
+
+The English catalog is the source of every translation, including Japanese from now on. A message
+is translated from its English value, never from another translation, so that an error in one
+locale does not spread to the others. When the English text is unclear enough that a translator
+has to guess, fix the English first.
+
+### 3.2 First translation
+
+A new language is translated as a whole, in one PR per language:
+
+- The translation is made with an LLM from the English catalog, message by message, keeping every
+  message ID, variable, selector and access key (`(&X)`, [guide.md](guide.md) §1.7) intact.
+- The terms of the [glossary](../glossary.md) are fixed first. The PR adds a term list for the
+  language — the translation of every UI term in the glossary — as a comment block at the top of
+  the new catalog, and the catalog follows it. A term is chosen as Windows Explorer in that
+  language names the same thing, unless the glossary's *Notes* say NextFiler means something else.
+- Access-key letters stay as they are in English (`(&F)`) in every language, as Japanese already
+  does; translating them would break the rule that the same operation has the same keystroke after
+  switching languages.
+- The comment lines of the English catalog are not copied; the catalog of a translation carries
+  only its own term list and comments about the translation itself.
+
+### 3.3 Corrections
+
+Users who read the language are the reviewers. The feature request form is used for translation
+reports (a wrong term, a truncated label, a sentence that reads badly), with the language in the
+title. A correction changes the value in the catalog and, when it changes a term, the term list at
+the top of that catalog in the same PR.
+
+### 3.4 Adding or changing a message
+
+The rule of [guide.md](guide.md) §1.7 — "add a key to every catalog, with the same variables" —
+stays for every language, not only `en` and `ja`:
+
+- **A new message is added to every catalog in the same PR**, translated with the term list of each
+  catalog. The key-parity tests keep failing otherwise, which is the point: a catalog that is
+  allowed to fall behind is never caught up.
+- **A changed English message is retranslated in every catalog in the same PR** when its meaning
+  changed. A change that only fixes English spelling or punctuation does not need it.
+- The run-time fallback to English (§1) is a safety net for a defect, not a way to ship a message
+  untranslated.
+
+This puts the cost of a new message on the PR that adds it. With three more languages that is
+three more lines per message, made by the same LLM pass that the author already uses for Japanese;
+the cost is what keeps the number of languages small (§2.1).
+
+---
+
+## 4. What #2600 and #2601 take from this
+
+### 4.1 #2600 — infrastructure
+
+- **Keep the region.** `language_code` returns only the language subtag, so `zh-CN` and a later
+  `zh-TW` would look the same to the language panel, to `<html lang>` on the OAuth callback page and
+  to the configuration. The configured value and the reported code carry the full tag.
+- **The language list comes from the catalogs.** The panel's two fixed entries become the list of
+  embedded locales, each shown by its own name (the name a speaker of that language recognizes, not
+  its English name), so that adding a catalog adds the language without touching the panel.
+- **Choosing from the Windows display languages** needs to match `zh-Hans-CN` and similar tags
+  that Windows reports to the `zh-CN` catalog.
+- **The missing-key check covers every locale**, and the new languages join `JA_TERMS`-style
+  spelling checks only when a language turns out to need one.
+- **Text outside the catalogs** (§3.3 of the English Migration Policy) is collected into them, so
+  that a new language does not leave English or Japanese behind on some screen.
+
+### 4.2 #2601 — layout
+
+German is the measuring stick for length (expect labels 30–40% longer than English), and Korean
+and Simplified Chinese for glyph height and font linking. Fixed widths that were measured on
+English and Japanese text (for example the label columns of `batch_rename_dialog.rs` and
+`sharepoint_site_dialog.rs`) are the first places to check. RTL is out of scope (§2.4).
+
+### 4.3 Plurals and formats
+
+- Fluent chooses the plural category by the locale's CLDR rules, so a translation may select on a
+  count (`[one]`, `[few]`, `[many]`, `*[other]`) even where the English message does not. The
+  English `file(s)` style is not copied into languages whose grammar has a better form.
+- The dates in the file list stay in their fixed numeric form for now; making them follow the
+  regional format is a separate decision, not part of adding a language.
