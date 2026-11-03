@@ -416,8 +416,9 @@ the whole file has been read** is it compared with the meta MAC of the node key,
 the read (the SDK fails it with `EKEY`). Measured: the MACs matched. A body that ends short is
 `UnexpectedEof`, so truncated content is never handed over as complete.
 
-- `open_read_bounded` (previews and other reads of the beginning) fetches only the range and does
-  **not** check the MAC, which needs the whole file.
+- `open_read_bounded` (previews and other reads of the beginning) fetches only the first `limit`
+  bytes. When that range stops short of the end of the file the MAC is **not** checked, since it needs
+  the whole file; when `limit` reaches the size, the whole file is read and checked as above.
 - A 0-byte file returns empty without any request.
 - HTTP 429 from the storage server is retried after 0.5 s, up to 4 attempts, as in the SDK.
 
