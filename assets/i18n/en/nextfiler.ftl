@@ -2432,7 +2432,9 @@ cloud-connections-service-google-drive = Google Drive
 cloud-connections-service-dropbox = Dropbox
 cloud-connections-service-box = Box
 cloud-connections-service-other = Other
-cloud-connection-edit-error-invalid-url = The URL is not recognized as a cloud storage path. Please enter a SharePoint (.sharepoint.com/sites/...) or OneDrive (onedrive.live.com, etc.) URL. Google Drive paths are registered via the tree view.
+cloud-connection-edit-error-invalid-url = The URL is not recognized as a cloud storage location. Enter a SharePoint, OneDrive or Dropbox URL, or a gdrive://, box:// or pcloud:// path. A folder you can open in NextFiler can also be added with Toggle Bookmark.
+cloud-connection-edit-error-empty-url = Please enter a URL.
+cloud-connection-edit-error-duplicate = This location is already a bookmark.
 
 # Connections management dialog (SFTP / FTP / WebDAV / S3, #1329)
 menu-connection-manage = Manage Connections(&N)...

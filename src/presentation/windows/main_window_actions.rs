@@ -15,15 +15,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetCursorPos};
 
+/// Whether a tree node is the root of a cloud service, where the node menu offers *Manage Cloud
+/// Connections*. Looked up in the scheme registry, so every cloud root qualifies — the hand-written
+/// list it replaces covered only SharePoint, OneDrive and Google Drive, and took any one-level
+/// Google Drive path (a flat list item too) for the root (#2948).
 fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
-    match vpath {
-        VirtualPath::Physical(p) => {
-            let s = p.to_string_lossy();
-            s == "sharepoint-root://" || s == "onedrive-root://"
-        }
-        VirtualPath::GoogleDrive { segments } => segments.len() == 1,
-        _ => false,
-    }
+    use crate::application::navigator::{SchemeKind, descriptor_for_vpath};
+    descriptor_for_vpath(vpath).is_some_and(|d| d.kind == SchemeKind::Cloud)
 }
 
 /// Builds the "Copy Path" submenu (#863 / #1413) of the context menu.
@@ -2527,6 +2525,46 @@ impl MainWindowActions {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// *Manage Cloud Connections* is on the node menu of every cloud root, whether the node holds
+    /// the registry's canonical root or the root parsed back from its path (#2948: Dropbox, Box
+    /// and pCloud lacked it), and not on a folder below one.
+    #[test]
+    fn cloud_manage_on_every_cloud_root() {
+        use crate::application::navigator::{SchemeKind, scheme_descriptors};
+        let clouds: Vec<_> = scheme_descriptors()
+            .into_iter()
+            .filter(|d| d.kind == SchemeKind::Cloud)
+            .collect();
+        assert_eq!(
+            clouds.len(),
+            6,
+            "SharePoint, OneDrive, GD, Dropbox, Box, pCloud"
+        );
+        for d in clouds {
+            let canonical = (d.root_vpath.expect("a cloud root has root_vpath"))();
+            assert!(is_cloud_root_vpath(&canonical), "{}", d.root_path);
+            assert!(
+                is_cloud_root_vpath(&VirtualPath::from_string(d.root_path)),
+                "{}",
+                d.root_path
+            );
+        }
+        for not_root in [
+            "gdrive://abc123",
+            "gdrive://root/abc123",
+            "box://12345",
+            "pcloud://d42",
+            "https://www.dropbox.com/home/Work",
+            r"C:\",
+            "cloud://",
+        ] {
+            assert!(
+                !is_cloud_root_vpath(&VirtualPath::from_string(not_root)),
+                "{not_root}"
+            );
+        }
+    }
 
     /// Only a drive root gives a letter (a subfolder or a non-Physical path gives `None`).
     /// In extracting the letter to unmount, this guarantees that a right click on `E:\Sub` does

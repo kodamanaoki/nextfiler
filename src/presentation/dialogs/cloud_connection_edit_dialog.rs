@@ -3,12 +3,14 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
+use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -53,8 +55,16 @@ const ALL_CONTROL_IDS: [i32; 6] = [
     ID_CANCEL_BTN,
 ];
 
+/// Checks the trimmed, non-empty URL on OK: `Ok` carries the path to store, `Err` the message to
+/// show while the form stays open. It owns what it reads, so nothing of the caller stays borrowed
+/// across the form's modal loop.
+pub type UrlValidator = Box<dyn Fn(&str) -> Result<String, String>>;
+
 struct DialogState {
     result: Option<(String, Option<String>)>,
+    /// The title of this form (Add or Edit), also used for its error messages.
+    title: String,
+    validate: UrlValidator,
     initial_url: String,
     initial_label: String,
     h_font: HFONT,
@@ -158,26 +168,36 @@ impl DialogState {
         }
     }
 
+    /// Shows `message` and returns to the URL field with its text selected, so that the input is
+    /// kept for correcting (#2948).
+    fn reject_url(&self, window: HWND, message: &str) {
+        DialogHelper::show_error_message(window, &self.title, message);
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ID_URL_EDIT) {
+                let _ = SetFocus(Some(ctrl));
+                SendMessageW(ctrl, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        }
+    }
+
     fn validate_and_collect(&self, window: HWND) -> Option<(String, Option<String>)> {
         let url = Self::get_edit_text(window, ID_URL_EDIT);
-        let url = url.trim().to_string();
+        let url = url.trim();
         if url.is_empty() {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("cloud-connection-edit-title-add"),
-                &crate::fl!("sharepoint-site-dialog-error-empty-url"),
-            );
-            unsafe {
-                if let Ok(ctrl) = GetDlgItem(Some(window), ID_URL_EDIT) {
-                    let _ = SetFocus(Some(ctrl));
-                }
-            }
+            self.reject_url(window, &crate::fl!("cloud-connection-edit-error-empty-url"));
             return None;
         }
+        let path = match (self.validate)(url) {
+            Ok(path) => path,
+            Err(message) => {
+                self.reject_url(window, &message);
+                return None;
+            }
+        };
         let name = Self::get_edit_text(window, ID_NAME_EDIT);
         let name = name.trim().to_string();
         let label = if name.is_empty() { None } else { Some(name) };
-        Some((url, label))
+        Some((path, label))
     }
 }
 
@@ -328,13 +348,15 @@ pub struct CloudConnectionEditDialog;
 impl CloudConnectionEditDialog {
     /// Shows the modal dialog for adding or editing a destination.
     /// If `initial_url`/`initial_label` are Some, it is in edit mode (the initial values are set in
-    /// the form). With OK it returns `Some((url, label))` (label is None if left blank). Cancel
-    /// gives `None`.
+    /// the form). OK runs `validate` on the URL and keeps the form open while it fails, so a
+    /// rejected input is not lost (#2948). It returns `Some((path, label))` with the path that
+    /// `validate` returned (label is None if left blank). Cancel gives `None`.
     pub fn show(
         parent: HWND,
         h_font: HFONT,
         initial_url: Option<&str>,
         initial_label: Option<&str>,
+        validate: UrlValidator,
     ) -> Option<(String, Option<String>)> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -348,6 +370,8 @@ impl CloudConnectionEditDialog {
 
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
+            title: title.clone(),
+            validate,
             initial_url: initial_url.unwrap_or("").to_string(),
             initial_label: initial_label.unwrap_or("").to_string(),
             h_font,

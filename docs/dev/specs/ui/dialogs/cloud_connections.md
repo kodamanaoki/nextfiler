@@ -49,7 +49,7 @@ only shows the list (its context menu opens a bookmark; it does not edit one).
 | *Network › Manage Cloud Connections...* | `menu.rs` (`IDM_CLOUD_MANAGE`, the last item of the Network menu) |
 | Command palette, `cloud-manage` (aliases `cloud-connections`, `cloud-accounts`) | `command_registry.rs` |
 | `[keybindings]` | No default key; `cloud-manage` can be bound (the hard-coded `Shift+Q` was removed in #2585) |
-| Tree context menu | Only on the SharePoint root, the OneDrive root and the Google Drive root node (`is_cloud_root_vpath` in `main_window_actions.rs`); not on the Dropbox, Box or pCloud roots. A root pinned under the `pinned://` section offers *Remove Pin* instead, because the pin check comes first |
+| Tree context menu | On the root node of every cloud service: SharePoint, OneDrive, Google Drive, Dropbox, Box and pCloud (`is_cloud_root_vpath` in `main_window_actions.rs` asks the scheme registry, `descriptor_for_vpath` with kind `Cloud`, #2948). Not on a folder below a root. A root pinned under the `pinned://` section offers *Remove Pin* instead, because the pin check comes first |
 
 Every entry point sends `IDM_CLOUD_MANAGE`, which posts `ModalDialogKind::CloudManage`; the posted
 message is the one place that calls `NetworkHandler::open_cloud_manage`, and that is the only caller
@@ -65,7 +65,7 @@ A report-style list view with full-row selection and three columns:
 | --- | --- |
 | Service | The service's display name from the scheme registry (`service_display_label`), the same text as the tree node: SharePoint, OneDrive, Google Drive, Dropbox, Box, pCloud. *Other* only as a fallback that cloud rows do not reach |
 | Name | The bookmark's `label` if set. Otherwise, for Google Drive, the name part of the last `id:name` segment; otherwise `RegisteredFolder::display_label()` (the last path component, URL-decoded for `https://`) |
-| Path / URL | The stored path, except that a Google Drive path is shown as its web URL: `https://drive.google.com/drive/my-drive` for the root, `https://drive.google.com/drive/folders/{id}` otherwise. Only the display changes; the stored path stays `gdrive://…` |
+| Path / URL | The stored path as it is, for every service — the same text the Edit form is filled with, so whatever the column shows can be typed back. A Google Drive row is therefore shown as `gdrive://…`; it used to be shown as a web URL (`https://drive.google.com/drive/folders/{id}`), which the form could not take back (#2948) |
 
 - Rows appear in bookmark order. The dialog has no sorting or reordering; the order is changed in
   the Bookmarks panel of the settings dialog.
@@ -89,30 +89,40 @@ Add, Edit and Delete change only that copy; nothing is saved until the dialog cl
 OK / Cancel. *Add Connection* opens it empty; *Edit Connection* fills it with the row's stored path
 and label (an empty field if there is no label). The URL field has focus; `Enter` is OK.
 
-On OK:
+On OK both fields are trimmed and the URL is checked **inside the form** (§4.2). A rejected URL
+shows an error whose title is the form's own (*Add Connection* or *Edit Connection*); after it the
+form stays open with the URL field focused and its text selected, so nothing typed is lost (#2948).
 
-- Both fields are trimmed. An empty URL shows "Please enter the SharePoint site URL." and keeps the
-  form open. The message box title is *Add Connection* even when editing.
 - An empty display name means "no label" (`label = None`), so the Name column falls back to the
   derived name.
 - Cancel (or `Esc`, or ×) returns nothing, and the list is unchanged.
 
-### 4.2 Validation after the form closes
+### 4.2 Validation
 
-The URL is checked by the list dialog, **after** the form has closed:
+The list dialog hands the form a validator (`check_connection_url`) built from a snapshot of the
+copy's paths; the form calls it on OK and closes only when it passes. In order:
 
-1. `VirtualPath::from_string(url)` must be a cloud path. If not, the error "The URL is not recognized
-   as a cloud storage path..." is shown and the operation ends; the form is not reopened, so what was
-   typed is lost. Local paths, connection-file-system URLs and the web URL of a Google Drive folder
-   (`https://drive.google.com/...`, which the parser does not recognise) all end here.
-2. The path is normalised with `VirtualPath::to_canonical_url()`, so the stored form is that
-   canonical URL (for example `gdrive://{id}:{name}/…`, with the name percent-encoded), not
-   necessarily what was typed.
-3. Duplicates are compared on that canonical string against **every** bookmark, local ones
-   included:
-   - *Add*: if the path is already a bookmark, nothing is added and **no message is shown**.
-   - *Edit*: if the path changed and another bookmark already has it, the whole edit (label
-     included) is dropped, again without a message.
+1. **Empty** — "Please enter a URL." (the same for every service).
+2. **Not a cloud location** — `VirtualPath::from_string(url)` must be a cloud path. Otherwise "The
+   URL is not recognized as a cloud storage location..." names the accepted forms (SharePoint,
+   OneDrive and Dropbox URLs; `gdrive://`, `box://` and `pcloud://` paths) and points to *Toggle
+   Bookmark* for a folder that can be opened. Local paths, connection-file-system URLs and Google
+   Drive web URLs (`https://drive.google.com/...`, which the parser does not recognise) end here.
+3. **Already a bookmark** — "This location is already a bookmark." Locations are compared as
+   `VirtualPath`s against **every** bookmark of the copy, not as strings: a stored path is not
+   always canonical (`box://0` is stored as typed, while its canonical URL is `box://0:Box`), and
+   a string comparison let the same place be added twice. For ID-based services the comparison is
+   on the ID chain, so the display names in a `gdrive://{id}:{name}` path do not matter.
+   *Edit* may keep its own location.
+
+The path stored is `VirtualPath::to_canonical_url()` of what was typed (for example
+`gdrive://{id}:{name}/…`, with the name percent-encoded), not necessarily the typed text. The
+exception is an *Edit* whose URL differs from the row's stored path only in spelling (the same
+canonical URL, such as `box://0:Box` for a stored `box://0`): it keeps the stored path unchanged, so
+that confirming it does not rewrite the path. Renaming a segment of a `gdrive://{id}:{name}` path is
+not a respelling, because the canonical URL keeps the names, so the new name is stored.
+
+An *Edit* that changes neither the path nor the label is not recorded at all (§4.4).
 
 ### 4.3 What each button changes
 
@@ -156,7 +166,8 @@ If that changed the list, `open_cloud_manage` then:
    (`FolderBarController::notify_changed`).
 
 "Changed" is decided by comparing the list before and after the operations are applied, not by
-whether any operation was accepted. An Edit confirmed with OK and nothing changed, an Add that is
+whether any operation was accepted. An Edit confirmed with OK and nothing changed (which is not
+even recorded, so it cannot put the label the dialog showed over one changed elsewhere), an Add that is
 deleted again, or operations that were all skipped because the list changed elsewhere leave the
 list as it was: nothing is saved and no tree or folder bar is touched. A Delete followed by an Add
 of the same path is a change, because the re-added bookmark loses its `cascade` and `alias`. Focus
@@ -202,10 +213,13 @@ to Home (`FsInvalidationController::invalidate_logged_out`; see
 - **The list is not refreshed while the dialog is open.** It shows the bookmarks as they were when
   it opened; a change made elsewhere in the meantime appears the next time it is opened (it is kept,
   §4.4).
-- **Silent rejections.** A duplicate on Add or Edit gives no feedback, and an invalid URL loses the
-  form's input.
-- **The empty-URL message names SharePoint** and uses the *Add Connection* title in Edit mode.
-- **The tree context menu reaches the dialog from only three cloud roots** (§2).
+- **The duplicate check on close compares spellings.** The form compares locations (§4.2), but
+  `apply_edits` matches paths as strings when the dialog closes. A place bookmarked elsewhere
+  *while the dialog was open*, in another spelling than the one the dialog stores, can therefore end
+  up twice.
+- **Google Drive web URLs are not accepted.** A folder URL gives only an ID, and a bookmark made from
+  it would have no name and no ancestors without a network lookup, which this dialog does not make.
+  The list shows the stored `gdrive://` path instead (§3).
 
 ---
 

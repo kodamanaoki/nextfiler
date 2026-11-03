@@ -209,7 +209,8 @@ A permanent bar that always lines up the bookmarks in the 3rd row of the header 
 
 `src/presentation/dialogs/cloud_connections_dialog.rs`. Lists only the bookmarks whose path is a cloud
 location (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud) and adds, edits and deletes
-them; it edits a copy of the list and replaces the whole list when it closes with a change. See the
+them; it edits a copy of the list and, when it closes, applies the accepted operations to the current
+list (`RegisteredFolderManager::apply_edits`, #2947) rather than replacing it. See the
 [Manage Cloud Connections dialog specification](../ui/dialogs/cloud_connections.md).
 
 ---
