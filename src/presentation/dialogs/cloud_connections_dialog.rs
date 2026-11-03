@@ -465,7 +465,11 @@ impl DialogState {
     /// The form's check of a typed URL (#2948). It takes a snapshot of the paths, so the copy is
     /// not borrowed while the form runs its modal loop; nothing changes the copy meanwhile.
     fn url_validator(&self, editing_from: Option<String>) -> UrlValidator {
-        let taken: Vec<String> = self.working_folders.iter().map(|f| f.path.clone()).collect();
+        let taken: Vec<String> = self
+            .working_folders
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         Box::new(move |url| {
             check_connection_url(&taken, url, editing_from.as_deref())
                 .map_err(|rejection| rejection.message())
@@ -748,7 +752,10 @@ mod tests {
     fn check_connection_url_rejects_duplicate_on_add_and_edit() {
         let gdrive = VirtualPath::from_string("gdrive://root").to_canonical_url();
         let taken = vec!["box://0".to_string(), gdrive.clone()];
-        assert_ne!(VirtualPath::from_string("box://0").to_canonical_url(), "box://0");
+        assert_ne!(
+            VirtualPath::from_string("box://0").to_canonical_url(),
+            "box://0"
+        );
         for url in ["box://0", "box://0:Box", "gdrive://root", &gdrive] {
             assert_eq!(
                 check_connection_url(&taken, url, None),

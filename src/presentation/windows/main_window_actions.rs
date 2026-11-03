@@ -2536,7 +2536,11 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Cloud)
             .collect();
-        assert_eq!(clouds.len(), 6, "SharePoint, OneDrive, GD, Dropbox, Box, pCloud");
+        assert_eq!(
+            clouds.len(),
+            6,
+            "SharePoint, OneDrive, GD, Dropbox, Box, pCloud"
+        );
         for d in clouds {
             let canonical = (d.root_vpath.expect("a cloud root has root_vpath"))();
             assert!(is_cloud_root_vpath(&canonical), "{}", d.root_path);
