@@ -725,6 +725,14 @@ impl WritableFileSystem for LocalFileSystem {
         acl::adjust_transfer_acl(dests, action)
     }
 
+    fn capture_transfer_acl(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+    ) -> (Vec<crate::domain::acl::AclSnapshot>, Result<(), AppError>) {
+        acl::capture_transfer_acl(srcs, dest)
+    }
+
     fn remove_empty_dir(
         &self,
         path: &Path,

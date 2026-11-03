@@ -66,6 +66,9 @@ fn move_label(choice: MoveAclChoice) -> String {
     match choice {
         MoveAclChoice::Keep => crate::fl!("settings-file-operations-move-acl-keep"),
         MoveAclChoice::Reinherit => crate::fl!("settings-file-operations-move-acl-reinherit"),
+        // Not offered in the combo yet (it is absent from `MOVE_CHOICES`); the label and the entry
+        // come with the settings-UI step of #2970.
+        MoveAclChoice::Preserve => String::new(),
     }
 }
 

@@ -1707,3 +1707,238 @@ fn restore_only_touches_what_this_transfer_moved() {
         "rewrote the DACL of an item this transfer did not move"
     );
 }
+
+// ------------------------------------------- move_acl = "preserve" across drives (#2970)
+
+/// Asserts that a private folder with an explicit ACE that was moved across volumes with
+/// `move_acl = "preserve"` has the source's block and explicit ACE and **not** the destination's
+/// inheritance, children included.
+fn assert_private_folder_carried(moved: &Path) {
+    let after = read_security(moved);
+    assert!(
+        after.protected,
+        "the inheritance block was not carried across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "the source's explicit ACE was not carried across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(DEST_INHERITED_SID),
+        "the destination's inheritable ACE remains although the block was carried: {}",
+        after.dump()
+    );
+    let child = read_security(&moved.join("child.txt"));
+    assert!(
+        !child.has(DEST_INHERITED_SID),
+        "the destination's inheritable ACE remains on the child: {}",
+        child.dump()
+    );
+    assert!(
+        child.has(EXPLICIT_SID) && child.ace(EXPLICIT_SID).unwrap().inherited,
+        "the child does not follow the restored DACL: {}",
+        child.dump()
+    );
+}
+
+/// Within one volume the OS re-parents the same object with its DACL, so nothing is captured —
+/// **writing there would be redundant at best** (and would copy the DACL twice).
+#[test]
+fn same_volume_move_with_preserve_captures_nothing() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest);
+
+    result.expect("capture");
+    assert!(
+        captured.is_empty(),
+        "a same-volume source was captured: {captured:?}"
+    );
+}
+
+/// A source with neither an explicit ACE nor a block has nothing to carry: the destination's
+/// inheritance is already the desired state, so it is not captured (and not written later).
+#[test]
+fn capture_skips_a_source_with_nothing_to_carry() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("plain");
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+
+    result.expect("capture");
+    assert!(
+        captured.is_empty(),
+        "a source with nothing to carry was captured: {captured:?}"
+    );
+}
+
+/// **The shell's own move across volumes** (the default `verify_after_move = false`): the source
+/// is gone once it returns, so the DACL is captured before the transfer and written afterwards.
+/// The order is the same as in the job layer: capture -> transfer -> adjust(`Carry`).
+#[test]
+fn cross_volume_move_with_preserve_keeps_the_block_and_explicit_aces() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    result.expect("capture");
+    assert_eq!(captured.len(), 1, "capture: {captured:?}");
+
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move across volumes");
+    assert!(!src.exists(), "the move left the source behind");
+    let snapshots = adjust(&dests, &AclAction::Carry(captured));
+
+    assert_private_folder_carried(&cx.dest.join("private"));
+    assert_eq!(snapshots.len(), 1, "record: {snapshots:?}");
+    assert_eq!(
+        snapshots[0].path, src,
+        "the record does not point at the source"
+    );
+    assert!(snapshots[0].protected, "the record lost the block");
+}
+
+/// **A verified move** (copy -> adjust -> check -> delete the source): the same result, in the
+/// order the verified route uses.
+#[test]
+fn cross_volume_verified_move_with_preserve_keeps_the_dacl() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    result.expect("capture");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy across volumes");
+    let snapshots = adjust(&dests, &AclAction::Carry(captured));
+    std::fs::remove_dir_all(&src).expect("remove the source after the copy");
+
+    assert_private_folder_carried(&cx.dest.join("private"));
+    assert_eq!(snapshots.len(), 1, "record: {snapshots:?}");
+    assert_eq!(snapshots[0].path, src);
+}
+
+/// Undo of the move writes **the source's original DACL** back at the source. The record of the
+/// forward adjustment is the captured snapshot; if it were the destination's state from before
+/// the adjustment (only the destination's inheritance), the explicit ACE would not come back.
+#[test]
+fn cross_volume_preserve_move_undo_restores_the_original_dacl() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    result.expect("capture");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move across volumes");
+    let snapshots = adjust(&dests, &AclAction::Carry(captured));
+    assert_eq!(snapshots.len(), 1, "record: {snapshots:?}");
+
+    let moved = cx.dest.join("private");
+    let back = transfer::move_items(
+        std::slice::from_ref(&moved),
+        &cx.fx.src,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("return transfer across volumes");
+    adjust(&back, &AclAction::Restore(snapshots));
+
+    let after = read_security(&src);
+    assert!(
+        after.protected,
+        "the block was not restored at the source: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "the explicit ACE was not restored at the source: {}",
+        after.dump()
+    );
+}
+
+/// Moving into a destination folder of the same name merges into it: that folder is an existing
+/// object, not something this transfer created, so **its DACL is not rewritten** (`overwrote`).
+#[test]
+fn cross_volume_move_into_an_existing_folder_is_not_adjusted() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let existing = cx.dest.join("private");
+    std::fs::create_dir(&existing).expect("existing destination folder");
+    let before = read_security(&existing);
+
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    result.expect("capture");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move into an existing folder");
+    assert!(
+        dests.iter().all(|d| d.overwrote),
+        "the merge was not reported as an overwrite: {dests:?}"
+    );
+    let snapshots = adjust(&dests, &AclAction::Carry(captured));
+
+    assert!(snapshots.is_empty(), "the existing folder was recorded");
+    assert_eq!(
+        read_security(&existing).dump(),
+        before.dump(),
+        "the DACL of the existing destination folder was rewritten"
+    );
+}
