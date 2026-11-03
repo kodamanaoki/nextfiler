@@ -3514,16 +3514,18 @@ differs in the following points.
   - **What can be created is only a place where the output can be created without changing an existing
     file** — the file systems whose `WritableFileSystem::supports_exclusive_create` is `true`: local,
     SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive, Seafile, MEGA and pCloud. For FTP
-    (which has no exclusive creation as standard), a portable device (WPD), and inside an archive, search
-    results and a tag list, a toast reports it before the dialog is shown (the same from a key assigned in
+    (which has no exclusive creation as standard), a portable device (WPD), a shell namespace without a
+    writable file system (the Recycle Bin, etc.), and inside an archive, search results and a tag list,
+    a toast reports it before the dialog is shown (the same from a key assigned in
     `[keybindings]`). File creation on other file systems can empty an existing file and return success,
     so if a file of the same name appears during the computation, it could break it and delete it in the
-    cleanup. Each file system refuses the creation if there is one of the same name (only Google Drive
-    creates a separate file of the same name and does not touch the existing one. MEGA refuses a same
-    name found by a prior check, and when one appears through a race after the check it likewise
-    creates a separate node. In verification, it does not match when the same names line up. Seafile
-    and pCloud delete the entity that the server auto-renamed and then refuse — if it cannot be
-    deleted on Seafile, `name (1)` remains, and the error tells that name). For WebDAV / S3 / SFTP, it
+    cleanup. Each file system refuses the creation if there is one of the same name, with two
+    exceptions that create a separate file of the same name and do not touch the existing one: Google
+    Drive always, and MEGA when the same name appears through a race after its prior check (a same name
+    found by the check is refused). In verification, it does not match when the same names line up.
+    Seafile and pCloud delete the entity that the server auto-renamed and then refuse — if it cannot be
+    deleted, the renamed entity remains: on Seafile the error tells that name (`name (1)`), while pCloud
+    only logs it and the error carries the requested name. For WebDAV / S3 / SFTP, it
     is assumed that the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly,
     and on a server that ignores the condition an existing file can be overwritten (what was confirmed
     is wsgidav / Nextcloud / MinIO / OpenSSH). Verification can be done on any file system.
@@ -3573,8 +3575,8 @@ differs in the following points.
     looked at only a part"). When canceled or failed partway through writing, what was made is deleted. The
     availability of the name is checked before the computation, but just before writing too, the output is
     first secured by a new creation, and if a file of the same name has appeared in between (the creation is
-    refused. On Google Drive it becomes a separate file of the same name), it stops without touching it —
-    what is deleted in the cleanup is also only what this job made.
+    refused. On Google Drive, and on MEGA in a race, it becomes a separate file of the same name), it
+    stops without touching it — what is deleted in the cleanup is also only what this job made.
   - The computation and the writing are done by a job and can be canceled in the progress dialog. On
     completion, a toast reports the number of files made, and the list is re-read.
   - It is recorded in the operation history, but it is not a target of Undo (there is no inverse operation
@@ -4078,8 +4080,8 @@ local side is passed as it is.
          and a UNC path (`Z:\` and `\\nas\share`), and a hard link. The ID is the volume serial number and
          FileId of the local file system (those of the entity at the end of the followed link). After
          folding, the condition for the group to hold (2 or more members; in reference mode, containing
-         the reference and also something other than the reference) is judged again, and if it is not
-         satisfied the group is discarded. The first one wins, and if it is the same entity as the
+         at least one reference and also something other than a reference) is judged again, and if it is
+         not satisfied the group is discarded. The first one wins, and if it is the same entity as a
          reference, the reference is kept. **For a file system that cannot obtain an ID (the cloud, etc.),
          or when obtaining it failed, no folding is done and it relies only on the path comparison (1).**
          It is looked up only for confirmed groups, so the I/O is small.
@@ -4098,12 +4100,13 @@ local side is passed as it is.
       It leans toward the safe-side miss). An alias whose entity is the same even though the path
       differs is folded by step 3 above (the entity ID). **A link (a symbolic link, a junction, etc.) is
       not made a reference** (grouping a link with an entity and deleting the entity would leave the
-      link dangling. The same rule as the scan not following links underneath). It cannot be chosen when no file other than a link is selected, when it is not 2
-      panes, or when either pane is a list that is not an entity folder (search results, etc.).
+      link dangling. The same rule as the scan not following links underneath). It cannot be chosen
+      when no file other than a link is selected, when it is not 2 panes, or when either pane is a list
+      that is not an entity folder (search results, etc.).
   - The **narrowing** has the same notation as search (`*.jpg;*.png size:>1MB after:2024-01-01
     attr:hidden`, etc. How a name is read is the same as [Instant filter](#instant-filter)), and is applied
     **only to the files found by the scan**. Folders are descended into without narrowing, and it is not
-    applied to the reference file. Conditions that read the contents, follow subfolders, refer to tags or
+    applied to the reference files. Conditions that read the contents, follow subfolders, refer to tags or
     specify the search range (`content:` / `empty:` / `tag:` / `in:` / `exclude:`), a regular expression
     that cannot be parsed, and **conditions whose value cannot be read** (`size:big` / `after:tomorrow` /
     `type:`, etc. They do not remain as conditions, so they are not even listed among the dropped tokens,
@@ -4130,7 +4133,7 @@ local side is passed as it is.
     separate file system, so the same relative path of a different archive is not mistaken for it). The
     hash of the first block and the hash of the whole are held as different things (a value of only the
     beginning is not used as the whole). A file that could not be read is not recorded. **It is not used
-    for the reference file** (the size and date-time of the reference are the values of the pane's list at
+    for the reference files** (the size and date-time of a reference are the values of the pane's list at
     the time the dialog was opened and have not been re-scanned. If the list is old, then even though the
     date-time has actually changed, it would hit with the old value and show a file with the same contents
     as the old contents of the reference as a duplicate of the reference). The cache disappears when the
@@ -4176,11 +4179,11 @@ local side is passed as it is.
     "Select all but the first of each group" can mechanically select them together (this operation never
     leads to a selection in which everything is erased). The deletion goes through the normal delete route
     as it is, so the confirmation dialog, the Recycle Bin and Undo work.
-  - In the result of reference file mode, the reference is lined up at the head of each group, and a
-    "(reference)" mark is attached to the location column. **The reference row cannot be selected and does
+  - In the result of reference file mode, the references are lined up at the head of each group, and a
+    "(reference)" mark is attached to the location column. **A reference row cannot be selected and does
     not become a deletion target** (a change of selection is refused, and it is also removed at the stage
-    of assembling the deletion targets). The button becomes "Select all but the reference" and selects
-    everything other than the reference in each group. The deletion is issued to the file system of the
+    of assembling the deletion targets). The button becomes "Select All But Reference Files" and selects
+    everything other than the references in each group. The deletion is issued to the file system of the
     search destination (the opposite pane).
   - **It is not limited to local.** Every file system that can enumerate and read is a target.
 
