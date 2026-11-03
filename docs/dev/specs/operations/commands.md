@@ -1285,7 +1285,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     transfer** (`capture_transfer_acl`; by the time the shell's move has finished the source is
     gone) and written to the destination afterwards. It applies only to a source and a destination
     that are both local, on volumes that persist ACLs, and **different volumes** (within one volume
-    the OS re-links the object with its DACL, so nothing is done), and only to the top-level items.
+    the OS re-links the object with its DACL, so nothing is done; a verified move is the
+    exception: one item on another volume turns the whole group into copy-then-delete, so the
+    same-volume items are captured too), and only to the top-level items.
     An item that merged into or overwrote an existing one is out of scope (measured), as are SMB and
     volumes without ACLs. A capture or write that fails is only reported: a source that could not
     be read is carried to the adjustment (`AclCarry::unreadable`) and folded, together with the

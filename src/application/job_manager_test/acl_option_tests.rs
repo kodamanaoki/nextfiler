@@ -47,6 +47,8 @@ struct RecordingAclFs {
     /// The answer of `native_move_rewrites_data`: `true` routes a verified move to the copy ->
     /// compare -> delete route (#2621).
     rewrites_on_move: bool,
+    /// The `copies` argument of each `capture_transfer_acl` call (#2970).
+    capture_copies: Arc<Mutex<Vec<bool>>>,
 }
 
 impl RecordingAclFs {
@@ -61,6 +63,7 @@ impl RecordingAclFs {
             events: Arc::new(Mutex::new(Vec::new())),
             captured: AclCarry::default(),
             rewrites_on_move: false,
+            capture_copies: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -219,8 +222,9 @@ impl WritableFileSystem for RecordingAclFs {
         (self.snapshots.clone(), Ok(()))
     }
 
-    fn capture_transfer_acl(&self, _srcs: &[PathBuf], _dest: &Path) -> AclCarry {
+    fn capture_transfer_acl(&self, _srcs: &[PathBuf], _dest: &Path, copies: bool) -> AclCarry {
         self.event("capture");
+        self.capture_copies.lock().unwrap().push(copies);
         self.captured.clone()
     }
 
@@ -492,8 +496,15 @@ fn a_preserving_move_captures_before_the_transfer_and_hands_the_capture_over() {
         fs.captured = captured.clone();
         fs.rewrites_on_move = verify;
         let events = fs.events.clone();
+        let capture_copies = fs.capture_copies.clone();
 
         let (calls, carried) = run_with(fs, true, verify, AclAction::PreserveAcrossVolumes);
+
+        assert_eq!(
+            *capture_copies.lock().unwrap(),
+            vec![verify],
+            "verify={verify}: the capture was not told whether the transfer copies"
+        );
 
         let events = events.lock().unwrap().clone();
         let transfer = if verify { "copy" } else { "move" };

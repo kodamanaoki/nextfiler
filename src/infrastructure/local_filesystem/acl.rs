@@ -180,8 +180,11 @@ struct CarryIndex<'a> {
 /// Captures the DACLs of the move sources before the transfer (the body of
 /// [`WritableFileSystem::capture_transfer_acl`], #2970).
 ///
-/// Only a source that moves to **another local volume** is captured: within one volume the OS
-/// re-parents the same object together with its DACL, so there is nothing to carry. A source with
+/// For a native move (`copies == false`) only a source that moves to **another local volume** is
+/// captured: within one volume the OS re-parents the same object together with its DACL, so there
+/// is nothing to carry. With `copies == true` (the verified move) the same-volume check is skipped:
+/// one source on another volume sends the whole group down the copy-then-delete route, so a
+/// same-volume item is copied too and loses its DACL like the rest. A source with
 /// neither explicit ACEs nor a block is skipped too (the destination's inheritance is already the
 /// desired state). A source that cannot be read is **not** an error here: it goes into
 /// [`AclCarry::unreadable`] and `adjust_transfer_acl` reports it together with the destinations it
@@ -189,7 +192,7 @@ struct CarryIndex<'a> {
 ///
 /// [`WritableFileSystem::capture_transfer_acl`]:
 ///     crate::domain::file_system::WritableFileSystem::capture_transfer_acl
-pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path) -> AclCarry {
+pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path, copies: bool) -> AclCarry {
     let mut carry = AclCarry::default();
     // The destination is the same for every source: look it up once.
     let dest_volume = volume_of(dest);
@@ -199,10 +202,13 @@ pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path) -> AclCarry {
         if !pair_is_adjustable(volume_of(src).as_ref(), dest_volume.as_ref()) {
             continue;
         }
-        // Same volume (or unresolved): the OS carries the DACL over by itself.
-        match (volume_guid_of(src), dest_guid.as_ref()) {
-            (Some(from), Some(to)) if &from != to => {}
-            _ => continue,
+        // Same volume (or unresolved): the OS carries the DACL over by itself, unless the transfer
+        // copies the item anyway.
+        if !copies {
+            match (volume_guid_of(src), dest_guid.as_ref()) {
+                (Some(from), Some(to)) if &from != to => {}
+                _ => continue,
+            }
         }
         match read_dacl(src) {
             Err(()) => carry.unreadable.push(src.clone()),

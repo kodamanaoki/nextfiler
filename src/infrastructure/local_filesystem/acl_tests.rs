@@ -1753,11 +1753,40 @@ fn same_volume_move_with_preserve_captures_nothing() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest, false);
     assert!(
         captured.snapshots.is_empty() && captured.unreadable.is_empty(),
         "a same-volume source was captured: {captured:?}"
     );
+}
+
+/// A verified move copies **every** item once one of them is on another volume
+/// (`move_rewrites_data`), so a same-volume item is copied then deleted and loses its DACL like
+/// the rest: with `copies == true` it is captured and carried. Guards a mixed batch whose
+/// same-volume items fell back to the destination's inheritance only.
+#[test]
+fn same_volume_item_of_a_verified_move_is_captured_and_keeps_its_dacl() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest, true);
+    assert_eq!(captured.snapshots.len(), 1, "capture: {captured:?}");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy");
+    adjust(&dests, &AclAction::Carry(captured));
+    std::fs::remove_dir_all(&src).expect("remove the source after the copy");
+
+    assert_private_folder_carried(&fx.dest.join("private"));
 }
 
 /// A source with neither an explicit ACE nor a block has nothing to carry: the destination's
@@ -1770,7 +1799,7 @@ fn capture_skips_a_source_with_nothing_to_carry() {
     };
     let src = cx.fx.src_dir("plain");
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest, false);
     assert!(
         captured.snapshots.is_empty() && captured.unreadable.is_empty(),
         "a source with nothing to carry was captured: {captured:?}"
@@ -1790,7 +1819,7 @@ fn cross_volume_move_with_preserve_keeps_the_block_and_explicit_aces() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest, false);
     assert_eq!(captured.snapshots.len(), 1, "capture: {captured:?}");
 
     let dests = transfer::move_items(
@@ -1826,7 +1855,7 @@ fn cross_volume_verified_move_with_preserve_keeps_the_dacl() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest, true);
     let dests = transfer::copy_items(
         std::slice::from_ref(&src),
         &cx.dest,
@@ -1857,7 +1886,7 @@ fn cross_volume_preserve_move_undo_restores_the_original_dacl() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest, false);
     let dests = transfer::move_items(
         std::slice::from_ref(&src),
         &cx.dest,
@@ -1911,7 +1940,7 @@ fn cross_volume_move_into_an_existing_folder_is_not_adjusted() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest, false);
     let dests = transfer::move_items(
         std::slice::from_ref(&src),
         &cx.dest,

@@ -495,10 +495,15 @@ fn adjust_transfer_acl(
 /// rights captures nothing, and an empty [`Carry`](crate::domain::acl::AclAction::Carry) is a no-op.
 /// A source that could not be read is not an error here: it rides in the `Carry` and is reported by
 /// the adjustment.
+///
+/// `copies` is `true` on the verified-move route: `move_rewrites_data` sends the whole group down
+/// the copy-then-delete route when even one item is on another volume, so same-volume items are
+/// copied too and must be captured. The shell-move arm passes `false`.
 fn capture_move_acl(
     src_fs: &dyn FileSystem,
     paths: &[PathBuf],
     dest: &std::path::Path,
+    copies: bool,
     action: &crate::domain::acl::AclAction,
 ) -> crate::domain::acl::AclAction {
     use crate::domain::acl::AclAction;
@@ -507,7 +512,7 @@ fn capture_move_acl(
     }
     let carry = src_fs
         .as_writable()
-        .map(|w| w.capture_transfer_acl(paths, dest))
+        .map(|w| w.capture_transfer_acl(paths, dest, copies))
         .unwrap_or_default();
     AclAction::Carry(carry)
 }
@@ -3819,7 +3824,7 @@ impl MoveJob {
         );
         // Capture the sources' permissions before the transfer too (#2970; the same as the
         // native-move arm).
-        let acl = capture_move_acl(src_fs.as_ref(), &paths, &dest, &self.acl);
+        let acl = capture_move_acl(src_fs.as_ref(), &paths, &dest, true, &self.acl);
         let (outcome, copy_res) = w.copy_items_partial(
             &paths,
             Some(&names),
@@ -4162,7 +4167,7 @@ impl FileJob for MoveJob {
                         ctx.cancellation_token,
                     );
                     // The same holds for the permissions of `move_acl = "preserve"` (#2970).
-                    let acl = capture_move_acl(src_fs.as_ref(), &paths, &dest, &self.acl);
+                    let acl = capture_move_acl(src_fs.as_ref(), &paths, &dest, false, &self.acl);
                     // A native transfer within the same instance. The local FS captures and returns
                     // the real destinations and whether anything was overwritten (Undo is possible),
                     // while most clouds return an empty Vec (capture unsupported = excluded from

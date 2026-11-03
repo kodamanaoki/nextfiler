@@ -3668,8 +3668,18 @@ pub trait WritableFileSystem: Send + Sync {
     /// [`AclCarry::unreadable`](crate::domain::acl::AclCarry::unreadable), and
     /// [`adjust_transfer_acl`](Self::adjust_transfer_acl) reports it together with the
     /// destinations it could not write, as one `AclNotAdjusted`.
-    fn capture_transfer_acl(&self, srcs: &[PathBuf], dest: &Path) -> crate::domain::acl::AclCarry {
-        let _ = (srcs, dest);
+    ///
+    /// `copies`: `true` = the transfer copies every item (the verified move copies, then deletes),
+    /// so a source on the **same** volume loses its DACL too and is captured; `false` = a native
+    /// move, where the OS re-parents a same-volume item with its DACL and only cross-volume sources
+    /// are captured.
+    fn capture_transfer_acl(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        copies: bool,
+    ) -> crate::domain::acl::AclCarry {
+        let _ = (srcs, dest, copies);
         crate::domain::acl::AclCarry::default()
     }
 
