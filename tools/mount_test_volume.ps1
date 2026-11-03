@@ -152,10 +152,14 @@ if ($Elevated) {
 # ------------------------------------------------------------------ unelevated half
 $log = Join-Path ([IO.Path]::GetTempPath()) "nextfiler_mount_test_volume_$PID.log"
 $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# `Start-Process -ArgumentList` joins the elements with spaces and keeps no boundaries, so every
+# path is quoted here (a checkout or profile folder with a space would otherwise split it). A
+# Windows path cannot contain `"`, and none of these ends with `\`, so plain quoting is enough.
+function ConvertTo-Argument([string]$Value) { '"' + $Value + '"' }
 $argList = @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-    '-Elevated', '-UserSid', $userSid, '-LogPath', $log,
-    '-VhdxPath', $VhdxPath, '-DriveLetter', $DriveLetter, '-SizeMB', $SizeMB
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-Argument $PSCommandPath),
+    '-Elevated', '-UserSid', $userSid, '-LogPath', (ConvertTo-Argument $log),
+    '-VhdxPath', (ConvertTo-Argument $VhdxPath), '-DriveLetter', $DriveLetter, '-SizeMB', $SizeMB
 )
 if ($Detach) { $argList += '-Detach' }
 
