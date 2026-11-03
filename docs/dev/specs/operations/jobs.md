@@ -115,7 +115,7 @@ the window and lets the user cancel one of them. Its lower half is the history o
 
 ### 3.1 Opening it
 
-- Menu: **Tools > Job List**.
+- Menu: **Tools > Job List...**.
 - Command: `jobs` (aliases `job-list`, `queue`, `tasks`), from the command palette or a key bound
   in `[keybindings]`. There is no default key.
 

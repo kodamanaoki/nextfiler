@@ -200,7 +200,7 @@ Multiple toasts pile up from the lower left upward. At the call of `show()`, it 
 
 ## 10. Notification history (#1411)
 
-A toast is removed automatically after 3 seconds by default, so there was no means of checking a notification that had been missed afterwards. At the same time as showing, `ToastManager` records the set of **kind, body and time of occurrence** in [`NotificationHistory`](../../../../src/presentation/components/notification_history.rs), and the [notification history dialog](../../../../src/presentation/dialogs/notification_history_dialog.rs) (the menu bar "Tools > Notification History" / the command palette `notifications`) shows it in a list in newest-first order.
+A toast is removed automatically after 3 seconds by default, so there was no means of checking a notification that had been missed afterwards. At the same time as showing, `ToastManager` records the set of **kind, body and time of occurrence** in [`NotificationHistory`](../../../../src/presentation/components/notification_history.rs), and the [notification history dialog](../../../../src/presentation/dialogs/notification_history_dialog.rs) (the menu bar "Tools > Notification History..." / the command palette `notifications`) shows it in a list in newest-first order.
 
 | Matter | Decision |
 | --- | --- |

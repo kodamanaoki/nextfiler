@@ -3512,18 +3512,23 @@ differs in the following points.
     were silently dropped, it would become a product that "I thought I checked everything but looked at
     only a part", so the whole selection is refused.
   - **What can be created is only a place where the output can be created without changing an existing
-    file** — local, SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive and Seafile. For FTP
-    (which has no exclusive creation as standard) and inside an archive, search results and a tag list, a
-    toast reports it before the dialog is shown (the same from a key assigned in `[keybindings]`). File
-    creation on other file systems can empty an existing file and return success, so if a file of the same
-    name appears during the computation, it could break it and delete it in the cleanup. Each file system
-    refuses the creation if there is one of the same name (only Google Drive creates a separate file of the
-    same name and does not touch the existing one. In verification, it does not match when the same names
-    line up. Seafile deletes the entity that the server auto-renamed and then refuses — if it cannot be
-    deleted, `name (1)` remains, and the error tells that name). For WebDAV / S3 / SFTP, it is assumed that
-    the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly, and on a server that
-    ignores the condition an existing file can be overwritten (what was confirmed is wsgidav / Nextcloud /
-    MinIO / OpenSSH). Verification can be done on any file system.
+    file** — the file systems whose `WritableFileSystem::supports_exclusive_create` is `true`: local,
+    SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive, Seafile, MEGA and pCloud. For FTP
+    (which has no exclusive creation as standard), a portable device (WPD), a shell namespace without a
+    writable file system (the Recycle Bin, etc.), and inside an archive, search results and a tag list,
+    a toast reports it before the dialog is shown (the same from a key assigned in
+    `[keybindings]`). File creation on other file systems can empty an existing file and return success,
+    so if a file of the same name appears during the computation, it could break it and delete it in the
+    cleanup. Each file system refuses the creation if there is one of the same name, with two
+    exceptions that create a separate file of the same name and do not touch the existing one: Google
+    Drive always, and MEGA when the same name appears through a race after its prior check (a same name
+    found by the check is refused). In verification, it does not match when the same names line up.
+    Seafile and pCloud delete the entity that the server auto-renamed and then refuse — if it cannot be
+    deleted, the renamed entity remains: on Seafile the error tells that name (`name (1)`), while pCloud
+    only logs it and the error carries the requested name. For WebDAV / S3 / SFTP, it
+    is assumed that the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly,
+    and on a server that ignores the condition an existing file can be overwritten (what was confirmed
+    is wsgidav / Nextcloud / MinIO / OpenSSH). Verification can be done on any file system.
   - What is chosen in the options dialog: the format (SHA-256 / SHA-1 / MD5 / SFV (CRC32). The default is
     SHA-256), the way of creating (**put into one file** / **create per file**), and the file name when
     putting into one. The chosen settings are not saved, and it starts from the defaults every time.
@@ -3569,9 +3574,11 @@ differs in the following points.
     (a checksum file lacking some lines would become a product that "I thought I verified everything but
     looked at only a part"). When canceled or failed partway through writing, what was made is deleted. The
     availability of the name is checked before the computation, but just before writing too, the output is
-    first secured by a new creation, and if a file of the same name has appeared in between (the creation is
-    refused. On Google Drive it becomes a separate file of the same name), it stops without touching it —
-    what is deleted in the cleanup is also only what this job made.
+    first secured by a new creation. If a file of the same name has appeared in between, the creation is
+    refused and it stops without touching that file — what is deleted in the cleanup is also only what
+    this job made. On Google Drive, and on MEGA in a race, the creation instead succeeds as a separate
+    file of the same name, and the job writes into that new file and completes, leaving the existing
+    one untouched (the two same-named files then line up).
   - The computation and the writing are done by a job and can be canceled in the progress dialog. On
     completion, a toast reports the number of files made, and the list is re-read.
   - It is recorded in the operation history, but it is not a target of Undo (there is no inverse operation
@@ -4075,28 +4082,33 @@ local side is passed as it is.
          and a UNC path (`Z:\` and `\\nas\share`), and a hard link. The ID is the volume serial number and
          FileId of the local file system (those of the entity at the end of the followed link). After
          folding, the condition for the group to hold (2 or more members; in reference mode, containing
-         the reference and also something other than the reference) is judged again, and if it is not
-         satisfied the group is discarded. The first one wins, and if it is the same entity as the
+         at least one reference and also something other than a reference) is judged again, and if it is
+         not satisfied the group is discarded. The first one wins, and if it is the same entity as a
          reference, the reference is kept. **For a file system that cannot obtain an ID (the cloud, etc.),
          or when obtaining it failed, no folding is done and it relies only on the path comparison (1).**
          It is looked up only for confirmed groups, so the I/O is small.
-    - **Find duplicates of the selected file** (reference file mode): Takes the file selected in the own
-      pane as the **reference** and looks for files with the same contents **under the current folder of
-      the opposite pane**. The reference and the search destination may be on different file systems
-      (each file is read on its own file system). What is reported is only the **groups that contain the
-      reference and also something other than the reference**, and groups of sizes unrelated to the
-      reference are not read by even 1 byte. A file at the search destination that hits the same path as
-      the reference is excluded from the candidates regardless of the file system (to prevent the
-      reference from being grouped with itself. It leans toward the safe-side miss). An alias whose entity
-      is the same even though the path differs is folded by step 3 above (the entity ID). **A link (a
-      symbolic link, a junction, etc.) is not made the reference** (grouping a link with an entity and
-      deleting the entity would leave the link dangling. The same rule as the scan not following links
-      underneath). It cannot be chosen when no file is selected, when it is not 2 panes, or when either
-      pane is a list that is not an entity folder (search results, etc.).
+    - **Find copies of the selected files** (reference file mode): Takes **every file selected** in the own
+      pane (the marked files, or the file at the cursor if there is no mark; folders and `..` are not
+      references) as a **reference** and looks for files with the same contents **under the current
+      folder of the opposite pane**. The options dialog shows the reference names and their count. The
+      references and the search destination may be on different file systems (each file is read on its
+      own file system). What is reported is only the **groups that contain at least one reference and
+      also at least one file that is not a reference** (`keep_group`): a group made only of references
+      is not reported (it would be a duplicate among the references, not a copy found at the
+      destination), and groups of sizes unrelated to every reference are not read by even 1 byte. All
+      the references in a group are kept, and only the non-reference rows can be selected for deletion.
+      A file at the search destination that hits the same path as any reference is excluded from the
+      candidates regardless of the file system (to prevent a reference from being grouped with itself.
+      It leans toward the safe-side miss). An alias whose entity is the same even though the path
+      differs is folded by step 3 above (the entity ID). **A link (a symbolic link, a junction, etc.) is
+      not made a reference** (grouping a link with an entity and deleting the entity would leave the
+      link dangling. The same rule as the scan not following links underneath). It cannot be chosen
+      when no file other than a link is selected, when it is not 2 panes, or when either pane is a list
+      that is not an entity folder (search results, etc.).
   - The **narrowing** has the same notation as search (`*.jpg;*.png size:>1MB after:2024-01-01
     attr:hidden`, etc. How a name is read is the same as [Instant filter](#instant-filter)), and is applied
     **only to the files found by the scan**. Folders are descended into without narrowing, and it is not
-    applied to the reference file. Conditions that read the contents, follow subfolders, refer to tags or
+    applied to the reference files. Conditions that read the contents, follow subfolders, refer to tags or
     specify the search range (`content:` / `empty:` / `tag:` / `in:` / `exclude:`), a regular expression
     that cannot be parsed, and **conditions whose value cannot be read** (`size:big` / `after:tomorrow` /
     `type:`, etc. They do not remain as conditions, so they are not even listed among the dropped tokens,
@@ -4123,7 +4135,7 @@ local side is passed as it is.
     separate file system, so the same relative path of a different archive is not mistaken for it). The
     hash of the first block and the hash of the whole are held as different things (a value of only the
     beginning is not used as the whole). A file that could not be read is not recorded. **It is not used
-    for the reference file** (the size and date-time of the reference are the values of the pane's list at
+    for the reference files** (the size and date-time of a reference are the values of the pane's list at
     the time the dialog was opened and have not been re-scanned. If the list is old, then even though the
     date-time has actually changed, it would hit with the old value and show a file with the same contents
     as the old contents of the reference as a duplicate of the reference). The cache disappears when the
@@ -4169,11 +4181,11 @@ local side is passed as it is.
     "Select all but the first of each group" can mechanically select them together (this operation never
     leads to a selection in which everything is erased). The deletion goes through the normal delete route
     as it is, so the confirmation dialog, the Recycle Bin and Undo work.
-  - In the result of reference file mode, the reference is lined up at the head of each group, and a
-    "(reference)" mark is attached to the location column. **The reference row cannot be selected and does
+  - In the result of reference file mode, the references are lined up at the head of each group, and a
+    "(reference)" mark is attached to the location column. **A reference row cannot be selected and does
     not become a deletion target** (a change of selection is refused, and it is also removed at the stage
-    of assembling the deletion targets). The button becomes "Select all but the reference" and selects
-    everything other than the reference in each group. The deletion is issued to the file system of the
+    of assembling the deletion targets). The button becomes "Select All But Reference Files" and selects
+    everything other than the references in each group. The deletion is issued to the file system of the
     search destination (the opposite pane).
   - **It is not limited to local.** Every file system that can enumerate and read is a target.
 
@@ -4942,7 +4954,7 @@ local side is passed as it is.
 - **Behavior**: Opens the **restore screen** of the virtual trash (#2714). It reads and lists the
   `manifest.toml` of each unit in the aside folder (`virtual-trash\` next to the exe), and what was set
   aside can be restored even after a restart.
-- **Trigger**: "Directory > Open Virtual Trash" in the menu bar and the command palette
+- **Trigger**: "Directory > Open Virtual Trash..." in the menu bar and the command palette
   (`open-virtual-trash`, aliases `vtrash` / `virtual-trash`). It has no default key binding.
 - **Details**:
   - **Columns**: Deleted / Name / Original location / Status.
