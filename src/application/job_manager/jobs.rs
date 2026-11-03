@@ -485,6 +485,34 @@ fn adjust_transfer_acl(
         .unwrap_or_else(|| (Vec::new(), Ok(())))
 }
 
+/// Resolves `move_acl = "preserve"` into the source DACLs captured **before** a native move
+/// (#2970). Any other action is returned as is.
+///
+/// **It has to run before the transfer** for the same reason as [`capture_native_dir_times`]: the
+/// shell's own move across volumes has deleted the source by the time it returns. The verified move
+/// still has its source when it adjusts, but it goes through the same capture so that the two move
+/// routes write the same material. The sources are read through their own FS; an FS without access
+/// rights captures nothing, and an empty [`Carry`](crate::domain::acl::AclAction::Carry) is a no-op.
+fn capture_move_acl(
+    src_fs: &dyn FileSystem,
+    paths: &[PathBuf],
+    dest: &std::path::Path,
+    action: &crate::domain::acl::AclAction,
+) -> (
+    crate::domain::acl::AclAction,
+    Result<(), crate::domain::error::AppError>,
+) {
+    use crate::domain::acl::AclAction;
+    if *action != AclAction::PreserveAcrossVolumes {
+        return (action.clone(), Ok(()));
+    }
+    let (captured, res) = src_fs
+        .as_writable()
+        .map(|w| w.capture_transfer_acl(paths, dest))
+        .unwrap_or_else(|| (Vec::new(), Ok(())));
+    (AclAction::Carry(captured), res)
+}
+
 /// Captures the modification times of the folders of the source tree **before** a native transfer
 /// (#1486).
 ///
@@ -3790,6 +3818,9 @@ impl MoveJob {
             &paths,
             ctx.cancellation_token,
         );
+        // Capture the sources' permissions before the transfer too (#2970; the same as the
+        // native-move arm).
+        let (acl, capture_res) = capture_move_acl(src_fs.as_ref(), &paths, &dest, &self.acl);
         let (outcome, copy_res) = w.copy_items_partial(
             &paths,
             Some(&names),
@@ -3871,7 +3902,8 @@ impl MoveJob {
         // Permissions and times are applied to the results of what finished being carried (the same
         // as copy). Adjust with the move's setting value and note the pre-adjustment state in the
         // history (the same as the native-move arm).
-        let (snapshots, acl_res) = adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+        let (snapshots, acl_res) = adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &acl);
+        let acl_res = capture_res.and(acl_res);
         undo.add_acl_snapshots(snapshots);
         restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
         undo.add_native(src_fs, &paths, dests);
@@ -4131,6 +4163,9 @@ impl FileJob for MoveJob {
                         &paths,
                         ctx.cancellation_token,
                     );
+                    // The same holds for the permissions of `move_acl = "preserve"` (#2970).
+                    let (acl, capture_res) =
+                        capture_move_acl(src_fs.as_ref(), &paths, &dest, &self.acl);
                     // A native transfer within the same instance. The local FS captures and returns
                     // the real destinations and whether anything was overwritten (Undo is possible),
                     // while most clouds return an empty Vec (capture unsupported = excluded from
@@ -4173,7 +4208,8 @@ impl FileJob for MoveJob {
                     // object**, so the pre-adjustment state is noted and carried to the history —
                     // because the restoring transfer does not bring the permissions back.
                     let (snapshots, acl_res) =
-                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &acl);
+                    let acl_res = capture_res.and(acl_res);
                     undo.add_acl_snapshots(snapshots);
                     // A move within the same volume has the OS re-attach the object together with
                     // its times, so here it is a no-op that merely rewrites the same value. It
