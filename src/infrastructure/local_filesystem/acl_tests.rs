@@ -29,9 +29,12 @@
 //! [`Fixture::new`] checks that none of the 3 marks exists before planting them (this prevents
 //! staying green while the material is not built as claimed; #1572).
 //!
-//! What is measured is only **between local NTFS volumes that are the same volume** (it completes
-//! under the `TempDir`). A transfer across volumes could not be measured because the verification
-//! environment has no second local volume, so nothing is claimed about it here (#1589).
+//! Most tests complete **within one local NTFS volume** (under the `TempDir`). The transfers
+//! **across two local NTFS volumes** (#1589) need a second volume, named by the environment
+//! variable [`SECOND_VOLUME_VAR`] (`tools/mount_test_volume.ps1` attaches a VHDX for it); without
+//! it they are skipped, and the same-volume tests still run. Across volumes a move behaves like a
+//! copy — the shell copies and deletes, so the explicit ACEs and the inheritance block are lost,
+//! the opposite of a same-volume move.
 //!
 //! In addition, the marks are taken from well-known SIDs **other than** `BUILTIN\*`
 //! (`S-1-5-32-*`). BUILTIN are machine-local aliases, and which of them exist differs by
@@ -638,6 +641,312 @@ fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
     );
 }
 
+// ------------------------------------------------------------ across volumes (#1589)
+
+/// The environment variable that names a folder on a **second local NTFS volume** (#1589).
+/// `tools/mount_test_volume.ps1` attaches a VHDX for it and prints the value to use.
+const SECOND_VOLUME_VAR: &str = "NEXTFILER_TEST_SECOND_VOLUME";
+
+/// Whether `dir` can serve as the second volume: it sits on a local volume that persists ACLs, it
+/// is an existing folder, and that volume is not the one `reference` (the `TempDir` side) sits on.
+///
+/// The volume is looked up **before the folder is touched**. A network share is rejected there (it
+/// has no volume GUID, and the lookup fails on the spelling alone without going out to the
+/// server — the same premise as [`only_a_pair_on_one_local_volume_is_adjusted`]), which is the
+/// point: an SMB share may not keep ACLs at all, so measuring against it would claim something
+/// about NTFS that was never measured.
+fn validate_second_volume(dir: &Path, reference: &Path) -> Result<(), String> {
+    let far =
+        acl::volume_of(dir).ok_or_else(|| format!("{} is not on a local volume", dir.display()))?;
+    if !far.persists_acls {
+        return Err(format!(
+            "{} is on a volume that keeps no ACLs",
+            dir.display()
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(format!("{} is not an existing folder", dir.display()));
+    }
+    let near = acl::volume_of(reference)
+        .ok_or_else(|| format!("{} is not on a local volume", reference.display()))?;
+    if far.guid == near.guid {
+        return Err(format!(
+            "{} is on the same volume as {}",
+            dir.display(),
+            reference.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The folder on the second volume, or `None` when [`SECOND_VOLUME_VAR`] is not set — then the
+/// cross-volume tests are skipped (always in CI). The same-volume tests above run regardless, so
+/// the suite never turns green by skipping alone.
+///
+/// **A variable that is set but points at something unusable panics instead of skipping.** A VHDX
+/// is detached when Windows restarts, and a silent skip there would report the cross-volume
+/// behavior as verified when nothing was measured.
+fn second_volume_root() -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os(SECOND_VOLUME_VAR) else {
+        eprintln!(
+            "skip: {SECOND_VOLUME_VAR} is not set (no second local volume; see tools/mount_test_volume.ps1)"
+        );
+        return None;
+    };
+    let dir = PathBuf::from(dir);
+    if let Err(e) = validate_second_volume(&dir, &std::env::temp_dir()) {
+        panic!("{SECOND_VOLUME_VAR} is set but unusable: {e} (re-run tools/mount_test_volume.ps1)");
+    }
+    Some(dir)
+}
+
+/// [`Fixture`] with the destination moved to the second volume. The source stays under the
+/// `TempDir` (the volume of `%TEMP%`).
+struct CrossVolumeFixture {
+    fx: Fixture,
+    _far: TempDir,
+    dest: PathBuf,
+}
+
+impl CrossVolumeFixture {
+    fn new() -> Option<Self> {
+        let root = second_volume_root()?;
+        let fx = Fixture::new();
+        let far = TempDir::new_in(&root).expect("temp dir on the second volume");
+        let dest = far.path().join("dest");
+        std::fs::create_dir(&dest).expect("dest on the second volume");
+
+        // The same check as `Fixture::new`, on the other volume — its root ACL is not the one of
+        // `%TEMP%`, so a mark could be there for a different reason.
+        let before = read_security(&dest);
+        for sid in [SRC_INHERITED_SID, DEST_INHERITED_SID, EXPLICIT_SID] {
+            assert!(
+                !before.has(sid),
+                "mark SID {sid} was in the DACL on the second volume before planting: {}",
+                before.dump()
+            );
+        }
+        grant_inheritable(&dest, DEST_INHERITED_SID);
+        Some(CrossVolumeFixture {
+            fx,
+            _far: far,
+            dest,
+        })
+    }
+}
+
+/// The guard of the skip itself: the folder of `%TEMP%`, a missing path and a network path must
+/// not be accepted as the second volume. Runs everywhere, so a validation that accepts anything
+/// cannot hide behind an environment without a second volume.
+///
+/// Each case is pinned to **the condition that rejects it** (by the message), so that one check
+/// rejecting everything cannot stand in for the others.
+#[test]
+fn second_volume_validation_rejects_the_same_volume_and_a_missing_path() {
+    let temp = TempDir::new().expect("temp dir");
+    let rejection = |dir: &Path| {
+        validate_second_volume(dir, temp.path()).expect_err(&format!(
+            "{} was accepted as the second volume",
+            dir.display()
+        ))
+    };
+
+    let same = rejection(temp.path());
+    assert!(same.contains("same volume"), "unexpected reason: {same}");
+
+    let missing = rejection(&temp.path().join("missing"));
+    assert!(
+        missing.contains("not an existing folder"),
+        "unexpected reason: {missing}"
+    );
+
+    // Rejected by the volume lookup, which fails on the spelling alone (no network access).
+    let network = rejection(Path::new(r"\\nf-1589-no-such-host\share"));
+    assert!(
+        network.contains("not on a local volume"),
+        "unexpected reason: {network}"
+    );
+}
+
+/// A copy across volumes is the same as on one volume: a new object with **only the
+/// destination's inheritance**.
+///
+/// This is also the ACL of a verified cross-volume move (`verify_after_move`; #2621), which is
+/// split into the shell's copy, a comparison and a delete — it goes through the same
+/// `transfer_items` with `TransferMode::Copy`.
+#[test]
+fn cross_volume_copy_applies_destination_inheritance_and_drops_source_aces() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_file("a.txt");
+    grant_explicit(&src, EXPLICIT_SID);
+    let owner_before = read_security(&src).owner;
+
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy across volumes");
+
+    let after = read_security(&cx.dest.join("a.txt"));
+    assert!(
+        after.has(DEST_INHERITED_SID) && after.ace(DEST_INHERITED_SID).unwrap().inherited,
+        "the destination folder's inheritable ACE is not on the copy: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(SRC_INHERITED_SID),
+        "the source's inheritable ACE was carried into the copy: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(EXPLICIT_SID),
+        "the source's explicit ACE was carried into the copy: {}",
+        after.dump()
+    );
+    assert_eq!(
+        after.owner, owner_before,
+        "the owner of the copy differs from the user who performed the operation"
+    );
+}
+
+/// Copying a private folder across volumes loses the block too, the same as on one volume.
+#[test]
+fn cross_volume_copy_of_a_protected_folder_loses_the_inheritance_block() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy of a private folder across volumes");
+
+    let after = read_security(&cx.dest.join("private"));
+    assert!(
+        !after.protected,
+        "the inheritance block is kept on the copy: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(DEST_INHERITED_SID) && !after.has(EXPLICIT_SID),
+        "the copy does not have only the destination's inheritance: {}",
+        after.dump()
+    );
+    let child = read_security(&cx.dest.join("private").join("child.txt"));
+    assert!(
+        child.has(DEST_INHERITED_SID) && !child.has(EXPLICIT_SID),
+        "the child of the copy did not receive the destination's inheritance: {}",
+        child.dump()
+    );
+}
+
+/// **A move across volumes drops the explicit ACEs** — the opposite of
+/// [`same_volume_move_carries_explicit_aces_and_reinherits_from_the_destination`]. The shell
+/// copies and deletes, so a new object is created at the destination and it gets only the
+/// destination's inheritance. "A move keeps the permissions" breaks at the volume boundary.
+#[test]
+fn cross_volume_move_drops_explicit_aces_unlike_same_volume_move() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_file("a.txt");
+    grant_explicit(&src, EXPLICIT_SID);
+    let owner_before = read_security(&src).owner;
+
+    transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move across volumes");
+
+    assert!(!src.exists(), "the move left the source behind");
+    let after = read_security(&cx.dest.join("a.txt"));
+    assert!(
+        !after.has(EXPLICIT_SID),
+        "the explicit ACE was carried across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(DEST_INHERITED_SID) && after.ace(DEST_INHERITED_SID).unwrap().inherited,
+        "the destination folder's inheritable ACE is not on the moved file: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(SRC_INHERITED_SID),
+        "the inheritable ACE taken over from the source remains: {}",
+        after.dump()
+    );
+    assert_eq!(
+        after.owner, owner_before,
+        "the owner of the moved file differs from the user who performed the operation"
+    );
+}
+
+/// **Moving a private folder across volumes loses the block**, so the destination's inheritance
+/// is applied in full — the opposite of
+/// [`same_volume_move_keeps_a_protected_folders_inheritance_block`]. Moving a private folder to
+/// another drive makes it as readable as a copy would.
+#[test]
+fn cross_volume_move_of_a_protected_folder_loses_the_inheritance_block() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move of a private folder across volumes");
+
+    assert!(!src.exists(), "the move left the source behind");
+    let after = read_security(&cx.dest.join("private"));
+    assert!(
+        !after.protected,
+        "the inheritance block was carried across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(DEST_INHERITED_SID) && !after.has(EXPLICIT_SID),
+        "the moved folder does not have only the destination's inheritance: {}",
+        after.dump()
+    );
+    let child = read_security(&cx.dest.join("private").join("child.txt"));
+    assert!(
+        child.has(DEST_INHERITED_SID) && !child.has(EXPLICIT_SID),
+        "the child of the moved folder did not receive the destination's inheritance: {}",
+        child.dump()
+    );
+}
+
 // ------------------------------------------- post-transfer adjustment option (#1583)
 
 /// The route through the adjustment (the substance of `WritableFileSystem::adjust_transfer_acl`).
@@ -1023,12 +1332,14 @@ fn an_item_with_a_null_dacl_is_left_untouched() {
 /// NTFS** would slip through — both the setting's description and the
 /// [specification](../../../docs/dev/specs/operations/commands.md) promise "only between local
 /// folders on the same drive", so a pair outside that is not touched. Between different volumes
-/// is also outside the range measured in #1476 (#1589).
+/// is not adjusted either — the scope promised to the user is "the same drive". What Windows does
+/// there was measured in #1589 (it lands like a copy, so `"reinherit"` would change nothing but
+/// `"preserve"` does not take effect).
 ///
-/// **The judgment itself** ([`acl::pair_is_adjustable`]) is measured here. There is no second
-/// local volume in this verification environment (#1589), so rejecting different volumes cannot
-/// be built from paths — which is why the lookup and the judgment are separated. The side that
-/// goes through real paths is covered by [`only_a_pair_on_one_local_volume_is_adjusted`].
+/// **The judgment itself** ([`acl::pair_is_adjustable`]) is measured here, so that rejecting
+/// different volumes is covered even where no second local volume exists (CI). The sides that go
+/// through real paths are [`only_a_pair_on_one_local_volume_is_adjusted`] (the network) and
+/// [`a_pair_across_two_local_volumes_is_not_adjusted`] (a second volume, when one is attached).
 #[test]
 fn the_pair_rule_requires_one_volume_that_keeps_permissions() {
     let ntfs_a = acl::Volume {
@@ -1054,7 +1365,7 @@ fn the_pair_rule_requires_one_volume_that_keeps_permissions() {
     );
     assert!(
         !acl::pair_is_adjustable(Some(&ntfs_a), Some(&ntfs_b)),
-        "a pair across volumes is in scope (outside the range measured in #1476; #1589)"
+        "a pair across volumes is in scope"
     );
     assert!(
         !acl::pair_is_adjustable(Some(&ntfs_a), Some(&fat_a)),
@@ -1066,8 +1377,9 @@ fn the_pair_rule_requires_one_volume_that_keeps_permissions() {
     assert!(!acl::pair_is_adjustable(None, None));
 }
 
-/// The side that goes through real paths. There is no second local volume, so it is measured on
-/// the **network side**. A UNC path has no volume GUID, so the judgment holds even for a share
+/// The side that goes through real paths, measured on the **network side** so that it runs
+/// everywhere (two local volumes are [`a_pair_across_two_local_volumes_is_not_adjusted`]). A UNC
+/// path has no volume GUID, so the judgment holds even for a share
 /// that does not exist (`GetVolumeNameForVolumeMountPointW` fails on the spelling alone and
 /// never goes out to the server).
 #[test]
@@ -1111,6 +1423,47 @@ fn only_a_pair_on_one_local_volume_is_adjusted() {
         read_security(&src).dump(),
         before.dump(),
         "the source's DACL was touched although the pair is out of scope"
+    );
+}
+
+/// The real-path side of rejecting two **different local volumes** (#1589), which
+/// [`only_a_pair_on_one_local_volume_is_adjusted`] could cover only with a network path.
+#[test]
+fn a_pair_across_two_local_volumes_is_not_adjusted() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    assert!(
+        !acl::is_adjustable_pair(&src, &cx.dest),
+        "a pair across two local volumes is in scope"
+    );
+    assert!(
+        !acl::is_adjustable_pair(&cx.dest, &src),
+        "a pair across two local volumes is in scope (reverse direction)"
+    );
+
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy across volumes");
+    let copied = cx.dest.join("private");
+    let before = read_security(&copied);
+    let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
+    assert!(snapshots.is_empty(), "a pair across volumes was recorded");
+    assert_eq!(
+        read_security(&copied).dump(),
+        before.dump(),
+        "the copy's DACL was rewritten although the pair is across volumes"
     );
 }
 

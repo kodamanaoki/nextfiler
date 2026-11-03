@@ -184,7 +184,10 @@ from the return value:
 ### 2.6 ACL after a transfer
 
 The shell leaves the security descriptor as Windows does: a copy inherits from the destination, and
-a move within one volume keeps its explicit ACEs (the case `acl_tests.rs` pins). When
+a move within one volume keeps its explicit ACEs (the case `acl_tests.rs` pins). A move across
+volumes is a copy plus a delete in the shell, so it behaves like a copy (explicit ACEs and the
+inheritance block are lost; the cross-volume tests in `acl_tests.rs` pin it when a second volume is
+available). When
 `[file_operations] copy_acl` / `move_acl` asks for something else, the job calls
 `adjust_transfer_acl` after the transfer; it rewrites only the explicit ACEs and the inheritance
 block of the transferred top-level items with `SetNamedSecurityInfoW`, and lets inheritance

@@ -381,9 +381,11 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// [`commands.md`](../../../../docs/dev/specs/operations/commands.md) promise "only between local
 /// folders on the same drive", so the decision is aligned with that. If only whether the
 /// destination returns `FILE_PERSISTENT_ACLS` were checked, **an SMB share backed by NTFS** would
-/// slip through — the DACL of a share that the user believes is "ignored" would be rewritten, and
-/// the behavior between different volumes is outside the range measured in #1476 (#1589 leaves it
-/// unverified).
+/// slip through — the DACL of a share that the user believes is "ignored" would be rewritten.
+/// Two different local volumes are not adjusted either, because the scope promised to the user is
+/// "the same drive" — not because there is nothing to adjust. Across volumes the shell copies (also
+/// for a move), so the destination gets only its own inheritance (measured in #1589): `"reinherit"`
+/// would change nothing there, but `"preserve"` would, and it does not take effect.
 ///
 /// All three decisions are derived from one query of [`volume_of`] (deriving them twice from the
 /// same material would forget one of them). If either volume cannot be resolved, it **falls to the
@@ -392,9 +394,9 @@ pub(crate) fn is_adjustable_pair(src: &Path, dest: &Path) -> bool {
     pair_is_adjustable(volume_of(src).as_ref(), volume_of(dest).as_ref())
 }
 
-/// The decision of [`is_adjustable_pair`] itself. It is separated from the lookup because **this
-/// machine cannot create a second local volume** (#1589) — rejecting two different volumes cannot
-/// be set up from paths and can be measured only here.
+/// The decision of [`is_adjustable_pair`] itself. It is separated from the lookup so that
+/// rejecting two different volumes can be measured **without a second local volume** (CI has none;
+/// a developer can attach one for #1589's tests, but they are skipped otherwise).
 pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> bool {
     match (from, to) {
         (Some(from), Some(to)) => from.guid == to.guid && to.persists_acls,

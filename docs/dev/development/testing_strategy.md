@@ -114,6 +114,33 @@ How to run them (`cargo test --lib <module>::live_server_test -- --ignored`) and
 
 ---
 
+### Tests that need a second local volume
+
+**Target:** behavior that differs across a volume boundary (for example the ACL of a copy / move
+across two local NTFS volumes, #1589)
+
+These tests are enabled by the environment variable `NEXTFILER_TEST_SECOND_VOLUME`, set to a folder
+on a second volume. `tools/mount_test_volume.ps1` creates a VHDX, attaches it as `V:` and prints the
+value to use (one UAC prompt). The VHDX detaches at reboot. **A permanent environment variable is
+deliberately not set**: once the volume is gone, every later run (and CI) would fail.
+
+- Unset: the tests are skipped. Set but unusable (a missing path, or the same volume as the system
+  temp folder): the tests fail, so a typo does not turn into a silent skip.
+- CI always skips them.
+- The same-volume control tests and the validation test
+  `second_volume_validation_rejects_the_same_volume_and_a_missing_path` always run, so the suite does
+  not go green on skips alone.
+
+```powershell
+$env:NEXTFILER_TEST_SECOND_VOLUME = 'V:\nextfiler-test'; cargo test --lib acl_tests
+```
+
+When launched from an MSIX-packaged app (such as the Claude desktop app), writes to `%LOCALAPPDATA%`
+are redirected to a package-specific location, so the VHDX is placed in `%USERPROFILE%\nextfiler-test`
+(the script's default).
+
+---
+
 ## How to use MockFileSystem
 
 It is defined in `src/tests/mocks/file_system_mock.rs`.

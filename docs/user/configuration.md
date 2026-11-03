@@ -578,8 +578,13 @@ copy / move in Explorer.
 - A file moved within the same drive **keeps its individually set access permissions and the "disable
   inheritance" setting as they are**. So **even if you move it into a shared folder, the shared side's
   permissions do not come along**.
+- A file moved to **a different drive** is treated like a copy. Its individually set permissions
+  and the "disable inheritance" setting are not carried over, and it ends up with **only the
+  permissions of the destination folder**. So if you move a file you do not want others to see to a
+  drive that has a shared folder, it becomes readable with the shared side's permissions. **The
+  settings below do not change this** — they apply only within the same drive.
 
-Either direction can be a problem, so you can override it with settings.
+Either direction can be a problem within the same drive, so you can override it with settings.
 
 - `copy_acl = "preserve"`: Brings in the access permissions of the copy source. Even if you copy a
   folder you do not want others to see, its contents do not become readable.
