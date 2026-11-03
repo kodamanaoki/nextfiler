@@ -565,7 +565,7 @@ cascading menu" on the same page of the Settings dialog.
 ```toml
 [file_operations]
 copy_acl = "inherit"   # "inherit" (default) / "preserve"
-move_acl = "keep"      # "keep" (default) / "reinherit"
+move_acl = "keep"      # "keep" (default) / "reinherit" / "preserve"
 ```
 
 **With the defaults, it is handled exactly like Windows.** The same thing happens as when you
@@ -581,9 +581,8 @@ copy / move in Explorer.
 - A file moved to **a different drive** is treated like a copy. Its individually set permissions
   and the "disable inheritance" setting are not carried over, and it ends up with **only the
   permissions of the destination folder**. So if you move a file you do not want others to see to a
-  drive that has a shared folder, it becomes readable with the shared side's permissions. **None of
-  the settings below changes this for a move** — a move to another drive always ends with the
-  destination folder's permissions.
+  drive that has a shared folder, it becomes readable with the shared side's permissions. **Only
+  `move_acl = "preserve"` below changes this for a move.**
 
 Either direction can be a problem, so you can override it with settings.
 
@@ -594,6 +593,11 @@ Either direction can be a problem, so you can override it with settings.
   state as pressing "enable inheritance" in the properties after moving). Moves to another drive end
   that way anyway, so this changes nothing there. "Keep" (the default) keeps the permissions only
   within the same drive.
+- `move_acl = "preserve"`: Keeps the access permissions of the move source (the individually set
+  permissions and the "disable inheritance" setting) even when you move to a different drive. A move
+  within the same drive keeps them in Windows anyway. It does not apply to NAS / SMB shares or to
+  drives that cannot hold permissions. If the permissions cannot be carried over for some item, the
+  move itself still completes and the item is listed in the report.
 
 You can also choose it from *File operations > Permissions* in the Settings dialog. It applies **only
 on local drives** (within one drive or between two), and is ignored in the cloud and in network

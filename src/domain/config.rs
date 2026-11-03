@@ -3655,7 +3655,8 @@ pub struct FileOperationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_acl: Option<String>,
     /// The access rights of the move destination. `"keep"` (the default and the current
-    /// behavior) / `"reinherit"`.
+    /// behavior) / `"reinherit"` / `"preserve"` (also keeps the source's permissions on a move to
+    /// another volume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_acl: Option<String>,
     /// Whether to set the **modified time** of folders created by copy / move to that of the
