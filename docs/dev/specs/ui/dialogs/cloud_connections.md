@@ -117,8 +117,10 @@ copy's paths; the form calls it on OK and closes only when it passes. In order:
 
 The path stored is `VirtualPath::to_canonical_url()` of what was typed (for example
 `gdrive://{id}:{name}/…`, with the name percent-encoded), not necessarily the typed text. The
-exception is an *Edit* whose URL still points at the row's own location: it keeps the stored path
-unchanged, so that confirming it does not rewrite the path into another spelling.
+exception is an *Edit* whose URL differs from the row's stored path only in spelling (the same
+canonical URL, such as `box://0:Box` for a stored `box://0`): it keeps the stored path unchanged, so
+that confirming it does not rewrite the path. Renaming a segment of a `gdrive://{id}:{name}` path is
+not a respelling, because the canonical URL keeps the names, so the new name is stored.
 
 An *Edit* that changes neither the path nor the label is not recorded at all (§4.4).
 

@@ -105,9 +105,11 @@ impl UrlRejection {
 ///
 /// Locations are compared as `VirtualPath`s, not as strings: a stored path is not always in the
 /// canonical form (`box://0` is stored as typed, while its canonical URL is `box://0:Box`), so a
-/// string comparison let the same place be added twice. For the same reason an Edit that still
-/// points at the row's own location returns the stored path unchanged, so that confirming it does
-/// not rewrite the path into another spelling (#2948).
+/// string comparison let the same place be added twice. The row being edited may keep its own
+/// location, and when the input differs from its stored path only in spelling (the same canonical
+/// URL) the stored path is returned unchanged, so that confirming it does not rewrite the path
+/// (#2948). Equality ignores the display names of an ID-based path, but the canonical URL keeps
+/// them, so an Edit that renames a segment of a `gdrive://{id}:{name}` path is still stored.
 ///
 /// The Path / URL column shows the stored path as it is, so whatever the list shows is accepted
 /// back here — it used to show a Google Drive row as a web URL, which this rejected (#2948).
@@ -120,15 +122,20 @@ fn check_connection_url(
     if !vpath.is_cloud() {
         return Err(UrlRejection::NotCloud);
     }
+    let canonical = vpath.to_canonical_url();
     if let Some(from) = editing_from
-        && VirtualPath::from_string(from) == vpath
+        && VirtualPath::from_string(from).to_canonical_url() == canonical
     {
         return Ok(from.to_string());
     }
-    if taken.iter().any(|t| VirtualPath::from_string(t) == vpath) {
+    if taken
+        .iter()
+        .filter(|t| Some(t.as_str()) != editing_from)
+        .any(|t| VirtualPath::from_string(t) == vpath)
+    {
         return Err(UrlRejection::Duplicate);
     }
-    Ok(vpath.to_canonical_url())
+    Ok(canonical)
 }
 
 /// If a label is set, it takes priority. For Google Drive, the name is extracted from the id:name
@@ -776,6 +783,19 @@ mod tests {
                 "{url}"
             );
         }
+        // Renaming a segment of its own path is an edit, not a respelling: the new name is
+        // stored, although the location (the ID chain) is the same.
+        let old = "gdrive://root:Google%20Drive/1AbC:Old";
+        let renamed = "gdrive://root:Google%20Drive/1AbC:New";
+        let taken = vec!["box://0".to_string(), old.to_string()];
+        assert_eq!(
+            check_connection_url(&taken, renamed, Some(old)),
+            Ok(VirtualPath::from_string(renamed).to_canonical_url())
+        );
+        assert_eq!(
+            check_connection_url(&taken, old, Some(old)),
+            Ok(old.to_string())
+        );
         assert_eq!(
             check_connection_url(&taken, "pcloud://d0", None),
             Ok(VirtualPath::from_string("pcloud://d0").to_canonical_url())
