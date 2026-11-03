@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- 常時非表示パターンの一時解除: 目＋一時停止 -->
+  <!-- Temporarily lift the always-hidden patterns: eye + pause -->
   <path d="M1 7c2-3.5 9-3.5 11 0-2 3.5-9 3.5-11 0z"/>
   <path d="M11.5 10.5v4 M13.5 10.5v4"/>
   <circle cx="6.5" cy="7" r="1.5"/>

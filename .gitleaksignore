@@ -1,19 +1,21 @@
-# gitleaks の誤検出（#1511）。
+# False positives of gitleaks (#1511).
 #
-# 指紋は `<commit>:<path>:<rule>:<line>` で、履歴を遡る走査（`--log-opts=--all`）でも
-# 同じ値になる。**除外は捨てる操作**なので、1 件ずつ理由を書く。回し方は
-# docs/dev/development/publishing.md を参照。
+# A fingerprint is `<commit>:<path>:<rule>:<line>`, and it has the same value in a scan that
+# walks back through history (`--log-opts=--all`). **An exclusion is an operation that throws
+# something away**, so write the reason one entry at a time. For how to run it, see
+# docs/dev/development/publishing.md.
 
-# テスト用 SFTP サーバー（src/infrastructure/sftp_filesystem/server_test.rs）の使い捨て
-# ed25519 鍵。プロセス内で立てるサーバーの host 鍵・エージェント登録用のクライアント鍵・
-# 拒否経路の検証用の別鍵の 3 本で、いずれも何にもアクセスできない。実行時生成にしないのは
-# rand のバージョン差を避けるため。
+# Throwaway ed25519 keys of the test SFTP server
+# (src/infrastructure/sftp_filesystem/server_test.rs). There are three: the host key of the
+# server started in the process, the client key for agent registration, and another key for
+# checking the rejection route; none of them can access anything. They are not generated at
+# run time in order to avoid differences between versions of rand.
 ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/server_test.rs:private-key:847
 ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/server_test.rs:private-key:858
 94b4d6894e1d65f365ede463bc3d229864d8d095:src/infrastructure/sftp_filesystem/server_test.rs:private-key:33
 
-# `name_key: "cmd-m365-logout"` — i18n のメッセージキー。generic-api-key の規則が
-# 「`key` を含む名前 + ハイフン区切りの値」に反応しただけ。command_catalog.rs のほうは
-# #1530 でカタログごと廃止済み。
+# `name_key: "cmd-m365-logout"` — an i18n message key. The generic-api-key rule merely reacted
+# to "a name containing `key` + a hyphen-separated value". The command_catalog.rs entry is gone
+# along with the whole catalog since #1530.
 1cb9dd242c6c5bda4000ea7f8ea833d5cb5b9f47:src/presentation/command_registry.rs:generic-api-key:386
 cc8c36e336329ac4dc3cbae7cd06afe88960a446:src/presentation/components/command_catalog.rs:generic-api-key:131

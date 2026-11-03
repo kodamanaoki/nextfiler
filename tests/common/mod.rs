@@ -1,28 +1,32 @@
-//! Rust ソースを走査する検査で共有する字句解析とファイル列挙。
+//! Lexical analysis and file enumeration shared by the checks that scan Rust sources.
 //!
-//! # なぜ共有するか
+//! # Why it is shared
 //!
-//! 「開発者が書いた日本語が、カタログを通らずに利用者へ届く」経路を押さえる検査が 2 本ある。
+//! Two checks guard the route by which "Japanese written by a developer reaches the user without
+//! passing through the catalog".
 //!
-//! - [`tests/error_message_i18n_test.rs`] — `AppError` / `ErrorDetail` の payload（#1652）
-//! - [`tests/browser_page_i18n_test.rs`] — ブラウザーへ返す HTTP レスポンス／HTML（#1658）
+//! - [`tests/error_message_i18n_test.rs`] — the payload of `AppError` / `ErrorDetail` (#1652)
+//! - [`tests/browser_page_i18n_test.rs`] — the HTTP responses / HTML returned to the browser
+//!   (#1658)
 //!
-//! どちらも「コメントと文字列リテラルを見分けたうえで、リテラルの中身を読む」ところから始まる。
-//! ここを複製すると、片方だけ直したときにもう片方が黙って緩む（門番を 2 か所に割ると片方を
-//! 外しても緑になる、#1625 と同じ形）。走査器そのものの固定テストは、それを使う側のファイルに
-//! 置いてある。
+//! Both start from "tell comments and string literals apart, then read the contents of the
+//! literals". If this were duplicated, fixing only one copy would silently loosen the other (split
+//! a gatekeeper into 2 places and removing one still leaves the checks green — the same shape as
+//! #1625). The tests that pin the scanner itself sit in the files that use it.
 //!
-//! コメントの言語の検査（`tests/english_comments_test.rs`, #2596）も同じ走査器でコメントだけを
-//! 取り出す——文字列リテラル中の `"//"` をコメントの始まりと誤認しないため。
+//! The comment-language check (`tests/english_comments_test.rs`, #2596) also uses the same scanner
+//! to extract only the comments — so that a `"//"` inside a string literal is not mistaken for the
+//! start of a comment.
 //!
 //! [`tests/error_message_i18n_test.rs`]: ../error_message_i18n_test.rs
 //! [`tests/browser_page_i18n_test.rs`]: ../browser_page_i18n_test.rs
 
-// 片方の結合テストからしか使わない項目がある。テストバイナリごとに別々にコンパイルされるので、
-// 使われない側で `dead_code` になる。
+// Some items are used by only one of the integration tests. Each test binary is compiled
+// separately, so the side that does not use them gets `dead_code`.
 #![allow(dead_code)]
 
-/// `src/presentation` の関数を拾い、呼び出しを遡って閉包を作る走査器（#1725 / #1896）。
+/// A scanner that collects the functions of `src/presentation` and traces calls backward to build
+/// a closure (#1725 / #1896).
 pub mod fn_scan;
 
 use std::fs;
@@ -33,10 +37,12 @@ pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// 走査に入れないディレクトリ。ビルド成果物と、リポジトリに含まれない入れ子の作業領域だけ。
+/// Directories excluded from the scan: only build artifacts and nested work areas that are not
+/// part of the repository.
 const SKIPPED_DIRS: &[&str] = &["target", ".git", ".claude", "node_modules"];
 
-/// 走査対象。Rust ソースは実装（`src/`）と結合テスト（`tests/`）にしか無い。
+/// Scan targets. Rust sources exist only in the implementation (`src/`) and the integration tests
+/// (`tests/`).
 const SCANNED_ROOTS: &[&str] = &["src", "tests"];
 
 pub fn rust_files() -> Vec<PathBuf> {
@@ -49,37 +55,40 @@ pub fn rust_files() -> Vec<PathBuf> {
     out.sort();
     assert!(
         !out.is_empty(),
-        "Rust ソースが 1 つも見つからない。走査の起点かスキップ規則が壊れている"
+        "no Rust source was found. The scan origin or the skip rule is broken"
     );
     out
 }
 
-/// リポジトリ内のファイルを種類で絞らずに全部集める。
+/// Collects every file in the repository without filtering by kind.
 ///
-/// 製品名の綴り（`tests/product_name_test.rs`, #1662）は Rust にも Markdown にも設定サンプルにも
-/// PowerShell にも書かれるので、**拡張子の許可リストを持たない**。テキストかどうかは中身で見る
-/// ——拡張子で絞ると、新しい種類のファイルが黙って走査の外へ落ちる。
+/// The spelling of the product name (`tests/product_name_test.rs`, #1662) is written in Rust,
+/// Markdown, the settings sample and PowerShell alike, so there is **no extension allowlist**.
+/// Whether a file is text is decided by its contents — filtering by extension would let a new kind
+/// of file silently fall outside the scan.
 pub fn all_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     collect(&repo_root(), &mut out, &|_| true);
     out.sort();
     assert!(
         !out.is_empty(),
-        "ファイルが 1 つも見つからない。走査の起点かスキップ規則が壊れている"
+        "no file was found. The scan origin or the skip rule is broken"
     );
     out
 }
 
-/// **リポジトリーに載る**ファイルだけを集める（`.gitignore` を効かせる）。
+/// Collects only the files that **go into the repository** (honoring `.gitignore`).
 ///
-/// [`all_files`] との違いは、そこに無いファイルを見ないこと。公開の不変条件を測る検査
-/// （`tests/publishing_test.rs`, #1511）にとっては、これが正しい母集合になる——利用者
-/// ごとの `config.toml` や `.agent/` のようなローカル実データは**個人の値が入っているのが
-/// 正当**なので、ディスクを素直に舐めると検査が「正しい状態」で赤になる。
+/// The difference from [`all_files`] is that it does not look at files that are not there. For the
+/// checks that measure the invariants of publishing (`tests/publishing_test.rs`, #1511) this is
+/// the correct population — local real data such as each user's `config.toml` or `.agent/`
+/// **legitimately holds personal values**, so walking the disk naively would turn the check red on
+/// a "correct state".
 ///
-/// `--cached --others --exclude-standard` は「追跡済み ＋ 未追跡だが無視されていない」を
-/// 返す。追跡済みだけに絞ると、`git add` 前の新しいファイルが走査の外へ落ちる——公開前に
-/// 見たいのは**コミットされうるもの全部**なので、そこは落とさない。
+/// `--cached --others --exclude-standard` returns "tracked + untracked but not ignored". Narrowing
+/// to tracked files only would let a new file before `git add` fall outside the scan — what we
+/// want to see before publishing is **everything that could be committed**, so that is not
+/// dropped.
 pub fn tracked_files() -> Vec<PathBuf> {
     let root = repo_root();
     let out = Command::new("git")
@@ -93,14 +102,14 @@ pub fn tracked_files() -> Vec<PathBuf> {
             "--exclude-standard",
         ])
         .output()
-        .expect("git ls-files を実行できない");
+        .expect("cannot run git ls-files");
     assert!(
         out.status.success(),
-        "git ls-files が失敗した: {}",
+        "git ls-files failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // `-z` は NUL 区切りで、パスの引用（`core.quotepath`）も無効になる。
-    let listing = String::from_utf8(out.stdout).expect("git ls-files の出力が UTF-8 でない");
+    // `-z` separates with NUL and also disables path quoting (`core.quotepath`).
+    let listing = String::from_utf8(out.stdout).expect("the output of git ls-files is not UTF-8");
     let mut files: Vec<PathBuf> = listing
         .split('\0')
         .filter(|line| !line.is_empty())
@@ -109,15 +118,16 @@ pub fn tracked_files() -> Vec<PathBuf> {
     files.sort();
     assert!(
         !files.is_empty(),
-        "リポジトリーに載るファイルが 1 つも見つからない。git ls-files の呼び方が壊れている"
+        "no file that goes into the repository was found. The way git ls-files is called is broken"
     );
     files
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, keep: &dyn Fn(&Path) -> bool) {
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリエントリを読めない").path();
+        let path = entry.expect("cannot read the directory entry").path();
         if path.is_dir() {
             let name = path
                 .file_name()
@@ -144,18 +154,20 @@ pub fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1
 }
 
-/// テキストとして読めないファイルが置かれてよい場所（ディレクトリは末尾 `/`、単体は
-/// リポジトリ相対パス）。全ファイル走査の検査（`tests/product_name_test.rs` /
-/// `tests/publishing_test.rs` / `tests/control_char_test.rs`）が共有する。
+/// Places where files that cannot be read as text may be put (a directory ends with `/`, a single
+/// file is a repository-relative path). Shared by the checks that scan every file
+/// (`tests/product_name_test.rs` / `tests/publishing_test.rs` / `tests/control_char_test.rs`).
 ///
-/// - `tests/fixtures/` — 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` など）。
-/// - `assets/icons/nextfiler.ico` — アプリアイコン（#2193）。`gen_app_icon` が SVG から作る
-///   生成物で、綴りや識別子を持ちうる原本は `nextfiler.svg` のほう（そちらは走査に入る）。
+/// - `tests/fixtures/` — data for verifying archive extraction (`.zip` / `.7z` / `.iso`, etc.).
+/// - `assets/icons/nextfiler.ico` — the app icon (#2193). A product that `gen_app_icon` makes from
+///   the SVG; the original that can carry a spelling or an identifier is `nextfiler.svg` (that
+///   one is included in the scan).
 ///
-/// ここ以外に現れたら、それが本当に走査しなくてよいものか人が決める必要がある。
+/// If something appears anywhere else, a person has to decide whether it really need not be
+/// scanned.
 pub const BINARY_PLACES: &[&str] = &["tests/fixtures/", "assets/icons/nextfiler.ico"];
 
-/// `rel`（[`rel`] の形）が [`BINARY_PLACES`] のどれかに当たるか。
+/// Whether `rel` (in the form of [`rel`]) matches any of [`BINARY_PLACES`].
 pub fn is_allowed_binary(rel: &str) -> bool {
     BINARY_PLACES.iter().any(|place| {
         if place.ends_with('/') {
@@ -167,39 +179,43 @@ pub fn is_allowed_binary(rel: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 字句解析
+// Lexical analysis
 // ---------------------------------------------------------------------------
 
-/// 1 つの文字列リテラル。`start` は**中身**の先頭バイト位置（引用符の次）。
+/// One string literal. `start` is the byte position of the start of the **contents** (just after
+/// the quote).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Literal {
     pub start: usize,
     pub value: String,
 }
 
-/// ソースを、括弧の対応を数えられる形へ均した結果。
+/// The result of flattening a source into a form in which bracket pairing can be counted.
 #[derive(Debug)]
 pub struct Lexed {
-    /// 元ソースと**同じバイト長**。文字列リテラル・文字リテラル・コメントを空白で潰してある。
-    /// 潰す範囲は文字境界で取るので UTF-8 のまま保たれる。
+    /// The **same byte length** as the original source. String literals, character literals and
+    /// comments are blanked out with spaces. The blanked range is taken on character boundaries,
+    /// so the text stays valid UTF-8.
     pub masked: String,
-    /// 潰した文字列リテラルの中身。
+    /// The contents of the string literals that were blanked out.
     pub literals: Vec<Literal>,
-    /// 潰したコメント（`//` / `/* */` を含む全文）。
+    /// The comments that were blanked out (the whole text including `//` / `/* */`).
     pub comments: Vec<Comment>,
 }
 
-/// 1 つのコメント。`start` は先頭の `/` のバイト位置。`text` は区切り記号ごとの全文。
+/// One comment. `start` is the byte position of the leading `/`. `text` is the whole text
+/// including the delimiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
     pub start: usize,
     pub text: String,
 }
 
-/// `r"..."` / `r#"..."#` / `br#"..."#` の開始なら `(先頭の `#` の個数, 中身の開始 index)`。
-/// index は `chars` 上の位置。
+/// If this is the start of `r"..."` / `r#"..."#` / `br#"..."#`, returns `(the number of leading
+/// `#`, the index where the contents start)`. The index is a position in `chars`.
 fn raw_string_start(chars: &[(usize, char)], i: usize) -> Option<(usize, usize)> {
-    // 直前が識別子の一部なら `r` は接頭辞ではない（`for` の `r` など）。
+    // If the previous character is part of an identifier, `r` is not a prefix (e.g. the `r` of
+    // `for`).
     if i > 0 {
         let prev = chars[i - 1].1;
         if prev.is_alphanumeric() || prev == '_' {
@@ -224,11 +240,11 @@ fn raw_string_start(chars: &[(usize, char)], i: usize) -> Option<(usize, usize)>
     Some((j - hash_start, j + 1))
 }
 
-/// 文字列リテラル・文字リテラル・コメントを空白へ潰す。
+/// Blanks out string literals, character literals and comments with spaces.
 ///
-/// 潰す理由は 2 つ。括弧の対応を数えるときに `"("` や `'('` を数え込まないためと、
-/// コメント中の記述を実コードと誤認しないため（doc コメントに例として書いた HTML や
-/// `AppError::` が違反として挙がってしまう）。
+/// There are two reasons for blanking them. One is not to count `"("` or `'('` when counting
+/// bracket pairs; the other is not to mistake what is written in a comment for real code (HTML or
+/// `AppError::` written as an example in a doc comment would be reported as a violation).
 pub fn lex(src: &str) -> Lexed {
     let chars: Vec<(usize, char)> = src.char_indices().collect();
     let n = chars.len();
@@ -236,7 +252,8 @@ pub fn lex(src: &str) -> Lexed {
     let mut literals = Vec::new();
     let mut comments = Vec::new();
 
-    // chars 上の [from, to) を元ソースのバイト範囲へ直して空白で埋める。
+    // Converts [from, to) on chars into a byte range of the original source and fills it with
+    // spaces.
     let byte_at =
         |idx: usize| -> usize { chars.get(idx).map(|(b, _)| *b).unwrap_or_else(|| src.len()) };
 
@@ -244,7 +261,7 @@ pub fn lex(src: &str) -> Lexed {
     while i < n {
         let c = chars[i].1;
 
-        // 行コメント
+        // Line comment
         if c == '/' && chars.get(i + 1).map(|(_, c)| *c) == Some('/') {
             let start = i;
             while i < n && chars[i].1 != '\n' {
@@ -258,7 +275,7 @@ pub fn lex(src: &str) -> Lexed {
             continue;
         }
 
-        // ブロックコメント（Rust は入れ子にできる）
+        // Block comment (Rust allows nesting)
         if c == '/' && chars.get(i + 1).map(|(_, c)| *c) == Some('*') {
             let start = i;
             let mut depth = 0usize;
@@ -286,7 +303,7 @@ pub fn lex(src: &str) -> Lexed {
             continue;
         }
 
-        // raw 文字列
+        // Raw string
         if let Some((hashes, body)) = raw_string_start(&chars, i) {
             let mut j = body;
             let end = loop {
@@ -310,7 +327,8 @@ pub fn lex(src: &str) -> Lexed {
             continue;
         }
 
-        // 通常の文字列リテラル（`b"..."` の `b` は直前のコード片に残るが無害）
+        // An ordinary string literal (the `b` of `b"..."` stays in the preceding code fragment but
+        // is harmless)
         if c == '"' {
             let body = i + 1;
             let mut j = body;
@@ -341,8 +359,9 @@ pub fn lex(src: &str) -> Lexed {
             continue;
         }
 
-        // 文字リテラル。ライフタイム（`'a`）とは形で見分ける——見分けないと `'a str|` から
-        // 次の `'` までを丸ごと食い、その途中の `"` を見失う。
+        // Character literal. Tell it apart from a lifetime (`'a`) by its shape — otherwise it
+        // would swallow everything from `'a str|` to the next `'` and lose sight of the `"` in
+        // between.
         if c == '\'' {
             if chars.get(i + 1).map(|(_, c)| *c) == Some('\\') {
                 let mut j = i + 2;
@@ -360,7 +379,7 @@ pub fn lex(src: &str) -> Lexed {
                 i = after;
                 continue;
             }
-            // ライフタイム。1 文字だけ進める。
+            // A lifetime. Advance by one character only.
             i += 1;
             continue;
         }
@@ -369,7 +388,8 @@ pub fn lex(src: &str) -> Lexed {
     }
 
     Lexed {
-        masked: String::from_utf8(bytes).expect("空白で潰す範囲は文字境界なので UTF-8 のまま"),
+        masked: String::from_utf8(bytes)
+            .expect("the blanked range is on character boundaries, so it stays UTF-8"),
         literals,
         comments,
     }

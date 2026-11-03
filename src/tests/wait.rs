@@ -1,39 +1,48 @@
-//! 非同期の結果が届くのを待つテストのための、共通の上限と待ちヘルパー（#1689）。
+//! A common limit and wait helper for tests that wait for an asynchronous result to arrive
+//! (#1689).
 //!
-//! **これは速さの検査ではない。** ワーカースレッドの完了通知・記録・チャネル送信を待つのは
-//! 同期の手段であって、「何秒以内に届くこと」は誰も要求していない。それでも締切を置くのは、
-//! 実装が壊れたとき（通知を発行しない・スレッドを起こさない）に**永久に待たない**ためだけ。
+//! **This is not a speed check.** Waiting for the completion notification, the record, or the
+//! channel send of a worker thread is a means of synchronization, and nobody requires that it
+//! "arrives within so many seconds". The deadline is still set only so that, when the
+//! implementation is broken (it does not issue the notification, it does not wake the thread),
+//! the test **does not wait forever**.
 //!
-//! だから上限は**長く取る**。短い締切は、壊れたときだけでなく**測っている機械が混んでいる
-//! だけ**のときも同じ形で落ち、しかも「落ちる顔ぶれが実行ごとに変わる」ので原因の切り分けに
-//! 一番手間の掛かる赤になる（#1076 / #1143 と同じ性質）。
+//! That is why the limit is **taken long**. A short deadline fails in the same form not only when
+//! something is broken but also when **the measuring machine is merely busy**, and because "the
+//! cast of failing tests changes from run to run", it becomes the red that costs the most effort
+//! to isolate the cause of (the same nature as #1076 / #1143).
 //!
-//! 実測（20 コア機・lib 5064 件・`--test-threads 20`・完了通知が届くまでの時間を全件記録）:
+//! Measurements (a 20-core machine, 5064 lib tests, `--test-threads 20`, the time until the
+//! completion notification arrives recorded for every test):
 //!
-//! | 負荷 | 完了通知が届くまで |
+//! | Load | Until the completion notification arrives |
 //! | --- | --- |
-//! | 無負荷 | 最大 92ms |
-//! | CPU を 24 本の spin で飽和 | 最大 2,331ms |
-//! | 同 40 本 | **5s 超過（実際にテストが落ちた）** |
+//! | No load | 92ms at most |
+//! | CPU saturated with 24 spins | 2,331ms at most |
+//! | Same with 40 | **over 5s (a test actually failed)** |
 //!
-//! **「来ないこと」を見る負の確認はここを使わない。** あちらは待ち時間そのものが検査の中身
-//! （短い時間で来ないことを言う）なので、上限を延ばすと検査ではなくただの遅延になる。
+//! **A negative check that looks at "it does not arrive" does not use this.** There the waiting
+//! time itself is the content of the check (it says that nothing arrives in a short time), so
+//! extending the limit would make it not a check but a mere delay.
 
 use std::time::Duration;
 
-/// 非同期の結果（完了通知・ワーカースレッドの記録・チャネル受信）を待つ上限。
+/// The limit for waiting for an asynchronous result (a completion notification, a record of a
+/// worker thread, a channel receive).
 ///
-/// 壊れたときに落ちれば十分なので、**負荷で揺れる幅より 2 桁大きく**取ってある。
+/// Failing when something is broken is enough, so it is taken **2 orders of magnitude larger than
+/// the range that load makes it swing**.
 pub const ASYNC_RESULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// `cond` が真になるまでポーリングする。[`ASYNC_RESULT_TIMEOUT`] を過ぎたら、何を待っていたかと
-/// 実経過を添えて panic する。
+/// Polls until `cond` becomes true. If [`ASYNC_RESULT_TIMEOUT`] passes, it panics with what was
+/// being waited for and the actual elapsed time.
 ///
-/// 実経過を載せるのは、次に落ちたときに「実装が発行していない」のか「機械が混んでいただけ」
-/// なのかを出力だけで切り分けられるようにするため（上限ぎりぎりなら後者を疑う）。
+/// The actual elapsed time is included so that, the next time it fails, the output alone can tell
+/// whether "the implementation is not issuing it" or "the machine was merely busy" (suspect the
+/// latter if it is right at the limit).
 ///
-/// 締切は `Instant::now() + TIMEOUT` ではなく**経過時間**で測る。加算はオーバーフローで panic
-/// しうる（#1155）。
+/// The deadline is measured by **elapsed time**, not by `Instant::now() + TIMEOUT`. The addition
+/// can panic on overflow (#1155).
 pub fn until(cond: impl Fn() -> bool, waiting_for: &str) {
     const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
@@ -45,7 +54,7 @@ pub fn until(cond: impl Fn() -> bool, waiting_for: &str) {
         let elapsed = started.elapsed();
         assert!(
             elapsed < ASYNC_RESULT_TIMEOUT,
-            "{waiting_for} が {ASYNC_RESULT_TIMEOUT:?} 以内に届かなかった（経過 {elapsed:?}）"
+            "{waiting_for} did not arrive within {ASYNC_RESULT_TIMEOUT:?} (elapsed {elapsed:?})"
         );
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -57,12 +66,14 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// 既に成立していれば、条件を **1 回引いただけで**抜ける（ポーリング間隔ぶんも待たない）。
+    /// If it already holds, it exits after **evaluating the condition only once** (it does not wait
+    /// even for the polling interval).
     ///
-    /// **経過時間では測らない。** 「50ms 以内に返ること」と書くと、この検査自身が
-    /// **負荷で落ちる遅延の assert** になる——`until` が初回で返す正しい実装のままでも、
-    /// テストスレッドが 50ms 追い出されれば赤くなる（PR #1693 のレビュー指摘）。
-    /// 引いた回数なら、スケジューラに何をされても答えは変わらない。
+    /// **It is not measured by elapsed time.** If it were written as "returns within 50ms", this
+    /// check itself would become **a delay assert that fails under load** — even with the correct
+    /// implementation where `until` returns on the first try, it would turn red if the test thread
+    /// were pushed out for 50ms (a review comment on PR #1693). With the number of evaluations, the
+    /// answer does not change whatever the scheduler does.
     #[test]
     fn a_condition_that_already_holds_is_checked_once() {
         let calls = std::cell::Cell::new(0usize);
@@ -71,16 +82,16 @@ mod tests {
                 calls.set(calls.get() + 1);
                 true
             },
-            "既に成立している条件",
+            "a condition that already holds",
         );
         assert_eq!(
             calls.get(),
             1,
-            "成立していれば 1 回引いて抜けるべき（sleep を挟まない）"
+            "if it holds, it should evaluate once and exit (no sleep in between)"
         );
     }
 
-    /// 後から成立した条件を拾う（＝ポーリングが効いている）。
+    /// Picks up a condition that holds later (= the polling is effective).
     #[test]
     fn a_condition_that_becomes_true_later_is_picked_up() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -89,6 +100,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             setter.store(true, Ordering::SeqCst);
         });
-        until(|| flag.load(Ordering::SeqCst), "別スレッドが立てる印");
+        until(|| flag.load(Ordering::SeqCst), "mark set by another thread");
     }
 }

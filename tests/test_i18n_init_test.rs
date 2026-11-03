@@ -1,46 +1,52 @@
-//! テストの i18n 初期化は `crate::tests::i18n::init_i18n` の 1 か所に寄せる（#2404）。
+//! The i18n initialization of tests is gathered in one place, `crate::tests::i18n::init_i18n`
+//! (#2404).
 //!
-//! # なぜ機械で押さえるか
+//! # Why it is checked by machine
 //!
-//! 未初期化の `fl!` はメッセージキーをそのまま返すので、文言の中身を見るテストは先頭で
-//! i18n ローダーを初期化しておく必要がある。これを各テストが `i18n::init(...)` を直接呼んで
-//! 済ませると、言語の引数（`Some("ja")` などでロケールを切り替えると、`LOADER` はプロセス
-//! 全体で 1 つなので並行に走る他のテストへ波及する）や初期化の事後条件がばらつく。
-//! 1 か所（`init_i18n`）に寄せてあるので、複製が増えないことを検査にする。
+//! An uninitialized `fl!` returns the message key as it is, so a test that looks at the content of
+//! a message has to initialize the i18n loader first. If each test does that by calling
+//! `i18n::init(...)` directly, the language argument (switching the locale with `Some("ja")` and
+//! the like spills over to other tests running in parallel, because `LOADER` is one per process)
+//! and the postconditions of the initialization vary. Since it is gathered in one place
+//! (`init_i18n`), this test checks that no copies appear.
 //!
-//! # 縛りの形
+//! # Shape of the restriction
 //!
-//! `src/` と `tests/` の Rust ファイルで、コメントと文字列リテラルを潰したソースに直接
-//! 呼び出しの形が現れてよいのは許可リスト（製品の起動 `src/main.rs` と集約先
-//! `src/tests/i18n.rs`）だけ。各テストモジュールが持っていた局所の `Once` ガードは、どんな
-//! 名前で書いても中で直接呼ぶしかないので、この 1 本で捕まる。
+//! In the Rust files of `src/` and `tests/`, the shape of the direct call may appear in the source
+//! with comments and string literals masked out only in the allowlist (the product's startup
+//! `src/main.rs` and the consolidation target `src/tests/i18n.rs`). A local `Once` guard that a
+//! test module used to have must call it directly inside no matter what name it is written under,
+//! so this one test catches it.
 //!
-//! 結合テストは別バイナリで別のローダーを持つが、`nextfiler::tests` は cfg なしで公開されて
-//! いるので、同じ `nextfiler::tests::i18n::init_i18n()` を呼べる。`tests/window_state_test.rs`
-//! は `Once` と言語指定つきの初期化を 2 か所に複製していたので、そこへ寄せた（#2656）。
-//! そのとき `ja` 固定をやめて OS ロケールに揃えた（日本語の文字列そのものを比べるテストは無く、
-//! 期待値はどれも `fl!` で作っている）。
+//! Integration tests are separate binaries with a separate loader, but `nextfiler::tests` is public
+//! without a cfg, so they can call the same `nextfiler::tests::i18n::init_i18n()`.
+//! `tests/window_state_test.rs` had duplicated a `Once` and an initialization with a language
+//! argument in 2 places, so it was moved there (#2656). At that time the fixed `ja` was dropped in
+//! favor of the OS locale (no test compares the Japanese strings themselves, and every expected
+//! value is built with `fl!`).
 //!
-//! # 対象にしないもの
+//! # What is out of scope
 //!
-//! - `change_language`。製品のランタイム言語切り替えで、テストの初期化ではない。
-//! - コメントと文字列リテラル（字句解析で潰す。`tests/common/mod.rs`）。
+//! - `change_language`. It is the product's runtime language switch, not a test initialization.
+//! - Comments and string literals (masked by lexing; `tests/common/mod.rs`).
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
 
-/// 直接呼び出しの目印。ソースに連続して書かないよう実行時に組み立てる。
+/// The mark of a direct call. Built at run time so that it is not written contiguously in the
+/// source.
 fn banned_call() -> String {
     format!("{}{}", "i18n::in", "it(")
 }
 
-/// 許可リスト。腐っていないことは [`the_allow_list_is_alive`] が見る。
+/// The allowlist. That it has not rotted is checked by [`the_allow_list_is_alive`].
 const ALLOWED: [&str; 2] = ["src/main.rs", "src/tests/i18n.rs"];
 
-/// `needle` が（コメントと文字列を除いた）ソースに現れる行番号。
+/// The line numbers where `needle` appears in the source (excluding comments and strings).
 ///
-/// 行は**元のソース**で数える。`lex` は複数行のコメント・文字列を改行ごと空白で潰すので、
-/// マスク後で数えるとその後ろの行番号が詰まる（バイト位置は保たれる）。
+/// Lines are counted in the **original source**. `lex` blanks multi-line comments and strings out
+/// including their newlines, so counting after masking would shift the line numbers behind them
+/// (byte positions are kept).
 fn violations(src: &str, needle: &str) -> Vec<usize> {
     let masked = lex(src).masked;
     masked
@@ -56,7 +62,7 @@ fn scanned_files() -> Vec<(String, String)> {
         .filter(|(r, _)| r.starts_with("src/") || r.starts_with("tests/"))
         .map(|(r, p)| {
             let text = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("{} を読めない: {e}", p.display()));
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()));
             (r, text)
         })
         .collect()
@@ -76,8 +82,8 @@ fn no_test_calls_i18n_init_directly() {
     }
     assert!(
         offenders.is_empty(),
-        "i18n の初期化を直接呼んでいる（#2404）:\n{}\n\
-         テストでは `crate::tests::i18n::init_i18n()`（結合テストは `nextfiler::tests::i18n::init_i18n()`）を使う。",
+        "i18n initialization is called directly (#2404):\n{}\n\
+         In tests use `crate::tests::i18n::init_i18n()` (integration tests use `nextfiler::tests::i18n::init_i18n()`).",
         offenders.join("\n")
     );
 }
@@ -90,10 +96,10 @@ fn the_allow_list_is_alive() {
         let (_, text) = files
             .iter()
             .find(|(r, _)| r == allowed)
-            .unwrap_or_else(|| panic!("{allowed} が無い。移動したなら ALLOWED を更新すること"));
+            .unwrap_or_else(|| panic!("{allowed} is missing; if it moved, update ALLOWED"));
         assert!(
             !violations(text, &needle).is_empty(),
-            "{allowed} に直接呼び出しが無い。許可リストから外すこと"
+            "{allowed} has no direct call; remove it from the allowlist"
         );
     }
 }

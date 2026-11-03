@@ -15,19 +15,24 @@ pub type CompletionLog = (usize, Result<(), String>);
 pub struct CapturingFileOperationNotifier {
     pub progress: Arc<Mutex<Vec<ProgressInfo>>>,
     pub completions: Arc<Mutex<Vec<CompletionLog>>>,
-    /// 完了通知に載った `TransferUndoInfo`（実績）。ジョブが「実際に適用/転送できた分」を
-    /// 成否に関わらず正しく報告しているかを検証するために保持する（#939）。
+    /// The `TransferUndoInfo` (results) carried by the completion notification. Kept to verify
+    /// that a job reports "what it actually applied/transferred" correctly whether it succeeded
+    /// or not (#939).
     pub transfer_undos: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferUndoInfo>>>>,
-    /// 完了通知に載った `TransferReport`（運ばれなかった項目の一覧。#1904）。
-    /// **`transfer_undos` と別に持つ**——上書きした転送では Undo の記録が落ちるので、
-    /// あちらだけを見ていると「一覧も出ていない」と区別が付かない。
+    /// The `TransferReport` carried by the completion notification (the list of items that were
+    /// not carried; #1904).
+    /// **Kept separately from `transfer_undos`** — a transfer that overwrote drops its Undo
+    /// record, so looking only at that one cannot tell it apart from "no list was produced
+    /// either".
     pub transfer_reports: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferReport>>>>,
-    /// 完了通知に載った操作の対象（`FileJob::log_subjects`。永続操作ログ #1449）。
+    /// The subjects of the operation carried by the completion notification
+    /// (`FileJob::log_subjects`; persistent operation log #1449).
     pub subjects: Arc<Mutex<Vec<Option<crate::application::operation_log::OperationSubjects>>>>,
-    /// ジョブ本体の panic から変えられた完了（#2626）の文言。`run_job` が panic を `Err` の
-    /// 完了へ変えるので、ジョブ内の `assert!` や mock の「呼ばれてはいけない」`panic!` が
-    /// `is_err()` だけを見るテストで**期待どおりの失敗として緑になる**。それを防ぐため、
-    /// [`accept_job_panics`](Self::accept_job_panics) を立てていない限り `wait_*` が即座に落とす。
+    /// The text of a completion that was turned from a job body's panic (#2626). `run_job`
+    /// turns a panic into an `Err` completion, so an `assert!` inside a job or a mock's "must
+    /// not be called" `panic!` would **go green as an expected failure** in a test that only
+    /// looks at `is_err()`. To prevent that, `wait_*` fails immediately unless
+    /// [`accept_job_panics`](Self::accept_job_panics) is set.
     job_panics: Arc<Mutex<Vec<String>>>,
     accept_job_panics: bool,
 }
@@ -51,7 +56,8 @@ impl CapturingFileOperationNotifier {
         }
     }
 
-    /// ジョブの panic を期待するテスト用（#2626）。panic 由来の完了を待ちで落とさない。
+    /// For tests that expect a job to panic (#2626). Does not fail the wait on a
+    /// panic-originated completion.
     pub fn accept_job_panics() -> Self {
         Self {
             accept_job_panics: true,
@@ -59,23 +65,25 @@ impl CapturingFileOperationNotifier {
         }
     }
 
-    /// `JobManager` に投入した `op_type` のジョブが完了するまで待つ。
+    /// Waits until the job of `op_type` submitted to the `JobManager` completes.
     ///
-    /// `JobManager::run_job` はジョブ本体（＝`MockFileSystem` への呼び出し）を実行した**後**に
-    /// `notify_complete` するため、完了通知が届いた時点で `MockFileSystem::get_calls()` への
-    /// 記録は済んでいる。また registry からの削除も `notify_complete` より前なので、
-    /// 通知を観測した時点で `JobManager::job_status()` は確実に `None` を返す（#450）。
+    /// `JobManager::run_job` calls `notify_complete` **after** it has run the job body (i.e. the
+    /// calls into `MockFileSystem`), so by the time the completion notification arrives, the
+    /// records in `MockFileSystem::get_calls()` are already done. The removal from the registry
+    /// also comes before `notify_complete`, so once the notification has been observed,
+    /// `JobManager::job_status()` reliably returns `None` (#450).
     ///
-    /// 固定 sleep で待つと、他のビルドで混んだマシンでは待ち足りずにフレーキーになるため、
-    /// 条件が満たされるまでポーリングする（#1076 / #1143）。
+    /// Waiting with a fixed sleep would fall short and turn flaky on a machine busy with other
+    /// builds, so this polls until the condition is met (#1076 / #1143).
     ///
-    /// 完了通知はレーンを問わず全ジョブが同じ `FileOperationNotifier` に流すので、
-    /// 通知の件数ではなく `op_type` で目的のジョブを特定する（別種のジョブの完了で
-    /// 待ちを抜けると、固定 sleep と同じフレーキーに戻る）。
+    /// Every job flows its completion notification into the same `FileOperationNotifier`
+    /// whatever its lane, so the target job is identified by `op_type`, not by the number of
+    /// notifications (leaving the wait on the completion of a different kind of job would bring
+    /// back the same flakiness as a fixed sleep).
     ///
-    /// 待ちの目印は `completions` への push。`notify_complete` は**それ以外の記録
-    /// （`transfer_undos`）を先に済ませてから** `completions` へ push する契約なので、
-    /// この待ちを抜けた時点でどの記録も読める。
+    /// The mark of the wait is the push into `completions`. `notify_complete` is contracted to
+    /// push into `completions` **only after it has finished the other records
+    /// (`transfer_undos`)**, so once this wait is left, every record can be read.
     pub fn wait_for_completion(&self, op_type: usize) {
         self.wait_until(
             || {
@@ -85,31 +93,34 @@ impl CapturingFileOperationNotifier {
                     .iter()
                     .any(|(completed_op, _)| *completed_op == op_type)
             },
-            &format!("op_type={op_type} のジョブ完了通知"),
+            &format!("completion notification of the job with op_type={op_type}"),
         );
     }
 
-    /// 完了通知が `count` 件たまるまで待つ。
+    /// Waits until `count` completion notifications have accumulated.
     ///
-    /// 同一テストが複数ジョブを投入し、`completions` の**並び**まで検証する場合に使う
-    /// （`op_type` 単位で待つと、まだ届いていない後続ジョブを取りこぼす）。
+    /// Used when one test submits several jobs and also verifies the **order** of `completions`
+    /// (waiting per `op_type` would miss a later job that has not arrived yet).
     pub fn wait_for_completion_count(&self, count: usize) {
         self.wait_until(
             || self.completions.lock().unwrap().len() >= count,
-            &format!("{count} 件のジョブ完了通知"),
+            &format!("{count} job completion notifications"),
         );
     }
 
-    /// `cond` が真になるまでポーリングする。タイムアウト時は何を待っていたかを示して panic する。
+    /// Polls until `cond` becomes true. On timeout it panics, showing what it was waiting for.
     ///
-    /// 上限は [`crate::tests::wait`] の共通値。**ここで短く取ってはいけない**——この待ちは
-    /// 同期の手段であって、完了通知の速さの検査ではない（#1689）。
+    /// The upper limit is the shared value of [`crate::tests::wait`]. **Do not make it short
+    /// here** — this wait is a means of synchronization, not a check on how fast the completion
+    /// notification is (#1689).
     ///
-    /// 待っている間にジョブの panic が完了として届いたら、待ちを抜けずにその場で落とす（#2626）。
+    /// If a job's panic arrives as a completion while waiting, it fails on the spot instead of
+    /// leaving the wait (#2626).
     ///
-    /// **`cond()` を先に評価してから panic の記録を見る。** `notify_complete` は `job_panics` を
-    /// `completions` より先に書くので、この順なら `cond()` が観測した完了の panic は必ず見える。
-    /// 逆順だと、記録を見た直後に両方が書かれて `cond()` だけが真になり、すり抜ける。
+    /// **Evaluate `cond()` first, then look at the panic records.** `notify_complete` writes
+    /// `job_panics` before `completions`, so in this order the panic of a completion that
+    /// `cond()` observed is always visible. In the reverse order, both could be written right
+    /// after the records were looked at, so only `cond()` turns true and the panic slips through.
     fn wait_until(&self, cond: impl Fn() -> bool, waiting_for: &str) {
         crate::tests::wait::until(
             || {
@@ -118,7 +129,7 @@ impl CapturingFileOperationNotifier {
                     let panics = self.job_panics.lock().unwrap();
                     assert!(
                         panics.is_empty(),
-                        "ジョブが panic した（run_job が Err の完了に変えた）: {panics:?}"
+                        "a job panicked (run_job turned it into an Err completion): {panics:?}"
                     );
                 }
                 done
@@ -151,10 +162,10 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
             self.job_panics.lock().unwrap().push(format!("{args:?}"));
         }
         let res: Result<(), String> = result.map_err(|e| e.to_string());
-        // `completions` への push は**最後**に行う。`wait_for_completion` はこれを完了の
-        // 目印にしているので、先に他の記録を済ませておかないと、待ちを抜けた側が
-        // `transfer_undos` をまだ空の状態で読んでしまう（記録先が別の Mutex なので、
-        // 目印より後に push すると順序が保証されない）。
+        // The push into `completions` is done **last**. `wait_for_completion` uses it as the
+        // mark of completion, so unless the other records are finished first, the side that left
+        // the wait would read `transfer_undos` while it is still empty (the records live in
+        // separate Mutexes, so pushing after the mark gives no ordering guarantee).
         self.transfer_undos.lock().unwrap().push(transfer_undo);
         self.transfer_reports.lock().unwrap().push(transfer_report);
         self.subjects.lock().unwrap().push(subjects);
@@ -162,8 +173,8 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
     }
 }
 
-/// 進捗ダイアログのモックが記録する出来事（#2021）。どのジョブの窓に何が届いたかを、
-/// ジョブごとに独立した窓であることを含めてテストから確かめる。
+/// The events that the progress dialog mock records (#2021). Lets a test confirm what reached
+/// which job's window, including that each job has its own independent window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgressEvent {
     Created {
@@ -183,9 +194,9 @@ pub enum ProgressEvent {
     },
 }
 
-/// 進捗ダイアログのモック。`set_rate` に渡された文字列に加え、どのジョブの窓へ何が
-/// 届いたかを [`ProgressEvent`] として記録し、速度・残り時間の配線（#904）と
-/// ジョブごとの窓の独立性（#2021）の両方をテストから確かめられるようにする。
+/// The progress dialog mock. In addition to the strings passed to `set_rate`, it records what
+/// reached which job's window as [`ProgressEvent`]s, so a test can confirm both the wiring of
+/// speed and remaining time (#904) and the independence of each job's window (#2021).
 pub struct MockProgressDialog {
     pub job_id: JobId,
     pub events: Arc<Mutex<Vec<ProgressEvent>>>,
@@ -227,30 +238,37 @@ type RegisteredFolderDialogResult = (
     Option<crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick>,
     bool,
 );
-/// 圧縮ダイアログ（#866 / #1650 / #1454 / #1478）の戻り値 ＝ (入力されたアーカイブ名,
-/// コンボで選ばれた形式, パスワード欄の文字列, 圧縮レベル, 個別圧縮のチェック状態)。
+/// The return value of the compress dialog (#866 / #1650 / #1454 / #1478) = (the archive name
+/// entered, the format chosen in the combo, the string in the password field, the compression
+/// level, the check state of individual compression).
 type CompressDialogResult = (String, ArchiveFormat, String, CompressionLevel, bool);
-/// 圧縮ダイアログへ渡された引数 ＝ (初期名, 初期選択形式, 初期選択レベル)。
+/// The arguments passed to the compress dialog = (initial name, initially selected format,
+/// initially selected level).
 type CompressDialogCall = (String, ArchiveFormat, CompressionLevel);
-/// 分割ダイアログ（#868）の戻り値 ＝ (入力された基底名, サイズ欄の文字列)。
+/// The return value of the split dialog (#868) = (the base name entered, the string in the size
+/// field).
 type SplitDialogResult = (String, String);
-/// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
+/// The arguments passed to the split dialog = (initial name, initial size, preset candidates).
 type SplitDialogCall = (String, String, Vec<String>);
-/// 新規フォルダー作成ダイアログ（#1412 / #1483）の戻り値
-/// ＝ (入力されたフォルダー名, 移動するか, 作成後に開くか)。
+/// The return value of the new-folder dialog (#1412 / #1483)
+/// = (the folder name entered, whether to move, whether to open after creating).
 type CreateDirDialogResult = (String, bool, bool);
-/// 展開先ダイアログ（#1364）の戻り値 ＝ (入力された展開先, 単一ルートを剥がすか)。
+/// The return value of the extract-destination dialog (#1364) = (the destination entered,
+/// whether to strip the single root).
 type ExtractDialogResult = (String, bool);
-/// 宛先入力ダイアログ（#2017 / #1473）の戻り値
-/// ＝ (入力された宛先, 選ばれた衝突方針, 名前欄の文字列〔行が無ければ `None`〕)。
+/// The return value of the destination-entry dialog (#2017 / #1473)
+/// = (the destination entered, the conflict policy chosen, the string in the name field (`None`
+/// if there is no row)).
 type TransferDestDialogResult = (String, Option<UnattendedPolicy>, Option<String>);
-/// 宛先入力ダイアログへ渡された引数 ＝ (タイトル, 初期値, 初期方針, 名前行の初期値)。
-/// 4 つめは `copy-as` / `move-as`（#1473）から開いたときだけ `Some`。
+/// The arguments passed to the destination-entry dialog = (title, initial value, initial policy,
+/// initial value of the name row). The fourth is `Some` only when opened from `copy-as` /
+/// `move-as` (#1473).
 type TransferDestDialogCall = (String, String, Option<UnattendedPolicy>, Option<String>);
-/// リンク作成の宛先入力ダイアログ（#1342）の戻り値 ＝ (入力された宛先, 選ばれた種類)。
+/// The return value of the destination-entry dialog for creating a link (#1342) = (the
+/// destination entered, the kind chosen).
 type CreateLinkDialogResult = (String, crate::domain::link::LinkMode);
 
-/// フォルダー比較ダイアログが開いている間に走らせる処理（#2283）。
+/// Work to run while the folder compare dialog is open (#2283).
 type CompareDuringModal = Arc<
     Mutex<
         Option<
@@ -262,64 +280,80 @@ type CompareDuringModal = Arc<
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
-    /// 汎用の確認ダイアログへ渡された `(タイトル, 本文)` の記録（#1484）。
-    /// 「出したかどうか」を戻り値の積み残しではなく呼び出し列で観測する
-    /// （[`rename_calls`](Self::rename_calls) と同じ理由——既定 `false` を返すモックでは
-    /// 「呼ばれて拒否された」と「呼ばれなかった」が結果から区別できない）。
+    /// The record of the `(title, body)` passed to the generic confirm dialog (#1484).
+    /// Whether it was shown is observed through the call list, not through leftover return
+    /// values (the same reason as [`rename_calls`](Self::rename_calls) — with a mock that
+    /// returns `false` by default, "called and refused" and "not called" cannot be told apart
+    /// from the result).
     pub confirm_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub rename_results: Arc<Mutex<VecDeque<Option<String>>>>,
-    /// 単一リネームダイアログに渡された現在名の記録（#1274 の `..` 除外の検証用）。
-    /// 「開いたかどうか」を戻り値の積み残しではなく呼び出し列で観測する。
+    /// The record of the current names passed to the single rename dialog (to verify the `..`
+    /// exclusion of #1274). Whether it was opened is observed through the call list, not
+    /// through leftover return values.
     pub rename_calls: Arc<Mutex<Vec<String>>>,
     pub delete_confirm_results: Arc<Mutex<VecDeque<bool>>>,
-    /// 直近の削除確認ダイアログに渡された表示名一覧（実名が渡ることの検証用）。
+    /// The list of display names passed to the latest delete confirm dialog (to verify that the
+    /// real names are passed).
     pub delete_confirm_names: Arc<Mutex<Vec<String>>>,
-    /// 直近の削除確認ダイアログが恒久削除として呼ばれたか（#862）。
+    /// Whether the latest delete confirm dialog was called as a permanent deletion (#862).
     pub delete_confirm_permanent: Arc<Mutex<Option<bool>>>,
-    /// 直近の削除確認ダイアログに渡された見出し（条件付き削除, #2240）。`None` は既定の見出し。
+    /// The heading passed to the latest delete confirm dialog (conditional deletion, #2240).
+    /// `None` is the default heading.
     pub delete_confirm_summary: Arc<Mutex<Option<String>>>,
     pub overwrite_results: Arc<
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
-    /// 上書き確認ダイアログに渡された競合情報の記録（#801 の比較材料の検証用）。
+    /// The record of the conflict information passed to the overwrite confirm dialog (to verify
+    /// the comparison material of #801).
     pub overwrite_conflicts: Arc<Mutex<Vec<crate::domain::job_ui::ConflictInfo>>>,
-    /// 上書き確認ダイアログの**関門**（#1475）。`true` の間、`show_overwrite_confirm_dialog` は
-    /// 入口で `overwrite_events` に `"enter"` を積んだまま戻らず、利用者がダイアログを閉じるまで
-    /// モーダルループが回り続ける状態を模す。[`release_overwrite_dialogs`] で開ける。
+    /// The **gate** of the overwrite confirm dialog (#1475). While `true`,
+    /// `show_overwrite_confirm_dialog` does not return after pushing `"enter"` into
+    /// `overwrite_events` at the entrance, imitating a state where the modal loop keeps running
+    /// until the user closes the dialog. Open it with [`release_overwrite_dialogs`].
     ///
-    /// 「2 枚目が 1 枚目の閉じる前に開かない」は、**1 枚目を開いたまま**にしないと測れない
-    /// ——即座に戻るモックでは、門があってもなくても呼び出し列は同じになる（#1689 の
-    /// 「関門つきモックで未完了を作る」と同じ形）。
+    /// "The second does not open before the first is closed" can only be measured by **leaving
+    /// the first open** — with a mock that returns immediately, the call list is the same
+    /// whether the gate exists or not (the same shape as #1689's "make the not-yet-done state
+    /// with a gated mock").
     ///
     /// [`release_overwrite_dialogs`]: Self::release_overwrite_dialogs
     pub overwrite_hold: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    /// 上書き確認ダイアログの入口（`"enter"`）と出口（`"exit"`）の列。門の有無は
-    /// この並び（`enter, exit, enter, exit` か `enter, enter, …` か）で見る。
+    /// The sequence of entrances (`"enter"`) and exits (`"exit"`) of the overwrite confirm
+    /// dialog. Whether the gate exists is read from this order (`enter, exit, enter, exit` or
+    /// `enter, enter, …`).
     pub overwrite_events: Arc<Mutex<Vec<&'static str>>>,
     pub registered_folder_results: Arc<Mutex<VecDeque<RegisteredFolderDialogResult>>>,
-    /// 一括リネームダイアログ（#935）の戻り値。`None` を積むとキャンセル相当。
+    /// The return value of the batch rename dialog (#935). Queuing `None` is equivalent to
+    /// cancel.
     pub batch_rename_results:
         Arc<Mutex<VecDeque<Option<crate::application::batch_rename::RenamePlan>>>>,
-    /// 直近の一括リネームダイアログに渡された `(パス, 表示名)` 一覧（対象の検証用）。
+    /// The list of `(path, display name)` passed to the latest batch rename dialog (to verify
+    /// the targets).
     pub batch_rename_items: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
-    /// 直近の一括リネームダイアログに渡された名前付きプリセットの一覧（#1452。入力の検証用）。
+    /// The list of named presets passed to the latest batch rename dialog (#1452; to verify the
+    /// input).
     pub batch_rename_presets_in: Arc<Mutex<Vec<crate::domain::config::BatchRenamePresetConfig>>>,
-    /// 一括リネームダイアログが返すプリセット一覧（#1452）。`Some` を入れると
-    /// 「利用者が保存・削除した」相当になり、呼び出し側が設定へ書き戻すはずである。
+    /// The preset list that the batch rename dialog returns (#1452). Setting `Some` is
+    /// equivalent to "the user saved/deleted", and the caller is expected to write it back to
+    /// the settings.
     pub batch_rename_presets_out:
         Arc<Mutex<Option<Vec<crate::domain::config::BatchRenamePresetConfig>>>>,
-    /// フォルダー比較ダイアログ（#861）の戻り値。`None` を積むとキャンセル相当。
+    /// The return value of the folder compare dialog (#861). Queuing `None` is equivalent to
+    /// cancel.
     pub compare_results:
         Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
-    /// 直近のフォルダー比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
+    /// The path of the opposite pane passed to the latest folder compare dialog (to verify the
+    /// comparison counterpart).
     pub compare_other_path: Arc<Mutex<Option<String>>>,
-    /// フォルダー比較ダイアログが「開いている間」に 1 度だけ走らせる処理（#2283）。
+    /// Work to run only once "while the folder compare dialog is open" (#2283).
     ///
-    /// モーダル中に非同期のペイン遷移が完了する状況を再現する。`with_modal_pump` が載せた
-    /// `WindowState` を受け取る（製品側はモーダル中に `WindowState` を借りていない, #1942）。
+    /// Reproduces the situation where an asynchronous pane transition completes during the
+    /// modal. It receives the `WindowState` that `with_modal_pump` loaded (the product side
+    /// does not borrow `WindowState` during the modal, #1942).
     pub compare_during_modal: CompareDuringModal,
-    /// 重複検索オプションダイアログ（#1466）の戻り値。`None` を積むとキャンセル相当。
-    /// 積まれていなければキャンセル（他ダイアログの既定と同じ）。
+    /// The return value of the duplicate search options dialog (#1466). Queuing `None` is
+    /// equivalent to cancel. If nothing is queued, it cancels (the same as the default of the
+    /// other dialogs).
     pub duplicate_options_results: Arc<
         Mutex<
             VecDeque<
@@ -327,17 +361,17 @@ pub struct MockDialogService {
             >,
         >,
     >,
-    /// 重複検索オプションダイアログへ渡された要求（呼び出しごとに 1 要素）。
+    /// The requests passed to the duplicate search options dialog (one element per call).
     pub duplicate_options_requests: Arc<
         Mutex<Vec<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest>>,
     >,
-    /// 同期プレビュー（#940 / #1383）の戻り値。空なら `Cancel` 相当。
+    /// The return value of the sync preview (#940 / #1383). Empty is equivalent to `Cancel`.
     pub sync_preview_results:
         Arc<Mutex<VecDeque<crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome>>>,
-    /// 直近の同期プレビューに渡された走査結果（差分の検証用）。
+    /// The scan result passed to the latest sync preview (to verify the differences).
     pub sync_preview_scan: Arc<Mutex<Option<crate::application::folder_sync::SyncScan>>>,
-    /// 直近の同期プレビューに渡された初期モード・オプション・上書き（#1383。再走査の引き継ぎの
-    /// 検証用）。
+    /// The initial mode, options and overrides passed to the latest sync preview (#1383; to
+    /// verify that a rescan carries them over).
     pub sync_preview_initial: Arc<
         Mutex<
             Option<(
@@ -347,47 +381,56 @@ pub struct MockDialogService {
             )>,
         >,
     >,
-    /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
+    /// The `(left, right)` display paths passed to the latest sync preview (to verify the
+    /// direction).
     pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
-    /// ファイル検証ダイアログ（#643）へ渡された計算結果。呼び出しごとに 1 要素積む
-    /// （空の結果でも開いたことが分かるよう、`Option` ではなく呼び出し列で持つ）。
+    /// The computation results passed to the file verify dialog (#643). One element is pushed
+    /// per call (kept as a call list rather than an `Option` so that opening it is visible even
+    /// with an empty result).
     pub file_verify_calls: Arc<Mutex<Vec<Vec<crate::application::file_hash::FileHashEntry>>>>,
-    /// ファイル検証ダイアログへ渡された「署名検証を行う対象だったか」（#1240）。
-    /// `file_verify_calls` と同じ添字で並ぶ。
+    /// Whether the call passed to the file verify dialog "was a target of signature
+    /// verification" (#1240). Lined up with the same indices as `file_verify_calls`.
     pub file_verify_signature_checked: Arc<Mutex<Vec<bool>>>,
-    /// 重複ファイルダイアログ（#879）の戻り値。`None` を積むと「閉じただけ」相当。
+    /// The return value of the duplicate files dialog (#879). Queuing `None` is equivalent to
+    /// "just closed".
     pub duplicate_results: Arc<Mutex<VecDeque<Option<Vec<DeleteTarget>>>>>,
-    /// 直近の重複ファイルダイアログへ渡された走査結果（判定の検証用）。
+    /// The scan result passed to the latest duplicate files dialog (to verify the decision).
     pub duplicate_scan: Arc<Mutex<Option<crate::application::duplicate_finder::DuplicateScan>>>,
-    /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
-    /// 進捗ダイアログの速度・残り時間の行に渡された文字列（#904）。
+    /// The strings passed to the speed / remaining-time row of the progress dialog (#904).
     pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
-    /// 進捗ダイアログを作ったときに渡された件数（単一ファイル用か複数用かの選択に効く, #2577）。
+    /// The counts passed when a progress dialog was created (they affect the choice between the
+    /// single-file and multi-file variants, #2577).
     pub progress_created_totals: Arc<Mutex<Vec<usize>>>,
-    /// 進捗ダイアログへ届いた出来事（生成・進捗・ラベル・close）の記録（#2021）。
-    /// ジョブごとに独立した窓であることをテストから確かめるために使う。
+    /// The record of the events that reached progress dialogs (creation, progress, label, close;
+    /// #2021). Used to confirm in a test that each job has its own independent window.
     pub progress_events: Arc<Mutex<Vec<ProgressEvent>>>,
+    /// The return value of the input dialog (`show_input_dialog`). Queuing `None` is equivalent
+    /// to cancel.
     pub input_results: Arc<Mutex<VecDeque<Option<String>>>>,
-    /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
-    /// ダイアログを開いたかどうかの判定にも使う。
+    /// The record of the `(title, initial value)` passed to the input dialog (to verify the
+    /// duplicate name of #1087). Also used to decide whether the dialog was opened.
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
-    /// 複製の名前入力（`show_duplicate_name_dialog`, #2677）が返す複製数欄の文字列。名前は
-    /// `input_results` から取り、こちらが空なら `"1"`（欄を触らずに確定した相当）。
+    /// The string in the duplicate count field that the duplicate name input
+    /// (`show_duplicate_name_dialog`, #2677) returns. The name is taken from `input_results`;
+    /// if this is empty, it is `"1"` (equivalent to confirming without touching the field).
     pub duplicate_count_results: Arc<Mutex<VecDeque<String>>>,
-    /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
+    /// The return value of the compress dialog (#866). Queuing `None` is equivalent to cancel.
     pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
-    /// 圧縮ダイアログに渡された `(初期名, 初期選択形式, 初期選択レベル)` の記録。
-    /// **初期選択まで記録する**のは、前回選択の復元が効いていることをテストで確かめるため。
+    /// The record of the `(initial name, initially selected format, initially selected level)`
+    /// passed to the compress dialog. **The initial selection is recorded too** so that a test
+    /// can confirm that the restoration of the previous selection works.
     pub compress_calls: Arc<Mutex<Vec<CompressDialogCall>>>,
-    /// 一覧エクスポートのオプションダイアログ（#1366）の戻り値。`None` を積むとキャンセル相当。
-    /// 積んでいなければ `None`（開いても何も書き出さない）。
+    /// The return value of the options dialog of the list export (#1366). Queuing `None` is
+    /// equivalent to cancel. If nothing is queued, it is `None` (nothing is written even if it
+    /// is opened).
     pub export_list_results:
         Arc<Mutex<VecDeque<Option<crate::application::list_export::ExportOptions>>>>,
-    /// オプションダイアログへ渡された対象の素性の記録（開いたかどうかと、件数・再帰の可否）。
+    /// The record of the description of the target passed to the options dialog (whether it was
+    /// opened, and the count and whether recursion is possible).
     pub export_list_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::export_list_dialog::ExportDialogRequest>>>,
-    /// チェックサムファイルの作成ダイアログ（#1391）の戻り値。`None` を積むとキャンセル相当。
-    /// 積んでいなければ `None`。
+    /// The return value of the checksum file creation dialog (#1391). Queuing `None` is
+    /// equivalent to cancel. If nothing is queued, it is `None`.
     pub checksum_create_results: Arc<
         Mutex<
             VecDeque<
@@ -395,49 +438,53 @@ pub struct MockDialogService {
             >,
         >,
     >,
-    /// 作成ダイアログへ渡された対象の素性の記録。
+    /// The record of the description of the target passed to the creation dialog.
     pub checksum_create_calls: Arc<
         Mutex<Vec<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest>>,
     >,
-    /// ファイル一括作成ダイアログ（#2678）の戻り値。`None` を積むとキャンセル相当。
-    /// 積んでいなければ `None`。
+    /// The return value of the bulk file creation dialog (#2678). Queuing `None` is equivalent
+    /// to cancel. If nothing is queued, it is `None`.
     pub bulk_create_results: Arc<
         Mutex<VecDeque<Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice>>>,
     >,
-    /// 一括作成ダイアログへ渡された材料の記録。
+    /// The record of the material passed to the bulk creation dialog.
     pub bulk_create_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest>>>,
-    /// チェックサムで検証（#1391）の結果ダイアログへ渡された結果の記録。
+    /// The record of the results passed to the result dialog of verifying with a checksum
+    /// (#1391).
     pub checksum_verify_calls:
         Arc<Mutex<Vec<crate::application::checksum_file::ChecksumVerifyOutcome>>>,
-    /// 文字コード変換ダイアログ（#1369）の戻り値。`None` を積むとキャンセル相当。
-    /// 積んでいなければ `None`。
+    /// The return value of the character encoding conversion dialog (#1369). Queuing `None` is
+    /// equivalent to cancel. If nothing is queued, it is `None`.
     pub text_convert_results: Arc<
         Mutex<
             VecDeque<Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>>,
         >,
     >,
-    /// 文字コード変換ダイアログへ渡された判定結果の記録。
+    /// The record of the detection results passed to the character encoding conversion dialog.
     pub text_convert_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::text_convert_dialog::TextConvertRequest>>>,
-    /// 自動仕分けダイアログ（#1368）の戻り値。`None` を積むとキャンセル相当。
-    /// 積んでいなければ `None`。
+    /// The return value of the auto-sort dialog (#1368). Queuing `None` is equivalent to
+    /// cancel. If nothing is queued, it is `None`.
     pub similar_sort_results: Arc<
         Mutex<
             VecDeque<Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice>>,
         >,
     >,
-    /// 自動仕分けダイアログへ渡された材料の記録。
+    /// The record of the material passed to the auto-sort dialog.
     pub similar_sort_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest>>>,
-    /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
+    /// The return value of the choice of save destination (#1366). Queuing `None` is equivalent
+    /// to cancel.
     pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
-    /// 保存先の選択に渡された形式の記録。
+    /// The record of the formats passed to the choice of save destination.
     pub export_path_calls: Arc<Mutex<Vec<crate::application::list_export::ExportFormat>>>,
-    /// パスワード入力ダイアログ（#1397）の戻り値。`None` を積むとキャンセル相当。
+    /// The return value of the password entry dialog (#1397). Queuing `None` is equivalent to
+    /// cancel.
     pub archive_password_results: Arc<Mutex<VecDeque<Option<String>>>>,
-    /// パスワード入力ダイアログに渡された `(書庫名, 文言の種類)` の記録。**種類まで記録する**
-    /// のは、間違えた後に文言が入力し直しへ変わることをテストで確かめるため。
+    /// The record of the `(archive name, kind of wording)` passed to the password entry dialog.
+    /// **The kind is recorded too** so that a test can confirm that after a wrong password the
+    /// wording changes to a re-entry.
     pub archive_password_calls: Arc<
         Mutex<
             Vec<(
@@ -446,52 +493,60 @@ pub struct MockDialogService {
             )>,
         >,
     >,
-    /// パスワード入力ダイアログを**開いている最中**に走らせる仕掛け（#1961）。既定は `None`。
+    /// A hook to run **while the password entry dialog is open** (#1961). Defaults to `None`.
     ///
-    /// 製品のモーダルループは開いている間も投函を配送するので、「1 枚目が開いている最中に
-    /// 2 枚目が届く」形が起こる。答えを返す前にここを走らせると、その形をテストから作れる
-    /// （`crate::tests::modal_pump::deliver_pending` を呼ぶ）。
+    /// The product's modal loop keeps delivering posts while it is open, so the shape "the
+    /// second arrives while the first is open" occurs. Running this before returning the answer
+    /// lets a test create that shape (it calls `crate::tests::modal_pump::deliver_pending`).
     #[allow(clippy::type_complexity)]
     pub archive_password_on_show: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
-    /// 分割ダイアログ（#868）の戻り値 `(基底名, サイズ欄の文字列)`。`None` はキャンセル相当。
+    /// The return value `(base name, string in the size field)` of the split dialog (#868).
+    /// `None` is equivalent to cancel.
     pub split_results: Arc<Mutex<VecDeque<Option<SplitDialogResult>>>>,
-    /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
-    /// 記録する**のは、プリセットが訳文込みで組み立てられて届くことをテストで確かめるため。
+    /// The record of the `(initial name, initial size, preset candidates)` passed to the split
+    /// dialog. **The candidates are recorded too** so that a test can confirm that the presets
+    /// arrive assembled together with their translated text.
     pub split_calls: Arc<Mutex<Vec<SplitDialogCall>>>,
-    /// 新規フォルダー作成ダイアログ（#1412 / #1483）の戻り値
-    /// `(名前, 選択項目を移動するか, 作成後に開くか)`。`None` を積むとキャンセル相当。
+    /// The return value `(name, whether to move the selected items, whether to open after
+    /// creating)` of the new-folder dialog (#1412 / #1483). Queuing `None` is equivalent to
+    /// cancel.
     pub create_dir_results: Arc<Mutex<VecDeque<Option<CreateDirDialogResult>>>>,
-    /// 新規フォルダー作成ダイアログに渡された
-    /// `(移動を提示したか, 移動の初期チェック状態, 進入の初期チェック状態)` の記録。
-    /// **提示の有無まで記録する**のは、選択が無いときに移動のチェックボックスを出さないことを
-    /// テストで確かめるため。進入の初期値は前回の選択が設定から復元されることの検証用。
+    /// The record of the `(whether the move was offered, initial check state of the move,
+    /// initial check state of entering)` passed to the new-folder dialog.
+    /// **Whether it was offered is recorded too** so that a test can confirm that the move
+    /// checkbox is not shown when there is no selection. The initial value of entering is for
+    /// verifying that the previous choice is restored from the settings.
     pub create_dir_calls: Arc<Mutex<Vec<(bool, bool, bool)>>>,
-    /// 展開先ダイアログ（#1364）の戻り値 `(展開先, 単一ルートを剥がすか)`。
-    /// `None` を積むとキャンセル相当。
+    /// The return value `(destination, whether to strip the single root)` of the
+    /// extract-destination dialog (#1364). Queuing `None` is equivalent to cancel.
     pub extract_results: Arc<Mutex<VecDeque<Option<ExtractDialogResult>>>>,
-    /// 展開先ダイアログに渡された `(初期値, 初期チェック状態)` の記録。**初期チェックまで
-    /// 記録する**のは、前回の選択が設定から復元されることをテストで確かめるため。
+    /// The record of the `(initial value, initial check state)` passed to the extract-destination
+    /// dialog. **The initial check is recorded too** so that a test can confirm that the
+    /// previous choice is restored from the settings.
     pub extract_calls: Arc<Mutex<Vec<(String, bool)>>>,
-    /// 宛先入力ダイアログ（`show_transfer_dest_dialog`）の戻り値（#2017）。`None` を積むと
-    /// キャンセル相当。
+    /// The return value of the destination-entry dialog (`show_transfer_dest_dialog`) (#2017).
+    /// Queuing `None` is equivalent to cancel.
     pub transfer_dest_results: Arc<Mutex<VecDeque<Option<TransferDestDialogResult>>>>,
-    /// 宛先入力ダイアログに渡された `(タイトル, 初期値, 初期方針, 名前行の初期値)` の記録。
-    /// **初期方針まで記録する**のは、設定の値がコンボの初期値へ届いていることをテストで
-    /// 確かめるため。名前行の初期値（#1473）は、素の `C` / `M` に名前欄が漏れていないことと、
-    /// 出所名が初期値に座っていることを見るため。
+    /// The record of the `(title, initial value, initial policy, initial value of the name row)`
+    /// passed to the destination-entry dialog. **The initial policy is recorded too** so that a
+    /// test can confirm that the value from the settings reaches the initial value of the combo.
+    /// The initial value of the name row (#1473) is to see that the name field does not leak
+    /// into a plain `C` / `M`, and that the source name sits in the initial value.
     pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
-    /// 宛先入力ダイアログに渡された検証行の記録（#1387 / #2621）。`Some(Copy|Move)` なら向きごと
-    /// の行が出る、`None` なら行が出ない。
+    /// The record of the verify row passed to the destination-entry dialog (#1387 / #2621).
+    /// `Some(Copy|Move)` shows the row for that direction; `None` shows no row.
     pub transfer_dest_verify_calls: Arc<
         Mutex<Vec<Option<crate::presentation::dialogs::file_operation_dialog::TransferVerifyRow>>>,
     >,
-    /// 宛先入力ダイアログが確定時に返す「コピー後に検証」のチェック状態（#1387）。既定は `None`。
+    /// The check state of "Verify after copying" that the destination-entry dialog returns on
+    /// confirmation (#1387). Defaults to `None`.
     pub transfer_dest_verify_answer: Arc<Mutex<Option<bool>>>,
-    /// リンク作成の宛先入力ダイアログ（`show_create_link_dialog`）の戻り値（#1342）。`None` を
-    /// 積むとキャンセル相当。
+    /// The return value of the destination-entry dialog for creating a link
+    /// (`show_create_link_dialog`) (#1342). Queuing `None` is equivalent to cancel.
     pub create_link_results: Arc<Mutex<VecDeque<Option<CreateLinkDialogResult>>>>,
-    /// リンク作成の宛先入力ダイアログに渡された `(タイトル, 初期値, 初期モード)` の記録。
-    /// **初期モードまで記録する**のは、呼び出し側が渡した初期値がコンボへ届くことを見るため。
+    /// The record of the `(title, initial value, initial mode)` passed to the destination-entry
+    /// dialog for creating a link. **The initial mode is recorded too** to see that the initial
+    /// value passed by the caller reaches the combo.
     pub create_link_calls: Arc<Mutex<Vec<(String, String, crate::domain::link::LinkMode)>>>,
 }
 
@@ -572,10 +627,11 @@ impl MockDialogService {
         self.input_results.lock().unwrap().push_back(result);
     }
 
-    /// 宛先入力ダイアログ（#2017）の戻り値を**名前欄なし**で積む。`None` はキャンセル相当。
+    /// Queues the return value of the destination-entry dialog (#2017) **without a name field**.
+    /// `None` is equivalent to cancel.
     ///
-    /// 名前欄まで指定したいテスト（#1473）は
-    /// [`push_transfer_dest_result_named`](Self::push_transfer_dest_result_named) を使う。
+    /// A test that wants to specify the name field too (#1473) uses
+    /// [`push_transfer_dest_result_named`](Self::push_transfer_dest_result_named).
     pub fn push_transfer_dest_result(&self, result: Option<(String, Option<UnattendedPolicy>)>) {
         self.transfer_dest_results
             .lock()
@@ -583,31 +639,34 @@ impl MockDialogService {
             .push_back(result.map(|(path, policy)| (path, policy, None)));
     }
 
-    /// 宛先入力ダイアログの戻り値を名前欄の文字列つきで積む（#1473）。`None` はキャンセル相当。
+    /// Queues the return value of the destination-entry dialog together with the string of the
+    /// name field (#1473). `None` is equivalent to cancel.
     pub fn push_transfer_dest_result_named(&self, result: Option<TransferDestDialogResult>) {
         self.transfer_dest_results.lock().unwrap().push_back(result);
     }
 
-    /// リンク作成の宛先入力ダイアログの戻り値を積む（#1342）。`None` はキャンセル相当。
+    /// Queues the return value of the destination-entry dialog for creating a link (#1342).
+    /// `None` is equivalent to cancel.
     pub fn push_create_link_result(&self, result: Option<CreateLinkDialogResult>) {
         self.create_link_results.lock().unwrap().push_back(result);
     }
 
-    /// 新規フォルダー作成ダイアログの戻り値を**「作成後に開かない」で**積む（#1412）。
-    /// `None` はキャンセル相当。
+    /// Queues the return value of the new-folder dialog **with "do not open after creating"**
+    /// (#1412). `None` is equivalent to cancel.
     ///
-    /// 進入まで指定したいテストは
-    /// [`push_create_dir_result_entering`](Self::push_create_dir_result_entering) を使う。
-    /// #1483 以前から在るテストが「進入という概念が無かったころ」と同じ書き方で通るように
-    /// してある（`push_compress_result` と同じ作法）——そちらは進入を主題にしていない。
+    /// A test that wants to specify entering too uses
+    /// [`push_create_dir_result_entering`](Self::push_create_dir_result_entering).
+    /// This is arranged so that tests that existed before #1483 keep passing written the same way
+    /// as "back when the concept of entering did not exist" (the same convention as
+    /// `push_compress_result`) — they are not about entering.
     pub fn push_create_dir_result(&self, result: Option<(&str, bool)>) {
         self.push_create_dir_result_entering(
             result.map(|(name, move_selection)| (name, move_selection, false)),
         );
     }
 
-    /// 新規フォルダー作成ダイアログの戻り値を
-    /// `(名前, 選択項目を移動するか, 作成後に開くか)` で積む（#1483）。
+    /// Queues the return value of the new-folder dialog as
+    /// `(name, whether to move the selected items, whether to open after creating)` (#1483).
     pub fn push_create_dir_result_entering(&self, result: Option<(&str, bool, bool)>) {
         self.create_dir_results
             .lock()
@@ -617,11 +676,14 @@ impl MockDialogService {
             }));
     }
 
-    /// 圧縮ダイアログの戻り値を**標準レベルで**積む。`None` はキャンセル相当。
+    /// Queues the return value of the compress dialog **at the standard level**. `None` is
+    /// equivalent to cancel.
     ///
-    /// レベルまで指定したいテストは [`push_compress_result_with_level`](Self::push_compress_result_with_level)
-    /// を使う。#1454 以前から在るテストが「レベルという概念が無かったころ」と同じ書き方で
-    /// 通るようにしてある——そちらは圧縮レベルを主題にしていない。
+    /// A test that wants to specify the level too uses
+    /// [`push_compress_result_with_level`](Self::push_compress_result_with_level).
+    /// This is arranged so that tests that existed before #1454 keep passing written the same
+    /// way as "back when the concept of a level did not exist" — they are not about the
+    /// compression level.
     pub fn push_compress_result(&self, result: Option<(String, ArchiveFormat, String)>) {
         self.push_compress_result_with_level(
             result.map(|(name, format, password)| {
@@ -630,9 +692,9 @@ impl MockDialogService {
         );
     }
 
-    /// 圧縮ダイアログの戻り値を圧縮レベルまで指定して積む（#1454）。個別圧縮は入っていない
-    /// 扱い——それを主題にするテストは
-    /// [`push_compress_result_separate`](Self::push_compress_result_separate) を使う。
+    /// Queues the return value of the compress dialog, specifying the compression level too
+    /// (#1454). Individual compression is treated as off — a test about that uses
+    /// [`push_compress_result_separate`](Self::push_compress_result_separate).
     pub fn push_compress_result_with_level(
         &self,
         result: Option<(String, ArchiveFormat, String, CompressionLevel)>,
@@ -642,7 +704,8 @@ impl MockDialogService {
         );
     }
 
-    /// 「選択項目ごとに個別のアーカイブを作成」にチェックを入れて確定した戻り値を積む（#1478）。
+    /// Queues the return value of confirming with "Create a separate archive for each selected
+    /// item" checked (#1478).
     pub fn push_compress_result_separate(&self, result: Option<(String, ArchiveFormat, String)>) {
         self.compress_results
             .lock()
@@ -652,7 +715,8 @@ impl MockDialogService {
             }));
     }
 
-    /// 展開先ダイアログの戻り値を積む（#1364）。`None` はキャンセル相当。
+    /// Queues the return value of the extract-destination dialog (#1364). `None` is equivalent
+    /// to cancel.
     pub fn push_extract_result(&self, result: Option<(&str, bool)>) {
         self.extract_results
             .lock()
@@ -660,7 +724,8 @@ impl MockDialogService {
             .push_back(result.map(|(dest, skip)| (dest.to_string(), skip)));
     }
 
-    /// パスワード入力ダイアログの戻り値を積む（#1397）。`None` はキャンセル相当。
+    /// Queues the return value of the password entry dialog (#1397). `None` is equivalent to
+    /// cancel.
     pub fn push_archive_password_result(&self, result: Option<String>) {
         self.archive_password_results
             .lock()
@@ -668,15 +733,17 @@ impl MockDialogService {
             .push_back(result);
     }
 
-    /// パスワード入力ダイアログを**開いている最中**に走らせる仕掛けを据える（#1961）。
+    /// Sets a hook to run **while the password entry dialog is open** (#1961).
     ///
-    /// 答えを返す直前に 1 回走る。製品のモーダルループが未消費の投函をその場で配送する形を
-    /// テストから作るための口で、通常は `crate::tests::modal_pump::deliver_pending` を渡す。
+    /// It runs once just before the answer is returned. It is the entry point for creating, from
+    /// a test, the shape where the product's modal loop delivers unconsumed posts on the spot;
+    /// normally `crate::tests::modal_pump::deliver_pending` is passed.
     pub fn set_archive_password_on_show(&self, hook: impl Fn() + Send + 'static) {
         *self.archive_password_on_show.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// 分割ダイアログの戻り値を積む（#868）。`(基底名, サイズ欄の文字列)`。
+    /// Queues the return value of the split dialog (#868): `(base name, string in the size
+    /// field)`.
     pub fn push_split_result(&self, result: Option<SplitDialogResult>) {
         self.split_results.lock().unwrap().push_back(result);
     }
@@ -688,7 +755,7 @@ impl MockDialogService {
         self.compare_results.lock().unwrap().push_back(result);
     }
 
-    /// 比較ダイアログが開いている間に走らせる処理を積む（#2283）。
+    /// Queues work to run while the compare dialog is open (#2283).
     pub fn run_during_compare_dialog(
         &self,
         f: impl FnOnce(&mut crate::presentation::windows::window_state::WindowState) + Send + 'static,
@@ -696,7 +763,7 @@ impl MockDialogService {
         *self.compare_during_modal.lock().unwrap() = Some(Box::new(f));
     }
 
-    /// 承認（`Some`＝そのプランで実行）かキャンセル（`None`）を積む。
+    /// Queues approval (`Some` = run with that plan) or cancel (`None`).
     pub fn push_sync_preview_result(
         &self,
         result: Option<crate::application::folder_sync::SyncPlan>,
@@ -735,8 +802,8 @@ impl MockDialogService {
         self.batch_rename_results.lock().unwrap().push_back(result);
     }
 
-    /// 一括リネームダイアログが「プリセットを保存・削除した」ものとして返す一覧を仕込む（#1452）。
-    /// 仕込まないと `None`（＝利用者が触っていない）が返る。
+    /// Prepares the list that the batch rename dialog returns as "the presets were saved/deleted"
+    /// (#1452). If nothing is prepared, `None` (= the user did not touch them) is returned.
     pub fn set_batch_rename_presets_out(
         &self,
         presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
@@ -758,12 +825,13 @@ impl MockDialogService {
         self.overwrite_results.lock().unwrap().push_back(result);
     }
 
-    /// 以後の上書き確認ダイアログを開いたままにする（[`overwrite_hold`](Self::overwrite_hold)）。
+    /// Keeps the overwrite confirm dialogs from now on open
+    /// ([`overwrite_hold`](Self::overwrite_hold)).
     pub fn hold_overwrite_dialogs(&self) {
         *self.overwrite_hold.0.lock().unwrap() = true;
     }
 
-    /// 開いたままの上書き確認ダイアログを全部閉じる（以後は即座に戻る）。
+    /// Closes all the overwrite confirm dialogs left open (from now on they return immediately).
     pub fn release_overwrite_dialogs(&self) {
         *self.overwrite_hold.0.lock().unwrap() = false;
         self.overwrite_hold.1.notify_all();
@@ -841,7 +909,7 @@ impl DialogService for MockDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
     ) -> anyhow::Result<Option<(String, String)>> {
-        // 開いたかどうかの判定は既存のテストと同じく `input_calls` を基準にする。
+        // As in the existing tests, whether it was opened is decided by `input_calls`.
         self.input_calls
             .lock()
             .unwrap()
@@ -875,8 +943,9 @@ impl DialogService for MockDialogService {
         move_initially_checked: bool,
         enter_initially_checked: bool,
     ) -> anyhow::Result<Option<(String, bool, bool)>> {
-        // タイトルと初期値は入力ダイアログと同じ列へ積む。「ダイアログを開いたか」を見る
-        // 既存のテスト（読み取り専用ガード）が `input_calls` を基準にしているため。
+        // The title and the initial value are pushed into the same list as the input dialog's,
+        // because the existing tests that check "was the dialog opened" (the read-only guard) go
+        // by `input_calls`.
         self.input_calls
             .lock()
             .unwrap()
@@ -892,8 +961,9 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .flatten();
-        // 移動を提示していないのにチェックが真で返る組み合わせは実物では起こらない。
-        // 進入の行は常に出るので、こちらは積まれた値をそのまま返す。
+        // The combination where the check comes back true although the move was not offered
+        // never happens in the real dialog. The entering row is always shown, so that one returns
+        // the queued value as is.
         Ok(result.map(|(name, move_selection, enter_created)| {
             (name, move_selection && offer_move, enter_created)
         }))
@@ -1040,18 +1110,20 @@ impl DialogService for MockDialogService {
             .lock()
             .unwrap()
             .push((archive_name.to_string(), prompt));
-        // **答えは先に決める。** 仕掛けの中から別のダイアログが開くと、そちらが先に
-        // `pop_front` して**積んだ順と尋ねられた順がずれる**（記録は上で済んでいるのに答えだけ
-        // 入れ替わる）。取り出してから走らせれば、どちらの順序も積んだ順のままになる。
+        // **Decide the answer first.** If another dialog opens from inside the hook, it would
+        // `pop_front` first and **the order queued and the order asked would drift apart** (the
+        // records are already done above, yet only the answers get swapped). If it is taken out
+        // before running the hook, both orders stay as queued.
         let answer = self
             .archive_password_results
             .lock()
             .unwrap()
             .pop_front()
             .flatten();
-        // **答えを返す前に**走らせる（#1961）。ここが「モーダルが開いている最中」で、製品では
-        // モーダルループが未消費の投函を配送している区間にあたる。ロックは持ったまま入らない
-        // ——仕掛けの中から同じモックを触りうる（配送先がまたダイアログを開く）。
+        // Run it **before returning the answer** (#1961). This is "while the modal is open", which
+        // in the product corresponds to the stretch where the modal loop is delivering unconsumed
+        // posts. Do not go in holding the lock — the hook may touch the same mock (the delivery
+        // target may open another dialog).
         let hook = self.archive_password_on_show.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -1068,8 +1140,9 @@ impl DialogService for MockDialogService {
         _history: &[String],
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<String> {
-        // 閉じた後の処理は `finish_transfer_excluding` を直接呼んで検査する（ダイアログは
-        // 投函先の 3 区間でしか開かれず、テストからは通らない）。
+        // The processing after it closes is checked by calling `finish_transfer_excluding`
+        // directly (the dialog is opened only in the 3 stages where posts land, and tests do
+        // not go through them).
         None
     }
 
@@ -1272,8 +1345,9 @@ impl DialogService for MockDialogService {
         let during = self.compare_during_modal.lock().unwrap().take();
         if let Some(during) = during {
             let ptr = crate::tests::modal_pump::installed_state()
-                .expect("モーダル中の処理は `with_modal_pump` の中で使う");
-            // SAFETY: 製品側はモーダル中に `WindowState` を借りていない（#1942 の 3 区間）。
+                .expect("work during the modal is used inside `with_modal_pump`");
+            // SAFETY: the product side does not borrow `WindowState` during the modal (the 3
+            // stages of #1942).
             during(unsafe { &mut *ptr });
         }
         self.compare_results.lock().unwrap().pop_front().flatten()
@@ -1405,12 +1479,14 @@ impl DialogService for MockDialogService {
     }
 }
 
-/// 投入された列挙要求のパスをチャネルへ流す `ListDirectoryNotifier`（#977）。
+/// A `ListDirectoryNotifier` that sends the paths of the submitted listing requests into a
+/// channel (#977).
 ///
-/// `ListDirCompletion` は成功・失敗・キャンセルのいずれでも必ず 1 回届くので、
-/// `MockFileSystem` に実体の無いドライブでも「どこへナビゲートしようとしたか」を観測できる。
-/// 「遷移したか」を直に見られる唯一の観測点なので、ナビゲーションの結線を確かめるテストは
-/// 場所を問わずここを使う（#1483 で 2 つ目の利用者ができたため共有モックへ移した）。
+/// `ListDirCompletion` arrives exactly once whether the listing succeeds, fails or is canceled,
+/// so even for a drive that has no real entity in `MockFileSystem`, "where it tried to
+/// navigate" can be observed. It is the only observation point that directly shows "did it
+/// transition", so tests that verify the wiring of navigation use it wherever they live (moved
+/// to the shared mock in #1483 because a second user appeared).
 pub struct CapturingListNotifier {
     tx: Mutex<std::sync::mpsc::Sender<crate::domain::virtual_path::VirtualPath>>,
 }
@@ -1427,8 +1503,8 @@ impl crate::application::job_manager::ListDirectoryNotifier for CapturingListNot
     }
 }
 
-/// [`CapturingListNotifier`] にペイン番号を添えたもの（#1393）。2 ペインが同時に動くコマンドで
-/// 「どのペインがどのパスへ行ったか」を観測する。
+/// [`CapturingListNotifier`] with the pane number attached (#1393). For a command in which two
+/// panes move at the same time, it observes "which pane went to which path".
 pub struct PaneCapturingListNotifier {
     tx: Mutex<std::sync::mpsc::Sender<(usize, crate::domain::virtual_path::VirtualPath)>>,
 }

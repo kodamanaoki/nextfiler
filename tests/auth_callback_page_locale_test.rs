@@ -1,34 +1,36 @@
-//! OAuth のコールバックのページが**その時点のロケール**で描かれることを固定する
-//! （#1658・#1659）。
+//! Pins that the OAuth callback pages are drawn in **the locale at that moment** (#1658, #1659).
 //!
-//! # 何を守るか
+//! # What this protects
 //!
-//! 起票時のページは HTML に日本語が直書きされていて、en ロケールでも
-//! 「認証が完了しました」と出た。`<title>` だけが `Authentication Complete` と英語で、
-//! **1 枚の中でロケールが割れて**いた。
+//! At filing, the page had Japanese written directly in its HTML, and even in the en locale it
+//! showed `認証が完了しました`. Only `<title>` was in English, `Authentication Complete`, so
+//! **the locale was split within a single page**.
 //!
-//! `tests/browser_page_i18n_test.rs` はソースを静的に走査して「ブラウザーへ渡るリテラルに
-//! 日本語が無いこと」を見るが、判定がリテラル 1 個に閉じるので、マークアップと文言を別の
-//! リテラルへ割れば素通りする。ここは**実際に描いたページ**を見るので、組み立て方に依らない。
+//! `tests/browser_page_i18n_test.rs` scans the source statically and checks that "the literals
+//! that go to the browser have no Japanese", but its judgment is confined to a single literal, so
+//! splitting the markup and the wording into separate literals slips through. This one looks at
+//! **the page actually drawn**, so it does not depend on how it is assembled.
 //!
-//! ページは結果ごとに 3 枚ある（成功・拒否・失敗。#1659）。**3 枚とも同じ条件で見る**——
-//! 成功だけ整っていて失敗が雑、というのが #1659 の起票理由そのものなので、片方だけを
-//! 見る形にはしない。
+//! There are 3 pages, one per outcome (success, denied, failed; #1659). **All 3 are checked under
+//! the same conditions** — "success is polished while failure is sloppy" was exactly the reason
+//! #1659 was filed, so the check is not shaped to look at only one of them.
 //!
-//! # なぜ独立したテストファイルなのか
+//! # Why this is a separate test file
 //!
-//! i18n のローダーは**プロセス全体で 1 つ**（`i18n::LOADER`）で、ここでは `change_language` で
-//! それを切り替える。同じバイナリ内の他のテストと並行に走ると、相手が読む言語を横から
-//! 変えてしまう。結合テストはファイルごとに別プロセスなので、この 1 ファイルを専有させて
-//! 隔離する（`tests/error_locale_deferral_test.rs` と同じ理由・同じ形で、テストは 1 本だけ）。
+//! There is **one i18n loader for the whole process** (`i18n::LOADER`), and this test switches it
+//! with `change_language`. Running in parallel with other tests in the same binary would change the
+//! language they read from under them. Integration tests run as separate processes per file, so
+//! this one file is given to itself to isolate it (the same reason and the same shape as
+//! `tests/error_locale_deferral_test.rs`, with only one test).
 
 use nextfiler::infrastructure::auth::oauth_callback_page::{CallbackOutcome, response_for};
 use nextfiler::infrastructure::i18n::{self, APP_NAME, contains_japanese};
 
-/// 結果と、それぞれのロケールで見出しに出るはずの文言。
+/// The outcomes, and the wording that should appear in the heading in each locale.
 ///
-/// **文言そのものを書く**のは空回り防止のため。`fl!` はローダー未初期化ならキーをそのまま
-/// 返すので、「en に日本語が無い」だけならカタログが引けていなくても通ってしまう。
+/// **The wording itself is written out** as a vacuity guard. `fl!` returns the key as it is when
+/// the loader is uninitialized, so "en has no Japanese" alone would pass even if the catalog could
+/// not be drawn from.
 fn cases() -> Vec<(CallbackOutcome, &'static str, &'static str)> {
     vec![
         (
@@ -53,92 +55,99 @@ fn cases() -> Vec<(CallbackOutcome, &'static str, &'static str)> {
 fn every_page_is_rendered_in_the_current_locale() {
     for (outcome, en_title, ja_title) in cases() {
         // --- en ---
-        i18n::change_language(Some("en".to_string())).expect("en へ切り替えられるはず");
+        i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
 
-        // 起票時の現象そのもの。en に切り替えても日本語が出ていた。
+        // The phenomenon at filing itself. Japanese showed even after switching to en.
         assert!(
             !contains_japanese(&en),
-            "{outcome:?}: en ロケールのページに日本語が残っている:\n{en}"
+            "{outcome:?}: Japanese is left in the page of the en locale:\n{en}"
         );
         assert!(
             en.contains(en_title),
-            "{outcome:?}: en の文言がカタログから引けていない:\n{en}"
+            "{outcome:?}: the en wording was not drawn from the catalog:\n{en}"
         );
         assert!(
             en.contains("It is safe to close this tab manually."),
-            "{outcome:?}: en の hint がカタログから引けていない:\n{en}"
+            "{outcome:?}: the en hint was not drawn from the catalog:\n{en}"
         );
         assert!(
             en.contains("lang=\"en\""),
-            "{outcome:?}: lang 属性が en になっていない"
+            "{outcome:?}: the lang attribute is not en"
         );
 
         // --- ja ---
-        i18n::change_language(Some("ja".to_string())).expect("ja へ切り替えられるはず");
+        i18n::change_language(Some("ja".to_string())).expect("switching to ja should succeed");
         let ja = response_for(&outcome);
 
         assert!(
             ja.contains(ja_title),
-            "{outcome:?}: ja の文言がカタログから引けていない:\n{ja}"
+            "{outcome:?}: the ja wording was not drawn from the catalog:\n{ja}"
         );
         assert!(
             ja.contains("このタブは手動で閉じても安全です。"),
-            "{outcome:?}: ja の hint がカタログから引けていない:\n{ja}"
+            "{outcome:?}: the ja hint was not drawn from the catalog:\n{ja}"
         );
         assert!(
             ja.contains("lang=\"ja\""),
-            "{outcome:?}: lang 属性が ja になっていない"
+            "{outcome:?}: the lang attribute is not ja"
         );
         assert_ne!(
             en, ja,
-            "{outcome:?}: 言語を切り替えたのにページが変わっていない"
+            "{outcome:?}: the page did not change although the language was switched"
         );
 
-        // `<title>` と見出しは同じキーから来る。別々に訳すと、片方だけ訳し忘れたときに
-        // 1 枚の中でロケールが割れる（起票の原因）。
+        // `<title>` and the heading come from the same key. Translated separately, forgetting to
+        // translate only one of them splits the locale within a single page (the cause of the
+        // filing).
         for (locale, page) in [("en", &en), ("ja", &ja)] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
             assert_eq!(
                 title, heading,
-                "{outcome:?} / {locale}: <title> と見出しの文言が食い違っている"
+                "{outcome:?} / {locale}: the wording of <title> and the heading differ"
             );
-            assert!(!title.is_empty(), "{outcome:?} / {locale}: <title> が空");
+            assert!(
+                !title.is_empty(),
+                "{outcome:?} / {locale}: <title> is empty"
+            );
         }
 
-        // アプリ名は `APP_NAME` と綴りを揃える（起票時は f が小文字で書かれていた）。
+        // The application name matches the spelling of `APP_NAME` (at filing the f was written in
+        // lower case).
         for (locale, page) in [("en", &en), ("ja", &ja)] {
             assert!(
                 page.contains(APP_NAME),
-                "{outcome:?} / {locale}: ページに製品名 {APP_NAME} が出ていない:\n{page}"
+                "{outcome:?} / {locale}: the product name {APP_NAME} does not appear in the page:\n{page}"
             );
         }
 
-        // 申告した長さが本文のバイト長と合っていること。文字数で数えると本文が途中で切れる
-        // （日本語は 1 文字 3 バイト）。**ここは訳文が載った状態で見る**——単体テストは
-        // ローダー未初期化でキー名しか描かないので、多バイトの量が桁違いに少ない
-        // （実測では字形の ✓ / ✕ だけでも変異は捕まるが、それに寄りかからない）。
+        // The declared length matches the byte length of the body. Counting by characters cuts
+        // the body off midway (a Japanese character is 3 bytes). **Check this with the
+        // translated text in place** — the unit test draws only key names because the loader is
+        // uninitialized, so the amount of multibyte text is orders of magnitude smaller (by
+        // measurement the mutation is caught by the glyphs ✓ / ✕ alone, but we do not lean on
+        // that).
         for (locale, response) in [("en", &en), ("ja", &ja)] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
-                panic!("{outcome:?} / {locale}: ヘッダーと本文が分かれていない")
+                panic!("{outcome:?} / {locale}: the headers and the body are not separated")
             });
             let declared = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("Content-Length: "))
-                .unwrap_or_else(|| panic!("{outcome:?} / {locale}: Content-Length が無い"));
+                .unwrap_or_else(|| panic!("{outcome:?} / {locale}: no Content-Length"));
             assert_eq!(
                 declared
                     .parse::<usize>()
-                    .expect("Content-Length は数値のはず"),
+                    .expect("Content-Length should be a number"),
                 body.len(),
-                "{outcome:?} / {locale}: 申告した長さが本文のバイト長と違う（文字数で数えていないか）"
+                "{outcome:?} / {locale}: the declared length differs from the byte length of the body (is it counting characters?)"
             );
         }
     }
 
-    // 3 枚が**別々の見出し**を持つこと。片方のキーをもう片方に取り違えても、上の検査は
-    // 「その文言が出ている」ことしか見ないので通ってしまう。
+    // The 3 pages have **distinct headings**. Even if one key were mistaken for another, the checks
+    // above would pass, because they only see "that wording is shown".
     let headings: Vec<String> = cases()
         .iter()
         .map(|(outcome, ..)| heading(&response_for(outcome)).to_string())
@@ -149,42 +158,45 @@ fn every_page_is_rendered_in_the_current_locale() {
     assert_eq!(
         unique.len(),
         headings.len(),
-        "結果ごとの見出しが重複している（キーの取り違え）: {headings:?}"
+        "the headings per outcome are duplicated (a key was mistaken for another): {headings:?}"
     );
 
     the_snapshot_holds_still_while_the_page_is_built();
 }
 
-/// ページを組み立てている間、**ロケールのスナップショットが差し替わらない**こと
-/// （PR #1669 のレビュー指摘）。
+/// **The locale snapshot is not swapped out** while the page is being built (the review finding
+/// of PR #1669).
 ///
-/// 文言 3 件と `<html lang>` を別々に引くと、その合間に `change_language` が入った瞬間だけ
-/// en と ja が混ざったページが出る。このページは OAuth のコールバックを最大 120 秒待つ
-/// ワーカースレッドで組み立てられ、利用者は待っている間に設定ダイアログで言語を変えられるので、
-/// 机上の話ではない。`page_for` は `i18n::with_loader` で read guard を 1 回だけ取り、
-/// 4 つともその中から出す。
+/// If the 3 wordings and `<html lang>` are drawn separately, a page with en and ja mixed appears
+/// at the very moment `change_language` slips in between. This page is built on a worker thread
+/// that waits up to 120 seconds for the OAuth callback, and the user can change the language in
+/// the settings dialog while it waits, so it is not an armchair concern. `page_for` takes the
+/// read guard only once with `i18n::with_loader` and produces all 4 from inside it.
 ///
-/// # なぜ競合そのものを突かないのか
+/// # Why the race itself is not poked at
 ///
-/// 最初は「別スレッドで言語を切り替えながら数百枚描き、混ざったものが無いこと」を書いた。
-/// **それは変異検証で緑のままだった**——`change_language` はカタログを毎回構文解析するので
-/// 1 回あたりミリ秒単位、対して 4 回の読み取りはマイクロ秒単位で、切り替えがちょうどその
-/// 隙間に落ちる確率が低すぎる。切り替え 40 回ぶん回しても、指摘の形（4 回に分けて読む実装）で
-/// 3 回とも緑だった。**落ちない検査は置かない**ので、機構のほう——「guard を持っている間は
-/// 差し替えが完了しない」——を決定論的に固定する。
+/// At first a test was written as "draw several hundred pages while switching the language on
+/// another thread, and check that none is mixed". **It stayed green under mutation testing** —
+/// `change_language` parses the catalog afresh every time, so each call takes milliseconds, while
+/// the 4 reads take microseconds, and the probability that a switch lands exactly in that gap is
+/// too low. Even running 40 switches, it stayed green all 3 times against the shape that was
+/// pointed out (an implementation that reads in 4 separate steps). **A check that does not fail is
+/// not put in place**, so the mechanism — "a swap does not complete while a guard is held" — is
+/// pinned deterministically.
 ///
-/// なお **`with_loader` の中で guard を先に手放す実装は書けない**——`f` が受け取るのは guard の
-/// 中を指す参照なので、借用検査が通さない。したがって「スナップショットが動かない」ことの保証は
-/// 型のほうにあり、この検査が押さえているのは**その入口を実際に通っている**ことと、
-/// `RwLock` が読み手を持っている間は差し替えが完了しないという前提のほう。
-/// 残る退行の形は「`with_loader` を使うのをやめて `fl!` を直接 3 回呼ぶ」で、そこは
-/// `page_for` の doc で釘を刺してある（機械では押さえられていない）。
+/// Note that **an implementation that lets go of the guard early inside `with_loader` cannot be
+/// written** — what `f` receives is a reference pointing into the guard, so the borrow checker
+/// does not allow it. So the guarantee that "the snapshot does not move" lies in the type, and
+/// what this check pins is that **that entrance is actually being passed through**, and the
+/// premise that a swap does not complete while the `RwLock` has a reader. The remaining shape of
+/// regression is "stop using `with_loader` and call `fl!` directly 3 times", which is warned
+/// against in the doc of `page_for` (not pinned by machine).
 fn the_snapshot_holds_still_while_the_page_is_built() {
     let (switcher, finished_inside_the_snapshot) = i18n::with_loader(|loader| {
-        assert!(loader.is_some(), "ここではローダーが初期化されているはず");
+        assert!(loader.is_some(), "the loader should be initialized here");
         let switcher = std::thread::spawn(|| i18n::change_language(Some("ja".to_string())));
-        // `change_language` はカタログを組み立ててから write lock を待つ。組み立てが終わる
-        // だけの時間を与えたうえで、まだ完了していないことを見る。
+        // `change_language` builds the catalog and then waits for the write lock. Give it enough
+        // time for the build to finish, then check that it has still not completed.
         std::thread::sleep(std::time::Duration::from_millis(200));
         let finished = switcher.is_finished();
         (switcher, finished)
@@ -192,34 +204,35 @@ fn the_snapshot_holds_still_while_the_page_is_built() {
 
     switcher
         .join()
-        .expect("切り替えスレッドが panic した")
-        .expect("guard を手放した後は切り替えられるはず");
+        .expect("the switcher thread panicked")
+        .expect("switching should succeed after the guard is released");
 
     assert!(
         !finished_inside_the_snapshot,
-        "スナップショットを持っている間に change_language が通ってしまった。\n\
-         ページの途中でロケールが差し替わりうる（1 枚の中で en と ja が混ざる）"
+        "change_language got through while the snapshot was held.\n\
+         The locale can be swapped midway through a page (en and ja get mixed within one page)"
     );
 }
-/// `<h2 …>` の中身。
+/// The contents of `<h2 …>`.
 ///
-/// 開きタグの `>` から数えるので、見出しのスタイルを変えてもここは赤くならない
-/// （属性の写しを置くと、実装の見た目を触っただけでテストが落ちる）。
+/// It counts from the `>` of the opening tag, so this does not turn red when the heading's style
+/// changes (placing a copy of the attributes would make the test fail just by touching the
+/// implementation's look).
 fn heading(page: &str) -> &str {
     let inner = between(page, "<h2", "</h2>");
     inner
         .split_once('>')
-        .unwrap_or_else(|| panic!("<h2 の開きタグが閉じていない:\n{inner}"))
+        .unwrap_or_else(|| panic!("the opening tag of <h2 is not closed:\n{inner}"))
         .1
 }
 
-/// `page` の中で `open` と `close` に挟まれた最初の部分。
+/// The first part of `page` that is sandwiched between `open` and `close`.
 fn between<'a>(page: &'a str, open: &str, close: &str) -> &'a str {
     let rest = page
         .split_once(open)
-        .unwrap_or_else(|| panic!("{open} が見つからない:\n{page}"))
+        .unwrap_or_else(|| panic!("{open} not found:\n{page}"))
         .1;
     rest.split_once(close)
-        .unwrap_or_else(|| panic!("{close} が見つからない:\n{page}"))
+        .unwrap_or_else(|| panic!("{close} not found:\n{page}"))
         .0
 }

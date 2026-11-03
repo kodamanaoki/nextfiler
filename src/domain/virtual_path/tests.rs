@@ -2721,7 +2721,7 @@ fn test_from_string_unencoded_japanese_in_sharepoint_url() {
     // `共` = U+5171, UTF-8: E5 85 B1
     assert!(
         stored.contains("%E5%85%B1"),
-        "'共' must be encoded as %E5%85%B1, got: {}",
+        "`共` must be encoded as %E5%85%B1, got: {}",
         stored
     );
 }

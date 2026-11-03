@@ -1,34 +1,37 @@
-//! `WindowState` を借用したまま自窓へ同期メッセージを送って `wnd_proc` へ再入しないことを、
-//! 書き方の側で縛る（#1896）。
+//! Restricts, on the side of how code is written, that a synchronous message is not sent to the
+//! own window while `WindowState` is borrowed, re-entering `wnd_proc` (#1896).
 //!
-//! メインウィンドウの `wnd_proc` は `GWLP_USERDATA` から `&mut WindowState` を作る。したがって
-//! **借用を持っている側が自窓へ `SendMessageW` を送ると、送信中は同じオブジェクトへの排他参照が
-//! 2 本生きる**（Rust 上は未定義動作）。同期送信なので、`PostMessageW` のように「呼び出し元の
-//! 借用が閉じてから届く」ことも無い。
+//! The main window's `wnd_proc` builds `&mut WindowState` from `GWLP_USERDATA`. Therefore, **if
+//! the side holding a borrow sends `SendMessageW` to its own window, two exclusive references to
+//! the same object are alive during the send** (undefined behavior in Rust). It is a synchronous
+//! send, so unlike `PostMessageW` it also does not "arrive after the caller's borrow has closed".
 //!
-//! #1725（`tests/popup_state_borrow_test.rs`）が塞いだのは同じ族の別種——ポップアップの
-//! モーダルループが `DispatchMessageW` で再入させる形だった。こちらは**ポップアップを介さず
-//! こちらから明示的に送る**ぶん経路が短く、見つけにくい。実際 #1896 の時点で 4 か所あり、
-//! うち 1 つは「`view_mode.rs` のパターンに合わせる」とコメントに書かれた**写し**だった。
+//! What #1725 (`tests/popup_state_borrow_test.rs`) blocked was another kind of the same family —
+//! the form where a pop-up's modal loop re-enters via `DispatchMessageW`. This one is **sent
+//! explicitly from our side without going through a pop-up**, so the route is shorter and harder
+//! to find. In fact there were 4 places as of #1896, and one of them was a **copy** whose comment
+//! said "match the pattern of `view_mode.rs`".
 //!
-//! # 何を禁じるか
+//! # What it forbids
 //!
-//! [`REENTRANT_MESSAGES`] の同期送信。この 2 つを扱うのは `main_window.rs` の最終 `match` と
-//! `main_window/layout.rs` の 1 腕だけで、**どちらの腕も `&mut *state_ptr` を作る**。送る代わりに
-//! 受け側の本体（`CommandHandler::handle` / `LayoutController::apply_size`）を直に呼べば、
-//! 呼び出し元が既に持っている `&mut` を渡すだけで済み、実行順も変わらない（どちらの腕も
-//! `DefWindowProc` へ落ちない）。`input.rs` の `WM_APPCOMMAND` 腕は元からこの形だった。
+//! The synchronous send of [`REENTRANT_MESSAGES`]. The only places that handle these two are the
+//! final `match` of `main_window.rs` and one arm of `main_window/layout.rs`, and **both arms build
+//! `&mut *state_ptr`**. Instead of sending, calling the receiving body directly
+//! (`CommandHandler::handle` / `LayoutController::apply_size`) only requires passing the `&mut`
+//! the caller already holds, and the execution order does not change either (neither arm falls
+//! through to `DefWindowProc`). The `WM_APPCOMMAND` arm of `input.rs` had this form from the start.
 //!
-//! # 1 段だけ見ても足りない
+//! # Looking one level is not enough
 //!
-//! 送信そのものはヘルパーに畳まれていることがあり、そのヘルパーは `HWND` しか受け取らない。
-//! 借用を持っているのは**その呼び出し元**なので、#1725 と同じく**呼び出しを遡った推移閉包**を
-//! 見る。実際 `popup_host::forward_as_command`（#1725 の合流点）と、子ウィンドウが親へ
-//! `WM_COMMAND` を回す `toolbar::perform` / `drive_bar::notify_parent` がこの形をしている。
-//! どれも借用の外から呼ばれているので通るが、それは**閉包を見て初めて言えること**で、
-//! 「ファイルを名指しして除外する」形では確かめられない。
+//! The send itself may be folded into a helper, and that helper receives only an `HWND`. The one
+//! holding the borrow is **the caller of that helper**, so as in #1725 this looks at **the
+//! transitive closure traced backward through calls**. In fact `popup_host::forward_as_command`
+//! (the merge point of #1725) and `toolbar::perform` / `drive_bar::notify_parent`, where a child
+//! window passes `WM_COMMAND` to its parent, have this shape. All of them are called outside a
+//! borrow, so they pass, but that is **something that can be said only after looking at the
+//! closure**, and it cannot be confirmed in the form of "name the file and exclude it".
 //!
-//! 走査は [`common::fn_scan`] を `tests/popup_state_borrow_test.rs` と共有する。
+//! The scan shares [`common::fn_scan`] with `tests/popup_state_borrow_test.rs`.
 
 use std::collections::BTreeSet;
 
@@ -36,13 +39,14 @@ mod common;
 
 use common::fn_scan::{Func, all_functions, state_borrowers_reaching};
 
-/// 受け側の腕が `&mut WindowState` を作るメッセージ。
+/// Messages whose receiving arm builds `&mut WindowState`.
 const REENTRANT_MESSAGES: [&str; 2] = ["WM_COMMAND", "WM_SIZE"];
 
-/// `SendMessageW(` の呼び出しの引数リストを、対応する `)` まで（改行を跨いで）取り出す。
+/// Extracts the argument list of a `SendMessageW(` call up to the matching `)` (across newlines).
 ///
-/// 引数の中の括弧（`Some(WPARAM(0))` 等）を数えるので、`SendMessageW(hwnd, WM_SIZE, …)` の
-/// 第 2 引数だけを見たいときに次の呼び出しまで飲み込まない。
+/// It counts the parentheses inside the arguments (`Some(WPARAM(0))` etc.), so when only the
+/// second argument of `SendMessageW(hwnd, WM_SIZE, …)` is wanted, it does not swallow the next
+/// call.
 fn send_message_args(text: &str) -> Vec<String> {
     const NEEDLE: &str = "SendMessageW(";
     let chars: Vec<char> = text.chars().collect();
@@ -73,7 +77,8 @@ fn send_message_args(text: &str) -> Vec<String> {
     out
 }
 
-/// この関数の本体が再入メッセージを同期送信しているなら、そのメッセージ名。
+/// If the body of this function synchronously sends a re-entrant message, the name of that
+/// message.
 fn sends_reentrant_message(f: &Func) -> Option<&'static str> {
     send_message_args(&f.body).into_iter().find_map(|args| {
         REENTRANT_MESSAGES
@@ -83,13 +88,14 @@ fn sends_reentrant_message(f: &Func) -> Option<&'static str> {
     })
 }
 
-/// 走査器が**完全修飾パスの呼び出し**を解決できること。
+/// The scanner can resolve **calls with a fully qualified path**.
 ///
-/// #1896 の変異検証で見つかった取りこぼしの固定。`dispatch` から
-/// `crate::presentation::windows::window_state::popup_host::forward_as_command(…)` を呼ぶ形へ
-/// 変異させても、走査器が `::` に続く識別子を丸ごと読み飛ばしていたため閉包が伸びず、
-/// **下の検査が緑のままだった**。ここが緩むと `nothing_holds_window_state_across_a_self_send` も
-/// `tests/popup_state_borrow_test.rs` の推移閉包も、赤くならない形で効かなくなる。
+/// This pins a miss found by the mutation check of #1896. Even when `dispatch` was mutated into
+/// calling `crate::presentation::windows::window_state::popup_host::forward_as_command(…)`, the
+/// scanner skipped the whole identifier following `::`, so the closure did not grow and **the
+/// check below stayed green**. If this loosens, both
+/// `nothing_holds_window_state_across_a_self_send` and the transitive closure of
+/// `tests/popup_state_borrow_test.rs` stop working without turning red.
 #[test]
 fn the_scanner_resolves_fully_qualified_calls() {
     let f = Func {
@@ -110,25 +116,30 @@ bare_helper(window);
 
     assert!(
         has(Some("popup_host"), "forward_as_command"),
-        "完全修飾パスの呼び出しを拾えていない。修飾子は最後の 1 段（`popup_host`）で解決する: \
-         {calls:?}"
+        "a call with a fully qualified path is not picked up. The qualifier is resolved by the \
+         last segment (`popup_host`): {calls:?}"
     );
-    assert!(has(Some("Self"), "apply_size"), "`Self::` を拾えていない");
+    assert!(has(Some("Self"), "apply_size"), "`Self::` is not picked up");
     assert!(
         has(Some("LayoutController"), "relayout"),
-        "`Type::` を拾えていない"
+        "`Type::` is not picked up"
     );
-    assert!(has(None, "bare_helper"), "修飾無しの呼び出しを拾えていない");
+    assert!(
+        has(None, "bare_helper"),
+        "a call without a qualifier is not picked up"
+    );
     assert!(
         !has(None, "forward_as_command"),
-        "修飾付きの呼び出しを修飾無しとしても数えている。同名の自由関数へ誤って当たる"
+        "a qualified call is also counted as unqualified; it wrongly hits a free function of the \
+         same name"
     );
 }
 
-/// 再入メッセージを同期送信する経路の関数が、`WindowState` を借用で受け取っていないこと。
+/// A function on a route that synchronously sends a re-entrant message does not receive
+/// `WindowState` by borrow.
 ///
-/// 場所を名指ししないので、次に「レイアウトを引き直したい」「コマンドへ合流させたい」と
-/// 思った人が同じ形を書き写した時にも効く——#1896 の 4 か所はそうやって増えた。
+/// It does not name locations, so it also works when the next person who wants to "recompute the
+/// layout" or "merge into a command" copies the same form — the 4 places of #1896 grew that way.
 #[test]
 fn nothing_holds_window_state_across_a_self_send() {
     let funcs = all_functions();
@@ -140,24 +151,25 @@ fn nothing_holds_window_state_across_a_self_send() {
         .map(|(i, _)| i)
         .collect();
     let offenders: Vec<String> =
-        state_borrowers_reaching(&funcs, seeds, 5, "再入メッセージを送る関数")
+        state_borrowers_reaching(&funcs, seeds, 5, "a function sending a re-entrant message")
             .into_iter()
             .map(|i| &funcs[i])
             .map(|f| {
                 let via = sends_reentrant_message(f)
-                    .map(|m| format!("（{m} を直接送っている）"))
-                    .unwrap_or_else(|| "（送る関数を呼んでいる）".to_string());
+                    .map(|m| format!(" (sends {m} directly)"))
+                    .unwrap_or_else(|| " (calls a function that sends)".to_string());
                 format!("{}: {}{via}", f.file, f.signature.trim())
             })
             .collect();
 
     assert!(
         offenders.is_empty(),
-        "`WindowState` を借用したまま自窓へ `WM_COMMAND` / `WM_SIZE` を同期送信する経路がある。\
-         受け側の腕は `GWLP_USERDATA` から `&mut WindowState` を作るので、送信中は排他参照が \
-         2 本生きる（#1896）。呼び出し元は既に借用を持っているのだから、受け側の本体 \
-         （`CommandHandler::handle` / `LayoutController::apply_size` / `LayoutController::relayout`）\
-         を直に呼ぶこと:\n{}",
+        "there is a route that synchronously sends `WM_COMMAND` / `WM_SIZE` to the own window \
+         while `WindowState` is borrowed. The receiving arm builds `&mut WindowState` from \
+         `GWLP_USERDATA`, so two exclusive references are alive during the send (#1896). The \
+         caller already holds the borrow, so call the receiving body directly \
+         (`CommandHandler::handle` / `LayoutController::apply_size` / \
+         `LayoutController::relayout`):\n{}",
         offenders.join("\n")
     );
 }

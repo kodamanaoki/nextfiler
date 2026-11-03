@@ -224,8 +224,8 @@ mod tests {
         // candidates on the romaji side).
         let dict = MigemoDictionary::parse("しん\t新\nしな\t品\n");
         let set = build("sin", &dict).unwrap();
-        assert!(set.matches_prefix("新製品.txt"), "しん → 新");
-        assert!(set.matches_prefix("品質管理.txt"), "しな → 品");
+        assert!(set.matches_prefix("新製品.txt"), "`しん` → `新`");
+        assert!(set.matches_prefix("品質管理.txt"), "`しな` → `品`");
     }
 
     #[test]

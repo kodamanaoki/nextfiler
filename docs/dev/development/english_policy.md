@@ -18,7 +18,7 @@ is merged (§3.4).
 | D1 | #2593 | This policy, the [glossary](../glossary.md), the English catalog's term fixes, and the guards in §6 | — |
 | D2 | #2594 | User-facing text: `README.md`, `docs/user/**`, `packaging/README.dist.md`, `SECURITY.md`, `CONTRIBUTING.md`, and the headings that `src/third_party_licenses.rs` writes into `THIRD-PARTY-NOTICES.md` | 11 Markdown files (6 in `docs/user`), about 4,000 lines |
 | D3 | #2595 | `docs/dev/**` | 64 files (all of `docs/dev` except this policy and the glossary), about 38,000 lines; done in #2854–#2858, which also dropped the Markdown half of the Japanese spelling tables (§2) |
-| D4 | #2596 | Comments (including doc comments) and non-catalog string literals (§3.3) in `src/`, `tests/`, `build.rs`, `Cargo.toml`, `packaging/*.ps1`, `.github/workflows/*.yml` | 125,000 Japanese comment lines; split per §5 |
+| D4 | #2596 | Comments (including doc comments) and non-catalog string literals (§3.3) in `src/`, `tests/`, `build.rs`, `Cargo.toml`, `packaging/*.ps1`, `.github/workflows/*.yml` | 125,000 Japanese comment lines; split per §5 and done in #2859–#2872, the last of which extended the guard of §6.3 to log, panic and assertion messages |
 | D5 | #2597 | Commit messages, PR bodies, Issues, `.github/ISSUE_TEMPLATE/*`, and the operating rules in `guide.md` | — |
 | D6 | #2598 | The agent configuration under `.claude/` (not tracked by this repository) | — |
 
@@ -103,8 +103,9 @@ From the day this document is merged:
   out in #2592 (#2825–#2839). `tests/english_docs_test.rs` enforces it (§6.2).
 - Edits to a document that is still Japanese stay in Japanese, so that a file is never half and
   half; it is translated as a whole in D2/D3.
-- New comments follow the language of the file they are in until that file's D4 unit is done.
-  A new source file is written in English, so that D4 does not grow while it runs.
+- New comments followed the language of the file they were in until that file's D4 unit was done,
+  and a new source file was written in English, so that D4 did not grow while it ran. Since D4
+  finished (#2872) every comment and every log, panic and assertion message is written in English.
   `tests/english_comments_test.rs` enforces it (§6.3).
 - Commit messages, PRs and Issues are written in English from the day D5 (#2597) is merged; until
   then they stayed in Japanese. Their format — the commit subject, the PR body and the Issue
@@ -206,8 +207,8 @@ The exact file list of each unit is its section of `tests/fixtures/english_comme
 (§6.3), not this table. Units do not overlap, and two units never run against the same files at
 once. D4-1 to D4-13 may run in any order; D4-14 runs last.
 
-D4-14 ends D4 by extending the guard of §6.3 to log, panic and assertion messages: they must not
-contain Japanese (test data is exempt, §2).
+D4-14 ended D4 by extending the guard of §6.3 to log, panic and assertion messages: they must not
+contain Japanese (test data is exempt, §2). The pending list has been empty since then.
 
 ---
 
@@ -248,13 +249,21 @@ not Markdown: from D5 (#2597) on they must not contain Japanese, with no pending
 
 `tests/english_comments_test.rs` is the same guard for everything else that is tracked, added at the
 start of D4 (#2596) rather than its end, so that §3.4's "a new source file is written in English"
-holds while D4 runs:
+held while D4 ran:
 
-- **Rust sources**: the comments, doc comments included, must not contain Japanese. String
-  literals are not checked until D4-14 (§5), because Japanese test data is legitimate (§2).
-  Japanese quoted in a code span or a code fence inside a comment is treated as test data. The
-  guard cannot tell a quoted Japanese sentence from data, so prose put in backticks passes it;
-  review catches that.
+- **Rust sources**: the comments, doc comments included, must not contain Japanese. Japanese
+  quoted in a code span or a code fence inside a comment is treated as test data. The guard cannot
+  tell a quoted Japanese sentence from data, so prose put in backticks passes it; review catches
+  that.
+- **Log, panic and assertion messages** (added in D4-14, #2872): the message argument of the log
+  macros, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `expect` / `expect_err` and
+  `assert!` / `assert_eq!` / `assert_ne!` (and their `debug_` forms) must not contain Japanese
+  outside a code span. Test data is told apart by position and by backticks: only the message
+  argument is read, so the expected value of `assert_eq!(name, expected)` is not checked even when
+  it is a Japanese file name, and Japanese test data quoted inside a message goes in backticks, as
+  in a comment. A message built with `format!` in place (`.expect(&format!("…"))`) is read like a
+  literal one. Other string literals — a `format!` text kept in a variable, the `eprintln!` of a
+  tool — are not checked; review catches those.
 - **Every other tracked text file** — scripts, workflows, `Cargo.toml`, icons, manifests — must
   not contain Japanese anywhere. Markdown is left to §6.2; the catalogs (`assets/i18n/`) and
   `tests/fixtures/` are exempt (§2).
@@ -262,4 +271,5 @@ holds while D4 runs:
 A file may contain Japanese only while it is listed in `tests/fixtures/english_comments_pending.txt`,
 under the heading of its unit. A listed file that no longer contains Japanese fails, so each unit
 removes its section in its own PR. The only file that may be added is one split out of a listed
-file (a module split moves its comments); it goes under the same unit.
+file (a module split moves its comments); it goes under the same unit. The list has been empty
+since D4-14 (#2872).

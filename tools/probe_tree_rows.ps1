@@ -1,74 +1,90 @@
 #requires -Version 7
 <#
 .SYNOPSIS
-    NextFiler のツリー（ctrl id 4）の行座標を機械的に割り出し、任意の行を展開して結果を観測する (#1573)。
+    Mechanically works out the row coordinates of the tree of NextFiler (ctrl id 4), expands an arbitrary row, and observes the result (#1573).
 
 .DESCRIPTION
-    自前描画ビュー（`NextFilerItemListView`）には `TVM_*` の類が無いため、外から行を叩くには
-    クライアント座標を自分で計算するしかない。このスクリプトはその計算に必要な地の情報を
-    すべて 1 回の実行で出す。
+    The self-drawn view (`NextFilerItemListView`) has nothing like `TVM_*`, so the only way to hit
+    a row from outside is to calculate the client coordinates yourself. This script outputs, in a
+    single run, all the base information needed for that calculation.
 
-      1. メイン窓の window rect / client rect（スクリーン座標）と、両者のズレ（非クライアント枠）
-      2. 子コントロールのスクリーン座標 rect と、PrintWindow 画像上の座標
-      3. ツリーの DPI・行高・インデント幅・展開トグル glyph の矩形
-      4. `GetScrollInfo(SB_VERT)` から求めた**可視ツリーの総行数**（＝展開結果の観測点）
+      1. The window rect / client rect of the main window (screen coordinates), and the gap
+         between the two (the non-client frame)
+      2. The screen-coordinate rects of the child controls, and the coordinates on the
+         PrintWindow image
+      3. The DPI of the tree, the row height, the indent width, and the rect of the expand-toggle
+         glyph
+      4. **The total number of rows of the visible tree** obtained from `GetScrollInfo(SB_VERT)`
+         (= the observation point for the result of an expansion)
 
-    座標系の対応は次の 1 本で、引き算 1 回では合わない（詳細は
-    docs/dev/development/view_row_coordinates.md）。
+    The correspondence of the coordinate systems is the following one, and a single subtraction
+    does not match (for details see docs/dev/development/view_row_coordinates.md).
 
-        画像(ix,iy) → スクリーン(ix + mainWindowRect.L, iy + mainWindowRect.T)
-                     → ScreenToClient(対象の子窓)
+        image(ix,iy) -> screen(ix + mainWindowRect.L, iy + mainWindowRect.T)
+                     -> ScreenToClient(the target child window)
 
-    `-Expand` を付けると対象行を展開し、展開前後の行数・アドレスバー・ステータスバーを
-    並べて出す。判定はキャプチャの判読ではなくこの数値で行う。
+    With `-Expand`, it expands the target row and outputs the row count, address bar and status
+    bar before and after side by side. The decision is made by these numbers, not by reading a
+    capture.
 
 .PARAMETER Exe
-    起動する実行ファイル。既定は target/debug/nextfiler.exe。
+    The executable to launch. The default is target/debug/nextfiler.exe.
 
 .PARAMETER StartPath
-    起動時に開くフォルダー（実在するローカルディレクトリのみ）。
+    The folder to open at startup (only an existing local directory).
 
 .PARAMETER AttachPid
-    既に起動しているプロセスへ接続する。指定すると起動もプロセス終了も行わない。
+    Attaches to an already running process. When specified, it neither starts nor terminates the
+    process.
 
 .PARAMETER TreeRow
-    対象にするツリーの表示行（0 始まり）。負値は末尾からの指定で、既定の -1 は最終行
-    （＝ツリー最後のルートであるごみ箱。src/presentation/windows/main_window_initializer.rs）。
+    The display row of the tree to target (0-based). A negative value counts from the end, and the
+    default -1 is the last row (= the Recycle Bin, the last root of the tree.
+    src/presentation/windows/main_window_initializer.rs).
 
 .PARAMETER TreeLevel
-    対象行の階層（0 = トップレベルのルート）。展開トグル glyph の x はこの値だけ右へずれるため、
-    `-Expand click` では**必ず対象行の実際の階層に合わせる**こと。起動直後のツリーにも
-    ピン留め・ドライブ・クラウド・WSL の配下（level 1）が展開済みで並んでいる。値がずれると
-    glyph の外を押すことになり、展開ではなく行の選択＋ナビゲーションになる。
+    The level of the target row (0 = a top-level root). The x of the expand-toggle glyph shifts to
+    the right by this value, so with `-Expand click` **always match it to the actual level of the
+    target row**. Even the tree right after startup has the items under pinned, drives, cloud and
+    WSL (level 1) already expanded and lined up. If the value is off, it presses outside the
+    glyph, and that becomes the selection of a row + navigation instead of an expansion.
 
 .PARAMETER Expand
-    none  … 座標と行数を出すだけ（既定）
-    keys  … ツリーへフォーカスを移し Home/End+↓ で対象行へ、→ で展開する
-    click … 対象行の展開トグル glyph のクライアント座標を計算してクリックする
+    none  ... only output the coordinates and the row count (the default)
+    keys  ... move the focus to the tree, go to the target row with Home/End+Down, and expand
+              with Right
+    click ... calculate the client coordinates of the expand-toggle glyph of the target row and
+              click them
 
 .PARAMETER ExpandWaitSec
-    展開ジョブ（Concurrent レーン）の完了を待つ上限秒。行数が増え、かつ変化が止まるまで待つ。
+    The upper limit in seconds to wait for the completion of the expansion job (Concurrent lane).
+    It waits until the row count has increased and the change has stopped.
 
 .PARAMETER Capture
-    PrintWindow のキャプチャ PNG の書き出し先。指定すると画像座標の対応も検算できる。
+    Where to write the PNG of the PrintWindow capture. When specified, the correspondence of the
+    image coordinates can also be cross-checked.
 
 .PARAMETER GroundTruthCsidl
-    展開結果と突き合わせる OS 側の件数を、この CSIDL のシェルフォルダーから**同じタイミングで**
-    数える（10 = ごみ箱）。ごみ箱の中身は分単位で変わるので、別々に採った数字を比べてはいけない。
+    Counts the number on the OS side to match against the expansion result from the shell folder
+    of this CSIDL **at the same timing** (10 = Recycle Bin). The contents of the Recycle Bin change
+    by the minute, so numbers taken separately must not be compared.
 
 .PARAMETER SettleMs
-    自分で起動したときに、窓が出てから測り始めるまでの待ち時間。既定 4000。
+    When launching it yourself, the wait from the window appearing until the measurement starts.
+    The default is 4000.
 
 .PARAMETER Wait
-    他インスタンスが動いていたら終了を待ってから起動する（既定は中止）。
+    If another instance is running, wait for it to exit and then launch (the default is to abort).
 
 .PARAMETER WaitTimeoutSec
-    `-Wait` で他インスタンスの終了を待つ上限秒。既定 300。
+    The upper limit in seconds to wait for another instance to exit with `-Wait`. The default is
+    300.
 
 .PARAMETER KeepOpen
-    計測後もアプリを起動したままにする。**呼び出し元のシェルはアプリが終了するまで戻らない**
-    （アプリが標準出力を継承するため）。起動しっぱなしにして後から `-AttachPid` したいなら、
-    アプリ側を `Start-Process -RedirectStandardOutput <file> -PassThru` で別に起こしてから attach する。
+    Leaves the app running after the measurement. **The calling shell does not return until the
+    app exits** (because the app inherits the standard output). If you want to leave it running
+    and `-AttachPid` later, start the app separately with `Start-Process -RedirectStandardOutput
+    <file> -PassThru` and then attach.
 
 .EXAMPLE
     pwsh -NoProfile -File tools/probe_tree_rows.ps1
@@ -99,8 +115,9 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------------------
 # P/Invoke
 # ---------------------------------------------------------------------------
-# System.Drawing は PowerShell 側で先に読み込ませ、その実体を Add-Type へ渡す
-# （Drawing.Common → Primitives → GdiPlus と参照が芋づるで要るため。driver.ps1 と同じ手当て）。
+# Have PowerShell load System.Drawing first and hand its actual assembly to Add-Type (because the
+# references are needed in a chain: Drawing.Common -> Primitives -> GdiPlus. The same remedy as
+# driver.ps1).
 $null = New-Object System.Drawing.Bitmap 1, 1
 $refs = @([System.Drawing.Bitmap].Assembly.Location) + (
     [System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() | ForEach-Object {
@@ -144,11 +161,11 @@ public static class NfProbe {
   delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc p, IntPtr l);
 
-  // PER_MONITOR_AWARE_V2。GetWindowRect が仮想化された座標を返さないよう最初に呼ぶ。
+  // PER_MONITOR_AWARE_V2. Call it first so GetWindowRect does not return virtualized coordinates.
   public static void Dpi() { SetProcessDpiAwarenessContext((IntPtr)(-4)); }
 
-  // 子コントロール一覧。1 行 = "id|class|visible|L|T|R|B"（スクリーン座標）。
-  // コールバックから外へ値を持ち出せないので、静的な StringBuilder へ溜めて後で返す。
+  // The list of child controls. 1 line = "id|class|visible|L|T|R|B" (screen coordinates).
+  // A value cannot be carried out of the callback, so accumulate it in a static StringBuilder, return it later.
   static StringBuilder _rows;
   public static string Children(IntPtr root) {
     _rows = new StringBuilder();
@@ -162,16 +179,16 @@ public static class NfProbe {
     return _rows.ToString();
   }
 
-  // WM_GETTEXT。GetWindowTextW はプロセス跨ぎのコントロールに効かないが、こちらは USER32 が
-  // マーシャルするので通る。
+  // WM_GETTEXT. GetWindowTextW does not work on a control across processes, but this one goes
+  // through because USER32 marshals it.
   public static string TextOf(IntPtr h) {
     var sb = new StringBuilder(4096);
     SendMessageW(h, 0x000D, (IntPtr)sb.Capacity, sb);
     return sb.ToString();
   }
 
-  // PrintWindow(PW_RENDERFULLCONTENT)。画面キャプチャ（BitBlt）はこの環境では真っ黒になり、
-  // 以後の PrintWindow まで汚染するので使わない。
+  // PrintWindow(PW_RENDERFULLCONTENT). A screen capture (BitBlt) comes out completely black in
+  // this environment and contaminates even the later PrintWindow, so it is not used.
   public static bool CaptureTo(IntPtr hwnd, string path) {
     RECT r; if (!GetWindowRect(hwnd, out r)) return false;
     int w = r.R - r.L, h = r.B - r.T;
@@ -190,16 +207,17 @@ public static class NfProbe {
 
 [NfProbe]::Dpi()
 
-# --- ソースと一致させる定数（src/presentation/itemviews/item_list_view.rs:96-108） -------------
-# 96 DPI 基準の論理値。ここを実測ではなくソースの定数から起こすのが要点で、
-# 画像を判読しないぶん「見えているから合っている」型の誤読が起こらない。
-$ROW_HEIGHT       = 20   # scale される
-$INDENT_PER_LEVEL = 16   # scale される
-$CHECKBOX_SIZE    = 13   # scale される（展開トグル glyph はチェックボックスと同じ矩形）
-$CELL_PADDING     = 4    # ★ checkbox_rect / name_cell_geometry では scale されない
-$ICON_SIZE        = 16   # scale される（名前セルのアイコン）
-$COL_MIN_WIDTH    = 40   # scale される（名前テキストへ残す最小幅 = 頭打ちの根拠, #1907）
-$TREE_HEADER_H    = 0    # build_tree_metrics は header_height = 0
+# --- Constants to match the source (src/presentation/itemviews/item_list_view.rs:96-108) --------
+# Logical values at 96 DPI. The point is to derive them from the constants in the source rather
+# than from measurement; since no image is read, the "it looks right so it is right" kind of
+# misreading cannot occur.
+$ROW_HEIGHT       = 20   # scaled
+$INDENT_PER_LEVEL = 16   # scaled
+$CHECKBOX_SIZE    = 13   # scaled (the expand-toggle glyph is the same rect as the checkbox)
+$CELL_PADDING     = 4    # ★ not scaled in checkbox_rect / name_cell_geometry
+$ICON_SIZE        = 16   # scaled (the icon of the name cell)
+$COL_MIN_WIDTH    = 40   # scaled (the minimum width left for the name text = the basis of the cap, #1907)
+$TREE_HEADER_H    = 0    # build_tree_metrics has header_height = 0
 
 $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101
 $WM_LBUTTONDOWN = 0x0201; $WM_LBUTTONUP = 0x0202
@@ -229,9 +247,9 @@ function Get-Children([IntPtr]$root) {
     $out
 }
 
-# 可視ツリーの総行数。ビューは update_scrollbar で nMax = content_height() = 総行数 × 行高 を
-# 入れている（src/presentation/itemviews/item_list_view.rs / layouter.rs）。GetScrollInfo は
-# ポインタを運ばないのでクロスプロセスでも読める。
+# The total number of rows of the visible tree. The view puts nMax = content_height() = total rows
+# × row height in update_scrollbar (src/presentation/itemviews/item_list_view.rs / layouter.rs).
+# GetScrollInfo carries no pointer, so it can be read across processes too.
 function Get-TreeRowCount([IntPtr]$tree, [int]$rowH) {
     $si = New-Object NfProbe+SCROLLINFO
     $si.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf([type]'NfProbe+SCROLLINFO')
@@ -256,22 +274,25 @@ function Send-Click([IntPtr]$hwnd, [int]$x, [int]$y) {
     Start-Sleep -Milliseconds 200
 }
 
-# 対象行を可視範囲へ入れる。
+# Bring the target row into the visible range.
 #
-# `row_rect` は画面外の y を返し得る契約なので、`row * row_h - nPos` をそのままクリックすると
-# **窓の外を押して no-op になる**。no-op はアドレスバーも行数も動かさないため、後段のどの
-# 判定にも引っかからず「任意の行を展開できた」ような出力だけが残る。ここで必ず可視化する。
+# `row_rect` is allowed by contract to return a y outside the screen, so clicking `row * row_h -
+# nPos` as it is **presses outside the window and becomes a no-op**. A no-op moves neither the
+# address bar nor the row count, so it is caught by none of the later checks and only an output
+# that looks like "an arbitrary row could be expanded" remains. Always make it visible here.
 #
-# スクロールは `WM_VSCROLL` の `SB_LINEUP`/`SB_LINEDOWN`（`handle_vscroll` が 1 通ごとに
-# ちょうど行高ぶん動かす）で行う。必要段数をまとめて Post してから読み直し、収束するまで繰り返す。
+# Scrolling is done with `SB_LINEUP`/`SB_LINEDOWN` of `WM_VSCROLL` (`handle_vscroll` moves exactly
+# one row height per message). Post the required number of steps together, read again, and repeat
+# until it converges.
 #
-# **ビューポート高に `nPage` を使ってはいけない。** `SetScrollInfo` は `nPage` を範囲サイズ+1 へ
-# 丸めるので、内容が窓より短いときは実際のクライアント高より小さい値が返る（実測: クライアント
-# 528px に対し nPage=451）。実寸は `GetClientRect` から採る（ツリーはヘッダー無し）。
+# **Do not use `nPage` for the viewport height.** `SetScrollInfo` rounds `nPage` to the range
+# size + 1, so when the content is shorter than the window, a value smaller than the actual client
+# height is returned (measured: nPage=451 for a client of 528px). Take the real size from
+# `GetClientRect` (the tree has no header).
 function Set-RowVisible([IntPtr]$tree, [int]$rowIndex, [int]$rowH, [int]$clientH) {
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
         $si = Get-TreeRowCount $tree $rowH
-        if (-not $si) { throw "GetScrollInfo が失敗した" }
+        if (-not $si) { throw "GetScrollInfo failed" }
         $rowY = $rowIndex * $rowH - $si.NPos
         if ($rowY -ge 0 -and ($rowY + $rowH) -le $clientH) { return $si }
 
@@ -288,12 +309,13 @@ function Set-RowVisible([IntPtr]$tree, [int]$rowIndex, [int]$rowH, [int]$clientH
     }
     $si = Get-TreeRowCount $tree $rowH
     $rowY = $rowIndex * $rowH - $si.NPos
-    throw ("行 $rowIndex を可視範囲へ入れられなかった (row_y=$rowY client_h=$clientH nPos=$($si.NPos))。" +
-        "窓の外へクリックを送ると no-op になり、何も起きていないのに成功に見える。")
+    throw ("could not bring row $rowIndex into the visible range (row_y=$rowY client_h=$clientH nPos=$($si.NPos)). " +
+        "Sending a click outside the window becomes a no-op and looks like a success although nothing happened.")
 }
 
-# OS 側の独立した観測点。アプリの読みに一切依存しない数を、アプリを測ったのと同じ瞬間に採る。
-# ツリーに出るのは `is_dir()` の項目だけなので、突き合わせる相手は IsFolder の件数。
+# An independent observation point on the OS side. Take a number that does not depend at all on
+# the app's reading, at the same moment the app was measured. Only `is_dir()` items appear in the
+# tree, so what it is matched against is the count of IsFolder.
 function Get-ShellFolderCounts([int]$csidl) {
     $shell = New-Object -ComObject Shell.Application
     $items = $shell.NameSpace($csidl).Items()
@@ -301,7 +323,8 @@ function Get-ShellFolderCounts([int]$csidl) {
     [pscustomobject]@{ Total = $items.Count; Folders = $folders.Count }
 }
 
-# Win32 のフォーカスを対象の子窓へ移す。移さずに WM_KEYDOWN を投げても無反応になる。
+# Move the Win32 focus to the target child window. Throwing WM_KEYDOWN without moving it gets no
+# reaction.
 function Set-Win32Focus([IntPtr]$hwnd) {
     $tid = [NfProbe]::GetWindowThreadProcessId($hwnd, [IntPtr]::Zero)
     $me = [NfProbe]::GetCurrentThreadId()
@@ -313,7 +336,7 @@ function Set-Win32Focus([IntPtr]$hwnd) {
 }
 
 # ---------------------------------------------------------------------------
-# 起動 / attach
+# Launch / attach
 # ---------------------------------------------------------------------------
 $proc = $null
 $startedByUs = $false
@@ -321,19 +344,20 @@ $startedByUs = $false
 if ($AttachPid -gt 0) {
     $proc = Get-Process -Id $AttachPid -ErrorAction Stop
     if ($proc.ProcessName -notlike 'nextfiler*') {
-        throw "pid=$AttachPid は NextFiler ではない (name=$($proc.ProcessName))"
+        throw "pid=$AttachPid is not NextFiler (name=$($proc.ProcessName))"
     }
 } else {
-    if (-not (Test-Path $Exe)) { throw "exe not found: $Exe  (cargo build してから実行する)" }
+    if (-not (Test-Path $Exe)) { throw "exe not found: $Exe  (run cargo build first)" }
     $exeFull = (Resolve-Path $Exe).ProviderPath
 
-    # 単一インスタンス IPC (#487)。先行インスタンスが居ると起動は引数を転送して即終了し、
-    # 窓が出ない／他人の窓を測る、になる。他人を kill はしない。
+    # Single-instance IPC (#487). If an earlier instance exists, the launch forwards its arguments
+    # and exits at once, which results in no window appearing / measuring someone else's window.
+    # Do not kill someone else's.
     $existing = Get-NfInstances
     if ($existing.Count -gt 0) {
         $lines = ($existing | ForEach-Object { "  pid=$($_.ProcessId) $($_.ExecutablePath)" }) -join "`n"
         if (-not $Wait) {
-            throw "NextFiler が既に起動している。-Wait で終了を待つか、-AttachPid で接続する。`n$lines"
+            throw "NextFiler is already running. Wait for it to exit with -Wait, or attach with -AttachPid.`n$lines"
         }
         Write-Output "waiting for existing instance(s) to exit (timeout ${WaitTimeoutSec}s)...`n$lines"
         $deadline = [DateTime]::UtcNow.AddSeconds($WaitTimeoutSec)
@@ -349,7 +373,7 @@ if ($AttachPid -gt 0) {
     $psi.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
     if ($StartPath) {
         $resolved = Resolve-Path $StartPath
-        if ($resolved.Provider.Name -ne 'FileSystem') { throw "StartPath はローカルの実ディレクトリのみ: $StartPath" }
+        if ($resolved.Provider.Name -ne 'FileSystem') { throw "StartPath must be an existing local directory: $StartPath" }
         $psi.ArgumentList.Add($resolved.ProviderPath)
     }
     $proc = [System.Diagnostics.Process]::Start($psi)
@@ -358,24 +382,24 @@ if ($AttachPid -gt 0) {
 }
 
 try {
-    # --- メイン窓 -----------------------------------------------------------
+    # --- Main window --------------------------------------------------------
     $main = [IntPtr]::Zero
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     while ([DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 200
         $proc.Refresh()
         if ($startedByUs -and $proc.HasExited) {
-            throw "window が出る前にプロセスが終了した (exit=$($proc.ExitCode))。単一インスタンス転送か起動時 panic を疑う。"
+            throw "the process exited before the window appeared (exit=$($proc.ExitCode)). Suspect the single-instance forwarding or a panic at startup."
         }
         if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $main = $proc.MainWindowHandle; break }
     }
     if ($main -eq [IntPtr]::Zero) { throw "no main window within timeout" }
     if ($startedByUs) { Start-Sleep -Milliseconds $SettleMs }
 
-    # --- 座標系の対応 -------------------------------------------------------
-    # PrintWindow の画像は window rect（非クライアント込み）を写す。したがって画像座標の
-    # 原点は client rect ではなく window rect の左上。ここを取り違えると枠 + タイトルバー
-    # のぶんだけ縦にズレる。
+    # --- Correspondence of the coordinate systems ---------------------------
+    # The image of PrintWindow shows the window rect (including the non-client area). So the origin
+    # of the image coordinates is the top left of the window rect, not of the client rect. If this
+    # is mixed up, it shifts vertically by the frame + the title bar.
     $wr = New-Object NfProbe+RECT; [void][NfProbe]::GetWindowRect($main, [ref]$wr)
     $cr = New-Object NfProbe+RECT; [void][NfProbe]::GetClientRect($main, [ref]$cr)
     $origin = New-Object NfProbe+POINT
@@ -385,7 +409,7 @@ try {
     Write-Output "main_window_rect=($($wr.L),$($wr.T))-($($wr.R),$($wr.B))"
     Write-Output "main_client_size=$($cr.R - $cr.L)x$($cr.B - $cr.T)"
     Write-Output "main_client_origin_screen=($($origin.X),$($origin.Y))"
-    Write-Output ("nonclient_offset=({0},{1})  # client 座標 → 画像座標はこの分だけずれる" -f `
+    Write-Output ("nonclient_offset=({0},{1})  # client coordinates -> image coordinates are shifted by this amount" -f `
         ($origin.X - $wr.L), ($origin.Y - $wr.T))
 
     $children = Get-Children $main
@@ -396,12 +420,12 @@ try {
     }
 
     $tree = ($children | Where-Object { $_.Id -eq $ID_TREE_VIEW -and $_.Visible } | Select-Object -First 1)
-    if (-not $tree) { throw "ツリー(ctrl id $ID_TREE_VIEW)が見つからない" }
+    if (-not $tree) { throw "the tree (ctrl id $ID_TREE_VIEW) was not found" }
     $treeHwnd = $tree.Hwnd
     $addr = ($children | Where-Object { $_.Id -eq $ID_ADDRESS_BAR } | Select-Object -First 1)
     $status = ($children | Where-Object { $_.Id -eq $ID_STATUS_BAR } | Select-Object -First 1)
 
-    # --- ツリーの幾何 -------------------------------------------------------
+    # --- Geometry of the tree -----------------------------------------------
     $dpi = [NfProbe]::GetDpiForWindow($treeHwnd)
     $scale = { param($v) [int]([math]::Floor($v * $dpi / 96)) }
     $rowH = & $scale $ROW_HEIGHT
@@ -419,39 +443,42 @@ try {
     Write-Output "tree_client_size=${treeClientW}x$treeClientH visible_rows=$([int][math]::Floor($treeClientH / $rowH))"
 
     $before = Get-TreeRowCount $treeHwnd $rowH
-    if (-not $before) { throw "GetScrollInfo が失敗した（ツリーの行数を読めない）" }
+    if (-not $before) { throw "GetScrollInfo failed (cannot read the row count of the tree)" }
     Write-Output "rows_before=$($before.Rows) (nMax=$($before.NMax) nPage=$($before.NPage) nPos=$($before.NPos))"
 
-    # 対象行。負値は末尾から。
+    # The target row. A negative value counts from the end.
     $rowIndex = if ($TreeRow -lt 0) { $before.Rows + $TreeRow } else { $TreeRow }
     if ($rowIndex -lt 0 -or $rowIndex -ge $before.Rows) {
-        throw "TreeRow=$TreeRow は範囲外 (rows=$($before.Rows))"
+        throw "TreeRow=$TreeRow is out of range (rows=$($before.Rows))"
     }
 
-    # 総行数の範囲内でも、スクロール位置によっては窓の外にある。可視化してから nPos を採り直す。
+    # Even within the total row count, depending on the scroll position it may be outside the
+    # window. Make it visible and then take nPos again.
     $before = Set-RowVisible $treeHwnd $rowIndex $rowH $treeClientH
-    Write-Output "scroll_pos=$($before.NPos) (行 $rowIndex を可視範囲へ入れた後)"
+    Write-Output "scroll_pos=$($before.NPos) (after bringing row $rowIndex into the visible range)"
 
-    # 展開トグル glyph の矩形。x は階層に依存する（`click_in_expander` は行の `roles.level` を
-    # `name_cell_geometry` へ渡す）ので、対象行の階層を `-TreeLevel` で必ず合わせること。ずれると
-    # glyph の外＝行本体を押すことになり、展開ではなく選択＋ナビゲーションになる。
-    #   left = col_x(0) + CELL_PADDING + indent            ※ CELL_PADDING は DPI 非スケール
+    # The rect of the expand-toggle glyph. x depends on the level (`click_in_expander` passes the
+    # `roles.level` of the row to `name_cell_geometry`), so always match the level of the target
+    # row with `-TreeLevel`. If it is off, the press lands outside the glyph = on the row body, and
+    # that becomes selection + navigation instead of an expansion.
+    #   left = col_x(0) + CELL_PADDING + indent            * CELL_PADDING is not DPI-scaled
     #   top  = row_y + (row_h - glyph) / 2
     #
-    # **インデントは頭打ちになる（#1907）。** 名前テキストへ最小幅を残す位置で止まるので、
-    # 深い階層では `level * indent_per_level` をそのまま使うと glyph より右を押す。
+    # **The indent is capped (#1907).** It stops at the position that leaves the minimum width for
+    # the name text, so at a deep level, using `level * indent_per_level` as it is presses to the
+    # right of the glyph.
     #   indent    = min(level * indent_per_level, max_indent)
     #   max_indent = col_width - CELL_PADDING - fixed - min_text
     #   fixed      = CELL_PADDING + glyph + CELL_PADDING + icon + CELL_PADDING
     #   min_text   = COL_MIN_WIDTH(40) * dpi / 96
-    # ツリーの col_width はクライアント幅（`sync_tree_column_width`）。
+    # The col_width of the tree is the client width (`sync_tree_column_width`).
     $icon = & $scale $ICON_SIZE
     $fixed = $CELL_PADDING + $glyph + $CELL_PADDING + $icon + $CELL_PADDING
     $minText = & $scale $COL_MIN_WIDTH
     $maxIndent = [math]::Max($treeClientW - $CELL_PADDING - $fixed - $minText, 0)
     $indent = [math]::Min($TreeLevel * $indentPer, $maxIndent)
     if ($indent -lt $TreeLevel * $indentPer) {
-        Write-Output "note: level $TreeLevel のインデントは頭打ち（$($TreeLevel * $indentPer) -> $indent, #1907）"
+        Write-Output "note: the indent of level $TreeLevel is capped ($($TreeLevel * $indentPer) -> $indent, #1907)"
     }
     $rowY = $TREE_HEADER_H + $rowIndex * $rowH - $before.NPos
     $glyphL = 0 + $CELL_PADDING + $indent
@@ -463,7 +490,8 @@ try {
     Write-Output "row_index=$rowIndex tree_level=$TreeLevel indent=$indent"
     Write-Output "row_y_client=$rowY row_center_client=($($indent + [int]($rowH/2)),$($rowY + [int]($rowH/2)))"
     Write-Output "expander_rect_client=($glyphL,$glyphT)-($($glyphL+$glyph),$($glyphT+$glyph)) center=($glyphCx,$glyphCy)"
-    # 検算用: 同じ点を画像座標へ写す（キャプチャと突き合わせられる）
+    # For cross-checking: map the same point to image coordinates (it can be matched against the
+    # capture)
     $p = New-Object NfProbe+POINT; $p.X = $glyphCx; $p.Y = $glyphCy
     [void][NfProbe]::ClientToScreen($treeHwnd, [ref]$p)
     Write-Output ("expander_center_screen=($($p.X),$($p.Y)) image=({0},{1})" -f ($p.X - $wr.L), ($p.Y - $wr.T))
@@ -472,35 +500,36 @@ try {
     if ($addr) { Write-Output "address_before=$addrBefore" }
     if ($status) { Write-Output "status_before=$([NfProbe]::TextOf($status.Hwnd))" }
 
-    # --- 展開 ---------------------------------------------------------------
+    # --- Expansion ----------------------------------------------------------
     if ($Expand -ne 'none') {
         Write-Output "--- expand ($Expand) ---"
-        # ground truth は展開の**直前と直後で挟む**。アプリが列挙した瞬間と OS を数えた瞬間は
-        # ずれるので、その間に対象が動くと正しい実装でも不一致になり、逆向きの変化なら不具合を
-        # 隠す。両端が一致したときだけ判定する。
+        # **Sandwich** the ground truth **just before and just after** the expansion. The moment the
+        # app enumerated and the moment the OS was counted are offset, so if the target moves in
+        # between, even a correct implementation mismatches, and a change in the opposite direction
+        # hides a bug. Decide only when both ends agree.
         $gtBefore = if ($GroundTruthCsidl -ge 0) { Get-ShellFolderCounts $GroundTruthCsidl } else { $null }
         if ($gtBefore) { Write-Output "ground_truth_before=$($gtBefore.Folders) (total=$($gtBefore.Total))" }
         if ($Expand -eq 'keys') {
             $focused = Set-Win32Focus $treeHwnd
             Write-Output "focus_hwnd=$([long]$focused) (tree=$([long]$treeHwnd))"
-            if ($focused -ne $treeHwnd) { throw "ツリーへフォーカスが移っていない。キーは届かない。" }
+            if ($focused -ne $treeHwnd) { throw "the focus did not move to the tree. Keys do not arrive." }
             if ($TreeRow -eq -1) {
-                Send-Key $treeHwnd $VK_END      # 末尾ノードへ
+                Send-Key $treeHwnd $VK_END      # to the last node
             } else {
                 Send-Key $treeHwnd $VK_HOME
                 for ($i = 0; $i -lt $rowIndex; $i++) { Send-Key $treeHwnd $VK_DOWN }
             }
-            # 選択 → ナビゲーションは非同期（ILVN_TREE_SELECTION_CHANGED → navigate_to_path）。
-            # キー直後に読むと前の場所が返る。
+            # Selection -> navigation is asynchronous (ILVN_TREE_SELECTION_CHANGED ->
+            # navigate_to_path). Reading right after the key returns the previous location.
             Start-Sleep -Milliseconds 2000
             if ($addr) { Write-Output "address_on_target=$([NfProbe]::TextOf($addr.Hwnd))" }
-            Send-Key $treeHwnd $VK_RIGHT        # 未展開なら展開（tree_expand_or_child）
+            Send-Key $treeHwnd $VK_RIGHT        # expand if not expanded (tree_expand_or_child)
         } else {
             Send-Click $treeHwnd $glyphCx $glyphCy
         }
 
-        # 展開ジョブは Concurrent レーンのワーカーで走る。固定 sleep ではなく
-        # 「増えて、かつ変化が止まる」までポーリングする。
+        # The expansion job runs on a worker of the Concurrent lane. Instead of a fixed sleep, poll
+        # until it "has increased and the change has stopped".
         $limit = [DateTime]::UtcNow.AddSeconds($ExpandWaitSec)
         $last = $before.Rows; $stable = 0
         while ([DateTime]::UtcNow -lt $limit) {
@@ -517,17 +546,18 @@ try {
         Write-Output "rows_after=$($after.Rows) (nMax=$($after.NMax) nPos=$($after.NPos))"
         Write-Output "rows_delta=$($after.Rows - $before.Rows)"
 
-        # 座標クリックで glyph を外すと、無反応にはならず**行本体のクリック**になる。行本体は
-        # 選択＋ナビゲーションで、ナビゲーション追随（sync_tree_with_current_path）が同じノードを
-        # 展開するため、**行数だけ見ると成功と見分けが付かない**（実測）。
-        # トグルのクリックは選択を動かさない（on_tree_toggle の select=false）ので、
-        # **アドレスバーが変わっていないこと**が「glyph に当たった」の判定条件になる。
+        # If a coordinate click misses the glyph, it does not get no reaction but becomes **a click
+        # on the row body**. The row body is selection + navigation, and the navigation following
+        # (sync_tree_with_current_path) expands the same node, so **looking only at the row count
+        # cannot distinguish it from a success** (measured). A click on the toggle does not move the
+        # selection (select=false of on_tree_toggle), so **the address bar not having changed** is
+        # the condition for judging "the glyph was hit".
         if ($Expand -eq 'click' -and $addr) {
             $addrNow = [NfProbe]::TextOf($addr.Hwnd)
             Write-Output "address_after=$addrNow"
             if ($addrNow -ne $addrBefore) {
-                Write-Output "WARNING: glyph を外して行本体をクリックした（address: $addrBefore -> $addrNow）。"
-                Write-Output "         行数が増えていてもトグルは押せていない。-TreeLevel を対象行の階層に合わせる。"
+                Write-Output "WARNING: missed the glyph and clicked the row body (address: $addrBefore -> $addrNow)."
+                Write-Output "         Even if the row count increased, the toggle was not pressed. Match -TreeLevel to the level of the target row."
             }
         }
 
@@ -535,18 +565,20 @@ try {
             $gtAfter = Get-ShellFolderCounts $GroundTruthCsidl
             Write-Output "ground_truth_after=$($gtAfter.Folders) (total=$($gtAfter.Total))"
             if ($gtBefore.Folders -ne $gtAfter.Folders) {
-                # 判定できるふりをしない。ごみ箱は分単位で動くので、これは普通に起こる。
-                Write-Output ("match=INDETERMINATE  # ground truth が展開中に {0} -> {1} と変化した。" -f `
+                # Do not pretend to be able to decide. The Recycle Bin moves by the minute, so this
+                # happens normally.
+                Write-Output ("match=INDETERMINATE  # the ground truth changed {0} -> {1} during the expansion." -f `
                     $gtBefore.Folders, $gtAfter.Folders)
-                Write-Output "         対象が静止している状態で再実行する。"
+                Write-Output "         Re-run while the target is at rest."
             } else {
                 Write-Output ("match={0}" -f (($after.Rows - $before.Rows) -eq $gtAfter.Folders))
             }
         }
 
         if ($Expand -eq 'keys') {
-            # 展開直後は対象ノードが選択のまま。→ をもう 1 度で先頭の子へ移り、
-            # アドレスバーが子のパスを返すかを見る（件数とは独立の 2 本目の観測点）。
+            # Right after the expansion the target node is still selected. One more Right moves to
+            # the first child, and we see whether the address bar returns the path of the child (a
+            # second observation point, independent of the count).
             Send-Key $treeHwnd $VK_RIGHT
             Start-Sleep -Milliseconds 1500
             if ($addr) { Write-Output "address_first_child=$([NfProbe]::TextOf($addr.Hwnd))" }
@@ -555,14 +587,16 @@ try {
     }
 
     if ($Capture) {
-        # 相対パスだけカレントから解決する（Join-Path は絶対パスを連結してしまう）。
+        # Resolve only a relative path from the current directory (Join-Path would concatenate an
+        # absolute path).
         $capturePath = [System.IO.Path]::GetFullPath($Capture, (Get-Location -PSProvider FileSystem).ProviderPath)
         $ok = [NfProbe]::CaptureTo($main, $capturePath)
         Write-Output "printwindow_ok=$ok capture=$capturePath"
     }
 }
 finally {
-    # kill は自分が起動した PID だけ。attach 時は決して落とさない（他セッションの検証を潰す）。
+    # Kill only the PID that we launched. Never take it down when attached (it would wreck the
+    # verification of another session).
     if ($startedByUs) {
         if ($KeepOpen) {
             Write-Output "left running pid=$($proc.Id) (stop later: Stop-Process -Id $($proc.Id))"

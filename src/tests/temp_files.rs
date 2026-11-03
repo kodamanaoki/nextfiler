@@ -1,27 +1,30 @@
-//! テストが被テストへ渡す一時ファイルを、**その兄弟ごと**回収できる形で作る（#1708）。
+//! Creates the temporary files that a test hands to the code under test in a form that can be
+//! reclaimed **together with their siblings** (#1708).
 //!
-//! # なぜ `NamedTempFile` ではないか
+//! # Why not `NamedTempFile`
 //!
-//! [`tempfile::NamedTempFile`] の `Drop` が消すのは**その 1 ファイルだけ**で、しかも
-//! `NamedTempFile::new()` はそれを `%TEMP%` **直下**に置く。被テストが同じ場所へ別の名前で
-//! 書いたものは誰の所有でもなく、テストが終わっても残り続ける。
+//! The `Drop` of [`tempfile::NamedTempFile`] deletes **only that one file**, and
+//! `NamedTempFile::new()` puts it **directly under** `%TEMP%`. What the code under test wrote to
+//! the same place under another name is owned by no one, and stays even after the test ends.
 //!
-//! 実際に残っていたのが [`ConfigRepository`] の兄弟で、設定ファイルのパスへ文字列として
-//! suffix を足した `<path>.bak` / `<path>.bak.tmp`（`write_backup`）と `<path>.invalid`
-//! （`preserve_unreadable`）を作る。`cargo test` 1 回につき 6 個増え、気付いた時点で
-//! `%TEMP%` 直下に 4,613 個溜まっていた。**赤くならない欠陥なので、緑を何回回しても
-//! 検出できない。**
+//! What was actually left behind were the siblings of [`ConfigRepository`], which makes
+//! `<path>.bak` / `<path>.bak.tmp` (`write_backup`) and `<path>.invalid` (`preserve_unreadable`)
+//! by appending a suffix as a string to the path of the settings file. 6 more appeared per
+//! `cargo test` run, and by the time it was noticed 4,613 had accumulated directly under
+//! `%TEMP%`. **It is a defect that does not turn red, so no number of green runs can detect
+//! it.**
 //!
-//! # 規則
+//! # Rule
 //!
-//! **テストが被テストへ渡すパスは、テストが所有するディレクトリの中に置く。** 渡した先が
-//! 兄弟を書くかどうかは、渡す側からは見えない。一時**ディレクトリ**を所有すれば、兄弟も
-//! 同じディレクトリに生まれて [`tempfile::TempDir`] の `Drop` が丸ごと回収する。
+//! **A path that a test hands to the code under test is placed inside a directory that the test
+//! owns.** Whether the receiver writes siblings is not visible from the side that hands the path
+//! over. If a temporary **directory** is owned, the siblings are also born in the same directory
+//! and the `Drop` of [`tempfile::TempDir`] reclaims everything.
 //!
-//! この規則は `tests/temp_file_ownership_test.rs` が走査で縛っている（引数なしの
-//! `NamedTempFile::new()` を 1 件も許さない）。置き場所を呼び出し側が決める
-//! `NamedTempFile::new_in(dir)` は対象外——`%TEMP%` 直下には出ないため、本番コードの
-//! `settings_archive` / `tag_repository` はそのままでよい。
+//! This rule is bound by a scan in `tests/temp_file_ownership_test.rs` (not a single
+//! `NamedTempFile::new()` without arguments is allowed). `NamedTempFile::new_in(dir)`, where the
+//! caller decides the location, is out of scope — it does not appear directly under `%TEMP%`, so
+//! `settings_archive` / `tag_repository` in the production code may stay as they are.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,38 +32,40 @@ use std::sync::Arc;
 
 use crate::infrastructure::config_repository::ConfigRepository;
 
-/// 一時ディレクトリごと所有する 1 つのファイル。
+/// One file that is owned together with its temporary directory.
 ///
-/// 被テストが `<path>` の兄弟を作っても、ディレクトリの `Drop` が一緒に片付ける。
+/// Even if the code under test makes siblings of `<path>`, the `Drop` of the directory cleans
+/// them up together.
 pub struct TempFile {
-    /// 読まないが、[`TempFile`] と寿命を揃えるために持つ。これが落ちた時点で
-    /// `path` の指す先はディレクトリごと消える。
+    /// Not read, but held to align its lifetime with [`TempFile`]. Once this is dropped, what
+    /// `path` points to disappears together with the directory.
     _dir: tempfile::TempDir,
     path: PathBuf,
 }
 
 impl TempFile {
-    /// 一時ディレクトリの中へ `name` のファイルを作り、`contents` を書く。
+    /// Creates a file `name` inside a temporary directory and writes `contents`.
     ///
-    /// 名前を呼び出し側が決めるのは、被テストが拡張子や末尾を見る場合があるため
-    /// （`ConfigRepository` の兄弟は `config.toml.bak` であって `config.bak` ではない）。
+    /// The caller decides the name because the code under test may look at the extension or the
+    /// end (a sibling of `ConfigRepository` is `config.toml.bak`, not `config.bak`).
     pub fn with_contents(name: &str, contents: impl AsRef<[u8]>) -> Self {
-        let dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let dir = tempfile::tempdir().expect("failed to create the temporary directory for tests");
         let path = dir.path().join(name);
-        fs::write(&path, contents).expect("テスト用一時ファイルの書き込みに失敗しました");
+        fs::write(&path, contents).expect("failed to write the temporary file for tests");
         Self { _dir: dir, path }
     }
 
-    /// ファイルそのもののパス。ディレクトリではない。
+    /// The path of the file itself. Not the directory.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-/// [`ConfigRepository`] に渡すための一時 `config.toml` と、それを含むディレクトリ。
+/// A temporary `config.toml` to hand to [`ConfigRepository`], and the directory that contains it.
 ///
-/// 中身は**空**で作る。`NamedTempFile` を使っていた頃と同じ「存在するが空」の状態で、
-/// 最初の `save` が `.bak` を作る経路（`back_up_before_overwrite`）もそのまま通る。
+/// The contents are made **empty**. It is the same "exists but empty" state as when
+/// `NamedTempFile` was used, and the route where the first `save` makes a `.bak`
+/// (`back_up_before_overwrite`) is passed through as it is.
 pub struct TempConfig {
     file: TempFile,
 }
@@ -72,22 +77,23 @@ impl TempConfig {
         }
     }
 
-    /// 設定ファイルのパス。テストが中身を仕込むときはここへ書く。
+    /// The path of the settings file. A test writes here when it sets up the contents.
     pub fn path(&self) -> &Path {
         self.file.path()
     }
 
-    /// このファイルを読み書きする [`ConfigRepository`]。
+    /// A [`ConfigRepository`] that reads and writes this file.
     ///
-    /// **呼ぶたびに別のインスタンスを返す。** `ConfigRepository` は「この起動で `.bak` を
-    /// 取ったか」（`backup_taken`）と「保存を止めたか」（`save_blocked`）をインスタンスに
-    /// 持つので、同じ状態を見たいテストは 1 つを作って共有すること。
+    /// **It returns a different instance on every call.** `ConfigRepository` holds in the
+    /// instance whether "a `.bak` was taken in this launch" (`backup_taken`) and whether "saving
+    /// was stopped" (`save_blocked`), so a test that wants to see the same state must make one
+    /// and share it.
     pub fn repository(&self) -> ConfigRepository {
         ConfigRepository::new(self.path())
     }
 
-    /// `WindowState` などが要求する共有参照の形。[`repository`](Self::repository) と同じく
-    /// 呼ぶたびに新しく作る。
+    /// The shared-reference form that `WindowState` and others require. Like
+    /// [`repository`](Self::repository), it is newly made on every call.
     pub fn shared(&self) -> Arc<ConfigRepository> {
         Arc::new(self.repository())
     }

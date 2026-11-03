@@ -24,22 +24,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-release-
 
-      # `nextfiler.exe` と、ライセンス告知の生成器（`gen_third_party_licenses.exe`）が
-      # 同じクレートの bin なので、これ 1 回で両方できる。
+      # `nextfiler.exe` and the license notice generator (`gen_third_party_licenses.exe`) are
+      # bins of the same crate, so this one run builds both.
       - name: Build
         run: cargo build --verbose --release
 
-      # zip を組み、中身を列挙して検査する（#1513）。同梱物の一覧は
-      # packaging/contents.txt で、開発者向けドキュメントやエージェント設定が
-      # 混ざっていればここで失敗する。
+      # Assemble the zip, then list its contents and check them (#1513). The list of contents
+      # is packaging/contents.txt, and if developer documentation or agent settings are mixed
+      # in, this step fails.
       - name: Package
         shell: pwsh
         run: |
           ./packaging/package_release.ps1 -Version '${{ github.ref_name }}'
 
-      # zip と exe の両方を添付する。既存の利用者は exe だけを差し替える運用をしており
-      # （docs/user/installation.md の "Replacing with a newer version"）、zip だけにするとその導線が
-      # 消える。新規の利用者向けの入口は zip のほう。
+      # Attach both the zip and the exe. Existing users replace only the exe
+      # ("Replacing with a newer version" in docs/user/installation.md), and attaching only the
+      # zip would remove that route. The entry point for new users is the zip.
       - name: Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')

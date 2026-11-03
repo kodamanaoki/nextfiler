@@ -1,45 +1,48 @@
-//! ジョブ投入を **UI へ記帳する場所** を数え、合流点を通らない経路が生えていないことを
-//! 固定する（#2018）。
+//! Counts the places that **book a job submission into the UI** and pins down that no route that
+//! bypasses the merge point has sprouted (#2018).
 //!
-//! `with_job_manager_history` の doc コメントは長らく「すべてのファイル操作ジョブはここを
-//! 通す」と書いていたが、実測で偽だった。ジョブ投入を UI へ記帳する 4 行
-//! （`processing_tasks_count += 1` / `pending_op_labels.insert` / `update_status_bar` /
-//! `refresh_progress_dialog_labels`）は本番に 3 か所あり、後ろ 2 つ（サブツリーのビュー設定
-//! 適用 / Undo・Redo の投入）は同じ後始末を自前で書き写していた。畳まないと、ジョブ一覧
-//! （#2019）から Undo 中とビュー設定適用中だけが消える。
+//! The doc comment of `with_job_manager_history` long said "every file-operation job goes through
+//! here", but measurement showed that was false. The 4 lines that book a job submission into the UI
+//! (`processing_tasks_count += 1` / `pending_op_labels.insert` / `update_status_bar` /
+//! `refresh_progress_dialog_labels`) were in 3 places in production, and the latter 2 (applying the
+//! view settings of a subtree / submitting an Undo or Redo) had copied the same cleanup by hand.
+//! Unless they are folded into one, only a running Undo and a running view-settings application
+//! vanish from the job list (#2019).
 //!
-//! ここで数える 2 種類の記帳は次の合流点 [`FileOperationController::record_job_submission`]
-//! （`src/presentation/windows/window_state/file_operation_controller/operations.rs`）へ
-//! 集約した:
+//! The 2 kinds of bookkeeping counted here were consolidated into the following merge point,
+//! [`FileOperationController::record_job_submission`]
+//! (`src/presentation/windows/window_state/file_operation_controller/operations.rs`):
 //!
-//! - `state.ui.processing_tasks_count` への**加算**
+//! - the **increment** of `state.ui.processing_tasks_count`
 //! - `state.ui.pending_op_labels.insert(…)`
 //!
-//! # なぜ実際の Rust パーサーを使うか
+//! # Why use a real Rust parser
 //!
-//! `grep` だと doc コメントの中の `processing_tasks_count += 1` まで数えてしまい、逆に
-//! 呼び出しが複数行へ折れた形は取りこぼす。囲っている関数を知る必要もある——「畳まれて
-//! いるか」は**関数の粒度**で決まるからで、`saturating_sub` による減算や
-//! `pending_op_labels.remove` のような似て非なる操作、名前が似ているだけの別フィールドは
-//! 拾ってはいけない。`syn` の AST なら書き方の揺れに依らず両方が同時に取れる
-//! （`tests/transfer_convergence_test.rs` #1916 と同じ判断）。
+//! `grep` would also count the `processing_tasks_count += 1` inside a doc comment, and conversely
+//! would miss a call that is wrapped over several lines. The enclosing function must also be known
+//! — "is it folded" is decided at the **granularity of a function**, and a look-alike operation
+//! such as a subtraction by `saturating_sub` or `pending_op_labels.remove`, or a different field
+//! whose name merely resembles it, must not be picked up. With the AST of `syn`, both are obtained
+//! at once regardless of how it is written (the same judgment as
+//! `tests/transfer_convergence_test.rs`,
+//! #1916).
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
-/// 検査対象。ジョブ投入の記帳はすべてこの下にある。
+/// The scan target. All the bookkeeping of job submission is under it.
 const SRC_DIR: &str = "src";
 
-/// 記帳が集約されているべき唯一の場所。
+/// The only place where the bookkeeping should be consolidated.
 const CONVERGENCE_FILE: &str =
     "src/presentation/windows/window_state/file_operation_controller/operations.rs";
 const CONVERGENCE_FUNCTION: &str = "record_job_submission";
 
-/// 記帳の合流点は 1 つだけであること。
+/// The merge point of the bookkeeping is exactly one.
 ///
-/// **落ちる条件**: 4 本目の独自投入経路が生えた、または畳みが元へ戻った。
+/// **Fails when:** a fourth submission route of its own sprouts, or the folding is undone.
 #[test]
 fn the_submission_bookkeeping_lives_in_exactly_one_function() {
     let found = collect_bookkeeping();
@@ -54,22 +57,25 @@ fn the_submission_bookkeeping_lives_in_exactly_one_function() {
             CONVERGENCE_FILE.to_string(),
             CONVERGENCE_FUNCTION.to_string()
         )]),
-        "ジョブ投入の記帳（processing_tasks_count の加算 / pending_op_labels.insert）が\n\
-         `FileOperationController::record_job_submission` 以外にある（#2018）。\n\
-         `FileOperationController::record_job_submission` へ寄せること。寄せられない理由が\n\
-         あるならこのテストの一覧へ足し、`record_job_submission` の doc コメントにも理由を\n\
-         書くこと。**畳まないとジョブ一覧（#2019）からその経路のジョブだけが消える**"
+        "The bookkeeping of job submission (the increment of processing_tasks_count / \
+         pending_op_labels.insert) is somewhere other than\n\
+         `FileOperationController::record_job_submission` (#2018).\n\
+         Move it into `FileOperationController::record_job_submission`. If there is a reason it \
+         cannot be moved,\nadd it to the list of this test and write the reason in the doc \
+         comment of `record_job_submission` too.\n\
+         **Unless it is folded in, only the jobs of that route vanish from the job list (#2019)**"
     );
 }
 
-/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る（陽性対照）。
+/// It is **not missed because of how it is written**, measured directly with samples that line up
+/// the ways of writing (positive control).
 ///
-/// これが無いと、上のテストは全ヒットが「対象外」に倒れても緑になる。
+/// Without this, the test above would stay green even if every hit fell to "out of scope".
 #[test]
 fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
     const SAMPLE: &str = r#"
         impl C {
-            /// doc コメントの中の `processing_tasks_count += 1` は拾わない。
+            /// `processing_tasks_count += 1` inside a doc comment is not picked up.
             fn one_liner(&mut self) {
                 state.ui.processing_tasks_count += 1;
             }
@@ -86,7 +92,7 @@ fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
             }
 
             fn inside_a_closure(&mut self) {
-                // クロージャの中でも、囲っている**関数**の名前で数える。
+                // Even in a closure, it counts under the name of the enclosing **function**.
                 with_state(|state| {
                     state.ui.processing_tasks_count += 1;
                 });
@@ -99,11 +105,11 @@ fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
             }
 
             fn not_bookkeeping(&mut self) {
-                // 減算は拾わない。
+                // A subtraction is not picked up.
                 state.ui.processing_tasks_count.saturating_sub(1);
-                // remove は insert ではない。
+                // remove is not insert.
                 state.ui.pending_op_labels.remove(&job_id);
-                // 名前が似ているだけの別フィールド。
+                // A different field whose name is merely similar.
                 state.ui.processing_tasks_count_backup += 1;
             }
         }
@@ -123,32 +129,35 @@ fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
             "one_liner:increment",
             "wrapped_insert:insert",
         ],
-        "1 行・加算の別形・複数行へ折れた insert・クロージャの中・入れ子関数を拾い、\
-         doc コメント・減算・remove・別フィールドは拾わないこと"
+        "it should pick up the one-liner, the other form of increment, an insert wrapped over \
+         several lines, one inside a closure, and a nested function, and should not pick up a doc \
+         comment, a subtraction, a remove or a different field"
     );
 }
 
-/// 記帳が**実ツリーに実在して 2 件以上**であること（#1663 の「常に真」を作らないための対）。
+/// The bookkeeping **really exists in the real tree, 2 or more of it** (the counterpart that keeps
+/// the "always true" of #1663 from being produced).
 ///
-/// 上のテストは集合の一致しか見ないので、収集が 1 件も拾えていない状態でも
-/// 「一覧が全部揃わない」という**経路が消えたように見える**赤になりうる。ここが受け持つのは
-/// その切り分けで、見本は通るのに実ツリーから取りこぼしている状態
-/// （`rust_sources` の除外条件やパス正規化が実コードを外した場合）を単独で赤にする。
+/// The test above looks only at the equality of sets, so even when the collection picks up nothing
+/// it can go red as "not every one in the list is there", which **looks as if the route vanished**.
+/// This test takes charge of that distinction, and turns red by itself in the state where the
+/// samples pass but the real tree is missed (when the exclusion conditions or the path
+/// normalization of `rust_sources` leave out the real code).
 #[test]
 fn the_bookkeeping_exists_in_the_real_tree() {
     let found = collect_bookkeeping();
     assert!(
         found.len() >= 2,
-        "記帳（加算 1 件 + insert 1 件）が実ツリーから見つからない: {} 件しか無い",
+        "the bookkeeping (1 increment + 1 insert) was not found in the real tree: only {} found",
         found.len()
     );
 }
 
-/// 走査が**製品コードだけ**を見ていること。
+/// The scan looks at **production code only**.
 ///
-/// `file_operation_controller.rs` はファイル末尾に `#[cfg(test)] mod tests` を持ち、その中に
-/// `state.ui.processing_tasks_count = 2;` がある。ファイル単位の除外だけでは足りないので、
-/// `#[cfg(test)]` の付いた `mod` を visitor で降りないようにしている。
+/// `file_operation_controller.rs` has a `#[cfg(test)] mod tests` at the end of the file, and in it
+/// there is `state.ui.processing_tasks_count = 2;`. Exclusion per file is not enough, so the
+/// visitor is made not to descend into a `mod` marked `#[cfg(test)]`.
 #[test]
 fn the_scan_covers_production_code_only() {
     let files: BTreeSet<String> = rust_sources(Path::new(SRC_DIR))
@@ -162,7 +171,7 @@ fn the_scan_covers_production_code_only() {
     ] {
         assert!(
             files.contains(included),
-            "製品コードが走査から漏れた: {included}"
+            "production code dropped out of the scan: {included}"
         );
     }
     for excluded in [
@@ -172,17 +181,18 @@ fn the_scan_covers_production_code_only() {
     ] {
         assert!(
             !files.contains(excluded),
-            "`#[cfg(test)]` の別ファイルが走査に入っている: {excluded}"
+            "a separate `#[cfg(test)]` file is in the scan: {excluded}"
         );
     }
 }
 
-/// ジョブ投入経路は動詞ラベル（`state.ui.current_op_label = Some(…)`）を立てること（#2018）。
+/// A job submission route sets a verb label (`state.ui.current_op_label = Some(…)`) (#2018).
 ///
-/// 立てないと進捗ダイアログの操作ラベルが**空文字**になる（`build_operation_label` は
-/// `pending_op_labels` に無ければ空文字へ落ちる）。ここで数えるのは「新しく動詞を立てる」
-/// 代入だけで、降ろしたラベルの立て直し（`= op_label;` のような変数代入）や消費
-/// （`.take()`）は対象外——右辺が `Some(…)` の**呼び出し**である形に絞って見分ける。
+/// If it does not, the operation label of the progress dialog becomes an **empty string**
+/// (`build_operation_label` falls to an empty string when `pending_op_labels` has none). What is
+/// counted here is only the assignment that "newly sets a verb", and putting back a lowered label
+/// (a variable assignment such as `= op_label;`) and consuming it (`.take()`) are out of scope — it
+/// is told apart by narrowing to the form whose right-hand side is a **call** of `Some(…)`.
 #[test]
 fn every_job_submission_path_sets_an_operation_label() {
     const OPERATIONS: &str =
@@ -221,21 +231,22 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "handle_external_drop"),
         (OPERATIONS, "submit_clipboard_paste"),
         (OPERATIONS, "submit_virtual_move_delete"),
-        // 仮想ごみ箱の復元画面（#2714）の［元に戻す］と［完全に削除］［すべて空にする］。
+        // [Restore], [Delete] and [Empty all] of the restore screen of the Virtual Trash (#2714).
         (OPERATIONS, "submit_virtual_trash_restore"),
         (OPERATIONS, "submit_virtual_trash_discard"),
-        // 登録フォルダーへの転送の投入は、一覧ダイアログとカスケード宛先メニュー（#1359）の
-        // 共通部へ移った。
+        // The submission of a transfer to a bookmark moved to the part shared by the list dialog
+        // and the cascading destination menu (#1359).
         (OPERATIONS, "finish_registered_transfer"),
         (OPERATIONS, "submit_duplicate"),
         (OPERATIONS, "open_partial_extract"),
-        // フォルダーの中身を引き上げ（#1439）。宛先がカレント固定の移動で、入口が別。
+        // Lift the contents of a folder (#1439). A move whose destination is fixed to the current
+        // folder, with a separate entrance.
         (OPERATIONS, "handle_lift_contents"),
-        // #2018 で新設した 9 経路。
+        // The 9 routes newly added in #2018.
         (OPERATIONS, "open_create_dir"),
         (OPERATIONS, "handle_create_file"),
         (OPERATIONS, "handle_create_from_template"),
-        // スマートペースト（#1367）。テンプレート作成と同じジョブを、貼り付けの動詞で立てる。
+        // Smart paste (#1367). Sets the same job as template creation, with the verb of pasting.
         (OPERATIONS, "paste_clipboard_content"),
         (OPERATIONS, "submit_single_rename"),
         (OPERATIONS, "submit_compress"),
@@ -243,51 +254,65 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_split_dialog"),
         (OPERATIONS, "open_join_dialog"),
         (OPERATIONS, "handle_restore_all_items"),
-        // リンク作成（#1342）。宛先入力ダイアログの配送先が投入する。
+        // Link creation (#1342). The delivery destination of the destination-input dialog submits
+        // it.
         (OPERATIONS, "open_create_links"),
-        // 一括フォルダー作成（#1365）。振り分けた入口はここへ合流して投入する。
+        // Batch folder creation (#1365). The entrances it dispatched merge here to submit.
         (OPERATIONS, "submit_create_dirs"),
-        // フォルダー構造のコピー（#1365）。読み取りのみの走査ジョブを入口が直接投入する。
+        // Copying a folder structure (#1365). The entrance submits a read-only scan job directly.
         (OPERATIONS, "handle_copy_dir_tree"),
         (FILE_OPS_PROPERTIES, "open_attribute_change"),
         (FILE_OPS_PROPERTIES, "submit_timestamp_change"),
-        // ブロックの解除（#1373）。確認あり／なし両方の入口がここへ合流して投入する。
+        // Unblock (#1373). The entrances both with and without confirmation merge here to submit.
         (FILE_OPS_PROPERTIES, "start_unblock"),
         (FILE_VERIFY, "start"),
-        // #1383 で走査の投入は `submit_scan` へ移った（`start` と「内容も比較」の再走査の合流点）。
+        // In #1383 the submission of the scan moved to `submit_scan` (the merge point of `start`
+        // and the rescan for "Compare content (rescans)").
         (FOLDER_SYNC, "submit_scan"),
         (FOLDER_SYNC, "open_preview"),
-        // #1466 で投入はオプションダイアログを閉じた後の `submit` へ移った（`start` は投函だけ）。
+        // In #1466 the submission moved to `submit` after the options dialog is closed (`start`
+        // only posts).
         (DUPLICATE_FINDER, "submit"),
-        // 条件付き削除（#2240）の確認前走査。削除そのものは確認後に `submit_confirmed_delete`。
+        // The pre-confirmation scan of a conditional delete (#2240). The deletion itself is
+        // `submit_confirmed_delete` after the confirmation.
         (FILTERED_DELETE, "handle_delete_filtered"),
-        // 似た名前のフォルダーへの自動仕分け（#1368）。プレビューで確定した行を `submit_transfer`
-        // へ渡す前に「移動」「コピー」を立てる（`submit_resolved_transfer` と同じ役）。
+        // Automatic sorting into folders with similar names (#1368). Before the rows confirmed in
+        // the preview are passed to `submit_transfer`, "Move" or "Copy" is set (the same role as
+        // `submit_resolved_transfer`).
         (SIMILAR_SORT, "finish_similar_sort"),
-        // 一覧エクスポート（#1366）。オプションと保存先を選んだ配送先がここへ合流して投入する。
+        // List export (#1366). The delivery destination that chose the options and the save
+        // location merges here to submit.
         (LIST_EXPORT, "submit"),
-        // フォルダー比較マークの内容比較（#1349）。「内容が一致」を選んで組があるときだけ投入する。
+        // Content comparison of the folder comparison marks (#1349). Submitted only when "Files
+        // with identical contents (reads files)" is chosen and there is a group.
         (FOLDER_COMPARE, "start_content_compare"),
-        // 差分ツール用の取得（#1382）。リモートの側があるときだけ投入する（ローカル同士は即起動）。
+        // Fetch for the diff tool (#1382). Submitted only when there is a remote side (two local
+        // ones launch immediately).
         (DIFF, "request_remote"),
-        // リモートファイルの編集（#1458）。取得は `E` の判定がリモート編集を返したとき、
-        // 書き戻しは確認に［はい］と答えたとき（編集した項目そのものへ書くジョブを直に投入する）。
+        // Editing a remote file (#1458). The fetch is when the judgment of `E` returned remote
+        // editing, and the write-back is when the confirmation was answered [Yes] (a job that
+        // writes to the edited item itself is submitted directly).
         (REMOTE_EDIT, "start"),
         (REMOTE_EDIT, "upload"),
-        // シェルでもブラウザーでも開けない FS のファイルを開く（#2880）。`open_directly` が
-        // 取得できるリモートと判定したときだけ、読み取り専用のコピーへの取得を投入する。
+        // Opening a file of a file system that neither the shell nor the browser can open (#2880).
+        // Only when `open_directly` judges it a remote that can be fetched, the fetch into a
+        // read-only copy is submitted.
         (REMOTE_OPEN, "start"),
-        // チェックサムファイル（#1391）。作成はオプションダイアログを閉じた配送先が `submit_create`
-        // へ合流して投入し、検証は入口が直接投入する。
+        // Checksum file (#1391). Creation is submitted by the delivery destination that closed the
+        // options dialog, merging into `submit_create`, and verification is submitted directly by
+        // the entrance.
         (CHECKSUM, "submit_create"),
         (CHECKSUM, "start_verify"),
-        // テキストの文字コード変換（#1369）。判定は入口が `submit_analyze` で投入し、変換は
-        // ダイアログを閉じた配送先が `submit_convert` で投入する。
+        // Text encoding conversion (#1369). The detection is submitted by the entrance with
+        // `submit_analyze`, and the conversion by the delivery destination that closed the dialog
+        // with `submit_convert`.
         (TEXT_CONVERT, "submit_analyze"),
         (TEXT_CONVERT, "submit_convert"),
-        // ファイル一括作成（#2678）。ダイアログを閉じた配送先が `submit` へ合流して投入する。
+        // Batch file creation (#2678). The delivery destination that closed the dialog merges into
+        // `submit` to submit.
         (BULK_CREATE, "submit"),
-        // 画像の回転（#2016）。前向き・再エンコードの確認からの頼み直しが `submit` へ合流して投入する。
+        // Image rotation (#2016). The re-request from the confirmation of forward-facing /
+        // re-encoding merges into `submit` to submit.
         (IMAGE_ROTATE, "submit"),
     ]
     .into_iter()
@@ -296,15 +321,18 @@ fn every_job_submission_path_sets_an_operation_label() {
 
     assert_eq!(
         locations, expected,
-        "ジョブ投入経路を足したら、進捗ダイアログと（#2019 の）ジョブ一覧に出す動詞ラベルも\n\
-         一緒に立てること。立てないと進捗ダイアログの操作ラベルが空文字になる（#2018）。"
+        "When you add a job submission route, also set the verb label shown in the progress dialog \
+         and in the job list (of #2019)\n\
+         together. If it is not set, the operation label of the progress dialog becomes an empty \
+         string (#2018)."
     );
 }
 
-/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る（陽性対照）。
+/// It is **not missed because of how it is written**, measured directly with samples that line up
+/// the ways of writing (positive control).
 ///
-/// 単純な `Some(...)` 代入と三項の `Some(if ... else ...)` は拾い、降ろしたラベルの
-/// 立て直し（変数代入）と `take()` による消費は拾わないこと。
+/// A plain `Some(...)` assignment and a ternary `Some(if ... else ...)` are picked up; putting back
+/// a lowered label (a variable assignment) and consuming it with `take()` are not.
 #[test]
 fn the_label_scan_finds_assignments_regardless_of_how_they_are_written() {
     const SAMPLE: &str = r#"
@@ -322,12 +350,12 @@ fn the_label_scan_finds_assignments_regardless_of_how_they_are_written() {
             }
 
             fn restores_a_lowered_label(&mut self) {
-                // 降ろしたラベルの立て直しは「新しく立てる」ではないので拾わない。
+                // Restoring a taken-down label is not "setting a new one": not picked up.
                 state.ui.current_op_label = op_label;
             }
 
             fn consumes_the_label(&mut self) {
-                // take() は消費であって設定ではない。
+                // take() consumes; it does not set.
                 let _ = state.ui.current_op_label.take();
             }
         }
@@ -344,16 +372,16 @@ fn the_label_scan_finds_assignments_regardless_of_how_they_are_written() {
             "sets_a_plain_label".to_string(),
             "sets_a_ternary_label".to_string(),
         ],
-        "単純な `Some(...)` 代入と三項の `Some(if ... )` は拾い、ラベルの立て直し（変数代入）と\
-         `take()` による消費は拾わないこと"
+        "it should pick up a plain `Some(...)` assignment and a ternary `Some(if ... )`, and \
+         should not pick up putting back a label (a variable assignment) or consuming it with `take()`"
     );
 }
 
-/// `state.ui.current_op_label = Some(…)` を囲っている関数ごとに集める（file, function）。
+/// Collects `state.ui.current_op_label = Some(…)` per enclosing function (file, function).
 fn collect_operation_label_assignments() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for file in rust_sources(Path::new(SRC_DIR)) {
-        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        let text = fs::read_to_string(&file).expect("the source should be readable");
         out.extend(parse_operation_label_assignments(&text, &file));
     }
     out.sort();
@@ -363,7 +391,7 @@ fn collect_operation_label_assignments() -> Vec<(String, String)> {
 
 fn parse_operation_label_assignments(text: &str, file: &Path) -> Vec<(String, String)> {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("{} cannot be parsed as Rust: {e}", file.display()));
     let mut visitor = LabelAssignmentVisitor {
         file: file.display().to_string().replace('\\', "/"),
         stack: Vec::new(),
@@ -377,7 +405,7 @@ fn parse_operation_label_assignments(text: &str, file: &Path) -> Vec<(String, St
 
 struct LabelAssignmentVisitor {
     file: String,
-    /// 囲っている関数の名前（入れ子の分だけ積む）。
+    /// The names of the enclosing functions (stacked as deep as the nesting goes).
     stack: Vec<String>,
     found: Vec<(String, String)>,
 }
@@ -390,8 +418,8 @@ impl LabelAssignmentVisitor {
     }
 }
 
-/// 式が `Some(…)` の**呼び出し**であること。`.take()`（消費）や、降ろしたラベルの立て直し
-/// `= op_label;`（単純な変数代入）と区別するための条件。
+/// The expression is a **call** of `Some(…)`. A condition for telling it apart from `.take()`
+/// (consuming) and from putting back a lowered label, `= op_label;` (a plain variable assignment).
 fn is_some_call(expr: &syn::Expr) -> bool {
     if let syn::Expr::Call(call) = expr
         && let syn::Expr::Path(path) = call.func.as_ref()
@@ -412,7 +440,7 @@ impl<'ast> Visit<'ast> for LabelAssignmentVisitor {
         self.in_function(name, |v| syn::visit::visit_impl_item_fn(v, node));
     }
 
-    /// `#[cfg(test)]` のモジュールは辿らない（`BookkeepingVisitor` と同じ理由）。
+    /// Does not walk into a `#[cfg(test)]` module (for the same reason as `BookkeepingVisitor`).
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.attrs.iter().any(is_cfg_test) {
             return;
@@ -430,41 +458,41 @@ impl<'ast> Visit<'ast> for LabelAssignmentVisitor {
                 .stack
                 .last()
                 .cloned()
-                .unwrap_or_else(|| "<関数の外>".into());
+                .unwrap_or_else(|| "<outside a function>".into());
             self.found.push((self.file.clone(), function));
         }
     }
 }
 
-/// 記帳の 1 か所。
+/// One place of bookkeeping.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Bookkeeping {
-    /// リポジトリルートからの相対パス（区切りは `/`）。
+    /// The path relative to the repository root (separated by `/`).
     file: String,
-    /// 囲っている関数の名前。
+    /// The name of the enclosing function.
     function: String,
-    /// `increment`（`processing_tasks_count` への加算）か `insert`
-    /// （`pending_op_labels.insert`）か。
+    /// Whether it is `increment` (the increment of `processing_tasks_count`) or `insert`
+    /// (`pending_op_labels.insert`).
     kind: &'static str,
 }
 
 fn collect_bookkeeping() -> Vec<Bookkeeping> {
     let mut out = Vec::new();
     for file in rust_sources(Path::new(SRC_DIR)) {
-        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        let text = fs::read_to_string(&file).expect("the source should be readable");
         out.extend(parse_bookkeeping(&text, &file));
     }
     out.sort();
     out
 }
 
-/// `syn` の AST から、記帳の 2 種類を囲っている関数ごとに拾う。
+/// Picks up the 2 kinds of bookkeeping from the AST of `syn`, per enclosing function.
 ///
-/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そのファイルに入った
-/// 新しい投入経路が検査対象から消えたまま緑になる。
+/// **A syntax error is not skipped silently.** If a file that cannot be read were skipped, a new
+/// submission route that entered that file would vanish from the scan target and stay green.
 fn parse_bookkeeping(text: &str, file: &Path) -> Vec<Bookkeeping> {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("{} cannot be parsed as Rust: {e}", file.display()));
     let mut visitor = BookkeepingVisitor {
         file: file.display().to_string().replace('\\', "/"),
         stack: Vec::new(),
@@ -477,7 +505,7 @@ fn parse_bookkeeping(text: &str, file: &Path) -> Vec<Bookkeeping> {
 
 struct BookkeepingVisitor {
     file: String,
-    /// 囲っている関数の名前（入れ子の分だけ積む）。
+    /// The names of the enclosing functions (stacked as deep as the nesting goes).
     stack: Vec<String>,
     found: Vec<Bookkeeping>,
 }
@@ -494,7 +522,7 @@ impl BookkeepingVisitor {
             .stack
             .last()
             .cloned()
-            .unwrap_or_else(|| "<関数の外>".into());
+            .unwrap_or_else(|| "<outside a function>".into());
         self.found.push(Bookkeeping {
             file: self.file.clone(),
             function,
@@ -503,12 +531,12 @@ impl BookkeepingVisitor {
     }
 }
 
-/// 式が `….processing_tasks_count` の形（末尾の field access）であること。
+/// The expression has the form `….processing_tasks_count` (a trailing field access).
 fn is_processing_tasks_count_field(expr: &syn::Expr) -> bool {
     field_member_name(expr).as_deref() == Some("processing_tasks_count")
 }
 
-/// 式が `….pending_op_labels` の形（末尾の field access）であること。
+/// The expression has the form `….pending_op_labels` (a trailing field access).
 fn is_pending_op_labels_field(expr: &syn::Expr) -> bool {
     field_member_name(expr).as_deref() == Some("pending_op_labels")
 }
@@ -533,8 +561,9 @@ impl<'ast> Visit<'ast> for BookkeepingVisitor {
         self.in_function(name, |v| syn::visit::visit_impl_item_fn(v, node));
     }
 
-    /// `#[cfg(test)]` のモジュールは辿らない。テストが直に触るのは当然で、数えると一覧が
-    /// テストの都合で膨らむ。**製品コードの経路だけを縛る。**
+    /// Does not walk into a `#[cfg(test)]` module. It is natural for tests to touch it directly,
+    /// and counting them would swell the list for the convenience of the tests. **Only the routes
+    /// of production code are pinned down.**
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.attrs.iter().any(is_cfg_test) {
             return;
@@ -542,7 +571,7 @@ impl<'ast> Visit<'ast> for BookkeepingVisitor {
         syn::visit::visit_item_mod(self, node);
     }
 
-    /// `processing_tasks_count += 1` の形（`ExprBinary` の複合代入演算子）。
+    /// The form `processing_tasks_count += 1` (the compound assignment operator of `ExprBinary`).
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
         syn::visit::visit_expr_binary(self, node);
 
@@ -553,7 +582,8 @@ impl<'ast> Visit<'ast> for BookkeepingVisitor {
         }
     }
 
-    /// `processing_tasks_count = processing_tasks_count + 1` の形（加算の別形）。
+    /// The form `processing_tasks_count = processing_tasks_count + 1` (the other form of
+    /// increment).
     fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
         syn::visit::visit_expr_assign(self, node);
 
@@ -565,7 +595,7 @@ impl<'ast> Visit<'ast> for BookkeepingVisitor {
         }
     }
 
-    /// `pending_op_labels.insert(…)` の形。
+    /// The form `pending_op_labels.insert(…)`.
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         syn::visit::visit_expr_method_call(self, node);
 
@@ -587,13 +617,15 @@ fn is_cfg_test(attr: &syn::Attribute) -> bool {
     found
 }
 
-/// `dir` 配下の**製品コードの** `.rs` を集める。`tests/transfer_convergence_test.rs` と同じ
-/// 3 通りの置き方（`<module>/tests.rs` / `*_tests.rs` / `*_test/` ディレクトリ）を外す。
+/// Collects the **production-code** `.rs` files under `dir`. Leaves out the same 3 ways of placing
+/// tests as `tests/transfer_convergence_test.rs` (`<module>/tests.rs` / `*_tests.rs` / a `*_test/`
+/// directory).
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("a directory entry").path();
         let name = path
             .file_name()
             .unwrap_or_default()

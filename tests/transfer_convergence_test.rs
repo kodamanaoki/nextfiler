@@ -1,60 +1,73 @@
-//! 転送ジョブを**投入する場所**を数え、合流点を通らない経路の一覧を固定する（#1916）。
+//! Counts the **places that submit** a transfer job, and pins down the list of routes that bypass
+//! the merge point (#1916).
 //!
-//! コピー / 移動の操作前確認（#1484）と完了一覧（#1904）は、転送の合流点
-//! `FileOperationController::submit_transfer_with_policy` に置いてある。「入口ごとに置くと
-//! 入口を足すたびに取りこぼしが再発する」（#1672）を避けるための形で、メニュー / キー・
-//! 内部 / 外部 D&D・貼り付け・登録フォルダー・#1412・#1904 の再試行は全部そこへ合流する。
+//! The pre-operation confirmation of copy / move (#1484) and the completion list (#1904) are placed
+//! in the merge point of transfers, `FileOperationController::submit_transfer_with_policy`. This
+//! shape avoids "if it is placed per entrance, a miss recurs every time an entrance is added"
+//! (#1672), and the menu / keys, internal / external D&D, paste, bookmarks, #1412 and the retry of
+//! #1904 all merge there.
 //!
-//! **合流点の「入口」と「投入」は別の関数**（#1957）。操作前の確認は `MessageBoxW` で、
-//! `&mut WindowState` を握ったまま出せなくなった（`tests/modal_dialog_borrow_test.rs`）ため
-//! 投函へ倒してある。門番は入口（`submit_transfer_with_policy`）に残り、投入は承認済みの側
-//! （`submit_confirmed_transfer`）にある——下の一覧が数えるのは**投入地点**なので、後者の
-//! 名前が載る。
+//! **The "entrance" and the "submission" of the merge point are separate functions** (#1957). The
+//! pre-operation confirmation is a `MessageBoxW`, which can no longer be shown while holding
+//! `&mut WindowState` (`tests/modal_dialog_borrow_test.rs`), so it was switched to posting. The
+//! gatekeeper stays at the entrance (`submit_transfer_with_policy`) and the submission is on the
+//! approved side (`submit_confirmed_transfer`) — the list below counts the **submission points**,
+//! so the name of the latter is the one listed.
 //!
-//! **同じ「合流点」でも、門番ごとに置き場所は違う。** 次の門番を足す人が探す先を間違えない
-//! よう、実装を読んで確かめた現状を書いておく:
+//! **Even within the same "merge point", the place differs from gatekeeper to gatekeeper.** So that
+//! whoever adds the next gatekeeper does not look in the wrong place, here is the current state,
+//! confirmed by reading the implementation:
 //!
-//! - **#1448（無人モード）は薄い包み `submit_transfer` の側**。そこで設定を解いて方針を
-//!   引数で渡すので、方針を差し替える再試行（#1904）は**意図的に無人モードを外して**
-//!   `submit_transfer_with_policy` を直に呼ぶ。#1484 は通るが #1448 は通らない経路がある。
-//! - **#1319（タグ追従）は動詞ごとの合流点**（`submit_transfer` / `submit_delete` /
-//!   `submit_single_rename` / `submit_batch_rename` / 複製の投入）。転送の合流点だけではない
-//!   ので、下の例外のうち複製には**既に手当てがある**（`docs/dev/specs/ui/tags.md`）。
+//! - **#1448 (unattended mode) is on the side of the thin wrapper `submit_transfer`**. It resolves
+//!   the setting there and passes the policy as an argument, so the retry that swaps the policy
+//!   (#1904) **deliberately drops unattended mode** and calls `submit_transfer_with_policy`
+//!   directly. There is a route that passes #1484 but not #1448.
+//! - **#1319 (tag following) is a merge point per verb** (`submit_transfer` / `submit_delete` /
+//!   `submit_single_rename` / `submit_batch_rename` / the submission of a duplicate). It is not
+//!   only the merge point of transfers, so among the exceptions below the duplicate **already has
+//!   its handling** (`docs/dev/specs/ui/tags.md`).
 //!
-//! **そして「転送の合流点は 1 つ」ではなかった。** #1484 は同期（#940）が通らないことを docs
-//! に書いて済ませたが、#1916 で投入地点を数え直すと**通らない経路は 3 本**あり、うち複製は
-//! docs にも書かれていなかった（→ #1924 で操作前の確認を投入元へ足した）。合流点に次の門番を
-//! 足す人が、その 3 本を見ないまま足すと、同じ設定が経路ごとに違う意味を持つ。
+//! **And "there is one merge point for transfers" turned out to be false.** #1484 wrote in the docs
+//! that synchronization (#940) does not pass and left it at that, but when #1916 recounted the
+//! submission points there were **3 routes that do not pass**, and the duplicate among them was not
+//! written in the docs either (→ #1924 added the pre-operation confirmation to the submission
+//! source). If someone who adds the next gatekeeper to the merge point does so without looking at
+//! those 3 routes, the same setting has a different meaning route by route.
 //!
-//! **例外である＝門番が要らない、ではない。** 複製（#1924）は合流点を通らないまま、操作前の
-//! 確認（#1484）だけを投入元の承認関数（`FileOperationController::confirm_duplicate`）へ
-//! 足した。この一覧が縛るのは「投入地点がどこか」だけなので、**門番ごとに要る / 要らないの
-//! 判断は依然として人が行う**——下の各行のコメントは、その判断の結果を書いたもの。
+//! **Being an exception does not mean no gatekeeper is needed.** The duplicate (#1924) still does
+//! not pass the merge point, but only the pre-operation confirmation (#1484) was added to the
+//! approval function of its submission source (`FileOperationController::confirm_duplicate`). What
+//! this list pins down is only "where the submission points are", so **whether each gatekeeper is
+//! needed or not is still decided by a person** — the comment on each line below records the result
+//! of that decision.
 //!
-//! だからここでは**例外の集合そのものを固定する**。4 本目が生えたらテストが赤くなるので、
-//! 「一覧へ足す」か「合流点へ寄せる」かを決めてからでないと通らない。決めた理由は
-//! `submit_transfer_with_policy` の本体先頭のコメント（一覧）と、各例外の投入地点にある。
+//! That is why this file **pins down the set of exceptions itself**. The test turns red when a
+//! fourth one sprouts, so it does not pass until it is decided whether to "add it to the list" or
+//! "move it to the merge point". The reason for the decision is in the comment at the top of the
+//! body of `submit_transfer_with_policy` (the list) and at the submission point of each exception.
 //!
-//! # なぜ実際の Rust パーサーを使うか
+//! # Why use a real Rust parser
 //!
-//! `grep` だと doc コメントの中の `request_copy_items` まで数えてしまい、逆に呼び出しが
-//! 複数行へ折れた形は「関数名を持つ行」と「呼び出しの行」がずれる。囲っている関数を知る
-//! 必要もある——例外は「このファイル」ではなく「この関数」の粒度で決めているからで、同じ
-//! ファイルの別の関数から直に投げられたら赤にしたい。`syn` の AST なら両方が同時に取れる
-//! （#1763 と同じ判断。あちらは行ベースが複数行ヘッダーで空振りした）。
+//! `grep` would also count the `request_copy_items` inside a doc comment, and conversely, for a
+//! call wrapped over several lines, "the line that has the function name" and "the line of the
+//! call" drift apart. The enclosing function must also be known — the exceptions are decided at the
+//! granularity of "this function", not "this file", and a direct call from another function in the
+//! same file should turn it red. With the AST of `syn`, both are obtained at once (the same
+//! judgment as #1763, where the line-based one whiffed on a multi-line header).
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
-/// 検査対象。`JobManager` の `request_*` を呼ぶ場所はすべてこの下にある。
+/// The scan target. Every place that calls a `request_*` of `JobManager` is under it.
 const SRC_DIR: &str = "src";
 
-/// 「転送を投入する」と見なす `JobManager` のメソッド。
+/// The methods of `JobManager` regarded as "submitting a transfer".
 ///
-/// **既存の実体を、利用者が選んだ別の場所へ運ぶもの**だけを載せる。載せる / 載せないは
-/// 合流点の主張が及ぶ範囲そのものなので、[`NON_TRANSFER_REQUESTS`] と対で全体を覆う。
+/// Only **what carries an existing real entity to another place the user chose** is listed. What is
+/// listed and what is not is exactly the range the merge-point claim covers, so together with
+/// [`NON_TRANSFER_REQUESTS`] it covers the whole.
 const TRANSFER_REQUESTS: [&str; 4] = [
     "request_copy_items",
     "request_move_items",
@@ -62,129 +75,150 @@ const TRANSFER_REQUESTS: [&str; 4] = [
     "request_sync_apply",
 ];
 
-/// 転送ではない `request_*`。**理由を添えて全部並べる**。
+/// The `request_*`s that are not transfers. **All of them are listed, each with its reason.**
 ///
-/// [`TRANSFER_REQUESTS`] と合わせて `JobManager` が外から呼べる形で持つ `request_*` を覆い、
-/// [`every_job_request_is_classified`] が実装と突き合わせる。**新しい `request_*` を足した人は
-/// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
-/// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
-/// この検査の触れ込みが嘘になる）。
+/// Together with [`TRANSFER_REQUESTS`] it covers the `request_*`s that `JobManager` has in a form
+/// callable from outside, and [`every_job_request_is_classified`] checks it against the
+/// implementation. **Whoever adds a new `request_*` does not get through without classifying it
+/// into one of the two** — with only 4 hard-coded spellings, the check of the submission points
+/// would silently pass a new transfer-type job when it sprouts (and then the claim of this check,
+/// "it turns red when a fourth one sprouts", would be a lie).
 const NON_TRANSFER_REQUESTS: [&str; 54] = [
-    // 読み取り・解決だけで、何も作らない。
+    // Only read or resolve, and create nothing.
     "request_cancel",
     "request_list_directory",
     "request_tree_expansion",
     "request_tree_expansion_custom",
     "request_role_resolve",
-    // メタデータ列で並べ替えるための全件走査（#1385）。プロパティを読むだけで何も運ばない。
+    // A full scan to sort by a metadata column (#1385). Only reads properties and carries nothing.
     "request_metadata_scan",
     "request_sort",
     "request_apply_view_props",
     "request_preview",
-    // 詳細タブ（#1507）のメタデータ読み取り。プロパティを読むだけで何も運ばない。
+    // Reading the metadata of the Details tab (#1507). Only reads properties and carries nothing.
     "request_info_metadata",
     "request_file_hashes",
-    // チェックサムファイルで検証（#1391）。チェックサムと書かれたファイルを読むだけ。
+    // Verify with a checksum file (#1391). Only reads the file the checksums are written in.
     "request_verify_checksums",
     "request_folder_size",
     "request_duplicate_scan",
-    // 条件付き削除（#2240）の確認前走査。読み取りのみで何も運ばない。
+    // The pre-confirmation scan of a conditional delete (#2240). Read-only, carries nothing.
     "request_filtered_delete_scan",
     "request_resolve_shortcut",
     "request_resolve_duplicate_name",
     "request_sync_scan",
-    // その場で作る・名前や属性を変える。運ぶ先が無い。
+    // Create in place, or change a name or attributes. There is no destination to carry to.
     "request_create_dir",
-    // 一括フォルダー作成（#1365）。作るだけで運ぶ先が無い（`request_create_dir` の複数版）。
+    // Batch folder creation (#1365). Only creates and has no destination to carry to (the plural
+    // version of `request_create_dir`).
     "request_create_dirs",
     "request_create_file",
     "request_create_from_template",
-    // ファイル一括作成（#2678）。その場で作るだけで運ぶ先が無い。
+    // Batch file creation (#2678). Only creates in place and has no destination to carry to.
     "request_create_files_from_template",
     "request_rename",
     "request_batch_rename",
     "request_change_attributes",
     "request_update_timestamps",
-    // `Zone.Identifier` を消すだけ（#1373）。属性変更と同じく対象そのものを書き換え、運ぶ先が無い。
+    // Only removes `Zone.Identifier` (#1373). Like an attribute change, it rewrites the target
+    // itself and has no destination to carry to.
     "request_unblock_items",
-    // 削除。宛先を持たず、確認は `submit_delete` 側の門番が受け持つ（#1484 の削除 2 種）。
+    // Deletion. Has no destination, and the confirmation is handled by the gatekeeper on the
+    // `submit_delete` side (the 2 kinds of deletion of #1484).
     "request_delete_items",
     "request_delete_items_permanently",
-    // 利用者が選んだ通常削除（#1434）。ごみ箱の無い保存先では退避フォルダーへ運ぶが、運び先は
-    // アプリが決める退避フォルダーで、利用者が選ぶ宛先を持たない（削除の確認も同じ門番）。
+    // The normal deletion the user chose (#1434). On a storage without a Recycle Bin it carries to
+    // the set-aside folder, but that destination is the set-aside folder the app decides, and there
+    // is no destination the user chooses (the deletion confirmation is the same gatekeeper).
     "request_delete_items_to_virtual_trash",
-    // リンク作成の Undo（#2369）。作ったリンクをごみ箱へ送るだけで、削除と同じく宛先を
-    // 持たず、運ぶことも無い。
+    // Undo of link creation (#2369). Only sends the created link to the Recycle Bin, and like a
+    // deletion it has no destination and carries nothing.
     "request_undo_create_links",
-    // ごみ箱からの復元。宛先は「元あった場所」で、利用者が選ぶ新しい宛先を持たない。
+    // Restore from the Recycle Bin. The destination is "where it was", and there is no new
+    // destination the user chooses.
     "request_restore_items",
     "request_restore_all_items",
-    // 仮想ごみ箱からの戻し（削除の Undo, #1434）。内部でコピーするが、宛先は記録した
-    // 「元あった場所」で、利用者が選ぶ新しい宛先を持たない（上の 2 つと同じ）。
+    // Revert from the Virtual Trash (the Undo of a deletion, #1434). It copies internally, but the
+    // destination is the recorded "where it was", and there is no new destination the user chooses
+    // (the same as the 2 above).
     "request_restore_virtual_trash",
-    // 仮想ごみ箱の退避の恒久削除（#2714）。退避フォルダーの中を消すだけで、何も運ばない。
+    // Permanent deletion of the set-aside items of the Virtual Trash (#2714). Only removes what is
+    // inside the set-aside folder and carries nothing.
     "request_discard_virtual_trash",
-    // 実体を運ばず参照（`.lnk`）を作るだけ。出所は増えも減りもしない。
+    // Only creates a reference (`.lnk`) without carrying the real entity. The source neither grows
+    // nor shrinks.
     "request_create_shortcuts",
-    // 同上。リンク（シンボリック / ハード / ジャンクション, #1342）も出所を指す参照を作る
-    // だけで、出所は増えも減りもしない。宛先の同名衝突はコピーと同じ `ConflictResolver` で
-    // 捌くが、それは「運ぶ」ことではない（転送前の確認 #1484 の対象外）。
+    // Same as above. A link (symbolic / hard / junction, #1342) also only creates a reference that
+    // points at the source, and the source neither grows nor shrinks. A name collision at the
+    // destination is handled by the same `ConflictResolver` as copy, but that is not "carrying"
+    // (outside the target of the pre-transfer confirmation #1484).
     "request_create_links",
-    // リンク作成の Redo。`request_create_links` と同じジョブで、失敗時の Undo 案内だけが違う
-    // （#2365）。運ばない理由も同じ。
+    // Redo of link creation. The same job as `request_create_links`, differing only in the Undo
+    // guidance on failure (#2365). The reason it carries nothing is the same.
     "request_redo_create_links",
-    // 出力先はカレントで、実行前に必ず名前 / 出力の入力ダイアログが出て承認を兼ねる
-    // （`configuration.md` 1.19 が圧縮 / 展開に専用トグルを置かないのと同じ理由）。
+    // The output destination is the current folder, and before it runs an input dialog for the
+    // name / output always appears and doubles as the approval (the same reason that
+    // `configuration.md` 1.19 puts no dedicated toggle on compress / extract).
     "request_compress_items",
     "request_extract_items",
     "request_split_file",
     "request_join_files",
-    // チェックサムファイルの作成（#1391）。選択ファイルを読んで、新しいチェックサムファイルを
-    // 現在地に作るだけ——実体を別の場所へ運ばない（分割・結合と同じ判断）。
+    // Creating a checksum file (#1391). Only reads the selected files and creates a new checksum
+    // file at the current location — does not carry the real entity to another place (the same
+    // judgment as split / join).
     "request_create_checksum",
-    // テキストの文字コード・改行コードの分析と変換（#1369）。分析は読むだけ、変換は選択した
-    // ファイルをその場で書き換える（元は `.bak` に残す）——どちらも実体を別の場所へ運ばない。
+    // Analysis and conversion of the character encoding and line endings of a text (#1369).
+    // Analysis only reads, and conversion rewrites the selected file in place (the original is kept
+    // as `.bak`) — neither carries the real entity to another place.
     "request_analyze_text",
     "request_convert_text",
-    // 画像ファイルの回転（#2016）。選択した画像をその場で回して書き戻す（原子的な置き換え）
-    // ——実体を別の場所へ運ばない。
+    // Rotating an image file (#2016). Rotates the selected image in place and writes it back (an
+    // atomic replacement) — does not carry the real entity to another place.
     "request_rotate_images",
-    // 出力先は保存ダイアログで利用者が明示的に選ぶ、実行前の入力を兼ねる（#1366）。走査対象は
-    // 既存の実体だが、書き出すのは新しい 1 ファイルだけで、選択した実体そのものを別の場所へ
-    // 運ぶわけではない（圧縮 / 展開と同じ判断）。
+    // The output destination is explicitly chosen by the user in a save dialog, which doubles as
+    // the input before running (#1366). The scan target is an existing real entity, but all that is
+    // written out is one new file, and the selected real entity itself is not carried to another
+    // place (the same judgment as compress / extract).
     "request_export_list",
-    // フォルダー構造のコピー（#1365）。配下のフォルダー名を集めてクリップボードへ載せるだけ
-    // ——読み取りのみで、実体を運ばない。
+    // Copying a folder structure (#1365). Only collects the names of the folders underneath and
+    // puts them on the clipboard — read-only, and does not carry the real entity.
     "request_copy_dir_tree",
-    // フォルダー比較マークの内容比較（#1349）。読み取りのみで組の内容が一致するかを
-    // 調べるだけ——結果はマーク判定の材料になるだけで、実体を運ばない。
+    // Content comparison of the folder comparison marks (#1349). Read-only; only checks whether the
+    // contents of a group match — the result only feeds the mark judgment, and no real entity is
+    // carried.
     "request_content_compare",
-    // 差分ツール用の取得（#1382）。リモートのファイルを読み、アプリが決めた一時フォルダーへ
-    // 書くだけ——宛先を利用者が選ばず、元の実体は増えも減りもしない（閲覧のための写し）。
+    // Fetch for the diff tool (#1382). Reads a remote file and only writes it into a temporary
+    // folder the app decides — the user does not choose a destination, and the original real entity
+    // neither grows nor shrinks (a copy for viewing).
     "request_diff_fetch",
-    // 編集用の取得（#1458）。`request_diff_fetch` と同じ取得で、アプリが決めた一時フォルダーへ
-    // 書くだけ——元の実体は増えも減りもしない。
+    // Fetch for editing (#1458). The same fetch as `request_diff_fetch`, only writing into a
+    // temporary folder the app decides — the original real entity neither grows nor shrinks.
     "request_edit_fetch",
-    // 開くための取得（#2880）。`request_diff_fetch` と同じ取得で、アプリが決めた一時フォルダーへ
-    // 読み取り専用の写しを書くだけ——元の実体は増えも減りもしない。
+    // Fetch for opening (#2880). The same fetch as `request_diff_fetch`, only writing a read-only
+    // copy into a temporary folder the app decides — the original real entity neither grows nor
+    // shrinks.
     "request_open_fetch",
-    // 編集の書き戻し（#1458）。一時コピーの写しを、**編集した項目そのもの**（取得に使った
-    // パス・ID）へ上書きする。利用者が選んだ別の場所へ実体を運ぶのではなく、開いていた
-    // 1 件の中身を差し替えるだけで、宛先を名前で引き直すこと自体が誤り（Google Drive の
-    // 同名ファイルで別の実体を壊す、PR#2568 レビュー P1）。確認は書き戻しの専用ダイアログが持つ。
+    // Write-back of an edit (#1458). Overwrites **the edited item itself** (the path / ID used for
+    // the fetch) with the copy of the temporary copy. It does not carry a real entity to another
+    // place the user chose; it only replaces the contents of the one item that was open, and
+    // looking up the destination again by name would itself be wrong (it would break a different
+    // real entity with a file of the same name on Google Drive, review P1 of PR#2568). The
+    // confirmation belongs to the dedicated write-back dialog.
     "request_edit_write_back",
 ];
 
-/// 転送を投入してよい `(ファイル, 囲っている関数, メソッド)` の全体。
+/// The whole of `(file, enclosing function, method)` that may submit a transfer.
 ///
-/// 先頭の 2 行が**合流点**で、残りが**合流点を通らない例外**。理由は各投入地点のコメントに
-/// 書いてあるので、ここには置かない（2 か所に書くと片方だけ古くなる）。
+/// The first 2 lines are the **merge point**, and the rest are the **exceptions that bypass the
+/// merge point**. The reasons are written in the comment at each submission point, so they are not
+/// put here (writing them in 2 places would let only one go stale).
 const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
-    // 合流点（#1484）。利用者が起こすコピー / 移動はすべて `submit_transfer_with_policy` へ
-    // 来る。**投入だけは `submit_confirmed_transfer` にある**——操作前の確認が
-    // `MessageBoxW` で、投函して開くようになった（#1957）ので、「訊く前」と「承認済み」を
-    // 分けた。門番は `submit_transfer_with_policy` の側に残っていて、承認済みの側は 1 つも
-    // 持たない（複製 #1942 が `submit_duplicate` に投入だけを持つのと同じ形）。
+    // The merge point (#1484). Every copy / move the user triggers comes to
+    // `submit_transfer_with_policy`. **Only the submission is in `submit_confirmed_transfer`** —
+    // the pre-operation confirmation is a `MessageBoxW` and became something opened by posting
+    // (#1957), so "before asking" and "approved" were separated. The gatekeeper stays on the
+    // `submit_transfer_with_policy` side, and the approved side has none (the same shape as the
+    // duplicate #1942 having only the submission in `submit_duplicate`).
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_confirmed_transfer",
@@ -195,22 +229,26 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
         "submit_confirmed_transfer",
         "request_move_items",
     ),
-    // 例外（複製 #1427）。宛先がカレント固定の別コマンドで、運ぶのは `(sources, dest)` では
-    // なく項目ごとの新しい名前。操作前の確認だけは投入元へ足した（#1924）。名前の入力
-    // ダイアログは投函して開くので、投入は配送先から呼ばれる `submit_duplicate` にある（#1942）。
+    // An exception (duplicate #1427). A separate command whose destination is fixed to the current
+    // folder, and what it carries is not `(sources, dest)` but a new name per item. Only the
+    // pre-operation confirmation was added to the submission source (#1924). The name input dialog
+    // is opened by posting, so the submission is in `submit_duplicate`, called from the delivery
+    // destination (#1942).
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_duplicate",
         "request_duplicate_items",
     ),
-    // 例外（フォルダーの同期 #940）。恒久的な例外と決めた（#1916）。プレビューは投函して
-    // 開くので、投入は配送先の `open_preview` にある（#1942）。
+    // An exception (folder synchronization #940). Decided to be a permanent exception (#1916). The
+    // preview is opened by posting, so the submission is in `open_preview` of the delivery
+    // destination (#1942).
     (
         "src/presentation/windows/window_state/folder_sync_controller.rs",
         "open_preview",
         "request_sync_apply",
     ),
-    // 例外（Undo / Redo #560）。利用者が既に一度答えた操作の巻き戻し。
+    // An exception (Undo / Redo #560). The rollback of an operation the user has already answered
+    // once.
     (
         "src/presentation/windows/window_state/undo_controller.rs",
         "submit_reverse",
@@ -233,7 +271,8 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     ),
 ];
 
-/// 転送ジョブの投入地点が、合流点と**書き出した例外**だけであること。
+/// The submission points of transfer jobs are only the merge point and the **written-out
+/// exceptions**.
 #[test]
 fn every_transfer_submission_is_the_convergence_point_or_a_written_exception() {
     let found = collect_submissions();
@@ -251,36 +290,41 @@ fn every_transfer_submission_is_the_convergence_point_or_a_written_exception() {
 
     assert!(
         unexpected.is_empty(),
-        "転送ジョブを直に投入する経路が増えている（#1916）。\n\
-         合流点 `submit_transfer_with_policy` へ寄せるか、寄せられないなら\n\
-         (1) その投入地点に理由を書き、(2) `submit_transfer_with_policy` 本体先頭の一覧へ足し、\n\
-         (3) `ALLOWED_SUBMISSIONS` へ足すこと。**合流点に置いた門番が効かない経路が増える**ので、\n\
-         既存の門番（操作前の確認 #1484 / 無人モード #1448 / タグ追従 #1319 / 完了一覧 #1904）が\n\
-         それぞれ要るかどうかも判断すること。\n{}",
+        "The routes that submit a transfer job directly have increased (#1916).\n\
+         Move them to the merge point `submit_transfer_with_policy`, or if they cannot be moved,\n\
+         (1) write the reason at that submission point, (2) add them to the list at the top of the \
+         body of `submit_transfer_with_policy`,\n\
+         and (3) add them to `ALLOWED_SUBMISSIONS`. **Routes where the gatekeepers placed at the \
+         merge point do not apply increase**,\n\
+         so also decide whether each existing gatekeeper (pre-operation confirmation #1484 / \
+         unattended mode #1448 / tag following #1319 / completion list #1904)\n\
+         is needed.\n{}",
         unexpected.join("\n")
     );
     assert!(
         missing.is_empty(),
-        "`ALLOWED_SUBMISSIONS` に載っている投入地点が見つからない（#1916）。\n\
-         関数名を変えた・経路を畳んだなら、`submit_transfer_with_policy` 本体先頭の一覧と\n\
-         投入地点のコメントも一緒に直すこと——**一覧だけが古くなると、次に門番を足す人が\n\
-         存在しない経路を数える**。\n{}",
+        "A submission point listed in `ALLOWED_SUBMISSIONS` was not found (#1916).\n\
+         If you renamed a function or folded a route, also fix the list at the top of the body of \
+         `submit_transfer_with_policy`\n\
+         and the comment at the submission point — **if only the list goes stale, the next person \
+         who adds a gatekeeper\n\
+         counts a route that does not exist**.\n{}",
         missing.join("\n")
     );
 }
 
-/// `JobManager` の `request_*` が**1 つ残らず分類されている**こと。
+/// Every `request_*` of `JobManager` is **classified, without exception**.
 ///
-/// これが無いと、上の検査は決め打ちの 4 つの綴りにしか反応しない——新しい転送系ジョブが
-/// `request_*` として足されると、合流点を通らない 4 本目の経路ができても緑のままになる。
-/// ここで全体集合を鏡写しにしておくと、`request_*` を 1 つ足した時点で
-/// 「これは転送か」を決めないとテストが通らない。
+/// Without this, the check above reacts only to the 4 hard-coded spellings — if a new transfer-type
+/// job is added as a `request_*`, it stays green even when a fourth route bypassing the merge point
+/// appears. If the whole set is mirrored here, adding a single `request_*` does not pass the test
+/// until it is decided "is this a transfer?".
 #[test]
 fn every_job_request_is_classified() {
     const JOB_MANAGER: &str = "src/application/job_manager.rs";
 
-    let text = fs::read_to_string(JOB_MANAGER).expect("job_manager.rs を読めること");
-    let ast = syn::parse_file(&text).expect("job_manager.rs を Rust として解析できること");
+    let text = fs::read_to_string(JOB_MANAGER).expect("job_manager.rs should be readable");
+    let ast = syn::parse_file(&text).expect("job_manager.rs should be parseable as Rust");
     let mut declared = DeclaredRequests {
         names: BTreeSet::new(),
         in_trait_impl: false,
@@ -296,34 +340,37 @@ fn every_job_request_is_classified() {
     assert_eq!(
         classified.len(),
         TRANSFER_REQUESTS.len() + NON_TRANSFER_REQUESTS.len(),
-        "分類の 2 つの表に同じ綴りが重複している"
+        "the same spelling is duplicated in the 2 classification tables"
     );
 
-    // **差分だけを出す。** 34 個の集合を 2 つ並べても、どれが増えたのかを読み取れない。
+    // **Print only the difference.** Lining up two sets of 34 does not show which one increased.
     let unclassified: Vec<&String> = declared.names.difference(&classified).collect();
     let stale: Vec<&String> = classified.difference(&declared.names).collect();
 
     assert!(
         unclassified.is_empty(),
-        "`JobManager` に分類されていない `request_*` がある（#1916）: {unclassified:?}\n\
-         `TRANSFER_REQUESTS`（既存の実体を利用者が選んだ別の場所へ運ぶ）か\n\
-         `NON_TRANSFER_REQUESTS`（それ以外。理由を添える）のどちらかへ入れること。\n\
-         転送なら、その投入地点が合流点 `submit_transfer_with_policy` を通るかどうかも\n\
-         `ALLOWED_SUBMISSIONS` で答えることになる。"
+        "`JobManager` has a `request_*` that is not classified (#1916): {unclassified:?}\n\
+         Put it into either `TRANSFER_REQUESTS` (carries an existing real entity to another place \
+         the user chose)\n\
+         or `NON_TRANSFER_REQUESTS` (anything else; add the reason).\n\
+         For a transfer, `ALLOWED_SUBMISSIONS` will also have to answer whether its submission \
+         point\n\
+         passes the merge point `submit_transfer_with_policy`."
     );
     assert!(
         stale.is_empty(),
-        "分類の表に、実装に無い `request_*` が残っている（#1916）: {stale:?}\n\
-         消したか改名したなら表からも外すこと。"
+        "The classification tables still have a `request_*` that the implementation does not have \
+         (#1916): {stale:?}\n\
+         If it was removed or renamed, take it out of the tables too."
     );
 }
 
-/// 走査が**製品コードだけ**を見ていること。
+/// The scan looks at **production code only**.
 ///
-/// `#[cfg(test)]` の別ファイルを外し損ねると、テストが `request_*` を直に呼んだだけで
-/// [`ALLOWED_SUBMISSIONS`] が赤くなり、指示どおり直すと例外一覧にテストコードの行が載る。
-/// 除外はファイル名の綴りに頼っているので、**実在のファイルで固定する**——名前の付け方が
-/// 変わったら、ここが落ちて気付ける。
+/// If a separate `#[cfg(test)]` file is left in, `ALLOWED_SUBMISSIONS` turns red just because a
+/// test calls `request_*` directly, and fixing it as instructed puts a line of test code in the
+/// exception list. The exclusion relies on the spelling of file names, so it is **pinned with
+/// real files** — if the way names are given changes, this fails and we notice.
 #[test]
 fn the_scan_covers_production_code_only() {
     let files: BTreeSet<String> = rust_sources(Path::new(SRC_DIR))
@@ -338,10 +385,11 @@ fn the_scan_covers_production_code_only() {
     ] {
         assert!(
             files.contains(included),
-            "製品コードが走査から漏れた: {included}"
+            "production code dropped out of the scan: {included}"
         );
     }
-    // 3 つの置き方（`<module>/tests.rs` / `*_tests.rs` / `*_test/` ディレクトリ）を 1 つずつ。
+    // One for each of the 3 ways of placing them (`<module>/tests.rs` / `*_tests.rs` / a `*_test/`
+    // directory).
     for excluded in [
         "src/domain/virtual_path/tests.rs",
         "src/presentation/windows/window_state/transfer_report_controller_tests.rs",
@@ -349,21 +397,24 @@ fn the_scan_covers_production_code_only() {
     ] {
         assert!(
             !files.contains(excluded),
-            "`#[cfg(test)]` の別ファイルが走査に入っている: {excluded}"
+            "a separate `#[cfg(test)]` file is in the scan: {excluded}"
         );
     }
 }
 
-/// 合流点が**実ツリーに実在して 1 つ**であること（#1663 の「常に真」を作らないための対）。
+/// The merge point **really exists in the real tree, exactly one** (the counterpart that keeps the
+/// "always true" of #1663 from being produced).
 ///
-/// 上のテストは集合の一致しか見ないので、収集が 1 件も拾えていない状態でも
-/// 「`ALLOWED_SUBMISSIONS` が全部 missing」という**経路が消えたように見える**赤になる。
-/// ここが受け持つのはその切り分けで、拾えていなければ `left: {}` が出る。
+/// The test above looks only at the equality of sets, so even when the collection picks up nothing
+/// it turns red as "`ALLOWED_SUBMISSIONS` is all missing", which **looks as if the routes
+/// vanished**. This test takes charge of that distinction, and if nothing is picked up, `left: {}`
+/// is printed.
 ///
-/// メソッド名の綴りずれは、下の見本テスト（固定のサンプルを食わせる）が直に落ちる——実測で
-/// `TRANSFER_REQUESTS` を 4 つとも誤記にすると見本が `left: []` で落ちた。ここが単独で赤に
-/// なるのは、見本は通るのに**実ツリーから取りこぼしている**とき（`rust_sources` の除外条件や
-/// パスの正規化が実コードを外した場合）で、それは見本では測れない。
+/// A misspelled method name makes the sample test below (which feeds a fixed sample) fail directly
+/// — by measurement, when all 4 of `TRANSFER_REQUESTS` were misspelled, the sample failed with
+/// `left: []`. This test turns red by itself when the sample passes but the real tree is **missed**
+/// (when the exclusion conditions of `rust_sources` or the path normalization leave out the real
+/// code), which the sample cannot measure.
 #[test]
 fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
     let submitters: BTreeSet<String> = collect_submissions()
@@ -376,26 +427,29 @@ fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
     assert_eq!(
         submitters,
         BTreeSet::from(["submit_confirmed_transfer".to_string()]),
-        "素のコピー / 移動を投入するのは合流点 1 つだけ（Undo の戻し転送を除く）。\
-         合流点の入口は `submit_transfer_with_policy` で、投入だけが承認済みの側にある（#1957）"
+        "Only the one merge point submits a plain copy / move (except the return transfer of an \
+         Undo). The entrance of the merge point is `submit_transfer_with_policy`, and only the \
+         submission is on the approved side (#1957)"
     );
 }
 
-/// **書き方の揺れで見落とさない**ことを、書き方を並べた見本で直に測る。
+/// It is **not missed because of how it is written**, measured directly with samples that line up
+/// the ways of writing.
 ///
-/// 実ツリーに今その形が無くても、次に足された 1 件を落とさないためにここで固定する。行ベース
-/// の実装なら、複数行に折れた呼び出しか、doc コメントの偽陽性の少なくとも 1 つで落ちる。
+/// Even if the real tree has no such form now, this pins it down so that the next one added is not
+/// dropped. A line-based implementation would fail on at least one of a call wrapped over several
+/// lines and the false positive of a doc comment.
 #[test]
 fn the_parser_finds_calls_regardless_of_how_they_are_written() {
     const SAMPLE: &str = r#"
         impl C {
-            /// doc の中の `jm.request_copy_items(...)` は呼び出しではない。
+            /// `jm.request_copy_items(...)` inside a doc is not a call.
             fn one_liner(&self) {
                 jm.request_copy_items(a, b, c, d, e);
             }
 
             fn wrapped(&self) {
-                // 呼び出しが複数行へ折れた形。
+                // A call wrapped across several lines.
                 self.jobs()
                     .request_move_items(
                         a,
@@ -404,7 +458,7 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
             }
 
             fn inside_a_closure(&self) {
-                // クロージャの中でも、囲っている**関数**の名前で数える。
+                // Even in a closure, it counts under the name of the enclosing **function**.
                 with_jm(|jm| jm.request_sync_apply(plan));
             }
 
@@ -415,7 +469,7 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
             }
 
             fn ufcs(&self) {
-                // 完全修飾。メソッド呼び出しではなく `ExprCall` になる。
+                // Fully qualified. It becomes an `ExprCall`, not a method call.
                 JobManager::request_copy_items(&jm, a, b);
             }
 
@@ -426,7 +480,7 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
 
             fn not_a_transfer(&self) {
                 jm.request_restore_items(paths);
-                // これも数えない（名前が似ているだけの別メソッド）。
+                // Not counted either (a different method whose name is merely similar).
                 jm.request_copy_items_later(a);
             }
         }
@@ -448,17 +502,19 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
             "ufcs_fully_qualified:request_sync_apply",
             "wrapped:request_move_items",
         ],
-        "1 行・複数行・クロージャの中・入れ子関数・完全修飾（3 形）を拾い、\
-         doc コメントと別名は拾わないこと"
+        "it should pick up a one-liner, several lines, one inside a closure, a nested function and \
+         fully qualified calls (3 forms), and should not pick up a doc comment or a different name"
     );
 }
 
-/// 外から呼べる `request_*` は、**可視性の書き方と impl の種類にかかわらず**分類の対象に
-/// 入ること。落ちるのは inherent impl の private だけ。
+/// A `request_*` callable from outside enters the classification **regardless of how its
+/// visibility is written and what kind of impl it is in**. Only a private one in an inherent impl
+/// is dropped.
 ///
-/// `Visibility::Public` だけを見ると `pub(crate)` 系が漏れ、`Inherited` を一律 private と
-/// 見なすと trait impl のメソッドが漏れる。どちらも「その形で新しい転送を足すと検査が黙って
-/// 緩む」形。実ツリーに今その形が無いので、見本で固定する。
+/// Looking at `Visibility::Public` alone misses the `pub(crate)` family, and treating `Inherited`
+/// uniformly as private misses the methods of a trait impl. Both are forms in which "adding a new
+/// transfer in that form silently loosens the check". The real tree has no such form now, so it is
+/// pinned with a sample.
 #[test]
 fn requests_are_declared_regardless_of_how_they_are_exposed() {
     const SAMPLE: &str = r#"
@@ -471,14 +527,14 @@ fn requests_are_declared_regardless_of_how_they_are_exposed() {
             pub fn submit_something(&self) {}
         }
 
-        // trait impl のメソッドに可視性は書けない（構文として付けられず常に `Inherited`）が、
-        // trait が見えるところからは呼べる。
+        // A method of a trait impl cannot be given a visibility (the syntax does not allow it, so
+        // it is always `Inherited`), but it can be called from wherever the trait is visible.
         impl JobRequests for JobManager {
             fn request_via_trait(&self) {}
         }
     "#;
 
-    let ast = syn::parse_file(SAMPLE).expect("見本を解析できること");
+    let ast = syn::parse_file(SAMPLE).expect("the sample should be parseable");
     let mut declared = DeclaredRequests {
         names: BTreeSet::new(),
         in_trait_impl: false,
@@ -498,25 +554,26 @@ fn requests_are_declared_regardless_of_how_they_are_exposed() {
             "request_super",
             "request_via_trait",
         ],
-        "inherent impl の private だけを落とし、制限付き公開と trait impl は分類の対象に入れること"
+        "it should drop only a private one in an inherent impl, and put restricted-public ones and \
+         trait impls into the classification"
     );
 }
 
-/// 転送の投入 1 か所。
+/// One place that submits a transfer.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Submission {
-    /// リポジトリルートからの相対パス（区切りは `/`）。
+    /// The path relative to the repository root (separated by `/`).
     file: String,
-    /// 囲っている関数の名前。
+    /// The name of the enclosing function.
     function: String,
-    /// 呼んだ `request_*`。
+    /// The `request_*` that was called.
     method: String,
 }
 
 impl Submission {
     fn render(&self) -> String {
         format!(
-            "  {} の `{}` が `{}`",
+            "  {}: `{}` calls `{}`",
             self.file, self.function, self.method
         )
     }
@@ -525,19 +582,19 @@ impl Submission {
 fn collect_submissions() -> BTreeSet<Submission> {
     let mut out = BTreeSet::new();
     for file in rust_sources(Path::new(SRC_DIR)) {
-        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        let text = fs::read_to_string(&file).expect("the source should be readable");
         out.extend(parse_submissions(&text, &file));
     }
     out
 }
 
-/// `syn` の AST から、`TRANSFER_REQUESTS` のメソッド呼び出しを囲っている関数ごとに拾う。
+/// Picks up, from the AST of `syn`, the method calls of `TRANSFER_REQUESTS` per enclosing function.
 ///
-/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そのファイルに入った
-/// 新しい投入地点が検査対象から消えたまま緑になる。
+/// **A syntax error is not skipped silently.** If a file that cannot be read were skipped, a new
+/// submission point that entered that file would vanish from the scan target and stay green.
 fn parse_submissions(text: &str, file: &Path) -> Vec<Submission> {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("{} cannot be parsed as Rust: {e}", file.display()));
     let mut visitor = SubmissionVisitor {
         file: file.display().to_string().replace('\\', "/"),
         stack: Vec::new(),
@@ -550,7 +607,7 @@ fn parse_submissions(text: &str, file: &Path) -> Vec<Submission> {
 
 struct SubmissionVisitor {
     file: String,
-    /// 囲っている関数の名前（入れ子の分だけ積む）。
+    /// The names of the enclosing functions (stacked as deep as the nesting goes).
     stack: Vec<String>,
     found: Vec<Submission>,
 }
@@ -574,8 +631,9 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
         self.in_function(name, |v| syn::visit::visit_impl_item_fn(v, node));
     }
 
-    /// `#[cfg(test)]` のモジュールは辿らない。テストが `request_*` を直に呼ぶのは当然で、
-    /// 数えると例外の一覧がテストの都合で膨らむ。**製品コードの経路だけを縛る。**
+    /// Does not walk into a `#[cfg(test)]` module. It is natural for tests to call `request_*`
+    /// directly, and counting them would swell the exception list for the convenience of the tests.
+    /// **Only the routes of production code are pinned down.**
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.attrs.iter().any(is_cfg_test) {
             return;
@@ -588,13 +646,14 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
         self.note(&node.method.to_string());
     }
 
-    /// **完全修飾の呼び出しも拾う。** `JobManager::request_copy_items(&jm, …)` /
-    /// `<JobManager>::request_copy_items(…)` はメソッド呼び出しではなく `ExprCall` になるので、
-    /// `ExprMethodCall` だけを見ていると合流点を通らない 4 本目を足しても緑のままになる
-    /// （`tests/common/fn_scan.rs` が #1896 の変異検証で同じ穴を踏んでいる）。
+    /// **Fully qualified calls are picked up too.** `JobManager::request_copy_items(&jm, …)` /
+    /// `<JobManager>::request_copy_items(…)` are an `ExprCall`, not a method call, so looking only
+    /// at `ExprMethodCall` would stay green even if a fourth route bypassing the merge point were
+    /// added (`tests/common/fn_scan.rs` stepped into the same hole in the mutation check of #1896).
     ///
-    /// 照合は**パスの末尾 1 段だけ**。手前の段は `crate::…::JobManager` のように書き方で
-    /// 変わるので、そこまで見ると書き方の揺れで落ちる。
+    /// The check is on **only the last segment of the path**. The earlier segments vary with how it
+    /// is written, such as `crate::…::JobManager`, so looking that far would fail on a variation in
+    /// writing.
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         syn::visit::visit_expr_call(self, node);
 
@@ -607,18 +666,20 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
 }
 
 impl SubmissionVisitor {
-    /// 呼ばれた名前が転送の投入なら、囲っている関数とともに控える。
+    /// If the called name is a submission of a transfer, record it together with the enclosing
+    /// function.
     fn note(&mut self, method: &str) {
         if !TRANSFER_REQUESTS.contains(&method) {
             return;
         }
-        // トップレベルの `const` 初期化子などに現れることは無いが、関数の外なら数えようが
-        // ないので落とす（見つけたら `<関数の外>` として一覧に出て赤くなる）。
+        // It does not appear in a top-level `const` initializer or the like, but outside a function
+        // there is no way to count it, so it is dropped (if one is found, it appears in the list as
+        // `<outside a function>` and turns red).
         let function = self
             .stack
             .last()
             .cloned()
-            .unwrap_or_else(|| "<関数の外>".into());
+            .unwrap_or_else(|| "<outside a function>".into());
         self.found.push(Submission {
             file: self.file.clone(),
             function,
@@ -627,32 +688,36 @@ impl SubmissionVisitor {
     }
 }
 
-/// `JobManager` が外から呼べる形で持っている `request_*` の綴り。
+/// The spellings of the `request_*`s that `JobManager` has in a form callable from outside.
 ///
-/// 落とすのは**inherent impl の private だけ**。ここを狭く見ると、その可視性で新しい転送
-/// request を足したときに `declared` へ入らない＝分類も要求されず、`TRANSFER_REQUESTS` に
-/// 無いので呼び出しの走査にも出ない——「新しい `request_*` は分類しないと通らない」という
-/// 契約が**二重にすり抜ける**。過去 2 回それで狭すぎた:
+/// What is dropped is **only a private one in an inherent impl**. If this is looked at too
+/// narrowly, a new transfer request added with that visibility does not enter `declared` — so
+/// classification is not demanded either, and since it is not in `TRANSFER_REQUESTS` it does not
+/// show up in the scan of calls — and the contract "a new `request_*` does not pass without being
+/// classified" **slips through twice**. It was too narrow twice in the past:
 ///
-/// - `Visibility::Public` だけだと `pub(crate)` / `pub(super)` / `pub(in …)` が漏れる。
-///   presentation は同じクレートなので `pub(crate)` でも投入できる。
-/// - `Visibility::Inherited` を一律 private と見なすと、**trait impl のメソッドが漏れる**。
-///   trait impl に可視性修飾は書けず（構文として付けられない）常に `Inherited` になるが、
-///   公開 trait の実装なら trait が見えるところから呼べる。
+/// - With `Visibility::Public` alone, `pub(crate)` / `pub(super)` / `pub(in …)` slip through.
+///   The presentation layer is in the same crate, so it can submit even with `pub(crate)`.
+/// - Treating `Visibility::Inherited` uniformly as private, **the methods of a trait impl slip
+///   through**. A visibility qualifier cannot be written on a trait impl (it cannot be attached
+///   syntactically) and is always `Inherited`, but if it implements a public trait, it can be
+///   called from wherever the trait is visible.
 ///
-/// そこで `ItemImpl::trait_` を辿って inherent impl か trait impl かを持ち回り、**inherent
-/// impl の `Inherited` だけ**を落とす。多めに拾う側の誤りは「分類しろ」と赤くなるだけで、
-/// 少なく拾う側の誤りは黙って緩む。
+/// So it follows `ItemImpl::trait_`, carries along whether it is an inherent impl or a trait impl,
+/// and drops **only the `Inherited` of an inherent impl**. An error on the side of picking up more
+/// only turns red with "classify it", while an error on the side of picking up less silently
+/// loosens.
 #[derive(Debug, PartialEq, Eq)]
 struct DeclaredRequests {
     names: BTreeSet<String>,
-    /// いま辿っている `impl` が trait impl か。
+    /// Whether the `impl` being walked now is a trait impl.
     in_trait_impl: bool,
 }
 
 impl<'ast> Visit<'ast> for DeclaredRequests {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        // 入れ子の `impl`（関数本体の中など）から戻れるよう、退避して復元する。
+        // Set it aside and restore it, so that we can return from a nested `impl` (such as inside a
+        // function body).
         let outer = self.in_trait_impl;
         self.in_trait_impl = node.trait_.is_some();
         syn::visit::visit_item_impl(self, node);
@@ -691,24 +756,27 @@ fn is_cfg_test(attr: &syn::Attribute) -> bool {
     found
 }
 
-/// `dir` 配下の**製品コードの** `.rs` を集める。
+/// Collects the **production-code** `.rs` files under `dir`.
 ///
-/// `#[cfg(test)]` が**別ファイル**に置かれている形は、属性が親の `mod` 宣言側に付くので上の
-/// [`SubmissionVisitor::visit_item_mod`] では落とせない。そこにある呼び出しは製品コードの
-/// 投入地点ではないので、**このリポジトリで実際に使われている 3 つの置き方すべて**を名前で
-/// 外す（実測: `<module>/tests.rs` が 14 件、`*_tests.rs` が 14 件、`*_test/` ディレクトリが
-/// 1 件）。外し漏らすと、テストが `request_copy_items` を直に呼んだだけで
-/// [`ALLOWED_SUBMISSIONS`] が赤くなり、指示どおり直すと**テストコードの行が例外一覧に載る**
-/// ——「例外の一覧がテストの都合で膨らむ」という、ここが避けたかった状態そのものになる。
+/// The form in which `#[cfg(test)]` is placed in a **separate file** has the attribute on the
+/// parent's `mod` declaration, so it cannot be dropped by [`SubmissionVisitor::visit_item_mod`]
+/// above. The calls there are not submission points of production code, so **all 3 ways of placing
+/// them actually used in this repository** are excluded by name (measured: 14 of
+/// `<module>/tests.rs`, 14 of `*_tests.rs`, and 1 `*_test/` directory). If one is left in,
+/// `ALLOWED_SUBMISSIONS` turns red just because a test calls `request_copy_items` directly, and
+/// fixing it as instructed puts **a line of test code in the exception list** — exactly the state
+/// this wanted to avoid, "the exception list swells for the convenience of the tests".
 ///
-/// `tests/common/fn_scan.rs` の走査器とは共有しない。あちらは `src/presentation` 限定で
-/// 呼び出しの閉包を作るためのもので、除外もしない——目的が違う 2 つを 1 つにすると、
-/// 片方の都合（ここのテスト除外）がもう片方の検査範囲を黙って狭める。
+/// It is not shared with the scanner of `tests/common/fn_scan.rs`. That one is limited to
+/// `src/presentation`, exists to build the closure of calls, and does no exclusion — merging two
+/// things with different purposes into one would let the convenience of one (the test exclusion
+/// here) silently narrow the scan range of the other.
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("a directory entry").path();
         let name = path
             .file_name()
             .unwrap_or_default()

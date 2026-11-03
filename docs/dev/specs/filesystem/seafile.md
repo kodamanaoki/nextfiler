@@ -434,13 +434,12 @@ caption does not cost a request; otherwise the caption falls back to the repo_id
 
 | Library | Attributes | Behavior |
 | --- | --- | --- |
-| encrypted | `FILE_ATTRIBUTE_ENCRYPTED` | listed and stat'ed, nothing more ([below](#encrypted-libraries)) |
+| encrypted | `FILE_ATTRIBUTE_ENCRYPTED` | listed and stat'ed, nothing more ([below](#92-libraries)) |
 | shared read-only (`permission` `r`) | `FILE_ATTRIBUTE_READONLY` | readable; a write is refused by the server with `403` |
 | anything else | none | full access |
 
 An item inside a library gets `FILE_ATTRIBUTE_READONLY` when its own `permission` is `r`.
 
-<a id="encrypted-libraries"></a>
 **Encrypted libraries.** Listing a locked encrypted library answers `200` with an empty array
 (measured). Passed through, it would show an empty folder and suggest that the contents were gone.
 `ensure_open` therefore checks the library's `encrypted` flag before listing, stat'ing an item,

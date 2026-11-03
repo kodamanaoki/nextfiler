@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- サブフォルダーを含めて表示: 階層→平らな 1 列 -->
+  <!-- Show including subfolders: hierarchy → one flat column -->
   <path d="M1.5 3.5h2.5 M2.5 7.5h2.5 M3.5 11.5h2.5"/>
   <path d="M7 6l1.5 1.5L7 9"/>
   <path d="M9.5 2.5h5 M9.5 6.5h5 M9.5 10.5h5 M9.5 14.5h5"/>

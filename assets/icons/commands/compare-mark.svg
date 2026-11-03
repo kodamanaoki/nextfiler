@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- フォルダー比較でマーク: 左右のパネルそれぞれにチェック -->
+  <!-- Mark by folder comparison: a check on each of the left and right panels -->
   <path d="M1.5 2.5h6v11h-6z M8.5 2.5h6v11h-6z"/>
   <path d="M3 8l1.3 1.3 2-2.6 M10 8l1.3 1.3 2-2.6"/>
 </svg>

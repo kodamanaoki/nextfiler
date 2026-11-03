@@ -1,76 +1,90 @@
-//! `fl!` / `tr` を本体で使うテストは、それより前に `init_i18n()` を呼ぶ（#2652 の続き）。
+//! A test that uses `fl!` / `tr` in its body calls `init_i18n()` before it (a sequel to #2652).
 //!
-//! # なぜ機械で押さえるか
+//! # Why it is checked by machine
 //!
-//! 未初期化の `fl!` はメッセージキーをそのまま返し、`i18n::LOADER` はプロセス全体で 1 つ。
-//! `tests/i18n_key_expectation_test.rs`（#1663）は「期待値を `fl!` で作れば、未初期化なら
-//! 両辺ともキー、初期化済みなら両辺とも訳文になる」として `fl!` 同士の比較を通している。
-//! ところが**両辺を解決する時刻は違う**。製品コードがテスト内で文言を作った後、期待値の
-//! `fl!` を評価するまでの間に、並行する別テストが初期化を済ませると、左辺はキー・右辺は
-//! 訳文になって落ちる。単独実行では両辺ともキーで一致するので緑のまま（何も検証していない）。
+//! An uninitialized `fl!` returns the message key as it is, and `i18n::LOADER` is one per process.
+//! `tests/i18n_key_expectation_test.rs` (#1663) lets comparisons between `fl!`s pass on the
+//! grounds that "if the expected value is built with `fl!`, both sides are keys when uninitialized
+//! and both sides are translated text when initialized". But **the moments at which the two sides
+//! are resolved differ**. If a parallel test completes the initialization after the product code
+//! has built the wording inside the test and before the expected `fl!` is evaluated, the left side
+//! is a key and the right side is translated text, and it fails. Run alone, both sides are keys and
+//! match, so it stays green (verifying nothing).
 //!
-//! 実際に `command_handler::tests::lift_contents_confirms_regardless_of_settings_and_submits_a_move`
-//! がフル `--lib` でまれに `left: "confirm-lift-title" right: "引き上げの確認"` で落ちた。
-//! 同じ形を src 全体で数えると 90 本あり（うち 1 本は直した当日に並行マージで入った）、
-//! 規約を書くだけでは同じ確率で戻るので、書き方のほうを縛る。
+//! In fact
+//! `command_handler::tests::lift_contents_confirms_regardless_of_settings_and_submits_a_move`
+//! occasionally failed in a full `--lib` run with `left: "confirm-lift-title" right: "引き上げの確認"`.
+//! Counting the same shape across the whole of src gave 90 tests (one of which got in through a
+//! parallel merge on the very day it was fixed), and merely writing down a convention would let it
+//! come back at the same rate, so the way of writing is what gets restricted.
 //!
-//! # 縛りの形
+//! # Shape of the restriction
 //!
-//! `src/` と `tests/` の `#[test]` / `#[tokio::test]` 関数の本体で、最初の解決の呼び出し
-//! （`fl!(` と、修飾の有無を問わない `tr(` / `tr_args(`）より**前に**、次のどちらかが現れること。
+//! In the body of a `#[test]` / `#[tokio::test]` function in `src/` and `tests/`, one of the
+//! following must appear **before** the first resolving call (`fl!(`, and `tr(` / `tr_args(`
+//! whether qualified or not).
 //!
-//! - `init_i18n(` の呼び出し（結合テストは `nextfiler::tests::i18n::init_i18n()`。#2656）
-//! - 同じファイルで初期化を本体に持つ関数（各モジュールの `setup()` など）の呼び出し。
-//!   初期化関数を呼ぶ関数も初期化関数とみなし、推移的に辿る（`tests/window_state_test.rs` の
-//!   `setup_window_state` → `setup_window_state_with_notifier` → `init_i18n` の 2 段）
+//! - A call of `init_i18n(` (integration tests use `nextfiler::tests::i18n::init_i18n()`; #2656)
+//! - A call of a function in the same file that has the initialization in its body (such as the
+//!   `setup()` of each module). A function that calls an initialization function is also regarded
+//!   as an initialization function, followed transitively (the 2 steps of
+//!   `setup_window_state` → `setup_window_state_with_notifier` → `init_i18n` in
+//!   `tests/window_state_test.rs`)
 //!
-//! # ロケールを専有する結合テスト
+//! # Integration tests that take the locale for themselves
 //!
-//! `change_language(` を呼ぶ `tests/` のファイルは順序の検査から外す。そこでは未初期化から
-//! 始めることや言語を切り替えること自体が検査の対象で（`i18n_resolved_like_test.rs` は
-//! `None → Some` の遷移を見る）、先に `init_i18n` を呼ぶと検査が成り立たない。代わりに
-//! **`#[test]` がちょうど 1 本**であることを要求する。結合テストはファイルごとに別プロセス
-//! なので、1 本なら言語を切り替えても並行する相手がいない。2 本目を足すと、同じプロセスで
-//! 並行に走る相手の読む言語を横から変える（#2656 の時点で 3 ファイルとも 1 本）。
+//! A file in `tests/` that calls `change_language(` is excluded from the order check. There,
+//! starting from uninitialized and switching the language are themselves the object of the check
+//! (`i18n_resolved_like_test.rs` looks at the `None → Some` transition), and calling `init_i18n`
+//! first would make the check not hold. Instead it requires **exactly one `#[test]`**. Integration
+//! tests are separate processes per file, so with one test there is no parallel party even when the
+//! language is switched. Adding a second would change, from under it, the language read by a party
+//! running in parallel in the same process (as of #2656, all 3 files have one).
 //!
-//! 本体には入れ子の関数・クロージャも含む（期待値を引く `keys_of` のような入れ子関数が
-//! 本体の中にあれば、その `tr(` も数える）。コメントと文字列リテラルは潰して読む
-//! （`tests/common/mod.rs` の `lex`）。関数の切り出しは `tests/common/fn_scan.rs` と別系統で、
-//! あちらは `src/presentation` の製品コードだけを読む（テストを読まない）ので共有しない。
+//! The body includes nested functions and closures (if a nested function such as `keys_of` that
+//! draws the expected value is inside the body, its `tr(` is counted too). Comments and string
+//! literals are read masked out (`lex` of `tests/common/mod.rs`). The carving out of functions is a
+//! separate system from `tests/common/fn_scan.rs`, which reads only the product code of
+//! `src/presentation` (not tests), so it is not shared.
 //!
-//! # この検査だけでは足りないところ
+//! # Where this check alone is not enough
 //!
-//! - **本体の外のヘルパー経由**。テストモジュールのヘルパー関数が `fl!` を呼び、テスト本体は
-//!   それを呼ぶだけの形は見ない。導入時に数えた該当は、文言を入力として渡すだけで比較しない
-//!   もの（`file_ops_properties.rs` の `timestamp_target`）だけだった。
-//! - **期待値を literal で書く形**（`"引き上げの確認"`）。これは単独実行で落ちるので見つかる。
-//! - **名前だけで照合する**。初期化関数は同じファイルの関数名で辿り、同名の別関数（別モジュールの
-//!   `setup`）や `path::name(` の呼び出しを区別しない。推移的に辿るぶん、取り違えは連鎖の各段で
-//!   起こりうる（通す側に倒れる）。
+//! - **Via a helper outside the body.** A shape where a helper function of the test module calls
+//!   `fl!` and the test body only calls it is not seen. The only instance counted at introduction
+//!   was one that merely passes the wording in as an input and does not compare it
+//!   (`timestamp_target` in `file_ops_properties.rs`).
+//! - **A shape that writes the expected value as a literal** (`"引き上げの確認"`). That fails when
+//!   run alone, so it is found.
+//! - **Matching by name only.** Initialization functions are followed by function name within the
+//!   same file, and a different function of the same name (the `setup` of another module) or a
+//!   call of `path::name(` is not told apart. Since it follows transitively, a mix-up can occur at
+//!   each step of the chain (it falls to the side that lets things through).
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
 
-/// 解決の呼び出し。`tr(` / `tr_args(` は `i18n::` の有無を問わない（`use … i18n::tr;` の後の
-/// 修飾なし呼び出しが実在する）。`tr` / `tr_args` という名の関数は i18n にしか無い。
+/// The resolving calls. `tr(` / `tr_args(` count with or without `i18n::` (an unqualified call
+/// after `use … i18n::tr;` actually exists). A function named `tr` / `tr_args` exists only in
+/// i18n.
 const RESOLVER_MACRO: &str = "fl!(";
 const RESOLVER_FNS: [&str; 2] = ["tr", "tr_args"];
 
-/// 初期化の関数名。
+/// The function name of the initialization.
 const INIT: &str = "init_i18n";
 
-/// ロケールを切り替える関数名。これを呼ぶ結合テストのファイルはローダーを専有する。
+/// The function name that switches the locale. An integration test file that calls it takes the
+/// loader for itself.
 const SWITCH: &str = "change_language";
 
-/// テスト属性の目印。`#[tokio::test(flavor = …)]` も前方一致で拾う。
+/// The marks of a test attribute. `#[tokio::test(flavor = …)]` is also picked up by prefix match.
 const TEST_ATTRS: [&str; 2] = ["#[test]", "#[tokio::test"];
 
-/// 潰したソース中の関数 1 つ。
+/// One function in the masked source.
 struct Func<'a> {
-    /// `fn` の位置（バイト）。
+    /// The position of `fn` (in bytes).
     at: usize,
     name: String,
-    /// 本体（`{` から対応する `}` の手前まで）。
+    /// The body (from `{` up to just before the matching `}`).
     body: &'a str,
 }
 
@@ -78,12 +92,13 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// `masked` の `fn` を位置順に拾う。宣言だけ（括弧の外で `;` が `{` より先に来る）のものは
-/// 飛ばす。シグネチャ内の `[u8; 4]` の `;` は括弧の中なので宣言扱いしない。
+/// Picks up the `fn`s of `masked` in positional order. Declarations only (where a `;` comes
+/// before a `{` outside parentheses) are skipped. The `;` of `[u8; 4]` in a signature is inside
+/// brackets, so it is not treated as a declaration.
 fn functions(masked: &str) -> Vec<Func<'_>> {
     let mut out = Vec::new();
     for (fn_at, _) in masked.match_indices("fn ") {
-        // 識別子の一部（`async_fn ` など）は関数の宣言ではない。
+        // Part of an identifier (such as `async_fn `) is not a function declaration.
         if masked[..fn_at].chars().next_back().is_some_and(is_ident) {
             continue;
         }
@@ -93,7 +108,7 @@ fn functions(masked: &str) -> Vec<Func<'_>> {
             .take_while(|c| is_ident(*c))
             .collect();
         if name.is_empty() {
-            // `macro_rules!` の中の `fn $name()` など。名前で呼び出しを照合できない。
+            // Something like `fn $name()` inside `macro_rules!`. Calls cannot be matched by name.
             continue;
         }
         let mut depth = 0i32;
@@ -137,8 +152,8 @@ fn functions(masked: &str) -> Vec<Func<'_>> {
     out
 }
 
-/// `body` で関数 `name` を呼ぶ最初の位置。`other_name(` の後方一致とメソッド呼び出し
-/// （`.name(`）は除く。`path::name(` は関数呼び出しとして数える。
+/// The first position in `body` that calls the function `name`. A suffix match of `other_name(`
+/// and a method call (`.name(`) are excluded. `path::name(` counts as a function call.
 fn first_call(body: &str, name: &str) -> Option<usize> {
     let needle = format!("{name}(");
     body.match_indices(&needle).map(|(at, _)| at).find(|&at| {
@@ -149,7 +164,7 @@ fn first_call(body: &str, name: &str) -> Option<usize> {
     })
 }
 
-/// 本体で最初に文言を解決する位置。
+/// The first position in the body that resolves wording.
 fn first_resolve(body: &str) -> Option<usize> {
     let macro_at = body
         .find(RESOLVER_MACRO)
@@ -161,8 +176,9 @@ fn first_resolve(body: &str) -> Option<usize> {
         .min()
 }
 
-/// 初期化とみなす関数名。`init_i18n` に、本体で初期化関数を呼ぶ同じファイルの関数を
-/// 不動点まで足す（ヘルパーを何段包んでも辿る）。
+/// The function names regarded as initialization. To `init_i18n`, the functions of the same file
+/// that call an initialization function in their body are added until a fixed point (it follows
+/// however many steps the helpers are wrapped in).
 fn initializers<'a>(funcs: &'a [Func<'a>]) -> Vec<&'a str> {
     let mut names = vec![INIT];
     loop {
@@ -180,7 +196,8 @@ fn initializers<'a>(funcs: &'a [Func<'a>]) -> Vec<&'a str> {
     }
 }
 
-/// テスト属性の直後にある関数の、`funcs` 内の位置（昇順・重複なし。属性を重ねても 1 本）。
+/// The positions within `funcs` of the functions right after a test attribute (ascending, without
+/// duplicates; stacking attributes still counts as one).
 fn test_indices(masked: &str, funcs: &[Func<'_>]) -> Vec<usize> {
     let mut tests: Vec<usize> = TEST_ATTRS
         .iter()
@@ -192,7 +209,8 @@ fn test_indices(masked: &str, funcs: &[Func<'_>]) -> Vec<usize> {
     tests
 }
 
-/// `src` の中で、文言を解決するより前に初期化しないテスト関数の `(行番号, 関数名)`。
+/// The `(line number, function name)` of the test functions in `src` that do not initialize
+/// before resolving wording.
 fn offenders(src: &str) -> Vec<(usize, String)> {
     let masked = lex(src).masked;
     let funcs = functions(&masked);
@@ -215,8 +233,8 @@ fn offenders(src: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// ロケールを切り替える（`change_language(` を呼ぶ）ファイルなら、そのテスト関数の
-/// `(行番号, 関数名)`。切り替えないファイルなら `None`。
+/// For a file that switches the locale (calls `change_language(`), the `(line number, function
+/// name)` of its test functions. `None` for a file that does not switch.
 fn locale_owner_tests(src: &str) -> Option<Vec<(usize, String)>> {
     let masked = lex(src).masked;
     first_call(&masked, SWITCH)?;
@@ -229,7 +247,8 @@ fn locale_owner_tests(src: &str) -> Option<Vec<(usize, String)>> {
     )
 }
 
-/// 走査する `(リポジトリ相対パス, 本文)`。lib テスト（`src/`）と結合テスト（`tests/`）。
+/// The `(repository-relative path, text)` to scan. Lib tests (`src/`) and integration tests
+/// (`tests/`).
 fn scanned_files() -> Vec<(String, String)> {
     rust_files()
         .into_iter()
@@ -237,7 +256,7 @@ fn scanned_files() -> Vec<(String, String)> {
         .filter(|(r, _)| r.starts_with("src/") || r.starts_with("tests/"))
         .map(|(r, p)| {
             let text = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("{} を読めない: {e}", p.display()));
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()));
             (r, text)
         })
         .collect()
@@ -248,7 +267,7 @@ fn tests_that_resolve_messages_initialize_i18n_first() {
     let mut report = Vec::new();
     for (r, text) in scanned_files() {
         if r.starts_with("tests/") && locale_owner_tests(&text).is_some() {
-            // ロケールを専有するファイル。本数は下の検査が見る。
+            // A file that takes the locale for itself. The number of tests is checked below.
             continue;
         }
         for (line, name) in offenders(&text) {
@@ -257,9 +276,9 @@ fn tests_that_resolve_messages_initialize_i18n_first() {
     }
     assert!(
         report.is_empty(),
-        "fl! / tr を使うのに、それより前に i18n を初期化しないテストがある（実行順で落ちる）:\n{}\n\
-         本体の先頭で `crate::tests::i18n::init_i18n();`（結合テストは \
-         `nextfiler::tests::i18n::init_i18n();`）を呼ぶ。",
+        "there are tests that use fl! / tr without initializing i18n before it (they fail depending on the execution order):\n{}\n\
+         Call `crate::tests::i18n::init_i18n();` at the start of the body (integration tests: \
+         `nextfiler::tests::i18n::init_i18n();`).",
         report.join("\n")
     );
 }
@@ -279,29 +298,34 @@ fn a_test_file_that_switches_the_locale_has_a_single_test() {
         if tests.len() != 1 {
             let names: Vec<String> = tests
                 .iter()
-                .map(|(l, n)| format!("{n}（{l} 行）"))
+                .map(|(l, n)| format!("{n} (line {l})"))
                 .collect();
-            report.push(format!("  {r}: {} 本 [{}]", tests.len(), names.join(", ")));
+            report.push(format!(
+                "  {r}: {} tests [{}]",
+                tests.len(),
+                names.join(", ")
+            ));
         }
     }
-    // 走査が空回りしていないこと（導入時は 3 ファイル）。
+    // The scan is not vacuous (3 files at introduction).
     assert!(
         owners > 0,
-        "change_language を呼ぶ結合テストが 1 つも見つからない"
+        "no integration test that calls change_language was found"
     );
     assert!(
         report.is_empty(),
-        "change_language を呼ぶ結合テストのファイルに、#[test] が 1 本でないものがある:\n{}\n\
-         同じプロセスで並行に走る他のテストの読む言語を横から変える。1 本にまとめるか別ファイルへ分ける。",
+        "there are integration test files that call change_language and do not have exactly one #[test]:\n{}\n\
+         It changes, from under them, the language read by other tests running in parallel in the same process. Merge them into one or split into separate files.",
         report.join("\n")
     );
 }
 
 #[test]
 fn passes_a_test_that_initializes_through_a_wrapped_helper() {
-    // `outer` → `middle` → `inner` → `init_i18n` の連鎖（window_state_test.rs の setup の形）は
-    // 通す。呼ぶ側を先に定義しておくので、1 回の走査で止めると `outer` を拾えずに落ちる。
-    // 初期化に届かないヘルパーの包み（`plain` → `nothing`）は通さない。
+    // The chain `outer` → `middle` → `inner` → `init_i18n` (the shape of the setup in
+    // window_state_test.rs) is let through. The caller is defined first, so stopping after one
+    // scan would fail to pick up `outer`. A wrapping of helpers that does not reach the
+    // initialization (`plain` → `nothing`) is not let through.
     let src = "fn outer() { middle(); }\nfn middle() { inner(); }\n\
                fn inner() { nextfiler::tests::i18n::init_i18n(); }\n\
                fn plain() { nothing(); }\nfn nothing() {}\n\
@@ -320,7 +344,7 @@ fn a_file_that_switches_the_locale_lists_its_tests() {
         locale_owner_tests(two),
         Some(vec![(2, "a".to_string()), (5, "b".to_string())])
     );
-    // コメント・文字列の中の名前と、メソッド呼び出しは切り替えとみなさない。
+    // A name inside a comment or a string, and a method call, are not regarded as a switch.
     let none = "// change_language(\n#[test]\nfn a() { let _ = \"change_language(\"; x.change_language(); }\n";
     assert_eq!(locale_owner_tests(none), None);
 }
@@ -339,15 +363,15 @@ fn passes_a_test_that_initializes() {
 
 #[test]
 fn an_init_after_the_first_resolve_does_not_count() {
-    // 期待値を引いた後で初期化しても競争は残る。
+    // Initializing after the expected value has been drawn still leaves the race.
     let src = "#[test]\nfn a() {\n    let e = crate::fl!(\"k\");\n    crate::tests::i18n::init_i18n();\n}\n";
     assert_eq!(offenders(src), vec![(2, "a".to_string())]);
 }
 
 #[test]
 fn passes_a_test_that_initializes_through_a_local_setup_helper() {
-    // `setup()` が初期化を持つので通る。名前の後方一致（`my_setup(`）とメソッド呼び出し
-    // （`x.setup(`）では通さない。
+    // `setup()` has the initialization, so it passes. A suffix match of the name (`my_setup(`) and
+    // a method call (`x.setup(`) do not let it pass.
     let src = "fn setup() { crate::tests::i18n::init_i18n(); }\nfn my_setup() {}\n\
                #[test]\nfn a() { setup(); let _ = crate::fl!(\"k\"); }\n\
                #[test]\nfn b() { my_setup(); let _ = crate::fl!(\"k\"); }\n\
@@ -360,8 +384,9 @@ fn passes_a_test_that_initializes_through_a_local_setup_helper() {
 
 #[test]
 fn sees_unqualified_tr_inside_a_nested_fn() {
-    // `use … i18n::tr;` の後の修飾なし `tr(`。期待値を入れ子関数で引く形（cheat_sheet.rs の
-    // `keys_of`）も本体の一部として数える。`.tr(` のメソッドや `str(` は数えない。
+    // An unqualified `tr(` after `use … i18n::tr;`. A shape that draws the expected value in a
+    // nested function (`keys_of` in cheat_sheet.rs) is also counted as part of the body. A `.tr(`
+    // method and `str(` are not counted.
     let src = "#[test]\nfn a() {\n    fn keys_of(l: &str) -> String { tr(l) }\n    keys_of(\"k\");\n}\n\
                #[test]\nfn b() { let _ = x.tr(\"k\"); let _ = to_str(\"k\"); }\n";
     assert_eq!(offenders(src), vec![(2, "a".to_string())]);
@@ -379,7 +404,8 @@ fn sees_tokio_tests_qualified_tr_and_stacked_attributes() {
 
 #[test]
 fn a_semicolon_in_the_signature_does_not_shift_the_test_to_the_next_fn() {
-    // `-> [u8; 4]` の `;` を宣言の終わりと読むと、属性が次の関数へずれて取り違える。
+    // Reading the `;` of `-> [u8; 4]` as the end of a declaration would shift the attribute to the
+    // next function and mix them up.
     let src = "#[test]\nfn a() -> [u8; 4] {\n    let _ = crate::fl!(\"k\");\n    [0; 4]\n}\n\
                fn b() { crate::tests::i18n::init_i18n(); }\n";
     assert_eq!(offenders(src), vec![(2, "a".to_string())]);
@@ -387,8 +413,9 @@ fn a_semicolon_in_the_signature_does_not_shift_the_test_to_the_next_fn() {
 
 #[test]
 fn ignores_non_tests_comments_strings_and_the_next_function() {
-    // テストでない関数・コメント・文字列の中の `fl!(` は数えない。本体の範囲は対応する
-    // `}` で閉じ、後続の関数の `fl!` を前のテストへ数え込まない（文字列中の `}` も無視）。
+    // A `fl!(` inside a non-test function, a comment, or a string is not counted. The range of the
+    // body closes at the matching `}`, and the `fl!` of a following function is not counted into
+    // the previous test (a `}` inside a string is ignored too).
     let src = "fn helper() -> String { crate::fl!(\"k\") }\n\
                #[test]\nfn a() {\n    // crate::fl!(\"k\")\n    let _ = \"}} crate::fl!(\";\n}\n\
                fn after() { crate::fl!(\"k\"); }\n";

@@ -1,33 +1,37 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-    lib テストを 1 本ずつ別プロセスで流し、単独で落ちるテストを列挙する (#2404)。
+    Runs the lib tests one at a time, each in its own process, and lists the tests that fail when
+    run alone (#2404).
 
 .DESCRIPTION
-    同じプロセスの他テストが先に済ませた初期化（i18n ローダーなどプロセス全体の状態）に
-    依存しているテストは、全件実行では緑で、単独実行でだけ落ちる (#2401)。
-    各テストを `--exact <name> --test-threads=1` の別プロセスで流して、そのようなテストを
-    見つける。全件（約 9,500 本・20 並列）で 2 分弱の手動の監査で、CI では回さない。
+    A test that depends on initialization that another test in the same process finished first
+    (state of the whole process, such as the i18n loader) is green in a full run and fails only
+    when run alone (#2401). This script runs each test in a separate process with
+    `--exact <name> --test-threads=1` and finds such tests. It is a manual audit that takes just
+    under 2 minutes for all tests (about 9,500, 20 in parallel), and is not run in CI.
 
-    並列の別プロセスどうしではプロセス内のロック（実ごみ箱などの OS 共有資源を直列にする
-    `static` の Mutex 等）が効かないので、互いの割り込みで落ちることがある。そこで並列で
-    落ちたものだけを 1 本ずつ直列に流し直し、直列でも落ちたものを「単独で落ちる」として
-    確定させる（直列で通ったものは「並列でのみ」として別に表示する）。
+    Between parallel separate processes, in-process locks (such as a `static` Mutex that
+    serializes an OS-shared resource like the real Recycle Bin) do not work, so tests can fail by
+    interrupting each other. So only the tests that failed in parallel are re-run one at a time
+    in series, and those that fail in series as well are confirmed as "failed alone" (those that
+    pass in series are shown separately as "parallel only").
 
-    確定した失敗の名前とログは OutDir へ残す（何も残らなければ OutDir は消す）。終了コードは
-    確定した失敗があれば 1、無ければ 0。
+    The names and logs of the confirmed failures are kept in OutDir (if nothing is left, OutDir is
+    removed). The exit code is 1 if there is a confirmed failure, otherwise 0.
 
 .PARAMETER OutDir
-    ログの出力先。既定は $env:TEMP 配下の新規ディレクトリ。
+    Where to write the logs. The default is a new directory under $env:TEMP.
 
 .PARAMETER ThrottleLimit
-    並列に流すプロセス数。既定は論理プロセッサ数。
+    The number of processes to run in parallel. The default is the number of logical processors.
 
 .PARAMETER TimeoutSec
-    1 本あたりの上限秒数。超えたものは kill して timeout として記録する。既定 180。
+    The upper limit in seconds per test. One that exceeds it is killed and recorded as a timeout.
+    The default is 180.
 
 .PARAMETER Filter
-    テスト名の部分一致で絞る。
+    Narrows by a substring match of the test name.
 
 .EXAMPLE
     pwsh -NoProfile -File tools/audit_test_isolation.ps1
@@ -43,8 +47,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# 1 本を別プロセスで流して 'pass' / 'fail' / 'timeout' とログを返す。並列側へは文字列で渡す
-# （ForEach-Object -Parallel の runspace からは呼び出し側の関数が見えない）。
+# Runs one test in a separate process and returns 'pass' / 'fail' / 'timeout' and the log. It is
+# handed to the parallel side as a string (the caller's functions are not visible from the
+# runspace of ForEach-Object -Parallel).
 $runOneText = {
     param($bin, $name, $timeoutSec)
     $psi = [System.Diagnostics.ProcessStartInfo]::new($bin)
@@ -71,14 +76,14 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-    # テストバイナリのパスを得る。
+    # Get the path of the test binary.
     $json = cargo test --lib --no-run --message-format=json 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'cargo test --lib --no-run が失敗した' }
+    if ($LASTEXITCODE -ne 0) { throw 'cargo test --lib --no-run failed' }
     $bin = $json |
         ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
         Where-Object { $_ -and $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
         Select-Object -Last 1 -ExpandProperty executable
-    if (-not $bin) { throw 'lib のテストバイナリが見つからない' }
+    if (-not $bin) { throw 'the test binary of the lib was not found' }
 
     $names = & $bin --list --format terse |
         Where-Object { $_ -like '*: test' } |
@@ -96,7 +101,7 @@ try {
     } -ThrottleLimit $ThrottleLimit
     $suspects = @($parallel | Where-Object { $_.Status -ne 'pass' } | Sort-Object Name)
 
-    # 並列で落ちたものを直列で流し直して確定させる。
+    # Re-run those that failed in parallel in series to confirm them.
     $confirmed = @()
     $parallelOnly = @()
     foreach ($s in $suspects) {
@@ -112,7 +117,7 @@ try {
 
     Write-Host ''
     if ($parallelOnly.Count -gt 0) {
-        Write-Host "parallel only (直列では通った): $($parallelOnly.Count)"
+        Write-Host "parallel only (passed in series): $($parallelOnly.Count)"
         $parallelOnly | ForEach-Object { Write-Host "  [$($_.Status)] $($_.Name)" }
     }
     Write-Host "failed alone: $($confirmed.Count) / $($names.Count)"

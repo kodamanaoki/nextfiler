@@ -1,73 +1,80 @@
-//! `AppError` の payload に、開発者が書いた日本語の文言が直書きされていないことを担保する
-//! （#1652）。
+//! Guarantees that the payload of `AppError` has no Japanese wording written directly by a
+//! developer (#1652).
 //!
-//! # なぜ機械で押さえるか
+//! # Why it is checked by machine
 //!
-//! `AppError` の payload は `message_args()` を通ってカタログの `{$message}` へ**素のまま**
-//! 差し込まれる（`error-authentication = 認証エラー: {$message}`。
-//! `error-search-unsupported = {$message}` に至っては本文まるごとが payload）。そこへ日本語の
-//! リテラルを置くと、**en ロケールでも `Authentication error: ブラウザーの起動に失敗しました`**
-//! と日本語が出る。
+//! The payload of `AppError` goes through `message_args()` and is inserted **as is** into the
+//! catalog's `{$message}` (`error-authentication = 認証エラー: {$message}`; for
+//! `error-search-unsupported = {$message}` the whole body is the payload). Putting a Japanese
+//! literal there makes Japanese show up even in the en locale, as
+//! **`Authentication error: ブラウザーの起動に失敗しました`**.
 //!
-//! 既存の検査はどれもここへ届かない——`all_locales_have_identical_message_keys` はキー集合しか
-//! 見ず、`ja_catalog_uses_consistent_terminology` は ftl の値しか読まず、
-//! `markdown_uses_consistent_terminology`（#2858 で削除）は `.md` しか読まない。#1636 で
-//! `oauth_token_provider.rs` の `"ブラウザーの起動に失敗しました"` を手で直したのがそれで、
-//! `JA_TERMS` の doc にもこの穴が記録されていた。
+//! None of the existing checks reaches it — `all_locales_have_identical_message_keys` only looks
+//! at the key sets, `ja_catalog_uses_consistent_terminology` reads only the values of the ftl, and
+//! `markdown_uses_consistent_terminology` (removed at #2858) reads only `.md`. That is what was
+//! fixed by hand at #1636 for the `"ブラウザーの起動に失敗しました"` of `oauth_token_provider.rs`,
+//! and the doc of `JA_TERMS` also recorded this hole.
 //!
-//! # 縛りの形
+//! # Shape of the restriction
 //!
-//! **`AppError::<バリアント>` に続く括弧の中に、日本語文字を含む文字列リテラルが無いこと。**
-//! OS／外部由来のメッセージ（`e.to_string()`、API のエラー JSON）は文字列リテラルではないので
-//! 自然に対象外になり、開発者が書いた文言だけが引っかかる。
+//! **There is no string literal containing Japanese characters inside the parentheses following
+//! `AppError::<variant>`.** Messages that come from the OS or an external source
+//! (`e.to_string()`, the error JSON of an API) are not string literals, so they are naturally out
+//! of scope, and only wording written by a developer is caught.
 //!
-//! **バリアントで区別しない（一律）。** payload が散文の `{$message}` 系だけを見る精密版も
-//! 検討したが、それには `error.rs` の `message_args()` を機械解析する層が要り、そこが黙って
-//! 外れると検出漏れ＝危険側へ倒れる。一律なら誤検出は「うるさく落ちる」安全側で、テストに
-//! 日本語のファイル名を置きたくなったときの回避も自明（変数に束縛して渡す・ASCII にする）。
+//! **No distinction by variant (uniform).** A precise version that looks only at the `{$message}`
+//! kind, whose payload is prose, was considered, but it would need a layer that machine-parses
+//! `message_args()` of `error.rs`, and if that silently falls off, missed detection — the
+//! dangerous side — follows. Being uniform, a false positive falls on the safe side of "failing
+//! noisily", and the workaround when one wants to put a Japanese file name in a test is obvious
+//! (bind it to a variable and pass that, or make it ASCII).
 //!
-//! # 除外を書かない
+//! # No exclusion is written
 //!
-//! `#[cfg(test)]` を飛ばす除外も置かない。`mod tests` 以外の形（分離した `tests.rs`、
-//! `#[cfg(test)] fn`）で漏れるうえ、除外は*捨てる*操作なので間違えると黙って通る（#1544 /
-//! #1607 の教訓）。テスト内にあった 5 か所は英語へ寄せてある。
+//! No exclusion that skips `#[cfg(test)]` is placed either. It would leak through forms other than
+//! `mod tests` (a separate `tests.rs`, a `#[cfg(test)] fn`), and an exclusion is an operation that
+//! *throws away*, so getting it wrong silently passes (the lesson of #1544 / #1607). The 5 places
+//! that were in tests have been moved to English.
 //!
-//! # 空回り防止
+//! # Vacuity guard
 //!
-//! 走査器が壊れると「日本語リテラル 0 件」で緑のまま倒れる。そこで
+//! If the scanner breaks, it falls over green with "0 Japanese literals". So
 //!
-//! - 走査したファイル数・見つけた `AppError::` の span 数・span 内で拾った文字列リテラル数に
-//!   下限を置き、
-//! - **走査器そのものを fixture で固定する**（実コードだけを相手にすると、走査器が
-//!   `AppError::` を 1 つも見つけられなくなっても検出できない）。
+//! - lower bounds are put on the number of files scanned, the number of `AppError::` spans found,
+//!   and the number of string literals picked up inside spans, and
+//! - **the scanner itself is pinned with fixtures** (against the real code alone, even a scanner
+//!   that can no longer find a single `AppError::` would go undetected).
 //!
-//! # 走査器は共有する
+//! # The scanner is shared
 //!
-//! 字句解析（コメントと文字列リテラルの切り分け）とファイル列挙は `tests/common/mod.rs` にあり、
-//! ブラウザーへ返すページを見る `tests/browser_page_i18n_test.rs`（#1658）と共有する。同じ穴の
-//! 別の面を別々の走査器で見ると、片方だけ直したときにもう片方が黙って緩む。fixture は使う側の
-//! ファイルに置いてあるので、共有部分が壊れれば**両方**が赤になる。
+//! The lexing (separating comments from string literals) and the file enumeration are in
+//! `tests/common/mod.rs`, shared with `tests/browser_page_i18n_test.rs` (#1658), which looks at the
+//! pages returned to the browser. If different faces of the same hole are watched by separate
+//! scanners, fixing only one silently loosens the other. The fixtures sit in the files of the
+//! users, so if the shared part breaks, **both** turn red.
 
 use std::fs;
 
-// 日本語かどうかの判定は `i18n.rs` と共有する。en カタログの `error-detail-*` を見る
-// `error_detail_messages_are_translated_in_the_reference_locale` が同じ表を読むので、
-// 符号位置の範囲を片方だけ足して素通しが生まれるのを防ぐ（符号位置ごとの固定テストも
-// そちらにある）。
+// The judgment of whether something is Japanese is shared with `i18n.rs`. The
+// `error_detail_messages_are_translated_in_the_reference_locale`, which looks at the
+// `error-detail-*` of the en catalog, reads the same table, so this prevents a pass-through from
+// arising when the code point ranges are extended in only one of them (the per-code-point pinning
+// tests are there as well).
 use nextfiler::infrastructure::i18n::contains_japanese;
 
 mod common;
 use common::{Lexed, lex, line_of, rel, rust_files};
 
 // ---------------------------------------------------------------------------
-// `AppError::<バリアント>( … )` の切り出し
+// Carving out `AppError::<variant>( … )`
 // ---------------------------------------------------------------------------
 
-/// `AppError::Variant` に続く括弧の中身（バイト範囲は開き括弧の次〜閉じ括弧の手前）。
+/// The contents of the parentheses following `AppError::Variant` (the byte range is from just
+/// after the opening bracket to just before the closing bracket).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ErrorSpan {
     variant: String,
-    /// `AppError::` の先頭バイト位置（メッセージ用）。
+    /// The starting byte position of `AppError::` (for messages).
     at: usize,
     start: usize,
     end: usize,
@@ -78,11 +85,12 @@ fn closing_of(open: char) -> char {
         '(' => ')',
         '[' => ']',
         '{' => '}',
-        other => panic!("開き括弧ではない: {other}"),
+        other => panic!("not an opening bracket: {other}"),
     }
 }
 
-/// `masked` の `open` 位置から対応する閉じ括弧を探し、その位置を返す。
+/// Searches for the closing bracket matching the `open` position of `masked` and returns its
+/// position.
 fn match_bracket(masked: &str, open: usize) -> Option<usize> {
     let bytes = masked.as_bytes();
     let mut stack: Vec<char> = Vec::new();
@@ -105,11 +113,12 @@ fn match_bracket(masked: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// 走査する接頭辞。
+/// The prefixes to scan.
 ///
-/// `AppError::` だけでは足りない——payload が [`ErrorDetail`] になった今、詳細文は
-/// `ErrorDetail::Raw("…")` の形でも書ける。それを `AppError::` の外側のヘルパー関数
-/// （`smb_filesystem/connection.rs` の `detail()` が実例）へ置かれると素通りする。
+/// `AppError::` alone is not enough — now that the payload is an [`ErrorDetail`], the detail text
+/// can also be written in the form `ErrorDetail::Raw("…")`. If that is placed in a helper function
+/// outside `AppError::` (`detail()` in `smb_filesystem/connection.rs` is a real example), it slips
+/// through.
 ///
 /// [`ErrorDetail`]: nextfiler::domain::error::ErrorDetail
 const MARKERS: &[&str] = &["AppError::", "ErrorDetail::"];
@@ -135,11 +144,12 @@ fn error_spans(lexed: &Lexed) -> Vec<ErrorSpan> {
                 i += 1;
             }
             if i >= bytes.len() || !matches!(bytes[i], b'(' | b'{') {
-                // 引数を取らないもの（`AppError::Unauthorized`、型注釈の `ErrorDetail`）。
+                // Ones that take no arguments (`AppError::Unauthorized`, `ErrorDetail` in a type
+                // annotation).
                 continue;
             }
             let Some(close) = match_bracket(masked, i) else {
-                panic!("`{variant}` の括弧が閉じていない（走査器の不具合の可能性）");
+                panic!("the parenthesis of `{variant}` is not closed (possibly a scanner bug)");
             };
             out.push(ErrorSpan {
                 variant,
@@ -153,7 +163,7 @@ fn error_spans(lexed: &Lexed) -> Vec<ErrorSpan> {
     out
 }
 
-/// 走査の集計。下限ガード（空回り防止）にも使う。
+/// The tally of the scan. Also used for the lower-bound guard (vacuity guard).
 #[derive(Debug, Default)]
 struct Tally {
     files: usize,
@@ -161,7 +171,7 @@ struct Tally {
     literals_in_spans: usize,
 }
 
-/// 1 ファイルぶんの違反を集める。
+/// Collects the violations of one file.
 fn violations_in(src: &str, tally: &mut Tally) -> Vec<(usize, String, String)> {
     let lexed = lex(src);
     let mut out = Vec::new();
@@ -184,16 +194,18 @@ fn violations_in(src: &str, tally: &mut Tally) -> Vec<(usize, String, String)> {
     out
 }
 
-/// 生成時にロケールを固定してしまう呼び出し。`AppError::…` / `ErrorDetail::…` の括弧の中に
-/// これがあると、詳細文が**作った時点の言語**で焼き付く（#1652 / PR #1655 のレビュー指摘）。
+/// Calls that pin the locale at creation. If one is inside the parentheses of `AppError::…` /
+/// `ErrorDetail::…`, the detail text gets baked in **the language at the time it was made** (the
+/// review finding of #1652 / PR #1655).
 const EAGER_RESOLVERS: &[&str] = &["crate::fl!", "i18n::tr(", "i18n::tr_args("];
 
-/// 1 ファイルぶんの「生成時解決」を集める。
+/// Collects the "resolutions at creation" of one file.
 fn eager_resolutions_in(src: &str) -> Vec<(usize, String, String)> {
     let lexed = lex(src);
     let mut out = Vec::new();
     for span in error_spans(&lexed) {
-        // `masked` は文字列・コメントを潰してあるので、コメント中の例示には反応しない。
+        // `masked` has strings and comments masked out, so it does not react to examples in
+        // comments.
         let body = &lexed.masked[span.start..span.end];
         for call in EAGER_RESOLVERS {
             if body.contains(call) {
@@ -209,7 +221,7 @@ fn eager_resolutions_in(src: &str) -> Vec<(usize, String, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 本題: リポジトリに違反が無いこと
+// 1. The main point: the repository has no violation
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -220,7 +232,7 @@ fn app_error_payloads_carry_no_japanese_literals() {
 
     for path in rust_files() {
         let src = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         tally.files += 1;
         for (line, variant, value) in violations_in(&src, &mut tally) {
             count += 1;
@@ -236,37 +248,39 @@ fn app_error_payloads_carry_no_japanese_literals() {
 
     assert!(
         count == 0,
-        "AppError の payload に日本語リテラルが {count} 件ある。カタログのキー\n\
-         （`error-detail-*`）を足して `ErrorDetail::key(\"…\")` を渡すこと。\n\
-         payload は本文へ素のまま差し込まれるので、直書きすると en ロケールでも日本語が出る:\n{report}"
+        "{count} Japanese literals in the payload of AppError. Add a catalog key\n\
+         (`error-detail-*`) and pass `ErrorDetail::key(\"…\")`.\n\
+         The payload is inserted into the body as is, so written directly it shows Japanese even in the en locale:\n{report}"
     );
 
-    // 空回り防止。走査器が壊れて 1 件も見つけられなくなっても、上の assert は通ってしまう。
-    // 下限は #1652 の実測（ファイル 598 / span 893 / span 内リテラル 311）から取った、通常の
-    // 増減では割らない値。
+    // Vacuity guard. Even if the scanner breaks and can no longer find a single one, the assert
+    // above would pass. The lower bounds are taken from the measurements of #1652 (598 files / 893
+    // spans / 311 literals inside spans) and are values that ordinary growth and shrinkage do not
+    // drop below.
     assert!(
         tally.files >= 400,
-        "走査した .rs が {} 件しかない。走査の起点が壊れている",
+        "only {} .rs files were scanned; the starting point of the scan is broken",
         tally.files
     );
     assert!(
         tally.spans >= 600,
-        "`AppError::…` の span が {} 件しか見つからない。走査器が壊れている",
+        "only {} `AppError::…` spans were found; the scanner is broken",
         tally.spans
     );
     assert!(
         tally.literals_in_spans >= 150,
-        "span 内の文字列リテラルが {} 件しか取れていない。リテラル抽出が壊れている",
+        "only {} string literals inside spans were picked up; the literal extraction is broken",
         tally.literals_in_spans
     );
 }
 
-/// 詳細文を**生成時に解決していない**こと（#1652 / PR #1655 のレビュー指摘）。
+/// The detail text is **not resolved at creation** (the review finding of #1652 / PR #1655).
 ///
-/// `tests/error_locale_deferral_test.rs` は仕組み（`ErrorDetail` を運んで表示時に解決する）を
-/// 固定するが、**本番の構築箇所がその仕組みを使っているか**までは見ない——`ErrorDetail` を
-/// 直接組み立てて確かめているので、`AppError::…(crate::fl!("…"))` と書いた箇所が 1 つ増えても
-/// 緑のままになる。ここが実コード側の等式で、両方そろって初めて「生成時に固定しない」が守れる。
+/// `tests/error_locale_deferral_test.rs` pins the mechanism (carry the `ErrorDetail` and resolve it
+/// at display time), but it does not look at **whether the production construction sites use that
+/// mechanism** — it builds an `ErrorDetail` directly to check, so it stays green even if one more
+/// place is written as `AppError::…(crate::fl!("…"))`. This is the equation on the real code side,
+/// and only with both in place is "do not pin at creation" protected.
 #[test]
 fn app_error_payloads_are_not_resolved_at_construction_time() {
     let mut report = String::new();
@@ -275,7 +289,7 @@ fn app_error_payloads_are_not_resolved_at_construction_time() {
 
     for path in rust_files() {
         let src = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         files += 1;
         for (line, variant, call) in eager_resolutions_in(&src) {
             count += 1;
@@ -289,24 +303,24 @@ fn app_error_payloads_are_not_resolved_at_construction_time() {
         }
     }
 
-    assert!(files >= 400, "走査した .rs が {files} 件しかない");
+    assert!(files >= 400, "only {files} .rs files were scanned");
     assert!(
         count == 0,
-        "生成時にロケールを固定している箇所が {count} 件ある。`ErrorDetail::key` /\n\
-         `key_with` でキーと引数のまま運び、解決は `ErrorPresenter::localize` に任せること\n\
-         （生成と表示の間に言語が変わると、外側だけが新しい言語になって混在する）:\n{report}"
+        "{count} places pin the locale at creation. Carry the key and arguments as they are with\n\
+         `ErrorDetail::key` / `key_with`, and leave the resolution to `ErrorPresenter::localize`\n\
+         (if the language changes between creation and display, only the outer part becomes the new language and they get mixed):\n{report}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 2. 走査器そのものの固定
+// 2. Pinning the scanner itself
 // ---------------------------------------------------------------------------
 //
-// 実コードだけを相手にすると、走査器が何も見つけられなくなった状態と「違反が無い」状態を
-// 区別できない。ここは合成ソースで、拾うべきものを拾い・拾ってはいけないものを拾わないことを
-// 直接固定する。
+// Against the real code alone, the state where the scanner can no longer find anything cannot be
+// told apart from the state where "there is no violation". Here, with synthetic sources, it is
+// pinned directly that the scanner picks up what it should and does not pick up what it must not.
 
-/// 合成ソースを走査して `(バリアント, リテラル)` の並びを返す。
+/// Scans a synthetic source and returns the sequence of `(variant, literal)`.
 fn violations(src: &str) -> Vec<(String, String)> {
     let mut tally = Tally::default();
     violations_in(src, &mut tally)
@@ -315,9 +329,9 @@ fn violations(src: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-// fixture は raw 文字列に入れてある。走査器から見ると**外側のリテラル 1 つ**なので、
-// 中の `AppError::` はコードとして解釈されない——このファイル自身が上の
-// `app_error_payloads_carry_no_japanese_literals` に引っかかることはない。
+// The fixtures are put in raw strings. To the scanner they are **one outer literal**, so the
+// `AppError::` inside is not interpreted as code — this file itself does not trip the
+// `app_error_payloads_carry_no_japanese_literals` above.
 
 #[test]
 fn scanner_flags_a_plain_literal() {
@@ -330,8 +344,8 @@ fn scanner_flags_a_plain_literal() {
 
 #[test]
 fn scanner_flags_a_literal_inside_format() {
-    // #1652 の起票時の計測は `AppError::…(` 直後のリテラルしか見ておらず、この形を数え落として
-    // いた。span 全体を見るのはこれを拾うため。
+    // The measurement at the filing of #1652 looked only at the literal right after `AppError::…(`
+    // and failed to count this shape. The whole span is looked at in order to pick it up.
     let src = r#"AppError::ArchiveError(format!("展開に失敗: {e}").into())"#;
     assert_eq!(
         violations(src),
@@ -344,8 +358,8 @@ fn scanner_flags_a_literal_inside_format() {
 
 #[test]
 fn scanner_flags_a_literal_in_a_struct_variant() {
-    // 起票時に漏れていた 6 件（`smb_filesystem/connection.rs`）はこの形。`AppError::…(` を
-    // 探す測り方では `{` で始まるバリアントに届かない。
+    // The 6 that were missed at filing (`smb_filesystem/connection.rs`) are this shape. A way of
+    // measuring that searches for `AppError::…(` does not reach a variant that starts with `{`.
     let src = r#"AppError::SmbConnectionError { message: "共有名が見つかりません".into(), win32_code: None }"#;
     assert_eq!(
         violations(src),
@@ -367,9 +381,9 @@ fn scanner_flags_a_raw_string_literal() {
 
 #[test]
 fn scanner_ignores_japanese_outside_the_span() {
-    // コメント・doc コメント・span の外のリテラルは対象外。画面に出るのは payload だけで、
-    // ここまで縛ると `src/` の 4800 件超の日本語リテラル（テストの assert 文言など）が
-    // 巻き添えになる。
+    // Comments, doc comments, and literals outside the span are out of scope. Only the payload
+    // shows on screen, and binding this far would catch the 4800+ Japanese literals in `src/` (such
+    // as the assert wording of tests) as collateral.
     let src = r#"
 // 失敗
 /// 失敗
@@ -389,8 +403,8 @@ fn scanner_ignores_ascii_payloads() {
 
 #[test]
 fn scanner_does_not_treat_a_lifetime_as_a_char_literal() {
-    // `'a` を文字リテラルとして食うと、次の `'` までの間にある `"` を見失い、span 内の
-    // リテラルを取りこぼす。
+    // If `'a` were consumed as a character literal, the `"` up to the next `'` would be lost
+    // sight of, and the literal inside the span would be missed.
     let src = r#"fn f<'a>(s: &'a str) { AppError::Unknown("失敗".into()); }"#;
     assert_eq!(
         violations(src),
@@ -400,8 +414,9 @@ fn scanner_does_not_treat_a_lifetime_as_a_char_literal() {
 
 #[test]
 fn scanner_does_not_count_brackets_inside_literals() {
-    // `'('` や `"("` を数え込むと括弧の対応がずれ、span が本来より長く（または短く）なる。
-    // ここで span が伸びると、後ろの `"失敗"` を payload と誤認する。
+    // Counting `'('` or `"("` would shift the bracket pairing and make the span longer (or
+    // shorter) than it should be. If the span stretches here, the `"失敗"` behind it would be
+    // mistaken for the payload.
     let src =
         r#"AppError::Unknown(s.split('(').next().unwrap_or("(").to_string()); let t = "失敗";"#;
     assert_eq!(violations(src), Vec::new());
@@ -410,8 +425,8 @@ fn scanner_does_not_count_brackets_inside_literals() {
 #[test]
 fn scanner_handles_nested_error_construction() {
     let src = r#"AppError::Unknown(format!("{}", AppError::Unknown("失敗".into())).into())"#;
-    // 外側と内側で 2 回数える（同じリテラルが両方の span に入る）。取りこぼさないことが要件で、
-    // 重複して報告されるのは実害が無い。
+    // It is counted twice, by the outer and the inner (the same literal falls in both spans). Not
+    // missing it is the requirement, and being reported in duplicate does no real harm.
     assert_eq!(
         violations(src),
         vec![
@@ -421,5 +436,6 @@ fn scanner_handles_nested_error_construction() {
     );
 }
 
-// `contains_japanese` そのものの固定テスト（どの字種を拾うか）は、関数の在り処である
-// `i18n.rs` の `contains_japanese_covers_the_scripts_that_reach_the_screen` にある。
+// The pinning test of `contains_japanese` itself (which scripts it picks up) is in
+// `contains_japanese_covers_the_scripts_that_reach_the_screen` of `i18n.rs`, where the function
+// lives.

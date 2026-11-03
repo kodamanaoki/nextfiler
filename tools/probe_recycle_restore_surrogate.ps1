@@ -1,42 +1,46 @@
-# #1785 の実機検証: ごみ箱ビューの行から「復元」を実行して、妥当な UTF-16 でない名前の項目が
-# 元の場所へ戻ることを機械判定する。
+# Verification on a real machine for #1785: run "Restore" from a row of the Recycle Bin view, and
+# decide mechanically that an item whose name is not valid UTF-16 returns to its original location.
 #
-# なぜ実機で測るか: 突き合わせに渡るパスの綴りが**入口で違う**。Undo は削除時に捕捉した生の
-# UTF-16 だが、ビューの行は `ShellFileSystem` が `String::from_utf16_lossy` で組むので
-# `U+FFFD` へ潰れている（#1789）。単体・ライブテストで捕捉パス側だけを見ていると、実機の
-# 主経路が直っていなくても緑になる。
+# Why measure on a real machine: the spelling of the path handed to the matching **differs at the
+# entrance**. The Undo has the raw UTF-16 captured at deletion, but the row of the view is built by
+# `ShellFileSystem` with `String::from_utf16_lossy`, so it has collapsed into `U+FFFD` (#1789).
+# If unit and live tests look only at the captured-path side, they stay green even when the main
+# route on a real machine is not fixed.
 #
-# 観測点（キャプチャ判読に頼らない）:
-#   - 元のファイルが復元されたか ... `Test-Path` （これが本題）
-#   - ステータスバー（ctrl id 3）の WM_GETTEXT ... 対象が 1 件に絞れているか
-#   - トップレベル窓のクラス列挙 ... `#32770`（モーダル）/ `NextFilerToast`（失敗トースト）
+# Observation points (not relying on reading captures):
+#   - Whether the original file was restored ... `Test-Path` (this is the point)
+#   - WM_GETTEXT of the status bar (ctrl id 3) ... whether the target is narrowed to 1 item
+#   - Enumeration of the classes of top-level windows ... `#32770` (modal) / `NextFilerToast`
+#     (failure toast)
 #
-# 「復元」に既定キーは無いので、`target/debug/config.toml` の `[keybindings]` で一時的に
-# `F9` へ割り当てる（**メニュー id は宣言順の自動採番なので `WM_COMMAND` へ数値を書かない**、
-# #1158/#1440）。元の config は退避して必ず戻す。
+# "Restore" has no default key, so `[keybindings]` in `target/debug/config.toml` temporarily
+# assigns it to `F9` (**menu ids are numbered automatically in declaration order, so do not write
+# a number into `WM_COMMAND`**, #1158/#1440). The original config is set aside and always put back.
 #
-# 使い方:
+# Usage:
 #   pwsh -File tools/probe_recycle_restore_surrogate.ps1 -Exe target/debug/nextfiler.exe
 #
-# #1785 の実測（この開発機）:
-#   修正版 + 未対サロゲート名 ... restored=True（`1 項目` → `0 項目`・モーダルもトーストも無し）
-#   修正版 + `-AsciiControl`  ... restored=True（通常名の回帰なし）
-#   対照ビルド（修正前）      ... restored=False ＋ モーダル
-#                                「restore - エラー / ごみ箱から戻せなかった項目があります（1 件）」
+# Measurement for #1785 (on this development machine):
+#   fixed version + lone surrogate name ... restored=True (status bar 1 item -> 0 items; neither modal nor toast)
+#   fixed version + `-AsciiControl`     ... restored=True (no regression for ordinary names)
+#   control build (before the fix)      ... restored=False + modal
+#                                          (the Japanese error "some items could not be restored from
+#                                          the Recycle Bin (1 item)")
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    # 束縛の仕組み自体を確かめるための逃がし（例: new-folder ならダイアログが出る）。
+    # An escape hatch to check the binding mechanism itself (e.g. new-folder shows a dialog).
     [string]$BindCommand = "restore",
-    # 対照: 通常名（ASCII のみ）で同じ手順を踏む。ここが成功して未対サロゲート側だけ失敗するなら
-    # 原因は #1785 に在る。両方失敗するなら原因はこの経路の別の場所に在る。
+    # Control: take the same steps with an ordinary name (ASCII only). If this succeeds and only
+    # the lone-surrogate side fails, the cause is in #1785. If both fail, the cause is somewhere
+    # else on this route.
     [switch]$AsciiControl
 )
 
 $ErrorActionPreference = "Stop"
 $BIN = "::{645FF040-5081-101B-9F08-00AA002F954E}"
-# **タグは実行ごとに一意にする。** 前の回の残骸が検索に混ざると、復元されるのは別の行に
-# なりうる（実際にそれで「復元されない」と誤読した）。1 件に絞れていることは
-# ステータスバーの件数でも確かめる。
+# **Make the tag unique for each run.** If leftovers of a previous run get mixed into the search,
+# a different row may be restored (it was in fact misread as "not restored" because of that).
+# That it is narrowed to 1 item is also checked with the count in the status bar.
 $TAG = "nfprobe1785_" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 $VK_F9 = 0x78
 
@@ -117,22 +121,24 @@ function Get-DialogText([IntPtr]$dlg) {
     return ($script:texts -join " | ")
 }
 
-# 他セッションのインスタンスが居ると argv が単一インスタンス IPC で転送される。**他人は殺さず
-# 空くまで待つ**（別 worktree の検証が走っていることがある）。
+# If an instance of another session exists, argv is forwarded over the single-instance IPC.
+# **Do not kill someone else's; wait until it frees up** (a verification in another worktree may be
+# running).
 for ($i = 0; $i -lt 240; $i++) {
     $existing = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'nextfiler*' })
     if ($existing.Count -eq 0) { break }
-    if ($i -eq 0) { Write-Host "  他インスタンス待ち（PID: $($existing.Id -join ','))" }
+    if ($i -eq 0) { Write-Host "  waiting for another instance (PID: $($existing.Id -join ','))" }
     Start-Sleep -Seconds 5
 }
 $existing = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'nextfiler*' })
 if ($existing.Count -gt 0) {
-    throw "nextfiler が起動したまま空かなかった（PID: $($existing.Id -join ',')）。単一インスタンス転送を避けるため中止します。"
+    throw "nextfiler was still running and did not free up (PID: $($existing.Id -join ',')). Aborting to avoid the single-instance forwarding."
 }
 
-# --- 対象を作ってごみ箱へ送る -------------------------------------------------
-# 名前の**拡張子**に未対サロゲートを置く。ごみ箱の `$R` 名が元の名前から引き継ぐのはここだけ
-# （実測）なので、これ以外の置き方では不正な UTF-16 がごみ箱内パスへ入らない。
+# --- Make the target and send it to the Recycle Bin ----------------------------
+# Put the lone surrogate in the **extension** of the name. That is the only part of the original
+# name that the `$R` name in the Recycle Bin carries over (measured), so with any other placement
+# invalid UTF-16 does not get into the path inside the Recycle Bin.
 $dir = Join-Path $env:TEMP "dir_$TAG"
 New-Item -ItemType Directory -Path $dir | Out-Null
 $ext = if ($AsciiControl) { "txt" } else { [char]0xD83D + "txt" }
@@ -140,10 +146,10 @@ $target = Join-Path $dir "$TAG.$ext"
 [System.IO.File]::WriteAllBytes($target, [byte[]](1, 2, 3))
 Add-Type -AssemblyName Microsoft.VisualBasic
 [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target, 'OnlyErrorDialogs', 'SendToRecycleBin')
-if (Test-Path -LiteralPath $target) { throw "ごみ箱へ送れなかった: $target" }
+if (Test-Path -LiteralPath $target) { throw "could not send it to the Recycle Bin: $target" }
 Write-Host "trashed: $target"
 
-# --- 「復元」を F9 へ一時割当 -------------------------------------------------
+# --- Temporarily assign "Restore" to F9 ---------------------------------------
 $exeFull = (Resolve-Path $Exe).Path
 $cfg = Join-Path (Split-Path -Parent $exeFull) "config.toml"
 $cfgBak = "$cfg.probe1785.bak"
@@ -154,9 +160,10 @@ if ($hadCfg) { Copy-Item -LiteralPath $cfg -Destination $cfgBak -Force }
 $restored = $false
 $proc = $null
 try {
-    # 検索で 1 件に絞る（ごみ箱の一覧は外から VK_HOME/VK_UP でカーソルを動かせないため）。
-    # 選択が無いときは**フォーカス行 1 件へフォールバック**する（`Pane::get_selected_items`）
-    # ので、行を選び直さなくてもこの 1 件が対象になる。
+    # Narrow to 1 item with a search (because the cursor in the Recycle Bin listing cannot be moved
+    # from outside with VK_HOME/VK_UP). When nothing is selected, it **falls back to the single
+    # focused row** (`Pane::get_selected_items`), so this 1 item is the target even without
+    # selecting a row again.
     $argv = "search://shell://$BIN`?q=$TAG"
     $log = Join-Path $env:TEMP "probe1785.log"
     Write-Host "argv: $argv"
@@ -169,16 +176,16 @@ try {
         $w = Get-TopLevel $proc.Id | Where-Object { $_.Class -eq 'NextFilerMainWindow' } | Select-Object -First 1
         if ($w) { $main = $w.H; break }
     }
-    if ($main -eq [IntPtr]::Zero) { throw "メイン窓が出なかった" }
+    if ($main -eq [IntPtr]::Zero) { throw "the main window did not appear" }
 
     $pre = Get-TopLevel $proc.Id | Where-Object { $_.Class -eq '#32770' }
     if ($pre) {
-        foreach ($d in $pre) { Write-Host "  [先行モーダル] $($d.Title): $(Get-DialogText $d.H)" }
-        throw "操作前にモーダルが出ている。手順を中止する。"
+        foreach ($d in $pre) { Write-Host "  [preceding modal] $($d.Title): $(Get-DialogText $d.H)" }
+        throw "a modal is showing before the operation. Aborting the procedure."
     }
 
     $statusHwnd = Get-Child $main 3 $false
-    # 一覧は検索ビューの用意が済むまで現れないことがあるので、出るまで待つ。
+    # The listing may not appear until the search view is ready, so wait until it does.
     $listHwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 100; $i++) {
         $listHwnd = Get-Child $main 5 $true
@@ -195,11 +202,12 @@ try {
             return $true
         }
         [void][W]::EnumChildWindows($main, $cb, [IntPtr]::Zero)
-        Write-Host ("  子コントロール: " + ($script:inv -join " / "))
-        throw "一覧（ctrl id 5）が見つからない"
+        Write-Host ("  child controls: " + ($script:inv -join " / "))
+        throw "the listing (ctrl id 5) was not found"
     }
 
-    # 検索が落ち着くまで、ステータスバーが変化しなくなるのを待つ（件数を早取りしない）。
+    # Until the search settles, wait for the status bar to stop changing (do not take the count
+    # early).
     $prev = ""; $stable = 0
     for ($i = 0; $i -lt 75; $i++) {
         Start-Sleep -Milliseconds 400
@@ -210,12 +218,12 @@ try {
     }
     $statusBefore = Get-Text $statusHwnd
     Write-Host "  before: status='$statusBefore'"
-    # 対象が 1 件に絞れていないと、復元されるのは別の行になりうる。
-    if ($statusBefore -notmatch '(^|\D)1 項目') {
-        throw "検索結果が 1 件に絞れていない（status='$statusBefore'）。残骸が混ざっている可能性。"
+    # If the target is not narrowed to 1 item, a different row may be restored.
+    if ($statusBefore -notmatch '(^|\D)1 \u9805\u76EE') {
+        throw "the search results are not narrowed to 1 item (status='$statusBefore'). Leftovers may be mixed in."
     }
 
-    # 一覧へ Win32 フォーカスを移してから F9 を Post する。
+    # Move the Win32 focus to the listing, then post F9.
     $selfTid = [W]::GetCurrentThreadId()
     $appTid = [W]::GetWindowThreadProcessId($main, [ref]$null)
     [void][W]::AttachThreadInput($selfTid, $appTid, $true)
@@ -227,7 +235,8 @@ try {
     [void][W]::PostMessageW($listHwnd, 0x0100, [IntPtr]$VK_F9, [IntPtr]0)   # WM_KEYDOWN
     [void][W]::PostMessageW($listHwnd, 0x0101, [IntPtr]$VK_F9, [IntPtr]0)   # WM_KEYUP
 
-    # 復元は非同期ジョブなので、実体の出現をポーリングで待つ。トーストの寿命は 3000ms。
+    # The restore is an asynchronous job, so wait for the real entity to appear by polling. The life
+    # of a toast is 3000ms.
     $sawToast = $false; $modals = @()
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 250
@@ -253,6 +262,6 @@ finally {
     if ($restored) {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     } else {
-        Write-Host "  !! 復元されなかったので $dir とごみ箱の項目（$TAG）が残っている。手で片付けること。"
+        Write-Host "  !! It was not restored, so $dir and the item in the Recycle Bin ($TAG) are left. Clean them up by hand."
     }
 }

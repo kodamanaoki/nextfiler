@@ -1,10 +1,12 @@
-//! `LocalFileSystem` を **クレート外部から** 公開 API 経由で駆動できることの確認（#713）。
+//! Confirms that `LocalFileSystem` can be driven through the public API **from outside the
+//! crate** (#713).
 //!
-//! 個々の操作の詳細な振る舞いは `src/infrastructure/local_filesystem/tests.rs` の
-//! ユニットテストが受け持つ。ここで固定するのはユニットテストからは見えない一点、
-//! 「外部クレートが `nextfiler::` の公開パスだけで一連のファイル操作を組み立てられる」
-//! こと。トレイトや型の可視性が下がる（`pub` 剥がし・モジュールの非公開化）と、
-//! src 内のテストは `use super::*` で通り続けるのにこのテストだけがコンパイルで落ちる。
+//! The detailed behavior of each operation is covered by the unit tests in
+//! `src/infrastructure/local_filesystem/tests.rs`. What is pinned here is the one point invisible
+//! from the unit tests: "an external crate can assemble a series of file operations using only the
+//! public paths of `nextfiler::`". When the visibility of a trait or type is lowered (stripping
+//! `pub`, making a module private), the tests inside src keep passing through `use super::*`, and
+//! only this test fails to compile.
 
 use nextfiler::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use nextfiler::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
@@ -12,7 +14,7 @@ use nextfiler::infrastructure::com_scope::ComScope;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::tests::recycle_bin::{self, Recycled};
 
-/// 作成 → 列挙 → コピー → 削除を公開 API だけで一巡させる。
+/// Goes through create → list → copy → delete once using only the public API.
 #[test]
 fn public_api_drives_local_filesystem_round_trip() {
     let _com = ComScope::new();
@@ -20,7 +22,7 @@ fn public_api_drives_local_filesystem_round_trip() {
     let root = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // WritableFileSystem: 作成
+    // WritableFileSystem: create
     let sub_dir = fs
         .create_dir(root, "smoke", None)
         .expect("Failed to create dir");
@@ -28,18 +30,18 @@ fn public_api_drives_local_filesystem_round_trip() {
         .create_file(&sub_dir, "smoke.txt", None)
         .expect("Failed to create file");
 
-    // FileSystem: 存在確認・単体取得・列挙
+    // FileSystem: existence check, single-item retrieval, listing
     assert!(fs.exists(&file_path));
     assert_eq!(
         fs.get_item(&file_path).expect("Failed to get item").name,
         "smoke.txt"
     );
     let items = collect_directory(&fs, &sub_dir).expect("Failed to list directory");
-    // `..`（親ディレクトリ自身）と作成したファイルの2件
+    // 2 entries: `..` (the parent directory itself) and the created file
     assert_eq!(items.len(), 2);
     assert!(items.iter().any(|i| i.name == "smoke.txt"));
 
-    // WritableFileSystem + domain::job_ui: 競合解決を伴う転送
+    // WritableFileSystem + domain::job_ui: a transfer with conflict resolution
     let dest_dir = fs
         .create_dir(root, "dest", None)
         .expect("Failed to create dest dir");
@@ -58,7 +60,8 @@ fn public_api_drives_local_filesystem_round_trip() {
     .expect("Failed to copy");
     assert!(fs.exists(&dest_dir.join("smoke.txt")));
 
-    // WritableFileSystem: 削除。実ごみ箱へ入るので、回収はガードの `Drop` に持たせる（#1786）。
+    // WritableFileSystem: delete. It goes into the real Recycle Bin, so the guard's `Drop` takes
+    // care of reclaiming (#1786).
     let (_trash, deleted) = Recycled::send(&fs, std::slice::from_ref(&file_path));
     deleted.expect("Failed to delete file");
     assert!(!fs.exists(&file_path));

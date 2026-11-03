@@ -1,111 +1,122 @@
-# NextFiler 設定ファイルのサンプル
+# A sample NextFiler settings file
 #
-# このファイルをコピーして `config.toml` にリネームし、`nextfiler.exe` と同じ
-# ディレクトリに置くと読み込まれます（`config.toml` は .gitignore 済みで、
-# リポジトリにはコミットされません）。
+# Copy this file, rename the copy to `config.toml`, and put it in the same directory as
+# `nextfiler.exe`, and it is loaded (`config.toml` is listed in .gitignore, so it is not
+# committed to the repository).
 #
 #     copy config.toml.example config.toml   # Windows (cmd)
 #     Copy-Item config.toml.example config.toml   # PowerShell
 #
-# ここに書かれているのは「初期セットアップで人が設定しうる項目」だけです。
-# ウィンドウ位置・タブ・履歴 ([window] / [history] など) はアプリが起動・終了時に
-# 自動で書き込むため、ここには含めていません（空のままで構いません）。
+# Only the items "that a person may set during the initial setup" are written here.
+# The window position, tabs and history ([window] / [history] and so on) are written by the app
+# automatically at startup and exit, so they are not included here (you can leave them empty).
 #
-# 書かなかったキーやセクションは、その項目だけが既定値になります。必要な行だけを
-# 書いて構いません（TOML として壊れていない限り、他の設定が巻き添えになることは
-# ありません）。
+# For a key or section you do not write, only that item takes its default value. You may write
+# only the lines you need (as long as the file is valid TOML, your other settings are never
+# lost as a side effect).
 #
-# 認証情報 (client_id など) の取得・登録手順は
-# docs/user/cloud-setup.md を参照してください。
-# 各値は実値ではなくプレースホルダです。利用するサービスの分だけ設定してください。
+# For how to obtain and register credentials (client_id and so on), see
+# docs/user/cloud-setup.md.
+# Each value is a placeholder, not a real value. Set only the services you use.
 
-# 設定スキーマのバージョン。書かなくてもアプリが補完します。
+# The version of the settings schema. The app fills it in even if you do not write it.
 version = 2
 
-# UI 言語。"ja" / "en"。省略するとシステムロケールから決定します。
+# The UI language. "ja" / "en". If omitted, it is decided from the system locale.
 language = "ja"
 
 [theme]
-# 配色モード: "system" / "light" / "dark"
+# Color mode: "system" / "light" / "dark"
 mode = "system"
-# font_family = "Consolas"   # 省略時はタイプランプ既定の面（Segoe UI Variable 系）
-# font_size = 11             # pt 指定。省略時はタイプランプ既定（用途ごとの px サイズ）
-# 描画効果の手動制御（#1421）。"auto"（既定）は現行どおりの自動判定で、"off" だけが強制無効。
-# backdrop = "auto"          # "off" でウィンドウの Mica とメニューの Acrylic を張らない
-# animations = "auto"        # "off" で hover のフェードとタブの回転を止める
-# 交互行色（#1430）。詳細表示で 1 行おき（2 行目・4 行目…）に薄い帯を敷いて、行を目で追い
-# やすくします。グリッド表示とツリーは対象外で、ハイコントラスト表示中は設定に関わらず
-# 敷きません。ON/OFF は設定ダイアログの「表示 › 一覧」からも切り替えられます。
-# alternating_rows = false            # true で有効（既定: false）
-# 帯の色。省略するとテーマの背景色から導出します（ライトはわずかに暗く・ダークはわずかに
-# 明るく）。読めない綴りはそのキーだけを捨てて導出色へ落ちます。
-# alternating_row_light = "#F0F0F0"   # ライトテーマでの帯の色
-# alternating_row_dark  = "#353535"   # ダークテーマでの帯の色
+# font_family = "Consolas"   # Typography ramp default face if omitted (Segoe UI Variable family)
+# font_size = 11             # in pt. If omitted, the typography ramp default (a px size per use)
+# Manual control of rendering effects (#1421). "auto" (default) is the automatic detection as
+# before, and only "off" forces them off.
+# backdrop = "auto"          # "off" does not apply Mica to the window or Acrylic to menus
+# animations = "auto"        # "off" stops the hover fade and the tab spinning
+# Alternating row colors (#1430). In details view, this lays a light band on every other row
+# (the 2nd, 4th ...) so that rows are easier to follow with the eye. Grid view and the tree are
+# not covered, and under high contrast display no band is laid regardless of this setting.
+# ON/OFF can also be switched from "View > File list" in the Settings dialog.
+# alternating_rows = false            # true to enable (default: false)
+# The band color. If omitted, it is derived from the theme's background color (slightly darker
+# for light, slightly lighter for dark). A spelling that cannot be read is discarded for that key
+# only, and it falls back to the derived color.
+# alternating_row_light = "#F0F0F0"   # The band color in the light theme
+# alternating_row_dark  = "#353535"   # The band color in the dark theme
 
-# --- エディター（E キーで開くアプリと複数選択時の動作）-----------------------
-# E キーで開くエディターを明示的に指定します（#1490）。空欄・セクションごと無い場合は
-# 従来どおり Windows の関連付け（edit 動詞）に従います。
+# --- Editor (the app opened with the E key, and the behavior with multiple selection) -------
+# Specifies explicitly the editor opened with the E key (#1490). If it is empty or the whole
+# section is absent, it follows the Windows association (the edit verb) as before.
 #
-# command の値はコマンドラインの「前置き」で、書き方はビューアーとまったく同じです
-# （開くファイルのパスは起動時に引用符付きで末尾へ追加されます）。
+# The value of command is the "first part" of a command line, and how to write it is exactly the
+# same as for the viewer (the path of the file to open is appended to the end, in quotation
+# marks, at run time).
 #
-# multiple はチェックで複数選択しているときの動作です。
-#   "focused"（既定） カーソル行の 1 件だけを開く（設定を触っていないときの動作）
-#   "together"        チェックしたすべてを 1 回の起動で開く（command の指定が要ります）
-#   "separate"        チェックしたすべてを 1 件ずつ別々に開く
-# command を指定していないと "together" は "separate" と同じ動作になります
-# （edit 動詞は 1 回に 1 ファイルしか受け取らないため）。
+# multiple is the behavior when several items are selected with checks.
+#   "focused" (default)  Opens only the one item at the cursor row (the behavior when you have not
+#                        touched the setting)
+#   "together"           Opens all the checked items in one launch (command must be specified)
+#   "separate"           Opens all the checked items separately, one at a time
+# If command is not specified, "together" behaves the same as "separate" (because the edit verb
+# can receive only one file at a time).
 #
-# confirm_threshold は「この件数以上を開くときは確認する」件数です。既定は 10 件で、
-# 0 を書くと確認しません。数えるのはファイルの件数で、起こすプロセスの数ではありません。
-# 設定ダイアログの「外部アプリ › エディター」からも指定できます。
+# confirm_threshold is the number "at or above which a confirmation appears when opening that
+# many". The default is 10, and writing 0 means no confirmation. What is counted is the number
+# of files, not the number of processes started.
+# You can also specify it from "External apps > Editor" in the Settings dialog.
 #
 # [editor]
 # command = '"C:\Program Files\Microsoft VS Code\Code.exe" -n'
 # multiple = "together"
 # confirm_threshold = 10
 
-# --- 差分ツール（「差分ツールで比較」で 2 件を渡す外部ツール）--------------------
-# メニュー「ツール > 差分ツールで比較」（コマンドパレットでは compare-files）が、2 つの
-# ファイル（またはフォルダー）を左・右の順で渡します（#1382）。既定のキーはありません。
+# --- Diff tool (the external tool that receives 2 items for "Compare with Diff Tool") -------
+# The menu "Tools > Compare with Diff Tool" (compare-files in the command palette) passes 2 files
+# (or folders) in the order left, right (#1382). There is no default key.
 #
-# 書かなければ WinMerge（Program Files などの WinMergeU.exe）を自動検出し、/u を付けて
-# 起動します。WinMerge 以外を使うとき・別のオプションを付けたいときだけ書いてください。
+# If you do not write it, WinMerge (WinMergeU.exe in Program Files and the like) is detected
+# automatically and started with /u added. Write it only when you use something other than
+# WinMerge or want to add other options.
 #
-# 値はコマンドラインの「前置き」です。比較する 2 つのパスは起動時に引用符付きで末尾へ
-# 追加されるため、ここには書きません。パスに空白を含む実行ファイルは、自分で " で
-# 囲んでください。設定ダイアログの「外部アプリ › 差分ツール」からも指定できます。
+# The value is the "first part" of a command line. The 2 paths to compare are appended to the
+# end, in quotation marks, at run time, so do not write them here. For an executable whose path
+# contains spaces, enclose it in " yourself. You can also specify it from
+# "External apps > Diff tool" in the Settings dialog.
 #
 # [diff]
 # command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 # command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'
 # command = '"C:\Program Files\Microsoft VS Code\Code.exe" --diff'
 
-# --- ビューアー（V キーで開く閲覧専用アプリ）---------------------------------
-# V キーで、選択中のファイルをここに登録したアプリで開きます（#855）。関連付けの
-# 既定アプリで開く X キー・エディターで開く E キーとは独立した枠です。
+# --- Viewer (the view-only app opened with the V key) ---------------------------------------
+# The V key opens the selected file with the app registered here (#855). It is a slot independent
+# of the X key, which opens with the default app of the association, and of the E key, which
+# opens in the editor.
 #
-# 値はコマンドラインの「前置き」です。開くファイルのパスは起動時に引用符付きで末尾へ
-# 追加されるため、ここには書きません。引数を付けることもできます。
-# パスに空白を含む実行ファイルは、自分で " で囲んでください。
-# 設定ダイアログの「外部アプリ › ビューアー」からも登録できます。
+# The value is the "first part" of a command line. The path of the file to open is appended to
+# the end, in quotation marks, at run time, so do not write it here. Arguments can be added.
+# For an executable whose path contains spaces, enclose it in " yourself.
+# You can also register it from "External apps > Viewer" in the Settings dialog.
 #
 # [viewer]
 # command = "notepad.exe"
 # command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 
-# --- 開くアプリの振り分け（Enter / ダブルクリック / X キー）-------------------
-# ファイル名のパターンごとに、開くアプリを指定します（#1358）。Windows の関連付けは
-# 書き換えません——ここに一致する行があるときだけそのアプリで開き、無ければ従来どおり
-# 関連付けで開きます。配列の並び順がそのまま評価順で、最初に一致した行が勝ちます。
+# --- Open with (assignment of the app to open with; Enter / double-click / X key) -----------
+# Specifies, per file-name pattern, the app used to open (#1358). The Windows association is not
+# rewritten — only when a row matches here is the file opened with that app, and otherwise it
+# opens with the association as before. The order of the array is the order of evaluation as it
+# is, and the first row that matches wins.
 #
-# patterns の書き方は即時フィルター（/）と同じです。* や ? を含めればファイル名全体に
-# 対するマスクで、; で区切って複数書けます。含まなければ名前の一部として照合するので、
-# 拡張子だけに効かせたいときは *.log のように書いてください。
+# How to write patterns is the same as for the instant filter (/). If it contains * or ?, it is
+# a mask against the whole file name, and you can write several separated by ;. If it does not,
+# it is matched as part of the name, so write something like *.log when you want it to apply to
+# the extension only.
 #
-# command はコマンドラインの「前置き」です（[viewer] と同じ規約）。開くファイルのパスは
-# 起動時に引用符付きで末尾へ追加されます。
-# 設定ダイアログの「外部アプリ › 開くアプリ」からも編集できます。
+# command is the "first part" of a command line (the same convention as [viewer]). The path of
+# the file to open is appended to the end, in quotation marks, at run time.
+# You can also edit it from "External apps > Open with" in the Settings dialog.
 #
 # [[open_rules]]
 # patterns = "*.md;*.markdown"
@@ -115,318 +126,347 @@ mode = "system"
 # patterns = "*.log;*.txt"
 # command = '"C:\tools\largefileviewer.exe" -readonly'
 
-# --- ユーザー定義外部コマンド（#867 / #1344） -------------------------------
-# Ctrl+U のランチャーに並べる外部コマンドです。配列の並び順がそのまま
-# ランチャーの並び順になります。設定ダイアログの「外部アプリ › ユーザーコマンド」
-# からも編集できます。
+# --- User-defined external commands (#867 / #1344) ------------------------------------------
+# External commands listed in the Ctrl+U launcher. The order of the array is the order of the
+# launcher as it is. You can also edit them from "External apps > User commands" in the
+# Settings dialog.
 #
-# 引数（args）に書けるマクロ:
-#   $F  カーソル項目のフルパス     $N  カーソル項目の名前
-#   $D  カレントフォルダー         $MF チェック項目すべて（件数ぶんの引数へ広がる）
-#   $O  逆ペインのフォルダー       $$  $ そのもの
-# 引用は NextFiler が付けるので、args に " を書く必要はありません
-# （書くと二重引用になります）。未知の綴り（$JAVA_HOME 等）はそのまま渡ります。
+# Macros you can write in the arguments (args):
+#   $F  The full path of the item at the cursor     $N  The name of the item at the cursor
+#   $D  The current folder                          $MF All checked items (expands into as many
+#                                                       arguments as there are items)
+#   $O  The folder of the opposite pane             $$  $ itself
+# Quotation marks are added by NextFiler, so there is no need to write " in args (if you do, it
+# ends up doubled). An unknown spelling ($JAVA_HOME and the like) is passed as it is.
 #
-# alias（省略可、#1344）に英単語名を付けると、その登録は
-#   - コマンドパレット（:）に内蔵コマンドと並んで出て、名前を打てば直接実行できる
-#   - 下の [keybindings] からキーを割り当てられる
-# ようになります。付けなければ従来どおり Ctrl+U のランチャー専用です。
-# 綴りは内蔵コマンド名と同じ規約（英小文字・数字・ハイフン区切り。win-merge など）で、
-# 内蔵コマンドが使っている語（copy, cp, new-folder …）は使えません（内蔵が優先され、
-# そのエイリアスは無視されます）。全コマンド名はコマンドパレット（:）に併記されています。
+# If you give alias (optional, #1344) a name in English words, that registration
+#   - appears in the command palette (:) alongside the built-in commands, and runs directly when
+#     you type its name
+#   - can be assigned a key from [keybindings] below
+# If you do not give one, it is only in the Ctrl+U launcher, as before.
+# The spelling follows the same convention as built-in command names (lowercase letters, digits
+# and hyphen separators, such as win-merge), and a word that a built-in command uses (copy, cp,
+# new-folder ...) cannot be used (the built-in takes priority, and that alias is ignored). All
+# command names are listed alongside the candidates in the command palette (:).
 #
-# context_menus（省略可、#1440 / #1735）を書くと、その登録は右クリックメニューの末尾にも
-# 並びます。書けるのは "item"（一覧の項目の上）・"background"（一覧の余白）・
-# "tree"（フォルダーツリー）で、並べて書けばその全部に出ます。書かなければ従来どおり
-# Ctrl+U のランチャー専用です。
+# If you write context_menus (optional, #1440 / #1735), that registration also appears at the end
+# of the right-click menu. You can write "item" (on an item of the list), "background" (blank
+# space in the list) and "tree" (the folder tree), and if you write several side by side it
+# appears on all of them. If you do not write it, it is only in the Ctrl+U launcher, as before.
 #
-# patterns（省略可、#1358）を書くと、その登録は対象のファイル名に一致したときだけ
-# ランチャーと右クリックメニューに並びます。書き方は上の [[open_rules]] と同じです。
-# 書かなければ従来どおり常に並びます（alias やキー割当からの名指し起動は絞り込みません）。
+# If you write patterns (optional, #1358), that registration appears in the launcher and the
+# right-click menu only when it matches the target file name. How to write it is the same as
+# [[open_rules]] above. If you do not write it, it always appears, as before (launching by
+# naming it with an alias or a key binding is not narrowed).
 #
-# "tree" から起動したときだけ、マクロの対象が一覧ではなく**右クリックしたノード**に
-# なります（$F と $D はどちらもそのフォルダー、$MF はその 1 件、$O は逆ペインのカレント）。
+# Only when launched from the "tree", the target of the macros is the **node you right-clicked**,
+# not the list ($F and $D are both that folder, $MF is that one item, and $O is the current
+# folder of the opposite pane).
 #
-# per_item（省略可、#1345）を true にすると、チェックした項目 1 件ごとに 1 回ずつ起動します
-# （$MF が「1 回でまとめて全部」なのに対し、こちらは「1 件 = 1 プロセス」）。各回の $F / $N /
-# $MF はその 1 件を指し、$D / $O は変わりません。$F / $N / $MF のどれも使っていない登録は
-# 繰り返しません（渡すファイルが引数に出てこないため）。起動順は一覧の並び順ですが、前の
-# プロセスの終了は待ちません。
+# If you set per_item (optional, #1345) to true, it launches once for each checked item
+# (whereas $MF is "everything at once in a single run", this is "1 item = 1 process"). In each
+# run, $F / $N / $MF refer to that one item, and $D / $O do not change. A registration that uses
+# none of $F / $N / $MF does not repeat (because the file to pass does not appear in the
+# arguments). The order of launching is the order of the list, but it does not wait for the
+# previous process to finish.
 #
 # [[user_commands]]
-# name = "差分を取る"
-# alias = "win-merge"         # : で "win-merge" と打つ / キーを割り当てる
+# name = "Compare"
+# alias = "win-merge"         # type "win-merge" after : / assign a key
 # program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 # args = "$D $O"
-# context_menus = ["background"]   # 余白の右クリックから（対象は左右のフォルダー）
+# context_menus = ["background"]   # from a right-click on blank space (targets: the left and right folders)
 #
 # [[user_commands]]
-# name = "エディターで開く"
-# program = "notepad.exe"     # alias 無し = ランチャー専用（従来どおり）
+# name = "Open in editor"
+# program = "notepad.exe"     # no alias = launcher only (as before)
 # args = "$MF"
-# working_dir = "$D"          # 省略可（既定は NextFiler と同じ）
-# context_menus = ["item", "tree"]  # 一覧の項目とツリーの右クリックから
-# patterns = "*.txt;*.md"    # 省略可 = 常に並ぶ
-# when = "size:<10MB"         # 省略可。印を付けた項目が全部この条件に合うときだけ並ぶ
+# working_dir = "$D"          # optional (the default is the same as NextFiler)
+# context_menus = ["item", "tree"]  # from a right-click on an item of the list and on the tree
+# patterns = "*.txt;*.md"    # optional = always appears
+# when = "size:<10MB"         # optional. Appears only when all the marked items meet this condition
 #
 # [[user_commands]]
-# name = "画像を変換"
+# name = "Convert images"
 # program = 'C:\tools\convert.exe'
 # args = "$F"
-# per_item = true             # 印を付けた件数ぶん、1 件ずつ起動する
+# per_item = true             # launches one at a time, for as many items as are marked
 
-# --- ユーザーコマンド全体の設定 ----------------------------------------------
-# per_item の登録が起こすプロセスがこの回数以上になるときは、起動前に確認します（#1345）。
-# 既定は 10 回で、0 を書くと確認しません。数えるのは起動回数なので、$MF（1 プロセスへ全件）
-# は件数が伸びても 1 回と数えます。設定ダイアログの「外部アプリ › ユーザーコマンド」からも
-# 指定できます。
+# --- Settings for user commands as a whole ---------------------------------------------------
+# When the processes started by a per_item registration reach this count, a confirmation appears
+# before launching (#1345). The default is 10, and writing 0 means no confirmation. What is
+# counted is the number of launches, so $MF (all items in one process) counts as 1 however many
+# items there are. You can also specify it from "External apps > User commands" in the Settings
+# dialog.
 #
 # [user_command]
 # confirm_threshold = 10
 
-# --- 並べ替え --------------------------------------------------------------
-# ファイル名中の連番を数値として比較します（自然順）。#1357
-# 有効なら img1 / img2 / img10、無効なら素の辞書順で img1 / img10 / img2。
-# 未設定は有効です（Explorer が StrCmpLogicalW による自然順を既定にしているため）。
+# --- Sorting ---------------------------------------------------------------------------------
+# Compares the serial numbers in file names as numbers (natural order). #1357
+# When enabled: img1 / img2 / img10; when disabled, a plain character order: img1 / img10 / img2.
+# If not set, it is enabled (because Explorer uses natural order by StrCmpLogicalW as its default).
 #
-# 無効にすると名前の照合キーを作らなくなるので、大量件数でのソートのコストも
-# 自然順の導入前へ戻ります。速度と引き換えに切りたい場合に使ってください。
-# 設定ダイアログの「表示 › 一覧」からも切り替えられます。
+# When disabled, the collation key of the name is no longer built, so the cost of sorting a large
+# number of items also goes back to what it was before natural order was introduced. Use it when
+# you want to turn it off in exchange for speed.
+# You can also switch it from "View > File list" in the Settings dialog.
 #
 # [sort]
 # natural = true
 
-# --- 常時非表示パターン（全フォルダー共通） ------------------------------------
-# ここに書いた名前に一致するファイル・フォルダーを、すべてのフォルダーで一覧と
-# ツリーから外します。* と ? が使え、名前全体に一致したものだけが対象です
-# （desktop.ini は xdesktop.ini.bak を外しません）。大小文字は区別しません。#1457
+# --- Always-hidden patterns (common to all folders) ------------------------------------------
+# Files and folders that match the names written here are left out of the list and the tree in
+# every folder. * and ? can be used, and only what matches the whole name is covered
+# (desktop.ini does not leave out xdesktop.ini.bak). Case is not distinguished. #1457
 #
-# 設定ダイアログの「フィルター › 常時非表示」からも設定できます。一時的にすべて見たいときは
-# 表示メニューの「常時非表示パターンを一時解除」を使ってください（そちらは保存されません）。
+# You can also set it from "Filter > Always Hidden" in the Settings dialog. To see everything
+# temporarily, use "Suspend Always-Hidden Patterns" in the View menu (that is not saved).
 #
 # [filter]
 # hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 
-# --- 自動更新（ディレクトリ監視）のチューニング -----------------------------
-# 表示中のフォルダーを監視して、外部での作成・削除・名前の変更を自動で反映します。
-# 既定のままで問題ない設定です。書かなければ従来どおりの挙動（150ms でまとめる /
-# 項目数の制限なし / 除外なし）になります。#1375
+# --- Tuning of automatic refresh (directory watching) ----------------------------------------
+# Watches the folder being shown, and automatically reflects creation, deletion and renaming made
+# from outside. The defaults are fine. If you do not write it, the behavior is as before (changes
+# are batched over 150 ms / no limit on the number of items / no exclusions). #1375
 #
-# debounce_ms: 変更をまとめる時間（ミリ秒）。10〜10000 にクランプされます。
-#              ネットワーク越しなど更新が多い場所では長くすると反映の回数が減ります。
-# max_items:   表示中フォルダーの項目数がこの数「以上」なら自動更新しません。
-#              0 と未設定は制限なし。ツリーのノード監視には効きません。
-# excludes:    監視しないフォルダー。* ? [...] が使えます。書いたフォルダーと
-#              その配下すべてが対象外になります。応答の不安定な SMB サーバー向け。
-#              サーバー単位で外すときは '\\server\*' と書いてください。
+# debounce_ms: The time over which changes are batched (milliseconds). Clamped to 10 to 10000.
+#              In a place with many updates, such as over a network, making it longer reduces
+#              the number of times changes are reflected.
+# max_items:   If the number of items in the folder being shown is at least this number, there is
+#              no automatic refresh. 0 and unset mean no limit. It has no effect on the
+#              watching of tree nodes.
+# excludes:    Folders not to watch. * ? [...] can be used. The written folder and everything
+#              under it are excluded. For SMB servers that respond unreliably.
+#              To leave out a whole server, write '\\server\*'.
 #
-# パスは ' ' で囲むリテラル文字列で書いてください（" " だと \ がエスケープとして
-# 解釈され、設定ファイル全体が壊れます）。
+# Write paths as literal strings enclosed in ' ' (with " ", \ is interpreted as an escape, and
+# the whole settings file breaks).
 #
-# 設定ダイアログの「表示 › 自動更新」からも設定できます。一時的に止めたいだけなら
-# 表示メニューの「自動更新を一時停止」を使ってください（そちらは保存されません）。
+# You can also set it from "View > Auto Update" in the Settings dialog. To stop it only
+# temporarily, use "Pause Auto Update" in the View menu (that is not saved).
 #
 # [watch]
 # debounce_ms = 300
 # max_items = 200000
 # excludes = ['\\unstable-server\share', 'Z:\*']
 
-# --- migemo（ローマ字で日本語ファイル名をインクリメンタルサーチ）------------
-# Ctrl+[A-Z] で始まるリスト内検索を、ローマ字入力のまま日本語ファイル名へ
-# 当てられるようにします（kessan → 決算資料.xlsx）。#864
+# --- migemo (incremental search of Japanese file names in Latin letters) ----------------------
+# Lets an in-list search that starts with Shift+[A-Z] (Shift is the default modifier key) match
+# Japanese file names while you keep typing in Latin letters (typing kessan matches a file whose
+# name is the Japanese word for "financial results"). #864
 #
-# 辞書は同梱していません。C/Migemo の標準辞書は SKK 辞書から生成された GPL で、
-# 配布物に含められないためです。辞書の入手先と選び方は
-# docs/user/configuration.md の「ローマ字で日本語ファイル名を検索する（migemo）」を
-# 参照してください。
+# No dictionary is bundled. The standard dictionary of C/Migemo is generated from the SKK
+# dictionary and is GPL, so it cannot be included in the distribution. For where to obtain a
+# dictionary and how to choose one, see "Searching Japanese file names in Latin letters
+# (migemo)" in docs/user/configuration.md.
 #
-# dict_path を設定しない間は、英字だけで照合します（劣化しません）。
-# 設定ダイアログの「検索 › インクリメンタルサーチ」からも設定でき、そちらには辞書の読み込み結果
-# （読みの件数・失敗の理由）が表示されます。
+# While dict_path is not set, matching uses Latin letters only (nothing is degraded).
+# You can also set it from "Search > Incremental search" in the Settings dialog, which shows the
+# result of loading the dictionary (the number of readings, or the reason for a failure).
 #
-# パスは ' ' で囲むリテラル文字列で書いてください（" " だと \ がエスケープとして
-# 解釈され、設定ファイル全体が壊れます）。
+# Write paths as literal strings enclosed in ' ' (with " ", \ is interpreted as an escape, and
+# the whole settings file breaks).
 #
 # [migemo]
 # enabled = true
 # dict_path = 'C:\tools\migemo\migemo-dict'
 
-# --- 検索（search://）------------------------------------------------------
-# voidtools Everything が起動していれば、ローカルフォルダーの検索は Everything の
-# 索引から答えます（既定でオン）。切りたいときだけ false にしてください。
-# 設定ダイアログの「検索 › 索引」からも変更できます。
+# --- Search (search://) ----------------------------------------------------------------------
+# If voidtools Everything is running, search in local folders is answered from Everything's
+# index (on by default). Set it to false only when you want to turn it off.
+# You can also change it from "Search > Index" in the Settings dialog.
 #
 # [search]
 # everything = true
 
-# --- 常駐運用（スタートアップ・タスクトレイ・グローバルホットキー、#1441）----
-# 3 つとも既定はオフです。Windows へのサインイン時に起動する設定はここに持ちません
-# （設定ダイアログの「全般 › 起動」からレジストリを直接読み書きします）。
+# --- Running resident (startup, system tray, global hotkey, #1441) ---------------------------
+# All three are off by default. The setting that starts NextFiler when you sign in to Windows is
+# not kept here (the Settings dialog reads and writes the registry directly, under
+# "General > Startup").
 #
-# tray = true でウィンドウを閉じずタスクトレイへ格納します（トレイアイコンを表示）。
-# hotkey は前面化するグローバルホットキーで、[keybindings] と同じ書式（Ctrl か Alt と
-# 組み合わせたキー名。Shift は併用のみ）です。[keybindings] の予約キー（Ctrl+Shift+英字・
-# Ctrl+Alt+英字など）は使えず、Shift だけ・修飾なしは他のアプリの入力を奪うので登録されません。
+# tray = true stores the window in the system tray instead of closing it (the tray icon is
+# shown). hotkey is the global hotkey that brings the window to the front, and it uses the same
+# format as [keybindings] (a key name combined with Ctrl or Alt; Shift is allowed only together
+# with them). The reserved keys of [keybindings] (Ctrl+Shift+letter, Ctrl+Alt+letter and so on)
+# cannot be used, and Shift alone or no modifier is not registered because it would take input
+# away from other apps.
 #
 # [resident]
 # tray = true
 # hotkey = "Ctrl+Shift+F9"
 
-# --- 注意喚起（ジョブ完了・入力待ち、#2669）-------------------------------------
-# ファイル操作がすべて終わったとき、または上書きの確認や書庫のパスワードなど操作の途中で
-# 応答を待つときに、窓へ注意を向けさせます。どちらも既定はオフです。
+# --- Attention (job completion and waiting for input, #2669) -----------------------------------
+# When all file operations have finished, or when an operation is waiting for your response
+# partway through, such as an overwrite confirmation or an archive password, this draws
+# attention to the window. Both are off by default.
 #
-# attention_flash_taskbar = true は、窓が前面に無いときタスクバーのボタンを点滅させます
-# （窓を前面にすると止まります）。
-# attention_restore_minimized = true は、窓が最小化されていたら元のサイズへ戻します。
+# attention_flash_taskbar = true flashes the taskbar button when the window is not in front
+# (it stops when you bring the window to the front).
+# attention_restore_minimized = true restores the window to its original size if it is minimized.
 #
 # [file_operations]
 # attention_flash_taskbar = true
 # attention_restore_minimized = true
 
-# --- 仮想ごみ箱（ごみ箱の無い保存先の削除、#1434）---------------------------
-# ネットワーク共有・リムーバブル・SFTP / FTP・WebDAV・S3 など、Windows のごみ箱が使えない場所で
-# 削除した項目を exe の隣の virtual-trash\ へ退避し、取り消しで戻せるようにします。
-# 設定ダイアログの「ファイル操作 › 仮想ごみ箱」からも変えられます。
+# --- Virtual Trash (deletion at a destination with no Recycle Bin, #1434) ---------------------
+# For network shares, removable drives, SFTP / FTP, WebDAV, S3 and the like, where the Windows
+# Recycle Bin cannot be used, an item you delete is set aside in virtual-trash\ next to the exe,
+# so that Undo can put it back.
+# You can also change it from "File operations > Virtual Trash" in the Settings dialog.
 #
-# virtual_trash_days は退避した項目を残す日数です（既定 7、最大 3650、0 で使わない）。
-# virtual_trash_max_mb は 1 回の削除で退避できる合計の上限（MiB）です（既定 1024）。超える削除は
-# 何も消さずに止まり、Shift+Delete を案内します。
+# virtual_trash_days is the number of days to keep set-aside items (default 7, max 3650, 0 to
+# not use it). virtual_trash_max_mb is the upper limit (MiB) on the total that can be set aside
+# in one deletion (default 1024). A deletion that exceeds it stops without deleting anything and
+# points you to Shift+Delete.
 #
 # [file_operations]
 # virtual_trash_days = 7
 # virtual_trash_max_mb = 1024
 
-# --- クラウドストレージの OAuth クライアント情報 ---------------------------
-# client_id は公開識別子のため平文で保存します。
-# client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
+# --- OAuth client information of cloud storage ------------------------------------------------
+# client_id is a public identifier, so it is stored in plain text.
+# client_secret / tenant_id (a specific tenant GUID) / personal URL history are not included in
+# the distribution.
 #
-# 重要: 下の client_id 行はすべて「コメントアウトした例」です。プレースホルダ文字列
-# （YOUR_... など）をそのまま有効化すると、それが実際の client_id として OAuth に
-# 送られ初期ログインに失敗します。独自のアプリを登録したサービスだけ、対応する行の
-# 行頭 "# " を外して実値に置き換えてください。
+# Important: every client_id line below is a "commented-out example". If you enable a
+# placeholder string (YOUR_... and the like) as it is, it is sent to OAuth as the actual
+# client_id and the initial sign-in fails. Only for a service for which you registered your own
+# app, remove the leading "# " of the corresponding line and replace it with the real value.
 
-# SharePoint（Microsoft 365）
+# SharePoint (Microsoft 365)
 [sharepoint]
-# Azure に独自のアプリを登録した場合のみ client_id を設定します。
-# この行をコメントのままにする（または空文字にする）と NextFiler 既定の
-# パブリッククライアントが使われます。
+# Set client_id only if you registered your own app in Azure.
+# If you leave this line commented out (or make it an empty string), NextFiler's default public
+# client is used.
 # client_id = "YOUR_AZURE_APP_CLIENT_ID"
-# tenant_id は未設定・空だと "common"（マルチテナント）で動作します。
-# 特定テナントへ固定したいときだけ GUID または ドメインを指定してください。
+# If tenant_id is unset or empty, it works with "common" (multi-tenant).
+# Specify a GUID or a domain only when you want to pin it to a specific tenant.
 # tenant_id = "common"
-# クラウドサービスは既定で「無効（左ペインに非表示）」です。表示するには
-# enabled = true を設定してください（設定ダイアログの「ネットワーク › サービス」からも
-# 切り替えられます）。
+# Cloud services are "disabled (hidden in the left pane)" by default. To show one, set
+# enabled = true (you can also switch it from "Network > Services" in the Settings dialog).
 # enabled = true
 
 # OneDrive
-# OneDrive for Business は [sharepoint] と同じ Azure テナントで認証するため、
-# 実経路では [sharepoint].tenant_id が使われます（[onedrive].tenant_id は未使用）。
-# OneDrive Personal (個人 MSA) は tenant を常に "consumers" に固定します。
+# OneDrive for Business authenticates with the same Azure tenant as [sharepoint], so on the
+# actual route [sharepoint].tenant_id is used ([onedrive].tenant_id is unused).
+# OneDrive Personal (a personal MSA) always pins the tenant to "consumers".
 [onedrive]
 # client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # tenant_id = "common"
-# enabled = true  # 左ペインに OneDrive を表示する（既定は非表示）
+# enabled = true  # show OneDrive in the left pane (hidden by default)
 
-# Google Drive（Bring-your-own credentials）
-# GCP プロジェクトで発行した OAuth クライアントの client_id を設定します。
-# 既定値は無く、設定しない限り Google Drive は未構成（ログイン不可）のままです。
-# client_secret は config.toml には書きません。設定ダイアログから入力すると
-# DPAPI で暗号化したファイルに保存されます。
+# Google Drive (Bring-your-own credentials)
+# Set the client_id of an OAuth client issued in a GCP project.
+# There is no default value, and unless you set it, Google Drive stays unconfigured (cannot
+# sign in).
+# client_secret is not written in config.toml. If you enter it from the Settings dialog, it is
+# saved in a file encrypted with DPAPI.
 [google_drive]
 # client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
-# enabled = true  # 左ペインに Google Drive を表示する（既定は非表示）
+# enabled = true  # show Google Drive in the left pane (hidden by default)
 #
-# Google ドキュメント等（Drive 上にしか実体が無い形式）を、ほかの場所へコピーするときに
-# 変換する形式。値は拡張子と同じ綴りで、未設定・未知の綴りは既定へ倒れます。
-# 既定は Drive 自身のダウンロード既定なので、書かなければ従来どおりの出力になります。
-# 設定ダイアログの「ネットワーク › Google Drive」からも選べます。
+# The format to convert Google Docs and the like (formats whose substance exists only on Drive)
+# to when copying them to another place. The value is spelled the same as the extension, and an
+# unset or unknown spelling falls to the default. The default is Drive's own download default,
+# so if you do not write it, the output is as before.
+# You can also choose it from "Network > Google Drive" in the Settings dialog.
 # export_document     = "docx"  # docx | odt | rtf | pdf | txt | epub | md
-# export_spreadsheet  = "xlsx"  # xlsx | ods | pdf | csv | tsv （csv / tsv は先頭のシートだけ）
+# export_spreadsheet  = "xlsx"  # xlsx | ods | pdf | csv | tsv (csv / tsv: first sheet only)
 # export_presentation = "pptx"  # pptx | odp | pdf | txt
 # export_drawing      = "png"   # png | pdf | jpg | svg
 
-# Dropbox（パブリッククライアント + PKCE）
-# App Console で取得した App key を client_id に設定します。
-# PKCE フローのため App secret は不要です（config.toml にも持ちません）。
-# NextFiler は Dropbox 用の App key を同梱しないため、この行を設定しないとログインできません
-# （コメントのまま、または空文字 "" なら未構成として登録を促す案内が出ます）。
+# Dropbox (public client + PKCE)
+# Set the App key obtained in the App Console as client_id.
+# Because of the PKCE flow, the App secret is not needed (it is not kept in config.toml either).
+# NextFiler does not bundle an App key for Dropbox, so you cannot sign in unless you set this line
+# (if it stays commented out, or is an empty string "", it is treated as unconfigured and a
+# message prompting registration appears).
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
-# enabled = true  # 左ペインに Dropbox を表示する（既定は非表示）
+# enabled = true  # show Dropbox in the left pane (hidden by default)
 
-# pCloud（トークンフロー）
-# NextFiler に埋め込みの公開 client_id で動くため、資格情報の設定は不要です。
-# ログインは［ネットワーク］メニューの「pCloud ログイン」から行います。
+# pCloud (token flow)
+# It works with the public client_id embedded in NextFiler, so no credentials need to be set.
+# Sign in from "Sign in to pCloud" in the Network menu.
 [pcloud]
-# enabled = true  # 左ペインに pCloud を表示する（既定は非表示）
+# enabled = true  # show pCloud in the left pane (hidden by default)
 
-# Box（Bring-your-own credentials）
-# Box の OAuth 2.0 は confidential client（client_secret 必須）で PKCE 非対応のため、
-# Google Drive と同様に独自の client_id / client_secret を登録する方式です。
-# 既定値は無く、設定しない限り Box は未構成（ログイン不可）のままです。
-# client_secret は config.toml には書きません。設定ダイアログから入力すると
-# DPAPI で暗号化したファイルに保存されます。
-# Developer Console には redirect URI として "http://localhost:48485" を登録してください
-# （Box は redirect URI をポート含め完全一致で照合するため、NextFiler は Box 用に
-# 固定ポート 48485 を使用します）。
+# Box (Bring-your-own credentials)
+# Box's OAuth 2.0 is a confidential client (client_secret is required) and does not support
+# PKCE, so, as with Google Drive, you register your own client_id / client_secret.
+# There is no default value, and unless you set it, Box stays unconfigured (cannot sign in).
+# client_secret is not written in config.toml. If you enter it from the Settings dialog, it is
+# saved in a file encrypted with DPAPI.
+# Register "http://localhost:48485" as the redirect URI in the Developer Console
+# (Box matches the redirect URI exactly, including the port, so NextFiler uses the fixed port
+# 48485 for Box).
 [box]
 # client_id = "YOUR_BOX_CLIENT_ID"
-# enabled = true  # 左ペインに Box を表示する（既定は非表示）
+# enabled = true  # show Box in the left pane (hidden by default)
 
-# --- 拡張子別の色分け表示（#865） ------------------------------------------
-# 一覧の名前の文字色を拡張子グループごとに変え、隠し属性の項目を淡色で表示します。
-# 名前の色が付くのは名前だけで、サイズ・種類の列は既定色のままです（更新日時と作成日時の
-# 列だけは別の軸で色を付けられます。下の age_colors / created_age_colors）。
-# セクションを書かなければ内蔵の既定パレットで色分けされます（両方とも既定オン）。
+# --- Coloring by extension (#865) ------------------------------------------------------------
+# Changes the text color of the name in the list for each extension group, and shows items with
+# the hidden attribute dimmed. The color is applied to the name only, and the size and type
+# columns stay in the default color (only the Date Modified and Date Created columns can be
+# colored, on a separate axis; see age_colors / created_age_colors below).
+# If you do not write the section, coloring uses the built-in default palette (both are on by
+# default).
 #
-# グループ名は executable / archive / image / video / audio / document の 6 つ。
-# 色は "#RRGGBB"。書いたグループだけが既定を置き換え、書かなかったグループは既定のまま
-# です。読めない色や未知のグループ名はその行だけ無視されます（他の設定は生きます）。
+# There are 6 group names: executable / archive / image / video / audio / document.
+# A color is "#RRGGBB". Only the groups you write replace the default, and the groups you do not
+# write stay at the default. A color that cannot be read or an unknown group name is ignored for
+# that line only (your other settings stay in effect).
 #
-# ライトとダークは別々に指定します。指定しなかったテーマは既定のままです。
-# ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示とも行いません
-# （システムの配色をそのまま使います）。
+# Light and dark are specified separately. A theme you do not specify stays at the default.
+# Under high contrast display, neither coloring nor dimming is applied regardless of this
+# setting (the system colors are used as they are).
 #
 # [file_colors]
-# enabled = true      # 拡張子グループごとの色分け（既定: true）
-# dim_hidden = true   # 隠し属性の項目を淡色表示（既定: true）
+# enabled = true      # coloring for each extension group (default: true)
+# dim_hidden = true   # show items with the hidden attribute dimmed (default: true)
 #
-# 偽装を狙って組まれたファイル名（#1372）を警告色で表示します。拾うのは
-#   ・Unicode の双方向制御文字を含む名前（拡張子の見た目を反転させる手口）
-#   ・拡張子の直前に空白が 4 つ以上連なる名前（`document.txt          .exe`）
-#   ・無害な拡張子の後ろに実行される拡張子が付く二重拡張子（`invoice.pdf.exe`・
-#     `invoice.pdf.lnk`・`請求書.pdf.js` など。拡張子の間の空白は無視して判定します）
-# の 3 つで、警告色は拡張子グループの色より優先されます。この設定は enabled とは
-# 独立に効きます（色分けを切っても警告は残ります）。
+# Shows file names built to spoof (#1372) in the warning color. What it picks up is these 3:
+#   - A name containing a Unicode bidirectional control character (a trick that reverses how the
+#     extension looks)
+#   - A name with 4 or more spaces in a row just before the extension (`document.txt          .exe`)
+#   - A double extension in which an executable extension follows a harmless one
+#     (`invoice.pdf.exe`, `invoice.pdf.lnk`, `report.pdf.js` and so on; spaces between the
+#     extensions are ignored in the judgment)
+# The warning color takes priority over the color of the extension group. This setting works
+# independently of enabled (the warning remains even if you turn off coloring).
 # warn_suspicious_names = true
 # suspicious_light = "#A3006E"
 # suspicious_dark  = "#FF82D1"
 #
-# 更新日時の経過時間で「更新日時」列の文字色を変えます（#1416）。新しいものほど暖色、
-# 古いものほど寒色になります。名前の色（拡張子の色分け）とは別の列なので、両方同時に
-# 出ます。この設定だけ既定はオフです（どのファイルにも必ず 1 つ当てはまるため、
-# 入れると一覧の見た目が全行変わります）。帯の区切りは 24 時間 / 7 日 / 30 日で固定で、
-# 色は下の [file_colors.age_light] / [file_colors.age_dark] で帯ごとに変えられます。
+# Changes the text color of the "Date Modified" column by the time elapsed since the last update
+# (#1416). Newer ones are warmer and older ones are cooler. It is a different column from the
+# name color (coloring by extension), so both appear at the same time. Only this setting is off
+# by default (every file always falls into one of the bands, so turning it on changes the look
+# of every row of the list). The band boundaries are fixed at 24 hours / 7 days / 30 days, and
+# the colors can be changed band by band in [file_colors.age_light] / [file_colors.age_dark]
+# below.
 # age_colors = true
 #
-# 同じ帯の色を「作成日時」列にも付けます（#1438）。更新日時とは別々に切り替えられ、
-# 色は上と同じ [file_colors.age_light] / [file_colors.age_dark] を使います（同じ「24 時間
-# 以内」が列によって違う色にならないようにするためです）。既定はオフで、作成日時の列
-# そのものが既定では出ていないので、列を出すまでは有効にしても見た目は変わりません。
+# Applies the colors of the same bands to the "Date Created" column too (#1438). It can be
+# switched separately from Date Modified, and it uses the same colors as above, namely
+# those of [file_colors.age_light] / [file_colors.age_dark] (so that the same "within 24 hours"
+# does not get a different color depending on the column). It is off by default, and the Date
+# Created column itself is not shown by default, so until you show the column, enabling it does
+# not change the look.
 # created_age_colors = true
 #
-# 属性（読み取り専用・システムなど）を持つ項目の名前を専用の色で表示します（#1438）。
-# 既定はオフです。有効にすると、下の [[file_colors.attribute_rules]] を書いていなければ
-# 「読み取り専用」と「システム」の 2 つが同じ色（黄緑）で表示されます。フォルダーにも
-# 付きます（拡張子の色分けと違い、属性はフォルダーにも意味があるためです）。ただし
-# 「読み取り専用」だけはフォルダーには付きません——Windows はフォルダーのこの印を
-# 「表示をカスタマイズしている」の目印に使っており、デスクトップやドキュメントにも
-# 立っているためです。
+# Shows the names of items that have an attribute (read-only, system and so on) in a dedicated
+# color (#1438). It is off by default. When enabled, if you have not written any
+# rules in [[file_colors.attribute_rules]] below, "read-only" and "system" are shown in the same
+# color (yellow-green). It applies to folders too (unlike coloring by extension, because an
+# attribute has meaning for folders as well). However, "read-only" alone does not apply to folders —
+# Windows uses this mark on a folder as a marker of "the view has been customized", and it is
+# set on Desktop and Documents as well.
 #
-# 名前の色は 1 つしか出せないので、優先順位は 偽装名の警告 > 属性 > 拡張子グループ です。
-# この設定は enabled とは独立に効きます。
+# Only one color can be shown for a name, so the priority is spoofed-name warning > attribute >
+# extension group. This setting works independently of enabled.
 # attribute_colors = true
 #
 # [file_colors.light]
@@ -457,15 +497,17 @@ mode = "system"
 # month = "#66D6BC"
 # older = "#A8B0BE"
 #
-# 属性の色分けの規則です。上から順に照合し、最初に当たった規則の色で名前を描きます。
-# 1 つでも書くと内蔵の既定（下と同じ readonly / system の 2 つ）を丸ごと置き換えます
-# ——順番に意味があるので、1 行だけ足すことはできません。
+# The rules for coloring by attribute. They are checked from the top, and the name is drawn in
+# the color of the first rule that matches.
+# If you write even one, it replaces the built-in default (the same two readonly / system rules
+# as below) as a whole — the order has meaning, so you cannot add just one line.
 #
-# attr に書けるのは readonly / hidden / system / archive / compressed / encrypted。
-# ここの archive は「アーカイブ属性」で、上の [file_colors.light] に書く archive
-# （書庫グループ）とは別物です。archive はほとんどのファイルに立っているので、既定の
-# 規則には入れていません。hidden も、既に dim_hidden（淡色表示）があるので入れていません。
-# 色を省いた規則は既定の属性色になります。読めない色・未知の属性名はその行だけ無視されます。
+# attr can be one of readonly / hidden / system / archive / compressed / encrypted.
+# The archive here is the "archive attribute", which is different from the archive (the archive
+# group) written in [file_colors.light] above. archive is set on most files, so it is not in the
+# default rules. hidden is not either, because dim_hidden (dimmed display) already exists.
+# A rule without colors gets the default attribute color. A color that cannot be read or an
+# unknown attribute name is ignored for that line only.
 #
 # [[file_colors.attribute_rules]]
 # attr  = "readonly"
@@ -477,305 +519,344 @@ mode = "system"
 # light = "#467800"
 # dark  = "#A5D364"
 #
-# NTFS 圧縮を別の色で見分けたいときは、次のような規則を足します。
+# When you want to tell NTFS compression apart by a different color, add a rule like the one
+# below.
 #
-# Explorer は圧縮を青・暗号化を緑で表示しますが、**その 2 色はここでは使えません**——
-# 名前の色は既に document が青（#1A5FB4）・image が緑（#136F2E）で埋まっており、同じ色に
-# すると「この青は種類なのか属性なのか」が読めなくなります。下の青紫は、既存の色から
-# いちばん離れる色相（約 245 度）を採ったものです。
+# Explorer shows compression in blue and encryption in green, but **those two colors cannot be
+# used here** — the name colors are already taken, with document in blue (#1A5FB4) and image in
+# green (#136F2E), and if the same color were used, "is this blue a kind or an attribute?" could
+# no longer be read. The blue-violet below is the hue that is farthest from the existing colors
+# (about 245 degrees).
 #
 # [[file_colors.attribute_rules]]
 # attr  = "compressed"
 # light = "#3C33A0"
 # dark  = "#968EF0"
 
-# --- アイテム状態オーバーレイ（#479） --------------------------------------
-# 一覧のアイコンの隅に、そのアイテムの状態を小さな丸で重ねます。現在の提供元は
-# Git だけで、作業ツリーの状態（変更あり / 追加 / 削除 / 衝突 / 未追跡）を出します。
-# 子フォルダーの中に変更があるときは、そのフォルダー自身に丸が付きます。
-# 色が何を指すかは、項目にマウスを重ねたときのチップに文字で出ます。
+# --- Item state overlay (#479) ---------------------------------------------------------------
+# Overlays a small circle showing the item's state on the corner of the icon in the list. For
+# now the only provider is Git, and it shows the state of the working tree (changed / added /
+# deleted / conflicted / untracked). When there is a change inside a child folder, the circle is
+# put on that folder itself. What each color means is shown in words in the tip that appears
+# when you hover the mouse over an item.
 #
-# 状態はフォルダーを開くたびに背景で取り直します（`git` を起動します）。切ると
-# バッジが消えるだけでなく、この問い合わせ自体を行いません。
-# ハイコントラスト表示中は、この設定に関わらずバッジを描きません。
+# The state is fetched again in the background every time you open a folder (`git` is started).
+# When turned off, not only do the badges disappear, but this query itself is no longer made.
+# Under high contrast display, badges are not drawn regardless of this setting.
 #
 # [overlays]
-# enabled = true      # 状態バッジを表示する（既定: true）
+# enabled = true      # show the state badges (default: true)
 
-# --- ファイルタグ（#641） ---------------------------------------------------
-# ファイル/フォルダーに色付きのタグを付け、アイコンの右上に丸で示します。
-# 「タグ」列（ヘッダー右クリックで表示）と、項目にマウスを重ねたときのチップに
-# タグ名が文字で出ます。
+# --- File tags (#641) ------------------------------------------------------------------------
+# Attaches colored tags to files/folders and shows them as a circle at the upper right of the
+# icon. The tag names appear in words in the "Tags" column (shown by right-clicking the header)
+# and in the tip that appears when you hover the mouse over an item.
 #
-# 左のツリーには「タグ」セクションが出ます。タグを選ぶと、そのタグが付いた項目が
-# フォルダーやドライブを横断して 1 つの一覧に並びます（ローカルとクラウドが同じ
-# 一覧に混ざります）。「場所」列にそれぞれの置き場所が出ます。
+# The tree on the left shows a "Tags" section. When you select a tag, the items with that tag
+# line up in one list across folders and drives (local and cloud are mixed in the same list).
+# The "Location" column shows where each one is kept.
 #
-# タグの定義と、どの項目に何が付いているかは**この設定ファイルではなく**、隣の
-# `tags.toml` に保存されます（設定が既定へ戻った 1 回でタグまで失わないように、
-# ファイルを分けています）。タグの作成・改名・色変更・削除は、項目の右クリック →
-# 「タグ」→「タグの管理...」から行います。
+# The tag definitions, and which tag is attached to which item, are saved **not in this settings
+# file** but in `tags.toml` next to it (the files are separate so that you do not lose the tags
+# when the settings go back to the defaults even once). You create, rename, recolor and delete
+# tags from right-click on an item > "Tags" > "Manage Tags...".
 #
-# 切ってもタグは消えません（表示だけ止まります）。切ると、バッジ・「タグ」列・
-# 右クリックの「タグ」メニューに加えて、ツリーの「タグ」セクションも出なくなります。
-# ハイコントラスト表示中は、この設定に関わらず丸を描きません。
+# Turning it off does not delete the tags (only the display stops). When turned off, in addition
+# to the badges, the "Tags" column and the "Tags" item of the right-click menu, the "Tags"
+# section of the tree no longer appears either. Under high contrast display, the circle is not
+# drawn regardless of this setting.
 #
 # [tags]
-# enabled = true      # タグのバッジ・「タグ」列・ツリーの「タグ」節を表示する（既定: true）
+# enabled = true      # show tag badges, the "Tags" column and the tree's "Tags" section (default: true)
 
-# --- 非アクティブペインの減光（#1429） --------------------------------------
-# 2 画面分割のとき、操作対象でない側のペインの中身（文字・アイコン・サムネイル・
-# 選択の面）を一律に薄くして、どちらが操作対象かを分かりやすくします。列ヘッダーは
-# 薄くしません。ペインが 1 つのときは何も起きません。
+# --- Dimming the inactive pane (#1429) -------------------------------------------------------
+# In dual pane, this uniformly lightens the contents of the pane that is not the target of
+# operations (text, icons, thumbnails and the selection surface) so that it is easier to see
+# which one is the target. The column header is not lightened. Nothing happens when there is
+# only one pane.
 #
-# 既定はオフです。ON/OFF は設定ダイアログの「表示 › 一覧」からも切り替えられます。
-# inactive_opacity は減光後の不透明度（%）で、50〜100 の範囲へ丸めます
-# （100 は減光なしと同じ）。ハイコントラスト表示中は、この設定に関わらず減光しません。
+# It is off by default. ON/OFF can also be switched from "View > File list" in the Settings
+# dialog. inactive_opacity is the opacity (%) after dimming and is rounded into the range 50 to
+# 100 (100 is the same as not dimming). Under high contrast display, no dimming is applied
+# regardless of this setting.
 #
 # [panes]
-# dim_inactive = true      # 非アクティブペインを減光する（既定: false）
-# inactive_opacity = 80    # 減光後の不透明度 %（既定: 80、範囲: 50〜100）
+# dim_inactive = true      # dim the inactive pane (default: false)
+# inactive_opacity = 80    # opacity after dimming, in % (default: 80, range: 50 to 100)
 
-# --- プレビューのファイル送りとスライドショー（#1408 / #2015） --------------
-# プレビュー中に次/前のファイルへ送るコマンドが、フォルダーの端まで送ったとき隣の
-# フォルダーへ続けて閲覧するかどうかです。既定はオフ（端で止まってトーストで知らせる）で、
-# ON/OFF は設定ダイアログの「表示 › プレビュー」からも切り替えられます。
-# slideshow_interval_secs はスライドショー（一定間隔の自動送り）の間隔で、設定ダイアログの
-# 「表示 › プレビュー」からも編集できます。
+# --- Preview advancing and the slideshow (#1408 / #2015) ---------------------------------------
+# Whether, when the command that advances the preview to the next/previous file reaches the end
+# of the folder, to continue viewing in the adjacent folder. It is off by default (it stops at
+# the end and tells you with a toast), and ON/OFF can also be switched from "View > Preview" in
+# the Settings dialog. slideshow_interval_secs is the interval of the slideshow (automatic
+# advancing at a fixed interval), and it can also be edited from "View > Preview" in the
+# Settings dialog.
 #
 # [preview]
-# advance_across_folders = true   # 隣のフォルダーへ続けて閲覧する（既定: false）
-# slideshow_interval_secs = 5    # スライドショーの自動送りの間隔（秒。既定: 5、範囲: 1〜3600）
+# advance_across_folders = true   # continue viewing in the adjacent folder (default: false)
+# slideshow_interval_secs = 5    # slideshow auto-advance interval (seconds. default: 5, range: 1 to 3600)
 #
-# フローティングプレビュー（#1443）の状態は [window] にアプリが書き込みます（通常は手で
-# 書く必要はありません。コマンド toggle-preview-window / toggle-preview-window-topmost で切り替え）。
+# The state of the floating preview (#1443) is written to [window] by the app (you normally do
+# not need to write it by hand. Switch it with the commands toggle-preview-window /
+# toggle-preview-window-topmost).
 # [window]
-# preview_floating = false       # サイドペインを別窓で表示する（既定: false）
-# preview_window_topmost = true  # 別窓を常に最前面にする（既定: true）
-# preview_window_bounds = { x = 100, y = 100, width = 640, height = 480 }   # 別窓の位置と大きさ（スクリーン座標・物理px）
+# preview_floating = false       # show the side pane in a separate window (default: false)
+# preview_window_topmost = true  # keep the separate window always on top (default: true)
+# preview_window_bounds = { x = 100, y = 100, width = 640, height = 480 }   # separate window position and size (screen coordinates, physical px)
 
-# --- 登録フォルダー（ブックマーク） ----------------------------------------
-# 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」
-# から追加すると、以下の形式（インラインテーブルの配列）で保存されます。
+# --- Bookmarks ---------------------------------------------------------------------------------
+# They are not included in this sample because they are personal data. If you add one from
+# "Bookmarks" in the app, it is saved in the following format (an array of inline tables).
 #
 # registered_folders = [
-#     { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
+#     { path = "C:\\Users\\user\\Documents", label = "Documents" },
 #     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
-#     { path = "D:\\Archive" },   # label は省略可
+#     { path = "D:\\Archive" },   # label is optional
 # ]
 
-# --- タブの色分け・カスタム名（#1437） -------------------------------------
-# タブの右クリックメニュー「タブ名を変更…」「タブの色」で付けた装飾が、場所ごとに
-# 以下の形式で保存されます。path は正規 URL（file:///C:/... 等）で、同じ場所を開いた
-# タブすべてに付きます。color は red / orange / yellow / green / blue / purple / gray。
+# --- Tab colors and custom names (#1437) ------------------------------------------------------
+# The decorations you add with "Rename Tab…" and "Tab Color" in the tab's right-click menu are
+# saved per location in the following format. path is a canonical URL (file:///C:/... and the
+# like), and it applies to every tab that opens the same location. color is red / orange /
+# yellow / green / blue / purple / gray.
 #
 # [[tab_decorations]]
 # path = "file:///C:/work"
 # color = "blue"
-# label = "作業"   # color / label はどちらか一方だけでも可
+# label = "Work"   # either color or label alone is also fine
 
-# --- キーバインディングのカスタマイズ（#41） -------------------------------
-# 既定のショートカットキーを上書きします。書式は "chord" = "コマンド名"。
-# 記載のない chord は既定のまま。設定ダイアログの「カスタマイズ › キーバインド」からも編集できます。
-# 書き換えた内容は、再起動するか、設定ダイアログを開いて OK を押すと反映されます。
+# --- Customizing key bindings (#41) ----------------------------------------------------------
+# Overrides the default shortcut keys. The format is "chord" = "command name".
+# A chord that is not listed stays at the default. You can also edit it from
+# "Customize > Key bindings" in the Settings dialog.
+# What you rewrote takes effect after a restart, or when you open the Settings dialog and press
+# OK.
 #
-# chord の書式:
-#   - 修飾子は "Ctrl+" / "Alt+" / "Shift+"（大小無視・順不同）。
-#   - キー名: 英字 A-Z / 数字 0-9 / F1-F24 /
+# Format of a chord:
+#   - The modifiers are "Ctrl+" / "Alt+" / "Shift+" (case is ignored and the order is free).
+#   - Key names: letters A-Z / digits 0-9 / F1-F24 /
 #             Space, Delete(Del), Insert(Ins), Home, End, PageUp, PageDown /
-#             Enter, Tab, Esc, Backspace（予約キーなので 1 打目には使えません。二段ストロークの
-#             2 打目に Enter / Tab / Backspace を書けます） /
+#             Enter, Tab, Esc, Backspace (these are reserved keys, so they cannot be used as the
+#             first stroke. In the second stroke of a two-stroke binding you can write
+#             Enter / Tab / Backspace) /
 #             Left, Right, Up, Down /
-#             記号 \ : ^ /（Backslash, Colon, Caret, Slash とも書けます）。
-#   - 記号キー（\ : ^）は日本語(JIS)配列の刻印が前提です。英語(ANSI)配列では
-#     同じ物理キーの刻印が異なる場合があります。
+#             the symbols \ : ^ / (you can also write Backslash, Colon, Caret, Slash).
+#   - The symbol keys (\ : ^) assume the legends of a Japanese (JIS) layout. On an English (ANSI)
+#     layout, the legend of the same physical key may differ.
 #
-# 挙動:
-#   - 1 つの chord を書くと、その chord は全フォーカス文脈で「再定義」されます
-#     （既定のその chord の割当を解除し、コマンド名の固有スコープで割り当て直す）。
-#   - 同じコマンドを複数のキーに割り当てられます（下の delete の例）。
-#   - 値を空文字列 "" にするとその chord を無効化します。
-#   - 不正なコマンド名・パースできない chord・予約キーへの割当は起動時に警告ログを
-#     出してスキップし、既定にフォールバックします（起動は妨げません）。
+# Behavior:
+#   - When you write a chord, that chord is "redefined" in every focus context (the default
+#     binding of that chord is cleared, and it is bound again in the command's own scope).
+#   - You can assign the same command to several keys (see the delete example below).
+#   - Setting the value to the empty string "" disables that chord.
+#   - A binding to an invalid command name, a chord that cannot be parsed, or a reserved key is
+#     skipped with a warning log at startup, and falls back to the default (startup is not
+#     blocked).
 #
-# 予約キー（割り当てても効きません）:
-#   - Ctrl を付けない /（即時フィルター）・:（コマンドパレット）・S（検索モード）
-#     （Shift / Alt 付きも含む）
-#   - Shift+英字・Ctrl+Shift+英字（インクリメンタルサーチ。[incremental_search] で修飾を
-#     変えると、予約されるのも変えた先の修飾+英字になります）
-#   - Ctrl+Alt+英字（AltGr）
-#   - Enter / Esc / Tab / Backspace（修飾キーを付けても同じ）
-#   - Alt+F4（ウィンドウを閉じる）・Alt+Space（システムメニュー）は OS が使うため割当不可
+# Reserved keys (assigning them has no effect):
+#   - / (instant filter), : (command palette) and S (search mode) without Ctrl
+#     (including with Shift / Alt)
+#   - Shift+letter and Ctrl+Shift+letter (incremental search. If you change the modifier with
+#     [incremental_search], what is reserved also becomes the changed modifier + letter)
+#   - Ctrl+Alt+letter (AltGr)
+#   - Enter / Esc / Tab / Backspace (the same with a modifier key)
+#   - Alt+F4 (close the window) and Alt+Space (system menu) cannot be assigned because the OS
+#     uses them
 #
-# 既定で空いているキー（利用者向けの説明は docs/user/keyboard.md）:
-#   - 英字        F / H / J / W / Y / Z
-#   - Ctrl+英字   Ctrl+E / G / H / I / J / N / P / Q / R / S の 10 個
-#   - 数字        0 / 4 / 5 / 6 / 7 / 8 / 9（Shift 併用も）
-#   - ファンクション F4 / F7 / F8 / F9 / F10 / F11 / F12（Shift 併用も。ただし Shift+F4 は
-#                 open-terminal の既定。F6 は反対側のペインへのフォーカス移動 focus-other-pane
-#                 の既定、#1404）
-#   - 編集キー    Insert / End（Shift 併用も）
-#   - 矢印        Left / Right / Up / Down（単押しと Shift 併用。Ctrl+Left / Ctrl+Right /
-#                 Ctrl+Down と Alt+Left / Alt+Right / Alt+Down は既定で使用中）
-#   - ページ      PageUp / PageDown（Shift 併用。Ctrl 併用は既定でタブ切替）
-#   - 記号        = / Shift+=（JIS 配列では ; のキー）。\ : ^ / に空きはありません。
-#                 \ : ^ / は JIS 配列の刻印、= は US 配列の刻印で名付けています
+# Keys that are free by default (the explanation for users is in docs/user/keyboard.md):
+#   - Letters     F / H / J / W / Y / Z
+#   - Ctrl+letter The 10 keys Ctrl+E / G / H / I / J / N / P / Q / R / S
+#   - Digits      0 / 4 / 5 / 6 / 7 / 8 / 9 (also with Shift)
+#   - Function    F4 / F7 / F8 / F9 / F10 / F11 / F12 (also with Shift. However, Shift+F4 is the
+#                 default of open-terminal. F6 is the default of focus-other-pane, which moves
+#                 focus to the opposite pane, #1404)
+#   - Editing     Insert / End (also with Shift)
+#   - Arrows      Left / Right / Up / Down (plain press and with Shift. Ctrl+Left / Ctrl+Right /
+#                 Ctrl+Down and Alt+Left / Alt+Right / Alt+Down are in use by default)
+#   - Page        PageUp / PageDown (with Shift. With Ctrl they switch tabs by default)
+#   - Symbols     = / Shift+= (the ; key on a JIS layout). There are no free keys among
+#                 \ : ^ /. \ : ^ / are named by the legends of a JIS layout, and = by the legend
+#                 of a US layout
 #
-# キーボード配列による既定の違い（#1529）:
-#   初回起動時に配列を判定し、ファイル先頭（どのセクションより前）へ
-#     keyboard_layout = "jis"      # または "us"
-#   を書き込みます。以後はこの値に従い、キーボードを差し替えても書き換えません。
-#   "us" ではピン留め（pin-folder）の既定が ^ ではなく = になり（JIS の ^ キーと同じ位置）、
-#   ^（US では ' のキー）は空きになります。JIS でも US でもない配列は "jis" になります。
-#   この行ごと消して起動し直せば判定し直します（keyboard_layout = "" は JIS 扱いのまま残ります）。[keybindings] の指定はこの既定より常に優先されます。
+# Differences of the defaults by keyboard layout (#1529):
+#   On first launch the layout is detected, and
+#     keyboard_layout = "jis"      # or "us"
+#   is written at the top of the file (before any section). From then on this value is followed,
+#   and it is not rewritten even if you replace the keyboard.
+#   With "us", the default of pinning (pin-folder) is = instead of ^ (the same position as the ^
+#   key of JIS), and ^ (the ' key on US) becomes free. A layout that is neither JIS nor US
+#   becomes "jis". If you delete that line and start again, the layout is detected again
+#   (keyboard_layout = "" stays and is treated as JIS). What you specify in [keybindings] always
+#   takes priority over these defaults.
 #
-# 注意: 矢印 / PageUp / PageDown / F10 は「完全一致でだけ」効きます（#1575）。書いた chord
-# そのものを押したときだけコマンドになり、それ以外の段はコンポーネント既定のまま残ります。
-#   - "Up" を割り当てても Shift+↑ の範囲選択は残ります（下の Shift 段の巻き添えが起きません）
-#   - "Left" を一覧専用コマンドへ割り当てても、ツリーの ←（折りたたみ）は残ります
-#   - 割り当てた段の既定は失われます。"Left" ならグリッドの水平移動とグループ見出しの
-#     折りたたみ、"F10" ならメニューバーの起動（Alt でも開けます）、"Shift+F10" なら
-#     コンテキストメニュー
-#   - 詳細表示では ← / → は元々何も起きないので、← = 親フォルダーへ のような割当が置けます
-#   - Alt 段も同じ扱いです。既定の Alt+Left / Alt+Right（履歴移動）はそのまま効きますが、
-#     Shift+Alt+Left のような「割り当てていない段」は動きません（他のキーの Alt 段は従来どおり）
+# Note: the arrows / PageUp / PageDown / F10 take effect "only on an exact match" (#1575). Only
+# when you press the very chord you wrote does it become the command, and the other tiers stay
+# at the component default.
+#   - Even if you assign "Up", the range selection with Shift+↑ remains (it is not collaterally
+#     hit by the Shift tier below)
+#   - Even if you assign "Left" to a list-only command, ← (collapse) in the tree remains
+#   - The default of the tier you assigned is lost. For "Left", the horizontal movement of grid
+#     view and the collapsing of group headings; for "F10", opening the menu bar (you can still
+#     open it with Alt); for "Shift+F10", the context menu
+#   - In details view, ← / → do nothing to begin with, so you can place a binding such as
+#     ← = to the parent folder
+#   - The Alt tier is treated the same way. The default Alt+Left / Alt+Right (history
+#     navigation) keep working as they are, but a "tier you have not assigned", such as
+#     Shift+Alt+Left, does not work (the Alt tier of other keys is as before)
 #
-# Shift 段や Ctrl 段だけを割り当てても、同じキーの単押しはそのまま残ります
-# （"Shift+F7" だけを書いても F7 は従来どおり）。ただし Ctrl+Shift 段だけを書いたときは、
-# Ctrl だけを押した組み合わせが何も起きなくなります。
+# Even if you assign only the Shift tier or the Ctrl tier, the plain press of the same key stays
+# as it is (even if you write only "Shift+F7", F7 is as before). However, when you write only
+# the Ctrl+Shift tier, the combination of Ctrl alone does nothing.
 #
-# 注意: 空いているからといって埋めない、というのが既定側の方針です（#1379）。使用頻度の高い
-# コマンドだけをキーに置き、残りはメニュー / コマンドパレット（:）から実行します。
-# Shift+英字 はインクリメンタルサーチ用に予約されています（#2585）。
+# Note: the policy on the defaults side is not to fill a key just because it is free (#1379).
+# Only frequently used commands are put on keys, and the rest are run from the menu / command
+# palette (:). Shift+letter is reserved for incremental search (#2585).
 #
-# 注意: F11 は #1531 まで「プレビュー切替」の予約キーでしたが、プレビューを F3 へ一本化した際に
-# 予約から外れ、既定では未割当になりました。従来どおり F11 で開きたい場合は
-# "F11" = "preview" と書けば戻せます。
+# Note: F11 was the reserved key for "toggle preview" until #1531, but when the preview was
+# unified onto F3 it was released from the reservation and is unassigned by default. If you want
+# to open it with F11 as before, write "F11" = "preview" and it comes back.
 #
-# 注意: Alt+英字 はメニューバーのニーモニックと競合します（割り当てると、そのメニューは
-# Alt から開けなくなります）。Alt 併用は Alt+←/→ のような非英字キーを推奨します。
+# Note: Alt+letter conflicts with the mnemonics of the menu bar (if you assign it, that menu can
+# no longer be opened from Alt). For combinations with Alt, non-letter keys such as Alt+←/→ are
+# recommended.
 #
 # [keybindings]
-# "K"           = "new-folder"        # 例: 既定どおり（明示しても可）
-# "F2"          = "rename-inline"     # 既定（F2 はその場編集。R はダイアログの rename）
-# "Alt+Left"    = "go-back"           # 既定（履歴を戻る。Alt+Right が進む）
-# "Delete"      = "delete"            # 既定（D と Delete の 2 キー）
-# "Shift+Delete" = "delete-permanent" # 既定（Ctrl+D と Shift+Delete の 2 キー・完全削除）
-# "Backspace"   = ""                  # （※ Backspace は予約のため実際には無効）
-# "F"           = "copy-path"         # 既定キーの無いコマンドにキーを割り当てる例。
-# "Ctrl+N"      = "copy-name"         #   パス/名前のコピーは V をビューアーへ譲ったため
-#                                     #   （#855）、既定ではキーを持ちません。
-# "Ctrl+P"      = "split"             # ファイルの分割・結合（#868）も既定キーを持ちません
-# "Ctrl+J"      = "join"              #   （常設の入口はツールメニューとコマンドパレット）。
-# "H"           = "toggle-hidden"     # メニュー / パレットにしか入口の無いコマンドも
-# "Ctrl+R"      = "batch-rename"      #   すべて割り当てられます（#1530）。
-# "Ctrl+E"      = "open-terminal"     # 既定は Shift+F4（#1494）。別のキーも足せます。
-# "Shift+F7"    = "focus-left-pane"   # 左 / 右ペインへの絶対指定（#1404）は既定キーを
-# "Shift+F8"    = "focus-right-pane"  #   持ちません（相対の F6 = focus-other-pane が既定）。
-# "Ctrl+G"      = "attributes"        # 既定キーを持つコマンドも別のキーへ追加できます。
-# "Ctrl+I"      = "information"       #   attributes = A の属性変更、information = I の
-#                                     #   プロパティ（シェルのプロパティシート）です（#1528）。
+# "K"           = "new-folder"        # Example: same as the default (you may write it explicitly)
+# "F2"          = "rename-inline"     # Default (F2 is edit in place. R is rename in a dialog)
+# "Alt+Left"    = "go-back"           # Default (go back in history. Alt+Right goes forward)
+# "Delete"      = "delete"            # Default (the 2 keys D and Delete)
+# "Shift+Delete" = "delete-permanent" # Default (2 keys: Ctrl+D and Shift+Delete, permanent deletion)
+# "Backspace"   = ""                  # (* Backspace is reserved, so this is actually ineffective)
+# "F"           = "copy-path"         # Example of assigning a key to a command with no default key.
+# "Ctrl+N"      = "copy-name"         #   Copying the path / name has no key by default, because
+#                                     #   V was given up to the viewer (#855).
+# "Ctrl+P"      = "split"             # Splitting and joining files (#868) have no default key either
+# "Ctrl+J"      = "join"              #   (the standing entries are the Tools menu and the palette).
+# "H"           = "toggle-hidden"     # Commands whose only entry point is the menu / palette
+# "Ctrl+R"      = "batch-rename"      #   can all be assigned too (#1530).
+# "Ctrl+E"      = "open-terminal"     # The default is Shift+F4 (#1494). You can add another key too.
+# "Shift+F7"    = "focus-left-pane"   # Absolute specifications for the left / right pane (#1404)
+# "Shift+F8"    = "focus-right-pane"  #   have no default key (the relative F6 = focus-other-pane is).
+# "Ctrl+G"      = "attributes"        # A command with a default key can be added to another key too.
+# "Ctrl+I"      = "information"       #   attributes is A, changing attributes; information is I,
+#                                     #   Properties (the shell's property sheet) (#1528).
 #
-# --- 文脈別の割り当て（#1351） ---
+# --- Per-context bindings (#1351) ---
 #
-# 上のように [keybindings] へ平らに書いた chord は、一覧とツリーの両方で再定義されます。
-# 「一覧でだけ」「ツリーでだけ」変えたいときは、サブテーブル [keybindings.list] /
-# [keybindings.tree] に書きます（list / tree 以外の名前の節は無視されます）。
-#   - 節に書いた chord は、その文脈だけを置き換えます。反対側の文脈の割当は変わりません
-#     （両方の文脈で動く既定の割当は、反対側へ付け替えて残ります）
-#   - 平らな指定の後に list → tree の順で重ねます。同じ chord を両方に書けば節が勝ちます
-#   - 値を "" にすると、その文脈だけ無効化します
-#   - 反対側の文脈でしか使えないコマンド（一覧専用のコマンドを [keybindings.tree] へ、など）は
-#     無視されます
-#   - 節に書いた chord は、書いた文脈のビューでだけキーを横取りします。平らな指定と既定の
-#     割当は従来どおり両方のビューで横取りします（ツリーでは、一覧専用の割当を持つキーは
-#     何も起きずに消費されます）
+# A chord written flat in [keybindings] as above is redefined in both the list and the tree.
+# When you want to change it "only in the list" or "only in the tree", write it in the
+# subtables [keybindings.list] / [keybindings.tree] (a section with a name other than list /
+# tree is ignored).
+#   - A chord written in a section replaces only that context. The bindings of the opposite
+#     context do not change (a default binding that works in both contexts is re-pointed to the
+#     opposite side and stays)
+#   - They are layered in the order list → tree after the flat specification. If you write the
+#     same chord in both, the section wins
+#   - Setting the value to "" disables it for that context only
+#   - A command that can be used only in the opposite context (a list-only command in
+#     [keybindings.tree], for example) is ignored
+#   - A chord written in a section intercepts the key only in the view of the context it was
+#     written for. The flat specification and the default bindings intercept in both views as
+#     before (in the tree, a key that has a list-only binding is consumed and nothing happens)
 #
 # [keybindings.list]
-# "J"           = "copy-path"         # 一覧でだけ J を割り当てる（ツリーの J は変わらない）
+# "J"           = "copy-path"         # Assign J in the list only (J in the tree does not change)
 # "Ctrl+S"      = "copy-name"
 #
 # [keybindings.tree]
-# "H"           = "toggle-hidden"     # ツリーでだけ H を割り当てる
+# "H"           = "toggle-hidden"     # Assign H in the tree only
 #
-# --- 二段ストローク（#1351） ---
+# --- Two-stroke bindings (#1351) ---
 #
-# chord を空白で区切って 2 つ書くと、「1 打目を押してから 2 打目を押す」割当になります
-# （2 打まで。平らな [keybindings] にも上のサブテーブルにも書けます）。
-#   - 1 打目に書けないキーは、予約キーです（上の「注意」を参照）
-#   - 2 打目は Esc 以外なら何でも書けます（Enter / Tab / 数字 / 矢印 / Ctrl+英字 / Alt+英字も）
-#   - 1 打目を押すと、ステータスバーの左端に「X — 次のキーを待っています（Esc で取消）」と
-#     出ます。Esc で取り消せます。時間切れはありません
-#   - 割り当てていない 2 打目を押すと「X J には何も割り当てられていません」と知らせて終わります
-#     （2 打目を単打としては実行しません）
-#   - アドレスバーなど一覧・ツリー以外へキーを打つ、一覧・ツリーにフォーカスを移す、
-#     ウィンドウを非アクティブにする、のいずれでも待ちは解除されます
-#   - **同じ 1 打目の単打の割当は使えなくなります**（1 打目が優先されます）。たとえば既定の
-#     X（実行）は、"X K" を書くと単独では動かなくなります
-#   - 1 打目は完全一致です（Shift+X は "X K" を始めません）。2 打目は単打と同じ修飾フォール
-#     バックがあります（Alt は外しません）
+# If you write two chords separated by a space, it becomes a binding of "press the first stroke,
+# then press the second stroke" (up to two strokes. It can be written in the flat [keybindings]
+# and in the subtables above).
+#   - A key that cannot be written as the first stroke is a reserved key (see "Note" above)
+#   - The second stroke can be anything except Esc (Enter / Tab / digits / arrows / Ctrl+letter /
+#     Alt+letter are also fine)
+#   - When you press the first stroke, "X — waiting for the next key (Esc to cancel)" appears at
+#     the left end of the status bar. You can cancel with Esc. There is no timeout
+#   - If you press a second stroke that is not assigned, it tells you "X J is not assigned to
+#     anything" and ends (the second stroke is not run as a plain press)
+#   - The wait is released by any of: typing a key into something other than the list / tree,
+#     such as the address bar; moving focus to the list / tree; or deactivating the window
+#   - **A plain-press binding of the same first stroke can no longer be used** (the first
+#     stroke takes priority). For example, if you write "X K", the default X (run) no longer
+#     works on its own
+#   - The first stroke is an exact match (Shift+X does not start "X K"). The second stroke has
+#     the same modifier fallback as a plain press (Alt is not dropped)
 #
-# "J I"         = "information"       # J を押してから I でプロパティ
-# "J N"         = "new-folder"        # J を押してから N で新規フォルダー
+# "J I"         = "information"       # Press J, then I for Properties
+# "J N"         = "new-folder"        # Press J, then N for a new folder
 #
-# 注意: 旧バージョンは [keybindings.list] などのサブテーブルを読めません。サブテーブルを書いた
-# config.toml を旧バージョンで開くと、設定全体の読み込みに失敗して既定で起動します
-# （元のファイルは config.toml.invalid へ退避されます）。
+# Note: an old version cannot read subtables such as [keybindings.list]. If you open a
+# config.toml with a subtable written in it with an old version, loading the whole settings
+# fails and it starts with the defaults (the original file is set aside as config.toml.invalid).
 #
-# コマンド名はコマンドパレット（:）が候補に併記する名前と同じものです（#1355）。
-# 区切りの - と _ 、大文字小文字は区別しません（"new-folder" と "new_folder" は同じ）。
-# エイリアス（cp, info, prop …）もそのまま書けます（#1528）。
-# #1355 より前の綴り（nav_back, tab_new, view_tree, tree_info …）も
-# そのまま動きますが、新しく書くときは現在の名前を使ってください。
+# The command names are the same as the names the command palette (:) lists alongside its
+# candidates (#1355). The separators - and _ and upper / lower case are not distinguished
+# ("new-folder" and "new_folder" are the same). Aliases (cp, info, prop ...) can also be written
+# as they are (#1528). The spellings from before #1355 (nav_back, tab_new, view_tree,
+# tree_info ...) still work as they are, but use the current names when you write something new.
 #
-# 値に書ける名前は**全コマンドの名前**です（#1530。既定キーの有無は関係ありません）。
-# 一覧はコマンドパレット（:）を開いて表示される候補に常に併記されています。
+# The names you can write as the value are the **names of all commands** (#1530; whether there
+# is a default key does not matter). The list is always shown alongside the candidates that
+# appear when you open the command palette (:).
 #
-# そのほか、[[user_commands]] に alias を付けた登録も名前で割り当てられます（#1344）:
+# In addition, a registration in [[user_commands]] that has an alias can also be assigned by
+# name (#1344):
 #
-# "Ctrl+Q"      = "win-merge"         # alias = "win-merge" の登録を直接起動
+# "Ctrl+Q"      = "win-merge"         # directly launches the registration with alias = "win-merge"
 #
-# 登録を設定ダイアログで並べ替えても、同じキーは同じ登録を起動し続けます（割当が覚えて
-# いるのは並び順ではなくエイリアスです）。エイリアスを書き換えたり登録を消したりすると、
-# そのキーは「割り当て先のユーザーコマンドが見つかりません」と知らせます。
+# Even if you reorder the registrations in the Settings dialog, the same key keeps launching the
+# same registration (what the binding remembers is the alias, not the order). If you rewrite the
+# alias or delete the registration, that key tells you "The user command it is assigned to was
+# not found".
 #
-# 既定の割当は docs/user/keyboard.md を参照してください。
-# 全コマンドの名前とエイリアスはコマンドパレット（:）で確認できます。
+# For the default bindings, see docs/user/keyboard.md.
+# You can check the names and aliases of all commands in the command palette (:).
 
-# --- マウスジェスチャ（#1436） ---
+# --- Mouse gestures (#1436) ---
 #
-# 一覧・ツリーの余白（既定。on_items = "gesture" なら行の上も）で右ボタンを押したまま
-# 上下左右へ動かし、離した時点の方向列（U/D/L/R）に割り当てたコマンドを実行します。
-# 判定距離は 96DPI で 24px（DPI に比例）。1 画も成立せずに離すと従来どおりの右クリック
-# （コンテキストメニュー）、1 画以上あって割当が無ければ何もしません（メニューも出ません）。
+# In the blank space of the list / tree (by default; also on a row if on_items = "gesture"),
+# hold the right button and move up, down, left or right, and the command assigned to the
+# direction sequence (U/D/L/R) at the moment you release is run. The detection distance is
+# 24px at 96DPI (proportional to the DPI). If you release without completing even one move, it
+# is the usual right-click (context menu) as before; if there was one or more moves and no
+# binding, nothing happens (the menu does not appear either).
 #
 # [mouse_gestures]
-# enabled = true       # 既定は有効。無効にすると右ボタンは常にドラッグ／右クリックのまま。
-# on_items = "drag"    # 既定。行の上の右ボタンは従来どおり右ドラッグ（D&D）を優先します。
-#                      # "gesture" にすると行の上でもジェスチャになり、行の上からの
-#                      # 右ドラッグ D&D はできなくなります。
+# enabled = true       # Enabled by default. If disabled, the right button is always for drag / right-click.
+# on_items = "drag"    # Default. The right button on a row gives priority to right-drag (D&D) as before.
+#                      # With "gesture", a gesture also starts on a row, and right-drag D&D
+#                      # starting from a row is no longer possible.
 #
 # [mouse_gestures.bindings]
-# "L" = "go-back"      # 既定（左へ 1 画 = 戻る）
-# "R" = "go-forward"   # 既定（右へ 1 画 = 進む）
-# "U" = "go-up"        # 既定（上へ 1 画 = 上のフォルダーへ）
-# "LR" = "refresh"     # 2 画以上の方向列も割り当てられます（同じ向きの連続 "LL" は不可）。
+# "L" = "go-back"      # Default (1 move left = back)
+# "R" = "go-forward"   # Default (1 move right = forward)
+# "U" = "go-up"        # Default (1 move up = to the parent folder)
+# "LR" = "refresh"     # A sequence of 2 or more moves can also be assigned (a repeat like "LL" is not allowed).
 #
-# 値を空文字列にするとその方向列の既定の割当を外せます（例: "U" = ""）。
+# Setting the value to the empty string removes the default binding of that direction sequence
+# (example: "U" = "").
 #
-# コマンド名は [keybindings] と同じ解決です（内蔵コマンド名・エイリアス・旧名。無ければ
-# [[user_commands]] のエイリアス）。不正な方向列表記や不明なコマンド名はそのエントリだけ
-# 無視して起動時にログ警告します。
+# Command names are resolved the same way as in [keybindings] (built-in command names, aliases
+# and old names; if none matches, the alias of [[user_commands]]). An invalid direction sequence
+# notation or an unknown command name is ignored for that entry only, and a warning is logged
+# at startup.
 
-# --- コマンドバーの構成（#2604） ---
+# --- Command bar layout (#2604) ---
 #
-# ヘッダー帯のコマンドバーに並べるコマンドを決めます。primary は帯へ直接並べるボタン、
-# overflow は右端の「…」メニューへ収めるコマンドです。下の例が既定構成そのものです。
-# 各要素はコマンド名（コマンドパレットと [keybindings] と同じ名前・エイリアス。- / _ と大小は無視）、
-# [[user_commands]] のエイリアス、または "separator"（区切り線）。
-# 片方の列を書かなければその列は既定、[] は空（主ボタンが 0 個でも「…」は帯の先頭に出ます）。
-# 不明な名前・コマンドパレットに載らないコマンド・重複（primary が先勝ち）は、そのエントリだけ
-# 無視して起動時にログ警告します。設定ダイアログの OK で即時反映されます。
+# Decides the commands placed on the command bar of the header band. primary are the buttons
+# placed directly on the band, and overflow are the commands tucked into the "…" menu at the
+# right end. The example below is the default layout itself.
+# Each element is a command name (the same names and aliases as the command palette and
+# [keybindings]; - / _ and case are ignored), an alias of [[user_commands]], or "separator"
+# (a separator line).
+# If you do not write one of the two lists, that list is the default, and [] is empty (even with
+# 0 primary buttons, "…" appears at the start of the band). An unknown name, a command that is
+# not in the command palette, or a duplicate (primary wins) is ignored for that entry only, and
+# a warning is logged at startup. It takes effect immediately with OK in the Settings dialog.
 #
 # [command_bar]
 # primary = ["go-back", "go-forward", "go-up", "separator", "copy", "move", "rename", "delete"]

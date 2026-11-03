@@ -1,10 +1,11 @@
-//! 読み取りが開いている間は書き込み・改名を BUSY で拒む端末（WPD）を `MockFileSystem` の上に再現する。
-//! #2796 / #2800。
+//! Reproduces, on top of `MockFileSystem`, a device (WPD) that rejects writes and renames with
+//! BUSY while a read is open. #2796 / #2800.
 //!
-//! WPD は同じ端末でダウンロードのストリームが開いていると `begin_upload`・上書きの退避改名を
-//! `ERROR_BUSY` で拒む。`BusyDeviceFs` は「出所の reader が生きている間は `open_write` / `rename` を
-//! 拒む」端末を再現する（生存数は reader の `Drop` で減る）。`busy_while_writing` を立てると、
-//! writer が生きている間の `open_read` も拒む。
+//! While a download stream is open on the same device, WPD rejects `begin_upload` and the
+//! set-aside rename of an overwrite with `ERROR_BUSY`. `BusyDeviceFs` reproduces a device that
+//! "rejects `open_write` / `rename` while the source's reader is alive" (the alive count drops
+//! on the reader's `Drop`). With `busy_while_writing` set, it also rejects `open_read` while a
+//! writer is alive.
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
@@ -18,7 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// 生存数を数える reader。最初の `read` でキャンセルを立てる設定もできる。
+/// A reader that counts how many are alive. It can also be set to raise the cancel flag on the
+/// first `read`.
 pub struct CountedReader {
     pub inner: Cursor<Vec<u8>>,
     pub alive: Arc<AtomicUsize>,
@@ -40,7 +42,7 @@ impl Drop for CountedReader {
     }
 }
 
-/// 生存数を数える writer。
+/// A writer that counts how many are alive.
 pub struct CountedWriter {
     pub inner: Box<dyn std::io::Write + Send>,
     pub alive: Arc<AtomicUsize>,
@@ -61,27 +63,32 @@ impl Drop for CountedWriter {
     }
 }
 
-/// `MockFileSystem` に委譲し、端末の「読み取りが開いている間は書けない」制約を足す FS。
+/// An FS that delegates to `MockFileSystem` and adds the device's "cannot write while a read is
+/// open" constraint.
 pub struct BusyDeviceFs {
     pub inner: MockFileSystem,
     pub needs_closed: bool,
-    /// 端末が数える reader の生存数。別インスタンスどうしでも同じ値を渡して共有できる。
+    /// The alive count of readers that the device keeps. Separate instances can share it by being
+    /// given the same value.
     pub alive: Arc<AtomicUsize>,
-    /// 真なら、reader が生きている間の `open_write` / `rename` を BUSY 相当で拒む。
+    /// If true, rejects `open_write` / `rename` with a BUSY equivalent while a reader is alive.
     pub busy_while_reading: bool,
-    /// `open_write` の時点の reader 生存数。
+    /// The alive count of readers at the time of `open_write`.
     pub alive_at_open_write: Arc<Mutex<Vec<usize>>>,
     pub cancel_on_read: Option<Arc<AtomicBool>>,
-    /// `open_write` に渡されたサイズヒント。
+    /// The size hints passed to `open_write`.
     pub size_hints: Arc<Mutex<Vec<Option<u64>>>>,
-    /// 真なら `get_item` の大きさを 0 と答える（`WPD_OBJECT_SIZE` を返さない端末）。
+    /// If true, `get_item` answers a size of 0 (a device that does not return
+    /// `WPD_OBJECT_SIZE`).
     pub lists_zero_size: bool,
-    /// 生きている writer の数（`open_write` が返した writer の `Drop` で減る）。
+    /// The number of writers alive (it drops on the `Drop` of a writer returned by `open_write`).
     pub writers_alive: Arc<AtomicUsize>,
-    /// 真なら、writer が生きている間の `open_read` を BUSY 相当で拒む（アップロードを開いたままの
-    /// ダウンロード開始。結合が出力を開いたままパートを読む形、#2800）。既定は偽。
+    /// If true, rejects `open_read` with a BUSY equivalent while a writer is alive (starting a
+    /// download while an upload is still open: the shape where a merge reads the parts with its
+    /// output left open, #2800). Defaults to false.
     pub busy_while_writing: bool,
-    /// 真なら `canonicalize_path` の 1 回目だけ別の場所へ解決する（片側だけ別の値になる FS。#2805）。
+    /// If true, only the first `canonicalize_path` call resolves to another location (an FS where
+    /// only one side gets a different value. #2805).
     pub first_canonicalize_elsewhere: bool,
     pub canonicalize_calls: AtomicUsize,
 }

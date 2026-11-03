@@ -1,40 +1,45 @@
 <#
 .SYNOPSIS
-    起動中の NextFiler が支援技術へ公開しているアクセシビリティ情報を書き出す (#802)。
+    Writes out the accessibility information that the running NextFiler exposes to assistive
+    technology (#802).
 
 .DESCRIPTION
-    メインウィンドウの各子コントロールについて MSAA (`IAccessible`) を直接問い合わせ、名前・
-    ロール・状態・子要素を出す。ナレーターの読み上げ音声を聞かずに、公開内容を実出力で
-    確認・回帰チェックするための道具。
+    Queries MSAA (`IAccessible`) directly for each child control of the main window and outputs
+    the name, role, state and children. A tool for checking the exposed content on real output and
+    for regression checks, without listening to the speech of Narrator.
 
-    NextFiler のファイル一覧・フォルダーツリー・各バー (コマンドバー / タブバー / パンくず /
-    ドライブバー) は自前描画の独自ウィンドウクラスで、行や項目は子ウィンドウを持たない。
-    これらは `IAccessible` の child id として公開している (#802 / #1222) ので、`-Detail` を
-    付けたときに並ぶ子がそのまま「支援技術から見えているもの」になる。
+    The file list, the folder tree and the bars of NextFiler (command bar / tab bar / breadcrumb /
+    drive bar) are custom window classes that draw themselves, and their rows and items have no
+    child windows. They are exposed as child ids of `IAccessible` (#802 / #1222), so the children
+    lined up when `-Detail` is given are, as they are, "what is visible to assistive technology".
 
-    **ここで UI Automation クライアントを使わない理由**: .NET の `UIAutomationClient`
-    （`AutomationElement`）はこの環境で MSAA ブリッジを適用せず、**本物の `msctls_statusbar32` や
-    `ComboBox` ですら `Pane`・子なし**に潰れる。バー類（コマンドバー / タブバー / パンくず /
-    ドライブバー）は MSAA だけを持つので、UIA クライアントの出力では良し悪しを判定できない。
+    **Why a UI Automation client is not used here**: the .NET `UIAutomationClient`
+    (`AutomationElement`) does not apply the MSAA bridge in this environment, and **even a real
+    `msctls_statusbar32` or `ComboBox` collapses into a `Pane` with no children**. The bars
+    (command bar / tab bar / breadcrumb / drive bar) have only MSAA, so the output of a UIA client
+    cannot tell whether they are good or bad.
 
-    **一覧・ツリーは UIA ネイティブプロバイダーも持つ**（#1223）。そちらの公開内容はこのツールでは
-    見えないので `tools/dump_uia_tree.ps1` を使う。2 つの経路は併存していて公開内容も別物なので、
-    片方だけ見ても回帰は捕まらない。
+    **The list and the tree also have a UIA native provider** (#1223). Its exposed content cannot
+    be seen with this tool, so use `tools/dump_uia_tree.ps1`. The 2 routes coexist and what they
+    expose is different, so looking at only one of them does not catch a regression.
 
 .PARAMETER ProcessId
-    対象プロセス ID。省略時は実行中の nextfiler プロセスを探す（複数あればエラー）。
+    The target process ID. When omitted, it looks for a running nextfiler process (an error if
+    there are several).
 
 .PARAMETER Detail
-    各コントロールの子要素（一覧の行・ツリーのノード・バーの項目）も出す。
+    Also outputs the children of each control (the rows of the list, the nodes of the tree, the
+    items of a bar).
 
 .PARAMETER WatchEvents
-    指定秒数のあいだ、対象プロセスが送る WinEvent（フォーカス移動・選択変化・一覧の差し替え）を
-    監視して出す。ダンプの代わりに動作する。公開内容が正しくても通知が出ていなければ読み上げは
-    起きないため、フォーカス移動を伴う操作と組み合わせて確認する。
+    For the given number of seconds, watches and outputs the WinEvents that the target process
+    sends (focus moves, selection changes, replacement of the list). It works instead of the dump.
+    Even if the exposed content is correct, nothing is read aloud unless notifications are fired,
+    so check it in combination with an operation that moves the focus.
 
 .PARAMETER MaxChildren
-    `-Detail` で 1 コントロールあたり出す子の数。既定 10。打ち切った場合はその旨を出す
-    （黙って切ると「全部見えている」と誤読するため）。
+    The number of children to output per control with `-Detail`. The default is 10. When it cuts
+    off, it says so (because cutting silently would be misread as "everything is visible").
 
 .EXAMPLE
     pwsh -NoProfile -File tools/dump_accessibility_tree.ps1
@@ -60,9 +65,9 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-// IAccessible は IDispatch 派生（デュアルインターフェース）。InterfaceIsDual を指定すると
-// CLR が IUnknown 3 + IDispatch 4 のスロットを自動で確保するので、ここには IAccessible 自身の
-// メソッドだけを **IDL と同じ順で** 並べればよい。順序を崩すと別のスロットを呼ぶ。
+// IAccessible derives from IDispatch (a dual interface). When InterfaceIsDual is specified, the
+// CLR allocates the slots of IUnknown 3 + IDispatch 4 automatically, so only the methods of IAccessible itself
+// need to be lined up here **in the same order as the IDL**. If the order is broken, a different slot is called.
 [ComImport, Guid("618736e0-3c3d-11cf-810c-00aa00389b71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
 public interface IAccessibleLite
 {
@@ -169,10 +174,10 @@ public static class MsaaDump
     static string Fmt(object v) { return v == null ? "-" : Convert.ToString(v); }
     static string Safe(Func<string> f) { try { return f(); } catch { return ""; } }
 
-    // ---- WinEvent の監視 ----
+    // ---- Watching WinEvents ----
     //
-    // 支援技術は「今フォーカスが動いた」「選択が変わった」を WinEvent で知る。公開内容が正しくても
-    // 通知が出ていなければ読み上げは起きないので、静的なダンプとは別に観測できるようにする。
+    // Assistive technology learns that "the focus has just moved" or "the selection has changed" through WinEvents.
+    // Even if the exposed content is correct, nothing is read aloud unless notifications are fired, so make them observable separately from the static dump.
 
     [DllImport("user32.dll")]
     static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr dll, WinEventProc cb,
@@ -198,18 +203,18 @@ public static class MsaaDump
         { 0x800C, "NAMECHANGE" },
     };
 
-    /// 対象プロセスから飛ぶ WinEvent を `seconds` 秒ぶん集める。
+    /// Collects the WinEvents fired by the target process for `seconds` seconds.
     public static List<string> WatchEvents(uint pid, int seconds)
     {
         var log = new List<string>();
         var iid = IID_IAccessible;
-        // コールバックはネイティブ側から呼ばれるので、フックが外れるまで GC させない。
+        // The callback is called from the native side, so do not let the GC collect it until the hook is removed.
         WinEventProc cb = (hook, ev, hwnd, idObject, idChild, tid, time) =>
         {
             if (idObject != unchecked((int)OBJID_CLIENT)) return;
             string name = EventNames.ContainsKey(ev) ? EventNames[ev] : string.Format("0x{0:X}", ev);
             string label = "";
-            // NAMECHANGE はコンテナ自身（child 0）にも出るので、そのときは新しい名前を読む（#2618）。
+            // NAMECHANGE is also fired for the container itself (child 0), so in that case read the new name (#2618).
             if (idChild > 0 || ev == 0x800C)
             {
                 IAccessibleLite acc;
@@ -225,10 +230,10 @@ public static class MsaaDump
         };
 
         IntPtr h = SetWinEventHook(0x8000, 0x80FF, IntPtr.Zero, cb, pid, 0, 0x0000 /* OUTOFCONTEXT */);
-        if (h == IntPtr.Zero) { log.Add("SetWinEventHook に失敗しました。"); return log; }
+        if (h == IntPtr.Zero) { log.Add("SetWinEventHook failed."); return log; }
         try
         {
-            // WinEvent はメッセージとして届くので、この間ずっとポンプを回す。
+            // WinEvents arrive as messages, so keep the pump running all this time.
             SetTimer(IntPtr.Zero, IntPtr.Zero, (uint)(seconds * 1000), IntPtr.Zero);
             var until = DateTime.UtcNow.AddSeconds(seconds);
             MSG msg;
@@ -244,16 +249,16 @@ public static class MsaaDump
 }
 '@
 
-# MSAA のロール番号は読みにくいので、この監査で出てくるぶんだけ名前を添える。
+# MSAA role numbers are hard to read, so attach names only for those that appear in this audit.
 $roleNames = @{
     9  = 'WINDOW'; 10 = 'CLIENT'; 21 = 'DIALOG'; 23 = 'STATUSBAR'; 22 = 'TOOLBAR'
     33 = 'LIST'; 34 = 'LISTITEM'; 35 = 'OUTLINE'; 36 = 'OUTLINEITEM'
     37 = 'PAGETAB'; 60 = 'PAGETABLIST'; 56 = 'BUTTONDROPDOWN'
     42 = 'TEXT'; 43 = 'PUSHBUTTON'; 46 = 'COMBOBOX'
 }
-# 状態ビットのうち、支援技術の読み上げに直結するものだけを名前で出す。
-# ハッシュテーブルではなく配列で持つ: `[ordered]` の OrderedDictionary は整数キーを
-# **位置** として解釈するため、ビット値をキーにすると添字外れになる。
+# Of the state bits, output by name only those directly tied to what assistive technology reads
+# aloud. Held in an array rather than a hash table: the `[ordered]` OrderedDictionary interprets
+# an integer key as a **position**, so using the bit values as keys goes out of range.
 $stateBits = @(
     @(0x00000001, 'UNAVAILABLE'), @(0x00000002, 'SELECTED'), @(0x00000004, 'FOCUSED'),
     @(0x00000008, 'PRESSED'), @(0x00000010, 'CHECKED'),
@@ -283,28 +288,28 @@ function Resolve-TargetProcess([int]$Requested) {
     $candidates = @(Get-Process -Name 'nextfiler' -ErrorAction SilentlyContinue |
         Where-Object { $_.MainWindowHandle -ne 0 })
     if ($candidates.Count -eq 0) {
-        throw 'メインウィンドウを持つ nextfiler プロセスが見つかりません。先にアプリを起動してください。'
+        throw 'No nextfiler process with a main window was found. Start the app first.'
     }
     if ($candidates.Count -gt 1) {
         $ids = ($candidates | ForEach-Object { $_.Id }) -join ', '
-        throw "nextfiler プロセスが複数あります ($ids)。-ProcessId で対象を指定してください。"
+        throw "There are several nextfiler processes ($ids). Specify the target with -ProcessId."
     }
     return $candidates[0]
 }
 
 $target = Resolve-TargetProcess $ProcessId
-Write-Host "対象: PID $($target.Id)  hwnd 0x$('{0:X}' -f [int64]$target.MainWindowHandle)"
+Write-Host "Target: PID $($target.Id)  hwnd 0x$('{0:X}' -f [int64]$target.MainWindowHandle)"
 Write-Host ''
 
 if ($WatchEvents -gt 0) {
-    Write-Host "WinEvent を $WatchEvents 秒監視します..."
+    Write-Host "Watching WinEvents for $WatchEvents seconds..."
     $events = [MsaaDump]::WatchEvents([uint32]$target.Id, $WatchEvents)
     if ($events.Count -eq 0) {
-        Write-Host '（イベントはありませんでした）'
+        Write-Host '(There were no events)'
     } else {
         $events | ForEach-Object { Write-Host $_ }
         Write-Host ''
-        Write-Host "$($events.Count) 件"
+        Write-Host "$($events.Count) events"
     }
     return
 }
@@ -329,5 +334,5 @@ foreach ($node in [MsaaDump]::Dump($target.MainWindowHandle, $Detail.IsPresent, 
 
 if ($Detail) {
     Write-Host ''
-    Write-Host "※ 子要素は 1 コントロールあたり先頭 $MaxChildren 件までです（children= の値が実際の総数）。"
+    Write-Host "Note: only the first $MaxChildren children are shown per control (the value of children= is the actual total)."
 }

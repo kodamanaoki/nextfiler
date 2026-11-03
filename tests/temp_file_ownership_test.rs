@@ -1,56 +1,62 @@
-//! テストが被テストへ渡す一時ファイルは、**兄弟ごと回収できる形**でしか作らない（#1708）。
+//! A temporary file that a test hands to the code under test is created only in a form that
+//! **can be reclaimed together with its siblings** (#1708).
 //!
-//! # なぜ機械で押さえるか
+//! # Why a machine enforces this
 //!
-//! `ConfigRepository` は設定ファイルのパスへ文字列として suffix を足した兄弟を作る
-//! （`<path>.bak` / `<path>.bak.tmp` / `<path>.invalid`）。テストがそこへ渡していたのが
-//! `tempfile::NamedTempFile::new()` の作るファイルで、その `Drop` が消すのは**自分 1 個だけ**。
-//! 兄弟は誰の所有でもないまま `%TEMP%` 直下に残り、`cargo test` 1 回につき 6 個ずつ単調に
-//! 増えていた（気付いた時点で 4,613 個）。
+//! `ConfigRepository` creates siblings by appending a suffix to the settings file path as a string
+//! (`<path>.bak` / `<path>.bak.tmp` / `<path>.invalid`). What the tests handed it was the file made
+//! by `tempfile::NamedTempFile::new()`, whose `Drop` removes **only that one file**. The siblings
+//! stayed directly under `%TEMP%` owned by no one, and grew monotonically by 6 per `cargo test` run
+//! (4,613 of them by the time it was noticed).
 //!
-//! **この欠陥はテストを赤くしない。** 緑を何回回しても検出できないので、実行のたびに増える
-//! ことに人が気付くまで何か月でも進行する。だから「残骸が出ていないこと」ではなく
-//! **「残骸が出る書き方が無いこと」**を検査にする。
+//! **This defect does not turn a test red.** No number of green runs can detect it, so it goes on
+//! for months until someone notices that the count grows with every run. So the check is not "no
+//! leftovers appeared" but **"there is no way of writing code that leaves leftovers"**.
 //!
-//! # 縛りの形
+//! # The shape of the restriction
 //!
-//! **引数なしの `NamedTempFile::new()` を 1 件も許さない。** 置き場所を自分で決めるこの形は
-//! `%TEMP%` 直下へファイルを 1 個だけ置き、その周りは誰の持ち物でもない。代わりに
-//! `nextfiler::tests::temp_files` の [`TempFile`] / [`TempConfig`] を使う——一時
-//! **ディレクトリ**ごと所有するので、被テストが兄弟を書いても `Drop` が丸ごと片付ける。
+//! **Not a single `NamedTempFile::new()` without arguments is allowed.** This form, where the
+//! location is chosen by the library, puts exactly one file directly under `%TEMP%`, and what
+//! surrounds it belongs to no one. Use [`TempFile`] / [`TempConfig`] of
+//! `nextfiler::tests::temp_files` instead — they own the temporary **directory** as a whole, so
+//! even if the code under test writes siblings, `Drop` cleans up everything.
 //!
-//! 規則そのものは「渡す先が何を書くかは渡す側からは見えない」なので、いま兄弟を作らない
-//! 被テスト（migemo の辞書ローダーなど）も同じ形で書く。**除外を 1 件も持たない**のはこの
-//! ためで、「ここは兄弟を作らないから素の `NamedTempFile` でよい」を許すと、被テストが
-//! あとから兄弟を作り始めたときに検査が黙る。
+//! The rule itself is "what the receiver writes is not visible to the sender", so code under test
+//! that creates no siblings today (the migemo dictionary loader, for one) is also written in the
+//! same form. This is why the check has **not a single exclusion**: allowing "this one creates no
+//! siblings, so a plain `NamedTempFile` is fine" would silence the check when the code under test
+//! starts creating siblings later.
 //!
-//! # 対象にしないもの
+//! # What it does not cover
 //!
-//! - **`NamedTempFile::new_in(dir)`。** 置き場所を呼び出し側が決めるので `%TEMP%` 直下には
-//!   出ない。本番コードの原子的な書き込み（`settings_archive` / `tag_repository`）はこの形で、
-//!   一時ファイルは置き換え先と同じディレクトリに要る（別ボリュームだと `rename` が
-//!   コピーに化けて原子性が崩れる）。
-//! - **コメントと文字列リテラル。** 字句解析で潰す（`tests/common/mod.rs`）。潰さないと
-//!   **禁じた形を文章で説明できなくなる**——この検査自身の doc コメントも含めて。
+//! - **`NamedTempFile::new_in(dir)`.** The caller chooses the location, so it does not appear
+//!   directly under `%TEMP%`. The atomic writes of the production code (`settings_archive` /
+//!   `tag_repository`) use this form, and the temporary file must be in the same directory as the
+//!   file it replaces (on another volume `rename` turns into a copy and atomicity breaks).
+//! - **Comments and string literals.** They are masked out by lexical analysis
+//!   (`tests/common/mod.rs`). Without masking, **the forbidden form could not be explained in
+//!   prose** — including in this check's own doc comments.
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
 
-/// 禁じる呼び出しの目印（`NamedTempFile` の引数なしコンストラクタ）。
+/// The mark of the forbidden call (the argument-less constructor of `NamedTempFile`).
 ///
-/// **目印はソースに書かず実行時に組み立てる。** 書くとこの検査自身のファイルが違反として
-/// 挙がり、自分を守るための除外が要る（`tests/com_initialization_test.rs` と同じ理由）。
-/// 一度この形で自分を検出させて、組み立て方が効いていることは確かめてある。
+/// **The mark is assembled at run time instead of being written in the source.** Writing it would
+/// make this check's own file show up as a violation and require an exclusion to protect itself
+/// (same reason as `tests/com_initialization_test.rs`). It was confirmed once that the way of
+/// assembling works, by letting the check detect itself in this form.
 ///
-/// 開き括弧まで含めるので `new_in(` とは重ならない。
+/// It includes the opening parenthesis, so it does not overlap with `new_in(`.
 fn banned_call() -> String {
     format!("{}{}", "NamedTempFile::new", "(")
 }
 
-/// 集約先。ここが空振りしていないことは [`the_sanctioned_helper_is_alive`] が別に見る。
+/// The consolidation target. That it is not a no-op is checked separately by
+/// [`the_sanctioned_helper_is_alive`].
 const OWNER: &str = "src/tests/temp_files.rs";
 
-/// `src` を字句解析したうえで、禁じた形が現れる行番号を返す。
+/// Lexically analyzes `src` and returns the line numbers where the forbidden form appears.
 fn offending_lines(src: &str) -> Vec<usize> {
     let needle = banned_call();
     let masked = lex(src).masked;
@@ -60,13 +66,13 @@ fn offending_lines(src: &str) -> Vec<usize> {
         .collect()
 }
 
-/// リポジトリのどこにも引数なしの `NamedTempFile::new()` が無いこと。
+/// There is no argument-less `NamedTempFile::new()` anywhere in the repository.
 #[test]
 fn temp_files_are_never_created_loose_in_the_system_temp_dir() {
     let mut offenders = Vec::new();
     for path in rust_files() {
         let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         for line in offending_lines(&src) {
             offenders.push(format!("  {}:{line}", rel(&path)));
         }
@@ -74,61 +80,65 @@ fn temp_files_are_never_created_loose_in_the_system_temp_dir() {
 
     assert!(
         offenders.is_empty(),
-        "一時ファイルを `%TEMP%` 直下へ単独で置いている（#1708）:\n{}\n\
-         `nextfiler::tests::temp_files` の `TempFile::with_contents` / `TempConfig::new` を使う。\n\
-         一時ディレクトリごと所有しないと、被テストが作る兄弟（`.bak` など）が残り続ける。",
+        "a temporary file is placed alone directly under `%TEMP%` (#1708):\n{}\n\
+         Use `TempFile::with_contents` / `TempConfig::new` of `nextfiler::tests::temp_files`.\n\
+         Unless the temporary directory is owned as a whole, the siblings (`.bak` etc.) that the \
+         code under test creates stay behind.",
         offenders.join("\n")
     );
 }
 
-/// 集約先が生きていること。
+/// The consolidation target is alive.
 ///
-/// 上の検査は「禁じた形が無い」しか言わないので、`temp_files.rs` を消しても緑になる。
-/// **何も守らないまま緑**にならないよう、代わりの形が在ることを別に確かめる。
+/// The check above says only "the forbidden form is absent", so it stays green even if
+/// `temp_files.rs` is deleted. So that it does not **stay green while protecting nothing**, this
+/// separately confirms that the replacement form exists.
 ///
-/// 判定は**コメントを潰した本文**で行う。素の本文を検索すると、この節を説明している
-/// doc コメントが自分の名前を含むせいで、中身を空にしても緑のまま通る。
+/// The decision is made on the **body with comments masked out**. Searching the plain body would
+/// pass green even with the contents emptied, because the doc comment explaining this section
+/// contains its own names.
 #[test]
 fn the_sanctioned_helper_is_alive() {
     let owner = rust_files()
         .into_iter()
         .find(|path| rel(path) == OWNER)
-        .unwrap_or_else(|| panic!("{OWNER} が無い。集約先が移動したなら OWNER を更新すること"));
-    let src = std::fs::read_to_string(&owner).expect("集約先を読めない");
+        .unwrap_or_else(|| panic!("{OWNER} is missing; update OWNER if the target moved"));
+    let src = std::fs::read_to_string(&owner).expect("cannot read the consolidation target");
     let code = lex(&src).masked;
     for name in ["struct TempFile", "struct TempConfig", "tempdir("] {
         assert!(
             code.contains(name),
-            "{OWNER} の実装に `{name}` が見当たらない。集約先が空振りしている"
+            "`{name}` is not found in the implementation of {OWNER}; the consolidation target is a no-op"
         );
     }
 }
 
-/// 走査器の固定テスト。
+/// A pinning test for the scanner.
 ///
-/// 走査本体は「違反ゼロ」を主張するだけなので、目印の作り方を壊しても緑のまま通る
-/// （#1662 で実際に、単語境界の変異が走査本体を緑のまま通した）。**禁じた形を検出すること**と
-/// **許す形を検出しないこと**の両方を、組み立てた入力で固定する。
+/// The scan itself only asserts "zero violations", so it stays green even if the way the mark is
+/// built is broken (in #1662 a word-boundary mutation actually passed the scan green). Both
+/// **detecting the forbidden form** and **not detecting the allowed forms** are pinned with
+/// assembled inputs.
 #[test]
 fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
     let banned = banned_call();
     let allowed_in = format!("{}{}", "NamedTempFile::new", "_in(");
 
     let cases: [(&str, String, usize); 5] = [
-        ("引数なしの生成", format!("let f = tempfile::{banned});"), 1),
+        ("no-arg new()", format!("let f = tempfile::{banned});"), 1),
         (
-            "ディレクトリ指定の生成",
+            "creation with a directory",
             format!("let f = tempfile::{allowed_in}dir)?;"),
             0,
         ),
-        ("行コメント中の言及", format!("// {banned})"), 0),
+        ("mention in a line comment", format!("// {banned})"), 0),
         (
-            "doc コメント中の言及",
-            format!("/// [`tempfile::{banned})`] は使わない"),
+            "mention in a doc comment",
+            format!("/// [`tempfile::{banned})`] is not used"),
             0,
         ),
         (
-            "文字列リテラル中の言及",
+            "mention in a string literal",
             format!("let msg = \"tempfile::{banned})\";"),
             0,
         ),
@@ -138,11 +148,11 @@ fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
         assert_eq!(
             offending_lines(&src).len(),
             expected,
-            "{name}: 走査結果が期待と違う（入力: {src}）"
+            "{name}: the scan result differs from the expectation (input: {src})"
         );
     }
 
-    // 同じファイルに複数あれば全部を行番号付きで挙げること（1 件で打ち切らない）。
+    // If a file has several, all of them are listed with line numbers (no cut-off at the first).
     let two = format!("let a = tempfile::{banned});\nlet b = tempfile::{banned});\n");
     assert_eq!(offending_lines(&two), vec![1, 2]);
 }

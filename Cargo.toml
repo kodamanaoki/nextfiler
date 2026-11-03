@@ -5,12 +5,12 @@ edition = "2024"
 rust-version = "1.95"
 description = "A fast, keyboard-driven file manager for Windows."
 repository = "https://github.com/kodamanaoki/nextfiler"
-# 本体のライセンス。`LICENSE` と `README.md` のライセンス節と一致することは
-# `tests/publishing_test.rs` で固定している（#1511）。同梱するサードパーティー
-# 製ライブラリーの告知は `THIRD-PARTY-NOTICES.md` にある。
+# The license of the application itself. That it matches the license section of `LICENSE` and
+# `README.md` is pinned by `tests/publishing_test.rs` (#1511). The notices for the bundled
+# third-party libraries are in `THIRD-PARTY-NOTICES.md`.
 license = "MIT"
-# `src/bin/gen_third_party_licenses.rs`（リリース告知の生成、#1513）が 2 つ目の bin なので、
-# `cargo run` がどちらを走らせるか決められなくなる。既定は本体のほう。
+# `src/bin/gen_third_party_licenses.rs` (generation of the release notices, #1513) is a second
+# bin, so `cargo run` could no longer decide which one to run. The default is the application.
 default-run = "nextfiler"
 
 [dependencies]
@@ -23,19 +23,19 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
-    # ジャンプリスト項目のタイトル（#799）。`IPropertyStore::SetValue` へ渡す
-    # `PROPVARIANT` は `Win32_System_Variant` の cfg 配下、その `PKEY_Title` は
-    # windows-rs では `Win32_Storage_EnhancedStorage` に置かれている（propkey.h の
-    # 定数がモジュールごとに割り振られているため。名前に反して拡張ストレージ専用ではない）。
-    # `Win32_System_Variant` は `IPropertyStore::GetValue` と `PROPVARIANT` → `u32` 変換にも要る
-    # （#1105 クラウド同期状態）。
+    # The title of a jump list item (#799). The `PROPVARIANT` passed to
+    # `IPropertyStore::SetValue` is under the cfg of `Win32_System_Variant`, and its `PKEY_Title`
+    # is placed in `Win32_Storage_EnhancedStorage` in windows-rs (because the constants of
+    # propkey.h are distributed module by module; despite the name, it is not specific to
+    # enhanced storage). `Win32_System_Variant` is also needed for `IPropertyStore::GetValue`
+    # and the `PROPVARIANT` → `u32` conversion (#1105, cloud sync state).
     "Win32_System_Variant",
     "Win32_Storage_EnhancedStorage",
     "Win32_System_DataExchange",
     "Win32_Storage_FileSystem",
-    # リムーバブルドライブの安全な取り外し（#1495）。`SetupDi*` と `CM_*`（cfgmgr32）。
+    # Safe removal of removable drives (#1495). `SetupDi*` and `CM_*` (cfgmgr32).
     "Win32_Devices_DeviceAndDriverInstallation",
-    # スマホ・カメラ等の MTP/PTP デバイス（`wpd://`、#1401）。`IPortableDevice*`。
+    # MTP/PTP devices such as phones and cameras (`wpd://`, #1401). `IPortableDevice*`.
     "Win32_Devices_PortableDevices",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
@@ -44,46 +44,52 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Ole",
     "Win32_System_Registry",
-    # 削除・上書き失敗時に使用中プロセスを問い合わせる Restart Manager（#1348）。
+    # Restart Manager, which asks which processes are using a file when a delete or overwrite
+    # fails (#1348).
     "Win32_System_RestartManager",
-    # ジョブ完了時アクション（#1460）。`SetSuspendState` / `GetPwrCapabilities` と `ExitWindowsEx`。
+    # The action on job completion (#1460). `SetSuspendState` / `GetPwrCapabilities` and
+    # `ExitWindowsEx`.
     "Win32_System_Power",
     "Win32_System_Shutdown",
     "Win32_Security",
-    # コピー / 移動で ACL・所有者がどうなるかの検証（#1476）。`GetNamedSecurityInfoW` で
-    # DACL と所有者を読み、`ConvertSidToStringSidW` で SID を文字列にして突き合わせる
-    # （アカウント名はロケールとマシン名に依存するため、判定は SID で行う）。ACE を数える
-    # `GetAce` 等の下回りは `Win32_Security` 側にある。
+    # Verifying what happens to the ACL and owner in a copy / move (#1476). Read the DACL and
+    # owner with `GetNamedSecurityInfoW`, turn the SID into a string with
+    # `ConvertSidToStringSidW`, and compare (account names depend on the locale and machine
+    # name, so the decision is made on the SID). The underlying pieces such as `GetAce`, which
+    # counts ACEs, are on the `Win32_Security` side.
     "Win32_Security_Authorization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_System_SystemServices",
-    # `GetSystemDirectoryW` / `GetWindowsDirectoryW`。実行ファイル名を現在ディレクトリ抜きで
-    # 解決する探索路の先頭に置く（`process_launch::resolve_program`、#1360）。
+    # `GetSystemDirectoryW` / `GetWindowsDirectoryW`. They go at the head of the search path that
+    # resolves an executable name without the current directory
+    # (`process_launch::resolve_program`, #1360).
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
-    # ジャンクション作成の FSCTL_SET_REPARSE_POINT（#1342）
+    # FSCTL_SET_REPARSE_POINT for creating junctions (#1342)
     "Win32_System_Ioctl",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
-    # 常駐 Everything のコマンドラインを読む（`-config <ini>` の解決、#651）。
-    # `NtQueryInformationProcess` は `Wdk_System_Threading`、`PEB` / `PROCESS_BASIC_INFORMATION`
-    # は `Win32_System_Kernel` の cfg 配下にある。
+    # Reading the command line of the resident Everything (resolving `-config <ini>`, #651).
+    # `NtQueryInformationProcess` is under the cfg of `Wdk_System_Threading`, and `PEB` /
+    # `PROCESS_BASIC_INFORMATION` are under the cfg of `Win32_System_Kernel`.
     "Wdk_System_Threading",
     "Win32_System_Kernel",
-    # Cloud Files プレースホルダーの偽装をスレッド単位で外す
-    # `RtlSetThreadPlaceholderCompatibilityMode`（#2092。`sync_status.rs`）。
+    # `RtlSetThreadPlaceholderCompatibilityMode`, which turns off the disguise of Cloud Files
+    # placeholders per thread (#2092; `sync_status.rs`).
     "Wdk_Storage_FileSystem",
     "Win32_UI_HiDpi",
     "Win32_Security_Cryptography",
-    # Authenticode 署名の検証（#1240）。`WinVerifyTrust` と、検証状態から署名者・証明書
-    # チェーン・タイムスタンプを取り出す `WTHelper*` ヘルパーが入っている。証明書そのものを
-    # 読む API（`CertGetNameStringW`）は `Win32_Security_Cryptography` 側。
+    # Verifying Authenticode signatures (#1240). It contains `WinVerifyTrust` and the `WTHelper*`
+    # helpers that extract the signer, certificate chain and timestamp from the verification
+    # state. The API that reads the certificate itself (`CertGetNameStringW`) is on the
+    # `Win32_Security_Cryptography` side.
     "Win32_Security_WinTrust",
-    # `WTHelperProvDataFromStateData` / `WTHelperGetProvSignerFromChain` はこの 2 つの feature の
-    # **両方**が有効なときだけ生成される（`CRYPT_PROVIDER_DATA` がカタログ／SIP の型を含むため）。
-    # WinTrust だけを足しても署名者・証明書チェーン・タイムスタンプは取り出せない。
+    # `WTHelperProvDataFromStateData` / `WTHelperGetProvSignerFromChain` are generated only when
+    # **both** of these two features are enabled (because `CRYPT_PROVIDER_DATA` contains the
+    # catalog / SIP types). Adding WinTrust alone does not let you extract the signer,
+    # certificate chain and timestamp.
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_System_Memory",
@@ -125,34 +131,35 @@ thiserror = "2.0.21"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
-# 分音記号を無視する名前の同一性判定（`NameEquivalence::IgnoreCaseAndAccents` / #1162）の
-# NFD 展開に使う。`url` → `idna` → `idna_adapter` が同じバージョンを同じ feature 集合で既に
-# 引いているため、直接依存にしても Cargo.lock に新しいクレートは 1 つも増えない
-# （`default-features = false` は必須。既定 feature は UTF-16 版 API のために `utf16_iter` /
-# `write16` を追加で連れてくるが、こちらは `&str` しか正規化しない）。
+# Used for the NFD expansion in name equivalence that ignores diacritics
+# (`NameEquivalence::IgnoreCaseAndAccents` / #1162). `url` → `idna` → `idna_adapter` already pull
+# in the same version with the same feature set, so making it a direct dependency adds no new
+# crate to Cargo.lock (`default-features = false` is required. The default features bring in
+# `utf16_iter` / `write16` additionally for the UTF-16 API, but this code only normalizes `&str`).
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 urlencoding = "2.1"
 base64 = "0.23"
 sha2 = "0.11"
 sha1 = "0.11"
-# SFV（#1391）の CRC32。`flate2` 等が同じ版を既に引いているため Cargo.lock に新しいクレートは増えない。
+# CRC32 for SFV (#1391). `flate2` and others already pull in the same version, so no new crate is
+# added to Cargo.lock.
 crc32fast = "1.5"
-# S3 の AWS Signature Version 4（#407）。署名鍵チェーンが HMAC-SHA256 の 4 段、
-# 正規リクエスト／ペイロードのハッシュが SHA-256 で、いずれも既存の `sha2` と組み合わせる。
-# `hmac` は `zip`、`hex` は `ssh-key` が同じバージョンを既に引いているため、直接依存に
-# しても Cargo.lock に新しいクレートは 1 つも増えない。
+# AWS Signature Version 4 for S3 (#407). The signing key chain is four steps of HMAC-SHA256, and
+# the hashes of the canonical request / payload are SHA-256; both are combined with the existing
+# `sha2`. `zip` already pulls in the same version of `hmac`, and `ssh-key` the same version of
+# `hex`, so making them direct dependencies adds no new crate to Cargo.lock.
 hmac = "0.13"
 hex = "0.4"
-# MEGA（#2536）の暗号部品。AES-128（ECB / CBC / CTR）・PBKDF2-HMAC-SHA512・RSA の生復号（CRT）。
-# いずれも `russh` / `ssh-key` / `zip` などが同じバージョンを既に引いているため、直接依存に
-# しても Cargo.lock に新しいクレートは 1 つも増えない。
+# Cryptographic components for MEGA (#2536). AES-128 (ECB / CBC / CTR), PBKDF2-HMAC-SHA512 and
+# raw RSA decryption (CRT). `russh` / `ssh-key` / `zip` and others already pull in the same
+# versions of all of them, so making them direct dependencies adds no new crate to Cargo.lock.
 aes = "0.9"
 ctr = "0.10"
 cbc = "0.2"
 pbkdf2 = "0.13"
 num-bigint = "0.5"
-# WebDAV の Digest 認証（#961）。RFC 7616 の既定アルゴリズムが MD5 のため必要
-# （新規の用途で MD5 を選んでいるわけではない）。
+# Digest authentication for WebDAV (#961). Needed because the default algorithm of RFC 7616 is
+# MD5 (we are not choosing MD5 for any new purpose).
 md5 = "0.8"
 rand = "0.10"
 dirs = "7.0"
@@ -165,65 +172,73 @@ xz2 = "0.1.7"
 zstd = "0.14.3"
 lz4_flex = "0.14"
 cab = "0.6.0"
-# ISO 9660 の展開。**2.1 未満へ下げてはいけない**——2.0.0 までは推移的に GPL-3.0 の
-# `noalloc` を引く（`hadris-common` が 2.1.0 で `heapless` へ置き換えた）。#1837
+# Extracting ISO 9660. **Do not go below 2.1** — up to 2.0.0 it transitively pulls in the
+# GPL-3.0 `noalloc` (`hadris-common` replaced it with `heapless` in 2.1.0). #1837
 hadris-iso = "2.5"
-# ISO の UDF 名前空間（#1856）。`hadris-iso` と同じ `hxyulin/hadris` の同じ版で MIT。
-# 使うのは**ボリュームを開くところまで**で、ディレクトリ走査と ICB 読みは
-# `infrastructure/iso_provider/udf.rs` が持つ（理由はそちらの冒頭）。
+# The UDF namespace of ISO (#1856). The same version of `hxyulin/hadris` as `hadris-iso`, MIT.
+# It is used **only as far as opening the volume**; the directory scan and the ICB reading are
+# done by `infrastructure/iso_provider/udf.rs` (the reason is at the top of that file).
 hadris-udf = "2.5"
-# `hadris-udf` のオンディスク構造体（`Pod`）を生バイトから読むために直接使う。
-# 依存グラフには既に入っていて、増えるのは直接依存の宣言だけ。
+# Used directly to read the on-disk structs (`Pod`) of `hadris-udf` from raw bytes.
+# It is already in the dependency graph, so only the direct-dependency declaration is added.
 bytemuck = "1"
 delharc = { version = "0.8.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
 toml_edit = "0.25.17"
-# SFTP（#539）。既定の aws-lc-rs（C 依存）を避け、既存の rustls と同じ ring を
-# crypto backend に選ぶ（純 Rust 寄りで新規 C ツールチェーン依存を増やさない）。
+# SFTP (#539). Avoid the default aws-lc-rs (a C dependency) and choose ring, the same as the
+# existing rustls, as the crypto backend (closer to pure Rust, and no new C toolchain
+# dependency).
 russh = { version = "0.64.1", default-features = false, features = [
     "ring",
     "flate2",
     "rsa",
 ] }
 russh-sftp = "3.0.1"
-# FTP / FTPS（#871）。同期 API を使い（`ConnectionProvider` は同期契約）、TLS backend は
-# SFTP と同じく ring を選ぶ（aws-lc-rs の C 依存を避ける）。FTPS の証明書検証は
-# 指紋 TOFU（`infrastructure::cert_tofu`）へ差し替えるため webpki-roots は使わない。
+# FTP / FTPS (#871). Use the synchronous API (`ConnectionProvider` is a synchronous contract) and
+# choose ring for the TLS backend, as with SFTP (avoiding the C dependency of aws-lc-rs). The
+# certificate verification of FTPS is replaced with fingerprint TOFU
+# (`infrastructure::cert_tofu`), so webpki-roots is not used.
 suppaftp = { version = "12.2.1", default-features = false, features = [
     "rustls-ring",
 ] }
-# WebDAV（#870）。PROPFIND のマルチステータス XML 解析に使う。WebDAV 本体（HTTP メソッド・
-# 認証・TLS）は既存の reqwest + rustls スタック上に自前実装するため、XML パーサーだけを足す
-# （`reqwest_dav` 等の高水準クレートは、証明書 TOFU 用のカスタム ClientConfig 適用と
-# ストリーミング制御の自由度を損なうため採らない）。
+# WebDAV (#870). Used to parse the PROPFIND multi-status XML. The WebDAV core (HTTP methods,
+# authentication, TLS) is implemented in-house on top of the existing reqwest + rustls stack, so
+# only the XML parser is added (a high-level crate such as `reqwest_dav` is not adopted, because
+# it would reduce the freedom to apply a custom ClientConfig for certificate TOFU and to control
+# streaming).
 quick-xml = "0.42"
-# WebDAV のアップロードを真にストリーミングするため、`reqwest::Body::wrap_stream` へ渡す
-# `Stream` を自前実装する（同期 `Write` → 有界チャンネル → 非同期ボディ）。reqwest の
-# `stream` feature が既に依存しているため、実質的な追加コストは無い。
+# To stream WebDAV uploads for real, a `Stream` to pass to `reqwest::Body::wrap_stream` is
+# implemented in-house (synchronous `Write` → bounded channel → asynchronous body). The `stream`
+# feature of reqwest already depends on it, so there is effectively no additional cost.
 futures-core = "0.3"
-# 一括リネームの正規表現/ワイルドカード置換（#936）。ワイルドカードも内部で正規表現へ
-# 変換して同じエンジンに載せる。既に推移的依存として解決済みのため実質的な追加コストは無い。
+# Regular-expression / wildcard replacement for batch rename (#936). A wildcard is also converted
+# into a regular expression internally and put on the same engine. It is already resolved as a
+# transitive dependency, so there is effectively no additional cost.
 regex = "1"
 
 [dev-dependencies]
 mockito = "1.7.2"
-# i18n カタログ（ja/en）のキー整合テスト（#697）。行ベースの自前解析ではなく実際の FTL
-# パーサーの AST を辿ることで、変数参照の抽出と構文エラー検出を同じ経路で行う。
-# `i18n-embed` の依存として既に同じ 0.12 が解決済みのため、新規にコンパイルされる
-# クレートは増えない。
+# Key consistency test for the i18n catalogs (ja/en) (#697). By walking the AST of a real FTL
+# parser instead of a hand-written line-based parser, the extraction of variable references and
+# the detection of syntax errors go through the same route. The same 0.12 is already resolved as
+# a dependency of `i18n-embed`, so no new crate is compiled.
 fluent-syntax = "0.12"
-# 委譲ラッパー FS の同一性宣言テスト（#1763）。`impl FileSystem for …` を数えるのに行ベースの
-# 自前解析を使うと、`impl<P: …>` と `FileSystem for X<P>` が別行に折れた正当な書き方を
-# **数える側と本文を取る側が揃って見落とす**（PR#1767 レビュー P2）。実際の Rust パーサーの
-# AST を辿れば書き方の揺れに依らず、構文エラーも同じ経路で失敗になる。
-# 3.x は proc-macro 群（`serde_derive` / `thiserror-impl` / `tokio-macros` ほか）の依存として
-# 同じ機能セット（`full` / `visit` を含む）が既に解決済み。
+# Test of the identity declaration of delegating wrapper file systems (#1763). If a hand-written
+# line-based parser were used to count `impl FileSystem for …`, a legitimate style in which
+# `impl<P: …>` and `FileSystem for X<P>` are broken onto separate lines would be
+# **missed by both the side that counts and the side that takes the body** (PR#1767 review P2).
+# Walking the AST of a real Rust parser fails on syntax errors through the same route, regardless
+# of variations in how the code is written.
+# 3.x is already resolved with the same feature set (including `full` / `visit`) as a dependency
+# of the proc-macro crates (`serde_derive` / `thiserror-impl` / `tokio-macros` and others).
 syn = { version = "3", features = ["full", "parsing", "visit"] }
-# `unsafe impl Send/Sync` の許可リスト検査（#2044）が、拾った impl の**行番号**を失敗メッセージと
-# 直上の `// SAFETY:` コメント探索に使う。`Span::start()` はこの feature が無いと存在しない。
-# `syn` の依存として同じ版が target 側に解決済みで、feature が足されるのはその 1 クレートだけ
-# （proc-macro 群が使う host 側の `proc-macro2` は resolver 2 で別に解決されるため巻き込まない）。
+# The allowlist check for `unsafe impl Send/Sync` (#2044) uses the **line number** of a found
+# impl for the failure message and for the search for the `// SAFETY:` comment directly above.
+# `Span::start()` does not exist without this feature. The same version is already resolved on the
+# target side as a dependency of `syn`, and the feature is added to only that one crate (the
+# host-side `proc-macro2` used by the proc-macro crates is resolved separately under resolver 2,
+# so it is not affected).
 proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [build-dependencies]

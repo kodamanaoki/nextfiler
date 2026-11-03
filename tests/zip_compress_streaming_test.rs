@@ -1,23 +1,26 @@
-//! ZIP 圧縮が入力サイズに比例したメモリを確保しないことを実測する（#1276）。
+//! Measures that ZIP compression does not allocate memory in proportion to the input size
+//! (#1276).
 //!
-//! `src/infrastructure/local_filesystem/archive.rs` の単体テスト群（ラウンドトリップ・
-//! 進捗契約・キャンセル）は、`write_zip` が `read_to_end` でファイル全体を `Vec` へ
-//! 読み込んでいた頃も**すべて緑**だった。結果の書庫は同一で、違うのは確保量だけだからで、
-//! 「動く」ことを確かめるテストではこの穴は塞げない。
+//! The unit tests of `src/infrastructure/local_filesystem/archive.rs` (round trip, progress
+//! contract, cancellation) were **all green** even back when `write_zip` read the whole file into
+//! a `Vec` with `read_to_end`. The resulting archive is identical and only the amount allocated
+//! differs, so a test that checks "it works" cannot close this hole.
 //!
-//! そこで確保量そのものを観測点にする。ピーク追跡アロケータは**テストバイナリ全体**に
-//! 掛かるので、他のテストを巻き込まないようこのファイルを独立したバイナリとして置き、
-//! テストは 1 本だけにしてある（並行実行の割り込みでピークが揺れない）。
+//! So the amount allocated itself is made the observation point. A peak-tracking allocator
+//! applies to the **whole test binary**, so this file is placed as an independent binary so as not
+//! to involve other tests, and it has only one test (so that the peak does not wobble from the
+//! interruption of parallel execution).
 
 use nextfiler::domain::archive_format::{ArchiveFormat, CompressOptions};
 use nextfiler::infrastructure::local_filesystem::archive::compress_items;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// 現在の確保量とその最大値を追うアロケータ。
+/// An allocator that tracks the current amount allocated and its maximum.
 ///
-/// `peak` は `reset_peak()` 以降の最大値。`realloc` は既定実装（alloc + copy + dealloc）に
-/// 任せるので、`Vec` の伸長も新旧が同時に生きる瞬間ごと `current` に乗る。
+/// `peak` is the maximum since `reset_peak()`. `realloc` is left to the default implementation
+/// (alloc + copy + dealloc), so the growth of a `Vec` is also added to `current`, including the
+/// moment when the old and new buffers are alive at the same time.
 struct PeakTracking;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -46,17 +49,19 @@ fn reset_peak() {
     PEAK.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
-/// 計測区間の増分ピーク（開始時点からどれだけ積み増したか）。
+/// The incremental peak over the measurement span (how much was piled up since the start).
 fn peak_since_reset(baseline: usize) -> usize {
     PEAK.load(Ordering::Relaxed).saturating_sub(baseline)
 }
 
 const MIB: usize = 1024 * 1024;
-/// 入力ファイルのサイズ。どんな中間バッファより十分大きく、CI でも一瞬で終わる大きさ。
+/// The size of the input file. Sufficiently larger than any intermediate buffer, and small enough
+/// to finish instantly even on CI.
 const INPUT_SIZE: usize = 32 * MIB;
-/// 許容する増分ピーク。実測は、ストリーミングで約 345KiB（deflate の作業領域が主）、
-/// `read_to_end` 版だとちょうど入力サイズぶん上乗せされて約 32.3MiB。どちらからも
-/// 十分離れた位置に置き、deflate の内部バッファが版で変わっても揺れないようにする。
+/// The permitted incremental peak. Measured: about 345KiB when streaming (mostly deflate's
+/// working area), and about 32.3MiB with the `read_to_end` version, which adds exactly the input
+/// size. It is placed sufficiently far from both, so that it does not wobble even if deflate's
+/// internal buffers change between versions.
 const PEAK_LIMIT: usize = 8 * MIB;
 
 #[test]
@@ -65,8 +70,9 @@ fn zip_compression_does_not_allocate_in_proportion_to_the_input_size() {
     let src = temp_dir.path().join("big.bin");
     let archive = temp_dir.path().join("big.zip");
 
-    // 圧縮しにくい内容にする。ゼロ埋めだと deflate が潰してしまい、書き出し側の確保が
-    // 減って「読み込みが全部か否か」以外の要因で数字が動く。
+    // Make the content hard to compress. With zero fill, deflate would squash it, the allocation
+    // on the writing side would shrink, and the number would move for reasons other than "whether
+    // everything is read in".
     let mut content = Vec::with_capacity(INPUT_SIZE);
     let mut state: u32 = 0x1234_5678;
     while content.len() < INPUT_SIZE {
@@ -86,16 +92,18 @@ fn zip_compression_does_not_allocate_in_proportion_to_the_input_size() {
         None,
         None,
     )
-    .expect("圧縮に失敗");
+    .expect("compression failed");
     let peak = peak_since_reset(baseline);
 
     assert!(
         archive.exists(),
-        "書庫が作られていない（確保量だけ見ても意味がないので先に確かめる）"
+        "the archive was not created (looking only at the amount allocated is meaningless, so \
+         confirm this first)"
     );
     assert!(
         peak < PEAK_LIMIT,
-        "ZIP 圧縮中の増分ピークが {peak} バイト（入力 {INPUT_SIZE} バイト / 上限 {PEAK_LIMIT} バイト）。\
-         入力サイズに比例して確保している＝エントリを丸ごとメモリへ読んでいる疑い"
+        "the incremental peak during ZIP compression is {peak} bytes (input {INPUT_SIZE} bytes / \
+         limit {PEAK_LIMIT} bytes). Allocating in proportion to the input size = suspected of \
+         reading whole entries into memory"
     );
 }

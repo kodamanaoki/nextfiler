@@ -1,14 +1,15 @@
-//! アプリアイコン `assets/icons/nextfiler.ico` を SVG から作り直す（#2193）。
+//! Rebuilds the app icon `assets/icons/nextfiler.ico` from the SVG (#2193).
 //!
 //! ```text
 //! cargo run --bin gen_app_icon -- [SVG] [ICO]
 //! ```
 //!
-//! 引数を省略すると `assets/icons/nextfiler.svg` → `assets/icons/nextfiler.ico`
-//! （カレントディレクトリ相対）。中身の決め方は [`nextfiler::app_icon`] にある。ここは
-//! 入出力だけを持つ——判定を持たせると `tests/app_icon_test.rs` から引けなくなる。
+//! If the arguments are omitted, it is `assets/icons/nextfiler.svg` ->
+//! `assets/icons/nextfiler.ico` (relative to the current directory). How the contents are decided
+//! lives in [`nextfiler::app_icon`]. This holds only the input and output — if it held the
+//! decisions, `tests/app_icon_test.rs` could not call them.
 //!
-//! 失敗したら**何も書かずに終了コード 1 で落ちる**。
+//! On failure it **exits with exit code 1 without writing anything**.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
     let svg = match std::fs::read(&svg_path) {
         Ok(svg) => svg,
         Err(why) => {
-            eprintln!("{} を読めない: {why}", svg_path.display());
+            eprintln!("cannot read {}: {why}", svg_path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
     let ico = match nextfiler::app_icon::build_ico(&svg) {
         Ok(ico) => ico,
         Err(why) => {
-            eprintln!("アイコンを組めない: {why}");
+            eprintln!("cannot build the icon: {why}");
             return ExitCode::FAILURE;
         }
     };
@@ -44,33 +45,37 @@ fn main() -> ExitCode {
         && !parent.as_os_str().is_empty()
         && let Err(why) = std::fs::create_dir_all(parent)
     {
-        eprintln!("{} を作れない: {why}", parent.display());
+        eprintln!("cannot create {}: {why}", parent.display());
         return ExitCode::FAILURE;
     }
-    // 同じディレクトリの一時ファイルへ書き切ってから差し替える。`fs::write` は先に既存の
-    // `.ico` を切り詰めるので、途中の I/O エラー（ディスクフル等）で正しい既存資産が空か
-    // 部分ファイルのまま残る。失敗したら既存の `.ico` には触れない。
+    // Write everything to a temporary file in the same directory and then swap it in. `fs::write`
+    // first truncates the existing `.ico`, so an I/O error midway (disk full and the like) leaves
+    // the correct existing asset empty or as a partial file. On failure the existing `.ico` is
+    // not touched.
     let dir = ico_path.parent().filter(|p| !p.as_os_str().is_empty());
     let mut tmp = match tempfile::NamedTempFile::new_in(dir.unwrap_or(std::path::Path::new("."))) {
         Ok(tmp) => tmp,
         Err(why) => {
-            eprintln!("{} の隣に一時ファイルを作れない: {why}", ico_path.display());
+            eprintln!(
+                "cannot create a temporary file next to {}: {why}",
+                ico_path.display()
+            );
             return ExitCode::FAILURE;
         }
     };
     if let Err(why) =
         std::io::Write::write_all(&mut tmp, &ico).and_then(|()| tmp.as_file().sync_all())
     {
-        eprintln!("{} を書けない: {why}", ico_path.display());
+        eprintln!("cannot write {}: {why}", ico_path.display());
         return ExitCode::FAILURE;
     }
     if let Err(why) = tmp.persist(&ico_path) {
-        eprintln!("{} へ差し替えられない: {}", ico_path.display(), why.error);
+        eprintln!("cannot swap it into {}: {}", ico_path.display(), why.error);
         return ExitCode::FAILURE;
     }
 
     println!(
-        "{} へ {} エントリを書いた",
+        "wrote to {}: {} entries",
         ico_path.display(),
         nextfiler::app_icon::SIZES.len()
     );

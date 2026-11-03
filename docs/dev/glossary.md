@@ -244,3 +244,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 空きキー | free key | `free_keys_are_documented` | A chord with no default binding in any tier, listed in table 1 of the keyboard spec; pressing it runs no command. Whether it then reaches the control depends on the key and the view (an unbound letter is consumed in the list and passed through in the tree). |
 | 束縛表 | binding table | `BINDINGS` | The table of default key bindings. Merged with `[keybindings]` it becomes the *effective binding table*. |
 | 昇格（書庫内パス） | promotion | `resolve_native_archive_path` | Resolving a hand-typed native path that runs through an archive file (`C:\work\src.zip\docs`) into an archive-internal path (#1212). Not UAC *elevation*. |
+| 掃き出し | sweep | `SweptTempDir`, `sweep_bin_complaint` | In tests, taking back out of the user's real Recycle Bin whatever a test sent there, and failing when anything remains (#1929). |
+| 残骸 | leftovers | `reap_orphans` | What a test run that was killed before its `Drop` ran leaves behind (temporary directories, items in the Recycle Bin); the next run's *reaper* (掃除役) collects them. |
+| 足場 | scaffold | | Test-only setup that stands in for the parts of the program a test does not exercise, such as a mock window state. |
+| 縫い目 / 継ぎ目 | seam | | A point where a test can replace a dependency (a trait, a function pointer, a thread-local) without changing the code under test (被テスト). |

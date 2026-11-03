@@ -9,8 +9,9 @@
 Thumbs.db
 .agent/
 config.toml
-# ビルド設定（C ランタイムの静的リンク、#2824）。上の行はアプリの設定ファイル向け。
+# Build settings (static linking of the C runtime, #2824). The line above is for the app's
+# settings file.
 !/.cargo/config.toml
-# AI エージェント設定（個人のワークフローに紐づくためリポジトリでは管理しない）
+# AI agent settings (tied to a personal workflow, so they are not managed in the repository)
 .claude/
 /CLAUDE.md

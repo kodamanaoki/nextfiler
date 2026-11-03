@@ -1,30 +1,32 @@
 <#
 .SYNOPSIS
-    リリース成果物の zip を組む（#1513）。
+    Assembles the zip of the release artifacts (#1513).
 
 .DESCRIPTION
-    `nextfiler-<タグ>-x64.zip` を作る。同梱物の一覧は packaging/contents.txt にあり、
-    このスクリプトと tests/release_package_test.rs の両方がそれを読む。
+    Makes `nextfiler-<tag>-x64.zip`. The list of bundled items is in packaging/contents.txt,
+    and both this script and tests/release_package_test.rs read it.
 
-    ワークフロー（.github/workflows/release.yml）から呼ぶが、ローカルでも同じものを
-    作れる——**タグを打たないと確かめられない形にすると、実機で確認できるのが
-    「配ったあと」だけになる。**
+    It is called from the workflow (.github/workflows/release.yml), but the same thing can be
+    made locally — **if it could be checked only by pushing a tag, the only time it could be
+    confirmed on a real machine would be "after it has been handed out".**
 
         cargo build --release
         pwsh packaging/package_release.ps1
 
 .PARAMETER Version
-    zip の名前に入るバージョン。省略すると Cargo.toml の version に `v` を付けたもの。
+    The version that goes into the name of the zip. When omitted, the version in Cargo.toml
+    with `v` in front of it.
 
 .PARAMETER ExePath
-    同梱する実行ファイル。省略すると target/release/nextfiler.exe。
+    The executable to bundle. When omitted, target/release/nextfiler.exe.
 
 .PARAMETER GeneratorPath
-    ライセンス告知の生成器。省略すると target/release/gen_third_party_licenses.exe を探し、
-    無ければ `cargo run` で作る。
+    The generator of the license notice. When omitted, it looks for
+    target/release/gen_third_party_licenses.exe and, if that is missing, builds it with
+    `cargo run`.
 
 .PARAMETER OutDir
-    zip と作業用ディレクトリの置き場所。省略すると target/release/package。
+    Where to put the zip and the working directory. When omitted, target/release/package.
 #>
 [CmdletBinding()]
 param(
@@ -42,37 +44,38 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Version) {
     $line = Select-String -Path (Join-Path $repoRoot 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
         Select-Object -First 1
-    if (-not $line) { throw 'Cargo.toml から version を読めない' }
+    if (-not $line) { throw 'cannot read the version from Cargo.toml' }
     $Version = 'v' + $line.Matches[0].Groups[1].Value
 }
-# タグ名がそのままファイル名になる。git のタグは `/` を含められるので、ここで弾かないと
-# 「zip ができない」ではなく「別の場所へ作られる」という分かりにくい壊れ方をする。
+# The tag name becomes the file name as it is. A git tag can contain `/`, so unless it is rejected
+# here, the failure is not "the zip is not made" but the confusing "it is made somewhere else".
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
-    throw "zip の名前に使えないバージョン: $Version（英数字と . _ - だけ）"
+    throw "a version that cannot be used in the name of the zip: $Version (only alphanumerics and . _ - are allowed)"
 }
 if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 if (-not $GeneratorPath) { $GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe' }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
-    throw "実行ファイルが無い: $ExePath（先に cargo build --release を実行すること）"
+    throw "the executable is missing: $ExePath (run cargo build --release first)"
 }
 
-# --- C ランタイムが静的リンクされていること（#2824） -----------------------------
+# --- The C runtime must be statically linked (#2824) ----------------------------
 #
-# 動的リンクの exe は Visual C++ 再頒布可能パッケージが無い環境で起動しない。開発機には
-# 大抵入っているので、配る前に気付く機会がここしか無い。zip の中の exe と単体で添付する
-# exe は同じファイル（release.yml）なので、1 回見れば両方を守れる。
-# 判定の規則は tests/crt_static_test.rs と同じ。
+# An exe that links it dynamically does not start on a machine without the Visual C++
+# Redistributable. Development machines usually have it, so this is the only chance to notice
+# before it is handed out. The exe inside the zip and the exe attached on its own are the same
+# file (release.yml), so checking once protects both.
+# The rule of the check is the same as tests/crt_static_test.rs.
 
 function Get-ImportedDlls {
     param([byte[]]$Bytes)
     $pe = [BitConverter]::ToInt32($Bytes, 0x3C)
-    if ([BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550) { throw 'PE シグネチャが無い' }
+    if ([BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550) { throw 'no PE signature' }
     $coff = $pe + 4
     $sectionCount = [BitConverter]::ToUInt16($Bytes, $coff + 2)
     $optional = $coff + 20
-    if ([BitConverter]::ToUInt16($Bytes, $optional) -ne 0x20B) { throw 'PE32+ ではない' }
+    if ([BitConverter]::ToUInt16($Bytes, $optional) -ne 0x20B) { throw 'not PE32+' }
     $sections = $optional + [BitConverter]::ToUInt16($Bytes, $coff + 16)
     $dataDirectory = $optional + 112
 
@@ -88,11 +91,12 @@ function Get-ImportedDlls {
                 return [int]($Rva - $virtualAddress + $rawPointer)
             }
         }
-        throw "RVA $Rva がどのセクションにも入っていない"
+        throw "RVA $Rva is not inside any section"
     }
 
     $names = @()
-    # (データディレクトリの番号, 記述子の大きさ, 記述子の中の名前 RVA の位置)。import と遅延 import。
+    # (index of the data directory, size of a descriptor, position of the name RVA inside a
+    # descriptor). Import and delay import.
     foreach ($kind in @(@(1, 20, 12), @(13, 32, 4))) {
         $rva = [BitConverter]::ToUInt32($Bytes, $dataDirectory + $kind[0] * 8)
         if ($rva -eq 0) { continue }
@@ -110,15 +114,15 @@ function Get-ImportedDlls {
 }
 
 $imports = @(Get-ImportedDlls -Bytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)))
-# 読み方が壊れて 0 件になると、下の検査は無内容に通る。
+# If the reading breaks and yields 0 entries, the check below passes vacuously.
 if ($imports -notcontains 'kernel32.dll') {
-    throw "実行ファイルの import 表を読めていない（kernel32.dll が見つからない）: $ExePath"
+    throw "cannot read the import table of the executable (kernel32.dll was not found): $ExePath"
 }
 $dynamicCrt = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' })
 if ($dynamicCrt.Count -gt 0) {
-    throw "C ランタイムが動的リンクされている: $($dynamicCrt -join ', ')（.cargo/config.toml の +crt-static が外れたか、環境変数 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS がそれを上書きしている）"
+    throw "the C runtime is linked dynamically: $($dynamicCrt -join ', ') (either +crt-static in .cargo/config.toml was dropped, or the environment variable RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS overrides it)"
 }
-Write-Host "C ランタイムの静的リンクを確認した（import $($imports.Count) 件に CRT の DLL なし）"
+Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among the $($imports.Count) imports)"
 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
@@ -128,39 +132,41 @@ if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Re
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
-# --- 同梱物の一覧を読む ---------------------------------------------------------
+# --- Read the list of bundled items ---------------------------------------------
 
 $manifest = @()
 foreach ($raw in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'contents.txt') -Encoding UTF8) {
     $line = $raw.Trim()
     if ($line -eq '' -or $line.StartsWith('#')) { continue }
-    # 区切りは ` -> `（前後に空白 1 つずつ）。**tests/release_package_test.rs と同じ規則に
-    # 揃えてある**——片方だけ空白の揺れを許すと、通る書き方と通らない書き方ができる。
+    # The separator is ` -> ` (one space before and after). **It is aligned with the same rule as
+    # tests/release_package_test.rs** — if only one side tolerated variation in the spaces, there
+    # would be spellings that pass on one side and fail on the other.
     $parts = $line -split ' -> ', 2
-    if ($parts.Count -ne 2) { throw "contents.txt の行を読めない: $raw" }
+    if ($parts.Count -ne 2) { throw "cannot read this line of contents.txt: $raw" }
     $manifest += [pscustomobject]@{ From = $parts[0].Trim(); To = $parts[1].Trim() }
 }
-if ($manifest.Count -eq 0) { throw 'contents.txt に同梱物が 1 つも書かれていない' }
+if ($manifest.Count -eq 0) { throw 'contents.txt lists no bundled item at all' }
 
-# もとの側を先に見る。**行き先の綴りを変えれば通る形にしない**——`docs/dev/ -> docs-dev/`
-# のような 1 行で、開発者向けドキュメントがまるごと配布物へ入る。
+# Look at the source side first. **Do not allow a form that passes by changing the spelling of the
+# destination** — one line such as `docs/dev/ -> docs-dev/` would put the whole of the developer
+# documentation into the distribution.
 $developerOnly = @('docs/dev', '.claude', 'CLAUDE.md', '.github', 'src/', 'tests/', '.rs', 'Cargo.toml', 'Cargo.lock')
 foreach ($item in $manifest) {
     if ($item.From -in @('(build)', '(generated)')) { continue }
     if ($item.From.StartsWith('docs/') -and -not $item.From.StartsWith('docs/user/')) {
-        throw "利用者向けではないものを同梱しようとしている: $($item.From)"
+        throw "trying to bundle something that is not for users: $($item.From)"
     }
     if ($item.From.StartsWith('packaging/') -and $item.From -ne 'packaging/README.dist.md') {
-        throw "梱包の道具を同梱しようとしている: $($item.From)"
+        throw "trying to bundle a packaging tool: $($item.From)"
     }
     foreach ($part in $developerOnly) {
         if ($item.From -like "*$part*") {
-            throw "開発者向けのものを同梱しようとしている: $($item.From)（$part）"
+            throw "trying to bundle something for developers: $($item.From) ($part)"
         }
     }
 }
 
-# zip に入るはずのパス（zip 内のルートからの相対、区切りは /）。
+# The paths that should end up in the zip (relative to the root inside the zip, separated by /).
 $expected = New-Object System.Collections.Generic.List[string]
 
 function Copy-Into {
@@ -177,20 +183,20 @@ function Copy-Into {
 foreach ($item in $manifest) {
     switch ($item.From) {
         '(build)' {
-            # ビルド成果物。今のところ実行ファイル 1 つだけ。
-            if ($item.To -ne 'nextfiler.exe') { throw "見覚えのないビルド成果物: $($item.To)" }
+            # A build artifact. For now only one: the executable.
+            if ($item.To -ne 'nextfiler.exe') { throw "an unrecognized build artifact: $($item.To)" }
             Copy-Into -Source $ExePath -Destination $item.To
         }
         '(generated)' {
-            # 生成物。中身は下で作る（ここでは一覧にだけ載せる）。
-            if ($item.To -ne 'THIRD-PARTY-LICENSES.md') { throw "見覚えのない生成物: $($item.To)" }
+            # A generated file. Its content is made below (here it is only put on the list).
+            if ($item.To -ne 'THIRD-PARTY-LICENSES.md') { throw "an unrecognized generated file: $($item.To)" }
             $expected.Add($item.To) | Out-Null
         }
         default {
             $source = Join-Path $repoRoot ($item.From -replace '/', '\')
             if ($item.From.EndsWith('/')) {
                 if (-not (Test-Path -LiteralPath $source -PathType Container)) {
-                    throw "同梱するディレクトリが無い: $($item.From)"
+                    throw "the directory to bundle is missing: $($item.From)"
                 }
                 $prefix = $item.To.TrimEnd('/')
                 Get-ChildItem -LiteralPath $source -Recurse -File | ForEach-Object {
@@ -200,7 +206,7 @@ foreach ($item in $manifest) {
             }
             else {
                 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-                    throw "同梱するファイルが無い: $($item.From)"
+                    throw "the file to bundle is missing: $($item.From)"
                 }
                 Copy-Into -Source $source -Destination $item.To
             }
@@ -208,38 +214,40 @@ foreach ($item in $manifest) {
     }
 }
 
-# 2 つのもとが同じ場所へ着地していないこと。**後から詰めたほうが前を上書きする**のに、
-# 下の突き合わせは包含で見るので（同じ文字列が 2 つあっても「入っている」）気付けない。
-# contents.txt に宣言した同梱物が黙ってリリースから消える形なので、ここで落とす。
-# 展開後の一覧で見るのは、`docs/user/ -> docs/` のようなディレクトリの中身と、
-# 直接指定したファイルがぶつかる場合も同じ事故になるため。
+# Two sources must not land in the same place. **The one packed later overwrites the earlier one**,
+# yet the matching below looks at containment (even with the same string twice, it is "contained"),
+# so it cannot notice. This is a form in which a bundled item declared in contents.txt silently
+# disappears from the release, so fail here. The check is made on the expanded list because the
+# contents of a directory such as `docs/user/ -> docs/` colliding with a file named directly is
+# the same accident.
 $collisions = @($expected | Group-Object | Where-Object { $_.Count -gt 1 })
 if ($collisions.Count -gt 0) {
-    throw "zip 内の同じ場所へ 2 つ以上のもとが着地する: $(($collisions | ForEach-Object { $_.Name }) -join ', ')"
+    throw "two or more sources land in the same place in the zip: $(($collisions | ForEach-Object { $_.Name }) -join ', ')"
 }
 
-# --- サードパーティーのライセンス告知を生成 -------------------------------------
+# --- Generate the third-party license notice ------------------------------------
 
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
 if (Test-Path -LiteralPath $GeneratorPath) {
     & $GeneratorPath $noticePath $repoRoot
 }
 else {
-    Write-Host "生成器が無いので cargo run で作る: $GeneratorPath"
+    Write-Host "the generator is missing, so build it with cargo run: $GeneratorPath"
     & cargo run --quiet --release --bin gen_third_party_licenses -- $noticePath $repoRoot
 }
-if ($LASTEXITCODE -ne 0) { throw "ライセンス告知の生成に失敗した（終了コード $LASTEXITCODE）" }
-if (-not (Test-Path -LiteralPath $noticePath)) { throw 'ライセンス告知が生成されていない' }
+if ($LASTEXITCODE -ne 0) { throw "generating the license notice failed (exit code $LASTEXITCODE)" }
+if (-not (Test-Path -LiteralPath $noticePath)) { throw 'the license notice was not generated' }
 
-# --- 詰める ---------------------------------------------------------------------
+# --- Pack -----------------------------------------------------------------------
 
 Compress-Archive -Path $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal
 
-# --- 中身を数える ---------------------------------------------------------------
+# --- Count the contents ---------------------------------------------------------
 #
-# 「入るはずのものが入っている」（等式）と「入ってはいけないものが無い」（否定）の
-# 両方を見る。等式だけだと contents.txt に開発者向けを足した瞬間に素通りし、否定だけだと
-# 利用者向けドキュメントが丸ごと落ちても気付けない。
+# Look at both "what should be in is in" (equality) and "nothing that must not be in is in"
+# (negation). With equality alone, the moment something for developers is added to contents.txt
+# it passes through, and with negation alone, the user documentation dropping out entirely goes
+# unnoticed.
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
@@ -254,47 +262,48 @@ finally {
 
 $prefix = "$stageName/"
 $actual = @($entries | ForEach-Object {
-    if (-not $_.StartsWith($prefix)) { throw "zip の直下が $stageName になっていない: $_" }
+    if (-not $_.StartsWith($prefix)) { throw "the top level of the zip is not $stageName (entry: $_)" }
     $_.Substring($prefix.Length)
 })
 
 Write-Host ''
-Write-Host "$zipPath の中身（$($actual.Count) 件）:"
+Write-Host "Contents of $zipPath ($($actual.Count) entries):"
 $actual | Sort-Object | ForEach-Object { Write-Host "  $stageName/$_" }
 Write-Host ''
 
 $missing = @($expected | Where-Object { $actual -notcontains $_ })
 $extra = @($actual | Where-Object { $expected -notcontains $_ })
-if ($missing.Count -gt 0) { throw "zip に入っていない同梱物がある: $($missing -join ', ')" }
-if ($extra.Count -gt 0) { throw "contents.txt に無いものが zip に入っている: $($extra -join ', ')" }
+if ($missing.Count -gt 0) { throw "there are bundled items that are not in the zip: $($missing -join ', ')" }
+if ($extra.Count -gt 0) { throw "there are things in the zip that are not in contents.txt: $($extra -join ', ')" }
 
-# 開発者向けのものとエージェント設定。contents.txt を書き換えても、ここは独立に落ちる。
+# Things for developers and the agent settings. Even if contents.txt is rewritten, this fails
+# independently.
 $forbiddenParts = $developerOnly + @('packaging/')
 $forbiddenNames = @('config.toml', 'gen_third_party_licenses.exe')
 foreach ($entry in $actual) {
     foreach ($part in $forbiddenParts) {
-        if ($entry -like "*$part*") { throw "開発者向けのものが zip に入っている: $entry（$part）" }
+        if ($entry -like "*$part*") { throw "something for developers is in the zip: $entry ($part)" }
     }
     $leaf = $entry.Split('/')[-1]
-    if ($forbiddenNames -contains $leaf) { throw "同梱してはいけないファイルが zip に入っている: $entry" }
-    # zip の中にフォルダーは docs/ 1 つだけ。行き先の名前を変えても形が崩れる。
+    if ($forbiddenNames -contains $leaf) { throw "a file that must not be bundled is in the zip: $entry" }
+    # The only folder in the zip is docs/. Renaming the destination breaks the shape as well.
     if ($entry.Contains('/') -and -not $entry.StartsWith('docs/')) {
-        throw "zip に docs/ 以外のフォルダーができている: $entry"
+        throw "a folder other than docs/ was made in the zip: $entry"
     }
 }
 
-# 利用者向けドキュメントが 1 本残らず入っていること。数が合っていても中身が別物では
-# 意味が無いので、名前の集合で見る。
+# Every one of the user documents must be in. Matching counts are meaningless if the contents
+# are different things, so look at the set of names.
 $userDocs = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs\user') -Recurse -File |
     ForEach-Object { 'docs/' + ($_.FullName.Substring((Join-Path $repoRoot 'docs\user').Length + 1) -replace '\\', '/') })
 $docsMissing = @($userDocs | Where-Object { $actual -notcontains $_ })
 if ($docsMissing.Count -gt 0) {
-    throw "利用者向けドキュメントが zip に入っていない: $($docsMissing -join ', ')"
+    throw "user documents are not in the zip: $($docsMissing -join ', ')"
 }
 $docsInZip = @($actual | Where-Object { $_.StartsWith('docs/') })
 if ($docsInZip.Count -ne $userDocs.Count) {
-    throw "zip の docs/ が $($docsInZip.Count) 件、docs/user/ が $($userDocs.Count) 件で食い違う"
+    throw "docs/ in the zip has $($docsInZip.Count) entries but docs/user/ has $($userDocs.Count), which do not match"
 }
 
-Write-Host "同梱物の検査を通過した（$($actual.Count) 件、うち docs/ が $($docsInZip.Count) 件）"
-Write-Host "できあがり: $zipPath"
+Write-Host "the check of the bundled items passed ($($actual.Count) entries, of which $($docsInZip.Count) are under docs/)"
+Write-Host "Done: $zipPath"

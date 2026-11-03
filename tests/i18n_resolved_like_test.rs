@@ -1,87 +1,97 @@
-//! [`i18n::resolved_like`] が**値を産出している最中にロケールが切り替わっても**成立すること
-//! を固定する（#1663 / PR #1679 のレビュー指摘）。
+//! Pins that [`i18n::resolved_like`] holds **even when the locale switches while the value is being
+//! produced** (the review finding of #1663 / PR #1679).
 //!
-//! # 何を守るか
+//! # What this protects
 //!
-//! `fl!` はローダー未初期化ならメッセージ ID をそのまま返す。`i18n::LOADER` はプロセス全体で
-//! 1 つで、同じ lib テストバイナリでは多くのテストが `crate::tests::i18n::init_i18n` で
-//! 初期化するため、「解決結果」と「期待値」を**1 回ずつ引く**形は、その合間に初期化が完了すると片方だけ
-//! 訳文になって落ちる。起票時の現象（`assert_eq!(labels, vec!["tree-section-wsl", …])`）は
-//! その極端な場合で、初期化が先に済んでいれば毎回落ちた。期待値を `tr` / `fl!` で作っても、
-//! 窓が狭くなるだけで競合は残る。
+//! `fl!` returns the message ID as it is when the loader is uninitialized. `i18n::LOADER` is one
+//! per process, and in the same lib test binary many tests initialize it with
+//! `crate::tests::i18n::init_i18n`, so a form that draws the "resolved result" and the "expected
+//! value" **once each** fails with only one of them translated if the initialization completes
+//! between the two. The phenomenon at filing (`assert_eq!(labels, vec!["tree-section-wsl", …])`)
+//! was the extreme case of this, and failed every time when the initialization had finished first.
+//! Even building the expected value with `tr` / `fl!` only narrows the window; the race remains.
 //!
-//! `resolved_like` は期待値を産出の**前後 2 回**引き、どちらかと一致すればよいとする。
-//! 切り替えが挟まっても、2 回のうち一方は必ず産出と同じ状態で引けている。
+//! `resolved_like` draws the expected value **twice, before and after** the production, and
+//! accepts a match with either. Even when a switch falls in between, one of the two draws is
+//! always made in the same state as the production.
 //!
-//! # なぜ独立したテストファイルなのか
+//! # Why this is a separate test file
 //!
-//! ここでは `change_language` でローダーを切り替える。同じバイナリ内の他のテストと並行に
-//! 走ると、相手が読む言語を横から変えてしまう。結合テストはファイルごとに別プロセスなので、
-//! この 1 ファイルを専有させて隔離する（`tests/error_locale_deferral_test.rs` /
-//! `tests/auth_callback_page_locale_test.rs` と同じ理由・同じ形で、テストは 1 本だけ）。
+//! Here the loader is switched with `change_language`. Running in parallel with other tests in
+//! the same binary would change the language they read from under them. Integration tests run as
+//! separate processes per file, so this one file is given to itself to isolate it (the same reason
+//! and the same shape as `tests/error_locale_deferral_test.rs` /
+//! `tests/auth_callback_page_locale_test.rs`, with only one test).
 //!
-//! **プロセスが未初期化で始まる**ことにも依存している。`None → Some` の遷移は 1 プロセスに
-//! 1 回しか作れず（`change_language` は `None` へ戻さない）、起票時の競合はまさにその遷移
-//! なので、ここを他のテストと共有するわけにいかない。
+//! It also depends on **the process starting uninitialized**. The `None → Some` transition can be
+//! made only once per process (`change_language` never returns to `None`), and the race at filing
+//! was exactly that transition, so this cannot be shared with other tests.
 
 use nextfiler::infrastructure::i18n;
 
-/// 産出の前後で値が変わらないキー（`WSL` は en / ja 共通）。ローダーの**初期化**を跨ぐ
-/// 検査に使う——未初期化なら ID、初期化済みなら `WSL` で、確実に食い違う。
+/// A key whose value does not change across the production (`WSL` is common to en and ja). Used
+/// for the check that spans the loader's **initialization** — the ID when uninitialized, `WSL`
+/// when initialized, so they reliably differ.
 const SHARED_KEY: &str = "tree-section-wsl";
 
-/// en と ja で値が違うキー（`Home` / `ホーム`）。**言語の切り替え**を跨ぐ検査に使う。
+/// A key whose value differs between en and ja (`Home` / `ホーム`). Used for the check that spans
+/// a **language switch**.
 const TRANSLATED_KEY: &str = "tree-home";
 
 #[test]
 fn the_predicate_survives_a_switch_while_the_value_is_produced() {
-    // ── 1. 未初期化のまま産出すれば、素直に一致する ──────────────────────
+    // ── 1. Producing while uninitialized matches straightforwardly ───────────
     assert_eq!(
         i18n::current_language_code(),
         None,
-        "このプロセスは未初期化で始まるはず（他のテストが混ざっている）"
+        "this process should start uninitialized (other tests are mixed in)"
     );
     let unresolved = i18n::resolved_like(SHARED_KEY, || i18n::tr(SHARED_KEY))
-        .expect("未初期化なら両辺とも ID で一致する");
+        .expect("when uninitialized, both sides are the ID and match");
     assert_eq!(unresolved, SHARED_KEY);
 
-    // ── 2. 産出の最中に初期化が完了する（起票時の競合そのもの）──────────
+    // ── 2. The initialization completes while producing (the race at filing itself) ──
     //
-    // `None → Some` は 1 プロセスに 1 回しか作れないので、ここで使い切る。
+    // `None → Some` can be made only once per process, so it is used up here.
     let produced = i18n::resolved_like(SHARED_KEY, || {
-        let text = i18n::tr(SHARED_KEY); // まだ未初期化 → ID
-        i18n::change_language(Some("en".to_string())).expect("en へ切り替えられるはず");
+        let text = i18n::tr(SHARED_KEY); // still uninitialized → ID
+        i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         text
     })
-    .expect("産出の最中に初期化が完了しても、産出時点の値は解決結果と認められるはず");
+    .expect("even if the initialization completes mid-production, the value at production time should be accepted as a resolved result");
 
-    // 期待値を**産出の後に 1 回だけ**引く形（＝直す前の書き方）なら食い違っていたこと。
-    // これが無いと、上の `expect` が「そもそも切り替えが起きていない」ために通ったのか
-    // 区別できない。
-    assert_eq!(produced, SHARED_KEY, "産出時点は未初期化だった");
+    // That the form that draws the expected value **only once after the production** (= the way
+    // it was written before the fix) would have mismatched.
+    // Without this, we cannot tell whether the `expect` above passed because "no switch happened
+    // at all".
+    assert_eq!(
+        produced, SHARED_KEY,
+        "it was uninitialized at production time"
+    );
     assert_ne!(
         produced,
         i18n::tr(SHARED_KEY),
-        "切り替えが実際に起きていない。この検査が空回りしている"
+        "the switch did not actually happen; this check is vacuous"
     );
 
-    // ── 3. 産出の直前に言語が切り替わる（期待値の「後」の側が効く）────────
+    // ── 3. The language switches right before the production (the "after" draw is what counts) ──
     let switched = i18n::resolved_like(TRANSLATED_KEY, || {
-        i18n::change_language(Some("ja".to_string())).expect("ja へ切り替えられるはず");
-        i18n::tr(TRANSLATED_KEY) // ja で解決
+        i18n::change_language(Some("ja".to_string())).expect("switching to ja should succeed");
+        i18n::tr(TRANSLATED_KEY) // resolved in ja
     })
-    .expect("産出の直前に切り替わっても、産出時点の値は解決結果と認められるはず");
-    assert_eq!(switched, i18n::tr(TRANSLATED_KEY), "ja で解決されている");
+    .expect("even if it switches right before the production, the value at production time should be accepted as a resolved result");
+    assert_eq!(switched, i18n::tr(TRANSLATED_KEY), "it is resolved in ja");
     assert_ne!(
         switched, TRANSLATED_KEY,
-        "ja の訳文が引けていない（カタログの読み込みが効いていない）"
+        "the ja translation was not drawn (the catalog loading is not working)"
     );
 
-    // ── 4. 別のキーから来た値は通さない ────────────────────────────────
+    // ── 4. A value that came from a different key is not let through ─────────
     //
-    // 「前後どちらかと一致すればよい」を緩めすぎると、何を渡しても通る述語になる。
+    // If "a match with either of before and after is enough" is loosened too much, the predicate
+    // passes whatever is given.
     i18n::resolved_like(TRANSLATED_KEY, || i18n::tr(SHARED_KEY))
-        .expect_err("別のキーの解決結果を通してはならない");
+        .expect_err("the resolved result of a different key must not pass");
     i18n::resolved_like(TRANSLATED_KEY, || "まったく別の文字列".to_string())
-        .expect_err("解決結果でない文字列を通してはならない");
+        .expect_err("a string that is not a resolved result must not pass");
 }

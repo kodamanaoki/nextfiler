@@ -1,46 +1,51 @@
-//! ジョブ由来モーダルを開く型の集合を固定する（#1475）。
+//! Pins down the set of types that open a job-originated modal (#1475).
 //!
-//! # 何を守るか
+//! # What this protects
 //!
-//! `Win32JobUiDelegate`（`src/presentation/windows/job_ui_delegate.rs`）は**ワーカースレッドで
-//! モーダルループを回す**意図的な例外（#1958）で、その module doc は安全である根拠を列挙して
-//! いる。そのうちの 1 点「ジョブ由来のモーダルが 2 枚同時に出ることは無い」は、この型の門
-//! （`modal_gate`）が `JobUiDelegate` の 2 メソッドを直列にすることで成り立つ。門が全経路を
-//! 覆うのは、`JobContext::ui` を叩く型がどれも `Arc<dyn JobUiDelegate>` 越しに同じ
-//! 1 インスタンスへ届くからで、doc はその型を名指しで 6 つ挙げている。ここではその集合を
-//! 固定し、7 つ目が生えたら doc の一覧を揃えさせる。
+//! `Win32JobUiDelegate` (`src/presentation/windows/job_ui_delegate.rs`) is a deliberate exception
+//! that **runs a modal loop on a worker thread** (#1958), and its module doc lists the grounds on
+//! which this is safe. One of them, "two job-originated modals never appear at the same time",
+//! holds because the gate of this type (`modal_gate`) serializes the two methods of
+//! `JobUiDelegate`. The gate covers every route because every type that calls `JobContext::ui`
+//! reaches the same single instance through `Arc<dyn JobUiDelegate>`, and the doc names six such
+//! types. This file pins that set down, so that when a seventh appears the list in the doc has to
+//! be brought in line.
 //!
-//! # 経緯（#1475 より前の前提）
+//! # History (the premise before #1475)
 //!
-//! 起票時点の根拠は別だった——**当時の 4 型（`CopyJob` / `MoveJob` / `ExtractJob` /
-//! `SyncApplyJob`）がどれも `lane()` を実装しない＝既定の
-//! `JobLane::Exclusive`（当時は単一ワーカーの直列実行）である**こと。この検査はまずその前提を
-//! 固定する形で入り（`documented_ctx_ui_users_do_not_implement_lane`）、Exclusive レーンが
-//! キーの交わらないジョブを並走させるようになった時点で、排他の根拠が門へ移ったので
-//! その 1 本を退役させた。**`lane()` の有無はもう安全性と無関係**で、縛り続けると
-//! 「なぜこの 4 型だけレーンを変えてはいけないのか」という嘘の規則が残る。
-//! 門そのものの振る舞いは `job_ui_delegate.rs` の
-//! `a_second_job_modal_waits_for_the_first_to_close` が関門つきモックで固定している。
+//! The ground at the time the Issue was filed was different — **the 4 types of that time (`CopyJob`
+//! / `MoveJob` / `ExtractJob` / `SyncApplyJob`) all implemented no `lane()`, i.e. they had the
+//! default `JobLane::Exclusive` (at that time serialized execution on a single worker)**. This
+//! check first came in as a form that pins down that premise
+//! (`documented_ctx_ui_users_do_not_implement_lane`); once the Exclusive lane started to run jobs
+//! with disjoint keys in parallel, the ground of the exclusion moved to the gate, so that one test
+//! was retired. **Whether `lane()` is implemented no longer has anything to do with safety**, and
+//! keeping it pinned would leave a false rule behind: "why must only these 4 types never change
+//! their lane?". The behavior of the gate itself is pinned by
+//! `a_second_job_modal_waits_for_the_first_to_close` in `job_ui_delegate.rs`, with a mock that has
+//! a gate.
 //!
-//! # 縛りの形
+//! # The form of the pin
 //!
-//! `src/` の製品コードを `syn` で辿り、`JobContext` 型の引数 `ctx` に対する `ctx.ui` の参照を
-//! 拾って、それを囲む `impl` の Self 型を集める。
+//! This walks the production code of `src/` with `syn`, picks up the references to `ctx.ui` on an
+//! argument `ctx` of type `JobContext`, and collects the Self types of the `impl`s that enclose
+//! them.
 //!
-//! 1. 集合が [`DOCUMENTED_USERS`] と**一致する**（増えても減っても赤）
-//! 2. 拾えた件数の下限（陽性対照, #1411）——全ファイルが「対象外」に倒れても
-//!    `assert!(offenders.is_empty())` は緑になるので、件数そのものも固定する
+//! 1. The set **equals** [`DOCUMENTED_USERS`] (red whether it grows or shrinks)
+//! 2. A lower bound on the number found (positive control, #1411) — even if every file falls to
+//!    "out of scope", `assert!(offenders.is_empty())` stays green, so the count itself is pinned
+//!    too
 //!
-//! # 走査器が見なければならないもの
+//! # What the scanner has to see
 //!
-//! **inherent impl。** `SyncApplyJob` の `ctx.ui` は `impl FileJob for SyncApplyJob` の**外**の
-//! `impl SyncApplyJob`（inherent）にある。`impl FileJob` のブロックだけを見る走査器は 4 件の
-//! うちこれだけ取り逃がす（#1940 の「検査で縛った範囲は走査器が見えている範囲でしかない」と
-//! 同じ形）。[`the_scanner_sees_inherent_impls`] がこの取りこぼしを固定する。
+//! **Inherent impls.** The `ctx.ui` of `SyncApplyJob` is in an `impl SyncApplyJob` (inherent)
+//! **outside** `impl FileJob for SyncApplyJob`. A scanner that looks only at the `impl FileJob`
+//! blocks misses just this one of the 4 (the same shape as "the range a check pins down is only the
+//! range the scanner can see" in #1940). [`the_scanner_sees_inherent_impls`] pins down this miss.
 //!
-//! `mod tests` は落として製品側だけを数える（#1980）。`syn` を使うのは
-//! `tests/unsafe_send_sync_test.rs`（#2044）と同じ理由——`grep` は doc コメントの中の
-//! `ctx.ui` まで数え、囲っている `impl` を知る術も無い。
+//! `mod tests` is dropped, so that only the production side is counted (#1980). `syn` is used for
+//! the same reason as in `tests/unsafe_send_sync_test.rs` (#2044) — `grep` also counts the `ctx.ui`
+//! inside doc comments, and has no way to know the enclosing `impl`.
 
 mod common;
 use common::{rel, rust_files};
@@ -49,10 +54,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use syn::visit::Visit;
 
-/// `JobContext::ui` を叩くと文書化されているジョブ型。`Win32JobUiDelegate` の module doc と
-/// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 6 つを挙げている
-/// （5 つ目の `CreateLinksJob` は #1342。宛先の同名衝突をコピーと同じ `ConflictResolver` で捌く。
-/// 6 つ目の `DiffFetchJob` は #1382。差分ツールへ渡す取得で暗号化書庫の鍵を尋ねる）。
+/// The job types documented as calling `JobContext::ui`. The module doc of `Win32JobUiDelegate` and
+/// `docs/dev/architecture/job_queue_visibility.md` (premise 3) list the same six (the fifth,
+/// `CreateLinksJob`, is #1342: it handles a name collision at the destination with the same
+/// `ConflictResolver` as copy. The sixth, `DiffFetchJob`, is #1382: its fetch for handing over to
+/// the diff tool asks for the key of an encrypted archive).
 const DOCUMENTED_USERS: [&str; 6] = [
     "CopyJob",
     "MoveJob",
@@ -62,30 +68,32 @@ const DOCUMENTED_USERS: [&str; 6] = [
     "DiffFetchJob",
 ];
 
-/// ジョブのトレイト。陽性対照で「文書化された全型の impl が見えている」ことを数えるのに使う。
+/// The job trait. Used by the positive control to count that "the impl of every documented type is
+/// visible".
 const JOB_TRAIT: &str = "FileJob";
 
-/// 製品コードにある `ctx.ui` の参照の**件数**（陽性対照, #1411）。型の集合とは別に固定する。
+/// The **number** of `ctx.ui` references in the production code (positive control, #1411). Pinned
+/// separately from the set of types.
 ///
-/// 1 型 1 件ではない——`CopyJob` / `MoveJob` は `ConflictResolver`（上書き確認）と
-/// `JobArchivePassword`（書庫から外へ運ぶときの鍵の調達先、#2187）の 2 件ずつ持ち、
-/// `CopyJob` はさらにコピー後の検証（#1387）で出所の書庫を読み直すための `JobArchivePassword`
-/// をもう 1 件持つ（計 3 件）。`ExtractJob` / `SyncApplyJob` / `CreateLinksJob` / `DiffFetchJob`
-/// は 1 件ずつ。
+/// It is not one per type — `CopyJob` / `MoveJob` have two each: `ConflictResolver` (overwrite
+/// confirmation) and `JobArchivePassword` (the source of the key when carrying out of an archive,
+/// #2187), and `CopyJob` has one more `JobArchivePassword` for re-reading the source archive in the
+/// post-copy verification (#1387) (3 in total). `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` /
+/// `DiffFetchJob` have one each.
 const KNOWN_USE_COUNT: usize = 9;
 
-/// `ctx.ui` の参照 1 件。
+/// One `ctx.ui` reference.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UiUse {
     file: String,
     line: usize,
-    /// 囲んでいる `impl` の Self 型。`impl` の外（自由関数）なら `<free fn 名前>`。
+    /// The Self type of the enclosing `impl`. `<free fn name>` outside an `impl` (a free function).
     owner: String,
-    /// 囲んでいる `impl` が inherent impl か（trait impl でない）。
+    /// Whether the enclosing `impl` is an inherent impl (not a trait impl).
     inherent: bool,
 }
 
-/// `impl FileJob for <型>` 1 件。
+/// One `impl FileJob for <type>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct JobImpl {
     file: String,
@@ -98,7 +106,8 @@ struct Scan {
     job_impls: Vec<JobImpl>,
 }
 
-/// 囲んでいる `impl` の情報。関数の入れ子（クロージャ・内部関数）を越えても変わらない。
+/// Information about the enclosing `impl`. It does not change across nested functions (closures,
+/// inner functions).
 #[derive(Clone)]
 struct ImplFrame {
     self_ty: String,
@@ -109,9 +118,10 @@ struct Visitor<'a> {
     file: &'a str,
     out: Scan,
     impls: Vec<ImplFrame>,
-    /// いま辿っている関数のうち、`JobContext` 型で受けている引数名。関数の入れ子で積む。
+    /// Among the functions being walked now, the names of the arguments received as `JobContext`.
+    /// Stacked with the nesting of functions.
     ctx_params: Vec<BTreeSet<String>>,
-    /// 自由関数の名前（`impl` の外で `ctx.ui` に当たったときの所有者表示用）。
+    /// The names of free functions (to show the owner when `ctx.ui` is hit outside an `impl`).
     free_fns: Vec<String>,
 }
 
@@ -124,7 +134,7 @@ fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// 型が `JobContext`（参照・ライフタイム・ジェネリクス付きを含む）か。
+/// Whether the type is `JobContext` (including with a reference, lifetime or generics).
 fn is_job_context(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Reference(r) => is_job_context(&r.elem),
@@ -137,7 +147,7 @@ fn is_job_context(ty: &syn::Type) -> bool {
     }
 }
 
-/// 関数シグネチャから `JobContext` 型の引数名を集める。
+/// Collects the names of the `JobContext` arguments from a function signature.
 fn job_context_params(sig: &syn::Signature) -> BTreeSet<String> {
     sig.inputs
         .iter()
@@ -158,14 +168,14 @@ fn type_name(ty: &syn::Type) -> String {
             .segments
             .last()
             .map(|s| s.ident.to_string())
-            .unwrap_or_else(|| "<型>".into()),
-        _ => "<型>".into(),
+            .unwrap_or_else(|| "<type>".into()),
+        _ => "<type>".into(),
     }
 }
 
 impl<'ast> Visit<'ast> for Visitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        // 製品側だけを数える（#1980）。
+        // Count only the production side (#1980).
         if is_cfg_test(&node.attrs) {
             return;
         }
@@ -224,8 +234,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         let Some(base_ident) = base.path.get_ident().map(|i| i.to_string()) else {
             return;
         };
-        // 一番内側の関数のシグネチャから見える `JobContext` 引数だけを数える。クロージャは
-        // 関数の中にあるので、囲む関数の引数がそのまま見える。
+        // Count only the `JobContext` arguments visible from the signature of the innermost
+        // function. A closure is inside a function, so the arguments of the enclosing function are
+        // visible as they are.
         let in_scope = self
             .ctx_params
             .iter()
@@ -255,7 +266,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
 
 fn scan_source(file: &str, src: &str) -> Scan {
     let ast =
-        syn::parse_file(src).unwrap_or_else(|e| panic!("{file} を Rust として解析できない: {e}"));
+        syn::parse_file(src).unwrap_or_else(|e| panic!("{file} cannot be parsed as Rust: {e}"));
     let mut visitor = Visitor {
         file,
         out: Scan::default(),
@@ -276,8 +287,9 @@ fn scan_repo() -> Scan {
             continue;
         }
         let src = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
-        // `JobContext` を綴らないファイルに `ctx.ui` も `impl FileJob` も無い（必要条件）。
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        // A file that does not spell `JobContext` has neither `ctx.ui` nor `impl FileJob` (a
+        // necessary condition).
         if !src.contains("JobContext") && !src.contains(JOB_TRAIT) {
             continue;
         }
@@ -288,7 +300,7 @@ fn scan_repo() -> Scan {
     }
     assert!(
         scanned >= 2,
-        "走査対象が {scanned} ファイルしかない。`jobs.rs` と `job_manager.rs` だけでも 2 つある"
+        "only {scanned} files scanned; `jobs.rs` and `job_manager.rs` alone make 2"
     );
     out.ui_uses.sort();
     out.job_impls.sort();
@@ -303,9 +315,10 @@ fn ctx_ui_users_are_exactly_the_documented_ones() {
     assert_eq!(
         found,
         documented,
-        "`JobContext::ui` を叩く型の集合が `Win32JobUiDelegate` の module doc と食い違う。\n\
-         実測:\n{}\n\
-         増やしたなら doc（job_ui_delegate.rs / job_queue_visibility.md）とこの一覧を揃える。",
+        "The set of types that call `JobContext::ui` disagrees with the module doc of \
+         `Win32JobUiDelegate`.\nMeasured:\n{}\n\
+         If you added one, bring the doc (job_ui_delegate.rs / job_queue_visibility.md) and this \
+         list in line.",
         scan.ui_uses
             .iter()
             .map(|u| format!(
@@ -313,35 +326,32 @@ fn ctx_ui_users_are_exactly_the_documented_ones() {
                 u.file,
                 u.line,
                 u.owner,
-                if u.inherent {
-                    "（inherent impl）"
-                } else {
-                    ""
-                }
+                if u.inherent { " (inherent impl)" } else { "" }
             ))
             .collect::<Vec<_>>()
             .join("\n")
     );
 }
 
-/// 陽性対照。走査が空振りしていれば上の 2 本は「対象外」で緑になりうる。
+/// Positive control. If the scan whiffs, the two above can go green as "out of scope".
 #[test]
 fn the_scan_finds_the_known_uses() {
     let scan = scan_repo();
     assert_eq!(
         scan.ui_uses.len(),
         KNOWN_USE_COUNT,
-        "`ctx.ui` の参照は {KNOWN_USE_COUNT} 件のはず: {:?}",
+        "there should be {KNOWN_USE_COUNT} references to `ctx.ui`: {:?}",
         scan.ui_uses
     );
-    // 参照は `jobs.rs` と、ジョブを別ファイルに切り出した `diff_fetch.rs`（#1382）にだけある。
-    // それ以外の場所で拾えたなら、走査器がジョブ以外を見ている。
+    // The references are only in `jobs.rs` and in `diff_fetch.rs` (#1382), where the job was split
+    // out into its own file. If one is found anywhere else, the scanner is looking at something
+    // other than jobs.
     assert!(
         scan.ui_uses.iter().all(|u| matches!(
             u.file.as_str(),
             "src/application/job_manager/jobs.rs" | "src/application/job_manager/diff_fetch.rs"
         )),
-        "参照は `jobs.rs` と `diff_fetch.rs` にだけあるはず: {:?}",
+        "the references should be only in `jobs.rs` and `diff_fetch.rs`: {:?}",
         scan.ui_uses
     );
     assert_eq!(
@@ -350,33 +360,33 @@ fn the_scan_finds_the_known_uses() {
             .filter(|u| u.file == "src/application/job_manager/diff_fetch.rs")
             .count(),
         1,
-        "`DiffFetchJob` の参照（鍵の調達先）は 1 件のはず: {:?}",
+        "there should be 1 reference from `DiffFetchJob` (the source of the key): {:?}",
         scan.ui_uses
     );
-    // `SyncApplyJob` の参照は inherent impl にある。ここが trait impl 扱いで拾われている
-    // なら走査器が別の場所を見ている。
+    // The reference of `SyncApplyJob` is in an inherent impl. If it is picked up here as a trait
+    // impl, the scanner is looking at a different place.
     let sync = scan
         .ui_uses
         .iter()
         .find(|u| u.owner == "SyncApplyJob")
-        .expect("SyncApplyJob の参照");
+        .expect("the reference of SyncApplyJob");
     assert!(
         sync.inherent,
-        "SyncApplyJob の `ctx.ui` は inherent impl の中にある"
+        "the `ctx.ui` of SyncApplyJob is inside an inherent impl"
     );
-    // 文書化された全型の `impl FileJob` が見えていることも固定する（集合の一致は `ctx.ui` の側だけで
-    // 決まるので、impl の走査が空振りしても気付けない）。
+    // Also pin down that the `impl FileJob` of every documented type is visible (the match of the
+    // set is decided on the `ctx.ui` side alone, so a whiff of the impl scan would go unnoticed).
     for ty in DOCUMENTED_USERS {
         assert!(
             scan.job_impls.iter().any(|i| i.ty == ty),
-            "`impl {JOB_TRAIT} for {ty}` が見つからない: {:?}",
+            "`impl {JOB_TRAIT} for {ty}` not found: {:?}",
             scan.job_impls
         );
     }
 }
 
-/// 走査器の固定: inherent impl・trait impl・自由関数・クロージャ越し・`mod tests` の落とし・
-/// `JobContext` 以外の `.ui`。
+/// Pins down the scanner: an inherent impl, a trait impl, a free function, across a closure,
+/// dropping `mod tests`, and a `.ui` of something other than `JobContext`.
 #[test]
 fn the_scanner_sees_inherent_impls() {
     let src = r#"
@@ -392,7 +402,7 @@ fn the_scanner_sees_inherent_impls() {
             fn execute(&self, ctx: &JobContext) -> R { self.inner(ctx) }
         }
         impl FileJob for C {
-            // `state` は JobContext ではないので数えない。
+            // `state` is not a JobContext, so it is not counted.
             fn execute(&self, ctx: &JobContext, state: &State) -> R { state.ui.beep() }
         }
         fn free(ctx: &JobContext) { touch(ctx.ui) }

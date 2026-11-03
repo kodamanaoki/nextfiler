@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-  <!-- このペインを逆ペインに合わせる: 2 枚のパネル＋左向き矢印 -->
+  <!-- Make this pane match the opposite pane: two panels + left-pointing arrow -->
   <path d="M1.5 1.5h5v7h-5z M9.5 1.5h5v7h-5z"/>
   <path d="M13.5 12.5h-11 M5 10l-2.5 2.5L5 15"/>
 </svg>

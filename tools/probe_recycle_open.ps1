@@ -1,15 +1,17 @@
-# #1672 の実機検証: ごみ箱の項目を Enter で開いたときに何が起きるかを機械判定する。
+# Verification on a real machine for #1672: decide mechanically what happens when an item in the
+# Recycle Bin is opened with Enter.
 #
-# 観測点（キャプチャ判読に頼らない）:
-#   - アドレス ComboBox（ctrl id 1）の WM_GETTEXT ... 遷移したか
-#   - ステータスバー（ctrl id 3）の WM_GETTEXT ... 何件の一覧を見ているか
-#   - トップレベル窓のクラス列挙 ... `#32770`（モーダル）/ `NextFilerToast`（トースト）
+# Observation points (not relying on reading captures):
+#   - WM_GETTEXT of the address ComboBox (ctrl id 1) ... whether it navigated
+#   - WM_GETTEXT of the status bar (ctrl id 3) ... how many items of the listing it is showing
+#   - Enumeration of the classes of top-level windows ... `#32770` (modal) / `NextFilerToast` (toast)
 #
-# 使い方:
-#   pwsh -File tools/probe_recycle_open.ps1 -Exe <path> [-Query <名前>] [-Label <見出し>]
-#   -Query を渡すと `search://shell://::{645FF040-…}?q=<名前>` で起動する（#1586 の経路。
-#   ごみ箱の一覧は外から VK_HOME/VK_UP でカーソルを動かせないので、結果を 1 件に絞って
-#   行選択の問題ごと消す）。
+# Usage:
+#   pwsh -File tools/probe_recycle_open.ps1 -Exe <path> [-Query <name>] [-Label <label>]
+#   When -Query is given, it starts with `search://shell://::{645FF040-…}?q=<name>` (the route of
+#   #1586. The cursor in the Recycle Bin listing cannot be moved from outside with
+#   VK_HOME/VK_UP, so the results are narrowed to 1 item to remove the row-selection problem
+#   altogether).
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [string]$Query = "",
@@ -71,9 +73,10 @@ function Get-TopLevel([int]$targetPid) {
     [void][W]::EnumWindows($cb, [IntPtr]::Zero)
     return $list
 }
-# `$RequireVisible` は一覧（id=5）用。単一ペイン時代の**非可視の残骸**があるため。
-# 逆にアドレス ComboBox（id=1）はパンくずモードでは非可視だが現在地に追随するので、
-# 可視性で絞ると掴めず「遷移していない」と誤読する（両方 '' で一致してしまう）。
+# `$RequireVisible` is for the listing (id=5), because there are **invisible leftovers** from the
+# single-pane days. Conversely, the address ComboBox (id=1) is invisible in breadcrumb mode but
+# follows the current location, so narrowing by visibility cannot grab it and misreads it as "did
+# not navigate" (both are '' and so match).
 function Get-Child([IntPtr]$main, [int]$id, [bool]$RequireVisible) {
     $script:found = [IntPtr]::Zero
     $script:wantId = $id
@@ -89,7 +92,7 @@ function Get-Child([IntPtr]$main, [int]$id, [bool]$RequireVisible) {
     [void][W]::EnumChildWindows($main, $cb, [IntPtr]::Zero)
     return $script:found
 }
-# 静的子（Static）の文言を全部読む。モーダルの本文はここに載る。
+# Read all the texts of the static children (Static). The body of a modal is carried here.
 function Get-DialogText([IntPtr]$dlg) {
     $script:texts = New-Object System.Collections.ArrayList
     $cb = [W+EnumProc] {
@@ -103,17 +106,18 @@ function Get-DialogText([IntPtr]$dlg) {
     return ($script:texts -join " | ")
 }
 
-# 他セッションのインスタンスが居ると argv が単一インスタンス IPC で転送される。**他人は殺さず
-# 空くまで待つ**（別 worktree の検証が走っていることがある）。
+# If an instance of another session exists, argv is forwarded over the single-instance IPC.
+# **Do not kill someone else's; wait until it frees up** (a verification in another worktree may be
+# running).
 for ($i = 0; $i -lt 240; $i++) {
     $existing = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'nextfiler*' })
     if ($existing.Count -eq 0) { break }
-    if ($i -eq 0) { Write-Host "  他インスタンス待ち（PID: $($existing.Id -join ','))" }
+    if ($i -eq 0) { Write-Host "  waiting for another instance (PID: $($existing.Id -join ','))" }
     Start-Sleep -Seconds 5
 }
 $existing = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'nextfiler*' })
 if ($existing.Count -gt 0) {
-    throw "nextfiler が起動したまま空かなかった（PID: $($existing.Id -join ',')）。単一インスタンス転送を避けるため中止します。"
+    throw "nextfiler was still running and did not free up (PID: $($existing.Id -join ',')). Aborting to avoid the single-instance forwarding."
 }
 
 $argv = if ($Query) { "search://shell://$BIN`?q=$Query" } else { $BIN }
@@ -124,29 +128,30 @@ Write-Host "argv: $argv"
 $proc = Start-Process -FilePath $Exe -ArgumentList $argv -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 try {
-    # メイン窓が出るまで待つ
+    # Wait until the main window appears
     $main = [IntPtr]::Zero
     for ($i = 0; $i -lt 100; $i++) {
         Start-Sleep -Milliseconds 200
         $w = Get-TopLevel $proc.Id | Where-Object { $_.Class -eq 'NextFilerMainWindow' } | Select-Object -First 1
         if ($w) { $main = $w.H; break }
     }
-    if ($main -eq [IntPtr]::Zero) { throw "メイン窓が出なかった" }
+    if ($main -eq [IntPtr]::Zero) { throw "the main window did not appear" }
 
-    # 先行モーダル（更新チェックの失敗など）はコマンドを飲むので先に確認する
+    # A preceding modal (such as a failed update check) swallows commands, so check for it first
     $pre = Get-TopLevel $proc.Id | Where-Object { $_.Class -eq '#32770' }
     if ($pre) {
-        foreach ($d in $pre) { Write-Host "  [先行モーダル] $($d.Title): $(Get-DialogText $d.H)" }
-        throw "操作前にモーダルが出ている。手順を中止する。"
+        foreach ($d in $pre) { Write-Host "  [preceding modal] $($d.Title): $(Get-DialogText $d.H)" }
+        throw "a modal is showing before the operation. Aborting the procedure."
     }
 
     $addrHwnd = Get-Child $main 1 $false
     $statusHwnd = Get-Child $main 3 $false
     $listHwnd = Get-Child $main 5 $true
-    if ($addrHwnd -eq [IntPtr]::Zero) { throw "アドレス ComboBox（ctrl id 1）が見つからない" }
-    if ($listHwnd -eq [IntPtr]::Zero) { throw "一覧（ctrl id 5）が見つからない" }
+    if ($addrHwnd -eq [IntPtr]::Zero) { throw "the address ComboBox (ctrl id 1) was not found" }
+    if ($listHwnd -eq [IntPtr]::Zero) { throw "the listing (ctrl id 5) was not found" }
 
-    # 列挙が落ち着くまで、ステータスバーが変化しなくなるのを待つ（件数を早取りしない）
+    # Until the enumeration settles, wait for the status bar to stop changing (do not take the
+    # count early)
     $prev = ""; $stable = 0
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 400
@@ -159,7 +164,7 @@ try {
     $statusBefore = Get-Text $statusHwnd
     Write-Host "  before: addr='$addrBefore'  status='$statusBefore'"
 
-    # 一覧へ Win32 フォーカスを移してから Enter を Post する
+    # Move the Win32 focus to the listing, then post Enter
     $selfTid = [W]::GetCurrentThreadId()
     $appTid = [W]::GetWindowThreadProcessId($main, [ref]$null)
     [void][W]::AttachThreadInput($selfTid, $appTid, $true)
@@ -171,7 +176,7 @@ try {
     [void][W]::PostMessageW($listHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]0)   # WM_KEYDOWN VK_RETURN
     [void][W]::PostMessageW($listHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]0)   # WM_KEYUP
 
-    # トーストの寿命は 3000ms。窓の列挙は早めに何度も取る。
+    # The life of a toast is 3000ms. Take the window enumeration early and many times.
     $sawToast = $false; $modals = @(); $shot = ""
     for ($i = 0; $i -lt 12; $i++) {
         Start-Sleep -Milliseconds 250
@@ -179,7 +184,7 @@ try {
         $t = @($tops | Where-Object { $_.Class -eq 'NextFilerToast' })
         if ($t.Count -gt 0) {
             $sawToast = $true
-            # 文言はクロスプロセスでは読めないので、トースト窓だけを撮る（480x84 程度）。
+            # The text cannot be read across processes, so capture only the toast window (about 480x84).
             if (-not $shot) {
                 $r = New-Object W+RECT
                 if ([W]::GetWindowRect($t[0].H, [ref]$r)) {

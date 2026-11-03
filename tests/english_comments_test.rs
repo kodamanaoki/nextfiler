@@ -1,9 +1,10 @@
-//! Comments and scripts are English, except the files still waiting for translation (#2596).
+//! Comments, messages and scripts are English (#2596).
 //!
 //! # Why a list that can only shrink
 //!
-//! The comments move to English one unit at a time (D4-1 #2859 … D4-14 #2872). While that runs,
-//! the same two things go wrong silently as with the documents (`tests/english_docs_test.rs`):
+//! The comments moved to English one unit at a time (D4-1 #2859 … D4-14 #2872), and the list has
+//! been empty since. While that ran, the same two things went wrong silently as with the documents
+//! (`tests/english_docs_test.rs`):
 //!
 //! - a **new** file is written with Japanese comments out of habit, and the work to translate grows
 //!   behind the translators' backs;
@@ -16,11 +17,13 @@
 //!
 //! # What is checked
 //!
-//! - **Rust sources**: the comments, doc comments included. String literals are not checked here —
-//!   Japanese test data is legitimate (policy §2), and telling it apart from log, panic and
-//!   assertion messages is left to D4-14 (#2872). Inside a comment, Japanese quoted in a code span
-//!   (`` `決算資料.xlsx` ``, also when it wraps across lines) or a code fence is test data and is
-//!   allowed.
+//! - **Rust sources**: the comments, doc comments included. Inside a comment, Japanese quoted in a
+//!   code span (`` `決算資料.xlsx` ``, also when it wraps across lines) or a code fence is test data
+//!   and is allowed.
+//! - **Log, panic and assertion messages** of the Rust sources (D4-14, #2872): only the message
+//!   argument ([`messages`]), with the same code-span rule. The other string literals are not
+//!   checked — Japanese test data is legitimate (policy §2), and it is told apart from a message by
+//!   its position: `assert_eq!(name, "決算.xlsx")` compares data, its third argument is the message.
 //! - **Every other tracked text file** (scripts, workflows, manifests, `Cargo.toml`, icons, …): the
 //!   whole file. Markdown is left to `tests/english_docs_test.rs`, the catalogs stay translated
 //!   (policy §2), and `tests/fixtures/` is test data.
@@ -47,6 +50,8 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
 /// below passes on nothing.
 const MIN_RUST_FILES: usize = 900;
 const MIN_OTHER_FILES: usize = 50;
+/// Lower bound for the messages [`messages`] finds in the files outside the pending list.
+const MIN_MESSAGES: usize = 15_000;
 
 struct Pending {
     /// `(unit heading, path)` in file order.
@@ -206,6 +211,178 @@ fn japanese_comment_lines(src: &str) -> Vec<usize> {
     lines
 }
 
+/// The log macros, which take the message first (after an optional `target: …`). Bare names count
+/// too: `use log::debug;` is how `src/domain/virtual_path/parser.rs` calls them.
+const LOG_MACROS: &[&str] = &["error", "warn", "info", "debug", "trace"];
+
+/// The other macros whose message is checked, with the index of the message argument.
+const MESSAGE_MACROS: &[(&str, usize)] = &[
+    ("panic", 0),
+    ("unreachable", 0),
+    ("todo", 0),
+    ("unimplemented", 0),
+    ("assert", 1),
+    ("debug_assert", 1),
+    ("assert_eq", 2),
+    ("assert_ne", 2),
+    ("debug_assert_eq", 2),
+    ("debug_assert_ne", 2),
+];
+
+/// The methods whose first argument is a message.
+const MESSAGE_METHODS: &[&str] = &["expect", "expect_err"];
+
+/// One message found by [`messages`]: its line and its value.
+struct Message {
+    line: usize,
+    value: String,
+}
+
+/// The messages of `src`: the first argument of a log macro (after `target: …`), of `panic!`,
+/// `unreachable!`, `todo!`, `unimplemented!`, `.expect(…)` and `.expect_err(…)`, and the message
+/// argument of `assert!` / `assert_eq!` / `assert_ne!` and their `debug_` forms — when that
+/// argument starts with a string literal. The other arguments are not messages: in
+/// `assert_eq!(name, "決算.xlsx", "…")` the second one is test data (policy §2).
+///
+/// The file is read as a token tree rather than an AST, so that a call inside another macro's
+/// arguments (`vec![…]`, a `macro_rules!` body, `tokio::select!`) is found too; an AST keeps those
+/// as unparsed tokens.
+fn messages(src: &str) -> Vec<Message> {
+    let tokens: proc_macro2::TokenStream = src
+        .parse()
+        .unwrap_or_else(|e| panic!("cannot tokenize the source: {e:?}"));
+    let mut out = Vec::new();
+    collect_messages(tokens, &mut out);
+    out
+}
+
+fn collect_messages(tokens: proc_macro2::TokenStream, out: &mut Vec<Message>) {
+    use proc_macro2::{Delimiter, TokenTree};
+
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let punct_at =
+        |i: usize, c: char| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (i, tree) in trees.iter().enumerate() {
+        let TokenTree::Ident(ident) = tree else {
+            if let TokenTree::Group(g) = tree {
+                collect_messages(g.stream(), out);
+            }
+            continue;
+        };
+        let name = ident.to_string();
+        // `name!(…)` / `name![…]` / `name!{…}`, or `.name(…)`.
+        let (index, args) = if punct_at(i + 1, '!') {
+            let Some(TokenTree::Group(g)) = trees.get(i + 2) else {
+                continue;
+            };
+            let index = if LOG_MACROS.contains(&name.as_str()) {
+                Some(0)
+            } else {
+                MESSAGE_MACROS
+                    .iter()
+                    .find(|(m, _)| *m == name)
+                    .map(|(_, index)| *index)
+            };
+            (index, g.stream())
+        } else if i > 0 && punct_at(i - 1, '.') && MESSAGE_METHODS.contains(&name.as_str()) {
+            match trees.get(i + 1) {
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    (Some(0), g.stream())
+                }
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        // The arguments themselves are visited by the `Group` arm when the loop reaches them.
+        let Some(mut index) = index else {
+            continue;
+        };
+        let args = split_arguments(args);
+        if LOG_MACROS.contains(&name.as_str()) {
+            let is_target = |arg: &[TokenTree]| {
+                matches!(arg, [TokenTree::Ident(t), TokenTree::Punct(p), ..]
+                    if t == "target" && p.as_char() == ':')
+            };
+            if args.first().is_some_and(|a| is_target(a)) {
+                index += 1;
+            }
+        }
+        let Some(lit) = args.get(index).and_then(|a| message_literal(a)) else {
+            continue;
+        };
+        if let syn::Lit::Str(s) = syn::Lit::new(lit.clone()) {
+            out.push(Message {
+                line: lit.span().start().line,
+                value: s.value(),
+            });
+        }
+    }
+}
+
+/// The string literal an argument starts with: the literal itself, or the format string of a
+/// `format!` / `format_args!` it starts with, behind an optional `&` (`.expect(&format!("…"))`).
+fn message_literal(arg: &[proc_macro2::TokenTree]) -> Option<proc_macro2::Literal> {
+    use proc_macro2::TokenTree;
+
+    let arg = match arg {
+        [TokenTree::Punct(p), rest @ ..] if p.as_char() == '&' => rest,
+        _ => arg,
+    };
+    match arg {
+        [TokenTree::Literal(lit), ..] => Some(lit.clone()),
+        [
+            TokenTree::Ident(name),
+            TokenTree::Punct(bang),
+            TokenTree::Group(g),
+            ..,
+        ] if (name == "format" || name == "format_args") && bang.as_char() == '!' => {
+            match g.stream().into_iter().next() {
+                Some(TokenTree::Literal(lit)) => Some(lit),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Splits a macro's or a call's arguments at the top-level commas. A comma between the angle
+/// brackets of a turbofish (`f::<A, B>()`) separates generic arguments, not call arguments; the
+/// other `<` and `>` (comparisons, `->`) are not brackets and are not counted.
+fn split_arguments(tokens: proc_macro2::TokenStream) -> Vec<Vec<proc_macro2::TokenTree>> {
+    use proc_macro2::TokenTree;
+
+    let mut args: Vec<Vec<TokenTree>> = vec![Vec::new()];
+    let mut angle_depth = 0usize;
+    for tree in tokens {
+        if let TokenTree::Punct(p) = &tree {
+            let current = args.last().expect("starts with one");
+            let after_path_separator = matches!(current.as_slice(),
+                [.., TokenTree::Punct(a), TokenTree::Punct(b)] if a.as_char() == ':' && b.as_char() == ':');
+            match p.as_char() {
+                '<' if after_path_separator || angle_depth > 0 => angle_depth += 1,
+                '>' if angle_depth > 0 => angle_depth -= 1,
+                ',' if angle_depth == 0 => {
+                    args.push(Vec::new());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        args.last_mut().expect("starts with one").push(tree);
+    }
+    args
+}
+
+/// The lines of the messages in `src` that contain Japanese outside code spans.
+fn japanese_message_lines(src: &str) -> Vec<usize> {
+    messages(src)
+        .into_iter()
+        .filter(|m| contains_japanese(&without_code(&m.value)))
+        .map(|m| m.line)
+        .collect()
+}
+
 /// What a file is checked for.
 enum Kind {
     Rust,
@@ -277,6 +454,96 @@ fn files_outside_the_pending_list_are_english() {
          the same unit:\n{}",
         japanese.join("\n")
     );
+}
+
+#[test]
+fn log_panic_and_assertion_messages_are_english() {
+    let pending = pending();
+    let listed = pending.paths();
+    let mut scanned = 0;
+    let mut japanese = Vec::new();
+    for (rel, kind, text) in scanned_files() {
+        if !matches!(kind, Kind::Rust) || listed.contains(rel.as_str()) {
+            continue;
+        }
+        scanned += messages(&text).len();
+        let lines = japanese_message_lines(&text);
+        if let Some(first) = lines.first() {
+            japanese.push(format!("{rel}:{first} ({} messages)", lines.len()));
+        }
+    }
+    assert!(
+        scanned >= MIN_MESSAGES,
+        "only {scanned} messages were found; the scanner is broken"
+    );
+    assert!(
+        japanese.is_empty(),
+        "these log, panic or assertion messages contain Japanese. Write them in English, and put \
+         Japanese test data quoted in a message in backticks (english_policy.md §2, §6.3):\n{}",
+        japanese.join("\n")
+    );
+}
+
+#[test]
+fn the_message_scanner_finds_messages() {
+    let src = r##"
+fn f() {
+    log::warn!("English {x}");
+    debug!(target: "nextfiler", "English");
+    assert!(ok, "matches `決算資料.xlsx`");
+    assert_eq!(name, "決算.xlsx");
+    assert_eq!(name, "決算.xlsx", "the name is `決算.xlsx`");
+    let s = format!("日本語");
+    let t = "日本語";
+    v.unwrap_or_else(|| "日本語".to_string());
+}
+"##;
+    assert!(
+        japanese_message_lines(src).is_empty(),
+        "Japanese outside a message, in a non-message argument, or inside backticks must not count"
+    );
+    assert_eq!(
+        messages(src).len(),
+        4,
+        "the four string-literal messages of the sample must all be found"
+    );
+
+    for (src, line) in [
+        ("log::warn!(\"日本語\");\n", 1),
+        ("fn f() {\n    error!(\"日本語 {x}\");\n}\n", 2),
+        ("info!(target: \"t\", \"日本語\");\n", 1),
+        ("panic!(\"日本語\");\n", 1),
+        ("unreachable!(\"日本語\");\n", 1),
+        ("todo!(\"日本語\");\n", 1),
+        ("x.expect(\"日本語\");\n", 1),
+        ("x.expect_err(\"日本語\");\n", 1),
+        ("x.expect(r#\"日本語\"#);\n", 1),
+        ("x.expect(&format!(\"日本語 {e}\"));\n", 1),
+        // A comma inside a turbofish does not shift the message argument.
+        ("assert_eq!(f::<A, B>(), \"決算\", \"日本語\");\n", 1),
+        ("assert!(ok, \"日本語\");\n", 1),
+        ("debug_assert!(ok, \"日本語\");\n", 1),
+        ("assert_eq!(a, b, \"日本語 {a}\");\n", 1),
+        ("assert_ne!(a, b, \"日本語\");\n", 1),
+        // Prose after a code span is prose again.
+        ("assert!(ok, \"`決算` 日本語\");\n", 1),
+        // Calls inside other macros and closures are found.
+        ("let v = vec![x.expect(\"日本語\")];\n", 1),
+        (
+            "macro_rules! m {\n    () => {\n        panic!(\"日本語\")\n    };\n}\n",
+            3,
+        ),
+        (
+            "thread::spawn(move || {\n    assert!(ok, \"日本語\");\n});\n",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            japanese_message_lines(src),
+            vec![line],
+            "Japanese message not found in {src:?}"
+        );
+    }
 }
 
 #[test]

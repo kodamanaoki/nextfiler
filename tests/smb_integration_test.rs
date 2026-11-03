@@ -5,8 +5,8 @@ mod smb_integration {
     use std::io::{Read, Write};
     use std::path::PathBuf;
 
-    /// UNCパスをキーにした MockFileSystem の directory_listing から
-    /// ファイル一覧が正しく取得できることを検証する。
+    /// Verifies that the file listing can be obtained correctly from the directory_listing of a
+    /// MockFileSystem keyed by a UNC path.
     #[test]
     fn test_smb_list_directory() {
         let mock = MockFileSystem::new(vec![]);
@@ -38,8 +38,8 @@ mod smb_integration {
         assert!(result.iter().any(|i| i.name == "subdir"));
     }
 
-    /// UNCパス上のファイルを open_read で読み込み、
-    /// ローカルパスへ open_write でコピーできることを検証する。
+    /// Verifies that a file on a UNC path can be read with open_read and copied to a local path
+    /// with open_write.
     #[test]
     fn test_smb_copy_file() {
         let mock = MockFileSystem::new(vec![]);

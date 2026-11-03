@@ -49,7 +49,7 @@ impl ArchiveProvider for MockArchiveProvider {
             .iter()
             .filter(|e| {
                 if path_str.is_empty() || path_str == "." || path_str == "/" {
-                    // ルート直下のエントリを探す
+                    // Look for the entries directly under the root
                     !e.path.contains('/') && !e.path.contains('\\')
                 } else {
                     let prefix = format!("{}/", path_str);
@@ -157,8 +157,8 @@ fn test_archive_fs_list_directory() {
 
 #[test]
 fn test_archive_fs_nested_archive_is_typed_as_archive() {
-    // アーカイブ内のアーカイブ（例: outer.zip 内の inner.zip）は、物理FS と同様に
-    // FileType::Archive へ分類され、Enter で進入できる必要がある。
+    // An archive inside an archive (e.g. inner.zip inside outer.zip) must be classified as
+    // FileType::Archive, as on the physical file system, and be enterable with Enter.
     let entries = vec![
         ArchiveEntry {
             name: "inner.zip".to_string(),
@@ -193,15 +193,16 @@ fn test_archive_fs_nested_archive_is_typed_as_archive() {
         .expect("readme.txt present");
     assert_eq!(txt.file_type, FileType::File);
 
-    // get_item でも同様に Archive 判定されること。
+    // get_item must also judge it as Archive in the same way.
     let inner_item = fs.get_item(Path::new("inner.zip")).expect("get inner.zip");
     assert_eq!(inner_item.file_type, FileType::Archive);
 }
 
 #[test]
 fn test_archive_fs_get_item() {
-    // get_item は列挙済み ArchiveEntry の size / last_modified を反映する（#1009）。
-    // 仮想ファイルのドラッグ／クリップボード時に FILEDESCRIPTORW のサイズが埋まる根拠。
+    // get_item reflects the size / last_modified of the enumerated ArchiveEntry (#1009).
+    // This is the basis for the size of FILEDESCRIPTORW being filled in when a virtual file is
+    // dragged or put on the clipboard.
     let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let entries = vec![ArchiveEntry {
         name: "file1.txt".to_string(),
@@ -220,11 +221,12 @@ fn test_archive_fs_get_item() {
         .expect("Failed to get item");
     assert_eq!(item.name, "file1.txt");
     assert_eq!(item.file_type, FileType::File);
-    // サイズ・更新日時が 0 / None 固定ではなく、エントリの値を返すこと。
+    // The size and modification time must not be fixed at 0 / None; the entry's values are
+    // returned.
     assert_eq!(item.size, 100);
     assert_eq!(item.last_modified, Some(mtime));
 
-    // get_item と list_directory が同一エントリで一致すること。
+    // get_item and list_directory must agree on the same entry.
     let listed = collect_directory(&fs, Path::new("")).expect("list root");
     let listed_file = listed
         .iter()
@@ -233,7 +235,7 @@ fn test_archive_fs_get_item() {
     assert_eq!(item.size, listed_file.size);
     assert_eq!(item.last_modified, listed_file.last_modified);
 
-    // Parent item（".." は従来どおり 0 / None）
+    // Parent item (".." stays 0 / None as before)
     let parent = fs.get_item(Path::new("..")).expect("Failed to get parent");
     assert_eq!(parent.name, "..");
     assert_eq!(parent.file_type, FileType::ParentDir);
@@ -440,14 +442,14 @@ fn test_archive_fs_open_read_returns_entry_bytes() {
     let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
-    // ネストしたアーカイブを開くために、open_read はエントリのバイト列を返す。
+    // To open a nested archive, open_read returns the byte sequence of the entry.
     let mut reader = fs.open_read(Path::new("readme.txt")).expect("open_read");
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut buf).expect("read_to_end");
     assert_eq!(buf, b"hello");
 }
 
-/// `hello.txt` = `nested!` を含む `.tar.gz` のバイト列を生成する。
+/// Generates the byte sequence of a `.tar.gz` containing `hello.txt` = `nested!`.
 fn make_inner_tar_gz() -> Vec<u8> {
     let mut tar_bytes = Vec::new();
     {
@@ -471,7 +473,7 @@ fn make_inner_tar_gz() -> Vec<u8> {
 fn test_nested_tar_gz_opens_when_extension_preserved() {
     use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
 
-    // outer.zip の中に inner.tar.gz を格納する。
+    // Store inner.tar.gz inside outer.zip.
     let dir = tempfile::tempdir().unwrap();
     let zip_path = dir.path().join("outer.zip");
     let inner_bytes = make_inner_tar_gz();
@@ -484,7 +486,7 @@ fn test_nested_tar_gz_opens_when_extension_preserved() {
         zip.finish().unwrap();
     }
 
-    // ルーターと同様: zip から内側アーカイブのバイトを取り出す。
+    // Same as the router: take the bytes of the inner archive out of the zip.
     let outer = ArchiveFileSystem::new(zip_path, Arc::new(ZipArchiveProvider::default()));
     let mut reader = outer
         .open_read(Path::new("inner.tar.gz"))
@@ -495,14 +497,16 @@ fn test_nested_tar_gz_opens_when_extension_preserved() {
 
     let tar_provider = Arc::new(TarArchiveProvider);
 
-    // 拡張子を保持した名前で実体化すれば、tar.gz decoder が選択され開ける。
+    // If it is written out under a name that preserves the extension, the tar.gz decoder is
+    // selected and it can be opened.
     let named = dir.path().join("inner.tar.gz");
     std::fs::write(&named, &buf).unwrap();
     let inner_fs = ArchiveFileSystem::new(named, tar_provider.clone());
     let items = collect_directory(&inner_fs, Path::new("")).expect("list inner");
     assert!(items.iter().any(|i| i.name == "hello.txt"));
 
-    // 拡張子を失った名前では decoder を選べず開けない（修正の根拠を回帰テスト化）。
+    // Under a name that lost the extension the decoder cannot be selected and it cannot be opened
+    // (the basis of the fix, turned into a regression test).
     let unnamed = dir.path().join("tmpNoExt");
     std::fs::write(&unnamed, &buf).unwrap();
     let bad_fs = ArchiveFileSystem::new(unnamed, tar_provider);

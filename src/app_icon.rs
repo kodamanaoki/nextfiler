@@ -1,56 +1,57 @@
-//! アプリアイコン `.ico` の生成と読み取り（#2193）。
+//! Generation and reading of the app icon `.ico` (#2193).
 //!
-//! **アプリ本体は使わない。** 実行時にアイコンを載せているのは `resources.rc` の
-//! `1 ICON "assets/icons/nextfiler.ico"`（RT_GROUP_ICON）であって、この Rust コードでは
-//! ない。ここに置いてあるのは `src/bin/gen_app_icon.rs` が `.ico` を作り直すためと、
-//! `tests/app_icon_test.rs` が「コミット済みの `.ico` が今のジェネレーターの出力と
-//! 一致しているか」を検査するためだけ。
+//! **The app itself does not use it.** What puts the icon on at run time is the
+//! `1 ICON "assets/icons/nextfiler.ico"` (RT_GROUP_ICON) of `resources.rc`, not this Rust code.
+//! What is placed here is only for `src/bin/gen_app_icon.rs` to rebuild the `.ico`, and for
+//! `tests/app_icon_test.rs` to check "whether the committed `.ico` matches the output of the
+//! current generator".
 //!
-//! # `.ico` を手で置かない
+//! # Do not place the `.ico` by hand
 //!
-//! 原本は SVG（`assets/icons/nextfiler.svg`）で、`.ico` は
-//! `cargo run --bin gen_app_icon` の生成物。手描きの `.ico` へ差し替えると
-//! `tests/app_icon_test.rs` の一致検査が落ちる——落ちることが意図した動作で、
-//! 生成物を手で触らせないための門番。
+//! The original is the SVG (`assets/icons/nextfiler.svg`), and the `.ico` is a product of
+//! `cargo run --bin gen_app_icon`. Swapping in a hand-drawn `.ico` makes the match check of
+//! `tests/app_icon_test.rs` fail — failing is the intended behavior, a gatekeeper to keep people
+//! from touching the generated product by hand.
 //!
-//! # 依存の更新で一致検査が落ちたら
+//! # If the match check fails after a dependency update
 //!
-//! `resvg` / `tiny-skia` はピクセル単位のアンチエイリアス結果を保証しない。256px の
-//! エントリは `Pixmap::encode_png` の出力そのものなので、ラスタが同じでも `png` とその
-//! deflate 実装（tiny-skia の `png-format` 経由の推移依存）の更新で圧縮結果が変わりうる。
-//! どちらでも `tests/app_icon_test.rs` の一致検査が落ちる。そのときは
-//! `cargo run --bin gen_app_icon` で `.ico` を作り直してコミットし直す（原因探しは要らない）。
+//! `resvg` / `tiny-skia` do not guarantee the pixel-level anti-aliasing result. The 256px entry
+//! is the output of `Pixmap::encode_png` itself, so even with the same raster, an update of `png`
+//! and its deflate implementation (a transitive dependency via the `png-format` of tiny-skia) can
+//! change the compression result. Either way the match check of `tests/app_icon_test.rs` fails.
+//! In that case, rebuild the `.ico` with `cargo run --bin gen_app_icon` and commit it again (no
+//! search for the cause is needed).
 
-/// シェルがアイコンを要求してくるサイズ（正方形の一辺、px）。
+/// The sizes at which the shell requests icons (one side of the square, px).
 ///
-/// - `16` / `20` / `24` — タイトルバー・トレイ・エクスプローラーの小アイコン
-///   （`SM_CXSMICON`）の 100% / 125% / 150%（96 / 120 / 144 DPI）での値。
-/// - `32` / `48` — タスクバー・Alt+Tab・「大アイコン」表示（`SM_CXICON`）の 100% / 150%。
-/// - `256` — エクスプローラーの特大アイコン表示。Vista 以降の慣例でこのサイズだけ
-///   PNG 圧縮のエントリにする（[`PNG_THRESHOLD`]）。
+/// - `16` / `20` / `24` — the values at 100% / 125% / 150% (96 / 120 / 144 DPI) of the small icons
+///   of the title bar, the tray, and Explorer (`SM_CXSMICON`).
+/// - `32` / `48` — 100% / 150% of the taskbar, Alt+Tab, and the "large icons" view (`SM_CXICON`).
+/// - `256` — the extra-large icon view of Explorer. By the convention since Vista, only this size
+///   is made a PNG-compressed entry ([`PNG_THRESHOLD`]).
 pub const SIZES: [u32; 6] = [16, 20, 24, 32, 48, 256];
 
-/// このサイズ以上のエントリは BMP でなく PNG 圧縮にする（Vista 以降の慣例）。
+/// Entries of this size or larger are PNG-compressed, not BMP (the convention since Vista).
 pub const PNG_THRESHOLD: u32 = 256;
 
-/// ICO ディレクトリを 1 件読んだ結果。
+/// The result of reading one ICO directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcoEntry {
     pub width: u32,
     pub height: u32,
     pub bit_count: u16,
     pub is_png: bool,
-    /// BMP エントリのときだけ、`BITMAPINFOHEADER.biHeight` が `2 * height`
-    /// （XOR 面と AND マスク面を合わせた高さ）になっているか。PNG エントリでは `None`。
+    /// Only for a BMP entry, whether `BITMAPINFOHEADER.biHeight` is `2 * height` (the height of
+    /// the XOR plane and the AND mask plane combined). `None` for a PNG entry.
     pub bmp_height_doubled: Option<bool>,
 }
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 
-/// SVG から `.ico` のバイト列を組む。
+/// Builds the bytes of an `.ico` from an SVG.
 ///
-/// [`SIZES`] の各サイズについて SVG をラスタライズし、`256` 以上（[`PNG_THRESHOLD`]）は
-/// PNG エントリ、それ未満は 32bpp の BMP エントリにする。
+/// Rasterizes the SVG at each size of [`SIZES`]; `256` or larger ([`PNG_THRESHOLD`]) becomes a PNG
+/// entry, and smaller becomes a 32bpp BMP entry.
 pub fn build_ico(svg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let opt = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(svg, &opt)?;
@@ -59,7 +60,7 @@ pub fn build_ico(svg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut images = Vec::with_capacity(SIZES.len());
     for &size in SIZES.iter() {
         let mut pixmap =
-            tiny_skia::Pixmap::new(size, size).ok_or("ピクスマップを作れないサイズ")?;
+            tiny_skia::Pixmap::new(size, size).ok_or("a size for which a pixmap cannot be made")?;
         let transform = tiny_skia::Transform::from_scale(
             size as f32 / tree_size.width(),
             size as f32 / tree_size.height(),
@@ -76,7 +77,8 @@ pub fn build_ico(svg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     }
 
     let entry_count = images.len() as u16;
-    // ICONDIR（6 バイト） + ICONDIRENTRY×N（16 バイトずつ）の後に画像本体を並べる。
+    // After the ICONDIR (6 bytes) + ICONDIRENTRY x N (16 bytes each), the image bodies are laid
+    // out.
     let header_len = 6 + 16 * images.len();
     let mut out =
         Vec::with_capacity(header_len + images.iter().map(|(_, _, d)| d.len()).sum::<usize>());
@@ -107,18 +109,18 @@ pub fn build_ico(svg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(out)
 }
 
-/// 32bpp の BMP アイコンエントリ（`BITMAPINFOHEADER` + XOR 画素 + AND マスク）を組む。
+/// Builds a 32bpp BMP icon entry (`BITMAPINFOHEADER` + XOR pixels + AND mask).
 ///
-/// XOR 画素は BGRA・straight alpha（非乗算）・ボトムアップ。`pixmap` は tiny-skia の
-/// premultiplied alpha で持っているので、ここで戻す:
-/// `c = round(c_premul * 255 / a)`（`a == 0` のときは `0`）。
+/// The XOR pixels are BGRA, straight alpha (non-premultiplied), bottom-up. `pixmap` holds
+/// tiny-skia's premultiplied alpha, so it is converted back here:
+/// `c = round(c_premul * 255 / a)` (`0` when `a == 0`).
 pub fn bmp_entry(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
     let width = pixmap.width();
     let height = pixmap.height();
 
     let xor_row_bytes = (width * 4) as usize;
     let xor_size = xor_row_bytes * height as usize;
-    let and_row_bytes = (width as usize).div_ceil(32) * 4; // 1bpp、4バイト境界に詰める
+    let and_row_bytes = (width as usize).div_ceil(32) * 4; // 1bpp, padded to a 4-byte boundary
     let and_size = and_row_bytes * height as usize;
 
     let mut out = Vec::with_capacity(40 + xor_size + and_size);
@@ -136,7 +138,7 @@ pub fn bmp_entry(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
-    // XOR 画素: ボトムアップ（最下行が先頭）、BGRA straight alpha。
+    // XOR pixels: bottom-up (the bottom row first), BGRA straight alpha.
     for y in (0..height).rev() {
         for x in 0..width {
             let p = pixmap
@@ -157,37 +159,39 @@ pub fn bmp_entry(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
         }
     }
 
-    // AND マスク: 1bpp、全ビット 0（完全不透明扱い。実際の透明度は XOR の A で表す）。
-    // 各行は 4 バイト境界に詰める。
+    // AND mask: 1bpp, all bits 0 (treated as fully opaque. The actual transparency is expressed by
+    // the A of the XOR). Each row is padded to a 4-byte boundary.
     out.extend(std::iter::repeat_n(0u8, and_size));
 
     out
 }
 
-/// 32bpp の PNG アイコンエントリを組む（`tiny_skia::Pixmap::encode_png` そのまま）。
+/// Builds a 32bpp PNG icon entry (`tiny_skia::Pixmap::encode_png` as it is).
 pub fn png_entry(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(pixmap.encode_png()?)
 }
 
-/// `.ico` のディレクトリを読む。
+/// Reads the directory of an `.ico`.
 ///
-/// 各エントリの先頭 8 バイトが PNG シグネチャなら `is_png = true`、そうでなければ
-/// `BITMAPINFOHEADER` を読んで `bit_count` と、`biHeight == 2 * height` かどうかを返す。
+/// If the first 8 bytes of an entry are the PNG signature, `is_png = true`; otherwise it reads the
+/// `BITMAPINFOHEADER` and returns `bit_count` and whether `biHeight == 2 * height`.
 pub fn parse_directory(ico: &[u8]) -> Result<Vec<IcoEntry>, Box<dyn std::error::Error>> {
     if ico.len() < 6 {
-        return Err("ICONDIR が短すぎる".into());
+        return Err("ICONDIR is too short".into());
     }
     let reserved = u16::from_le_bytes([ico[0], ico[1]]);
     let kind = u16::from_le_bytes([ico[2], ico[3]]);
     if reserved != 0 || kind != 1 {
-        return Err("ICONDIR のヘッダーが不正".into());
+        return Err("the header of ICONDIR is invalid".into());
     }
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
 
     let mut entries = Vec::with_capacity(count);
     for i in 0..count {
         let base = 6 + i * 16;
-        let dir = ico.get(base..base + 16).ok_or("ICONDIRENTRY が範囲外")?;
+        let dir = ico
+            .get(base..base + 16)
+            .ok_or("ICONDIRENTRY is out of range")?;
         let width_byte = dir[0];
         let height_byte = dir[1];
         let bytes_in_res = u32::from_le_bytes([dir[8], dir[9], dir[10], dir[11]]) as usize;
@@ -205,10 +209,10 @@ pub fn parse_directory(ico: &[u8]) -> Result<Vec<IcoEntry>, Box<dyn std::error::
 
         let image = ico
             .get(image_offset..image_offset + bytes_in_res)
-            .ok_or("画像データが範囲外")?;
+            .ok_or("the image data is out of range")?;
 
         if image.len() >= 8 && image[0..8] == PNG_SIGNATURE {
-            // PNG エントリにはヘッダーが無いので、ディレクトリ側の bitCount を読む。
+            // A PNG entry has no header, so read the bitCount on the directory side.
             entries.push(IcoEntry {
                 width,
                 height,
@@ -218,7 +222,7 @@ pub fn parse_directory(ico: &[u8]) -> Result<Vec<IcoEntry>, Box<dyn std::error::
             });
         } else {
             if image.len() < 40 {
-                return Err("BITMAPINFOHEADER が短すぎる".into());
+                return Err("BITMAPINFOHEADER is too short".into());
             }
             let bi_height = i32::from_le_bytes([image[8], image[9], image[10], image[11]]);
             let bit_count = u16::from_le_bytes([image[14], image[15]]);

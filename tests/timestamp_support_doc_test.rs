@@ -1,32 +1,38 @@
-//! `timestamp_change_support()` の宣言と、それを文章で写した文書の一覧が一致することを
-//! 縛る（#1862）。
+//! Binds the declarations of `timestamp_change_support()` to the lists in the documents that
+//! copy them in prose (#1862).
 //!
-//! この一覧は **2 回続けて取り残された**。#1828 が SFTP / FTP を `ModifiedOnly` へ、#1847 が
-//! Box を `ModifiedOnly` へ上げたのに、散在していた写しはどちらも古いままで、
-//! `docs/user/configuration.md` に至っては「Box・SFTP・FTP は日時の変更に対応していない」と
-//! **実装と逆のこと**を書き続けていた。利用者が「日時が失われる」と読んで回避策を取る向きの
-//! 誤りなので、綴りを直すだけでなく機械で押さえる。
+//! This list **was left behind twice in a row**. #1828 raised SFTP / FTP to `ModifiedOnly` and
+//! #1847 raised Box to `ModifiedOnly`, yet the scattered copies were left stale both times, and
+//! `docs/user/configuration.md` in particular kept saying "Box, SFTP and FTP do not support
+//! changing timestamps", **the opposite of the implementation**. It is the kind of error in which
+//! a user reads "the timestamps will be lost" and takes a workaround, so rather than just
+//! fixing the wording it is pinned by machine.
 //!
-//! # 何と何を突き合わせるか
+//! # What is matched against what
 //!
-//! - **実測側**は `impl WritableFileSystem / CloudProvider / ConnectionProvider` の
-//!   `timestamp_change_support` そのもの。override が無ければ**そのトレイトの既定**で、
-//!   その既定も同じ AST から読む（`None` と決め打ちにしない。PR#1866 レビュー P2）。
-//! - **文書側**は 2 つだけ:
-//!   - `docs/dev/specs/ui/dialogs/properties.md` の §4.3 の表（開発者向けの唯一の一覧）
-//!   - `docs/user/configuration.md` の「日時の変更に対応している / していない場所（…）」
-//!     （利用者向けは FS 名が要るので、リンクへ寄せられない）
+//! - **The measured side** is the `timestamp_change_support` of `impl WritableFileSystem /
+//!   CloudProvider / ConnectionProvider` itself. With no override it is **the default of that
+//!   trait**, and that default is also read from the same AST (it is not hard-coded as `None`;
+//!   PR#1866 review P2).
+//! - **The document side** is only 2 places:
+//!   - the table of §4.3 of `docs/dev/specs/ui/dialogs/properties.md` (the single list for
+//!     developers)
+//!   - "locations that support / do not support changing timestamps (…)" of
+//!     `docs/user/configuration.md` (the user-facing one needs file system names, so it cannot be
+//!     reduced to a link)
 //!
-//! ほかの節・ほかの文書は §4.3 へリンクするだけにしてある。**写しを増やさないこと自体が
-//! 直しの一部**で、このテストはその 2 つが宣言からずれないことを見る。
+//! Other sections and other documents only link to §4.3. **Not increasing the copies is itself
+//! part of the fix**, and this test checks that those 2 do not drift from the declarations.
 //!
-//! # なぜ実インスタンスを作らないか
+//! # Why real instances are not built
 //!
-//! 宣言はコンパイル時定数ではなくインスタンスメソッドだが、値を得るために FS を組み立てると
-//! S3 は mockito、SFTP は tokio ランタイムが要る一方で、**「新しい FS が足された」を捕まえ
-//! られない**——構築する型の一覧が手書きになり、それこそが取り残される。`syn` で `impl` を
-//! 辿れば列挙も値も同じ経路で得られる。`//` コメントはトークンではないので、本文に書かれた
-//! 別バリアントの名前を拾う心配も無い（#1763 が同じ理由で `syn` を使っている）。
+//! The declaration is an instance method, not a compile-time constant, but building the file
+//! systems to get the values needs mockito for S3 and a tokio runtime for SFTP, and **it cannot
+//! catch "a new file system was added"** — the list of types to construct would be hand-written,
+//! and that is exactly what gets left behind. If the `impl`s are walked with `syn`, both the
+//! enumeration and the values are obtained by the same route. A `//` comment is not a token, so
+//! there is no worry of picking up the name of another variant written in a body (#1763 uses `syn`
+//! for the same reason).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -38,27 +44,27 @@ const SRC_DIR: &str = "src";
 const DEV_DOC: &str = "docs/dev/specs/ui/dialogs/properties.md";
 const USER_DOC: &str = "docs/user/configuration.md";
 
-/// 宣言を持ちうるトレイト。FS 本体（`WritableFileSystem`）と、共通層が素通しする先の
-/// provider 2 種。
+/// The traits that can hold a declaration. The file system itself (`WritableFileSystem`) and the 2
+/// kinds of provider that the common layers pass through to.
 const TRAITS: [&str; 3] = ["WritableFileSystem", "CloudProvider", "ConnectionProvider"];
 
-/// 宣言のフック名。
+/// The hook name of the declaration.
 const HOOK: &str = "timestamp_change_support";
 
-/// §4.3 の表がある見出し。
+/// The heading that has the table of §4.3.
 const DEV_DOC_HEADING: &str = "### 4.3 FileSystem support (capability query)";
 
-/// 利用者向けの 2 つの列挙。`(` の直後から `)` までを名前の並びとして読む。
+/// The 2 user-facing enumerations. From right after `(` up to `)` is read as a sequence of names.
 const USER_DOC_ANCHORS: [(&str, bool); 2] = [
     ("locations that support changing timestamps (", true),
     ("locations that do not support changing timestamps (", false),
 ];
 
-/// 文書に出る FS 名 → その宣言を持つ型。
+/// File system name that appears in the documents → the type that holds its declaration.
 ///
-/// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `Local` と
-/// 利用者向けの `this PC`、`S3` と `Amazon S3`）。OneDrive と SharePoint は
-/// どちらも `GraphFileSystem` の宣言で決まる——Graph 双子は provider 側にフックを持たない。
+/// One type is called by several names (`FTP` / `FTPS`, the developer-facing `Local` and the
+/// user-facing `this PC`, `S3` and `Amazon S3`). OneDrive and SharePoint are both decided by the
+/// declaration of `GraphFileSystem` — the Graph twins have no hook on the provider side.
 const NAMES: [(&str, &str); 18] = [
     ("Local", "LocalFileSystem"),
     ("this PC", "LocalFileSystem"),
@@ -80,15 +86,16 @@ const NAMES: [(&str, &str); 18] = [
     ("inside a ZIP archive", "ArchiveFileSystem"),
 ];
 
-/// 自分では宣言せず provider へ素通しする共通層。文書の一覧には出ない（利用者から見て
-/// 「SFTP」であって「ConnectionFileSystem」ではない）。
+/// The common layers that do not declare for themselves and pass through to a provider. They do
+/// not appear in the documents' lists (to a user it is "SFTP", not "ConnectionFileSystem").
 const DELEGATING: [&str; 2] = ["ConnectionFileSystem", "RestCloudFileSystem"];
 
-/// テスト用の作り物。実在の FS ではないので文書の一覧には出ない。
+/// Test doubles. They are not real file systems, so they do not appear in the documents' lists.
 ///
-/// **黙って捨てずここへ書かせる**のは、新しい FS が足されたときに
-/// [`every_declaring_impl_is_accounted_for`] を落とすため。作り物なら 1 行足せば済み、
-/// 実 FS なら文書と表の更新を迫られる。
+/// **They are made to be written here rather than silently discarded** so that
+/// [`every_declaring_impl_is_accounted_for`] fails when a new file system is added. For a double,
+/// adding one line is enough; for a real file system, updating the document and the table is
+/// forced.
 const TEST_DOUBLES: [&str; 16] = [
     "ActualDestFs",
     "BusyDeviceFs",
@@ -108,7 +115,7 @@ const TEST_DOUBLES: [&str; 16] = [
     "SpMockFs",
 ];
 
-/// `TimestampSupport` のバリアント。
+/// The variants of `TimestampSupport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Support {
     None,
@@ -136,7 +143,7 @@ impl Support {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 開発者向けの表（§4.3）が宣言と一致する
+// 1. The developer-facing table (§4.3) matches the declarations
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -149,36 +156,39 @@ fn the_dev_doc_table_matches_the_declarations() {
         let ty = type_for_name(name);
         let Some(actual) = measured.get(ty) else {
             mismatches.push(format!(
-                "{name}（{ty}）… 表に載っているが、その型の宣言が `{SRC_DIR}` に見つからない"
+                "{name} ({ty}) … is in the table, but the declaration of that type is not found in `{SRC_DIR}`"
             ));
             continue;
         };
         if actual != declared {
             mismatches.push(format!(
-                "{name}（{ty}）… 表は `{}`、実装は `{}`",
+                "{name} ({ty}) … the table says `{}`, the implementation says `{}`",
                 declared.spelling(),
                 actual.spelling()
             ));
         }
     }
 
-    // 表が **全部** の FS を載せていること。載せ忘れは「非対応だと読める」側へ倒れる。
+    // The table lists **all** the file systems. A forgotten one falls to the side where it "reads
+    // as unsupported".
     let covered: BTreeSet<&str> = table.keys().map(|n| type_for_name(n)).collect();
     let all: BTreeSet<&str> = measured.keys().copied().collect();
     for missing in all.difference(&covered) {
-        mismatches.push(format!("{missing} … 宣言はあるのに §4.3 の表に行が無い"));
+        mismatches.push(format!(
+            "{missing} … has a declaration but no row in the §4.3 table"
+        ));
     }
 
     assert!(
         mismatches.is_empty(),
-        "{DEV_DOC} の §4.3 の表が `{HOOK}()` の宣言とずれている（#1862）。\n\
-         この表が文書側の唯一の一覧なので、宣言を変えたらここも直すこと。\n{}",
+        "The §4.3 table of {DEV_DOC} has drifted from the declarations of `{HOOK}()` (#1862).\n\
+         This table is the single list on the document side, so when a declaration changes, fix it here too.\n{}",
         mismatches.join("\n")
     );
 }
 
 // ---------------------------------------------------------------------------
-// 2. 利用者向けの列挙が宣言と一致する
+// 2. The user-facing enumerations match the declarations
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -191,17 +201,19 @@ fn the_user_doc_lists_match_the_declarations() {
         for name in parse_parenthesized_names(&text, anchor) {
             let ty = type_for_name(&name);
             let Some(actual) = measured.get(ty) else {
-                problems.push(format!("{name}（{ty}）… 宣言が `{SRC_DIR}` に見つからない"));
+                problems.push(format!(
+                    "{name} ({ty}) … no declaration found in `{SRC_DIR}`"
+                ));
                 continue;
             };
             let actually_supported = *actual != Support::None;
             if actually_supported != supported {
                 problems.push(format!(
-                    "{name}（{ty}）… 文書は「{}」側に載せているが、宣言は `{}`",
+                    "{name} ({ty}) … the document lists it on the \"{}\" side, but the declaration is `{}`",
                     if supported {
-                        "対応している"
+                        "supported"
                     } else {
-                        "対応していない"
+                        "not supported"
                     },
                     actual.spelling()
                 ));
@@ -211,18 +223,19 @@ fn the_user_doc_lists_match_the_declarations() {
 
     assert!(
         problems.is_empty(),
-        "{USER_DOC} の「日時の変更に対応している / していない場所」が `{HOOK}()` の宣言と\
-         ずれている（#1862）。\n\
-         **誤りの向きが悪い**——対応している場所を「対応していない」と書くと、利用者は日時が\
-         失われると読んで回避策を取る。\n{}",
+        "\"Locations that support / do not support changing timestamps\" in {USER_DOC} has drifted from the declarations of `{HOOK}()` \
+         (#1862).\n\
+         **The direction of the error is bad** — writing a supported location as \"not supported\" makes the user \
+         read that the timestamps will be lost and take a workaround.\n{}",
         problems.join("\n")
     );
 }
 
-/// 利用者向けの 2 つの列挙が、合わせて全 FS を漏れなく 1 度ずつ挙げていること。
+/// The 2 user-facing enumerations together list every file system, without omission, exactly once.
 ///
-/// 片方だけ直して片方に古い名前が残ると、同じ名前が両側に出る。値の一致（上のテスト）は
-/// それを検出しない——どちらか一方は正しいため。
+/// If only one is fixed and a stale name remains in the other, the same name appears on both
+/// sides. The value check (the test above) does not detect that — because one of the two is
+/// correct.
 #[test]
 fn the_user_doc_lists_cover_every_filesystem_exactly_once() {
     let measured = production_declarations();
@@ -237,21 +250,21 @@ fn the_user_doc_lists_cover_every_filesystem_exactly_once() {
     assert_eq!(
         names.len(),
         unique_names.len(),
-        "{USER_DOC} が同じ名前を 2 度挙げている（対応する側と対応しない側の両方に残っている）: {names:?}"
+        "{USER_DOC} lists the same name twice (it remains on both the supported and the not-supported side): {names:?}"
     );
 
-    // 型で覆いを見る。OneDrive と SharePoint は同じ `GraphFileSystem` の宣言で決まるので、
-    // 名前の数と型の数は一致しない。
+    // Coverage is looked at by type. OneDrive and SharePoint are decided by the same
+    // `GraphFileSystem` declaration, so the number of names and the number of types do not match.
     let covered: BTreeSet<&str> = names.iter().map(|n| type_for_name(n)).collect();
     let all: BTreeSet<&str> = measured.keys().copied().collect();
     assert_eq!(
         covered, all,
-        "{USER_DOC} の 2 つの列挙が全 FS を覆っていない（#1862）"
+        "the 2 enumerations in {USER_DOC} do not cover all the file systems (#1862)"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 3. 見つけた実装がすべて分類されている
+// 3. Every implementation found is classified
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -259,7 +272,7 @@ fn every_declaring_impl_is_accounted_for() {
     let found = scan_sources().declarations;
     assert!(
         !found.is_empty(),
-        "`impl` が 1 つも見つからない。走査の起点かトレイト名（{TRAITS:?}）が実装とずれている"
+        "not a single `impl` was found. The starting point of the scan or the trait names ({TRAITS:?}) have drifted from the implementation"
     );
 
     let discovered: BTreeSet<&str> = found.keys().map(|s| s.as_str()).collect();
@@ -270,37 +283,40 @@ fn every_declaring_impl_is_accounted_for() {
     let unknown: Vec<&&str> = discovered.difference(&classified).collect();
     assert!(
         unknown.is_empty(),
-        "分類されていない `{HOOK}()` の実装がある（#1862）: {unknown:?}\n\
-         実在の FS なら `NAMES` へ足し、{DEV_DOC} の §4.3 の表と {USER_DOC} の列挙にも\
-         行を足すこと。テスト用の作り物なら `TEST_DOUBLES` へ足す。"
+        "There are unclassified implementations of `{HOOK}()` (#1862): {unknown:?}\n\
+         For a real file system, add it to `NAMES` and also add rows to the §4.3 table of {DEV_DOC} and to the \
+         enumerations of {USER_DOC}. For a test double, add it to `TEST_DOUBLES`."
     );
 
     let stale: Vec<&&str> = classified.difference(&discovered).collect();
     assert!(
         stale.is_empty(),
-        "分類表に、もう存在しない型が残っている（#1862）: {stale:?}\n\
-         `NAMES` / `DELEGATING` / `TEST_DOUBLES` から落とすこと。"
+        "The classification table still has types that no longer exist (#1862): {stale:?}\n\
+         Drop them from `NAMES` / `DELEGATING` / `TEST_DOUBLES`."
     );
 
-    // 素通し側が本当に素通しであること。ここが値を宣言し始めたら、FS 名と宣言の対応が
-    // provider 単位でなくなる（`ConnectionFileSystem` が SFTP と FTP をまとめて上書きする）。
+    // The pass-through side really does pass through. If it starts declaring a value, the
+    // correspondence between file system names and declarations stops being per provider
+    // (`ConnectionFileSystem` would override SFTP and FTP together).
     for ty in DELEGATING {
         assert_eq!(
             found.get(ty),
             Some(&Declaration::Delegates),
-            "{ty} は provider へ素通しするはずが、自分で宣言している（#1828 の規約）"
+            "{ty} should pass through to the provider but declares for itself (the convention of #1828)"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. 解析器が書き方の揺れを落とさない
+// 4. The parser does not drop variations in how things are written
 // ---------------------------------------------------------------------------
 
-/// `impl` ヘッダーの書き方と、宣言本体の 3 形（リテラル / 素通し / override 無し）を
-/// 見本で直に測る（#1763 の PR#1767 レビュー P2 と同じ趣旨）。
+/// Measures the ways of writing an `impl` header and the 3 shapes of a declaration body (literal
+/// / pass-through / no override) directly with samples (the same intent as PR#1767 review P2 of
+/// #1763).
 ///
-/// 実ツリーに今その形が無くても、次に足された 1 件を落とさないためにここで固定する。
+/// Even if the real tree has no such shape now, it is pinned here so that the next one added is
+/// not dropped.
 #[test]
 fn the_parser_handles_every_shape() {
     const SAMPLE: &str = r#"
@@ -310,12 +326,12 @@ fn the_parser_handles_every_shape() {
             }
         }
 
-        // 既定を持たない対象トレイトは既定表に載らない。
+        // A target trait with no default is not put in the defaults table.
         pub trait ConnectionProvider: Send + Sync {
             fn timestamp_change_support(&self) -> TimestampSupport;
         }
 
-        // 対象外のトレイトの既定は拾わない。
+        // The default of a non-target trait is not picked up.
         pub trait GraphProvider: Send + Sync {
             fn timestamp_change_support(&self) -> TimestampSupport {
                 TimestampSupport::All
@@ -324,7 +340,7 @@ fn the_parser_handles_every_shape() {
 
         impl WritableFileSystem for Literal {
             fn timestamp_change_support(&self) -> TimestampSupport {
-                // 本文のコメントに TimestampSupport::All と書いてもトークンではない。
+                // Writing TimestampSupport::All in a comment in the body is not a token.
                 TimestampSupport::ModifiedOnly
             }
         }
@@ -349,7 +365,7 @@ fn the_parser_handles_every_shape() {
             fn name_equivalence(&self) -> NameEquivalence { NameEquivalence::Exact }
         }
 
-        // 対象外のトレイト。
+        // A non-target trait.
         impl GraphProvider for Unrelated {
             fn timestamp_change_support(&self) -> TimestampSupport { TimestampSupport::All }
         }
@@ -371,18 +387,19 @@ fn the_parser_handles_every_shape() {
                 Declaration::Inherited("ConnectionProvider")
             ),
         ],
-        "1 行・パス修飾・ジェネリック・複数行ヘッダーの 4 形と、宣言本体の 3 形すべてを拾うこと"
+        "must pick up all 4 header shapes (one line, path-qualified, generic, multi-line) and all 3 shapes of a declaration body"
     );
     assert_eq!(
         found.defaults,
         vec![("WritableFileSystem", Support::None)],
-        "対象トレイトの既定だけを、本体が書いている値のまま拾うこと\
-         （必須メソッドは載せない・対象外のトレイトは見ない）"
+        "must pick up only the defaults of the target traits, with the value the body writes \
+         (required methods are not listed; non-target traits are not looked at)"
     );
 }
 
-/// 同じ型に対象トレイトの実装が複数あるとき（FS 本体は既定のまま、provider が値を持つ形）は
-/// **値を言っているほうを採る**。順序に依らないこと。
+/// When one type has several implementations of the target traits (the file system itself left
+/// at the default while the provider holds the value), **the one that states a value is taken**.
+/// It must not depend on the order.
 #[test]
 fn a_declaration_wins_over_an_inherited_default() {
     let defaults = BTreeMap::from([("WritableFileSystem", Support::None)]);
@@ -408,10 +425,12 @@ fn a_declaration_wins_over_an_inherited_default() {
     );
 }
 
-/// 既定は **`None` と決め打ちにせず、そのトレイトが実際に書いている値**を採る（レビュー P2）。
+/// The default takes **the value that the trait actually writes, rather than being hard-coded as
+/// `None`** (review P2).
 ///
-/// 決め打ちだと、トレイトの既定が `ModifiedOnly` などへ変わった日に、override を持たない FS が
-/// `None` と測られ続け、文書が古いまま全テストが通る。
+/// If hard-coded, on the day the trait's default changes to `ModifiedOnly` or the like, a file
+/// system without an override keeps being measured as `None`, and all the tests pass with the
+/// document stale.
 #[test]
 fn an_inherited_declaration_takes_the_traits_default() {
     let defaults = BTreeMap::from([
@@ -428,12 +447,12 @@ fn an_inherited_declaration_takes_the_traits_default() {
     );
 }
 
-/// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
-/// モジュールに同じ名前の型があれば同じ鍵に集まる。片方を先勝ちで捨てると、このテストが
-/// 見ている値がファイルの走査順で決まってしまう——「黙って通る」を作らないためのテストで
-/// 黙って落とすことになる。
+/// **A mismatch is not folded silently.** The type name is a bare identifier with the generic
+/// arguments dropped, so types of the same name in different modules gather under the same key. If
+/// one were discarded first-come-first-served, the value this test sees would be decided by the
+/// scan order of files — a test meant not to create "silently passes" would be dropping silently.
 #[test]
-#[should_panic(expected = "2 か所で別々のことを言っている")]
+#[should_panic(expected = "says different things in 2 places")]
 fn two_types_with_the_same_name_are_not_folded_silently() {
     merge_declarations(
         vec![
@@ -453,41 +472,44 @@ fn two_types_with_the_same_name_are_not_folded_silently() {
 }
 
 // ---------------------------------------------------------------------------
-// 実測側（`src/` の AST）
+// The measured side (the AST of `src/`)
 // ---------------------------------------------------------------------------
 
-/// 1 つの `impl` が `timestamp_change_support` について言っていること。
+/// What one `impl` says about `timestamp_change_support`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Declaration {
-    /// バリアントを直に返す。
+    /// Returns a variant directly.
     Declared(Support),
-    /// フックは持つが、値は別の型（provider）から来る。
+    /// It has the hook, but the value comes from another type (a provider).
     Delegates,
-    /// override 無し。値は**そのトレイトの既定**で決まる（値は持たず、トレイト名だけ持つ）。
+    /// No override. The value is decided by **the default of that trait** (it holds no value, only
+    /// the trait name).
     ///
-    /// **既定を `None` と決め打ちにしない**（PR#1866 レビュー P2）。決め打ちだと、
-    /// トレイトの既定が将来 `ModifiedOnly` などへ変わったときに、override を持たない FS が
-    /// `None` と測られ続け、文書が古いまま全テストが通る——このテストが塞ぐつもりの穴が
-    /// そのまま開く。既定も同じ AST から読む。
+    /// **The default is not hard-coded as `None`** (PR#1866 review P2). If hard-coded, when the
+    /// trait's default changes to `ModifiedOnly` or the like in the future, a file system without
+    /// an override keeps being measured as `None`, and all the tests pass with the document stale —
+    /// the very hole this test means to plug stays open. The default is also read from the same
+    /// AST.
     Inherited(&'static str),
 }
 
 impl Declaration {
-    /// 既定表を当てて実効値にする。素通し（`Delegates`）は値を持たないので `None`。
+    /// Applies the defaults table to get the effective value. A pass-through (`Delegates`) holds
+    /// no value, so `None`.
     fn resolve(self, defaults: &BTreeMap<&'static str, Support>) -> Option<Support> {
         match self {
             Self::Declared(s) => Some(s),
             Self::Inherited(tr) => Some(
                 *defaults
                     .get(tr)
-                    .unwrap_or_else(|| panic!("トレイト `{tr}` の既定が読めていない")),
+                    .unwrap_or_else(|| panic!("the default of trait `{tr}` could not be read")),
             ),
             Self::Delegates => None,
         }
     }
 }
 
-/// 作り物と素通し層を除いた、FS ごとの実効値。
+/// The effective value per file system, excluding test doubles and pass-through layers.
 fn production_declarations() -> BTreeMap<&'static str, Support> {
     let scan = scan_sources();
     let mut out = BTreeMap::new();
@@ -496,12 +518,14 @@ fn production_declarations() -> BTreeMap<&'static str, Support> {
             continue;
         }
         let declaration = *scan.declarations.get(ty).unwrap_or_else(|| {
-            panic!("{ty} の `impl` が `{SRC_DIR}` に見つからない。型名が変わった可能性がある")
+            panic!(
+                "the `impl` of {ty} was not found in `{SRC_DIR}`; the type may have been renamed"
+            )
         });
         let support = declaration.resolve(&scan.defaults).unwrap_or_else(|| {
             panic!(
-                "{ty} は文書の一覧に載る FS なのに、値を別の型へ委ねている。\
-                 `NAMES` の写し先を宣言を持つ型へ直すこと"
+                "{ty} is a file system listed in the documents, yet it defers its value to another type. \
+                 Point the mapping target of `NAMES` to the type that holds the declaration"
             )
         });
         out.insert(ty, support);
@@ -516,35 +540,35 @@ fn type_for_name(name: &str) -> &'static str {
         .map(|(_, ty)| *ty)
         .unwrap_or_else(|| {
             panic!(
-                "文書に載っている「{name}」に対応する型が `NAMES` に無い（#1862）。\
-                 名前を変えたなら `NAMES` も直すこと"
+                "`NAMES` has no type for \"{name}\", which appears in the documents (#1862). \
+                 If a name was changed, fix `NAMES` too"
             )
         })
 }
 
-/// `src/` を 1 回だけ舐めて得た実測値。
+/// The measured values obtained by sweeping `src/` just once.
 struct Scan {
-    /// 型名 → 宣言。
+    /// Type name → declaration.
     declarations: BTreeMap<String, Declaration>,
-    /// トレイト名 → そのトレイトの既定値。
+    /// Trait name → the default value of that trait.
     defaults: BTreeMap<&'static str, Support>,
 }
 
-/// 対象トレイトの `impl` と、トレイト自身の既定を集める。
+/// Collects the `impl`s of the target traits and the traits' own defaults.
 ///
-/// 同じ型に対象トレイトの実装が複数あるとき（FS 本体と provider の両方など）は
-/// **値を言っているほうを採る**。
+/// When one type has several implementations of the target traits (such as both the file system
+/// itself and the provider), **the one that states a value is taken**.
 ///
-/// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
-/// モジュールに同じ名前の型があれば同じ鍵に集まる。片方を先勝ちで捨てると、このテストが
-/// 見ている値がファイルの走査順で決まってしまう——「黙って通る」を作らないためのテストで
-/// 黙って落とすことになる。
+/// **A mismatch is not folded silently.** The type name is a bare identifier with the generic
+/// arguments dropped, so types of the same name in different modules gather under the same key. If
+/// one were discarded first-come-first-served, the value this test sees would be decided by the
+/// scan order of files — a test meant not to create "silently passes" would be dropping silently.
 fn scan_sources() -> Scan {
     let mut entries = Vec::new();
     let mut defaults: BTreeMap<&'static str, (Support, PathBuf)> = BTreeMap::new();
     for file in rust_sources(&repo_root().join(SRC_DIR)) {
         let text = fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", file.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
         let parsed = parse_file(&text, &file);
         for (ty, declaration) in parsed.impls {
             entries.push((ty, declaration, file.clone()));
@@ -552,7 +576,7 @@ fn scan_sources() -> Scan {
         for (tr, support) in parsed.defaults {
             if let Some((previous, previous_file)) = defaults.get(tr) {
                 panic!(
-                    "トレイト `{tr}` の既定が 2 か所にある: {} は `{previous:?}`、{} は `{support:?}`",
+                    "the default of trait `{tr}` is in 2 places: {} has `{previous:?}`, {} has `{support:?}`",
                     previous_file.display(),
                     file.display()
                 );
@@ -561,8 +585,9 @@ fn scan_sources() -> Scan {
         }
     }
 
-    // 3 つとも既定を持つこと。既定が消える（＝必須メソッドになる）と `Inherited` は
-    // 起きえないが、読めなかっただけの場合と区別が付かないのでここで落とす。
+    // All 3 have a default. If a default disappears (= becomes a required method), `Inherited`
+    // cannot occur, but that cannot be told apart from merely failing to read it, so it fails
+    // here.
     let missing: Vec<&str> = TRAITS
         .iter()
         .copied()
@@ -570,8 +595,8 @@ fn scan_sources() -> Scan {
         .collect();
     assert!(
         missing.is_empty(),
-        "トレイトの既定 `{HOOK}` が読めない: {missing:?}。\
-         必須メソッドへ変わったのなら、`Declaration::Inherited` の扱いも見直すこと"
+        "the trait default `{HOOK}` cannot be read: {missing:?}. \
+         If it changed to a required method, revisit the handling of `Declaration::Inherited` too"
     );
 
     let defaults: BTreeMap<&'static str, Support> =
@@ -582,12 +607,12 @@ fn scan_sources() -> Scan {
     }
 }
 
-/// 型ごとの宣言を 1 つへ畳む。
+/// Folds the declarations of each type into one.
 fn merge_declarations(
     entries: Vec<(String, Declaration, PathBuf)>,
     defaults: &BTreeMap<&'static str, Support>,
 ) -> BTreeMap<String, Declaration> {
-    /// 自分で何か言っているか（`Inherited` は「言っていない」）。
+    /// Whether it says anything for itself (`Inherited` is "saying nothing").
     fn is_explicit(d: &Declaration) -> bool {
         !matches!(d, Declaration::Inherited(_))
     }
@@ -599,18 +624,19 @@ fn merge_declarations(
             continue;
         };
         match (is_explicit(previous), is_explicit(&declaration)) {
-            // 「言っていない」側は、値を持つ記録を上書きしない。
+            // The side that is "saying nothing" does not overwrite a record that holds a value.
             (true, false) => {}
             (false, true) => {
                 out.insert(ty, (declaration, file));
             }
-            // 同じ格どうし。**既定まで解いた値**で突き合わせる——`Inherited` は持っている
-            // トレイト名が違っても、既定が同じなら同じことを言っている。
+            // Of the same rank. Compare by **the value resolved all the way down to the
+            // default** — even if the trait names an `Inherited` holds differ, they say the same
+            // thing if the defaults are the same.
             _ if previous.resolve(defaults) == declaration.resolve(defaults) => {}
             _ => panic!(
-                "{ty} の `{HOOK}` が 2 か所で別々のことを言っている: \
-                 {} は `{previous:?}`、{} は `{declaration:?}`。\
-                 同名の別の型なら、どちらを見るのかこのテストからは決められない",
+                "the `{HOOK}` of {ty} says different things in 2 places: \
+                 {} has `{previous:?}`, {} has `{declaration:?}`. \
+                 If they are different types of the same name, this test cannot decide which one to look at",
                 previous_file.display(),
                 file.display()
             ),
@@ -619,21 +645,22 @@ fn merge_declarations(
     out.into_iter().map(|(ty, (d, _))| (ty, d)).collect()
 }
 
-/// 1 ファイル分の走査結果。
+/// The scan result of one file.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FileScan {
-    /// 対象トレイトの `impl`。同じ型の複数の実装をそのまま並べて返し、畳むのは
-    /// [`merge_declarations`] の仕事にする（食い違いの検出をそこ 1 か所へ集めるため）。
+    /// The `impl`s of the target traits. Several implementations of the same type are returned
+    /// lined up as they are, and folding them is the job of [`merge_declarations`] (to gather the
+    /// detection of mismatches in that one place).
     impls: Vec<(String, Declaration)>,
-    /// 対象トレイト自身が持つ既定値。
+    /// The default values that the target traits themselves hold.
     defaults: Vec<(&'static str, Support)>,
 }
 
-/// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そこに入った FS が
-/// 検査対象から消えたまま緑になる。
+/// **A syntax error is not skipped silently.** If a file that cannot be read were skipped, the
+/// file system in it would vanish from the check and it would stay green.
 fn parse_file(text: &str, file: &Path) -> FileScan {
     let ast = syn::parse_file(text)
-        .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
+        .unwrap_or_else(|e| panic!("cannot parse {} as Rust: {e}", file.display()));
     let mut visitor = ImplVisitor {
         found: FileScan::default(),
         file: file.to_path_buf(),
@@ -648,9 +675,10 @@ struct ImplVisitor {
 }
 
 impl ImplVisitor {
-    /// `fn timestamp_change_support` の本体から、返しているバリアントを 1 つだけ採る。
+    /// Takes exactly one returned variant from the body of `fn timestamp_change_support`.
     ///
-    /// 分岐する宣言（バリアントが 2 つ以上）は文書の 1 行へ写せないので、**推測せず落とす**。
+    /// A branching declaration (2 or more variants) cannot be copied into one line of the
+    /// document, so it **fails instead of guessing**.
     fn support_in(&self, block: &syn::Block, ty: &str) -> Option<Support> {
         let mut variants = VariantVisitor { found: Vec::new() };
         variants.visit_block(block);
@@ -658,8 +686,8 @@ impl ImplVisitor {
             [] => None,
             [one] => Some(*one),
             many => panic!(
-                "{}: {ty} の `{HOOK}` が {} 個のバリアントを返している（{many:?}）。\
-                 分岐する宣言は文書の 1 行へ写せないので、推測せず落とす",
+                "{}: the `{HOOK}` of {ty} returns {} variants ({many:?}). \
+                 A branching declaration cannot be copied into one line of the document, so it fails instead of guessing",
                 self.file.display(),
                 many.len()
             ),
@@ -668,7 +696,7 @@ impl ImplVisitor {
 }
 
 impl<'ast> Visit<'ast> for ImplVisitor {
-    /// トレイト自身の既定（`fn timestamp_change_support(&self) -> … { … }` の本体）。
+    /// The trait's own default (the body of `fn timestamp_change_support(&self) -> … { … }`).
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         syn::visit::visit_item_trait(self, node);
 
@@ -679,7 +707,8 @@ impl<'ast> Visit<'ast> for ImplVisitor {
             syn::TraitItem::Fn(f) if f.sig.ident == HOOK => f.default.as_ref(),
             _ => None,
         });
-        // 既定を持たない（必須メソッド）なら記録しない。`scan_sources` が 3 つ揃うかを見る。
+        // If it has no default (a required method), it is not recorded. `scan_sources` checks
+        // whether all 3 are present.
         if let Some(block) = default
             && let Some(support) = self.support_in(block, name)
         {
@@ -688,7 +717,8 @@ impl<'ast> Visit<'ast> for ImplVisitor {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
+        // It also follows an `impl` inside a nested `mod` / function, so the default traversal is
+        // run first.
         syn::visit::visit_item_impl(self, node);
 
         let (Some((path, _)), None) = (&node.trait_, &node.modifiers.polarity) else {
@@ -708,7 +738,8 @@ impl<'ast> Visit<'ast> for ImplVisitor {
         });
         let ty = type_name(&node.self_ty);
         let declaration = match hook {
-            // override 無し。値はそのトレイトの既定で決まるので、どのトレイトかを覚えておく。
+            // No override. The value is decided by that trait's default, so remember which trait
+            // it is.
             None => Declaration::Inherited(trait_name),
             Some(f) => match self.support_in(&f.block, &ty) {
                 None => Declaration::Delegates,
@@ -719,7 +750,7 @@ impl<'ast> Visit<'ast> for ImplVisitor {
     }
 }
 
-/// 本体に現れる `TimestampSupport::<バリアント>` を集める。
+/// Collects the `TimestampSupport::<variant>` that appear in a body.
 struct VariantVisitor {
     found: Vec<Support>,
 }
@@ -744,7 +775,8 @@ impl<'ast> Visit<'ast> for VariantVisitor {
     }
 }
 
-/// 実装対象の型名。ジェネリック引数は落として末尾の識別子だけにする。
+/// The name of the implemented type. Generic arguments are dropped, leaving only the last
+/// identifier.
 fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p
@@ -752,16 +784,17 @@ fn type_name(ty: &syn::Type) -> String {
             .segments
             .last()
             .map(|s| s.ident.to_string())
-            .unwrap_or_else(|| "<型>".into()),
-        _ => "<型>".into(),
+            .unwrap_or_else(|| "<type>".into()),
+        _ => "<type>".into(),
     }
 }
 
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries {
-        let path = entry.expect("ディレクトリ項目").path();
+        let path = entry.expect("directory entry").path();
         if path.is_dir() {
             out.extend(rust_sources(&path));
         } else if path.extension().is_some_and(|e| e == "rs") {
@@ -773,7 +806,7 @@ fn rust_sources(dir: &Path) -> Vec<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// 文書側
+// The document side
 // ---------------------------------------------------------------------------
 
 fn repo_root() -> PathBuf {
@@ -782,18 +815,18 @@ fn repo_root() -> PathBuf {
 
 fn read_repo_file(rel: &str) -> String {
     let path = repo_root().join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()))
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
-/// §4.3 の表を「FS 名 → 宣言」へ落とす。1 行が複数の FS を並べる行（非対応の行）は
-/// 名前ごとに分ける。
+/// Reduces the table of §4.3 to "file system name → declaration". A row that lines up several
+/// file systems in one row (a row of unsupported ones) is split per name.
 fn parse_dev_doc_table() -> BTreeMap<String, Support> {
     let text = read_repo_file(DEV_DOC);
     let mut lines = text.lines();
     let found = lines.any(|l| l.trim() == DEV_DOC_HEADING);
     assert!(
         found,
-        "{DEV_DOC} に見出し「{DEV_DOC_HEADING}」が無い。表を移したならこのテストの定数も直すこと"
+        "{DEV_DOC} has no heading \"{DEV_DOC_HEADING}\". If the table was moved, fix this test's constant too"
     );
 
     let mut out = BTreeMap::new();
@@ -810,7 +843,11 @@ fn parse_dev_doc_table() -> BTreeMap<String, Support> {
         }
 
         let cells = split_table_row(line);
-        assert_eq!(cells.len(), 3, "{DEV_DOC}: 想定と違う列数の行: {line}");
+        assert_eq!(
+            cells.len(),
+            3,
+            "{DEV_DOC}: a row with an unexpected number of columns: {line}"
+        );
         if cells[0] == "File system" || cells[0].starts_with("---") {
             continue;
         }
@@ -821,70 +858,72 @@ fn parse_dev_doc_table() -> BTreeMap<String, Support> {
             let previous = out.insert(name.trim().to_string(), support);
             assert!(
                 previous.is_none(),
-                "{DEV_DOC}: 「{name}」が表に 2 度出ている"
+                "{DEV_DOC}: \"{name}\" appears twice in the table"
             );
         }
     }
 
     assert!(
         rows >= 2,
-        "{DEV_DOC}: §4.3 の表が {rows} 行しか読めていない。見出しの直後に表が無い"
+        "{DEV_DOC}: only {rows} rows of the §4.3 table could be read. There is no table right after the heading"
     );
     out
 }
 
-/// Markdown の表の 1 行をセルへ割る。
+/// Splits one row of a Markdown table into cells.
 ///
-/// **`\|` は区切りではない。** セル内のコード（`` `PUT /files\|folders/{id}` ``）が
-/// この形で `|` を含むため、素朴に `split('|')` すると列がずれる——実際、Box の行を足した
-/// 直後にこの解析が落ちて分かった。
+/// **`\|` is not a delimiter.** Code in a cell (`` `PUT /files\|folders/{id}` ``) contains a `|`
+/// in this form, so a naive `split('|')` shifts the columns — in fact this was found when this
+/// parsing failed right after the Box row was added.
 fn split_table_row(line: &str) -> Vec<String> {
     let mut cells = vec![String::new()];
     let mut escaped = false;
     for c in line.trim().trim_matches('|').chars() {
         if escaped {
-            cells.last_mut().expect("常に 1 つはある").push(c);
+            cells.last_mut().expect("there is always one").push(c);
             escaped = false;
         } else if c == '\\' {
             escaped = true;
         } else if c == '|' {
             cells.push(String::new());
         } else {
-            cells.last_mut().expect("常に 1 つはある").push(c);
+            cells.last_mut().expect("there is always one").push(c);
         }
     }
     cells.iter().map(|c| c.trim().to_string()).collect()
 }
 
-/// `` `ModifiedOnly`（更新日時のみ） `` のような綴りから、最初のバッククォートの中身を採る。
+/// From a spelling like `` `ModifiedOnly` (modified time only) ``, takes the contents of the first
+/// backticks.
 fn parse_backticked_support(cell: &str, line: &str) -> Support {
     let mut parts = cell.split('`');
     let _before = parts.next();
     let token = parts
         .next()
-        .unwrap_or_else(|| panic!("{DEV_DOC}: 宣言がバッククォートで括られていない行: {line}"));
+        .unwrap_or_else(|| panic!("{DEV_DOC}: declaration not in backticks in row: {line}"));
     Support::parse(token).unwrap_or_else(|| {
-        panic!("{DEV_DOC}: `{token}` は `TimestampSupport` のバリアントではない: {line}")
+        panic!("{DEV_DOC}: `{token}` is not a variant of `TimestampSupport`: {line}")
     })
 }
 
-/// `<アンカー>名前, 名前, … and 名前)` の並びを採る。アンカーは 1 度しか現れてはならない。
+/// Takes the sequence `<anchor>name, name, … and name)`. The anchor must appear only once.
 ///
-/// 折り返しで途中に改行が入るので、`)` までを読んでから改行を空白に直す。区切りは `,` で、
-/// 各要素の先頭の `and ` は剥がす。
+/// A line break can fall in the middle because of wrapping, so it reads up to the `)` and then
+/// turns line breaks into spaces. The delimiter is `,`, and the `and ` at the head of each element
+/// is stripped.
 fn parse_parenthesized_names(text: &str, anchor: &str) -> Vec<String> {
     let occurrences = text.matches(anchor).count();
     assert_eq!(
         occurrences, 1,
-        "{USER_DOC}: 「{anchor}」が {occurrences} 回現れる（1 回であること）。\
-         言い換えたならこのテストの `USER_DOC_ANCHORS` も直すこと"
+        "{USER_DOC}: \"{anchor}\" appears {occurrences} times (it must be exactly once). \
+         If it was reworded, fix `USER_DOC_ANCHORS` of this test too"
     );
 
-    let start = text.find(anchor).expect("直前に数えている") + anchor.len();
+    let start = text.find(anchor).expect("just counted above") + anchor.len();
     let rest = &text[start..];
     let end = rest
         .find(')')
-        .unwrap_or_else(|| panic!("{USER_DOC}: 「{anchor}」に閉じ括弧が無い"));
+        .unwrap_or_else(|| panic!("{USER_DOC}: \"{anchor}\" has no closing parenthesis"));
     rest[..end]
         .replace(['\r', '\n'], " ")
         .split(',')

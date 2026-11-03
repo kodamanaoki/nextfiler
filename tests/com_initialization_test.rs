@@ -1,59 +1,66 @@
-//! COM の初期化/解放が [`ComScope`] の 1 箇所だけに閉じていることを検証する（#1592）。
+//! Verifies that COM initialization/release is confined to the single place [`ComScope`] (#1592).
 //!
-//! #1592 の時点で、同じことをする書き方が 4 通りに分裂していた。
+//! As of #1592, the same thing was written in 4 divergent ways.
 //!
-//! | 形 | 解放条件 | 結果 |
+//! | Form | Release condition | Result |
 //! | --- | --- | --- |
-//! | `ComScope` | `is_ok()`（`S_OK` / `S_FALSE`） | 正しい |
-//! | 自前 `ComGuard`（3 箇所） | 無条件 | 失敗時も解放する＝**過剰解放** |
-//! | ダイアログのフォルダー選択（5 箇所） | `hr == S_OK` のみ | `S_FALSE` で解放しない＝**解放漏れ** |
-//! | テストの自前 `with_com`（2 箇所） | `is_ok()` | 契約は同じだが実装が重複 |
+//! | `ComScope` | `is_ok()` (`S_OK` / `S_FALSE`) | Correct |
+//! | Own `ComGuard` (3 places) | Unconditional | Also releases on failure = **over-release** |
+//! | Folder picker of dialogs (5 places) | Only `hr == S_OK` | No release on `S_FALSE` = **leak** |
+//! | Test's own `with_com` (2 places) | `is_ok()` | Same contract, duplicated implementation |
 //!
-//! 契約そのものは `ComScope` 側のテスト（`src/infrastructure/com_scope.rs`）が
-//! 初期化カウントの実測で守る。ここが守るのは**契約が 1 つしか無いこと**——別の場所で
-//! `CoInitializeEx` を呼び始めたら、その時点で 2 つ目の契約が生まれる。上の 4 形は
-//! いずれも別々の作業の副産物として入り込んだもので、レビューでは気付けなかった。
+//! The contract itself is guarded by the tests on the `ComScope` side
+//! (`src/infrastructure/com_scope.rs`) by measuring the initialization count. What is guarded
+//! here is that **there is only one contract** — once `CoInitializeEx` starts to be called
+//! somewhere else, a second contract is born at that moment. The 4 forms above all crept in as
+//! by-products of separate pieces of work, and review did not notice them.
 //!
-//! **`OleInitialize` / `OleUninitialize` は対象外。** メインウィンドウ（UI スレッド）が使う
-//! 別の API 対で、D&D の `RegisterDragDrop` の前提でもあるため `ComScope` では表せない。
-//! そちらは `main_window.rs` が `is_ok()` で判定して対称に解放している。
+//! **`OleInitialize` / `OleUninitialize` are out of scope.** They are a different API pair used
+//! by the main window (UI thread) and also a precondition of `RegisterDragDrop` for D&D, so
+//! `ComScope` cannot express them. `main_window.rs` decides with `is_ok()` there and releases
+//! symmetrically.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 初期化 API の名前。
+/// Names of the initialization APIs.
 ///
-/// `Ex` なしの旧 API も併せて塞ぐ。STA 固定で戻り値の意味は同じなので、そちらで書かれた
-/// 自前ガードも**同じ 2 種のバグ**を持ちうる。長い名前を含む行は短い名前も含むが、目印は
-/// 名前の直後の開き括弧まで見るので二重には数えない（長い側は名前の後に `Ex` が来る）。
+/// The old API without `Ex` is blocked as well. It is fixed to STA and its return value means the
+/// same, so an own guard written with it can have **the same 2 kinds of bugs**. A line containing
+/// the long name also contains the short name, but the mark looks as far as the opening
+/// parenthesis right after the name, so it is not counted twice (on the long one, `Ex` follows the
+/// name).
 ///
-/// **呼び出しの目印（名前 + 開き括弧）はソースに書かず実行時に組み立てる。** 書くと
-/// この検査自身のファイルが呼び出し箇所として引っ掛かり、自分を守るための除外が要る。
-/// 一度この形で自分を検出させて、目印の作り方が効いていることは確かめてある。
+/// **The call mark (name + opening parenthesis) is assembled at run time instead of being written
+/// in the source.** Writing it would make this check's own file get caught as a call site and
+/// require an exclusion to protect itself. It was confirmed once that the way of assembling the
+/// mark works, by letting the check detect itself in this form.
 const INIT_NAMES: [&str; 2] = ["CoInitializeEx", "CoInitialize"];
 
-/// 解放 API の名前。
+/// Names of the release APIs.
 const UNINIT_NAMES: [&str; 1] = ["CoUninitialize"];
 
-/// COM の初期化/解放を持つことを許す唯一のファイル（リポジトリルートからの相対、区切りは `/`）。
+/// The only file allowed to hold COM initialization/release (relative to the repository root,
+/// separated by `/`).
 const OWNER: &str = "src/infrastructure/com_scope.rs";
 
-/// 走査対象のディレクトリ。`build.rs` は単独ファイルなので別に足す。
+/// Directories to scan. `build.rs` is a single file, so it is added separately.
 const SCAN_DIRS: [&str; 2] = ["src", "tests"];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// 1 ファイル分の出現状況。
+/// The occurrences in one file.
 #[derive(Default, Debug, PartialEq)]
 struct Occurrences {
-    /// 初期化の呼び出し（名前の直後が開き括弧の行）。
+    /// Initialization calls (lines where the name is directly followed by an opening parenthesis).
     init_calls: usize,
-    /// 解放の呼び出し（同上）。
+    /// Release calls (same as above).
     uninit_calls: usize,
-    /// 名前は出るが呼び出しの形ではない行（doc コメントの言及・import・この検査の定数）。
+    /// Lines where the name appears but not in the form of a call (mentions in doc comments,
+    /// imports, the constants of this check).
     mentions: usize,
 }
 
@@ -67,7 +74,7 @@ impl Occurrences {
     }
 }
 
-/// 走査結果。キーはリポジトリルートからの相対パス（区切りは `/`）。
+/// The scan result. The key is the path relative to the repository root (separated by `/`).
 fn scan() -> BTreeMap<String, Occurrences> {
     let root = repo_root();
     let mut files = Vec::new();
@@ -79,11 +86,11 @@ fn scan() -> BTreeMap<String, Occurrences> {
         files.push(build_rs);
     }
 
-    // 走査が空振りしていないこと。パスの組み立てを間違えると 0 ファイルでも「呼び出しは
-    // OWNER だけ」が成立してしまう。
+    // The scan is not a no-op. If the path construction is wrong, "calls are only in OWNER" holds
+    // even with 0 files.
     assert!(
         files.len() > 100,
-        "走査結果が {} ファイルしかない。走査対象の組み立てに失敗している可能性がある",
+        "the scan found only {} files. Building the scan targets may have failed",
         files.len()
     );
 
@@ -99,7 +106,7 @@ fn scan() -> BTreeMap<String, Occurrences> {
     let mut found = BTreeMap::new();
     for path in files {
         let text = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         if !any_name(&text) {
             continue;
         }
@@ -113,8 +120,8 @@ fn scan() -> BTreeMap<String, Occurrences> {
             if is_uninit_call {
                 occurrences.uninit_calls += 1;
             }
-            // 呼び出しでない出現も数える。落とさずに数えておくことで、失敗時に
-            // 「呼び出しなのか言及なのか」を人が読み分けられる。
+            // Occurrences that are not calls are counted too. Counting them instead of dropping
+            // them lets a person tell "a call or a mention" apart on failure.
             if !is_init_call && !is_uninit_call && any_name(line) {
                 occurrences.mentions += 1;
             }
@@ -147,10 +154,10 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// COM の初期化 / 解放を**呼ぶ**のは [`OWNER`] だけ。
+/// Only [`OWNER`] **calls** COM initialization / release.
 ///
-/// ここが落ちたら、その場で自前のガードを書くのではなく
-/// `crate::infrastructure::com_scope::ComScope` を使う（`let _com = ComScope::new();`）。
+/// If this fails, do not write an own guard on the spot; use
+/// `crate::infrastructure::com_scope::ComScope` (`let _com = ComScope::new();`).
 #[test]
 fn com_initialization_is_confined_to_com_scope() {
     let found = scan();
@@ -159,7 +166,7 @@ fn com_initialization_is_confined_to_com_scope() {
         .filter(|(path, occurrences)| path.as_str() != OWNER && occurrences.calls() > 0)
         .map(|(path, occurrences)| {
             format!(
-                "  {path}: 初期化 {} 回 / 解放 {} 回",
+                "  {path}: initialization {} times / release {} times",
                 occurrences.init_calls, occurrences.uninit_calls
             )
         })
@@ -167,27 +174,26 @@ fn com_initialization_is_confined_to_com_scope() {
 
     assert!(
         offenders.is_empty(),
-        "COM の初期化/解放は {OWNER} の `ComScope` に集約する（#1592）。\n\
-         次の箇所が直接呼んでいる:\n{}\n\
-         `let _com = ComScope::new();` へ置き換えること。",
+        "COM initialization/release is consolidated in `ComScope` of {OWNER} (#1592).\n\
+         The following places call it directly:\n{}\n\
+         Replace them with `let _com = ComScope::new();`.",
         offenders.join("\n")
     );
 }
 
-/// [`OWNER`] 側に実際の呼び出しが在ること。
+/// There are actual calls on the [`OWNER`] side.
 ///
-/// 上の検査は「OWNER 以外に呼び出しが無い」しか言わないので、`com_scope.rs` が移動・改名・
-/// 空振りになったときに**何も守らないまま緑になる**。集約先が生きていることを別に確かめる。
+/// The check above says only "there are no calls outside OWNER", so when `com_scope.rs` is moved,
+/// renamed or becomes a no-op, it **stays green while protecting nothing**. That the consolidation
+/// target is alive is confirmed separately.
 #[test]
 fn com_scope_still_owns_the_initialization() {
     let found = scan();
     let owner = found.get(OWNER).unwrap_or_else(|| {
-        panic!(
-            "{OWNER} に COM の初期化/解放が見つからない。集約先が移動したなら OWNER を更新すること"
-        )
+        panic!("no COM initialization/release found in {OWNER}; update OWNER if the target moved")
     });
     assert!(
         owner.init_calls > 0 && owner.uninit_calls > 0,
-        "{OWNER} に初期化と解放の呼び出しが揃っているべき: {owner:?}"
+        "{OWNER} should have both initialization and release calls: {owner:?}"
     );
 }

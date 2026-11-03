@@ -1,14 +1,15 @@
-//! リリース成果物へ同梱する `THIRD-PARTY-LICENSES.md` を書き出す（#1513）。
+//! Writes out the `THIRD-PARTY-LICENSES.md` bundled with the release artifacts (#1513).
 //!
 //! ```text
-//! cargo run --bin gen_third_party_licenses -- <出力パス> [リポジトリのルート]
+//! cargo run --bin gen_third_party_licenses -- <output path> [repository root]
 //! ```
 //!
-//! 中身の決め方は [`nextfiler::third_party_licenses`] にある。ここは入出力だけを持つ——
-//! 判定を持たせると `tests/third_party_licenses_test.rs` から引けなくなる。
+//! How the contents are decided lives in [`nextfiler::third_party_licenses`]. This holds only the
+//! input and output — if it held the decisions, `tests/third_party_licenses_test.rs` could not
+//! call them.
 //!
-//! 失敗したら**何も書かずに終了コード 1 で落ちる**。告知が欠けたまま配るくらいなら
-//! リリースを止めるほうがよい。
+//! On failure it **exits with exit code 1 without writing anything**. Stopping the release is
+//! better than distributing with notices missing.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,8 +18,8 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(output) = args.next().map(PathBuf::from) else {
         eprintln!(
-            "使い方: gen_third_party_licenses <出力パス> [リポジトリのルート]\n\
-             リポジトリのルートを省略すると、現在のディレクトリを使う。"
+            "usage: gen_third_party_licenses <output path> [repository root]\n\
+             If the repository root is omitted, the current directory is used."
         );
         return ExitCode::FAILURE;
     };
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
     let notices = match nextfiler::third_party_licenses::collect(&repo_root) {
         Ok(notices) => notices,
         Err(why) => {
-            eprintln!("ライセンス告知を集められない: {why}");
+            eprintln!("cannot collect the license notices: {why}");
             return ExitCode::FAILURE;
         }
     };
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
     ) {
         Ok(rendered) => rendered,
         Err(why) => {
-            eprintln!("ライセンス告知を組めない: {why}");
+            eprintln!("cannot build the license notices: {why}");
             return ExitCode::FAILURE;
         }
     };
@@ -51,17 +52,17 @@ fn main() -> ExitCode {
         && !parent.as_os_str().is_empty()
         && let Err(why) = std::fs::create_dir_all(parent)
     {
-        eprintln!("{} を作れない: {why}", parent.display());
+        eprintln!("cannot create {}: {why}", parent.display());
         return ExitCode::FAILURE;
     }
     if let Err(why) = std::fs::write(&output, rendered) {
-        eprintln!("{} を書けない: {why}", output.display());
+        eprintln!("cannot write {}: {why}", output.display());
         return ExitCode::FAILURE;
     }
 
     let synthesized = notices.iter().filter(|n| n.synthesized()).count();
     println!(
-        "{} へ {} クレートぶんを書き出した（うち {synthesized} 件は SPDX の正文で補った）",
+        "wrote to {}: {} crates ({synthesized} of them supplemented with the SPDX standard text)",
         output.display(),
         notices.len()
     );

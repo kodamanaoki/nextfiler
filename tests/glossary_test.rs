@@ -5,8 +5,8 @@
 //! The glossary (`docs/dev/glossary.md`) is what every translated document and comment is written
 //! against, and the UI is what a reader compares it with. A glossary that drifts from the catalog
 //! sends translators to words the screen does not show. At #2593 the English catalog itself had
-//! drifted: 登録フォルダー was *Bookmarks* in the menus and *Registered Folders* in the commands,
-//! ログイン was *Sign in* in the commands and *Login* in the menus. Nobody notices a split like that
+//! drifted: `登録フォルダー` was *Bookmarks* in the menus and *Registered Folders* in the commands,
+//! `ログイン` was *Sign in* in the commands and *Login* in the menus. Nobody notices a split like that
 //! by reading one screen at a time.
 //!
 //! Each UI row names a catalog key; the row holds only while that key's Japanese value contains the

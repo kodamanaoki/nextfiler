@@ -1,8 +1,9 @@
 use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice};
 
-/// 常に固定の `OverwriteChoice` を返すテスト用 `JobUiDelegate`。
+/// A test `JobUiDelegate` that always returns a fixed `OverwriteChoice`.
 ///
-/// `cross_fs_copy_items` や cloud FS の競合解決テストで、UI を伴わずに上書き選択を注入する。
+/// Injects an overwrite choice without any UI in the `cross_fs_copy_items` and cloud FS
+/// conflict-resolution tests.
 pub struct FixedChoiceDelegate(pub OverwriteChoice);
 
 impl JobUiDelegate for FixedChoiceDelegate {

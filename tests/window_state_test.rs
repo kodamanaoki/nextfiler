@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
-/// 設定ファイルの入れ物も返す。**呼び出し側はテストの終わりまで持ち続けること**——
-/// 落とすと `ConfigRepository` の書き込み先ごと消える（#1708）。
+/// Also returns the container of the settings file. **The caller must keep holding it until the
+/// end of the test** — dropping it removes the write destination of `ConfigRepository` along with
+/// it (#1708).
 fn setup_window_state() -> (
     WindowState,
     Arc<MockFileSystem>,
@@ -29,8 +30,9 @@ fn setup_window_state() -> (
     (state, fs, dialog_service, temp_config)
 }
 
-/// ジョブの完了通知先も返す `setup_window_state`。JobManager の非同期実行の完了を
-/// 待ち合わせるテスト（`CapturingFileOperationNotifier::wait_for_completion`）はこちらを使う。
+/// A `setup_window_state` that also returns the job-completion notifier. Tests that wait for the
+/// completion of the JobManager's asynchronous execution
+/// (`CapturingFileOperationNotifier::wait_for_completion`) use this one.
 fn setup_window_state_with_notifier() -> (
     WindowState,
     Arc<MockFileSystem>,
@@ -47,8 +49,9 @@ fn setup_window_state_with_notifier() -> (
     let providers = vec![];
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let dialog_service = Arc::new(MockDialogService::new());
-    // 相対名を渡すと `test_config.toml` とその兄弟（`.bak` など）がテストプロセスの
-    // カレントディレクトリ＝リポジトリルートへ落ちる。一時ディレクトリごと所有する（#1708）。
+    // Passing a relative name would drop `test_config.toml` and its siblings (`.bak`, etc.) into
+    // the test process's current directory = the repository root. Own the temporary directory
+    // itself (#1708).
     let temp_config = TempConfig::new();
     let config_store = temp_config.shared();
 
@@ -131,7 +134,8 @@ fn test_handle_file_op_complete_error() {
         transfer_report: None,
     };
 
-    // 通知は `AppMessage::NotifyUser` の投函になった（#1957）ので、配送まで回して観測する。
+    // The notification became a post of `AppMessage::NotifyUser` (#1957), so run it through to
+    // delivery and observe.
     nextfiler::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
         FileOperationController::handle_file_op_complete(s, w, payload);
     });
@@ -150,7 +154,8 @@ fn test_handle_file_op_complete_error() {
     assert_eq!(calls[0].1, expected_msg);
 }
 
-/// 完了したジョブがセッション内履歴（#2020）へ積まれ、対象の要約はラベルから引き継がれる。
+/// A completed job is pushed into the in-session history (#2020), and the summary of the target is
+/// carried over from the label.
 #[test]
 fn a_completed_job_is_recorded_into_the_history() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -176,7 +181,8 @@ fn a_completed_job_is_recorded_into_the_history() {
 
     assert_eq!(state.ui.job_history.len(), 1);
     let record = state.ui.job_history.newest_first().next().unwrap();
-    // 種別はラベルの進行形（「コピー中...」）ではなく `op_type` の名詞。ラベルからは対象だけ。
+    // The kind is the noun from `op_type`, not the progressive form of the label ("Copying...").
+    // Only the target comes from the label.
     assert_eq!(record.operation, nextfiler::fl!("toolbar-delete"));
     assert_eq!(record.target, "a.txt → D:\\x");
     assert_eq!(
@@ -187,7 +193,7 @@ fn a_completed_job_is_recorded_into_the_history() {
     assert!(state.ui.pending_op_labels.is_empty());
 }
 
-/// 失敗したジョブは、通知に出したのと同じエラー本文を履歴にも残す。
+/// A failed job keeps in the history the same error message that was shown in the notification.
 #[test]
 fn a_failed_job_keeps_its_error_message_in_the_history() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -203,7 +209,8 @@ fn a_failed_job_keeps_its_error_message_in_the_history() {
         transfer_report: None,
     };
 
-    // エラー通知は `AppMessage::NotifyUser` の投函になる（#1957）ので配送まで回す。
+    // The error notification is a post of `AppMessage::NotifyUser` (#1957), so run it through to
+    // delivery.
     nextfiler::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
         FileOperationController::handle_file_op_complete(s, w, payload);
     });
@@ -218,7 +225,7 @@ fn a_failed_job_keeps_its_error_message_in_the_history() {
     assert_eq!(record.detail, expected);
 }
 
-/// キャンセルされたジョブは Cancelled として記録され、エラー本文は残らない。
+/// A canceled job is recorded as Cancelled, and no error message is kept.
 #[test]
 fn a_cancelled_job_is_recorded_as_cancelled() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -246,7 +253,8 @@ fn a_cancelled_job_is_recorded_as_cancelled() {
     assert_eq!(record.detail, "");
 }
 
-/// 運ばれなかった項目の報告つきで成功した転送は Incomplete として記録され、詳細に項目名が載る。
+/// A transfer that succeeded with a report of items left uncarried is recorded as Incomplete, and
+/// the item names appear in the details.
 #[test]
 fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -281,13 +289,14 @@ fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
     );
     assert!(
         record.detail.contains("a.txt"),
-        "詳細に項目名が載っていない: {:?}",
+        "the item name does not appear in the details: {:?}",
         record.detail
     );
 }
 
-/// 中止された転送が運ばれなかった項目を報せてきても、結末は「中止」のまま（「一部未転送」に
-/// 化けない）。止めたのは利用者で、報告はその副産物にすぎない。詳細には項目を残す。
+/// Even if a canceled transfer reports items left uncarried, the outcome stays "Canceled" (it does
+/// not turn into "Incomplete"). It was the user who stopped it, and the report is merely a
+/// by-product. The items are kept in the details.
 #[test]
 fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -320,13 +329,14 @@ fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
     );
     assert!(
         record.detail.contains("a.txt"),
-        "中止でも報告された項目は詳細に残す: {:?}",
+        "items reported even on cancellation are kept in the details: {:?}",
         record.detail
     );
 }
 
-/// ビュー設定のサブツリー適用（#485）は、走査ジョブが `Ok` でも UI 側の保存が失敗しうる。
-/// その失敗は履歴でも「失敗」として、失敗ダイアログと同じ本文つきで残る（PR#2065 レビュー P2）。
+/// Applying view settings to a subtree (#485) can fail on the UI side at saving even when the scan
+/// job is `Ok`. That failure is also kept in the history as "Failed", with the same message as the
+/// failure dialog (PR#2065 review P2).
 #[test]
 fn a_view_props_save_failure_is_recorded_as_failed_not_succeeded() {
     use nextfiler::domain::config::{AppConfig, ConfigStore};
@@ -365,9 +375,9 @@ fn a_view_props_save_failure_is_recorded_as_failed_not_succeeded() {
         FileOperationController::handle_file_op_complete(s, w, payload);
     });
 
-    // 失敗ダイアログは出ている（既存の挙動）。
+    // The failure dialog is shown (existing behavior).
     let calls = dialog_service.error_calls.lock().unwrap();
-    assert_eq!(calls.len(), 1, "保存失敗のダイアログが出ていない");
+    assert_eq!(calls.len(), 1, "the save-failure dialog was not shown");
     let shown = calls[0].1.clone();
     drop(calls);
 
@@ -375,15 +385,15 @@ fn a_view_props_save_failure_is_recorded_as_failed_not_succeeded() {
     assert_eq!(
         record.outcome,
         nextfiler::presentation::components::job_history::JobOutcome::Failed,
-        "1 件も保存されていないのに履歴が「成功」になっている"
+        "nothing was saved, yet the history says \"Succeeded\""
     );
     assert_eq!(
         record.detail, shown,
-        "履歴の本文が失敗ダイアログの本文と違う"
+        "the message in the history differs from the message in the failure dialog"
     );
 }
 
-/// `Dedicated` 完了経路（内部の読み取りジョブ）は履歴に載らない。
+/// The `Dedicated` completion route (internal read jobs) does not go into the history.
 #[test]
 fn dedicated_jobs_are_not_recorded() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -405,7 +415,8 @@ fn dedicated_jobs_are_not_recorded() {
     assert_eq!(state.ui.job_history.len(), 0);
 }
 
-/// ラベルの無いジョブでも、`op_type` から引いた既定名で履歴に残る。
+/// Even a job without a label is kept in the history under the default name looked up from
+/// `op_type`.
 #[test]
 fn a_job_without_a_label_is_recorded_with_the_op_name() {
     let (mut state, _, _, _config) = setup_window_state();
@@ -446,10 +457,10 @@ fn test_handle_delete_paths_triggers_service() {
 
     assert_eq!(state.ui.processing_tasks_count, 1);
 
-    // JobManager の非同期実行の完了を待つ
+    // Wait for the JobManager's asynchronous execution to complete
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
-    // MockFileSystem に削除リクエストが記録されていることを確認
+    // Confirm that the delete request was recorded in the MockFileSystem
     let calls = fs.get_calls();
     assert!(
         calls
@@ -458,7 +469,8 @@ fn test_handle_delete_paths_triggers_service() {
     );
 }
 
-/// 恒久削除（#862）は確認ダイアログへ permanent を伝え、`delete_items_permanently` を呼ぶ。
+/// Permanent deletion (#862) tells the confirmation dialog it is permanent, and calls
+/// `delete_items_permanently`.
 #[test]
 fn test_handle_delete_paths_permanent_uses_permanent_delete() {
     let (mut state, fs, dialog_service, notifier, _config) = setup_window_state_with_notifier();
@@ -473,13 +485,14 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
         FileOperationController::handle_delete_paths_with_fs(s, items.clone(), fs.clone(), w, true)
     });
 
-    // 通常削除とは別文言の確認ダイアログが出ていること
+    // A confirmation dialog with different wording from ordinary deletion is shown
     assert_eq!(
         *dialog_service.delete_confirm_permanent.lock().unwrap(),
         Some(true)
     );
 
-    // JobManager の非同期実行の完了を待つ（恒久削除も op_type は DELETE_ITEMS）
+    // Wait for the JobManager's asynchronous execution to complete (the op_type of permanent
+    // deletion is also DELETE_ITEMS)
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
     let calls = fs.get_calls();
@@ -488,18 +501,19 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
             c,
             nextfiler::tests::mocks::CallLog::DeleteItemsPermanently(_)
         )),
-        "恒久削除は delete_items_permanently を呼ぶべき"
+        "permanent deletion should call delete_items_permanently"
     );
     assert!(
         !calls
             .iter()
             .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_))),
-        "恒久削除でごみ箱送りの delete_items を呼んではいけない"
+        "permanent deletion must not call delete_items, which sends to the Recycle Bin"
     );
 }
 
-/// 恒久削除を保証できない FS（OneDrive/SharePoint/Box/Dropbox のように削除がサーバー側の
-/// ごみ箱行き）では、Shift+Delete を通常削除へ倒す（#862）。「元に戻せません」と嘘をつかない。
+/// On a file system that cannot guarantee permanent deletion (where deletion goes to the
+/// server-side Recycle Bin, as with OneDrive/SharePoint/Box/Dropbox), Shift+Delete falls to
+/// ordinary deletion (#862). It does not lie with "cannot be undone".
 #[test]
 fn test_permanent_delete_falls_back_on_unsupported_fs() {
     let (mut state, fs, dialog_service, notifier, _config) = setup_window_state_with_notifier();
@@ -515,13 +529,14 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
         FileOperationController::handle_delete_paths_with_fs(s, items, fs.clone(), w, true)
     });
 
-    // 確認ダイアログは通常削除の文言で出す。
+    // The confirmation dialog is shown with the wording of ordinary deletion.
     assert_eq!(
         *dialog_service.delete_confirm_permanent.lock().unwrap(),
         Some(false)
     );
-    // Undo 文脈も通常削除として登録される（ただし完了時に確定する `Delete` レコードは
-    // これらの FS ではごみ箱内パスを捕捉できず `trash_paths` 空＝Undo 不可になる）。
+    // The Undo context is also registered as an ordinary deletion (however, the `Delete` record
+    // finalized on completion cannot capture the path inside the Recycle Bin on these file
+    // systems, so `trash_paths` is empty = not undoable).
     assert_eq!(state.ui.undo.pending.len(), 1);
 
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
@@ -531,23 +546,24 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
         calls
             .iter()
             .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_))),
-        "非対応 FS では通常の delete_items を呼ぶ"
+        "on an unsupported file system the ordinary delete_items is called"
     );
     assert!(
         !calls.iter().any(|c| matches!(
             c,
             nextfiler::tests::mocks::CallLog::DeleteItemsPermanently(_)
         )),
-        "非対応 FS へ delete_items_permanently を投げてはいけない"
+        "delete_items_permanently must not be thrown at an unsupported file system"
     );
 }
 
-/// `..`（親フォルダー自身を指す）は削除対象から落とす。恒久削除ではごみ箱にも残らないため
-/// 特に致命的（#862 / 穴の出所は #935 と同じ `get_selected_items` のフォールバック）。
+/// `..` (which points to the parent folder itself) is dropped from the deletion targets. It is
+/// especially fatal because with permanent deletion it does not even remain in the Recycle Bin
+/// (#862 / the hole has the same origin as #935, the fallback of `get_selected_items`).
 #[test]
 fn test_delete_skips_parent_dir_entry() {
     let (mut state, fs, dialog_service, _config) = setup_window_state();
-    // `..` の FileItem は path が親フォルダー自身になる。
+    // The FileItem of `..` has a path that is the parent folder itself.
     let items = vec![(PathBuf::from("C:\\test"), "..".to_string())];
 
     dialog_service.push_delete_confirm_result(true);
@@ -556,24 +572,28 @@ fn test_delete_skips_parent_dir_entry() {
         FileOperationController::handle_delete_paths_with_fs(s, items, fs.clone(), w, true)
     });
 
-    // 確認ダイアログすら出さず、ジョブも投入しない。
+    // Not even the confirmation dialog is shown, and no job is submitted.
     assert!(
         dialog_service
             .delete_confirm_permanent
             .lock()
             .unwrap()
             .is_none(),
-        "`..` だけの選択では確認ダイアログを出さない"
+        "the confirmation dialog must not be shown for a selection of only `..`"
     );
     assert_eq!(state.ui.processing_tasks_count, 0);
 
-    // ジョブ投入（`request_*` → `JobManager::submit`）は同期呼び出しなので、
-    // 削除の入口から戻った時点でジョブが無ければ、以後 FS が触られることはない。
-    // 待ち合わせは不要（＝この検証に待ち時間は要らない）。
-    assert!(fs.get_calls().is_empty(), "`..` を FS へ渡してはいけない");
+    // Job submission (`request_*` → `JobManager::submit`) is a synchronous call, so if there is
+    // no job by the time it returns from the deletion entry point, the file system is never
+    // touched afterward. No waiting is needed (= this verification needs no wait time).
+    assert!(
+        fs.get_calls().is_empty(),
+        "`..` must not be handed to the file system"
+    );
 }
 
-/// 恒久削除は復元できないため `ForwardDelete` 文脈を登録しない（＝Undo 対象外。#862）。
+/// Permanent deletion cannot be restored, so it registers no `ForwardDelete` context (= not an
+/// Undo target. #862).
 #[test]
 fn test_permanent_delete_registers_no_undo_context() {
     let (mut state, fs, dialog_service, _config) = setup_window_state();
@@ -585,7 +605,7 @@ fn test_permanent_delete_registers_no_undo_context() {
     dialog_service.push_delete_confirm_result(true);
     dialog_service.push_delete_confirm_result(true);
 
-    // まず通常削除では Undo 文脈が積まれることを確かめ、対比の基準とする。
+    // First confirm that ordinary deletion pushes an Undo context, as the baseline for contrast.
     with_modal_pump(&mut state, |s, w| {
         FileOperationController::handle_delete_paths_with_fs(s, items.clone(), fs.clone(), w, false)
     });
@@ -598,7 +618,7 @@ fn test_permanent_delete_registers_no_undo_context() {
 
     assert!(
         state.ui.undo.pending.is_empty(),
-        "恒久削除は Undo 文脈を登録しないべき"
+        "permanent deletion should not register an Undo context"
     );
     assert!(state.ui.undo.undo_stack.is_empty());
 }
@@ -629,11 +649,12 @@ fn test_handle_file_op_progress_creates_dialog() {
     assert!(state.ui.progress_dialogs.contains_key(&JobId::from_raw(1)));
 }
 
-/// 進捗が届くたびに速度・残り時間の行へ配線されていること（#904）。
+/// Every time progress arrives, it is wired to the speed / remaining-time line (#904).
 ///
-/// 推定できるかどうか（＝中身が空か）は時刻に依存するので問わない。ここで固定するのは
-/// **毎回 `set_rate` が呼ばれる**こと。呼ばれなくなると、止まった転送に古い速度が
-/// 残り続ける（行を消す唯一の経路がこの呼び出し）。
+/// Whether an estimate is possible (= whether the contents are empty) depends on the time, so it
+/// is not asked. What is pinned here is that **`set_rate` is called every time**. If it stops
+/// being called, an old speed stays on a stalled transfer (this call is the only route that
+/// clears the line).
 #[test]
 fn test_handle_file_op_progress_updates_the_rate_line() {
     let (mut state, _, dialog_service, _config) = setup_window_state();
@@ -657,7 +678,11 @@ fn test_handle_file_op_progress_updates_the_rate_line() {
     }
 
     let texts = dialog_service.progress_rate_texts.lock().unwrap().clone();
-    assert_eq!(texts.len(), 2, "進捗のたびに行を更新していない: {texts:?}");
+    assert_eq!(
+        texts.len(),
+        2,
+        "the line is not updated at every progress: {texts:?}"
+    );
 }
 
 #[test]
@@ -754,10 +779,11 @@ fn test_close_last_tab_dual_pane_right() {
     );
 }
 
-// ===== マルチウィンドウ（#798）: 共有サービス群と開く場所 =====
+// ===== Multiple windows (#798): the shared services and where to open =====
 
-/// 2 枚の窓ぶんの `WindowState` を組む材料。`SharedServices` を 1 つ組み、通知先は窓ごとに
-/// 別の実体にする（製品も HWND ごとに別の `FileOperationWindowsNotifier` を持つ）。
+/// The material for building the `WindowState` of 2 windows. It builds one `SharedServices`, and
+/// makes the notifiers separate entities per window (the product also has a separate
+/// `FileOperationWindowsNotifier` per HWND).
 fn setup_shared() -> (
     Arc<nextfiler::presentation::windows::shared_services::SharedServices>,
     AppConfig,
@@ -804,9 +830,10 @@ fn window_notifiers() -> nextfiler::presentation::windows::window_state::WindowN
     }
 }
 
-/// 同じ `SharedServices` から組んだ 2 枚の窓は、クラウド FS 保管庫・タグ表・接続保管庫を
-/// **同じ実体**として持つ。落ちるのは共有ホルダーが窓ごとに複製されたとき——タグなら
-/// 窓ごとに `tags.toml` を読み、最後に保存した窓が他方の付け外しを消す。
+/// Two windows built from the same `SharedServices` hold the cloud FS store, the tag table and the
+/// connection store as **the same entity**. It fails when the shared holder is duplicated per
+/// window — for tags, each window reads `tags.toml`, and the window that saved last erases the
+/// other's attach/detach.
 #[test]
 fn two_windows_share_one_tag_manager_and_cloud_fs() {
     use nextfiler::presentation::windows::window_state::WindowOpen;
@@ -845,16 +872,17 @@ fn two_windows_share_one_tag_manager_and_cloud_fs() {
         &a.services.history_manager,
         &b.services.history_manager
     ));
-    // 窓の物は窓ごとに別。通知先は HWND を握るので共有してはいけない。
+    // What belongs to a window is separate per window. A notifier holds an HWND, so it must not be
+    // shared.
     assert!(!Arc::ptr_eq(
         &a.services.file_operation_notifier,
         &b.services.file_operation_notifier
     ));
 }
 
-/// `WindowOpen::Tabs` で建てた窓は、左ペインを与えられたタブ列そのもので始める。
-/// 落ちるのは config の起動時の判断（復元 / 固定 / ホーム）を通してしまったとき——
-/// 「新しいウィンドウ」が現在地ではなく前回セッションのタブ列で開く。
+/// A window built with `WindowOpen::Tabs` starts with the given tab list itself in the left pane.
+/// It fails when it goes through the config's startup decision (restore / fixed / home) — the
+/// "new window" would open with the previous session's tabs instead of the current location.
 #[test]
 fn window_open_tabs_seeds_left_pane_with_given_paths() {
     use nextfiler::domain::virtual_path::VirtualPath;
@@ -879,6 +907,6 @@ fn window_open_tabs_seeds_left_pane_with_given_paths() {
         .collect();
     assert_eq!(paths, vec!["C:\\test".to_string(), "C:\\".to_string()]);
     assert_eq!(pane.active_tab_index(), 1);
-    // 右ペインは config（既定は単一ペイン）に従う。
+    // The right pane follows the config (the default is a single pane).
     assert_eq!(state.ui.pane_manager.panes.len(), 1);
 }

@@ -1,16 +1,19 @@
-# 作業ツリーの改行を LF に固定する（#2039）。
+# Pin the line endings of the working tree to LF (#2039).
 #
-# `core.autocrlf=true` の機械では、この宣言が無いと作業ツリーが全行 CRLF に展開される。
-# `include_str!` で自分のソースを読む走査テストは LF 前提のパターン（`"\n}\n"` など）を
-# 探すため、CRLF の作業ツリーでは何にも当たらず、CI（LF）では緑のまま開発機だけが赤くなる。
-# blob は既に全件 LF なので、この宣言で変わるのは作業ツリーの側だけ。
+# On a machine with `core.autocrlf=true`, without this declaration the working tree is expanded
+# with CRLF on every line. Scan tests that read their own source with `include_str!` look for
+# patterns that assume LF (such as `"\n}\n"`), so with a CRLF working tree they match nothing,
+# and only the development machine goes red while CI (LF) stays green.
+# The blobs are already LF throughout, so only the working-tree side changes with this declaration.
 #
-# 既存の checkout はこの宣言を足しただけでは書き直されない。clean なツリーで
+# An existing checkout is not rewritten just by adding this declaration. Running
 #   git rm -r --cached -q . && git checkout HEAD -- .
-# を 1 回流すと LF で再展開される（docs/dev/development/guide.md の「2. Git workflow」）。
+# once on a clean tree re-expands it with LF ("2. Git workflow" in
+# docs/dev/development/guide.md).
 * text=auto eol=lf
 
-# 書庫のフィクスチャ。`text=auto` の自動判定でも binary になるが、明示しておく。
+# Archive fixtures. They are detected as binary by the `text=auto` auto-detection too, but we
+# state it explicitly.
 *.7z binary
 *.bz2 binary
 *.gz binary
@@ -22,8 +25,8 @@
 *.zip binary
 *.zst binary
 
-# アプリアイコン（#2193）。生成物だが差分は取れないので binary と明示する。
+# The app icon (#2193). It is generated, but it cannot be diffed, so state it as binary.
 *.ico binary
 
-# `source_of!` が CRLF を LF へ均すことを測るフィクスチャ。CRLF のまま保つ。
+# A fixture that measures that `source_of!` normalizes CRLF to LF. Keep it as CRLF.
 src/tests/fixtures/crlf_sample.txt -text
