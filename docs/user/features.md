@@ -20,6 +20,19 @@ from a menu, a right-click menu or the palette, or from a key you assign yoursel
   - [Splitting and joining files](#splitting-and-joining-files)
   - [Verifying files and checksum files](#verifying-files-and-checksum-files)
 - [Other tools](#other-tools)
+- [Tags](#tags)
+  - [Tagging files](#tagging-files)
+- [History and safety nets](#history-and-safety-nets)
+  - [Undo and the Undo history](#undo-and-the-undo-history)
+  - [Operation log](#operation-log)
+  - [Notification history and the Job List](#notification-history-and-the-job-list)
+  - [Clipboard history](#clipboard-history)
+  - [Virtual Trash](#virtual-trash)
+- [Ways to call NextFiler](#ways-to-call-nextfiler)
+  - [Resident mode (tray and global hotkey)](#resident-mode-tray-and-global-hotkey)
+  - [Mouse gestures](#mouse-gestures)
+  - [Command bar](#command-bar)
+  - [User commands](#user-commands)
 
 ## Finding things
 
@@ -356,3 +369,296 @@ marked items, or the item under the cursor when nothing is marked.
 | Create shortcut | *File > Create Shortcut*, `create-shortcut` (aliases `shortcut`, `lnk`); also in the right-click menu | Creates a Windows shortcut (`.lnk`) to each selected item in the current folder, named like `report.txt - Shortcut.lnk`. Local folders only. It can be undone |
 | Lift folder contents | Right-click a folder in the list and choose *Lift Folder Contents*, or `lift-contents` (aliases `lift`, `unnest`) | Moves everything directly inside the selected folders up into the current folder and deletes the folders that became empty. It always asks for confirmation. A folder that still has something left in it is kept. List selection only, and it can be undone |
 | Unblock | *Tools > Unblock*, `unblock` (aliases `zone`, `motw`); also in the right-click menu of local items | Removes the "downloaded from the Internet" mark (Mark of the Web) from the selected items, folders included, in one go. It asks for confirmation only when a folder is selected. Local files only, and it cannot be undone |
+
+## Tags
+
+### Tagging files
+
+**What it does.** Attaches colored labels (tags) to files and folders so you can find them again
+later, wherever they are kept. A tag follows the item: it stays when you move, rename or copy the
+item. You can then open every item that has a given tag as one list, across folders and drives.
+
+**How to call it.**
+
+- Right-click an item and open the *Tags* submenu. The first nine tags get a number, and pressing
+  that number key attaches or removes the tag on the spot.
+- `tag-items` (alias `quick-tag`) in the command palette opens the same popup without the mouse.
+  It works from the list only.
+- `new-temporary-tag` (aliases `temp-tag` and `work-set`) groups the selected items into a new
+  temporary tag. It is also in the *Tags* submenu as *Group into New Temporary Tag*.
+- `clear-tags` (aliases `untag` and `remove-tags`) removes every tag from the selected items. It is
+  also in the submenu as *Remove All Tags*.
+- To open the items of a tag, choose the tag in the *Tags* section of the folder tree.
+
+None of these has a default key; assign one as described in
+[Changing key bindings](keyboard.md#changing-key-bindings).
+
+**Good to know.**
+
+- Pressing a tag that every selected item already has removes it from all of them; otherwise it is
+  attached to all of them. *Manage Tags...* in the submenu creates, renames, recolors and deletes
+  tags.
+- Tags have a **Tags** column, which is hidden by default. Show it by right-clicking a column
+  heading. It lists the names in the order the tags were created and cannot be used for sorting.
+- A tag listing shows the place each item is kept in a *Location* column. You can open and copy
+  or move items from it. Google Drive and Box items have no location there.
+- A **temporary tag** is a working set that exists only until you quit NextFiler; it is named like
+  `Work set 1` and is not saved. To keep one, clear *Temporary (discarded on exit)* in *Manage
+  Tags...*.
+- *Auto-Tagging Rules...* attaches a tag to everything that matches a name or condition, such as
+  `*.bak` or `type:image`. Automatic tags are only shown, never stored, so they disappear as soon
+  as you change the rule, and they do not appear in the tag listing.
+- `tag:work` in a search finds items by tag; see [Search](#search).
+- The commands do nothing, and say so, when tags are turned off, when the items are in the
+  Recycle Bin, or when nothing is selected. Tags can be turned off in the settings without
+  losing them.
+- Settings, the tag file and the full rules for automatic tags are in
+  [File tags](configuration.md#file-tags) and
+  [Attaching automatically to what matches a condition](configuration.md#attaching-automatically-to-what-matches-a-condition).
+
+## History and safety nets
+
+### Undo and the Undo history
+
+**What it does.** Takes back file operations. `Undo` reverses the most recent one, `Redo` applies
+it again, and the **Undo history** shows the list so that you can take back one operation from the
+middle while keeping the newer ones.
+
+**How to call it.**
+
+- `Ctrl+Z` for undo and `Ctrl+Y` for redo. They are also *Edit > Undo* and *Edit > Redo*
+  (palette names `undo` and `redo`).
+- *Edit > Undo History...*, or `undo-history` (alias `undo-list`) in the palette. It has no default
+  key.
+
+**Good to know.**
+
+- Repeating `Ctrl+Z` goes back through the operations in order from the newest. Doing a new
+  operation discards what could still be redone.
+- You can take back copy, move, delete to the Recycle Bin, rename, batch rename, duplicate, new
+  folder and new file, creating several files, shortcuts and links, and attribute and date changes.
+  A copy is undone by sending the copies to the Recycle Bin, and a move by moving the items back.
+- Some operations are recorded but cannot be undone: permanent deletion, compress and extract,
+  split and join, creating checksum files, converting text encoding, and Restore All from the
+  Recycle Bin. When one of them is the newest entry, `Ctrl+Z` says that it cannot be undone and
+  does not skip over it to an older operation.
+- The history list has the columns Time, Operation, Target, Location and Status. The status says
+  *Can undo*, *Cannot undo* or *Overlaps a newer operation*. You can select several rows.
+- An older operation can be undone alone only if no newer operation that you did not also select
+  touched the same items. Otherwise the list tells you which newer operation to select too, and
+  the selected ones are undone newest first.
+- Undone operations can be redone with `Ctrl+Y`.
+- The history is kept only while NextFiler is running. For a record that survives restarts, see
+  [Operation log](#operation-log).
+
+### Operation log
+
+**What it does.** Keeps a permanent record of the operations that changed your files: when, what,
+to where, and how it ended. It survives restarts, so you can check later what happened to a file.
+The record is plain text in `operation_log.jsonl` beside NextFiler.
+
+**How to call it.** *Tools > Operation Log...*, or `operation-log` in the palette (aliases
+`file-log` and `operation-history`). It has no default key.
+
+**Good to know.**
+
+- The window lists Time, Operation, Origin (*Normal*, *Undo* or *Redo*), Result and Target, newest
+  first. Select a row to see the destination, the full paths and the error text.
+- Type in the *Search* box to narrow the rows. Several words are all required. *Export...* saves
+  the rows being shown as a text file.
+- Only operations that change items are recorded (copy, move, delete, rename, compress, extract,
+  synchronize and so on, including Undo and Redo). Read-only jobs such as verifying files or
+  measuring folder sizes are not.
+- Operations done from Windows' own right-click menu, or by other apps, are not recorded.
+- For one operation, up to 1,000 items are kept in detail; the rest are only counted.
+- Full paths are written in plain text, so be careful when you share the file. It is not part of a
+  settings export.
+- The number of entries kept (default 1000, `0` to stop recording) is set in
+  [Number of operation log entries to keep](configuration.md#number-of-operation-log-entries-to-keep).
+
+### Notification history and the Job List
+
+**What it does.** Two windows help you look back and look ahead. The **notification history** lists
+the pop-up messages (toasts) that have already disappeared. The **Job List** shows the jobs that are
+running or waiting, lets you cancel one, and lists how recent jobs ended.
+
+**How to call it.**
+
+- *Tools > Notification History...*, or `notifications` in the palette (aliases
+  `notification-history` and `toasts`).
+- *Tools > Job List...*, or `jobs` in the palette (aliases `job-list`, `queue` and `tasks`).
+
+Neither has a default key.
+
+**Good to know.**
+
+- The notification history has the columns Time, Kind (Info, Success, Warning, Error) and Message,
+  newest first. It keeps the latest 50 and is read-only. Messages are kept in the language that was
+  in use when they appeared. Errors that were shown in a dialog instead of a toast are not in it.
+- The Job List stays open while you keep working, and refreshes by itself. Each main window has
+  its own list.
+- The upper half shows the running and queued jobs with Operation, Target, Submitted and Status
+  (*Queued*, *Running* or *Canceling*). Select one and press *Cancel Job* to stop it. A job that
+  is waiting behind a long one stays *Canceling* until the one ahead of it ends.
+- The lower half lists the latest 100 completed jobs of this window, with Finished and Outcome
+  (*Succeeded*, *Incomplete*, *Failed* or *Canceled*). Select a row to read the error and the list
+  of items that were not transferred.
+- Both histories are kept only until you close the window or the app. Use the
+  [Operation log](#operation-log) for a permanent record.
+
+### Clipboard history
+
+**What it does.** Remembers the files you copied or cut with NextFiler and lets you paste an
+earlier one again, not only the latest.
+
+**How to call it.** *Edit > Paste from Clipboard History...*, the same item in the right-click menu
+of the blank area of the list, or `clipboard-paste-history` in the palette (aliases
+`paste-history` and `clipboard-history`). It has no default key.
+
+**Good to know.**
+
+- Only NextFiler's own copy and cut are recorded. Copies made in other apps are not.
+- Choosing a generation puts it back on the clipboard and pastes it into the current folder, so it
+  can also be pasted into Explorer afterwards.
+- The newest 15 generations are kept by default. The number is set in
+  [Number of clipboard history generations](configuration.md#number-of-clipboard-history-generations)
+  (`0` turns the history off; the most is 100).
+- The history is cleared when you quit NextFiler.
+- The item is grayed out when there is nothing in the history, and in a place where files cannot
+  be pasted (a read-only place or search results).
+- A cut generation is removed from the history once its move has been completed with a paste in
+  NextFiler. If you pasted it in Explorer instead, it stays, and choosing it again fails with "not
+  found".
+
+### Virtual Trash
+
+**What it does.** Gives a way back for deletions in places that have no Windows Recycle Bin. A
+normal delete there would be permanent, so NextFiler first moves the items into a `virtual-trash`
+folder beside the program, and you can restore them afterwards, even after a restart.
+
+**How to call it.** *Directory > Open Virtual Trash...*, or `open-virtual-trash` in the palette
+(aliases `vtrash` and `virtual-trash`). It has no default key. (*Directory > Open Recycle Bin* is a
+different thing: it opens the Windows Recycle Bin.)
+
+**Good to know.**
+
+- It applies to a normal delete (`D` or `Delete`) in network shares, network drives, removable
+  drives, SFTP and FTP connections, S3 and most WebDAV servers. Fixed local drives use the Windows
+  Recycle Bin, and permanent deletion (`Ctrl+D` or `Shift+Delete`) never goes through either.
+- The quickest way back is `Ctrl+Z` right after the delete, which copies the items back from the
+  Virtual Trash.
+- The restore screen lists Deleted, Name, Original location and Status (*Restorable*, *Partly
+  deleted*, *Location unknown*, *Record unreadable*). Select rows and press *Restore* to put them
+  back (you are asked about name conflicts), *Delete* to remove them for good, *Empty all* to
+  clear the list, or *Open folder* to look at the folder itself.
+- *Restore* works only when every selected row is restorable and its original place can be
+  reached again, for example when the connection is saved. A restore from this screen is recorded
+  in the history but cannot be undone.
+- Items are kept for 7 days by default, and one deletion larger than 1,024 MB is stopped before
+  anything is deleted, with a hint to use `Shift+Delete`. Both limits, and turning the feature off,
+  are in
+  [Keeping items deleted where there is no Recycle Bin](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash).
+
+## Ways to call NextFiler
+
+### Resident mode (tray and global hotkey)
+
+**What it does.** Keeps NextFiler running in the background so that it is ready the moment you
+need it. Three independent options are available, all off by default: starting when you sign in to
+Windows, closing the window to the system tray instead of quitting, and a global hotkey that
+brings NextFiler to the front from any app.
+
+**How to call it.** Turn the options on in the Settings dialog (*Settings > Open Settings...*), or
+in the `[resident]` section of the configuration file. Then use the tray icon (click it, or
+right-click for *Open* and *New Window*) or your hotkey.
+
+**Good to know.**
+
+- With the tray option on, the window button, `Alt+F4` and minimizing put NextFiler away instead of
+  closing it. To quit for real, use *File > Exit* or *Exit* in the tray menu.
+- If you also start it at sign-in, it starts quietly in the tray with no window.
+- The hotkey must include `Ctrl` or `Alt`, and a combination another app already uses cannot be
+  registered. Pressing it while NextFiler is in front puts it away in the tray, when the tray
+  option is on.
+- Notifications that arrive while the window is put away are held and shown when it comes back.
+- Temporary tags last as long as the process, so they survive being put away in the tray.
+- All the details are in
+  [Running resident](configuration.md#running-resident-startup-system-tray-global-hotkey).
+
+### Mouse gestures
+
+**What it does.** Runs a command when you hold the right mouse button, drag in a direction and
+release. The defaults are left for Back, right for Forward and up for Up. You can add combinations
+such as up then down.
+
+**How to call it.** Hold the right button on an empty area of the list or the folder tree, move,
+and release. While you move, the direction and the command are shown near the pointer. There is no
+menu item or palette command; gestures are controlled by the `[mouse_gestures]` section.
+
+**Good to know.**
+
+- If you release without moving, the normal right-click menu opens. If you moved in a direction
+  that has no command, nothing happens. To cancel, move in a direction with no command and release.
+- On a file or folder row the right button keeps its drag-and-drop meaning by default. A setting
+  lets gestures start on a row too, at the cost of right-button dragging from rows.
+- Any command name from the palette can be assigned, and an empty value removes a default.
+  A command that works only in the list does nothing over the folder tree.
+- Gestures do not work on the tab strip or the breadcrumbs. Changes apply from the next launch.
+- The full list of settings is in [Mouse gestures](configuration.md#mouse-gestures).
+
+### Command bar
+
+**What it does.** The row of buttons at the top of the window. Common commands sit directly on it,
+and the rest are in the "..." menu at the right end. You choose which commands go where.
+
+**How to call it.** Click a button. The bar is shown or hidden with *View > Toolbar* (palette name
+`toggle-toolbar`). Which commands appear is set in the `[command_bar]` section, or under
+*Customize > Command bar* in the Settings dialog.
+
+**Good to know.**
+
+- The default buttons are Back, Forward, Up, Copy, Move, Rename and Delete. New Folder, Grid view,
+  Hidden files, Select All and Attributes are in the "..." menu.
+- A button is dimmed when its command cannot run in the current situation, for example when
+  nothing is selected. The same rules apply to the menu and the palette.
+- You can place any command from the palette, a command you registered yourself, or a separator
+  line. Names that do not exist are ignored.
+- Changes made in the Settings dialog take effect as soon as you press OK.
+- You can move between the buttons with the arrow keys and press one with `Space` or `Enter`. The
+  bar is one of the stops of the `Tab` cycle while it is shown.
+- See [Commands on the command bar](configuration.md#commands-on-the-command-bar) for the format.
+
+### User commands
+
+**What it does.** Lets you register your own commands: a program to launch with arguments built from
+the current item, folder or marks, or a series of NextFiler's built-in commands that run one after
+another.
+
+**How to call it.**
+
+- `Ctrl+U`, or *Tools > User Commands...*, opens a list of your commands. The palette name is
+  `user-commands` (aliases `launcher`, `external` and `tools`).
+- A command that has an `alias` can be run by name from the command palette, can be given its own
+  key, and can be placed on the command bar. Typing the alias in the address bar and pressing
+  `Enter` also runs it.
+- A command can also be added to the right-click menu of items, blank areas, the folder tree or
+  tabs.
+
+**Good to know.**
+
+- Commands are registered in the Settings dialog under *External apps > User commands*, or as
+  `[[user_commands]]` entries in the configuration file.
+- In the arguments, `$F` is the item at the cursor, `$D` the open folder, `$O` the folder of the
+  other pane, and `$MF` all marked items. `$I` asks you for text when the command runs.
+- `per_item = true` launches the program once for each marked item, and a launch of 10 or more
+  asks for confirmation first.
+- A command with `patterns` or `when` appears only for items that match, such as `*.png` or
+  `type:image`.
+- To chain built-in commands, write `steps` (for example `select-all` and `clipboard-copy`)
+  instead of a program. All names are checked first, and if one is wrong nothing runs. Each step
+  waits for the previous one to finish, and the chain stops if a step fails, is canceled or opens
+  a dialog that you close without doing anything. Running a chain again while one is running
+  stops the running one.
+- See [Registering external commands](configuration.md#registering-external-commands) and
+  [Running built-in commands together](configuration.md#running-built-in-commands-together) for
+  every field.
