@@ -9,6 +9,8 @@ NextFiler is built so that you can operate it with the keyboard alone. This page
 For an operation whose key you do not remember, open the **command palette with `:`** and type part
 of its name to run it.
 
+For what each feature does and how to call it, see the [Feature guide](features.md).
+
 ## Moving
 
 | Key | What it does |
@@ -314,7 +316,8 @@ from the menu shown when you right-click on a folder row.
 
 Because the policy is to put only frequently used operations on keys, the following operations have
 no default key. Run them from a menu or from the command palette (`:`), or assign them to any key
-with the method described later.
+with the method described later. What each of these features does is explained in the
+[Feature guide](features.md).
 
 | Operation | Name to type in the command palette |
 | --- | --- |
@@ -378,7 +381,8 @@ with the method described later.
 > **You can attach tags with the number keys.** Right-click an item and open "Tags", and numbers
 > appear for up to 9 tags, from the top in the order they were registered. Press that number key and
 > the tag is attached or removed on the spot. If you assign `tag-items` to any key, you can bring up
-> the same popup without right-clicking.
+> the same popup without right-clicking. See [Tagging files](features.md#tagging-files) for what
+> tags do.
 
 > **You can change the sort order with the keyboard alone.** In the popup opened with *View > Sort
 > By...*, the current key and the ascending / descending check marks are listed. You can choose with

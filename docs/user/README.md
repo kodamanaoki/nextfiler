@@ -24,20 +24,22 @@ open on the same screen with the same key operations.
   FTP / WebDAV / S3 / Seafile / MEGA), and phones and cameras connected over USB (MTP / PTP; *Devices*
   in the tree). You can walk through computers and shared folders from *Network* in the tree, and
   typing `\\servername` in the address bar opens the list of shares on that server.
-- **Search and filter** — An instant filter that narrows the current list in place, a search whose
-  results open like a folder, and a command palette that runs commands by name.
+- **[Search and filter](features.md#finding-things)** — An instant filter that narrows the current
+  list in place, a search whose results open like a folder, and a command palette that runs
+  commands by name.
 - **Drag and drop / clipboard** — Drag and drop in both directions with Explorer, and copy, cut and
   paste.
 - **Undo / Redo** — File operations can be undone many steps back.
 - **Customizable display** — Details view and grid / icon views, a preview (which can also be shown
   in a separate window), and toggles for hidden files and columns. The settings are remembered for
   each folder.
-- **File organizing tools** — Batch rename, folder compare / sync, duplicate file search, file
-  split / join, and checksum calculation.
-- **Tags** — Tag files and open all files with a tag together as one list.
-- **History and safety nets** — Operation log, Undo history, clipboard history, and Virtual Trash.
-- **Resident mode, mouse gestures and command bar** — Choose how to call NextFiler to suit the way
-  you work.
+- **[File organizing tools](features.md#organizing-files)** — Batch rename, folder compare / sync,
+  duplicate file search, file split / join, and checksum calculation.
+- **[Tags](features.md#tags)** — Tag files and open all files with a tag together as one list.
+- **[History and safety nets](features.md#history-and-safety-nets)** — Operation log, Undo history,
+  clipboard history, and Virtual Trash.
+- **[Resident mode, mouse gestures and command bar](features.md#ways-to-call-nextfiler)** — Choose
+  how to call NextFiler to suit the way you work.
 - **Settings dialog** — Change the display, operation, key bindings and more on screen.
 - **Japanese / English** — The display language can be switched.
 
@@ -47,6 +49,7 @@ open on the same screen with the same key operations.
 | --- | --- |
 | [Installation and launch](installation.md) | Getting it, placing it, system requirements, checking for updates, uninstalling |
 | [Keyboard shortcuts](keyboard.md) | The default key bindings and how to change them |
+| [Feature guide](features.md) | What each feature does and how to call it: search, batch rename, folder sync, duplicates, checksums, tags, history, resident mode, user commands |
 | [Settings](configuration.md) | The Settings dialog and the items of the configuration file |
 | [Cloud storage setup](cloud-setup.md) | Steps to get each service ready to use |
 | [Troubleshooting](troubleshooting.md) | Common problems and what to do about them |

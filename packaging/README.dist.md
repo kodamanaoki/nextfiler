@@ -17,7 +17,8 @@ first launch). If you put NextFiler in a place where writing is restricted, such
 | --- | --- |
 | `nextfiler.exe` | The program itself |
 | `config.toml.example` | A sample configuration file. The items you can set are listed with comments |
-| `docs\README.md` | The entry point to how to use NextFiler: installation, shortcuts, settings, cloud connections, troubleshooting |
+| `docs\README.md` | The entry point to how to use NextFiler: installation, shortcuts, features, settings, cloud connections, troubleshooting |
+| `docs\features.md` | What each feature does and how to call it |
 | `LICENSE` | The license of NextFiler itself (MIT) |
 | `THIRD-PARTY-NOTICES.md` | Notices for those bundled third-party libraries that have terms of their own |
 | `THIRD-PARTY-LICENSES.md` | Ditto: a list of the copyright notices and license terms, crate by crate |

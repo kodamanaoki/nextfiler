@@ -57,7 +57,7 @@ write it, [`config.toml.example`](config.toml.example), is included.
 
 | For | Documentation |
 | --- | --- |
-| Users | [User guide](docs/user/README.md) — installation, shortcuts, settings, cloud connections, troubleshooting |
+| Users | [User guide](docs/user/README.md) — installation, shortcuts, features, settings, cloud connections, troubleshooting |
 | Developers | [Developer documentation](docs/dev/README.md) — architecture, development guide, detailed specifications |
 | Contributors | [CONTRIBUTING.md](CONTRIBUTING.md) — reporting bugs, suggesting features, sending Pull Requests |
 | Anyone who finds a vulnerability | [SECURITY.md](SECURITY.md) — how to report it without posting a public Issue |

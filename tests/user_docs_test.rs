@@ -213,7 +213,7 @@ fn user_docs_avoid_developer_vocabulary() {
         .filter(|p| p.starts_with(&user_dir))
         .collect();
     assert!(
-        files.len() >= 6,
+        files.len() >= 7,
         "docs/user/ has only {} Markdown files. Check whether some dropped out of the scan by a move or deletion",
         files.len()
     );
