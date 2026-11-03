@@ -1112,20 +1112,24 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       (`GetVolumeNameForVolumeMountPointW`) — drive letters and mount points can be attached in
       multiples to the same volume, so they cannot be compared by the spelling of the root. Cloud /
       SFTP / FTP / WebDAV are of course excluded, and **an SMB share backed by NTFS is also excluded**
-      (it has no volume GUID). Between different volumes is also excluded, and that is the range that
-      #1589 leaves unverified.
+      (it has no volume GUID). Between different volumes is also excluded: a copy across volumes is
+      not adjusted, and it ends with the same result as the default on the same volume (only the
+      inheritance of the destination folder; measured in #1589), so `"preserve"` has no effect there.
   - If only the access rights could not be adjusted after the transfer itself finished, **the transfer
     is treated as a success** and the items that could not be adjusted are listed and reported. This is
     so as not to make the user carry again what was carried, and the place to fix it is Windows
     Properties.
   - **NextFiler does not change the owner**. A copy / duplicate creates a new object at the
-    destination, so the owner becomes the user who operated, and a [Move](#move) re-links the same
-    object, so the owner stays as it is. How it behaves when transferring an item owned by another user
-    has not been verified (setting the owner to another user itself requires administrator rights, so
-    material cannot be created).
-  - The ACL is specified only for the case of **local NTFS to local NTFS on the same volume**. A
-    transfer across volumes is left to the OS shell transfer and is not specified at present
-    (unverified; #1589). For a destination without ACLs (cloud / SFTP / FTP / WebDAV, and an SMB share
+    destination, so the owner becomes the user who operated, and a [Move](#move) within the same
+    volume re-links the same object, so the owner stays as it is. A move across volumes creates a new
+    object at the destination just like a copy, so the owner becomes the user who operated (measured
+    for items owned by the operating user themselves). How it behaves when transferring an item owned
+    by another user has not been verified (setting the owner to another user itself requires
+    administrator rights, so material cannot be created).
+  - The ACL is specified for the case of **local NTFS to local NTFS**, both on the same volume and
+    across volumes. A copy across volumes gives the same result as one on the same volume (explicit
+    ACEs and the inheritance blocking are lost; the destination's inheritance applies; measured in
+    #1589). For a destination without ACLs (cloud / SFTP / FTP / WebDAV, and an SMB share
     that does not preserve ACLs), access rights are not transferred in the first place.
   - **In local-to-local, a file's modified time is preserved, but the modified time of a created
     folder becomes "the time the contents were written"** (the same with the OS shell transfer; measured).
@@ -1259,9 +1263,18 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     received from the source do not remain). This is because a same-volume move is a re-linking of the
     same object and no new object is created. Even if an item with an overly loose explicit ACE is
     moved to a more restrictive place, that ACE stays attached.
-  - **Moving a folder with inheritance blocked carries the blocking along, and no permissions of the
-    destination folder are applied at all.** Even if a private folder is moved into a shared folder,
-    the permissions of the shared side do not come with it.
+  - **Moving a folder with inheritance blocked within the same volume carries the blocking along, and
+    no permissions of the destination folder are applied at all.** Even if a private folder is moved
+    into a shared folder, the permissions of the shared side do not come with it.
+  - **A move across volumes is the opposite: it behaves like a copy.** The shell performs it as a copy
+    followed by a delete, so a new object is created at the destination. **The explicit ACEs are lost
+    and the inheritance blocking comes off, so the inheritance of the destination folder applies in
+    full — a private folder moved to another drive becomes readable with the permissions of the
+    destination side.** "A move keeps the permissions" does not hold across a volume boundary. The
+    result is the same whether or not verification after move (`verify_after_move`) is on, because
+    the verified move is also decomposed into the shell's copy, compare and delete (measured in
+    #1589). `move_acl` does nothing across volumes, but its default already ends with the same result
+    as `"reinherit"` there.
   - Choosing the setting `[file_operations] move_acl = "reinherit"`
     ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **releases the
     blocking, drops the explicit ACEs, and aligns to the inheritance of the destination folder** (the
@@ -1275,8 +1288,8 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     values recorded at transfer time are used (even if the setting is changed later, that move is
     restored as recorded). [Copy](#copy) sends the destination to the Recycle Bin on Undo, so the
     adjustment disappears with it.
-  - The handling of the owner and the scope for which the ACL is specified (limited to local NTFS to
-    local NTFS on the same volume) are the same as [Copy](#copy).
+  - The handling of the owner and the scope for which the ACL is specified (local NTFS to local NTFS,
+    on the same volume or across volumes) are the same as [Copy](#copy).
   - If the destination folder is the same as the current folder, nothing is done.
   - It cannot be executed when the source is a [read-only location](#read-only-locations) (because a
     move involves deleting the source). [Copy](#copy) can still be done in the same situation.
