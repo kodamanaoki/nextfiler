@@ -16,7 +16,7 @@ use crate::domain::error::AppError;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// An `AuthTokenProvider` that always returns the same access token on login.
+/// An `AuthTokenProvider` that always returns the same access token on sign-in.
 ///
 /// The expiry is one hour away, so [`AuthToken::needs_refresh`] is `false` and `refresh` is
 /// never called (if it is called, that is an unintended route, so it returns an error).
@@ -70,7 +70,7 @@ impl TokenStorage for NoopTokenStorage {
     }
 }
 
-/// An `AuthTokenProvider` that returns `initial_token` on login and `refreshed_token` on
+/// An `AuthTokenProvider` that returns `initial_token` on sign-in and `refreshed_token` on
 /// refresh.
 ///
 /// `initial_ttl` is the expiry of the initial token. If it is shorter than the

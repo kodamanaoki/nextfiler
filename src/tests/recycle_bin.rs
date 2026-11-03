@@ -1158,7 +1158,7 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 /// The "there is an item that could not be looked at" decision looks at the **whole volume** (it is
 /// built that way because it cannot be identified which temporary directory an item belongs to;
 /// the doc of [`sweep_bin_complaint`]). That means that with just one test running that grips a
-/// `$I`, **even unrelated sweeps that drop at the same time uniformly leave the mark** — leftovers
+/// `$I`, **even unrelated sweeps that fail at the same time uniformly leave the mark** — leftovers
 /// are scattered in `%TEMP%`, and [`FAILURE_MARKER`] gets mixed into the output, which destroys the
 /// meaning of the diagnosis "when this mark appears, leftovers exist". There are 30 calls of
 /// `temp_dir()` in the whole test binary, so in a concurrent run one of them is hit almost every

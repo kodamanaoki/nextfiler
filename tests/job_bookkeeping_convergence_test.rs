@@ -92,7 +92,7 @@ fn the_scan_finds_the_bookkeeping_regardless_of_how_it_is_written() {
             }
 
             fn inside_a_closure(&mut self) {
-                // Even inside a closure, it is counted under the name of the enclosing **function**.
+                // Even in a closure, it counts under the name of the enclosing **function**.
                 with_state(|state| {
                     state.ui.processing_tasks_count += 1;
                 });
@@ -350,7 +350,7 @@ fn the_label_scan_finds_assignments_regardless_of_how_they_are_written() {
             }
 
             fn restores_a_lowered_label(&mut self) {
-                // Restoring a label that was taken down is not "setting a new one", so it is not picked up.
+                // Restoring a taken-down label is not "setting a new one": not picked up.
                 state.ui.current_op_label = op_label;
             }
 

@@ -71,8 +71,8 @@ mode = "system"
 # multiple = "together"
 # confirm_threshold = 10
 
-# --- Diff tool (the external tool that receives 2 items for "Compare with diff tool") -------
-# The menu "Tools > Compare with diff tool" (compare-files in the command palette) passes 2 files
+# --- Diff tool (the external tool that receives 2 items for "Compare with Diff Tool") -------
+# The menu "Tools > Compare with Diff Tool" (compare-files in the command palette) passes 2 files
 # (or folders) in the order left, right (#1382). There is no default key.
 #
 # If you do not write it, WinMerge (WinMergeU.exe in Program Files and the like) is detected

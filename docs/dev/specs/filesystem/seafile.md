@@ -440,7 +440,6 @@ caption does not cost a request; otherwise the caption falls back to the repo_id
 
 An item inside a library gets `FILE_ATTRIBUTE_READONLY` when its own `permission` is `r`.
 
-<a id="encrypted-libraries"></a>
 **Encrypted libraries.** Listing a locked encrypted library answers `200` with an empty array
 (measured). Passed through, it would show an empty folder and suggest that the contents were gone.
 `ensure_open` therefore checks the library's `encrypted` flag before listing, stat'ing an item,

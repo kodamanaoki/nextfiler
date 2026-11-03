@@ -66,14 +66,14 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// If it already holds, it exits after **drawing the condition only once** (it does not wait
+    /// If it already holds, it exits after **evaluating the condition only once** (it does not wait
     /// even for the polling interval).
     ///
     /// **It is not measured by elapsed time.** If it were written as "returns within 50ms", this
     /// check itself would become **a delay assert that fails under load** — even with the correct
-    /// implementation where `until` returns on the first try, it would turn red if the test
-    /// thread were pushed out for 50ms (a review comment on PR #1693). With the number of draws,
-    /// the answer does not change whatever the scheduler does.
+    /// implementation where `until` returns on the first try, it would turn red if the test thread
+    /// were pushed out for 50ms (a review comment on PR #1693). With the number of evaluations, the
+    /// answer does not change whatever the scheduler does.
     #[test]
     fn a_condition_that_already_holds_is_checked_once() {
         let calls = std::cell::Cell::new(0usize);
@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(
             calls.get(),
             1,
-            "if it holds, it should draw once and exit (no sleep in between)"
+            "if it holds, it should evaluate once and exit (no sleep in between)"
         );
     }
 

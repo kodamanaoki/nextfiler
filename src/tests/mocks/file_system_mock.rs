@@ -211,7 +211,7 @@ pub struct MockFileSystem {
     pub shell_delete_missing: usize,
     /// When true, restoring from the Recycle Bin (`restore_items` / `restore_all_items`)
     /// **returns `Ok` without restoring a single real entity** (#1784). On a real machine this
-    /// is what happens when "Restore all items" is run on an empty Recycle Bin, and when the
+    /// is what happens when "Restore All" is run on an empty Recycle Bin, and when the
     /// conflict dialog is closed with [Cancel]; the return value cannot be told apart from a
     /// success.
     pub shell_restore_nothing: bool,
@@ -743,7 +743,7 @@ impl MockFileSystem {
     }
 
     /// Makes a mock in which restoring from the Recycle Bin **restores nothing** (`Ok`, but the
-    /// results are empty) (#1784). Equivalent to running "Restore all items" on an empty
+    /// results are empty) (#1784). Equivalent to running "Restore All" on an empty
     /// Recycle Bin.
     pub fn shell_restore_nothing(mut self) -> Self {
         self.shell_restore_nothing = true;

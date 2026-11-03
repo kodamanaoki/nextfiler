@@ -458,7 +458,7 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
             }
 
             fn inside_a_closure(&self) {
-                // Even inside a closure, it is counted under the name of the enclosing **function**.
+                // Even in a closure, it counts under the name of the enclosing **function**.
                 with_jm(|jm| jm.request_sync_apply(plan));
             }
 
@@ -527,8 +527,8 @@ fn requests_are_declared_regardless_of_how_they_are_exposed() {
             pub fn submit_something(&self) {}
         }
 
-        // A method of a trait impl cannot be given a visibility (the syntax does not allow it, so it is
-        // always `Inherited`), but it can be called from wherever the trait is visible.
+        // A method of a trait impl cannot be given a visibility (the syntax does not allow it, so
+        // it is always `Inherited`), but it can be called from wherever the trait is visible.
         impl JobRequests for JobManager {
             fn request_via_trait(&self) {}
         }

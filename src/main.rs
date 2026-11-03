@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // and falls back).
     nextfiler::presentation::keyboard::binding::init_from_config(&config);
     // Reflect natural-order sorting (#1357). The models of the list and the tree read this flag
-    // at construction to make the check key of a name, so it must be settled before the first
+    // at construction to make the collation key of a name, so it must be settled before the first
     // model is made.
     nextfiler::application::name_sort::set_natural_sort_enabled(config.natural_sort_enabled());
     // Reflect the always-on auto-fit (#1829). The list view is not handed this flag at creation
