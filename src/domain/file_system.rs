@@ -3659,6 +3659,30 @@ pub trait WritableFileSystem: Send + Sync {
         (NativeCopyOutcome::from_dests(dests), result)
     }
 
+    /// Captures the DACLs of the move sources **before** the transfer (#2970). A move to another
+    /// drive leaves no source behind to read once the shell has finished, so the material for
+    /// [`AclAction::Carry`](crate::domain::acl::AclAction::Carry) must be taken first. An FS
+    /// without access rights does nothing.
+    ///
+    /// **A failure is not returned as an error.** A source whose DACL could not be read goes into
+    /// [`AclCarry::unreadable`](crate::domain::acl::AclCarry::unreadable), and
+    /// [`adjust_transfer_acl`](Self::adjust_transfer_acl) reports it together with the
+    /// destinations it could not write, as one `AclNotAdjusted`.
+    ///
+    /// `copies`: `true` = the transfer copies every item (the verified move copies, then deletes),
+    /// so a source on the **same** volume loses its DACL too and is captured; `false` = a native
+    /// move, where the OS re-parents a same-volume item with its DACL and only cross-volume sources
+    /// are captured.
+    fn capture_transfer_acl(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        copies: bool,
+    ) -> crate::domain::acl::AclCarry {
+        let _ = (srcs, dest, copies);
+        crate::domain::acl::AclCarry::default()
+    }
+
     /// Adjusts the access rights of destinations that have finished transferring, according to
     /// `action` (#1583).
     ///

@@ -50,7 +50,11 @@ const CB_GETCURSEL: u32 = 0x0147;
 /// The order of the copy-side combo (the **single source**).
 const COPY_CHOICES: [CopyAclChoice; 2] = [CopyAclChoice::Inherit, CopyAclChoice::Preserve];
 /// The order of the move-side combo (the **single source**).
-const MOVE_CHOICES: [MoveAclChoice; 2] = [MoveAclChoice::Keep, MoveAclChoice::Reinherit];
+const MOVE_CHOICES: [MoveAclChoice; 3] = [
+    MoveAclChoice::Keep,
+    MoveAclChoice::Reinherit,
+    MoveAclChoice::Preserve,
+];
 
 /// The display name of one copy-side choice. It is looked up from the choice itself, independent
 /// of the order.
@@ -66,6 +70,7 @@ fn move_label(choice: MoveAclChoice) -> String {
     match choice {
         MoveAclChoice::Keep => crate::fl!("settings-file-operations-move-acl-keep"),
         MoveAclChoice::Reinherit => crate::fl!("settings-file-operations-move-acl-reinherit"),
+        MoveAclChoice::Preserve => crate::fl!("settings-file-operations-move-acl-preserve"),
     }
 }
 
@@ -121,7 +126,7 @@ fn make_combo(
     dpi: u32,
     id: i32,
     rect: (i32, i32, i32, i32),
-    labels: [String; 2],
+    labels: impl IntoIterator<Item = String>,
     selected: usize,
 ) -> anyhow::Result<HWND> {
     let combo = ControlBuilder::new(parent, dpi)
@@ -337,5 +342,14 @@ mod tests {
         };
         assert_eq!(copy_index(saved.copy_acl.as_deref()), 1);
         assert_eq!(move_index(saved.move_acl.as_deref()), 1);
+    }
+
+    /// `"preserve"` is the third entry of the move combo: reading it selects index 2, and the
+    /// entry at index 2 saves as `"preserve"`.
+    #[test]
+    fn move_preserve_is_the_third_entry() {
+        assert_eq!(move_index(Some("preserve")), 2);
+        assert_eq!(MOVE_CHOICES[2], MoveAclChoice::Preserve);
+        assert_eq!(MOVE_CHOICES[2].as_config_str(), "preserve");
     }
 }

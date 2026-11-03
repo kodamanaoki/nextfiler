@@ -1662,7 +1662,7 @@ section).
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `copy_acl` | `Option<String>` | The access rights of the copy / duplicate destination. `"inherit"` (default) = only inheritance from the destination folder / `"preserve"` = bring over the explicit ACEs of the source and the blocking of inheritance |
-| `move_acl` | `Option<String>` | The access rights of the move destination. `"keep"` (default) = the carried explicit ACEs and the blocking as they are / `"reinherit"` = clear the blocking, drop the explicit ACEs, and align with the inheritance of the move destination |
+| `move_acl` | `Option<String>` | The access rights of the move destination. `"keep"` (default) = the carried explicit ACEs and the blocking as they are / `"reinherit"` = clear the blocking, drop the explicit ACEs, and align with the inheritance of the move destination / `"preserve"` = also keep the source's explicit ACEs and blocking on a move to another volume (captured before the transfer, #2970) |
 | `preserve_dir_timestamps` | `Option<bool>` | Whether to restore the **modification time** of the folders that were carried to the same time as the source. `None` / unset and `false` are disabled (default, current behavior = the time the contents were written) |
 | `unattended` | `Option<String>` | The default behavior for a same-name conflict (unattended mode). `"off"` (default, current behavior = ask every time) / `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"` (keep the newer one) |
 | `timestamp_tolerance_secs` | `Option<u32>` | The tolerance (seconds) within which modification times are regarded as "the same time" in a comparison. `None` / unset is **2 seconds**, and `0` is a strict comparison. Clamped to 0 to 86400 (1 day) when read |
@@ -1714,12 +1714,14 @@ clipboard_history_size = 15
   share is out of scope even if it has NTFS as its backing** (the judgment needs a volume GUID on
   both sides, and a path on the network has no GUID). A copy across volumes is protected by
   `"preserve"` (the blocking and the explicit ACEs are put back after the transfer, #2968). A move
-  across volumes ends with only the inheritance of the destination folder whatever the setting
-  (measured in #1589): it is a copy plus a delete in the shell, so it loses the explicit ACEs and the
-  blocking just like a copy, and `move_acl` has no choice that carries the move source's
-  permissions over (`copy_acl` does not apply to a move). `move_acl = "reinherit"` does nothing
-  there. **A private folder moved to another drive is therefore not protected by any setting.**
-- A move adjusted with `move_acl = "reinherit"` also **gets its permissions back with
+  across volumes is a copy plus a delete in the shell, so by default it loses the explicit ACEs and
+  the blocking just like a copy (measured in #1589), and `copy_acl` does not apply to a move.
+  `move_acl = "reinherit"` does nothing there. **`move_acl = "preserve"` protects it** (#2970): the
+  source's DACL is captured before the transfer (`capture_transfer_acl`, because the source is gone
+  afterwards) and written to the destination; a move within one volume needs nothing, since the OS
+  re-links the object with its DACL. A failed capture or write is only reported
+  (`AclNotAdjusted`); the transfer is not stopped.
+- A move adjusted with `move_acl = "reinherit"` or `"preserve"` also **gets its permissions back with
   [Undo](commands.md#undo)**. The values to restore are those recorded
   at the time of transfer, and even if the setting is changed later, that move is restored as
   recorded.
@@ -3919,7 +3921,7 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | When unmarked (29) | `panel_unmarked.rs` | A description label + a combo box for when there is no mark (act on the item under the cursor / mark it / do nothing) + a description label | `confirmations.unmarked_action` |
 | File operations (30) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Verification (31) | `panel_verify.rs` | The checkboxes "Verify copies after they finish (default)" and "Verify moves before deleting the source (default)" + a description label | `file_operations.verify_after_copy` / `file_operations.verify_after_move` |
-| Permissions (32) | `panel_file_operations.rs` | A description label + a combo box for the permissions of the copy / duplicate destination (inherit from the destination folder / keep the permissions of the copy source) + a combo box for the permissions of the move destination (keep the permissions of the move source (same drive only) / re-inherit from the move destination folder) | `file_operations.copy_acl` / `file_operations.move_acl` |
+| Permissions (32) | `panel_file_operations.rs` | A description label + a combo box for the permissions of the copy / duplicate destination (inherit from the destination folder / keep the permissions of the copy source) + a combo box for the permissions of the move destination (keep the permissions of the move source (same drive only) / re-inherit from the move destination folder / keep the permissions of the move source also across drives) | `file_operations.copy_acl` / `file_operations.move_acl` |
 | Timestamps (33) | `panel_timestamps.rs` | A checkbox "Keep the modified date of folders on copy / move" + a description label + a modified date tolerance edit (`ES_NUMBER`) + a description label | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
 | Virtual Trash (34) | `panel_virtual_trash.rs` | A description label + a retention days edit (`ES_NUMBER`) + a description label + an edit for the upper limit (MB) that can be set aside in one delete (`ES_NUMBER`) + a description label. A blank does not write the key (the default), and `0` days is saved as disabled | `file_operations.virtual_trash_days` / `file_operations.virtual_trash_max_mb` |
 | Confirmations (35) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |

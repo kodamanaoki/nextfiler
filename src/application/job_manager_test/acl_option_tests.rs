@@ -10,7 +10,7 @@
 //! function directly, so they **stay green even if the job never calls the adjustment once**.
 
 use super::super::{CopyJob, DuplicateJob, FileJob, JobContext, MoveJob};
-use crate::domain::acl::{AclAction, AclSnapshot};
+use crate::domain::acl::{AclAction, AclCarry, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TransferSource, TrashedItem,
@@ -38,6 +38,17 @@ struct RecordingAclFs {
     calls: Arc<Mutex<Vec<AdjustCall>>>,
     /// The snapshots returned as the adjustment's return value.
     snapshots: Vec<AclSnapshot>,
+    /// The order of the steps that touch the sources or the permissions (`"capture"`, `"copy"`,
+    /// `"move"`, `"adjust"`; #2970). A capture after the transfer would read a source the shell's
+    /// move has already deleted, so **when** it is called is what is measured.
+    events: Arc<Mutex<Vec<&'static str>>>,
+    /// The snapshots returned by the pre-transfer capture (#2970).
+    captured: AclCarry,
+    /// The answer of `native_move_rewrites_data`: `true` routes a verified move to the copy ->
+    /// compare -> delete route (#2621).
+    rewrites_on_move: bool,
+    /// The `copies` argument of each `capture_transfer_acl` call (#2970).
+    capture_copies: Arc<Mutex<Vec<bool>>>,
 }
 
 impl RecordingAclFs {
@@ -49,7 +60,15 @@ impl RecordingAclFs {
             base: MockFileSystem::new(vec![]).capture_transfer_dests(),
             calls: Arc::new(Mutex::new(Vec::new())),
             snapshots,
+            events: Arc::new(Mutex::new(Vec::new())),
+            captured: AclCarry::default(),
+            rewrites_on_move: false,
+            capture_copies: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn event(&self, name: &'static str) {
+        self.events.lock().unwrap().push(name);
     }
 }
 
@@ -133,6 +152,7 @@ impl WritableFileSystem for RecordingAclFs {
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
+        self.event("copy");
         self.base.copy_items(
             srcs, names, dest_names, dest, owner, conflict, progress, cancel,
         )
@@ -149,6 +169,7 @@ impl WritableFileSystem for RecordingAclFs {
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
+        self.event("move");
         self.base.move_items(
             srcs, names, dest_names, dest, owner, conflict, progress, cancel,
         )
@@ -193,11 +214,22 @@ impl WritableFileSystem for RecordingAclFs {
         dests: &[TransferDest],
         action: &AclAction,
     ) -> (Vec<AclSnapshot>, Result<(), AppError>) {
+        self.event("adjust");
         self.calls
             .lock()
             .unwrap()
             .push((dests.to_vec(), action.clone()));
         (self.snapshots.clone(), Ok(()))
+    }
+
+    fn capture_transfer_acl(&self, _srcs: &[PathBuf], _dest: &Path, copies: bool) -> AclCarry {
+        self.event("capture");
+        self.capture_copies.lock().unwrap().push(copies);
+        self.captured.clone()
+    }
+
+    fn native_move_rewrites_data(&self, _srcs: &[PathBuf], _dest: &Path) -> bool {
+        self.rewrites_on_move
     }
 }
 
@@ -217,7 +249,18 @@ fn run(
     action: AclAction,
     snapshots: Vec<AclSnapshot>,
 ) -> (Vec<AdjustCall>, Vec<AclSnapshot>) {
-    let fs = Arc::new(RecordingAclFs::new(snapshots));
+    run_with(RecordingAclFs::new(snapshots), is_move, false, action)
+}
+
+/// [`run`] with a prepared FS and the move's `verify` (#2970: the capture answer and the verified
+/// route are set on the FS).
+fn run_with(
+    fs: RecordingAclFs,
+    is_move: bool,
+    verify: bool,
+    action: AclAction,
+) -> (Vec<AdjustCall>, Vec<AclSnapshot>) {
+    let fs = Arc::new(fs);
     let calls = fs.calls.clone();
     let fs: Arc<dyn FileSystem> = fs;
 
@@ -241,7 +284,7 @@ fn run(
     let dest = PathBuf::from("C:\\dest");
     let result = if is_move {
         MoveJob {
-            verify: false,
+            verify,
             items,
             dest,
             dest_fs: fs.clone(),
@@ -432,4 +475,82 @@ fn a_restoring_move_passes_the_recorded_permissions_through() {
         empty.is_empty(),
         "called the FS although there is nothing to write back"
     );
+}
+
+/// `move_acl = "preserve"` (#2970): **both move routes capture the sources' permissions before the
+/// transfer** and hand exactly that capture to the adjustment as [`AclAction::Carry`].
+///
+/// The shell's own move (`verify = false`) has deleted the source by the time it returns, so a
+/// capture after the transfer would read nothing; the verified move (`verify = true`, copy ->
+/// compare -> delete) goes through the same capture so that the two routes write the same
+/// material. Each route has its own call site, so each is measured.
+#[test]
+fn a_preserving_move_captures_before_the_transfer_and_hands_the_capture_over() {
+    for verify in [false, true] {
+        // One readable source and one unreadable one: both must reach the adjustment untouched.
+        let captured = AclCarry {
+            snapshots: vec![snapshot("C:\\src\\a.txt")],
+            unreadable: vec![PathBuf::from("C:\\src\\locked.txt")],
+        };
+        let mut fs = RecordingAclFs::new(captured.snapshots.clone());
+        fs.captured = captured.clone();
+        fs.rewrites_on_move = verify;
+        let events = fs.events.clone();
+        let capture_copies = fs.capture_copies.clone();
+
+        let (calls, carried) = run_with(fs, true, verify, AclAction::PreserveAcrossVolumes);
+
+        assert_eq!(
+            *capture_copies.lock().unwrap(),
+            vec![verify],
+            "verify={verify}: the capture was not told whether the transfer copies"
+        );
+
+        let events = events.lock().unwrap().clone();
+        let transfer = if verify { "copy" } else { "move" };
+        let at = |name: &str| events.iter().position(|e| *e == name);
+        let (Some(capture), Some(transferred)) = (at("capture"), at(transfer)) else {
+            panic!("verify={verify}: the capture or the transfer was not called: {events:?}");
+        };
+        assert!(
+            capture < transferred,
+            "verify={verify}: the permissions were captured after the transfer: {events:?}"
+        );
+        assert_eq!(
+            calls.len(),
+            1,
+            "verify={verify}: the adjustment was never called"
+        );
+        assert_eq!(
+            calls[0].1,
+            AclAction::Carry(captured.clone()),
+            "verify={verify}: the capture was not handed to the adjustment"
+        );
+        assert_eq!(
+            carried, captured.snapshots,
+            "verify={verify}: the records were not carried into the history"
+        );
+    }
+}
+
+/// Only the intent of `move_acl = "preserve"` captures (#2970). Copy, the default move,
+/// `"reinherit"` and Undo's write-back must not read the sources' permissions — the capture is
+/// the only new step these transfers would otherwise all pay for.
+#[test]
+fn other_actions_never_capture() {
+    let cases = [
+        (true, AclAction::SystemDefault),
+        (true, AclAction::ReinheritAtDest),
+        (true, AclAction::Restore(vec![snapshot("C:\\src\\a.txt")])),
+        (false, AclAction::PreserveFromSource),
+    ];
+    for (is_move, action) in cases {
+        let fs = RecordingAclFs::new(Vec::new());
+        let events = fs.events.clone();
+        run_with(fs, is_move, false, action.clone());
+        assert!(
+            !events.lock().unwrap().contains(&"capture"),
+            "is_move={is_move} {action:?}: the sources' permissions were captured"
+        );
+    }
 }

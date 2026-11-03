@@ -1276,12 +1276,24 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     destination side.** "A move keeps the permissions" does not hold across a volume boundary. The
     result is the same whether or not verification after move (`verify_after_move`) is on, because
     the verified move is also decomposed into the shell's copy, compare and delete (measured in
-    #1589). **No setting keeps the permissions across volumes**: `move_acl` offers no choice that
-    carries the move source's permissions over, and `copy_acl` does not apply to a move (a verified
-    move adjusts before deleting the source, so this is a matter of the choices offered; only the
-    shell's own move has deleted it by then). `move_acl = "keep"` keeps them only within one
-    volume, and `"reinherit"` finds nothing to drop across volumes, so it writes and records nothing
+    #1589). **Only `move_acl = "preserve"` keeps the permissions across volumes** (below);
+    `copy_acl` does not apply to a move. `move_acl = "keep"` keeps them only within one volume,
+    and `"reinherit"` finds nothing to drop across volumes, so it writes and records nothing
     there — the default already ends with the same result.
+  - Choosing `move_acl = "preserve"` **keeps the source's explicit ACEs and inheritance blocking
+    also on a move to another volume** (#2970). The source's DACL is **captured before the
+    transfer** (`capture_transfer_acl`; by the time the shell's move has finished the source is
+    gone) and written to the destination afterwards. It applies only to a source and a destination
+    that are both local, on volumes that persist ACLs, and **different volumes** (within one volume
+    the OS re-links the object with its DACL, so nothing is done; a verified move is the
+    exception: one item on another volume turns the whole group into copy-then-delete, so the
+    same-volume items are captured too), and only to the top-level items.
+    An item that merged into or overwrote an existing one is out of scope (measured), as are SMB and
+    volumes without ACLs. A capture or write that fails is only reported: a source that could not
+    be read is carried to the adjustment (`AclCarry::unreadable`) and folded, together with the
+    destinations that could not be written, into one `AclNotAdjusted` (named by destination). The
+    transfer is not stopped, and a verified move still deletes the source. [Undo](#undo) writes the
+    source's captured original DACL back.
   - Choosing the setting `[file_operations] move_acl = "reinherit"`
     ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **releases the
     blocking, drops the explicit ACEs, and aligns to the inheritance of the destination folder** (the

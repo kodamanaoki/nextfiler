@@ -26,12 +26,18 @@ pub const MOVE_ACL_KEEP: &str = "keep";
 /// The spelling of `[file_operations] move_acl`. Lifts the block, drops the explicit ACEs and
 /// aligns with the inheritance of the move destination.
 pub const MOVE_ACL_REINHERIT: &str = "reinherit";
+/// The spelling of `[file_operations] move_acl`. Keeps the source's explicit ACEs and the block
+/// also on a move to another local drive (#2970).
+pub const MOVE_ACL_PRESERVE: &str = "preserve";
 
 /// The adjustment applied to the destination's access rights after a transfer (#1583).
 ///
-/// The two forward ones ([`PreserveFromSource`](Self::PreserveFromSource) /
-/// [`ReinheritAtDest`](Self::ReinheritAtDest)) are decided by the copy / move settings
-/// respectively, and [`Restore`](Self::Restore) is used by **the Undo of a move only** — a move
+/// The forward ones ([`PreserveFromSource`](Self::PreserveFromSource) /
+/// [`ReinheritAtDest`](Self::ReinheritAtDest) /
+/// [`PreserveAcrossVolumes`](Self::PreserveAcrossVolumes)) are decided by the copy / move
+/// settings, and `PreserveAcrossVolumes` is resolved by the job into [`Carry`](Self::Carry)
+/// **before the transfer** (a move to another drive leaves no source behind to read afterwards).
+/// [`Restore`](Self::Restore) is used by **the Undo of a move only** — a move
 /// re-parents the same object, so the adjusted permissions do not come back through the reverse
 /// operation. The snapshot taken during the forward operation is put on the job of the
 /// transfer-back and written back through the same single route (no separate route is created for
@@ -49,6 +55,31 @@ pub enum AclAction {
     ReinheritAtDest,
     /// Write back the access rights that were recorded (the Undo of a move).
     Restore(Vec<AclSnapshot>),
+    /// The intent behind `move_acl = "preserve"` (#2970): keep the source's DACL on a move to
+    /// another local drive. The job resolves it into [`Carry`](Self::Carry) before the transfer;
+    /// if it reaches the FS unresolved, nothing is written (there is no captured material).
+    PreserveAcrossVolumes,
+    /// The DACLs of the move sources, captured **before** the transfer (`path` = the source), plus
+    /// the sources that could not be read ([`AclCarry::unreadable`]). Each
+    /// is matched with [`TransferDest::src`](crate::domain::file_system::TransferDest::src) by
+    /// exact equality and written to the matching destination. The adjustment record (for Undo) is
+    /// **the captured snapshot itself**: Undo's `Restore` writes the original DACL back to the
+    /// source location, so the pre-adjustment state of the destination would be the wrong thing to
+    /// record.
+    Carry(AclCarry),
+}
+
+/// What a move captured **before** the transfer for [`AclAction::Carry`] (#2970).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AclCarry {
+    /// The DACLs of the move sources that were captured (`path` = the source).
+    pub snapshots: Vec<AclSnapshot>,
+    /// Sources that sat on another volume but whose DACL could not be read. They are **not**
+    /// reported at capture time: they travel to the adjustment and are folded, together with the
+    /// destinations that could not be written, into the one `AclNotAdjusted` (named by the
+    /// destination). The names are assembled in one place only (#1706), and a failed capture must
+    /// not hide an item that could not be written.
+    pub unreadable: Vec<std::path::PathBuf>,
 }
 
 impl AclAction {
@@ -59,7 +90,8 @@ impl AclAction {
         match self {
             Self::SystemDefault => true,
             Self::Restore(snapshots) => snapshots.is_empty(),
-            Self::PreserveFromSource | Self::ReinheritAtDest => false,
+            Self::Carry(carry) => carry.snapshots.is_empty() && carry.unreadable.is_empty(),
+            Self::PreserveFromSource | Self::ReinheritAtDest | Self::PreserveAcrossVolumes => false,
         }
     }
 }
@@ -144,6 +176,9 @@ pub enum MoveAclChoice {
     /// Lift the block, drop the explicit ACEs and align with the inheritance of the move
     /// destination.
     Reinherit,
+    /// Keep the source's explicit ACEs and the block also on a move to another local drive
+    /// (captured before the transfer, written after it; #2970).
+    Preserve,
 }
 
 impl MoveAclChoice {
@@ -152,6 +187,7 @@ impl MoveAclChoice {
         match self {
             Self::Keep => MOVE_ACL_KEEP,
             Self::Reinherit => MOVE_ACL_REINHERIT,
+            Self::Preserve => MOVE_ACL_PRESERVE,
         }
     }
 
@@ -160,6 +196,7 @@ impl MoveAclChoice {
     pub fn from_config_str(value: Option<&str>) -> Self {
         match value {
             Some(MOVE_ACL_REINHERIT) => Self::Reinherit,
+            Some(MOVE_ACL_PRESERVE) => Self::Preserve,
             _ => Self::Keep,
         }
     }
@@ -169,6 +206,7 @@ impl MoveAclChoice {
         match self {
             Self::Keep => AclAction::SystemDefault,
             Self::Reinherit => AclAction::ReinheritAtDest,
+            Self::Preserve => AclAction::PreserveAcrossVolumes,
         }
     }
 }
@@ -216,7 +254,11 @@ mod tests {
         );
         assert_eq!(move_acl_action(None), AclAction::SystemDefault);
         assert_eq!(move_acl_action(Some("Reinherit")), AclAction::SystemDefault);
-        assert_eq!(move_acl_action(Some("preserve")), AclAction::SystemDefault);
+        assert_eq!(
+            move_acl_action(Some(MOVE_ACL_PRESERVE)),
+            AclAction::PreserveAcrossVolumes
+        );
+        assert_eq!(move_acl_action(Some("Preserve")), AclAction::SystemDefault);
     }
 
     #[test]
@@ -231,6 +273,27 @@ mod tests {
             }])
             .is_noop()
         );
+        assert!(AclAction::Carry(AclCarry::default()).is_noop());
+        assert!(
+            !AclAction::Carry(AclCarry {
+                snapshots: vec![AclSnapshot {
+                    path: PathBuf::from("C:\\a"),
+                    acl: Vec::new(),
+                    protected: true,
+                }],
+                unreadable: Vec::new(),
+            })
+            .is_noop()
+        );
+        // Only an unreadable source still has to reach the adjustment, to be reported.
+        assert!(
+            !AclAction::Carry(AclCarry {
+                snapshots: Vec::new(),
+                unreadable: vec![PathBuf::from("C:\\a")],
+            })
+            .is_noop()
+        );
+        assert!(!AclAction::PreserveAcrossVolumes.is_noop());
         assert!(!AclAction::PreserveFromSource.is_noop());
         assert!(!AclAction::ReinheritAtDest.is_noop());
     }
@@ -246,7 +309,11 @@ mod tests {
                 choice
             );
         }
-        for choice in [MoveAclChoice::Keep, MoveAclChoice::Reinherit] {
+        for choice in [
+            MoveAclChoice::Keep,
+            MoveAclChoice::Reinherit,
+            MoveAclChoice::Preserve,
+        ] {
             assert_eq!(
                 MoveAclChoice::from_config_str(Some(choice.as_config_str())),
                 choice

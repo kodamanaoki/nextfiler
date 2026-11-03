@@ -561,7 +561,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   Accidents run in both directions like this, so **the settings can cancel both**: choosing "Keep the
   source's permissions" for copy / duplicate, or "Inherit from the destination folder again" for move,
   rewrites the access permissions of the carried items after the transfer (only on local drives — a
-  move to another drive always ends with the destination's permissions; by default both stay the same
+  move to another drive ends with the destination's permissions unless "Keep the source's permissions, also on a move to another drive" is chosen; by default both stay the same
   as Windows). What a move rewrote is also restored by Undo. The owner is never reassigned.
 - **Places that need administrator permission**: copy / move / rename / duplicate / delete / new folder
   / new file into a place such as `C:\Program Files` can be elevated through UAC after Windows'

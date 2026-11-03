@@ -201,8 +201,10 @@ The adjustment is skipped silently, leaving what Windows did, for:
   (`acl::is_adjustable_pair`): a network location, or a FAT / exFAT volume (on either side).
 
 So `copy_acl` / `move_acl` take effect between local ACL-persisting volumes (the same one or two
-different ones); a move to another volume, however, ends with only the destination's inheritance
-whatever the setting.
+different ones). A move to another volume ends with only the destination's inheritance unless
+`move_acl = "preserve"`: that choice makes the job call `capture_transfer_acl` **before** the
+transfer (the source is gone afterwards) and write the captured DACL to the destination
+afterwards (#2970).
 
 ---
 

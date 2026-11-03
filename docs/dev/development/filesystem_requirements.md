@@ -490,7 +490,7 @@ Declarations and entry points that have defaults and are overridden only by the 
     description and `commands.md`). Across volumes, what Windows does was measured in #1589: the
     transfer becomes a copy (a move is the shell's copy plus delete), so only the destination's
     inheritance applies. `"preserve"` puts the blocking and the explicit ACEs back for a copy there
-    (#2968); a move across volumes ends with only the destination's inheritance whatever the setting.
+    (#2968); a move across volumes ends with only the destination's inheritance unless `move_acl = "preserve"` (#2970).
     **If you widen the scope, first align the contract of the UI and the user documentation.**
   - **A partial failure returns the results** — returned as a pair `(snapshot, Result)`, and even if it fails midway
     what was rewritten up to that point is delivered to the caller (the same form as `copy_items_partial`). The

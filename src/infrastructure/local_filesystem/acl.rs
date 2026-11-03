@@ -20,6 +20,11 @@
 //! - Move: the explicit ACEs and the block are carried over as they are, and the rights of the
 //!   move destination do not come along
 //!
+//! A move to **another local volume** is a copy + delete for the shell, so the source's explicit
+//! ACEs and block are lost and no after-the-fact adjustment can recover them. `move_acl =
+//! "preserve"` therefore captures the source's DACL **before** the transfer
+//! ([`capture_transfer_acl`]) and writes it to the destination afterwards (`AclAction::Carry`).
+//!
 //! ## Why only explicit ACEs are carried around
 //!
 //! Both reading and writing are limited to **ACEs that are not inherited** (an ACE with
@@ -44,11 +49,13 @@
 //! hierarchies. The route is the opposite of the shell API (`IFileOperation`), to which `\\?\`
 //! must not be passed.
 
-use crate::domain::acl::{AclAction, AclSnapshot};
+use crate::domain::acl::{AclAction, AclCarry, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
+use crate::domain::virtual_path::normalize_path_buf;
 use crate::infrastructure::local_filesystem::transfer::{index_by_key, match_key};
 use crate::infrastructure::win32_path;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -112,6 +119,27 @@ pub(crate) fn adjust_transfer_acl(
         _ => None,
     };
 
+    // Only for `Carry`, index the captured snapshots (and the unreadable sources) by the
+    // **normalized path** (#2970). `TransferDest::src` is the source spelling that `transfer.rs`
+    // passed through `normalize_path_buf`, so both sides go through the same normalization.
+    // `match_key` is not used: after a move the source no longer exists, so `GetLongPathNameW`
+    // would fail and the key's shape could differ from the one at capture time.
+    let carry_index = match action {
+        AclAction::Carry(carry) => Some(CarryIndex {
+            snapshots: carry
+                .snapshots
+                .iter()
+                .map(|s| (normalize_path_buf(&s.path), s))
+                .collect(),
+            unreadable: carry
+                .unreadable
+                .iter()
+                .map(|p| normalize_path_buf(p))
+                .collect(),
+        }),
+        _ => None,
+    };
+
     for dest in dests {
         // An overwritten item is out of scope. It would rewrite the rights that the existing
         // object originally had, without the user's instruction (the destination can be called
@@ -126,7 +154,7 @@ pub(crate) fn adjust_transfer_acl(
         if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
-        match apply_one(dest, action, restore_index.as_ref()) {
+        match apply_one(dest, action, restore_index.as_ref(), carry_index.as_ref()) {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => {}
             Err(()) => failed.push(dest.dest.clone()),
@@ -141,6 +169,60 @@ pub(crate) fn adjust_transfer_acl(
     (snapshots, result)
 }
 
+/// The lookup `Carry` uses in [`apply_one`]: both keyed by the normalized source path.
+struct CarryIndex<'a> {
+    /// The captured DACLs.
+    snapshots: HashMap<PathBuf, &'a AclSnapshot>,
+    /// Sources that could not be read at capture time (reported as failed, never written).
+    unreadable: HashSet<PathBuf>,
+}
+
+/// Captures the DACLs of the move sources before the transfer (the body of
+/// [`WritableFileSystem::capture_transfer_acl`], #2970).
+///
+/// For a native move (`copies == false`) only a source that moves to **another local volume** is
+/// captured: within one volume the OS re-parents the same object together with its DACL, so there
+/// is nothing to carry. With `copies == true` (the verified move) the same-volume check is skipped:
+/// one source on another volume sends the whole group down the copy-then-delete route, so a
+/// same-volume item is copied too and loses its DACL like the rest. A source with
+/// neither explicit ACEs nor a block is skipped too (the destination's inheritance is already the
+/// desired state). A source that cannot be read is **not** an error here: it goes into
+/// [`AclCarry::unreadable`] and `adjust_transfer_acl` reports it together with the destinations it
+/// could not write, as the one `AclNotAdjusted`.
+///
+/// [`WritableFileSystem::capture_transfer_acl`]:
+///     crate::domain::file_system::WritableFileSystem::capture_transfer_acl
+pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path, copies: bool) -> AclCarry {
+    let mut carry = AclCarry::default();
+    // The destination is the same for every source: look it up once.
+    let dest_volume = volume_of(dest);
+    let dest_guid = volume_guid_of(dest);
+
+    for src in srcs {
+        if !pair_is_adjustable(volume_of(src).as_ref(), dest_volume.as_ref()) {
+            continue;
+        }
+        // Same volume (or unresolved): the OS carries the DACL over by itself, unless the transfer
+        // copies the item anyway.
+        if !copies {
+            match (volume_guid_of(src), dest_guid.as_ref()) {
+                (Some(from), Some(to)) if &from != to => {}
+                _ => continue,
+            }
+        }
+        match read_dacl(src) {
+            Err(()) => carry.unreadable.push(src.clone()),
+            Ok(d) if d.empty => {}
+            Ok(d) => carry.snapshots.push(AclSnapshot {
+                path: src.clone(),
+                acl: d.acl,
+                protected: d.protected,
+            }),
+        }
+    }
+    carry
+}
+
 /// Adjusts one item. If it rewrote, it returns the snapshot from before the adjustment; **when
 /// adjusting would change nothing, it does not write and returns `None`**.
 ///
@@ -150,9 +232,37 @@ fn apply_one(
     dest: &TransferDest,
     action: &AclAction,
     restore_index: Option<&std::collections::HashMap<Vec<u16>, &AclSnapshot>>,
+    carry_index: Option<&CarryIndex<'_>>,
 ) -> Result<Option<AclSnapshot>, ()> {
     match action {
         AclAction::SystemDefault => Ok(None),
+        // An unresolved intent: nothing was captured, so nothing is written.
+        AclAction::PreserveAcrossVolumes => Ok(None),
+        AclAction::Carry(_) => {
+            // Only the sources that were captured are written (match on the normalized source
+            // path); anything else is silently skipped. A source that could not be read is a
+            // failure: it is returned as `Err` so that the caller names it (by its destination)
+            // in the one `AclNotAdjusted`.
+            let src = normalize_path_buf(&dest.src);
+            if carry_index.is_some_and(|i| i.unreadable.contains(&src)) {
+                return Err(());
+            }
+            let Some(found) = carry_index.and_then(|i| i.snapshots.get(&src)) else {
+                return Ok(None);
+            };
+            write_dacl(
+                &dest.dest,
+                &Dacl {
+                    acl: found.acl.clone(),
+                    protected: found.protected,
+                    empty: false,
+                },
+            )?;
+            // The record is the captured snapshot itself (path = the source): Undo's `Restore`
+            // writes the original DACL back to the source location, so the destination's state
+            // from before the adjustment would be the wrong thing to record.
+            Ok(Some((*found).clone()))
+        }
         AclAction::PreserveFromSource => {
             // The source of the rights is the copy source. If the copy source has neither explicit
             // ACEs nor a block, the "destination's inheritance only" that the copy created is
@@ -389,10 +499,10 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// Across two local volumes the shell copies (also for a move), so the destination gets only its
 /// own inheritance (measured in #1589). `"preserve"` restores the source's DACL there just as on
 /// one volume (the source still exists after a copy). `"reinherit"` finds nothing to drop and
-/// writes nothing. A cross-volume **move** therefore keeps nothing whatever the setting: no
-/// `move_acl` choice brings the source's DACL over (`copy_acl` does not apply to a move). That is a
-/// matter of the choices offered, not of reach — a verified move adjusts before it deletes the
-/// source; only the shell's own move has already deleted it by then.
+/// writes nothing. A cross-volume **move** keeps the source's DACL only with `move_acl =
+/// "preserve"` (#2970): the DACL is captured **before** the transfer ([`capture_transfer_acl`]),
+/// because after the shell's own move the source is already gone; `copy_acl` does not apply to a
+/// move.
 ///
 /// Both decisions (local, keeps access rights) are derived from one query of [`volume_of`] per
 /// side (deriving them twice from the same material would forget one of them). If either volume

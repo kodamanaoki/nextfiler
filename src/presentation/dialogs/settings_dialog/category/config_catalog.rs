@@ -442,17 +442,20 @@ pub const CATALOG: &[ConfigKeySpec] = &[
             .to_string()
         })
         .owner("file-operations-acl"),
-    choice("file_operations.move_acl", &["keep", "reinherit"])
-        .effective(|c| {
-            crate::domain::acl::MoveAclChoice::from_config_str(
-                c.file_operations
-                    .as_ref()
-                    .and_then(|f| f.move_acl.as_deref()),
-            )
-            .as_config_str()
-            .to_string()
-        })
-        .owner("file-operations-acl"),
+    choice(
+        "file_operations.move_acl",
+        &["keep", "reinherit", "preserve"],
+    )
+    .effective(|c| {
+        crate::domain::acl::MoveAclChoice::from_config_str(
+            c.file_operations
+                .as_ref()
+                .and_then(|f| f.move_acl.as_deref()),
+        )
+        .as_config_str()
+        .to_string()
+    })
+    .owner("file-operations-acl"),
     boolean("file_operations.preserve_dir_timestamps")
         .effective(|c| c.preserve_dir_timestamps().to_string())
         .owner("file-operations-timestamps"),

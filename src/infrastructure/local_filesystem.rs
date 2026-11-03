@@ -725,6 +725,15 @@ impl WritableFileSystem for LocalFileSystem {
         acl::adjust_transfer_acl(dests, action)
     }
 
+    fn capture_transfer_acl(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        copies: bool,
+    ) -> crate::domain::acl::AclCarry {
+        acl::capture_transfer_acl(srcs, dest, copies)
+    }
+
     fn remove_empty_dir(
         &self,
         path: &Path,
