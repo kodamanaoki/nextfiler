@@ -667,9 +667,11 @@ fn validate_second_volume(dir: &Path, reference: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not an existing folder", dir.display()));
     }
-    let near = acl::volume_of(reference)
+    let far_guid = acl::volume_guid_of(dir)
+        .ok_or_else(|| format!("{} is not on a local volume", dir.display()))?;
+    let near_guid = acl::volume_guid_of(reference)
         .ok_or_else(|| format!("{} is not on a local volume", reference.display()))?;
-    if far.guid == near.guid {
+    if far_guid == near_guid {
         return Err(format!(
             "{} is on the same volume as {}",
             dir.display(),
@@ -1326,59 +1328,49 @@ fn an_item_with_a_null_dacl_is_left_untouched() {
     );
 }
 
-/// Adjustment is done only **between the same local volume** (PR #1823 review P2).
+/// Adjustment is done only **between local volumes that keep permissions** (PR #1823 review P2,
+/// widened from "the same volume" in #2968).
 ///
 /// If only "does the destination preserve permissions" were looked at, an **SMB share backed by
 /// NTFS** would slip through — both the setting's description and the
 /// [specification](../../../docs/dev/specs/operations/commands.md) promise "only between local
-/// folders on the same drive", so a pair outside that is not touched. Between different volumes
-/// is not adjusted either — the scope promised to the user is "the same drive". What Windows does
-/// there was measured in #1589 (it lands like a copy, so `"reinherit"` would change nothing but
-/// `"preserve"` does not take effect).
+/// folders", so a pair outside that is not touched. Two different local volumes are in scope:
+/// a copy there lands with only the destination's inheritance (measured in #1589), which is exactly
+/// what `"preserve"` is chosen to undo.
 ///
-/// **The judgment itself** ([`acl::pair_is_adjustable`]) is measured here, so that rejecting
+/// **The judgment itself** ([`acl::pair_is_adjustable`]) is measured here, so that accepting
 /// different volumes is covered even where no second local volume exists (CI). The sides that go
 /// through real paths are [`only_a_pair_on_one_local_volume_is_adjusted`] (the network) and
-/// [`a_pair_across_two_local_volumes_is_not_adjusted`] (a second volume, when one is attached).
+/// [`a_pair_across_two_local_volumes_is_adjusted`] (a second volume, when one is attached).
 #[test]
-fn the_pair_rule_requires_one_volume_that_keeps_permissions() {
-    let ntfs_a = acl::Volume {
-        guid: "\\\\?\\Volume{aaaa}\\".encode_utf16().collect(),
+fn the_pair_rule_requires_two_local_volumes_that_keep_permissions() {
+    let ntfs = acl::Volume {
         persists_acls: true,
     };
-    let ntfs_a_again = acl::Volume {
-        guid: ntfs_a.guid.clone(),
-        persists_acls: true,
-    };
-    let ntfs_b = acl::Volume {
-        guid: "\\\\?\\Volume{bbbb}\\".encode_utf16().collect(),
-        persists_acls: true,
-    };
-    let fat_a = acl::Volume {
-        guid: ntfs_a.guid.clone(),
+    let fat = acl::Volume {
         persists_acls: false,
     };
 
     assert!(
-        acl::pair_is_adjustable(Some(&ntfs_a), Some(&ntfs_a_again)),
-        "the same local volume is out of scope"
+        acl::pair_is_adjustable(Some(&ntfs), Some(&ntfs)),
+        "two local volumes that keep permissions are out of scope"
     );
     assert!(
-        !acl::pair_is_adjustable(Some(&ntfs_a), Some(&ntfs_b)),
-        "a pair across volumes is in scope"
+        !acl::pair_is_adjustable(Some(&ntfs), Some(&fat)),
+        "a destination that does not preserve permissions is in scope"
     );
     assert!(
-        !acl::pair_is_adjustable(Some(&ntfs_a), Some(&fat_a)),
-        "a volume that does not preserve permissions is in scope"
+        !acl::pair_is_adjustable(Some(&fat), Some(&ntfs)),
+        "a source that does not preserve permissions is in scope"
     );
     // If either side could not be looked up (a path on the network), it is out of scope.
-    assert!(!acl::pair_is_adjustable(None, Some(&ntfs_a)));
-    assert!(!acl::pair_is_adjustable(Some(&ntfs_a), None));
+    assert!(!acl::pair_is_adjustable(None, Some(&ntfs)));
+    assert!(!acl::pair_is_adjustable(Some(&ntfs), None));
     assert!(!acl::pair_is_adjustable(None, None));
 }
 
 /// The side that goes through real paths, measured on the **network side** so that it runs
-/// everywhere (two local volumes are [`a_pair_across_two_local_volumes_is_not_adjusted`]). A UNC
+/// everywhere (two local volumes are [`a_pair_across_two_local_volumes_is_adjusted`]). A UNC
 /// path has no volume GUID, so the judgment holds even for a share
 /// that does not exist (`GetVolumeNameForVolumeMountPointW` fails on the spelling alone and
 /// never goes out to the server).
@@ -1426,10 +1418,11 @@ fn only_a_pair_on_one_local_volume_is_adjusted() {
     );
 }
 
-/// The real-path side of rejecting two **different local volumes** (#1589), which
-/// [`only_a_pair_on_one_local_volume_is_adjusted`] could cover only with a network path.
+/// The real-path side of accepting two **different local volumes** (#2968): `"preserve"` gives a
+/// private folder copied to another drive its block and its explicit ACE back — the exact opposite
+/// of [`cross_volume_copy_of_a_protected_folder_loses_the_inheritance_block`].
 #[test]
-fn a_pair_across_two_local_volumes_is_not_adjusted() {
+fn a_pair_across_two_local_volumes_is_adjusted() {
     let _com = ComScope::new();
     let Some(cx) = CrossVolumeFixture::new() else {
         return;
@@ -1439,12 +1432,12 @@ fn a_pair_across_two_local_volumes_is_not_adjusted() {
     make_private(&src);
 
     assert!(
-        !acl::is_adjustable_pair(&src, &cx.dest),
-        "a pair across two local volumes is in scope"
+        acl::is_adjustable_pair(&src, &cx.dest),
+        "a pair across two local volumes is out of scope"
     );
     assert!(
-        !acl::is_adjustable_pair(&cx.dest, &src),
-        "a pair across two local volumes is in scope (reverse direction)"
+        acl::is_adjustable_pair(&cx.dest, &src),
+        "a pair across two local volumes is out of scope (reverse direction)"
     );
 
     let dests = transfer::copy_items(
@@ -1456,14 +1449,76 @@ fn a_pair_across_two_local_volumes_is_not_adjusted() {
         transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("copy across volumes");
-    let copied = cx.dest.join("private");
-    let before = read_security(&copied);
     let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
-    assert!(snapshots.is_empty(), "a pair across volumes was recorded");
     assert_eq!(
-        read_security(&copied).dump(),
+        snapshots.len(),
+        1,
+        "the adjusted copy across volumes was not recorded"
+    );
+
+    let after = read_security(&cx.dest.join("private"));
+    assert!(
+        after.protected,
+        "the inheritance block was not restored on the copy across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "the source's explicit ACE was not carried across volumes: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(DEST_INHERITED_SID),
+        "the destination folder's inheritable ACE remains although it was blocked: {}",
+        after.dump()
+    );
+    let child = read_security(&cx.dest.join("private").join("child.txt"));
+    assert!(
+        !child.has(DEST_INHERITED_SID) && child.has(EXPLICIT_SID),
+        "the child of the copy across volumes did not follow the restored DACL: {}",
+        child.dump()
+    );
+}
+
+/// `"reinherit"` on a move across volumes **writes nothing and records nothing** (#2968). The
+/// shell already landed the item with only the destination's inheritance, so there is nothing to
+/// drop — and a recorded snapshot would make Undo write a DACL back for no reason.
+#[test]
+fn cross_volume_move_with_reinherit_records_nothing() {
+    let _com = ComScope::new();
+    let Some(cx) = CrossVolumeFixture::new() else {
+        return;
+    };
+    let src = cx.fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+    // The pair passes the rule, so what is pinned below is the no-op of `ReinheritAtDest` itself
+    // (before #2968 the rule alone skipped it, and this test would pass for that reason).
+    assert!(
+        acl::is_adjustable_pair(&src, &cx.dest),
+        "a pair across two local volumes is out of scope"
+    );
+
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &cx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move across volumes");
+    let moved = cx.dest.join("private");
+    let before = read_security(&moved);
+    let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
+    assert!(
+        snapshots.is_empty(),
+        "a move across volumes with nothing to drop was recorded"
+    );
+    assert_eq!(
+        read_security(&moved).dump(),
         before.dump(),
-        "the copy's DACL was rewritten although the pair is across volumes"
+        "the moved folder's DACL was rewritten although there was nothing to drop"
     );
 }
 
