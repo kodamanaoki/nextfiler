@@ -727,7 +727,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   `Create`, duplicate `Duplicate`, bulk folder creation `CreateDirs`, bulk file creation `CreateFiles`)
   / create shortcut / create link / attribute change / timestamp change are recorded in the unified
   history, and Undo / Redo (Edit menu and command palette) can go back **multiple steps**.
-- **Selective Undo** (#1463): the Edit menu's "Undo History" (the command `undo-history`, no default
+- **Selective Undo** (#1463): the Edit menu's "Undo History..." (the command `undo-history`, no default
   key) lists the history from newest to oldest, and lets you undo only the operation you choose while
   leaving newer operations. For details see
   [Undo/Redo § The undo history and arbitrary selection undo](../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463).
