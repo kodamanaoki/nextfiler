@@ -7128,10 +7128,13 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   does not handle sign-in, credentials or enabling a service (those are the sign-in / sign-out commands
   above and the `enabled` key of each service's config section).
 - **Trigger**: "Manage Cloud Connections..." in the Network menu, the command palette, and the context menu
-  of the SharePoint / OneDrive / Google Drive root nodes of the tree. There is no default key binding (the
-  hard-coded `Shift+Q` was removed in #2585). It can be assigned as `cloud-manage` in `[keybindings]`.
-- **Details**: When the dialog closes after an Add, Edit or Delete, the bookmarks are saved to the settings
-  file, the cloud roots of this window's folder tree are reset and every window's folder bar is rebuilt. Open tabs are not touched. For the
+  of every cloud service's root node in the tree (SharePoint / OneDrive / Google Drive / Dropbox / Box /
+  pCloud, #2948). There is no default key binding (the hard-coded `Shift+Q` was removed in #2585). It can
+  be assigned as `cloud-manage` in `[keybindings]`.
+- **Details**: The Add / Edit form checks the URL on OK and stays open with an error when it is empty, not
+  a cloud location or already a bookmark, so the input is not lost (#2948). When the dialog closes after
+  an Add, Edit or Delete that changed the list, the bookmarks are saved to the settings file, the cloud
+  roots of every window's folder tree are reset and every window's folder bar is rebuilt. Open tabs are not touched. For the
   list, the validation, the lack of a Cancel and the comparison with Manage Connections, see the [Manage
   Cloud Connections dialog specification](../ui/dialogs/cloud_connections.md).
 
