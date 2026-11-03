@@ -1287,7 +1287,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     that are both local, on volumes that persist ACLs, and **different volumes** (within one volume
     the OS re-links the object with its DACL, so nothing is done), and only to the top-level items.
     An item that merged into or overwrote an existing one is out of scope (measured), as are SMB and
-    volumes without ACLs. A capture or write that fails is only reported (`AclNotAdjusted`): the
+    volumes without ACLs. A capture or write that fails is only reported: a source that could not
+    be read is carried to the adjustment (`AclCarry::unreadable`) and folded, together with the
+    destinations that could not be written, into one `AclNotAdjusted` (named by destination). The
     transfer is not stopped, and a verified move still deletes the source. [Undo](#undo) writes the
     source's captured original DACL back.
   - Choosing the setting `[file_operations] move_acl = "reinherit"`

@@ -597,7 +597,8 @@ Either direction can be a problem, so you can override it with settings.
   permissions and the "disable inheritance" setting) even when you move to a different drive. A move
   within the same drive keeps them in Windows anyway. It does not apply to NAS / SMB shares or to
   drives that cannot hold permissions. If the permissions cannot be carried over for some item, the
-  move itself still completes and the item is listed in the report.
+  move itself still completes and the item is named in the error message. If the move itself also
+  had errors, the move's error is shown instead.
 
 You can also choose it from *File operations > Permissions* in the Settings dialog. It applies **only
 on local drives** (within one drive or between two), and is ignored in the cloud and in network

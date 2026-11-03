@@ -59,13 +59,27 @@ pub enum AclAction {
     /// another local drive. The job resolves it into [`Carry`](Self::Carry) before the transfer;
     /// if it reaches the FS unresolved, nothing is written (there is no captured material).
     PreserveAcrossVolumes,
-    /// The DACLs of the move sources, captured **before** the transfer (`path` = the source). Each
+    /// The DACLs of the move sources, captured **before** the transfer (`path` = the source), plus
+    /// the sources that could not be read ([`AclCarry::unreadable`]). Each
     /// is matched with [`TransferDest::src`](crate::domain::file_system::TransferDest::src) by
     /// exact equality and written to the matching destination. The adjustment record (for Undo) is
     /// **the captured snapshot itself**: Undo's `Restore` writes the original DACL back to the
     /// source location, so the pre-adjustment state of the destination would be the wrong thing to
     /// record.
-    Carry(Vec<AclSnapshot>),
+    Carry(AclCarry),
+}
+
+/// What a move captured **before** the transfer for [`AclAction::Carry`] (#2970).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AclCarry {
+    /// The DACLs of the move sources that were captured (`path` = the source).
+    pub snapshots: Vec<AclSnapshot>,
+    /// Sources that sat on another volume but whose DACL could not be read. They are **not**
+    /// reported at capture time: they travel to the adjustment and are folded, together with the
+    /// destinations that could not be written, into the one `AclNotAdjusted` (named by the
+    /// destination). The names are assembled in one place only (#1706), and a failed capture must
+    /// not hide an item that could not be written.
+    pub unreadable: Vec<std::path::PathBuf>,
 }
 
 impl AclAction {
@@ -76,7 +90,7 @@ impl AclAction {
         match self {
             Self::SystemDefault => true,
             Self::Restore(snapshots) => snapshots.is_empty(),
-            Self::Carry(snapshots) => snapshots.is_empty(),
+            Self::Carry(carry) => carry.snapshots.is_empty() && carry.unreadable.is_empty(),
             Self::PreserveFromSource | Self::ReinheritAtDest | Self::PreserveAcrossVolumes => false,
         }
     }
@@ -259,13 +273,24 @@ mod tests {
             }])
             .is_noop()
         );
-        assert!(AclAction::Carry(Vec::new()).is_noop());
+        assert!(AclAction::Carry(AclCarry::default()).is_noop());
         assert!(
-            !AclAction::Carry(vec![AclSnapshot {
-                path: PathBuf::from("C:\\a"),
-                acl: Vec::new(),
-                protected: true,
-            }])
+            !AclAction::Carry(AclCarry {
+                snapshots: vec![AclSnapshot {
+                    path: PathBuf::from("C:\\a"),
+                    acl: Vec::new(),
+                    protected: true,
+                }],
+                unreadable: Vec::new(),
+            })
+            .is_noop()
+        );
+        // Only an unreadable source still has to reach the adjustment, to be reported.
+        assert!(
+            !AclAction::Carry(AclCarry {
+                snapshots: Vec::new(),
+                unreadable: vec![PathBuf::from("C:\\a")],
+            })
             .is_noop()
         );
         assert!(!AclAction::PreserveAcrossVolumes.is_noop());

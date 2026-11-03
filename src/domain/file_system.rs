@@ -3664,15 +3664,13 @@ pub trait WritableFileSystem: Send + Sync {
     /// [`AclAction::Carry`](crate::domain::acl::AclAction::Carry) must be taken first. An FS
     /// without access rights does nothing.
     ///
-    /// **Even on failure, it returns what it could capture** (the same form as
-    /// [`adjust_transfer_acl`](Self::adjust_transfer_acl)).
-    fn capture_transfer_acl(
-        &self,
-        srcs: &[PathBuf],
-        dest: &Path,
-    ) -> (Vec<crate::domain::acl::AclSnapshot>, Result<(), AppError>) {
+    /// **A failure is not returned as an error.** A source whose DACL could not be read goes into
+    /// [`AclCarry::unreadable`](crate::domain::acl::AclCarry::unreadable), and
+    /// [`adjust_transfer_acl`](Self::adjust_transfer_acl) reports it together with the
+    /// destinations it could not write, as one `AclNotAdjusted`.
+    fn capture_transfer_acl(&self, srcs: &[PathBuf], dest: &Path) -> crate::domain::acl::AclCarry {
         let _ = (srcs, dest);
-        (Vec::new(), Ok(()))
+        crate::domain::acl::AclCarry::default()
     }
 
     /// Adjusts the access rights of destinations that have finished transferring, according to

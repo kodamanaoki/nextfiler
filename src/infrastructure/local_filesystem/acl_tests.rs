@@ -44,7 +44,7 @@
 //! can be resolved on any Windows.
 
 use super::*;
-use crate::domain::acl::{AclAction, AclSnapshot};
+use crate::domain::acl::{AclAction, AclCarry, AclSnapshot};
 use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::process_launch::to_wide;
 use std::path::{Path, PathBuf};
@@ -1753,11 +1753,9 @@ fn same_volume_move_with_preserve_captures_nothing() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest);
-
-    result.expect("capture");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &fx.dest);
     assert!(
-        captured.is_empty(),
+        captured.snapshots.is_empty() && captured.unreadable.is_empty(),
         "a same-volume source was captured: {captured:?}"
     );
 }
@@ -1772,11 +1770,9 @@ fn capture_skips_a_source_with_nothing_to_carry() {
     };
     let src = cx.fx.src_dir("plain");
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
-
-    result.expect("capture");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
     assert!(
-        captured.is_empty(),
+        captured.snapshots.is_empty() && captured.unreadable.is_empty(),
         "a source with nothing to carry was captured: {captured:?}"
     );
 }
@@ -1794,9 +1790,8 @@ fn cross_volume_move_with_preserve_keeps_the_block_and_explicit_aces() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
-    result.expect("capture");
-    assert_eq!(captured.len(), 1, "capture: {captured:?}");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
+    assert_eq!(captured.snapshots.len(), 1, "capture: {captured:?}");
 
     let dests = transfer::move_items(
         std::slice::from_ref(&src),
@@ -1831,8 +1826,7 @@ fn cross_volume_verified_move_with_preserve_keeps_the_dacl() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
-    result.expect("capture");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
     let dests = transfer::copy_items(
         std::slice::from_ref(&src),
         &cx.dest,
@@ -1863,8 +1857,7 @@ fn cross_volume_preserve_move_undo_restores_the_original_dacl() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
-    result.expect("capture");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
     let dests = transfer::move_items(
         std::slice::from_ref(&src),
         &cx.dest,
@@ -1918,8 +1911,7 @@ fn cross_volume_move_into_an_existing_folder_is_not_adjusted() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let (captured, result) = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
-    result.expect("capture");
+    let captured = acl::capture_transfer_acl(std::slice::from_ref(&src), &cx.dest);
     let dests = transfer::move_items(
         std::slice::from_ref(&src),
         &cx.dest,
@@ -1940,5 +1932,88 @@ fn cross_volume_move_into_an_existing_folder_is_not_adjusted() {
         read_security(&existing).dump(),
         before.dump(),
         "the DACL of the existing destination folder was rewritten"
+    );
+}
+
+/// A source whose DACL could not be read at capture time is **reported together with** the
+/// destinations that could not be written, as the one `AclNotAdjusted` (#2970). The capture does
+/// not raise its own error: if it did, the second error would have to be glued to the first (the
+/// names are assembled in one place only) or would hide the write failures.
+///
+/// Same-volume items are enough here: `adjust_transfer_acl` only looks at what the capture handed
+/// over, and the first item stands for "unreadable" while the second has nothing to carry.
+#[test]
+fn carry_reports_an_unreadable_source_together_with_write_failures() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let first = fx.src_dir("unreadable_one");
+    let second = fx.src_dir("fine_two");
+    let srcs = [first.clone(), second.clone()];
+    let dests = transfer::move_items(
+        &srcs,
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move");
+
+    let carry = AclCarry {
+        snapshots: Vec::new(),
+        unreadable: vec![first.clone()],
+    };
+    let (snapshots, result) = acl::adjust_transfer_acl(&dests, &AclAction::Carry(carry));
+
+    assert!(snapshots.is_empty(), "record: {snapshots:?}");
+    let Err(AppError::AclNotAdjusted(names)) = result else {
+        panic!("the unreadable source was not reported: {result:?}");
+    };
+    assert!(
+        names.contains("unreadable_one"),
+        "the unreadable item is missing from the names: {names}"
+    );
+    assert!(
+        !names.contains("fine_two"),
+        "an item with nothing wrong was reported: {names}"
+    );
+}
+
+/// `TransferDest::src` is the spelling that `transfer.rs` passed through `normalize_path_buf`, so
+/// a captured snapshot whose path is spelled differently (here with a `..`, which `Path` equality
+/// does not fold) must still be matched by its normalized form. Matching the raw spelling would
+/// silently skip the item.
+#[test]
+fn carry_matches_the_normalized_source_spelling() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("move");
+
+    // An empty, unprotected DACL (header only): harmless to write, valid for the writer.
+    let weird = fx.src.join("sub").join("..").join("private");
+    assert_ne!(weird, src, "the spelling did not differ before normalizing");
+    let carry = AclCarry {
+        snapshots: vec![AclSnapshot {
+            path: weird,
+            acl: vec![0x0008_0002, 0],
+            protected: false,
+        }],
+        unreadable: Vec::new(),
+    };
+    let snapshots = adjust(&dests, &AclAction::Carry(carry));
+
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "a differently spelled capture was not matched: {snapshots:?}"
     );
 }

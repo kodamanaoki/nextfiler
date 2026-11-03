@@ -725,11 +725,7 @@ impl WritableFileSystem for LocalFileSystem {
         acl::adjust_transfer_acl(dests, action)
     }
 
-    fn capture_transfer_acl(
-        &self,
-        srcs: &[PathBuf],
-        dest: &Path,
-    ) -> (Vec<crate::domain::acl::AclSnapshot>, Result<(), AppError>) {
+    fn capture_transfer_acl(&self, srcs: &[PathBuf], dest: &Path) -> crate::domain::acl::AclCarry {
         acl::capture_transfer_acl(srcs, dest)
     }
 

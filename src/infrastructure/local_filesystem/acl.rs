@@ -49,12 +49,13 @@
 //! hierarchies. The route is the opposite of the shell API (`IFileOperation`), to which `\\?\`
 //! must not be passed.
 
-use crate::domain::acl::{AclAction, AclSnapshot};
+use crate::domain::acl::{AclAction, AclCarry, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
+use crate::domain::virtual_path::normalize_path_buf;
 use crate::infrastructure::local_filesystem::transfer::{index_by_key, match_key};
 use crate::infrastructure::win32_path;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -118,14 +119,24 @@ pub(crate) fn adjust_transfer_acl(
         _ => None,
     };
 
-    // Only for `Carry`, index the captured snapshots by **exact path** (#2970). `match_key` is not
-    // used: after a shell move the source no longer exists, so `GetLongPathNameW` would fail and
-    // the key's shape could differ from the one at capture time. `TransferDest::src` is the path
-    // as it was submitted (the same exact correspondence `restore_native_dir_times` relies on).
-    let carry_index: Option<HashMap<&Path, &AclSnapshot>> = match action {
-        AclAction::Carry(snapshots) => {
-            Some(snapshots.iter().map(|s| (s.path.as_path(), s)).collect())
-        }
+    // Only for `Carry`, index the captured snapshots (and the unreadable sources) by the
+    // **normalized path** (#2970). `TransferDest::src` is the source spelling that `transfer.rs`
+    // passed through `normalize_path_buf`, so both sides go through the same normalization.
+    // `match_key` is not used: after a move the source no longer exists, so `GetLongPathNameW`
+    // would fail and the key's shape could differ from the one at capture time.
+    let carry_index = match action {
+        AclAction::Carry(carry) => Some(CarryIndex {
+            snapshots: carry
+                .snapshots
+                .iter()
+                .map(|s| (normalize_path_buf(&s.path), s))
+                .collect(),
+            unreadable: carry
+                .unreadable
+                .iter()
+                .map(|p| normalize_path_buf(p))
+                .collect(),
+        }),
         _ => None,
     };
 
@@ -158,51 +169,52 @@ pub(crate) fn adjust_transfer_acl(
     (snapshots, result)
 }
 
+/// The lookup `Carry` uses in [`apply_one`]: both keyed by the normalized source path.
+struct CarryIndex<'a> {
+    /// The captured DACLs.
+    snapshots: HashMap<PathBuf, &'a AclSnapshot>,
+    /// Sources that could not be read at capture time (reported as failed, never written).
+    unreadable: HashSet<PathBuf>,
+}
+
 /// Captures the DACLs of the move sources before the transfer (the body of
 /// [`WritableFileSystem::capture_transfer_acl`], #2970).
 ///
 /// Only a source that moves to **another local volume** is captured: within one volume the OS
 /// re-parents the same object together with its DACL, so there is nothing to carry. A source with
 /// neither explicit ACEs nor a block is skipped too (the destination's inheritance is already the
-/// desired state). If a source cannot be read it is reported, and the ones captured so far are
-/// still returned.
+/// desired state). A source that cannot be read is **not** an error here: it goes into
+/// [`AclCarry::unreadable`] and `adjust_transfer_acl` reports it together with the destinations it
+/// could not write, as the one `AclNotAdjusted`.
 ///
 /// [`WritableFileSystem::capture_transfer_acl`]:
 ///     crate::domain::file_system::WritableFileSystem::capture_transfer_acl
-pub(crate) fn capture_transfer_acl(
-    srcs: &[PathBuf],
-    dest: &Path,
-) -> (Vec<AclSnapshot>, Result<(), AppError>) {
-    let mut snapshots = Vec::new();
-    let mut failed: Vec<PathBuf> = Vec::new();
-    let dest_volume = volume_guid_of(dest);
+pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path) -> AclCarry {
+    let mut carry = AclCarry::default();
+    // The destination is the same for every source: look it up once.
+    let dest_volume = volume_of(dest);
+    let dest_guid = volume_guid_of(dest);
 
     for src in srcs {
-        if !is_adjustable_pair(src, dest) {
+        if !pair_is_adjustable(volume_of(src).as_ref(), dest_volume.as_ref()) {
             continue;
         }
         // Same volume (or unresolved): the OS carries the DACL over by itself.
-        match (volume_guid_of(src), dest_volume.as_ref()) {
+        match (volume_guid_of(src), dest_guid.as_ref()) {
             (Some(from), Some(to)) if &from != to => {}
             _ => continue,
         }
         match read_dacl(src) {
-            Err(()) => failed.push(src.clone()),
+            Err(()) => carry.unreadable.push(src.clone()),
             Ok(d) if d.empty => {}
-            Ok(d) => snapshots.push(AclSnapshot {
+            Ok(d) => carry.snapshots.push(AclSnapshot {
                 path: src.clone(),
                 acl: d.acl,
                 protected: d.protected,
             }),
         }
     }
-
-    let result = if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(AppError::AclNotAdjusted(super::display_names(&failed)))
-    };
-    (snapshots, result)
+    carry
 }
 
 /// Adjusts one item. If it rewrote, it returns the snapshot from before the adjustment; **when
@@ -214,16 +226,22 @@ fn apply_one(
     dest: &TransferDest,
     action: &AclAction,
     restore_index: Option<&std::collections::HashMap<Vec<u16>, &AclSnapshot>>,
-    carry_index: Option<&HashMap<&Path, &AclSnapshot>>,
+    carry_index: Option<&CarryIndex<'_>>,
 ) -> Result<Option<AclSnapshot>, ()> {
     match action {
         AclAction::SystemDefault => Ok(None),
         // An unresolved intent: nothing was captured, so nothing is written.
         AclAction::PreserveAcrossVolumes => Ok(None),
         AclAction::Carry(_) => {
-            // Only the sources that were captured are written (exact match on the submitted
-            // path); anything else is silently skipped.
-            let Some(found) = carry_index.and_then(|i| i.get(dest.src.as_path())) else {
+            // Only the sources that were captured are written (match on the normalized source
+            // path); anything else is silently skipped. A source that could not be read is a
+            // failure: it is returned as `Err` so that the caller names it (by its destination)
+            // in the one `AclNotAdjusted`.
+            let src = normalize_path_buf(&dest.src);
+            if carry_index.is_some_and(|i| i.unreadable.contains(&src)) {
+                return Err(());
+            }
+            let Some(found) = carry_index.and_then(|i| i.snapshots.get(&src)) else {
                 return Ok(None);
             };
             write_dacl(
