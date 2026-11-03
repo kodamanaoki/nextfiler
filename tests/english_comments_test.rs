@@ -308,7 +308,7 @@ fn collect_messages(tokens: proc_macro2::TokenStream, out: &mut Vec<Message>) {
                 index += 1;
             }
         }
-        let Some(Some(TokenTree::Literal(lit))) = args.get(index).map(|a| a.first()) else {
+        let Some(lit) = args.get(index).and_then(|a| message_literal(a)) else {
             continue;
         };
         if let syn::Lit::Str(s) = syn::Lit::new(lit.clone()) {
@@ -320,14 +320,56 @@ fn collect_messages(tokens: proc_macro2::TokenStream, out: &mut Vec<Message>) {
     }
 }
 
-/// Splits a macro's or a call's arguments at the top-level commas.
-fn split_arguments(tokens: proc_macro2::TokenStream) -> Vec<Vec<proc_macro2::TokenTree>> {
-    let mut args = vec![Vec::new()];
-    for tree in tokens {
-        match &tree {
-            proc_macro2::TokenTree::Punct(p) if p.as_char() == ',' => args.push(Vec::new()),
-            _ => args.last_mut().expect("starts with one").push(tree),
+/// The string literal an argument starts with: the literal itself, or the format string of a
+/// `format!` / `format_args!` it starts with, behind an optional `&` (`.expect(&format!("…"))`).
+fn message_literal(arg: &[proc_macro2::TokenTree]) -> Option<proc_macro2::Literal> {
+    use proc_macro2::TokenTree;
+
+    let arg = match arg {
+        [TokenTree::Punct(p), rest @ ..] if p.as_char() == '&' => rest,
+        _ => arg,
+    };
+    match arg {
+        [TokenTree::Literal(lit), ..] => Some(lit.clone()),
+        [
+            TokenTree::Ident(name),
+            TokenTree::Punct(bang),
+            TokenTree::Group(g),
+            ..,
+        ] if (name == "format" || name == "format_args") && bang.as_char() == '!' => {
+            match g.stream().into_iter().next() {
+                Some(TokenTree::Literal(lit)) => Some(lit),
+                _ => None,
+            }
         }
+        _ => None,
+    }
+}
+
+/// Splits a macro's or a call's arguments at the top-level commas. A comma between the angle
+/// brackets of a turbofish (`f::<A, B>()`) separates generic arguments, not call arguments; the
+/// other `<` and `>` (comparisons, `->`) are not brackets and are not counted.
+fn split_arguments(tokens: proc_macro2::TokenStream) -> Vec<Vec<proc_macro2::TokenTree>> {
+    use proc_macro2::TokenTree;
+
+    let mut args: Vec<Vec<TokenTree>> = vec![Vec::new()];
+    let mut angle_depth = 0usize;
+    for tree in tokens {
+        if let TokenTree::Punct(p) = &tree {
+            let current = args.last().expect("starts with one");
+            let after_path_separator = matches!(current.as_slice(),
+                [.., TokenTree::Punct(a), TokenTree::Punct(b)] if a.as_char() == ':' && b.as_char() == ':');
+            match p.as_char() {
+                '<' if after_path_separator || angle_depth > 0 => angle_depth += 1,
+                '>' if angle_depth > 0 => angle_depth -= 1,
+                ',' if angle_depth == 0 => {
+                    args.push(Vec::new());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        args.last_mut().expect("starts with one").push(tree);
     }
     args
 }
@@ -453,7 +495,6 @@ fn f() {
     assert_eq!(name, "決算.xlsx", "the name is `決算.xlsx`");
     let s = format!("日本語");
     let t = "日本語";
-    x.expect(&format!("日本語"));
     v.unwrap_or_else(|| "日本語".to_string());
 }
 "##;
@@ -477,6 +518,9 @@ fn f() {
         ("x.expect(\"日本語\");\n", 1),
         ("x.expect_err(\"日本語\");\n", 1),
         ("x.expect(r#\"日本語\"#);\n", 1),
+        ("x.expect(&format!(\"日本語 {e}\"));\n", 1),
+        // A comma inside a turbofish does not shift the message argument.
+        ("assert_eq!(f::<A, B>(), \"決算\", \"日本語\");\n", 1),
         ("assert!(ok, \"日本語\");\n", 1),
         ("debug_assert!(ok, \"日本語\");\n", 1),
         ("assert_eq!(a, b, \"日本語 {a}\");\n", 1),

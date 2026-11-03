@@ -261,8 +261,9 @@ held while D4 ran:
   outside a code span. Test data is told apart by position and by backticks: only the message
   argument is read, so the expected value of `assert_eq!(name, expected)` is not checked even when
   it is a Japanese file name, and Japanese test data quoted inside a message goes in backticks, as
-  in a comment. Other string literals — `format!` texts, the `eprintln!` of a tool — are not
-  checked; review catches those.
+  in a comment. A message built with `format!` in place (`.expect(&format!("…"))`) is read like a
+  literal one. Other string literals — a `format!` text kept in a variable, the `eprintln!` of a
+  tool — are not checked; review catches those.
 - **Every other tracked text file** — scripts, workflows, `Cargo.toml`, icons, manifests — must
   not contain Japanese anywhere. Markdown is left to §6.2; the catalogs (`assets/i18n/`) and
   `tests/fixtures/` are exempt (§2).
