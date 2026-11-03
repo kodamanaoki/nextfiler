@@ -720,7 +720,7 @@ outside the initial scope.
 
 ### MEGA (#2536) mapping
 
-Implemented (`infrastructure/mega_filesystem/`). As with Seafile, S3 and WebDAV, it is **not put on any of the three foundations, and
+Implemented (`infrastructure/mega_filesystem/`); the full specification is [MEGA](../specs/filesystem/mega.md). As with Seafile, S3 and WebDAV, it is **not put on any of the three foundations, and
 `FileSystem` / `WritableFileSystem` are implemented directly.** MEGA is end-to-end encrypted, and the server holds none of the names,
 attributes or contents in plaintext. Both listing and transfer require the client to unlock keys, and it does not fit the form of ①'s `CloudProvider`
 (OAuth + REST-JSON + cursor paging). The only direct dependencies added were the cryptographic parts (`aes` / `ctr` / `cbc` / `pbkdf2` / `num-bigint`), all of which existing dependencies already pull at the same versions, so no new crate was added to `Cargo.lock`.

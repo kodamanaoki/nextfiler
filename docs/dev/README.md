@@ -95,6 +95,7 @@ Instructions for installing, operating and configuring the application are in th
 | [WebDAV](specs/filesystem/webdav.md)                        | WebDAV (`webdav://` / `davs://`) |
 | [S3](specs/filesystem/s3.md)                                | Amazon S3 and S3-compatible storage (`s3://` / `s3http://`) |
 | [Seafile](specs/filesystem/seafile.md)                      | Seafile libraries through the Web API (`seafile://` / `seafilehttp://`) |
+| [MEGA](specs/filesystem/mega.md)                            | MEGA (mega.nz) through its API, decrypted on the device (`mega://`) |
 | [WPD](specs/filesystem/wpd.md)                              | Phones and cameras (MTP/PTP, `wpd://`) |
 | [Guide to Adding a Cloud FS](development/cloud_storage_providers.md) | Sharing cloud implementations and how to add one |
 | [Chunked Upload](specs/operations/chunk_upload.md)          | Split transfer of large files    |

@@ -7052,7 +7052,8 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 #### MEGA Connect
 
 - **Behavior**: Connects to MEGA (mega.nz) through the API and makes it browsable as `mega://` (#2536). A
-  sync client (MEGAsync) is not required.
+  sync client (MEGAsync) is not required. The sign-in, what is saved and how each operation maps onto the
+  MEGA API are specified in [MEGA](../filesystem/mega.md).
 - **Trigger**: "Connect to MEGA..." in the Network menu, the command palette (`mega-connect`), "New" in
   Manage Connections, and typing `mega://` into the address bar (if not connected, it falls back to the
   dialog).
