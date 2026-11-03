@@ -33,7 +33,9 @@ The connect dialog is `src/presentation/dialogs/mega_connect_dialog.rs` and the 
 >    is exchanged for a session and dropped ([§4](#4-what-is-saved)).
 
 "Measured" in this document means observed against a real MEGA account during #2536 (2026-10-21) and
-#2757 (2026-10-25) and recorded in the code; CI re-measures none of it ([§13](#13-tests)). **The
+#2757 (2026-10-25) and recorded in the code comments and in the MEGA section of
+[FS Implementation Requirements](../../development/filesystem_requirements.md#mega-2536-mapping);
+CI re-measures none of it ([§13](#13-tests)). **The
 primary source of the protocol is the C++ source of the MEGA SDK**; the doc comment of each function
 names the SDK function it follows, and the cryptographic expected values come from the SDK's unit
 tests. The user-facing description is in
@@ -71,9 +73,9 @@ Infrastructure
 
 No new crate entered `Cargo.lock`: the direct dependencies added for MEGA (`aes`, `ctr`, `cbc`,
 `pbkdf2`, `num-bigint`) were already pulled in at the same versions by other dependencies. An
-existing MEGA crate was not used because it does not handle the proof-of-work challenge (HTTP 402 +
-`X-Hashcash`), and an earlier crate panicked on a node without a name — the reason the tree never
-trusts a server response ([§8.1](#81-node-keys-and-attributes)).
+existing `mega` crate was not used: it does not handle the proof-of-work challenge (HTTP 402 +
+`X-Hashcash`), and it panicked on a node without a name — the incident behind the tree never
+trusting a server response (`tree.rs`; [§8.1](#81-node-keys-and-attributes)).
 
 ---
 
@@ -154,7 +156,8 @@ never written anywhere.
 
 `MegaClient::login` follows the SDK's `login` / `login2`:
 
-1. `us0` returns the account version. Version 2 also returns a salt; any other version is refused.
+1. `us0` returns the account version (1 or 2). Version 2 also returns a salt; versions other than
+   1 and 2 are refused.
 2. Key derivation (on a blocking thread — it is deliberately slow):
    - v2: PBKDF2-HMAC-SHA512, 100,000 iterations, 32 bytes. The first half is the password key, the
      second half is sent as `uh`.
@@ -163,8 +166,8 @@ never written anywhere.
 3. `us` sends the address, `uh`, a random 16-byte session key `sek`, and `mfa` when a code was given.
 4. The response `k` decrypted with the password key is the **master key**. For an account with an
    RSA key pair, `privk` decrypted with the master key is the RSA private key, which raw-decrypts
-   `csid`; the first 43 bytes are the session ID (`sid`). Bytes 16–27 of the sid must match the user
-   handle `u` of the response, or the sign-in is refused (the SDK's guard against a session of
+   `csid`; the first 43 bytes are the session ID (`sid`). `sid[16..27]` must equal the user handle
+   `u` of the response, or the sign-in fails with an error (the SDK's guard against a session of
    another account being slipped in). For an account without RSA (`tsid`), the sid is `tsid` and the
    password is correct only if ECB-encrypting its first 16 bytes with the master key gives its last
    16 bytes.
@@ -175,6 +178,7 @@ never written anywhere.
 | `-26` (EMFAREQUIRED) without `mfa` | a code is required |
 | `-26` with `mfa` | rejected (wrong code) |
 | `privk` that does not parse, a failed `tsid` check | rejected (wrong password) |
+| a sid that does not belong to `u` | error (the flow ends; the dialog is not reopened) |
 | `-16` (EBLOCKED) and other codes | error |
 
 A wrong password is usually detected locally: the master key decrypts to garbage, and the RSA key
@@ -186,8 +190,9 @@ Any `cs` request can be answered with HTTP 402 and `X-Hashcash: 1:<easiness>:<ti
 `hashcash::solve` looks for a 4-byte nonce such that the first 4 bytes (big-endian) of
 `SHA-256(nonce || token × 262,144)` (12 MiB) are at or below the threshold derived from the
 easiness, splitting the nonce space over up to 8 threads (each holds a 12 MiB buffer). The request is
-resent with the **same `id` and body** and `X-Hashcash: 1:<token>:<nonce>`. Limits: 120 seconds and 3
-rounds per request by default; 30 seconds and 1 round with the interactive policy. A challenge was
+resent with the **same `id` and body** and `X-Hashcash: 1:<token>:<nonce>`. Limits: by default 120
+seconds per search and up to 3 searches per request (so a request can search for up to 360 seconds);
+with the interactive policy 30 seconds and 1 search. A challenge was
 not observed in the measurements, including sign-in.
 
 ### 3.5 After a restart
@@ -398,8 +403,8 @@ and, for files, `c` a fingerprint that carries the modification time. The listed
 the time from `c`, or the node's creation time `ts` without it; the creation time is `ts`.
 
 **The server response is not trusted.** A node whose key or attributes cannot be decrypted is kept
-with no key or no name — shown under its handle — and never panics. Such a node cannot be read,
-renamed or copied (`MegaError`), and a server-side copy of a folder fails as a whole if any node
+with no key or no name — a node without a name is shown under its handle — and never panics. A node
+**without a key** cannot be read, renamed or copied (`MegaError`), and a server-side copy of a folder fails as a whole if any node
 beneath has no key (the SDK too aborts with `EKEY`). Keys shared from other users are out of scope.
 
 ### 8.2 Reading
@@ -480,9 +485,10 @@ item is created next to it.
 `u` needs the **total size first**. With a size hint the writer streams; without one it spools into
 an unnamed temporary file (deleted by the OS when closed, even after a crash) and streams at `flush`.
 Each chunk ([§8.3](#83-chunks)) is MACed, CTR-encrypted under a random key and nonce, and sent as
-`POST <upload URL>/<offset>`; up to 4 chunks are in flight, and a chunk is resent up to 3 times on a
-communication failure (MEGA accepts a resend to the same offset), but not on a negative-code or
-unreadable response. An intermediate chunk answers empty (or `0`); the last answers the
+`POST <upload URL>/<offset>`. One sending thread posts the chunks **one at a time, in order**; up to 4
+encrypted chunks wait for it, and beyond that the writer blocks (back-pressure). A chunk is tried up
+to 3 times (2 resends) on a communication failure — MEGA accepts a resend to the same offset — but
+not on a negative-code or unreadable response. An intermediate chunk answers empty (or `0`); the last answers the
 **completion token**. `flush` then sends `p` with the token as `h`, the file key (key, nonce and meta
 MAC packed and wrapped with the master key) and `{"n": name}` — only then does the file exist.
 
@@ -570,8 +576,9 @@ in its own key (#2756).
 | otherwise | `m` back to the original parent |
 
 A restore to a parent that has moved is refused even though `m` by handle would succeed: the history
-holds only the old chain, so the following `Y` could not resolve it (PR#2770 review). Deletion and
-restore proceed item by item and report what was done before a failure (#1764). A permanent deletion
+holds only the old chain, so the following `Y` could not resolve it (PR#2770 review). Deletion goes
+item by item and stops at the first failure, reporting what was done before it (#1764); restoring
+goes on with the remaining items after a failure and returns the first error. A permanent deletion
 (`d`, `Shift+Delete`) bypasses the bin and returns no key. Undo behaviour across file systems is in
 [Undo / Redo](../../architecture/undo_redo.md) and [Keyboard](../operations/keyboard.md).
 
@@ -596,6 +603,7 @@ real one instead:
 | Move within the same MEGA FS (#2755) | `move_items` returns `/<destination chain>/<handle>`; `natively_moved_identity_key` builds the key, and the keys beneath move by prefix |
 | Copy or move into MEGA from another FS (#2763) | the job re-reads each written file with `landed_identity` and records the folders it creates; the top and **each item beneath** get their own new-handle key (`streamed_into_handles_changes`) |
 | Undo / Redo that recreates items in MEGA, or carries them out of MEGA (#2764) | the old handle key is re-pointed to the new handle in the results (`relanded_handle_key`, `descendant_flat_landings`), choosing the longest matching landing |
+| Copy or move out of MEGA to another FS (#2764, #2780) | only the top's key is moved by prefix; the keys beneath (handles, which the destination's names cannot replace) are built from the landings the job recorded for each descendant. A child split out by Flatten / Lift finds its source key by appending its handle chain relative to the top, not the names (#2780) |
 | Copy within MEGA (server-side) | not carried — the copy gets new handles for every node and reports none of them, so no key can be built |
 
 "Native" is decided by whether the source and destination are **the same FS instance**, not by the
@@ -614,9 +622,10 @@ shape of the path: a streamed landing's composed path `/<chain>/Document` looks 
 | Upload chunks | a sending thread per writer with its own current-thread runtime |
 | `sml` on deleting a connection | a detached thread `mega-close-session` |
 
-`retire()` (disconnect, delete, an expired session found by `resolve`) makes every later operation
-fail with `FileSystemRetired` and drops the decrypted tree, so a tab or job still holding the `Arc`
-cannot keep using the session or the keys.
+`retire()` (disconnect, delete, an expired session found by `resolve`) makes every operation started
+afterwards fail with `FileSystemRetired` and drops the decrypted tree, so a tab or job still holding
+the `Arc` cannot start new work with the session or the keys. A reader or writer opened before it
+runs to its end (a writer's `flush` still sends `p`).
 
 ---
 
