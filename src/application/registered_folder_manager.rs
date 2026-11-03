@@ -69,7 +69,6 @@ pub enum BookmarkEdit {
 
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
-    registered_cursor: Mutex<usize>,
     /// The generation of the list (#1431). It advances only on a change that actually changed the
     /// contents. The permanent bar keeps this and rebuilds only when it differs. A drop destination
     /// also carries this value together with the bookmark's index, and rejects the drop if the list
@@ -91,7 +90,6 @@ impl RegisteredFolderManager {
     pub fn new() -> Self {
         Self {
             folders: Mutex::new(Vec::new()),
-            registered_cursor: Mutex::new(0),
             generation: AtomicU64::new(0),
         }
     }
@@ -309,36 +307,6 @@ impl RegisteredFolderManager {
             self.bump();
         }
         changed
-    }
-
-    /// Advances the cursor by one and returns the path of the corresponding folder. A cycle that
-    /// returns to the start at the end. None if there are 0 registrations.
-    pub fn next_registered(&self) -> Option<String> {
-        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
-        if folders.is_empty() {
-            return None;
-        }
-        let mut cursor = self
-            .registered_cursor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *cursor = (*cursor + 1) % folders.len();
-        Some(folders[*cursor].path.clone())
-    }
-
-    /// Moves the cursor back by one and returns the path of the corresponding folder. A cycle that
-    /// returns to the end at the start. None if there are 0 registrations.
-    pub fn prev_registered(&self) -> Option<String> {
-        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
-        if folders.is_empty() {
-            return None;
-        }
-        let mut cursor = self
-            .registered_cursor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *cursor = cursor.checked_sub(1).unwrap_or(folders.len() - 1);
-        Some(folders[*cursor].path.clone())
     }
 
     /// Moves the element at the given index one place earlier. Does nothing at position 0.
@@ -943,79 +911,6 @@ mod tests {
         manager.move_up(5);
 
         assert_eq!(manager.get()[0].path, "C:\\a");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // next_registered / prev_registered tests
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_next_registered_empty_returns_none() {
-        let manager = RegisteredFolderManager::new();
-        assert_eq!(manager.next_registered(), None);
-    }
-
-    #[test]
-    fn test_prev_registered_empty_returns_none() {
-        let manager = RegisteredFolderManager::new();
-        assert_eq!(manager.prev_registered(), None);
-    }
-
-    #[test]
-    fn test_next_registered_cycles() {
-        let manager = RegisteredFolderManager::new();
-        manager.add("C:\\a".to_string());
-        manager.add("C:\\b".to_string());
-        manager.add("C:\\c".to_string());
-
-        assert_eq!(manager.next_registered(), Some("C:\\b".to_string()));
-        assert_eq!(manager.next_registered(), Some("C:\\c".to_string()));
-        assert_eq!(manager.next_registered(), Some("C:\\a".to_string()));
-        assert_eq!(manager.next_registered(), Some("C:\\b".to_string()));
-    }
-
-    #[test]
-    fn test_prev_registered_cycles() {
-        let manager = RegisteredFolderManager::new();
-        manager.add("C:\\a".to_string());
-        manager.add("C:\\b".to_string());
-        manager.add("C:\\c".to_string());
-
-        assert_eq!(manager.prev_registered(), Some("C:\\c".to_string()));
-        assert_eq!(manager.prev_registered(), Some("C:\\b".to_string()));
-        assert_eq!(manager.prev_registered(), Some("C:\\a".to_string()));
-        assert_eq!(manager.prev_registered(), Some("C:\\c".to_string()));
-    }
-
-    #[test]
-    fn test_next_then_prev_returns_to_origin() {
-        // Confirm that next advances the cursor and prev returns it to the original position
-        let manager = RegisteredFolderManager::new();
-        manager.add("C:\\a".to_string());
-        manager.add("C:\\b".to_string());
-        manager.add("C:\\c".to_string());
-
-        // The initial cursor is 0 (C:\\a)
-        assert_eq!(manager.next_registered(), Some("C:\\b".to_string())); // cursor → 1
-        assert_eq!(manager.prev_registered(), Some("C:\\a".to_string())); // cursor → 0
-    }
-
-    #[test]
-    fn test_next_registered_single_item() {
-        let manager = RegisteredFolderManager::new();
-        manager.add("C:\\only".to_string());
-
-        assert_eq!(manager.next_registered(), Some("C:\\only".to_string()));
-        assert_eq!(manager.next_registered(), Some("C:\\only".to_string()));
-    }
-
-    #[test]
-    fn test_prev_registered_single_item() {
-        let manager = RegisteredFolderManager::new();
-        manager.add("C:\\only".to_string());
-
-        assert_eq!(manager.prev_registered(), Some("C:\\only".to_string()));
-        assert_eq!(manager.prev_registered(), Some("C:\\only".to_string()));
     }
 
     // ─────────────────────────────────────────────────────────────────────
