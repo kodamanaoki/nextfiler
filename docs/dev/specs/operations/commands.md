@@ -4456,7 +4456,7 @@ local side is passed as it is.
 
 - **Behavior**: Chooses from a list a past generation that NextFiler's "Copy / Cut to Clipboard" recorded,
   puts that generation back on the clipboard, and then pastes it into the current.
-- **Trigger**: "Edit > Paste from Clipboard History" in the menu bar, the context menu of the blank area
+- **Trigger**: "Edit > Paste from Clipboard History..." in the menu bar, the context menu of the blank area
   of the file list, and the command palette. **It has no default key binding** (it can be assigned as
   `clipboard-paste-history` in `[keybindings]`).
 - **Details**:
@@ -6971,14 +6971,14 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 
 - **Behavior**: Connects to SMB (a network share).
 - **Details**:
-  - "Connect to SMB Share" connects by entering the host / share and the authentication information. When
+  - "Connect to SMB Share..." connects by entering the host / share and the authentication information. When
     the connection succeeds, the active pane moves to that UNC path. When it fails, after showing an error
     dialog, if it is a failure that input can fix (an authentication error, access denied 5, unknown share
     name 67, 1244, 31; `needs_connect_dialog`, #2503), it reopens the input dialog with the previous input
     values (the password empty) to urge re-entry. Other failures such as unreachability end by showing the
     error. The classification and the initial values of the reopening are canonically defined in [smb.md
     §2.1](../filesystem/smb.md#21-new-connection).
-  - "Manage SMB Connections" lists, edits and deletes the saved connections (the connection information is
+  - "Manage SMB Connections..." lists, edits and deletes the saved connections (the connection information is
     persisted).
 
 #### SFTP Connect

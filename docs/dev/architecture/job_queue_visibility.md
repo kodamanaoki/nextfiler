@@ -279,7 +279,7 @@ every time erases the range that was selected in the EDIT.
 
 It keeps "when, what, to where, and how it ended" even after the application is closed. The material
 is the same `CompletedJob` as the completed job history (#2020), with the subjects and origin (normal /
-undo / redo) that the job declared added. The screen is "Tools > Operation Log" and the command
+undo / redo) that the job declared added. The screen is "Tools > Operation Log..." and the command
 `operation-log` (aliases `file-log` / `operation-history`).
 
 | Point | What was decided | Reason |

@@ -793,7 +793,7 @@ differ from the submission order depending on which completes first (they are in
 
 ## The Undo History and Arbitrary-selection Undo (#1463)
 
-The Edit menu "Undo History" (the command `undo-history`, no default key) lines up `undo_stack` from newest to oldest by
+The Edit menu "Undo History..." (the command `undo-history`, no default key) lines up `undo_stack` from newest to oldest by
 "Time / Operation / Target / Location / Status", and undoes **only the selected entries** (multiple selection allowed). Whereas `Z` returns only the immediately preceding
 operation, this can return an entry in the middle while leaving the newer entries.
 

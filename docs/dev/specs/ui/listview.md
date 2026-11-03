@@ -425,7 +425,7 @@ a second re-fit does not occur.
 
 ### Group display (#880)
 
-In the details (`List`) display and the grid (`Grid`) display (#1291), group headings can be inserted by name (initial letter) / type / modified date / created date (#1500) / size band / the 6 kinds of metadata (#2570, below). The criterion is switched with the popup that "Group By" (`group-menu`) of the View menu opens (`group_menu`. A radio of 12 items including "No Grouping", built the same way as the sort popup, and the selected item merges into the existing dispatch as `group-by-*`), and is persisted per folder to `ViewProperties.group_role` (the #478 route). The 2 date roles share the same buckets and heading labels, "Today / Yesterday / This week / Last week / This month / This year / Older / Unknown date".
+In the details (`List`) display and the grid (`Grid`) display (#1291), group headings can be inserted by name (initial letter) / type / modified date / created date (#1500) / size band / the 6 kinds of metadata (#2570, below). The criterion is switched with the popup that "Group By..." (`group-menu`) of the View menu opens (`group_menu`. A radio of 12 items including "No Grouping", built the same way as the sort popup, and the selected item merges into the existing dispatch as `group-by-*`), and is persisted per folder to `ViewProperties.group_role` (the #478 route). The 2 date roles share the same buckets and heading labels, "Today / Yesterday / This week / Last week / This month / This year / Older / Unknown date".
 
 The design is divided into 2 stages.
 
