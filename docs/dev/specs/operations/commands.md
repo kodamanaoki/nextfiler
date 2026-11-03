@@ -4456,7 +4456,7 @@ local side is passed as it is.
 
 - **Behavior**: Chooses from a list a past generation that NextFiler's "Copy / Cut to Clipboard" recorded,
   puts that generation back on the clipboard, and then pastes it into the current.
-- **Trigger**: "Edit > Paste from Clipboard History" in the menu bar, the context menu of the blank area
+- **Trigger**: "Edit > Paste from Clipboard History..." in the menu bar, the context menu of the blank area
   of the file list, and the command palette. **It has no default key binding** (it can be assigned as
   `clipboard-paste-history` in `[keybindings]`).
 - **Details**:

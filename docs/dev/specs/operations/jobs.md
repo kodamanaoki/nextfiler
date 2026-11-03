@@ -403,7 +403,7 @@ reservation, not a setting.
 
 ## 7. Relation to the Operation Log
 
-The **Operation Log** (Tools > Operation Log, command `operation-log`; #1449) is recorded at the same
+The **Operation Log** (Tools > Operation Log..., command `operation-log`; #1449) is recorded at the same
 merge point as the history of completed jobs and from the same record, but differs in what it keeps:
 
 | | Completed jobs (§4) | Operation Log |

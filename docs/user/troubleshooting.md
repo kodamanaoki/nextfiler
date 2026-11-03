@@ -9,7 +9,7 @@ string written for a numeric item), NextFiler **starts with every setting at its
 the notice "Config unreadable; using defaults (click to open)". None of the settings you wrote take
 effect. Clicking the notice opens the folder the original file was set aside into.
 
-The notice disappears after a few seconds. If you missed it, open *Tools > Notification History*
+The notice disappears after a few seconds. If you missed it, open *Tools > Notification History...*
 (it lists the 50 most recent notices of this session, newest first).
 
 The original file is set aside as `config.toml.invalid` in the same folder.
@@ -58,13 +58,13 @@ run one at a time, so an operation queued behind a large transfer does not start
 one finishes. (The setting that lets operations run at the same time when their source and
 destination are on different drives is *Jobs > Parallel execution* in the Settings dialog.
 [Explanation](configuration.md#running-operations-between-unrelated-drives-at-the-same-time).)
-Open **Tools > Job List** to see the running jobs and the waiting jobs side by side; you can select
+Open **Tools > Job List...** to see the running jobs and the waiting jobs side by side; you can select
 one and press "Cancel Job" to stop it individually.
 
 ## I want to review the result or error of a finished operation
 
 The progress dialog closes when the operation ends, and an error message cannot be read again once it
-is closed. In the lower part of **Tools > Job List**, "Completed jobs", the operations that finished
+is closed. In the lower part of **Tools > Job List...**, "Completed jobs", the operations that finished
 during this launch are listed newest first (the last 100). Select a row whose result is "Failed" or
 "Incomplete", and the text of the error and the list of items that were not transferred appear
 below it, where you can select the text and copy it. They disappear when you quit NextFiler.
