@@ -4,9 +4,11 @@ This page explains what each feature does, how to call it, and what is good to k
 it. For the list of keys see [Keyboard Shortcuts](keyboard.md), and for the items you can change see
 [Settings](configuration.md).
 
-Every feature on this page can be run by name from the **command palette**: press `:` and type part
-of the name (for example `batch-rename`). Features that have a default key say so; the rest are run
-from a menu, a right-click menu or the palette, or from a key you assign yourself.
+Every command named on this page can be run by name from the **command palette**: press `:` and
+type part of the name (for example `batch-rename`). Commands that have a default key say so; the
+rest are run from a menu, a right-click menu or the palette, or from a key you assign yourself. The
+features that are set up rather than run (resident mode and mouse gestures) say how to turn them on.
+The aliases given with a command name are examples; some commands accept more.
 
 - [Finding things](#finding-things)
   - [Command palette](#command-palette)
@@ -45,7 +47,7 @@ section says what each one is for.
 **What it does.** Finds an operation by name and runs it. You do not have to remember where a
 command lives in the menus or which key it has. Each row shows the feature name together with the
 command name (such as `batch-rename`), so you can type the command name without an input method.
-Commands you registered yourself in the settings appear in the same list.
+[User commands](#user-commands) you registered with an `alias` appear in the same list.
 
 **How to call it.** Press `:`. Type part of a name or an alias, move with `↑` / `↓`, and press
 `Enter` to run the chosen row (the first row if none is chosen).
@@ -111,8 +113,9 @@ a popup and search with it.
   match. `content:` searches inside files and is much slower than a name search, because the files
   have to be read.
 - Besides local folders, you can search from cloud folders (Google Drive, OneDrive, SharePoint,
-  Dropbox, Box), from connected servers (SFTP, FTP, WebDAV, S3) and from the Recycle Bin. Cloud
-  services use their own search where they have one. On a connected server, NextFiler walks the
+  Dropbox, Box, pCloud), from connected places (SFTP, FTP, WebDAV, S3, Seafile, MEGA, and phones
+  and cameras connected over USB) and from the Recycle Bin. Cloud
+  services use their own search where they have one. In a connected place, NextFiler walks the
   folders one by one, so a big tree takes time. In the Recycle Bin only the items directly in it
   are searched.
 - Google Drive cannot restrict a search to one folder's subtree, so NextFiler walks the folders
@@ -183,10 +186,12 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   an invalid token also blocks it.
 - A whole set of settings can be saved under a name as a **preset** and called back from the
   "Preset" list at the top of the dialog. Saved presets stay even if you cancel the rename.
-- The whole batch is **one Undo step** (`Ctrl+Z`). If it stopped partway, only the items that were
-  actually renamed are recorded, so you can undo exactly that part.
-- It does not run in a read-only place. If an item cannot be renamed (it is in use, for example),
-  Windows asks whether to skip it, and the rest continues.
+- In a local folder the whole batch is **one Undo step** (`Ctrl+Z`). If it stopped partway, only
+  the items that were actually renamed are recorded, so you can undo exactly that part. In cloud
+  and server places a batch rename runs too, but it cannot be undone.
+- It does not run in a read-only place. In a local folder, if an item cannot be renamed (it is in
+  use, for example), Windows asks whether to skip it, and the rest continues. In other places the
+  batch stops at the first item that fails.
 
 ### Comparing folders and synchronizing them
 
@@ -201,7 +206,8 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 **How to call it.**
 
 - *Edit > Mark by Folder Comparison...*, or `compare-mark` in the palette (aliases `diff` and
-  `compare-folders`). It has no default key, and it works only while the list has the focus.
+  `compare-folders`). It has no default key, and a key you assign to it works only while the list
+  has the focus.
 - *Edit > Synchronize Folders...*, or `sync-folders` in the palette (alias `mirror`). It has no
   default key.
 
@@ -231,7 +237,9 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 - Junctions and symbolic links are not entered and not synchronized; the preview counts them. The
   source and destination cannot be the same folder or one inside the other.
 - A synchronization is **not recorded for Undo**, because it mixes copies and deletions. Deletions
-  in Mirror mode go through the Recycle Bin, so you can put them back from there.
+  in Mirror mode go to the Recycle Bin only when the destination is on a local fixed drive. On a
+  network share, a removable drive or a connected server they are **permanent**: the Virtual Trash
+  is not used for synchronization. Check the preview carefully before you run Mirror there.
 
 ### Finding duplicate files
 
@@ -274,8 +282,8 @@ puts the numbered parts back together into one file. It is meant for fitting a b
 small medium or an e-mail limit.
 
 **How to call it.** *Tools > Split File...* (`split`, alias `divide`) and *Tools > Join Files...*
-(`join`, aliases `merge` and `concat`). They have no default key and work only while the list has
-the focus.
+(`join`, aliases `merge` and `concat`). They have no default key, and a key you assign to them
+works only while the list has the focus.
 
 **Good to know.**
 
@@ -293,7 +301,9 @@ the focus.
 - Join refuses an output name that already exists, so move the original away or pick another name.
 - Both work in local folders and in cloud or server places that can be written to, but not inside
   an archive.
-- Neither can be undone with `Ctrl+Z`; they are recorded in the operation log only.
+- Neither can be undone. Both are recorded in the Undo history as operations that cannot be undone,
+  so `Ctrl+Z` right after them stops there; see
+  [Undo and the Undo history](#undo-and-the-undo-history).
 
 ### Verifying files and checksum files
 
@@ -383,11 +393,11 @@ item. You can then open every item that has a given tag as one list, across fold
 - Right-click an item and open the *Tags* submenu. The first nine tags get a number, and pressing
   that number key attaches or removes the tag on the spot.
 - `tag-items` (alias `quick-tag`) in the command palette opens the same popup without the mouse.
-  It works from the list only.
 - `new-temporary-tag` (aliases `temp-tag` and `work-set`) groups the selected items into a new
   temporary tag. It is also in the *Tags* submenu as *Group into New Temporary Tag*.
 - `clear-tags` (aliases `untag` and `remove-tags`) removes every tag from the selected items. It is
   also in the submenu as *Remove All Tags*.
+- A key you assign to any of these three works only while the list has the focus.
 - To open the items of a tag, choose the tag in the *Tags* section of the folder tree.
 
 None of these has a default key; assign one as described in
@@ -435,9 +445,14 @@ middle while keeping the newer ones.
 
 - Repeating `Ctrl+Z` goes back through the operations in order from the newest. Doing a new
   operation discards what could still be redone.
-- You can take back copy, move, delete to the Recycle Bin, rename, batch rename, duplicate, new
-  folder and new file, creating several files, shortcuts and links, and attribute and date changes.
-  A copy is undone by sending the copies to the Recycle Bin, and a move by moving the items back.
+- You can take back copy, move, delete to the Recycle Bin or the [Virtual Trash](#virtual-trash),
+  rename, batch rename, duplicate, new folder and new file, creating several files, shortcuts and
+  links, and attribute and date changes. A copy is undone by sending the copies to the Recycle Bin,
+  and a move by moving the items back.
+- Not every place allows it. Rename, batch rename, duplicate and creating files, folders, shortcuts
+  and links can be undone only in local folders. A copy can be undone only when it overwrote
+  nothing and its destination has a Recycle Bin to send the copies to; a copy to a connected server
+  (SFTP, FTP, WebDAV, S3) or to a phone or camera is recorded as one that cannot be undone.
 - Some operations are recorded but cannot be undone: permanent deletion, compress and extract,
   split and join, creating checksum files, converting text encoding, and Restore All from the
   Recycle Bin. When one of them is the newest entry, `Ctrl+Z` says that it cannot be undone and
@@ -551,7 +566,8 @@ different thing: it opens the Windows Recycle Bin.)
   deleted*, *Location unknown*, *Record unreadable*). Select rows and press *Restore* to put them
   back (you are asked about name conflicts), *Delete* to remove them for good, *Empty all* to
   clear the list, or *Open folder* to look at the folder itself.
-- *Restore* works only when every selected row is restorable and its original place can be
+- *Restore* works only when every selected row is *Restorable* or *Partly deleted* (a partly deleted
+  folder is merged into the folder left at the original location) and its original place can be
   reached again, for example when the connection is saved. A restore from this screen is recorded
   in the history but cannot be undone.
 - Items are kept for 7 days by default, and one deletion larger than 1,024 MB is stopped before
