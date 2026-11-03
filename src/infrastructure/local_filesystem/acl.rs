@@ -119,9 +119,10 @@ pub(crate) fn adjust_transfer_acl(
         if dest.overwrote {
             continue;
         }
-        // Unless both are on the same local volume, silently leave it out of scope (outside the
-        // promised range). It is not made an error here because a transfer that merely "carried
-        // to a place that does not handle access rights" would otherwise look like a failure.
+        // Unless both are on local volumes that keep access rights, silently leave it out of scope
+        // (outside the promised range). It is not made an error here because a transfer that
+        // merely "carried to a place that does not handle access rights" would otherwise look like
+        // a failure.
         if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
@@ -377,44 +378,48 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// Whether the `(source, destination)` pair is subject to adjustment (#1583, review P2 of
 /// PR #1823).
 ///
-/// **Limited to two items on the same local volume.** Both the description of the setting and
+/// **Limited to two items on local volumes that both keep access rights** — the same volume or two
+/// different ones (#2968). Both the description of the setting and
 /// [`commands.md`](../../../../docs/dev/specs/operations/commands.md) promise "only between local
-/// folders on the same drive", so the decision is aligned with that. If only whether the
-/// destination returns `FILE_PERSISTENT_ACLS` were checked, **an SMB share backed by NTFS** would
-/// slip through — the DACL of a share that the user believes is "ignored" would be rewritten.
-/// Two different local volumes are not adjusted either, because the scope promised to the user is
-/// "the same drive" — not because there is nothing to adjust. Across volumes the shell copies (also
-/// for a move), so the destination gets only its own inheritance (measured in #1589): `"reinherit"`
-/// would change nothing there, but `"preserve"` would, and it does not take effect.
+/// folders", so the decision is aligned with that. If only whether the destination returns
+/// `FILE_PERSISTENT_ACLS` were checked, **an SMB share backed by NTFS** would slip through — the
+/// DACL of a share that the user believes is "ignored" would be rewritten. Requiring a volume GUID
+/// on both sides keeps it out.
 ///
-/// All three decisions are derived from one query of [`volume_of`] (deriving them twice from the
-/// same material would forget one of them). If either volume cannot be resolved, it **falls to the
-/// side of not adjusting**.
+/// Across two local volumes the shell copies (also for a move), so the destination gets only its
+/// own inheritance (measured in #1589). `"preserve"` restores the source's DACL there just as on
+/// one volume (the source still exists after a copy). `"reinherit"` finds nothing to drop and
+/// writes nothing. What stays out of reach is keeping the source's DACL on a cross-volume **move**:
+/// the adjustment runs after the transfer, when the source has already been deleted.
+///
+/// Both decisions (local, keeps access rights) are derived from one query of [`volume_of`] per side
+/// (deriving them twice from the same material would forget one of them). If either volume cannot be resolved, it **falls to
+/// the side of not adjusting**.
 pub(crate) fn is_adjustable_pair(src: &Path, dest: &Path) -> bool {
     pair_is_adjustable(volume_of(src).as_ref(), volume_of(dest).as_ref())
 }
 
 /// The decision of [`is_adjustable_pair`] itself. It is separated from the lookup so that
-/// rejecting two different volumes can be measured **without a second local volume** (CI has none;
+/// accepting two different volumes can be measured **without a second local volume** (CI has none;
 /// a developer can attach one for #1589's tests, but they are skipped otherwise).
+///
+/// The source must keep access rights too: from a FAT / exFAT volume there is no DACL to carry,
+/// and its absence must not be written over the destination's inheritance.
 pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> bool {
     match (from, to) {
-        (Some(from), Some(to)) => from.guid == to.guid && to.persists_acls,
+        (Some(from), Some(to)) => from.persists_acls && to.persists_acls,
         _ => false,
     }
 }
 
-/// The identity of the volume that a path sits on.
+/// The local volume that a path sits on. It exists only for a volume with a GUID name
+/// (`\\?\Volume{GUID}\`), which is **available only for local volumes** — so having one at all is
+/// the decision "not on the network" (for both UNC and a network drive,
+/// `GetVolumeNameForVolumeMountPointW` fails). Which volume it is does not matter to the pair rule
+/// since #2968; the identity is [`volume_guid_of`].
 pub(crate) struct Volume {
-    /// A name of the form `\\?\Volume{GUID}\`. It is **available only for local volumes**, so
-    /// being able to get it also serves as the decision "not on the network" (for both UNC and a
-    /// network drive, `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing
-    /// identity — several drive letters and mount points can be attached to the same volume, so
-    /// the spelling of the root cannot be compared.
-    pub(crate) guid: Vec<u16>,
-    /// Whether it persists access rights (`FILE_PERSISTENT_ACLS`). A local exFAT / FAT volume does
-    /// not persist them even when it is the same volume, so this is looked at separately from
-    /// identity.
+    /// Whether it persists access rights (`FILE_PERSISTENT_ACLS`). A local exFAT / FAT volume has a
+    /// GUID but does not persist them, so this is looked at separately from being local.
     pub(crate) persists_acls: bool,
 }
 
@@ -480,7 +485,8 @@ fn guid_of_root(root: &[u16]) -> Option<Vec<u16>> {
 /// of not adjusting).
 pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     let root = volume_root_of(path)?;
-    let guid = guid_of_root(&root)?;
+    // Only whether it resolves is used: without a GUID the path is on the network.
+    guid_of_root(&root)?;
 
     let mut flags = 0u32;
     // SAFETY: `root` is the same NUL-terminated path as above. The other outputs are not needed,
@@ -498,7 +504,6 @@ pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     .is_ok();
 
     Some(Volume {
-        guid,
         persists_acls: ok && (flags & FILE_PERSISTENT_ACLS) != 0,
     })
 }
