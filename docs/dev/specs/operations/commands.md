@@ -3512,18 +3512,21 @@ differs in the following points.
     were silently dropped, it would become a product that "I thought I checked everything but looked at
     only a part", so the whole selection is refused.
   - **What can be created is only a place where the output can be created without changing an existing
-    file** — local, SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive and Seafile. For FTP
-    (which has no exclusive creation as standard) and inside an archive, search results and a tag list, a
-    toast reports it before the dialog is shown (the same from a key assigned in `[keybindings]`). File
-    creation on other file systems can empty an existing file and return success, so if a file of the same
-    name appears during the computation, it could break it and delete it in the cleanup. Each file system
-    refuses the creation if there is one of the same name (only Google Drive creates a separate file of the
-    same name and does not touch the existing one. In verification, it does not match when the same names
-    line up. Seafile deletes the entity that the server auto-renamed and then refuses — if it cannot be
-    deleted, `name (1)` remains, and the error tells that name). For WebDAV / S3 / SFTP, it is assumed that
-    the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly, and on a server that
-    ignores the condition an existing file can be overwritten (what was confirmed is wsgidav / Nextcloud /
-    MinIO / OpenSSH). Verification can be done on any file system.
+    file** — the file systems whose `WritableFileSystem::supports_exclusive_create` is `true`: local,
+    SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive, Seafile, MEGA and pCloud. For FTP
+    (which has no exclusive creation as standard), a portable device (WPD), and inside an archive, search
+    results and a tag list, a toast reports it before the dialog is shown (the same from a key assigned in
+    `[keybindings]`). File creation on other file systems can empty an existing file and return success,
+    so if a file of the same name appears during the computation, it could break it and delete it in the
+    cleanup. Each file system refuses the creation if there is one of the same name (only Google Drive
+    creates a separate file of the same name and does not touch the existing one. MEGA refuses a same
+    name found by a prior check, and when one appears through a race after the check it likewise
+    creates a separate node. In verification, it does not match when the same names line up. Seafile
+    and pCloud delete the entity that the server auto-renamed and then refuse — if it cannot be
+    deleted on Seafile, `name (1)` remains, and the error tells that name). For WebDAV / S3 / SFTP, it
+    is assumed that the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly,
+    and on a server that ignores the condition an existing file can be overwritten (what was confirmed
+    is wsgidav / Nextcloud / MinIO / OpenSSH). Verification can be done on any file system.
   - What is chosen in the options dialog: the format (SHA-256 / SHA-1 / MD5 / SFV (CRC32). The default is
     SHA-256), the way of creating (**put into one file** / **create per file**), and the file name when
     putting into one. The chosen settings are not saved, and it starts from the defaults every time.
@@ -4080,19 +4083,23 @@ local side is passed as it is.
          reference, the reference is kept. **For a file system that cannot obtain an ID (the cloud, etc.),
          or when obtaining it failed, no folding is done and it relies only on the path comparison (1).**
          It is looked up only for confirmed groups, so the I/O is small.
-    - **Find duplicates of the selected file** (reference file mode): Takes the file selected in the own
-      pane as the **reference** and looks for files with the same contents **under the current folder of
-      the opposite pane**. The reference and the search destination may be on different file systems
-      (each file is read on its own file system). What is reported is only the **groups that contain the
-      reference and also something other than the reference**, and groups of sizes unrelated to the
-      reference are not read by even 1 byte. A file at the search destination that hits the same path as
-      the reference is excluded from the candidates regardless of the file system (to prevent the
-      reference from being grouped with itself. It leans toward the safe-side miss). An alias whose entity
-      is the same even though the path differs is folded by step 3 above (the entity ID). **A link (a
-      symbolic link, a junction, etc.) is not made the reference** (grouping a link with an entity and
-      deleting the entity would leave the link dangling. The same rule as the scan not following links
-      underneath). It cannot be chosen when no file is selected, when it is not 2 panes, or when either
-      pane is a list that is not an entity folder (search results, etc.).
+    - **Find copies of the selected files** (reference file mode): Takes **every file selected** in the own
+      pane (the marked files, or the file at the cursor if there is no mark; folders and `..` are not
+      references) as a **reference** and looks for files with the same contents **under the current
+      folder of the opposite pane**. The options dialog shows the reference names and their count. The
+      references and the search destination may be on different file systems (each file is read on its
+      own file system). What is reported is only the **groups that contain at least one reference and
+      also at least one file that is not a reference** (`keep_group`): a group made only of references
+      is not reported (it would be a duplicate among the references, not a copy found at the
+      destination), and groups of sizes unrelated to every reference are not read by even 1 byte. All
+      the references in a group are kept, and only the non-reference rows can be selected for deletion.
+      A file at the search destination that hits the same path as any reference is excluded from the
+      candidates regardless of the file system (to prevent a reference from being grouped with itself.
+      It leans toward the safe-side miss). An alias whose entity is the same even though the path
+      differs is folded by step 3 above (the entity ID). **A link (a symbolic link, a junction, etc.) is
+      not made a reference** (grouping a link with an entity and deleting the entity would leave the
+      link dangling. The same rule as the scan not following links underneath). It cannot be chosen when no file other than a link is selected, when it is not 2
+      panes, or when either pane is a list that is not an entity folder (search results, etc.).
   - The **narrowing** has the same notation as search (`*.jpg;*.png size:>1MB after:2024-01-01
     attr:hidden`, etc. How a name is read is the same as [Instant filter](#instant-filter)), and is applied
     **only to the files found by the scan**. Folders are descended into without narrowing, and it is not
@@ -4942,7 +4949,7 @@ local side is passed as it is.
 - **Behavior**: Opens the **restore screen** of the virtual trash (#2714). It reads and lists the
   `manifest.toml` of each unit in the aside folder (`virtual-trash\` next to the exe), and what was set
   aside can be restored even after a restart.
-- **Trigger**: "Directory > Open Virtual Trash" in the menu bar and the command palette
+- **Trigger**: "Directory > Open Virtual Trash..." in the menu bar and the command palette
   (`open-virtual-trash`, aliases `vtrash` / `virtual-trash`). It has no default key binding.
 - **Details**:
   - **Columns**: Deleted / Name / Original location / Status.

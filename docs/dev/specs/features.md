@@ -713,8 +713,8 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   (#1459); the conditions "also in the opposite pane", "same name and same size" and "same contents" of
   folder-comparison marks (#1349); and `mark-restore`, which restores the marks from before the
   previous file operation (#1394).
-- **Extensions of duplicate file search**: supports multiple starts, narrowing, and matching against a
-  reference file (#1466).
+- **Extensions of duplicate file search**: supports multiple starts, narrowing, and matching against
+  the selected reference files (#1466).
 - **Tag aids**: temporary tags that can be used as a throwaway working set that is not saved
   (`new-temporary-tag`, #1769), and attaching a tag by drag and drop onto a tag node in the tree
   "Tags" section (#1770).
