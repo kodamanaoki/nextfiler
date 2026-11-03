@@ -3574,9 +3574,11 @@ differs in the following points.
     (a checksum file lacking some lines would become a product that "I thought I verified everything but
     looked at only a part"). When canceled or failed partway through writing, what was made is deleted. The
     availability of the name is checked before the computation, but just before writing too, the output is
-    first secured by a new creation, and if a file of the same name has appeared in between (the creation is
-    refused. On Google Drive, and on MEGA in a race, it becomes a separate file of the same name), it
-    stops without touching it — what is deleted in the cleanup is also only what this job made.
+    first secured by a new creation. If a file of the same name has appeared in between, the creation is
+    refused and it stops without touching that file — what is deleted in the cleanup is also only what
+    this job made. On Google Drive, and on MEGA in a race, the creation instead succeeds as a separate
+    file of the same name, and the job writes into that new file and completes, leaving the existing
+    one untouched (the two same-named files then line up).
   - The computation and the writing are done by a job and can be canceled in the progress dialog. On
     completion, a toast reports the number of files made, and the list is re-read.
   - It is recorded in the operation history, but it is not a target of Undo (there is no inverse operation
