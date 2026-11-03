@@ -581,18 +581,22 @@ copy / move in Explorer.
 - A file moved to **a different drive** is treated like a copy. Its individually set permissions
   and the "disable inheritance" setting are not carried over, and it ends up with **only the
   permissions of the destination folder**. So if you move a file you do not want others to see to a
-  drive that has a shared folder, it becomes readable with the shared side's permissions. **The
-  settings below do not change this** — they apply only within the same drive.
+  drive that has a shared folder, it becomes readable with the shared side's permissions. **None of
+  the settings below changes this for a move** — a move to another drive always ends with the
+  destination folder's permissions.
 
-Either direction can be a problem within the same drive, so you can override it with settings.
+Either direction can be a problem, so you can override it with settings.
 
 - `copy_acl = "preserve"`: Brings in the access permissions of the copy source. Even if you copy a
-  folder you do not want others to see, its contents do not become readable.
+  folder you do not want others to see, its contents do not become readable. This works when you
+  copy to another drive as well.
 - `move_acl = "reinherit"`: Re-inherits the access permissions of the destination folder (the same
-  state as pressing "enable inheritance" in the properties after moving).
+  state as pressing "enable inheritance" in the properties after moving). Moves to another drive end
+  that way anyway, so this changes nothing there. "Keep" (the default) keeps the permissions only
+  within the same drive.
 
 You can also choose it from *File operations > Permissions* in the Settings dialog. It applies **only
-between local folders on the same drive**, and is ignored in the cloud and in network locations. What
+between local drives**, and is ignored in the cloud and in network locations. What
 is rewritten is the carried item itself; individual permissions are not set on each file inside it
 (the files inside inherit from the carried item). When you overwrite a file with the same name, the
 access permissions that were there are not rewritten.

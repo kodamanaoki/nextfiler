@@ -1107,14 +1107,15 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       on the top level, the effective permissions underneath follow them too).
     - **Only items that were not overwritten**. An overwritten destination is an object that was there
       from the start, so the permissions on it are not rewritten.
-    - **Only when the source and destination are on the same local volume and that volume preserves
-      access rights**. The decision is made by a match of the volume GUID
-      (`GetVolumeNameForVolumeMountPointW`) — drive letters and mount points can be attached in
-      multiples to the same volume, so they cannot be compared by the spelling of the root. Cloud /
-      SFTP / FTP / WebDAV are of course excluded, and **an SMB share backed by NTFS is also excluded**
-      (it has no volume GUID). Between different volumes is also excluded: a copy across volumes is
-      not adjusted, and it ends with the same result as the default on the same volume (only the
-      inheritance of the destination folder; measured in #1589), so `"preserve"` has no effect there.
+    - **Only when the source and destination are both on local volumes that preserve access rights
+      (the same volume or two different ones)**. Both sides must resolve a volume GUID
+      (`GetVolumeNameForVolumeMountPointW`), which is what makes them local — drive letters and mount
+      points can be attached in multiples to the same volume, so they cannot be told apart by the
+      spelling of the root — and both volumes must report `FILE_PERSISTENT_ACLS`. Cloud / SFTP /
+      FTP / WebDAV are of course excluded, and **an SMB share backed by NTFS is also excluded** (it has no
+      volume GUID). FAT / exFAT is excluded on either side. A copy across volumes ends, by default,
+      with only the inheritance of the destination folder (measured in #1589), but `"preserve"` puts
+      the inheritance blocking and the explicit ACEs back there too (#2968).
   - If only the access rights could not be adjusted after the transfer itself finished, **the transfer
     is treated as a success** and the items that could not be adjusted are listed and reported. This is
     so as not to make the user carry again what was carried, and the place to fix it is Windows
@@ -1130,8 +1131,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - The ACL is specified for the case of **local NTFS to local NTFS**, both on the same volume and
     across volumes. A copy across volumes gives the same result as one on the same volume (explicit
     ACEs and the inheritance blocking are lost; the destination's inheritance applies; measured in
-    #1589). For a destination without ACLs (cloud / SFTP / FTP / WebDAV, and an SMB share
-    that does not preserve ACLs), access rights are not transferred in the first place.
+    #1589), and `copy_acl = "preserve"` takes effect in both cases. For a destination without ACLs
+    (cloud / SFTP / FTP / WebDAV, and an SMB share that does not preserve ACLs), access rights are
+    not transferred in the first place.
   - **In local-to-local, a file's modified time is preserved, but the modified time of a created
     folder becomes "the time the contents were written"** (the same with the OS shell transfer; measured).
     The created time becomes the transfer time for both files and folders.
@@ -1274,8 +1276,11 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     destination side.** "A move keeps the permissions" does not hold across a volume boundary. The
     result is the same whether or not verification after move (`verify_after_move`) is on, because
     the verified move is also decomposed into the shell's copy, compare and delete (measured in
-    #1589). `move_acl` does nothing across volumes, but its default already ends with the same result
-    as `"reinherit"` there.
+    #1589). **No setting keeps the permissions across volumes**: the adjustment runs after the
+    transfer, and by then the move source has already been deleted, so there is nothing to read them
+    from (`copy_acl` does not apply to a move). `move_acl = "keep"` keeps them only within one
+    volume, and `"reinherit"` finds nothing to drop across volumes, so it writes and records nothing
+    there — the default already ends with the same result.
   - Choosing the setting `[file_operations] move_acl = "reinherit"`
     ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **releases the
     blocking, drops the explicit ACEs, and aligns to the inheritance of the destination folder** (the
