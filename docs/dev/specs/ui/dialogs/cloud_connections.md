@@ -140,6 +140,11 @@ bookmark by path:
   since become another bookmark,
 - *Delete* removes the bookmark with that path, if it is still there.
 
+A skipped operation does not leak into the ones after it. When an *Add* is skipped because the path
+was registered elsewhere, a later *Edit* or *Delete* of that row in the dialog leaves the other
+registration alone; when an *Edit* is skipped because its new path was registered elsewhere, later
+operations on that row act on the bookmark still at its old path, not on the other registration.
+
 If that changed the list, `open_cloud_manage` then:
 
 1. writes the config file (`LayoutController::save_config`),
