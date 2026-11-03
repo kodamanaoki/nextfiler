@@ -30,7 +30,8 @@ merged, regardless of how far D2–D4 have come. D6 follows D5 (it puts D5's rul
 commands that write commits, PRs and Issues).
 
 Adding languages beyond Japanese and English is not part of this work (#2583: #2599–#2601). Those
-steps start from the English text that D2–D4 produce.
+steps start from the English text that D2–D4 produce; the languages and the translation process
+are decided in the [Localization Policy](localization_policy.md).
 
 ---
 

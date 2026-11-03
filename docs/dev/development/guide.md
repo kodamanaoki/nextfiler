@@ -90,7 +90,7 @@ Use the unified error type `AppError` (`src/domain/error.rs`) and propagate it w
 
 ### 1.7 Internationalization (i18n)
 
-Every string the user can see goes through Fluent i18n. Add a key to `assets/i18n/en/nextfiler.ftl` and `assets/i18n/ja/nextfiler.ftl` **in both, with the same variables**. If you add it to only one, the unit tests in `src/infrastructure/i18n.rs` detect the drift and fail.
+Every string the user can see goes through Fluent i18n. Add a key to `assets/i18n/en/nextfiler.ftl` and `assets/i18n/ja/nextfiler.ftl` **in both, with the same variables**. If you add it to only one, the unit tests in `src/infrastructure/i18n.rs` detect the drift and fail. The same holds for every language added later: a new message goes into every catalog in the same PR ([Localization Policy](localization_policy.md) §3.4).
 
 **The payload of an `AppError` also appears on screen.** The string a variant carries is inserted as is into the catalog's `{$message}` and the like, so if you hard-code message text there, it appears in that language regardless of the locale. Put the detail text under an `error-detail-*` key and pass it **unresolved** with `ErrorDetail::key` (#1652; resolution happens at display time in `ErrorPresenter::localize`; `tests/error_message_i18n_test.rs` and `tests/error_locale_deferral_test.rs` bind this). For details, see [Error handling](../architecture/error_handling.md#do-not-write-message-text-into-a-payload-1652).
 
