@@ -1049,6 +1049,13 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::CloudBookmarksChanged => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    TreeController::refresh_cloud_roots(state);
+                }
+            }
+
             AppMessage::UpdateAvailable(release) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };

@@ -53,7 +53,7 @@ pub enum ConfigLoadFailure {
     Deserialize,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredFolder {
     pub path: String,
     pub label: Option<String>,

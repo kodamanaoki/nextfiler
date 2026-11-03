@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +45,26 @@ fn check_alias(
         return Err(AliasRejection::Duplicate);
     }
     Ok(())
+}
+
+/// One accepted change of a dialog that edits a copy of the bookmarks (#2947).
+///
+/// A row is identified by its path (paths are unique in the list), not by its index: the list can
+/// change elsewhere while the copy is being edited, so an index taken from the copy may point at a
+/// different bookmark by the time the change is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkEdit {
+    /// Appends a bookmark, unless that path is already one.
+    Add { path: String, label: Option<String> },
+    /// Replaces `path` and `label` of the bookmark at `from`, keeping its position, `cascade` and
+    /// `alias`. Skipped when `from` is gone, or when the new path is already another bookmark.
+    Update {
+        from: String,
+        path: String,
+        label: Option<String>,
+    },
+    /// Removes the bookmark at that path, if there is one.
+    Remove { path: String },
 }
 
 pub struct RegisteredFolderManager {
@@ -219,6 +240,77 @@ impl RegisteredFolderManager {
         self.bump();
     }
 
+    /// Applies a dialog's edits to the **current** list, in order, under one lock (#2947).
+    ///
+    /// Unlike [`Self::load_state`] it does not replace the list, so a change made elsewhere while
+    /// the dialog was open (another main window, a SharePoint site registration) survives. An edit
+    /// whose premise no longer holds is skipped by the same rules as the dialog's own duplicate
+    /// check (see [`BookmarkEdit`]). Returns whether the contents changed; the generation advances
+    /// only then.
+    ///
+    /// A later edit names a row by the path the **dialog** gave it, which is not always where that
+    /// row is in the current list: when an Add or Update was skipped, the path the dialog moved on
+    /// with is held by another registration (made elsewhere) or by nothing. `rows` follows each
+    /// path the dialog has used to the current row it stands for (`None`: no row), so a Delete or
+    /// Edit that follows a skipped edit never reaches a registration the dialog did not make.
+    /// A path the dialog has not touched stands for the row with that path.
+    pub fn apply_edits(&self, edits: &[BookmarkEdit]) -> bool {
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        // Compared as a whole afterwards: an Add removed again is no change, while a Remove
+        // followed by an Add of the same path is one (the row loses its `cascade` and `alias`).
+        let before = folders.clone();
+        let mut rows: HashMap<String, Option<String>> = HashMap::new();
+        let resolve = |rows: &HashMap<String, Option<String>>, path: &String| {
+            rows.get(path)
+                .cloned()
+                .unwrap_or_else(|| Some(path.clone()))
+        };
+        for edit in edits {
+            match edit {
+                BookmarkEdit::Add { path, label } => {
+                    if folders.iter().any(|f| &f.path == path) {
+                        // The dialog's row was not created; the existing one is not its.
+                        rows.insert(path.clone(), None);
+                    } else {
+                        let mut folder = RegisteredFolder::new(path.clone());
+                        folder.label = label.clone();
+                        folders.push(folder);
+                        rows.insert(path.clone(), Some(path.clone()));
+                    }
+                }
+                BookmarkEdit::Update { from, path, label } => {
+                    let current = resolve(&rows, from);
+                    rows.insert(from.clone(), None);
+                    let index = current
+                        .and_then(|c| folders.iter().position(|f| f.path == c).map(|i| (c, i)));
+                    let Some((current, index)) = index else {
+                        rows.insert(path.clone(), None);
+                        continue;
+                    };
+                    if *path != current && folders.iter().any(|f| &f.path == path) {
+                        // Skipped: the row stays where it is, under the dialog's new name.
+                        rows.insert(path.clone(), Some(current));
+                        continue;
+                    }
+                    folders[index].path = path.clone();
+                    folders[index].label = label.clone();
+                    rows.insert(path.clone(), Some(path.clone()));
+                }
+                BookmarkEdit::Remove { path } => {
+                    if let Some(current) = resolve(&rows, path) {
+                        folders.retain(|f| f.path != current);
+                    }
+                    rows.insert(path.clone(), None);
+                }
+            }
+        }
+        let changed = *folders != before;
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Advances the cursor by one and returns the path of the corresponding folder. A cycle that
     /// returns to the start at the end. None if there are 0 registrations.
     pub fn next_registered(&self) -> Option<String> {
@@ -312,6 +404,232 @@ mod tests {
         step("remove", &m);
         m.load_state(&[]);
         step("load_state", &m);
+        m.apply_edits(&[BookmarkEdit::Add {
+            path: "C:\\E".into(),
+            label: None,
+        }]);
+        step("apply_edits", &m);
+    }
+
+    fn paths(m: &RegisteredFolderManager) -> Vec<String> {
+        m.get().into_iter().map(|f| f.path).collect()
+    }
+
+    /// A bookmark added elsewhere while the dialog was open survives its close (#2947). Replacing
+    /// the list with the dialog's copy (`load_state`) loses `B`.
+    #[test]
+    fn apply_edits_keeps_concurrent_add() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        // The dialog opens here, then another window adds B.
+        m.add("B".into());
+        assert!(m.apply_edits(&[BookmarkEdit::Add {
+            path: "C".into(),
+            label: Some("c".into()),
+        }]));
+        assert_eq!(paths(&m), ["A", "B", "C"]);
+        assert_eq!(m.get()[2].label.as_deref(), Some("c"));
+    }
+
+    /// A bookmark removed elsewhere while the dialog was open is not brought back (#2947).
+    #[test]
+    fn apply_edits_does_not_resurrect_concurrent_remove() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.remove("A");
+        m.apply_edits(&[BookmarkEdit::Add {
+            path: "C".into(),
+            label: None,
+        }]);
+        assert_eq!(paths(&m), ["B", "C"]);
+    }
+
+    /// Update is keyed by the old path and keeps the row's position, `cascade` and `alias`, even
+    /// when the row moved because of a change made elsewhere.
+    #[test]
+    fn apply_edits_update_keeps_position_cascade_alias() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.set_cascade(1, true);
+        m.set_alias(1, Some("bee".into())).unwrap();
+        // Elsewhere: a row is inserted in front, so B's index in the dialog's copy is stale.
+        m.load_state(&[
+            RegisteredFolder::new("Z".into()),
+            m.get()[0].clone(),
+            m.get()[1].clone(),
+        ]);
+        assert!(m.apply_edits(&[BookmarkEdit::Update {
+            from: "B".into(),
+            path: "B2".into(),
+            label: Some("b2".into()),
+        }]));
+        let folders = m.get();
+        assert_eq!(paths(&m), ["Z", "A", "B2"]);
+        assert_eq!(folders[2].label.as_deref(), Some("b2"));
+        assert!(folders[2].cascade);
+        assert_eq!(folders[2].alias.as_deref(), Some("bee"));
+    }
+
+    /// An Update whose source was removed elsewhere is skipped; it does not touch another row.
+    #[test]
+    fn apply_edits_skips_update_whose_source_vanished() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.remove("B");
+        assert!(!m.apply_edits(&[BookmarkEdit::Update {
+            from: "B".into(),
+            path: "B2".into(),
+            label: None,
+        }]));
+        assert_eq!(paths(&m), ["A"]);
+    }
+
+    /// An Add or Update onto a path that became a bookmark elsewhere is skipped, as the dialog's
+    /// own duplicate check would have done.
+    #[test]
+    fn apply_edits_skips_update_and_add_onto_taken_path() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add_with_label("X".into(), Some("other".into()));
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "X".into(),
+                label: Some("mine".into()),
+            },
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "X".into(),
+                label: Some("mine".into()),
+            },
+        ]));
+        assert_eq!(paths(&m), ["A", "X"]);
+        assert_eq!(m.get()[0].label, None);
+        assert_eq!(m.get()[1].label.as_deref(), Some("other"));
+    }
+
+    /// The dialog adds X and deletes it again while another window registers X: the Add is skipped
+    /// as a duplicate, and the Delete that follows must not remove the other window's X (#2952
+    /// review).
+    #[test]
+    fn apply_edits_remove_after_skipped_add_keeps_other_registration() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add_with_label("X".into(), Some("theirs".into()));
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "X".into(),
+                label: None,
+            },
+            BookmarkEdit::Remove { path: "X".into() },
+        ]));
+        assert_eq!(paths(&m), ["A", "X"]);
+        assert_eq!(m.get()[1].label.as_deref(), Some("theirs"));
+    }
+
+    /// Same, with an Edit after the skipped Add: it must not rename the other window's X.
+    #[test]
+    fn apply_edits_update_after_skipped_add_keeps_other_registration() {
+        let m = RegisteredFolderManager::new();
+        m.add_with_label("X".into(), Some("theirs".into()));
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "X".into(),
+                label: None,
+            },
+            BookmarkEdit::Update {
+                from: "X".into(),
+                path: "Y".into(),
+                label: Some("mine".into()),
+            },
+        ]));
+        assert_eq!(paths(&m), ["X"]);
+        assert_eq!(m.get()[0].label.as_deref(), Some("theirs"));
+    }
+
+    /// An Update skipped because its new path X became another registration leaves the dialog's
+    /// row at its old path. Edits that follow under X act on that row, never on the other X.
+    #[test]
+    fn apply_edits_follows_row_of_skipped_update() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add_with_label("X".into(), Some("theirs".into()));
+        assert!(m.apply_edits(&[
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "X".into(),
+                label: None,
+            },
+            BookmarkEdit::Update {
+                from: "X".into(),
+                path: "Y".into(),
+                label: Some("y".into()),
+            },
+        ]));
+        assert_eq!(paths(&m), ["Y", "X"]);
+        assert_eq!(m.get()[1].label.as_deref(), Some("theirs"));
+
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add_with_label("X".into(), Some("theirs".into()));
+        assert!(m.apply_edits(&[
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "X".into(),
+                label: None,
+            },
+            BookmarkEdit::Remove { path: "X".into() },
+        ]));
+        assert_eq!(paths(&m), ["X"]);
+        assert_eq!(m.get()[0].label.as_deref(), Some("theirs"));
+    }
+
+    /// Edits that cancel out (an Add removed again, an Update to the same values) change nothing:
+    /// `false`, and the generation does not advance.
+    #[test]
+    fn apply_edits_reports_no_change_and_keeps_generation() {
+        let m = RegisteredFolderManager::new();
+        m.add_with_label("A".into(), Some("a".into()));
+        let g = m.generation();
+        assert!(!m.apply_edits(&[
+            BookmarkEdit::Add {
+                path: "C".into(),
+                label: None,
+            },
+            BookmarkEdit::Remove { path: "C".into() },
+            BookmarkEdit::Update {
+                from: "A".into(),
+                path: "A".into(),
+                label: Some("a".into()),
+            },
+        ]));
+        assert_eq!(m.generation(), g);
+        assert!(!m.apply_edits(&[]));
+        assert_eq!(m.generation(), g);
+    }
+
+    /// Delete then Add of the same path in the dialog drops the row's `cascade` and `alias`; that
+    /// is a change, even though path and label end up the same.
+    #[test]
+    fn apply_edits_remove_then_add_reports_lost_attributes() {
+        let m = RegisteredFolderManager::new();
+        m.add_with_label("A".into(), Some("a".into()));
+        m.set_cascade(0, true);
+        m.set_alias(0, Some("ay".into())).unwrap();
+        let g = m.generation();
+        assert!(m.apply_edits(&[
+            BookmarkEdit::Remove { path: "A".into() },
+            BookmarkEdit::Add {
+                path: "A".into(),
+                label: Some("a".into()),
+            },
+        ]));
+        assert!(m.generation() > g);
+        let folder = &m.get()[0];
+        assert!(!folder.cascade);
+        assert_eq!(folder.alias, None);
     }
 
     /// A call that changes nothing does not advance the generation (no needless rebuild).

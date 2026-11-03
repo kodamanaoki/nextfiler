@@ -555,6 +555,13 @@ pub enum AppMessage {
     /// (`FolderBarController::sync`).
     RegisteredFoldersChanged,
 
+    /// The cloud bookmarks were changed through *Manage Cloud Connections* (#2947). Broadcast to
+    /// all windows, and each window resets the cloud roots of its tree
+    /// (`TreeController::refresh_cloud_roots`) so that the next expansion lists the new bookmarks.
+    /// Kept apart from [`Self::RegisteredFoldersChanged`], which every bookmark change sends and
+    /// which must not collapse the cloud roots.
+    CloudBookmarksChanged,
+
     /// A new release was found (#803). The background thread that ran the update check at startup
     /// posts it with `post_app_message`. The UI side shows a toast that opens the release page on
     /// click.
@@ -853,6 +860,8 @@ impl AppMessage {
             // opens.
             | AppMessage::FolderBarActivated { .. }
             | AppMessage::RegisteredFoldersChanged
+            // Only collapses tree nodes (#2947).
+            | AppMessage::CloudBookmarksChanged
             | AppMessage::DialogPathCompletion { .. }
             | AppMessage::CascadeDestListing { .. }
             | AppMessage::UpdateAvailable { .. }
