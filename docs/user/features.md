@@ -348,7 +348,9 @@ None of them has a default key.
   that contains links is refused as a whole.
 - Creating needs a place where a new file can be made without replacing an existing one: local
   folders and most cloud and server places work, but FTP, archives, search results and tag lists
-  do not. Verifying works in any of them.
+  do not. Verify with Checksum File needs a real folder too, because it looks for the listed files
+  next to the checksum file: from search results or a tag list, open the folder that holds the
+  checksum file first. Verify Files works in any of these places.
 - Verify with Checksum File resolves the listed paths relative to the current folder, and lines
   that point outside it or through a link are shown as "Cannot resolve location". The list shows
   problems first (Mismatch, Missing, Unreadable, Cannot resolve location) and then the files that
