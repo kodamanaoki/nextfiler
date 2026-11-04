@@ -9,10 +9,8 @@ use nextfiler::infrastructure::i18n;
 /// A single test, because the loader it switches is one for the whole process.
 #[test]
 fn a_configured_language_reports_the_catalog_it_reached() {
-    i18n::init(Some("ja-JP".to_string())).expect("i18n::init should succeed");
-    assert_eq!(i18n::current_language_code().as_deref(), Some("ja"));
-
     for (configured, reported) in [
+        ("ja-JP", "ja"),
         ("en", "en"),
         ("ja", "ja"),
         ("en-GB", "en"),
