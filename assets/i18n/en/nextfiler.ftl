@@ -1955,7 +1955,7 @@ smb-connections-dialog-status-connected = Connected
 smb-connections-dialog-status-disconnected = Disconnected
 smb-connections-dialog-btn-new = New Connection...
 smb-connections-dialog-btn-reconnect = Reconnect
-smb-connections-dialog-btn-remove = Disconnect & Remove
+smb-connections-dialog-btn-remove = Disconnect && Remove
 smb-connections-dialog-error-reconnect-failed = Reconnect failed: { $message }
 smb-connections-dialog-error-remove-failed = Failed to remove: { $message }
 unc-path-missing-share-title = Invalid Path
@@ -1997,8 +1997,9 @@ dialog-settings-category-cloud = Network
 dialog-settings-category-cloud-general = Services
 settings-cloud-description = Enable or disable each cloud service. Disabled services are hidden from the tree in the left pane.
 settings-language-label = Language
-settings-language-japanese = Japanese
-settings-language-english = English
+# The name of this catalog's language in that language, listed by the Language panel. Keep it on one
+# line: `i18n::self_name` reads the line without parsing the catalog.
+language-self-name = English
 settings-display-dual-pane = Dual Pane
 settings-display-tree-view = Tree View
 settings-display-toolbar = Show the toolbar

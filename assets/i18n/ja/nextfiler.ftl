@@ -1625,9 +1625,9 @@ batch-rename-include-extension = 拡張子も対象にする
 batch-rename-replace-extension = 拡張子も置き換える
 # 検索モード（#936）
 batch-rename-mode-label = モード:
-batch-rename-mode-fixed = 固定文字列(&F)
+batch-rename-mode-fixed = 固定文字列(&P)
 batch-rename-mode-wildcard = ワイルドカード(&W)
-batch-rename-mode-regex = 正規表現(&E)
+batch-rename-mode-regex = 正規表現(&X)
 batch-rename-ignore-case = 大文字小文字を区別しない
 batch-rename-invalid-pattern = 検索パターンが不正です: {$detail}
 batch-rename-col-old = 対象名
@@ -1984,8 +1984,9 @@ dialog-settings-category-cloud = ネットワーク
 dialog-settings-category-cloud-general = サービス
 settings-cloud-description = 各クラウドサービスの有効/無効を切り替えます。無効にしたサービスは左ペインのツリーから非表示になります。
 settings-language-label = 言語
-settings-language-japanese = 日本語
-settings-language-english = English
+# このカタログの言語の、その言語での名前。［言語］パネルに並ぶ。1 行で書く（`i18n::self_name` はカタログを
+# 解析せずに行を読む）。
+language-self-name = 日本語
 settings-display-dual-pane = デュアルペイン表示
 settings-display-tree-view = ツリービュー表示
 settings-display-toolbar = ツールバーを表示する
@@ -2706,8 +2707,8 @@ duplicate-summary-unreadable-dirs = {" "}／ {$count} 個のフォルダーを�
 duplicate-summary-skipped-links = {" "}（リンク {$count} 件は対象外）
 duplicate-selection-none = 削除するファイルを選んでください
 duplicate-selection = {$count} 個を選択中（{$size}）
-duplicate-select-extras = 各組の 1 個目以外を選択(&K)
-duplicate-select-non-reference = 基準以外を選択(&K)
+duplicate-select-extras = 各組の 1 個目以外を選択(&F)
+duplicate-select-non-reference = 基準以外を選択(&R)
 duplicate-clear-selection = 選択を解除(&N)
 duplicate-delete = 削除(&D)
 # 走査前のオプションダイアログ（#1466）。
