@@ -23,7 +23,7 @@ pub enum MigemoStatus {
     Loading,
     /// Usable. The `usize` is the number of registered readings.
     Ready(usize),
-    /// The load failed. The string is the reason (shown in the settings dialog).
+    /// The load failed. Holds the reason, resolved when the settings dialog draws it.
     Failed(crate::domain::error::ErrorDetail),
 }
 

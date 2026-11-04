@@ -153,18 +153,33 @@ fn every_message_key_exists_in_every_catalog() {
 /// A literal of that shape anywhere counts, not only inside `ErrorDetail::key(…)`: a key is also
 /// kept in a `const` and passed by name (`ENCRYPTED_LIBRARY_KEY` in Seafile). A prefix used to
 /// test a resolved message (`"error-detail-"`) ends in a hyphen and is not a key.
+///
+/// A literal passed straight to `ErrorDetail::key` / `key_with` / `with_diagnostic` counts whatever
+/// its name is (`file-verify-identity-unknown` in the job).
 fn detail_keys_in(source: &str) -> Vec<String> {
-    common::lex(source)
+    let lexed = common::lex(source);
+    lexed
         .literals
-        .into_iter()
-        .map(|literal| literal.value)
-        .filter(|value| {
-            value.starts_with("error-detail-")
-                && !value.ends_with('-')
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        .iter()
+        .filter(|literal| {
+            // `start` is just after the opening quote.
+            let before = lexed.masked[..literal.start.saturating_sub(1)].trim_end();
+            let passed_as_a_key = [
+                "ErrorDetail::key(",
+                "ErrorDetail::key_with(",
+                "ErrorDetail::with_diagnostic(",
+            ]
+            .iter()
+            .any(|call| before.ends_with(call));
+            let value = &literal.value;
+            passed_as_a_key
+                || (value.starts_with("error-detail-")
+                    && !value.ends_with('-')
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
         })
+        .map(|literal| literal.value.clone())
         .collect()
 }
 
@@ -209,12 +224,16 @@ fn detail_key_extractor_takes_keys_and_leaves_prefixes() {
         ErrorDetail::key("error-detail-inline");
         assert!(!message.contains("error-detail-"));
         AppError::Unknown("error-detail-with a space".into());
+        ErrorDetail::key(
+            "a-key-with-another-prefix",
+        );
     "#;
     assert_eq!(
         detail_keys_in(source),
         vec![
             "error-detail-from-a-const".to_string(),
-            "error-detail-inline".to_string()
+            "error-detail-inline".to_string(),
+            "a-key-with-another-prefix".to_string()
         ]
     );
 }

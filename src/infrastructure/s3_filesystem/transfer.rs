@@ -302,7 +302,7 @@ async fn upload_loop(
     let mut upload_id: Option<String> = None;
     let mut parts: Vec<(u32, String)> = Vec::new();
 
-    let to_io = |e: AppError| io::Error::other(e);
+    let to_io = |e: AppError| e.to_io_error(io::ErrorKind::Other);
 
     loop {
         let command = match rx.recv() {

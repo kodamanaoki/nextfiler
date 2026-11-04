@@ -321,8 +321,8 @@ pub struct HashTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHashEntry {
     pub target: HashTarget,
-    /// A failure is held as a message for display ([`AppError`] cannot be `Clone`d, and handing it
-    /// to the UI thread needs conversion to a string anyway).
+    /// A failure is held as the detail for display, resolved when the row is built ([`AppError`]
+    /// cannot be `Clone`d).
     pub outcome: Result<HashOutcome, crate::domain::error::ErrorDetail>,
     /// The verification result of the digital signature (Authenticode) (#1240).
     ///

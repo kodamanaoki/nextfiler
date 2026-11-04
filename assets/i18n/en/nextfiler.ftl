@@ -1552,7 +1552,7 @@ error-detail-name-reserved = This name is reserved by Windows: {$name}
 error-detail-folder-path-empty = The folder path is empty
 error-detail-folder-path-control-chars = The folder path contains control characters: {$path}
 error-detail-folder-path-slash = The folder path cannot contain a forward slash (/): {$path}
-error-detail-folder-path-component = Invalid part in the path {$path}: {$reason}
+error-detail-folder-path-component = Invalid part {$part} in the path: {$reason}
 error-detail-migemo-no-entries = The Migemo dictionary has no entries: {$path}
 error-detail-remote-edit-snapshot-unreadable = The copy to write back could not be read again
 

@@ -518,7 +518,7 @@ Internal `serde` structs used to deserialize Graph API responses:
 
 ### 7.1 Error type
 
-`AppError::SharePointError(String)` — covers all SharePoint-related errors.
+`AppError::SharePointError(ErrorDetail)` — covers all SharePoint-related errors.
 
 ### 7.2 Kinds of errors
 

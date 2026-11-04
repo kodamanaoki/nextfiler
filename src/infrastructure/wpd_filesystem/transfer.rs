@@ -434,7 +434,7 @@ impl<S: UploadDevice> Drop for WpdWriter<S> {
 fn to_io(e: AppError) -> io::Error {
     match e {
         AppError::Io(e) => e,
-        other => io::Error::other(other),
+        other => other.to_io_error(io::ErrorKind::Other),
     }
 }
 

@@ -505,7 +505,7 @@ The Reader / Writer each do blocking I/O on a dedicated thread and runtime.
 
 ### 7.1 Error types
 
-`AppError::DropboxError(String)` — covers all Dropbox-related errors.
+`AppError::DropboxError(ErrorDetail)` — covers all Dropbox-related errors.
 
 | Error situation | Returned type |
 | --- | --- |

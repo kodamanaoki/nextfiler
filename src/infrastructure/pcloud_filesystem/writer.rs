@@ -96,7 +96,7 @@ impl Write for PCloudWriter {
         let cancel = self.cancel.clone();
         block_on_async(upload(target, spool, len, progress, cancel))
             .map_err(io::Error::other)?
-            .map_err(io::Error::other)
+            .map_err(|e| e.to_io_error(io::ErrorKind::Other))
     }
 }
 

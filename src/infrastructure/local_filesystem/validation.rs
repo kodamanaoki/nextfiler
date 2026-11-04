@@ -121,7 +121,7 @@ pub fn validate_dir_path(path_str: &str) -> Result<(), AppError> {
                 let name_str = name.to_string_lossy();
                 validate_new_file_name(&name_str).map_err(|e| {
                     if let AppError::InvalidFileName(msg) = e {
-                        let args = vec![("path", name_str.to_string().into()), ("reason", msg)];
+                        let args = vec![("part", name_str.to_string().into()), ("reason", msg)];
                         AppError::InvalidFileName(ErrorDetail::Localized {
                             key: "error-detail-folder-path-component",
                             args,

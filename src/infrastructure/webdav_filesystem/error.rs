@@ -111,7 +111,7 @@ pub fn status_to_io_error(
         StatusCode::NOT_FOUND | StatusCode::GONE => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };
-    std::io::Error::new(kind, map_status(status, location, context))
+    map_status(status, location, context).to_io_error(kind)
 }
 
 /// Maps a reqwest error to [`AppError`].
@@ -281,12 +281,13 @@ mod tests {
     #[test]
     fn test_status_to_io_error_uses_display_not_debug() {
         // With `{:?}` (Debug) the type name leaks, as in `AuthenticationError("...")`.
-        // Use Display (thiserror's #[error(...)]).
+        // It carries the wording of the original error, in the `key [name=value]` form for logs.
         let err = status_to_io_error(StatusCode::UNAUTHORIZED, None, "GET /a");
         let text = err.to_string();
+        let original_key = AppError::AuthenticationError("".into()).message_key();
         assert!(
-            text.starts_with("Authentication error:"),
-            "must be in the Display notation: {text}"
+            text.starts_with(original_key),
+            "must carry the wording of the original error: {text}"
         );
         assert!(
             !text.contains("AuthenticationError("),

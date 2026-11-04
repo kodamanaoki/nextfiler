@@ -1363,10 +1363,10 @@ fn spill_to_temp(
         ))
     })?;
     let written = std::io::copy(&mut reader.take(max_bytes), &mut out).map_err(|e| {
-        AppError::ArchiveError(ErrorDetail::key_with(
-            "error-detail-nested-archive-extract-failed",
-            vec![("message", e.to_string())],
-        ))
+        AppError::ArchiveError(ErrorDetail::Localized {
+            key: "error-detail-nested-archive-extract-failed",
+            args: vec![("message", AppError::from_io(e).as_detail())],
+        })
     })?;
     Ok((dir, file_path, written))
 }

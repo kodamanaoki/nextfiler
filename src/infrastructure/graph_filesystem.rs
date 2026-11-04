@@ -2325,7 +2325,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             let access_token = self
                 .auth_service
                 .get_access_token()
-                .map_err(|e| AppError::Io(std::io::Error::other(e)))?;
+                .map_err(|e| AppError::Io(e.to_io_error(std::io::ErrorKind::Other)))?;
 
             let (bytes_tx, bytes_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
             let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();

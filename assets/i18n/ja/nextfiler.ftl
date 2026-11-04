@@ -1544,7 +1544,7 @@ error-detail-name-reserved = この名前は Windows で予約されています
 error-detail-folder-path-empty = フォルダーのパスが空です
 error-detail-folder-path-control-chars = 制御文字がフォルダーのパスに含まれています: {$path}
 error-detail-folder-path-slash = フォルダーのパスにスラッシュ (/) は使用できません: {$path}
-error-detail-folder-path-component = パスの {$path} の部分が無効です: {$reason}
+error-detail-folder-path-component = パスの {$part} の部分が無効です: {$reason}
 error-detail-migemo-no-entries = Migemo 辞書に項目がありません: {$path}
 error-detail-remote-edit-snapshot-unreadable = 書き戻すコピーを読み直せませんでした
 

@@ -1188,6 +1188,17 @@ impl AppError {
         }
     }
 
+    /// An `io::Error` that shows the wording of this error and stays `AppError::Io` on the way back
+    /// (#2972).
+    ///
+    /// For a transport (`Write`, an upload stream) that reports a protocol failure as an I/O one.
+    /// `io::Error::other(self)` would keep the wording too, but `from_io` restores the variant, so
+    /// `severity()` and `is_connection_lost()` would then treat the same failure differently
+    /// depending on whether it surfaced in `write` or in `flush`.
+    pub fn to_io_error(&self, kind: io::ErrorKind) -> io::Error {
+        self.as_detail().into_io(kind)
+    }
+
     /// Returns the **real failure reason** with the wrapper stripped (#1802). If it is not
     /// wrapped, it is itself.
     ///
@@ -1772,6 +1783,21 @@ mod tests {
         let plain = duplicate_io_error(&io::Error::new(io::ErrorKind::NotFound, "os text"));
         assert_eq!(plain.kind(), io::ErrorKind::NotFound);
         assert_eq!(plain.to_string(), "os text");
+    }
+
+    /// A protocol failure reported through `flush` stays `Io` on the way back, as it does through
+    /// `write`, while keeping the wording of the original error (#2972). Restored to its variant,
+    /// the same server response would change `severity()` by the call that surfaced it.
+    #[test]
+    fn to_io_error_keeps_the_wording_and_stays_io_through_from_io() {
+        let original = AppError::AlreadyExists("a.txt".to_string());
+        let expected = original.as_detail();
+        let back = AppError::from_io(original.to_io_error(io::ErrorKind::AlreadyExists));
+        assert!(
+            matches!(&back, AppError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{back:?}"
+        );
+        assert_eq!(back.message_args(), vec![("message", expected)]);
     }
 
     /// The token stays out of translation but keeps its place in the arguments (#2972).

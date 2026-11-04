@@ -1292,7 +1292,7 @@ pub struct CreateDirsOutcome {
     pub created: usize,
     /// The number of items that already existed down to the leaf.
     pub skipped: usize,
-    /// The items that failed. `(display of the item (segments joined with `\`), error message)`.
+    /// The items that failed. `(display of the item (segments joined with `\`), reason)`.
     pub failed: Vec<(String, crate::domain::error::ErrorDetail)>,
     /// When there is only one item and it could be resolved down to the end, **the real path of
     /// each level** (in order of closeness to the parent; whether created or already existing).
@@ -1690,7 +1690,7 @@ pub(crate) fn record_template_result(
 pub struct CreateFilesOutcome {
     /// The number of files newly created.
     pub created: usize,
-    /// The items that failed. `(name, error message)`.
+    /// The items that failed. `(name, reason)`.
     pub failed: Vec<(String, crate::domain::error::ErrorDetail)>,
 }
 
