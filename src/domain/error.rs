@@ -1777,10 +1777,11 @@ mod tests {
     /// The token stays out of translation but keeps its place in the arguments (#2972).
     #[test]
     fn with_diagnostic_carries_the_token_in_the_detail_argument() {
+        let key = "error-detail-not-signed-in";
         assert_eq!(
-            ErrorDetail::with_diagnostic("error-detail-not-signed-in", "udf aed: CRC"),
+            ErrorDetail::with_diagnostic(key, "udf aed: CRC"),
             ErrorDetail::Localized {
-                key: "error-detail-not-signed-in",
+                key,
                 args: vec![("detail", ErrorDetail::Raw("udf aed: CRC".to_string()))],
             }
         );

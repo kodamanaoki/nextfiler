@@ -476,7 +476,7 @@ fn scanner_handles_nested_error_construction() {
 ///
 /// The migration runs over several PRs, so this is an exact count rather than zero: a new literal
 /// fails right away, and a moved one has to lower this. When it reaches 0 the constant goes away.
-const REMAINING_ENGLISH_PROSE: usize = 265;
+const REMAINING_ENGLISH_PROSE: usize = 264;
 
 /// Whether a source file only exists for tests.
 fn is_test_path(rel: &str) -> bool {
@@ -584,8 +584,8 @@ fn is_english_prose(variant: &str, literal: &str) -> bool {
     if is_key_shaped(literal) || is_address(literal) {
         return false;
     }
-    // The argument names of `key_with` (`vec![("message", …)]`).
-    if variant == "ErrorDetail::key_with"
+    // The argument names of `key_with` and `Localized` (`vec![("message", …)]`).
+    if matches!(variant, "ErrorDetail::key_with" | "ErrorDetail::Localized")
         && literal.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
     {
         return false;
