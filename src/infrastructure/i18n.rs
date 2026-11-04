@@ -576,7 +576,10 @@ pub(crate) mod menu_access_key {
         let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
         let mut keys = key.chars();
         let access_key = keys.next()?;
-        if keys.next().is_some() || !access_key.is_ascii_alphanumeric() || head.contains('&') {
+        if keys.next().is_some()
+            || !access_key.is_ascii_alphanumeric()
+            || head.replace("&&", "").contains('&')
+        {
             return None;
         }
         Some(access_key)
@@ -1193,6 +1196,10 @@ selected = { $n ->
     /// (#2600, policy §3.2). English itself may write it inline (`&Overwrite`).
     ///
     /// `menu-*` is left to the tests above, which also read what a menu needs beyond this.
+    ///
+    /// Every other message is read, not only those that reach a control, because the catalog does
+    /// not say which do. So a bare `&` fails even in text that no control prefixes, such as the
+    /// browser page: there, reword it instead of writing `&&`, which would show both characters.
     #[test]
     fn labels_keep_their_access_key_across_locales() {
         use super::menu_access_key::{has_bare_ampersand, inline, of};
@@ -1221,7 +1228,10 @@ selected = { $n ->
                 };
                 let same_key = of(translated).map(|c| c.to_ascii_uppercase())
                     == expected.map(|c| c.to_ascii_uppercase());
-                if !same_key || has_bare_ampersand(translated) {
+                // `of` reads only the trailing form, so an inline key in a label with no English
+                // key would otherwise look like no key at all.
+                let inline_key = of(translated).is_none() && inline(translated).is_some();
+                if !same_key || inline_key || has_bare_ampersand(translated) {
                     violations.push(format!(
                         "  {key}: {REFERENCE_LOCALE} = {label} / {locale} = {translated}"
                     ));
@@ -1246,6 +1256,9 @@ selected = { $n ->
         assert_eq!(of("変換先(&T):"), Some('T'));
         assert_eq!(of("差し込み(&M)..."), Some('M'));
         assert_eq!(of("&Overwrite"), None);
+        assert_eq!(of("A && B(&R)"), Some('R'));
+        assert_eq!(of("A & B(&R)"), None);
+        assert_eq!(inline("削除&D"), Some('D'));
         assert_eq!(inline("&Overwrite"), Some('O'));
         assert_eq!(inline("Rege&x"), Some('x'));
         assert_eq!(inline("Disconnect && Remove"), None);
@@ -1575,7 +1588,8 @@ selected = { $n ->
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A
-    /// directory named `zh-cn` would be listed and then fail to load.
+    /// directory named `zh-cn` would be listed, and selecting it finds no file, which panics inside
+    /// `load_languages` (i18n_embed 0.16 expects a bundle per language other than the fallback too).
     #[test]
     fn catalog_directories_are_canonical_tags() {
         for locale in locales() {

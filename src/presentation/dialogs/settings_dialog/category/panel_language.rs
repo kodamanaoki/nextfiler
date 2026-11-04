@@ -161,6 +161,62 @@ impl SettingsPanel for LanguagePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    const CB_GETLBTEXT: u32 = 0x0148;
+
+    fn row_text(combo: HWND, row: usize) -> String {
+        let mut buffer = [0u16; 64];
+        let length = unsafe {
+            SendMessageW(
+                combo,
+                CB_GETLBTEXT,
+                Some(WPARAM(row)),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+            .0
+        };
+        String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
+    }
+
+    /// The real panel, because the row-to-tag correspondence exists only in the control: it fails
+    /// if `write_to_config` stops writing, and if the rows are reordered against `tags`, which would
+    /// save another language than the one chosen. (`CBS_SORT` keeps `English` / `日本語` in tag
+    /// order, so that form shows only once a catalog's name sorts apart from its tag.)
+    ///
+    /// `panel_owned_keys_match_what_panels_write` cannot see this, since an untouched panel writes
+    /// nothing.
+    #[test]
+    fn the_panel_saves_the_tag_of_the_row_it_shows() {
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("the Language panel should be created");
+        let combo = host.control(ID_LANG_COMBO);
+        let languages = crate::infrastructure::i18n::available_languages();
+        assert!(languages.len() >= 2, "{languages:?}");
+
+        let initial =
+            unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+        let mut untouched = Config {
+            language: Some("ja-JP".to_string()),
+            ..Config::default()
+        };
+        panel.write_to_config(&mut untouched);
+        assert_eq!(untouched.language.as_deref(), Some("ja-JP"));
+
+        for (row, language) in languages.iter().enumerate() {
+            assert_eq!(row_text(combo, row), language.name, "row {row}");
+            if isize::try_from(row).ok() == Some(initial) {
+                continue;
+            }
+            unsafe {
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(row)), Some(LPARAM(0)));
+            }
+            let mut config = Config::default();
+            panel.write_to_config(&mut config);
+            assert_eq!(config.language.as_deref(), Some(language.tag.as_str()));
+        }
+    }
 
     fn tags() -> Vec<String> {
         ["de", "en", "ja", "zh-CN"].map(String::from).to_vec()

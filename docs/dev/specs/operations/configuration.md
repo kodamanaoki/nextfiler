@@ -24,7 +24,7 @@ application. It is serialized to and deserialized from TOML directly.
 | --- | --- | --- |
 | `version` | `u32` | The version number of the settings schema. When absent it is treated as `0` (before the version was introduced). See [2.3](#23-schema-versioning) |
 | `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-read--write-flow)) |
-| `language` | `Option<String>` | The UI language tag (`"ja"`, `"en"`, `"zh-CN"`, …). `None` means it follows the Windows display languages. A value without a catalog shows English and is left as it is (it is not rewritten on save) |
+| `language` | `Option<String>` | The UI language tag (`"ja"`, `"en"`, `"zh-CN"`, …). `None` means it follows the Windows display languages. A value without a catalog shows English, and one that is not a language tag at all follows the Windows display languages; either is left as it is (it is not rewritten on save) |
 | `theme` | `Option<ThemeConfig>` | The theme (color mode) and font settings, the rendering effects (#1421), and the alternating row color (#1430) |
 | `history` | `Option<HistoryConfig>` | The navigation history and the address bar input history |
 | `sharepoint` | `Option<SharePointConfig>` | The OAuth client information for SharePoint |

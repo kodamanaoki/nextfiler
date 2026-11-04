@@ -2349,7 +2349,8 @@ impl FileOperationController {
         }
     }
 
-    /// Creates an empty file (`New File`) in the current folder (`N` / `IDM_FILE_NEW`).
+    /// Creates an empty file (named by `new-file-default-name`) in the current folder (`N` /
+    /// `IDM_FILE_NEW`).
     ///
     /// **The resolution of a unique name is not done here** (#1079). The judgment is calls to
     /// `exists` / `resolve_existing`, which on cloud FSs become synchronous HTTP via

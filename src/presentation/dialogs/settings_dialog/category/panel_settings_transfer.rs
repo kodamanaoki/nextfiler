@@ -10,7 +10,7 @@
 //! Each panel holds in its controls the values from when the dialog was opened, and OK runs in the
 //! order "reload the settings → run `write_to_config` of every panel → save". If OK is pressed as
 //! it is after an import, **the values from before the import are written back over it** (the
-//! theme, the font, the language and the cloud — what the panels hold is the old side). When an
+//! theme, the font and the cloud — what the panels hold is the old side). When an
 //! import succeeds, the dialog is closed on the spot so that no state is left in which OK can be
 //! pressed.
 //!

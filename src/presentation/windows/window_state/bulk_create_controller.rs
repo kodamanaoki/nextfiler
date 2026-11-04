@@ -105,7 +105,7 @@ impl BulkCreateController {
     fn kinds() -> Vec<BulkCreateKind> {
         let mut kinds = vec![BulkCreateKind {
             label: crate::fl!("bulk-create-kind-empty"),
-            stem: crate::fl!("bulk-create-empty-stem"),
+            stem: crate::fl!("new-file-default-name"),
             template: None,
         }];
         kinds.extend(

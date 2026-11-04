@@ -787,8 +787,8 @@ pub struct PendingCreateFile {
     pub fs: Arc<dyn FileSystem>,
     /// The destination directory (FS boundary form). Used to recreate on Redo.
     pub parent: PathBuf,
-    /// The base name passed at submission (`New File`). Used as a fallback when the display name
-    /// cannot be derived from the real path (id-based clouds).
+    /// The base name passed at submission (`new-file-default-name`). Used as a fallback when the
+    /// display name cannot be derived from the real path (id-based clouds).
     pub base_name: String,
 }
 
