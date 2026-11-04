@@ -1479,6 +1479,7 @@ error-network-unreachable = Cannot reach server { $server } (no response). Check
 # sentence written straight into the code shows up in every locale. Going through these keys
 # leaves only untranslatable text from the OS or a remote API in the payload.
 # Enforced by `tests/error_message_i18n_test.rs`.
+error-detail-migemo-loader-start-failed = Could not start loading the dictionary
 error-detail-not-signed-in = Not signed in
 error-detail-token-refresh-failed = Failed to refresh the token. Please sign in again.
 error-detail-no-refresh-token = No refresh token is available
@@ -1511,6 +1512,49 @@ error-detail-smb-network-unreachable = The network is unreachable: {$path}
 error-detail-smb-not-authenticated = The share was not found or the connection is not authenticated: {$path}
 error-detail-smb-gen-failure = Could not connect. Connections to a server that just failed may be refused for a while (specify credentials, or wait about a minute and try again): {$path}
 error-detail-smb-other = SMB error (Win32={$code}): {$path}
+error-detail-unexpected-state = An unexpected internal state occurred ({$detail})
+error-detail-location-mismatch = This location cannot be handled here ({$detail})
+error-detail-fs-no-write = This location does not support writing
+error-detail-fs-no-read = This location does not support reading
+error-detail-fs-no-compress = This location does not support compression
+error-detail-fs-no-extract = This location does not support extraction
+error-detail-fs-no-links = This location does not support creating links
+error-detail-fs-no-link-over-folder = This location cannot replace a folder with a link
+error-detail-fs-no-permanent-delete = This location does not support permanent deletion
+error-detail-fs-no-trash-restore = This location does not support restoring from the trash
+error-detail-tags-unavailable = Tags are not available: {$path}
+error-detail-service-not-signed-in = {$service} is not configured or not signed in
+error-detail-archive-provider-missing = No provider can open this archive: {$path}
+error-detail-archive-entry-not-found = Not found in the archive: {$path}
+error-detail-archive-invalid-cab = Not a valid CAB file
+error-detail-archive-name-collision = Cannot read {$name}: names in the archive collide after conversion
+error-detail-archive-unsupported-extension = Unsupported extension: {$ext}
+error-detail-archive-unknown-extension = The extension of this archive is not recognized
+error-detail-archive-damaged = The archive is damaged or cannot be read ({$detail})
+error-detail-archive-source-changed = {$path} changed while it was being archived
+error-detail-source-replaced-during-retry = The file was replaced by another one during the retry
+error-detail-write-incomplete = The data could not be written completely ({$detail})
+error-detail-refuse-overwrite = The existing file was left alone because it could not be read or preserved: {$path}
+error-detail-path-no-parent = The path has no parent folder
+error-detail-path-no-name = The path has no file name
+error-detail-reparse-not-removed = This link is not removed here because its target may not be empty
+error-detail-junction-network = A junction cannot point at a network path
+error-detail-compress-encrypt-exclusive = Compression and encryption cannot be set at the same time
+error-detail-recycle-bin-failed = The Recycle Bin operation failed: {$message}
+error-detail-shell-failed = The Windows shell operation failed ({$detail})
+error-detail-replace-failed = The file could not be replaced ({$detail})
+error-detail-watch-failed = The folder could not be watched: {$path} ({$message})
+error-detail-name-empty = The name is empty
+error-detail-name-forbidden-chars = The name contains characters that cannot be used: {$name}
+error-detail-name-control-chars = The name contains control characters: {$name}
+error-detail-name-trailing = The name cannot end with a space or a period: {$name}
+error-detail-name-reserved = This name is reserved by Windows: {$name}
+error-detail-folder-path-empty = The folder path is empty
+error-detail-folder-path-control-chars = The folder path contains control characters: {$path}
+error-detail-folder-path-slash = The folder path cannot contain a forward slash (/): {$path}
+error-detail-folder-path-component = Invalid part {$part} in the path: {$reason}
+error-detail-migemo-no-entries = The Migemo dictionary has no entries: {$path}
+error-detail-remote-edit-snapshot-unreadable = The copy to write back could not be read again
 
 # Dialogs
 confirmation-title = Confirmation

@@ -1471,6 +1471,7 @@ error-network-unreachable = サーバー { $server } に接続できません（
 # 直書きすると en ロケールでも日本語が出る。ここを通せば payload に残るのは OS／外部由来の
 # 翻訳できない文字列（`e.to_string()`、API のエラー JSON）だけになる。
 # 縛りは `tests/error_message_i18n_test.rs`。
+error-detail-migemo-loader-start-failed = 辞書の読み込みを開始できませんでした
 error-detail-not-signed-in = 未認証です
 error-detail-token-refresh-failed = トークンのリフレッシュに失敗しました。再ログインしてください。
 error-detail-no-refresh-token = リフレッシュトークンがありません
@@ -1503,6 +1504,49 @@ error-detail-smb-network-unreachable = ネットワークに到達できませ�
 error-detail-smb-not-authenticated = 共有名が見つからないか、認証されていません: {$path}
 error-detail-smb-gen-failure = 接続できませんでした。直前に接続に失敗した接続先へは、しばらく接続できないことがあります（資格情報を指定するか、1 分ほど待ってから再試行してください）: {$path}
 error-detail-smb-other = SMBエラー (Win32={$code}): {$path}
+error-detail-unexpected-state = 想定外の内部状態になりました（{$detail}）
+error-detail-location-mismatch = この場所はここでは扱えません（{$detail}）
+error-detail-fs-no-write = この場所は書き込みに対応していません
+error-detail-fs-no-read = この場所は読み取りに対応していません
+error-detail-fs-no-compress = この場所は圧縮に対応していません
+error-detail-fs-no-extract = この場所は展開に対応していません
+error-detail-fs-no-links = この場所はリンクの作成に対応していません
+error-detail-fs-no-link-over-folder = この場所ではフォルダーをリンクに置き換えられません
+error-detail-fs-no-permanent-delete = この場所は完全削除に対応していません
+error-detail-fs-no-trash-restore = この場所はごみ箱からの復元に対応していません
+error-detail-tags-unavailable = タグを使用できません: {$path}
+error-detail-service-not-signed-in = {$service} は未設定または未サインインです
+error-detail-archive-provider-missing = このアーカイブを開けるプロバイダーがありません: {$path}
+error-detail-archive-entry-not-found = アーカイブ内に見つかりません: {$path}
+error-detail-archive-invalid-cab = 有効な CAB ファイルではありません
+error-detail-archive-name-collision = {$name} を読み取れません: アーカイブ内の名前が変換後に重複しています
+error-detail-archive-unsupported-extension = 対応していない拡張子です: {$ext}
+error-detail-archive-unknown-extension = このアーカイブの拡張子を判別できません
+error-detail-archive-damaged = アーカイブが壊れているか、読み取れません（{$detail}）
+error-detail-archive-source-changed = 圧縮中に {$path} が変更されました
+error-detail-source-replaced-during-retry = 再試行中にファイルが別のものに置き換えられました
+error-detail-write-incomplete = データを最後まで書き込めませんでした（{$detail}）
+error-detail-refuse-overwrite = 既存のファイルを読み取れないか保全できないため、上書きしませんでした: {$path}
+error-detail-path-no-parent = パスに親フォルダーがありません
+error-detail-path-no-name = パスにファイル名がありません
+error-detail-reparse-not-removed = リンク先が空でない可能性があるため、ここではこのリンクを削除しません
+error-detail-junction-network = ジャンクションのリンク先にネットワークパスは指定できません
+error-detail-compress-encrypt-exclusive = 圧縮と暗号化は同時に設定できません
+error-detail-recycle-bin-failed = ごみ箱の操作に失敗しました: {$message}
+error-detail-shell-failed = Windows シェルの操作に失敗しました（{$detail}）
+error-detail-replace-failed = ファイルを置き換えられませんでした（{$detail}）
+error-detail-watch-failed = フォルダーを監視できません: {$path}（{$message}）
+error-detail-name-empty = 名前が空です
+error-detail-name-forbidden-chars = 使用できない文字が名前に含まれています: {$name}
+error-detail-name-control-chars = 制御文字が名前に含まれています: {$name}
+error-detail-name-trailing = 名前の末尾を空白やピリオドにはできません: {$name}
+error-detail-name-reserved = この名前は Windows で予約されています: {$name}
+error-detail-folder-path-empty = フォルダーのパスが空です
+error-detail-folder-path-control-chars = 制御文字がフォルダーのパスに含まれています: {$path}
+error-detail-folder-path-slash = フォルダーのパスにスラッシュ (/) は使用できません: {$path}
+error-detail-folder-path-component = パスの {$part} の部分が無効です: {$reason}
+error-detail-migemo-no-entries = Migemo 辞書に項目がありません: {$path}
+error-detail-remote-edit-snapshot-unreadable = 書き戻すコピーを読み直せませんでした
 
 # Dialogs
 confirmation-title = 確認

@@ -84,7 +84,7 @@ impl CreateChecksumJob {
         // An output name must be **a single segment directly under the output folder** (`..\x` or
         // an absolute path points outside the output folder).
         if let Some(bad) = names.iter().find(|n| !is_plain_child_name(n)) {
-            return Err(AppError::InvalidFileName(bad.clone()));
+            return Err(AppError::InvalidFileName(bad.clone().into()));
         }
         Ok(names)
     }
@@ -132,7 +132,7 @@ impl CreateChecksumJob {
             self.format,
             self.items.iter().map(|i| i.name.as_str()),
         ) {
-            Some((name, _)) => Err(AppError::InvalidFileName(name.to_string())),
+            Some((name, _)) => Err(AppError::InvalidFileName(name.to_string().into())),
             None => Ok(()),
         }
     }
@@ -323,7 +323,7 @@ enum Resolution {
     Ambiguous,
     /// A middle or the last segment is a link. Following it can lead outside the base folder.
     Link,
-    Unreadable(String),
+    Unreadable(crate::domain::error::ErrorDetail),
 }
 
 /// The intermediate state of a row. A row waiting for its hash is filled in after the resolution
@@ -364,7 +364,8 @@ fn pick_candidate<'a>(candidates: &'a [DirEntry], segment: &str) -> Option<&'a D
 }
 
 /// The listing per directory path (taken only once). A failure is held as wording.
-type ListingCache = HashMap<PathBuf, Result<HashMap<String, Vec<DirEntry>>, String>>;
+type ListingCache =
+    HashMap<PathBuf, Result<HashMap<String, Vec<DirEntry>>, crate::domain::error::ErrorDetail>>;
 
 /// Reads the content of a checksum file up to `limit` bytes. `Ok(Err(..))` is a problem with that
 /// file; the outer `Err` is cancellation (an abort of the whole job).
@@ -376,12 +377,14 @@ fn read_checksum_source(
     let mut reader = match fs.open_read(path) {
         Ok(r) => r,
         Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-        Err(e) => return Ok(Err(ChecksumSourceProblem::ReadFailed(e.to_string()))),
+        Err(e) => return Ok(Err(ChecksumSourceProblem::ReadFailed(e.as_detail()))),
     };
     let mut bytes = Vec::new();
     // Read up to the limit + 1 byte, to tell whether it was exceeded.
     if let Err(e) = reader.by_ref().take(limit + 1).read_to_end(&mut bytes) {
-        return Ok(Err(ChecksumSourceProblem::ReadFailed(e.to_string())));
+        return Ok(Err(ChecksumSourceProblem::ReadFailed(
+            AppError::from_io(e).as_detail(),
+        )));
     }
     if bytes.len() as u64 > limit {
         return Ok(Err(ChecksumSourceProblem::TooLarge));
@@ -395,10 +398,10 @@ impl VerifyChecksumJob {
         &self,
         cache: &'a mut ListingCache,
         dir: &Path,
-    ) -> &'a Result<HashMap<String, Vec<DirEntry>>, String> {
+    ) -> &'a Result<HashMap<String, Vec<DirEntry>>, crate::domain::error::ErrorDetail> {
         cache
             .entry(dir.to_path_buf())
-            .or_insert_with(|| index_directory(self.fs.as_ref(), dir).map_err(|e| e.to_string()))
+            .or_insert_with(|| index_directory(self.fs.as_ref(), dir).map_err(|e| e.as_detail()))
     }
 
     /// Resolves the segments of a relative path by descending from the base folder one at a time,
@@ -508,7 +511,7 @@ impl VerifyChecksumJob {
                     Resolution::Ambiguous => Slot::Done(ChecksumVerdict::Ambiguous),
                     Resolution::Link => Slot::Done(ChecksumVerdict::Unresolvable),
                     Resolution::Unreadable(message) => {
-                        Slot::Done(ChecksumVerdict::Unreadable(message))
+                        Slot::Done(ChecksumVerdict::Unreadable(Some(message)))
                     }
                 },
             };
@@ -576,7 +579,8 @@ impl FileJob for VerifyChecksumJob {
             })
         };
 
-        let mut hashed: HashMap<PathBuf, Result<HashOutcome, String>> = HashMap::new();
+        let mut hashed: HashMap<PathBuf, Result<HashOutcome, crate::domain::error::ErrorDetail>> =
+            HashMap::new();
         let mut done_bytes = 0u64;
         for (index, path) in order.iter().enumerate() {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
@@ -600,7 +604,7 @@ impl FileJob for VerifyChecksumJob {
                         "Cannot read for checksum verification: {}: {e}",
                         path.display()
                     );
-                    hashed.insert(path.clone(), Err(e.to_string()));
+                    hashed.insert(path.clone(), Err(e.as_detail()));
                 }
                 Ok(outcome) => {
                     done_bytes += sizes[path].0;
@@ -617,11 +621,11 @@ impl FileJob for VerifyChecksumJob {
                 let verdict = match row.slot {
                     Slot::Done(verdict) => verdict,
                     Slot::Hash { path, expected } => match &hashed[&path] {
-                        Err(message) => ChecksumVerdict::Unreadable(message.clone()),
+                        Err(message) => ChecksumVerdict::Unreadable(Some(message.clone())),
                         Ok(outcome) => match outcome.get(row.algorithm) {
                             Some(actual) if actual == expected => ChecksumVerdict::Match,
                             Some(_) => ChecksumVerdict::Mismatch,
-                            None => ChecksumVerdict::Unreadable(String::new()),
+                            None => ChecksumVerdict::Unreadable(None),
                         },
                     },
                 };

@@ -12,7 +12,7 @@
 //! "the replacement failed" shown to the user is the caller's domain, so how to build the error is
 //! passed to [`replace_file_with`].
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::write_denied::admin_required_or;
 use crate::infrastructure::win32_path;
 use std::io;
@@ -157,7 +157,10 @@ pub(crate) fn replace_file_with(
                 },
                 // ERROR_SHARING_VIOLATION / ERROR_UNABLE_TO_REMOVE_REPLACED
                 32 | 1175 => Err(failed()),
-                0 => Err(AppError::Io(io::Error::other("ReplaceFileW failed"))),
+                0 => Err(AppError::Io(
+                    ErrorDetail::with_diagnostic("error-detail-replace-failed", "ReplaceFileW")
+                        .into_io(io::ErrorKind::Other),
+                )),
                 code => Err(AppError::Io(io::Error::from_raw_os_error(code as i32))),
             }
         }

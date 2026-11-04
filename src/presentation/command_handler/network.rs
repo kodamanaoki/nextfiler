@@ -659,7 +659,7 @@ impl NetworkHandler {
             // to ErrorPresenter::post_notify (#696).
             if !auth.credentials_ready() {
                 let err = crate::domain::error::AppError::CredentialsNotConfigured(
-                    "Google Drive".to_string(),
+                    ServiceType::GoogleDrive.brand_name().to_string(),
                 );
                 crate::presentation::error_notification::ErrorPresenter::post_notify(
                     window,
@@ -818,8 +818,9 @@ impl NetworkHandler {
             // AppError::CredentialsNotConfigured as the single source of the mapping and hands it
             // to ErrorPresenter::post_notify (#696).
             if !auth.credentials_ready() {
-                let err =
-                    crate::domain::error::AppError::CredentialsNotConfigured("Box".to_string());
+                let err = crate::domain::error::AppError::CredentialsNotConfigured(
+                    ServiceType::Box.brand_name().to_string(),
+                );
                 crate::presentation::error_notification::ErrorPresenter::post_notify(
                     window,
                     &crate::fl!("cloud-box-credentials-title"),

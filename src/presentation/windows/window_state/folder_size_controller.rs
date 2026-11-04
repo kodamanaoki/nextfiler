@@ -1580,7 +1580,7 @@ mod tests {
     fn an_unreadable_target_gets_no_cell_text() {
         let failed = FolderSizeEntry {
             target: target("sub", true),
-            outcome: Err("アクセスが拒否されました".to_string()),
+            outcome: Err("access denied".into()),
         };
         let (mut state, handles) = state_with_measurement(vec![dir_item("sub")], vec![failed]);
 

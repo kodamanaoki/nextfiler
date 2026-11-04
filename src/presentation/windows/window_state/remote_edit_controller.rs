@@ -49,7 +49,7 @@ use crate::application::remote_edit::{
     UploadFollowUp,
 };
 use crate::domain::FileSystem;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::diff_temp;
 use crate::infrastructure::directory_watcher::DirectoryWatcher;
@@ -145,9 +145,10 @@ impl ActiveRemoteEdit {
         }
         std::fs::copy(&self.local, &snapshot)?;
         let actual = hash_file(&snapshot).ok_or_else(|| {
-            AppError::Io(std::io::Error::other(
-                "cannot re-read the write-back snapshot",
-            ))
+            AppError::Io(
+                ErrorDetail::key("error-detail-remote-edit-snapshot-unreadable")
+                    .into_io(std::io::ErrorKind::Other),
+            )
         })?;
         Ok((actual == asked).then_some(snapshot))
     }

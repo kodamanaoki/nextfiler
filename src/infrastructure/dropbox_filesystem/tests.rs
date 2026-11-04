@@ -719,7 +719,7 @@ fn try_exists_keeps_a_409_that_is_not_path_not_found_as_an_error() {
     let fs = create_test_fs(&server.url());
     let result = fs.try_exists(&home_url("locked.txt"));
     assert!(
-        matches!(&result, Err(AppError::DropboxError(msg)) if msg.contains("restricted_content")),
+        matches!(&result, Err(AppError::DropboxError(msg)) if msg.to_string().contains("restricted_content")),
         "{result:?}"
     );
 }

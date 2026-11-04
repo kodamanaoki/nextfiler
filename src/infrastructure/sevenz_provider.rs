@@ -1,6 +1,6 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -347,9 +347,10 @@ impl ArchiveProvider for SevenZArchiveProvider {
             &mut |_, r| result = Some(r),
         );
         result.unwrap_or_else(|| {
-            Err(AppError::ArchiveError(
-                "internal error: entry was not delivered".to_string().into(),
-            ))
+            Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "internal error: entry was not delivered",
+            )))
         })
     }
 
@@ -445,9 +446,10 @@ fn read_wanted_entries(
         let Some(&file_index) = by_name.get(&path_str) else {
             on_entry(
                 i,
-                Err(AppError::ArchiveError(
-                    format!("Entry not found: {path_str}").into(),
-                )),
+                Err(AppError::ArchiveError(ErrorDetail::key_with(
+                    "error-detail-archive-entry-not-found",
+                    vec![("path", path_str.to_string())],
+                ))),
             );
             delivered[i] = true;
             continue;
@@ -481,7 +483,12 @@ fn read_wanted_entries(
                 .for_each_entries(
                     &mut |entry: &sevenz_rust2::ArchiveEntry, entry_reader: &mut dyn Read| {
                         if is_cancelled() {
-                            return Err(std::io::Error::other("cancelled").into());
+                            return Err(ErrorDetail::with_diagnostic(
+                                "error-detail-unexpected-state",
+                                "cancelled",
+                            )
+                            .into_io(std::io::ErrorKind::Other)
+                            .into());
                         }
                         // Look up the passed entry by its identity within `archive.files` (the
                         // same rule as the crate's `read_file`). Counting by its position in the
@@ -541,9 +548,10 @@ fn read_wanted_entries(
         let path_str = normalize_path(&entry_paths[i].to_string_lossy());
         on_entry(
             i,
-            Err(AppError::ArchiveError(
-                format!("Entry not found: {path_str}").into(),
-            )),
+            Err(AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", path_str.to_string())],
+            ))),
         );
         delivered[i] = true;
     }
@@ -563,7 +571,12 @@ fn find_original_name<R: Read + Seek>(
         .iter()
         .find(|e| normalize_path(e.name()) == path_str)
         .map(|e| e.name().to_string())
-        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))
+        .ok_or_else(|| {
+            AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", path_str.to_string())],
+            ))
+        })
 }
 
 #[cfg(test)]

@@ -226,7 +226,8 @@ fn reserve_backup(
             Err(e) => return Err(e),
         }
     }
-    Err(AppError::AlreadyExists(format!("{name}.bak")))
+    let backup_name = format!("{name}.bak");
+    Err(AppError::AlreadyExists(backup_name))
 }
 
 impl ConvertTextJob {

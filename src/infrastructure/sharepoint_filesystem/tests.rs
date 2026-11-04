@@ -496,7 +496,9 @@ async fn test_error_handling_500() {
 
     assert!(res.is_err());
     match res {
-        Err(AppError::SharePointError(msg)) => assert!(msg.contains("Internal Server Error")),
+        Err(AppError::SharePointError(msg)) => {
+            assert!(msg.to_string().contains("Internal Server Error"))
+        }
         _ => panic!("Expected SharePointError"),
     }
 }
@@ -548,7 +550,7 @@ fn test_list_directory_500() {
     assert!(res.is_err());
     match res {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.contains("Graph API error"), "got: {}", msg)
+            assert!(msg.to_string().contains("Graph API error"), "got: {}", msg)
         }
         _ => panic!("Expected SharePointError"),
     }
@@ -653,7 +655,7 @@ fn test_rename_async_error() {
     assert!(res.is_err());
     match res {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.contains("Failed to rename"), "got: {}", msg)
+            assert!(msg.to_string().contains("Failed to rename"), "got: {}", msg)
         }
         _ => panic!("Expected SharePointError"),
     }
@@ -1020,7 +1022,7 @@ async fn test_list_directory_pagination_error() {
     );
     match result {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.contains("Graph API error"), "got: {}", msg)
+            assert!(msg.to_string().contains("Graph API error"), "got: {}", msg)
         }
         other => panic!("Expected SharePointError, got: {:?}", other),
     }

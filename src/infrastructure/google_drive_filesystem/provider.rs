@@ -112,7 +112,7 @@ pub(crate) async fn check_drive_response(
         if status.as_u16() == 403 && body.contains("exportSizeLimitExceeded") {
             return AppError::GoogleDriveExportTooLarge(None);
         }
-        AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
+        AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body).into())
     })
     .await
 }
@@ -127,7 +127,7 @@ async fn set_trashed(http: &CloudHttp<'_>, path: &Path, trashed: bool) -> Result
         .json(&serde_json::json!({ "trashed": trashed }))
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
     // Only the 404 of untrash is mapped to `PathNotFound` (it is gone from the trash too = it can
     // no longer be restored. The caller tells it apart so that Undo does not block the history.
     // #2712). The 404 on the trash side is the error of `check_drive_response` as before (so as
@@ -221,14 +221,14 @@ async fn fetch_drive_file(
         .bearer_auth(http.token)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(AppError::PathNotFound(format!("gdrive://{}", file_id)));
     }
     let resp = check_drive_response(resp, "get_drive_file").await?;
-    resp.json()
-        .await
-        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(format!("JSON parse error: {}", e)))
+    resp.json().await.map_err(|e: reqwest::Error| {
+        AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+    })
 }
 
 /// If `file_id` is a shortcut, returns the id of its target (#1869). `None` if it is not a
@@ -307,10 +307,10 @@ async fn list_children_page(
         .bearer_auth(http.token)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
     let resp = check_drive_response(resp, "list_children").await?;
     let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-        AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
     })?;
 
     let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
@@ -633,10 +633,10 @@ impl CloudProvider for GoogleDriveProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "create_dir").await?;
         let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
         })?;
         // Return the newly assigned real id (used as the parent of a cross-FS copy).
         Ok(PathBuf::from(file.id))
@@ -660,10 +660,10 @@ impl CloudProvider for GoogleDriveProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "create_file").await?;
         let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
         })?;
         Ok(PathBuf::from(file.id))
     }
@@ -692,7 +692,7 @@ impl CloudProvider for GoogleDriveProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         check_drive_response(resp, "rename").await?;
         Ok(())
     }
@@ -742,7 +742,7 @@ impl CloudProvider for GoogleDriveProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         check_drive_response(resp, "delete").await?;
         Ok(())
     }
@@ -780,7 +780,7 @@ impl CloudProvider for GoogleDriveProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         check_drive_response(resp, "copy_item").await?;
         Ok(())
     }
@@ -819,10 +819,10 @@ impl CloudProvider for GoogleDriveProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let meta_resp = check_drive_response(meta_resp, "move: get parents").await?;
         let meta: serde_json::Value = meta_resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
         })?;
         let current_parents = meta["parents"]
             .as_array()
@@ -859,7 +859,7 @@ impl CloudProvider for GoogleDriveProvider {
         let resp = req
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         check_drive_response(resp, "move").await?;
         Ok(())
     }
@@ -905,10 +905,10 @@ impl CloudProvider for GoogleDriveProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "find_existing").await?;
         let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
         })?;
         Ok(page.files.first().map(|f| f.to_file_item()))
     }
@@ -930,7 +930,7 @@ impl CloudProvider for GoogleDriveProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         check_drive_response(resp, "update_modified_time").await?;
         Ok(())
     }
@@ -1159,7 +1159,8 @@ impl CloudProvider for GoogleDriveProvider {
             fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await
         })??;
 
-        file.web_view_link
-            .ok_or_else(|| AppError::GoogleDriveError(format!("No webViewLink for: {file_id}")))
+        file.web_view_link.ok_or_else(|| {
+            AppError::GoogleDriveError(format!("No webViewLink for: {file_id}").into())
+        })
     }
 }

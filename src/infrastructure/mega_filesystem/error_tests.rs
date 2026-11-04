@@ -21,27 +21,27 @@ fn api_codes_map_to_the_documented_kinds() {
     assert!(matches!(map_api_error(-15, "f"), AppError::Unauthorized));
     for code in [-17, -24, -29] {
         assert!(
-            matches!(map_api_error(code, "p"), AppError::MegaError(m) if m.contains("quota")),
+            matches!(map_api_error(code, "p"), AppError::MegaError(m) if m.to_string().contains("quota")),
             "{code}"
         );
     }
     assert!(matches!(
         map_api_error(-14, "g"),
-        AppError::MegaError(m) if m.contains("integrity")
+        AppError::MegaError(m) if m.to_string().contains("integrity")
     ));
     assert!(matches!(
         map_api_error(-16, "us"),
-        AppError::MegaError(m) if m.contains("blocked")
+        AppError::MegaError(m) if m.to_string().contains("blocked")
     ));
     // A code that is known but has no dedicated mapping carries the code name.
     assert!(matches!(
         map_api_error(-18, "g"),
-        AppError::MegaError(m) if m.contains("API_ETEMPUNAVAIL") && m.contains("-18")
+        AppError::MegaError(m) if m.to_string().contains("API_ETEMPUNAVAIL") && m.to_string().contains("-18")
     ));
     // Even an unknown code gives a MegaError without panicking.
     assert!(matches!(
         map_api_error(-999, "g"),
-        AppError::MegaError(m) if m.contains("API_E?")
+        AppError::MegaError(m) if m.to_string().contains("API_E?")
     ));
 }
 
@@ -56,19 +56,21 @@ fn api_error_wrapper_exposes_name_and_mapping() {
 #[test]
 fn transfer_quota_message_carries_time_left() {
     let with = transfer_quota_error("g", Some(1800));
-    assert!(matches!(&with, AppError::MegaError(m) if m.contains("1800 seconds")));
+    assert!(matches!(&with, AppError::MegaError(m) if m.to_string().contains("1800 seconds")));
     let without = transfer_quota_error("g", None);
-    assert!(matches!(&without, AppError::MegaError(m) if !m.contains("seconds")));
+    assert!(matches!(&without, AppError::MegaError(m) if !m.to_string().contains("seconds")));
 }
 
 #[test]
 fn http_statuses_map_to_the_documented_kinds() {
     let map = |code: u16, left| map_http_status(StatusCode::from_u16(code).unwrap(), left, "GET");
-    assert!(matches!(map(509, Some(30)), AppError::MegaError(m) if m.contains("30 seconds")));
+    assert!(
+        matches!(map(509, Some(30)), AppError::MegaError(m) if m.to_string().contains("30 seconds"))
+    );
     assert!(matches!(map(404, None), AppError::PathNotFound(_)));
     assert!(matches!(map(410, None), AppError::PathNotFound(_)));
     assert!(matches!(map(403, None), AppError::PermissionDenied(_)));
-    assert!(matches!(map(500, None), AppError::MegaError(m) if m.contains("500")));
+    assert!(matches!(map(500, None), AppError::MegaError(m) if m.to_string().contains("500")));
 }
 
 #[tokio::test]

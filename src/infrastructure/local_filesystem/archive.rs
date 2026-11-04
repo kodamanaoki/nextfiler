@@ -1,7 +1,7 @@
 use crate::domain::archive_format::{
     ArchiveFormat, CompressOptions, CompressionLevel, ExtractOptions,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
 use crate::infrastructure::local_filesystem::extract_output::{
@@ -363,18 +363,37 @@ fn write_7z(
         with_file_progress(&entry, ctx, &mut processed, || {
             let f =
                 ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
-            writer
-                .push_archive_entry(
-                    sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
-                    Some(f),
-                )
-                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            Ok(())
+            push_7z_file(
+                &mut writer,
+                sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
+                f,
+            )
         })
     })?;
 
     writer.finish().map_err(AppError::Io)?;
     Ok(())
+}
+
+/// Adds one file to a 7z being written.
+///
+/// A failure of the source goes through the reader's record rather than the error of
+/// `sevenz-rust2`, whose `Display` is its `Debug`: flattening that would show the structure of the
+/// `io::Error`, and the raw key of what it carries, on screen (#2972).
+fn push_7z_file<W: Write + std::io::Seek, O: super::archive_source::SourceOpener>(
+    writer: &mut sevenz_rust2::ArchiveWriter<W>,
+    entry: sevenz_rust2::ArchiveEntry,
+    source: ArchiveSource<'_, O>,
+) -> Result<(), AppError> {
+    let failure = source.failure();
+    writer
+        .push_archive_entry(entry, Some(source))
+        .map(|_| ())
+        .map_err(|e| {
+            sevenz_failure_or_io(&failure, e, |e| {
+                AppError::ArchiveError(e.to_string().into())
+            })
+        })
 }
 
 /// Streams the tar entries into `w` and returns `w` after writing through the trailer.
@@ -464,14 +483,15 @@ where
             // has data left after copying `size` bytes.
             let grew = short_by == 0 && src.read(&mut [0u8; 1]).map_err(AppError::Io)? != 0;
             if short_by != 0 || grew {
-                return Err(AppError::ArchiveError(
-                    format!(
-                        "source changed while archiving ({}): header says {expected} bytes, body {}",
-                        entry.path.display(),
-                        if grew { "is longer" } else { "is shorter" },
-                    )
-                    .into(),
-                ));
+                log::warn!(
+                    "source changed while archiving ({}): header says {expected} bytes, body {}",
+                    entry.path.display(),
+                    if grew { "is longer" } else { "is shorter" },
+                );
+                return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                    "error-detail-archive-source-changed",
+                    vec![("path", entry.path.display().to_string())],
+                )));
             }
             Ok(())
         })
@@ -1954,9 +1974,10 @@ fn open_tar_stream<'a>(
         ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
         ArchiveFormat::TarZst => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
         ArchiveFormat::Zip | ArchiveFormat::SevenZ => {
-            return Err(AppError::ArchiveError(
-                format!("not a tar-family format: {format:?}").into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                format!("not a tar-family format: {format:?}"),
+            )));
         }
     })
 }
@@ -2484,6 +2505,43 @@ mod tests {
         assert!(entries.next().is_none());
     }
 
+    /// The same replacement while writing a 7z comes back as the reader's own failure, not as the
+    /// `Debug` text of the `sevenz-rust2` error with the raw key inside it (#2972).
+    #[test]
+    fn seven_z_reports_a_same_length_replacement_as_the_readers_failure() {
+        use crate::infrastructure::local_filesystem::archive_source::testing::Script;
+        use std::time::Duration;
+
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let replacement: Vec<u8> = payload.iter().map(|b| !b).collect();
+        let script = Script::new(payload);
+        script.schedule_read_failure(10_000, 59);
+        let replacer = script.replacer();
+        let source = ArchiveSource::with_opener(script, Duration::ZERO, None).unwrap();
+        replacer.replace(replacement);
+
+        let mut writer =
+            sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        let result = push_7z_file(
+            &mut writer,
+            sevenz_rust2::ArchiveEntry::new_file("big.bin"),
+            source,
+        );
+
+        match result {
+            Err(AppError::Io(e)) => assert!(
+                e.to_string().contains(
+                    &crate::domain::error::ErrorDetail::key(
+                        "error-detail-source-replaced-during-retry"
+                    )
+                    .to_string()
+                ),
+                "a failure other than the reader's identity mismatch: {e}"
+            ),
+            other => panic!("{other:?} instead of AppError::Io"),
+        }
+    }
+
     /// **If resuming during tar writing hits a different file of the same length, it must not be
     /// `Ok`** (#2102 / PR#2101 review P2). A 59 occurs midway, and before the retry the path is
     /// replaced by B, which has the same length and different content. The length gate (the
@@ -2527,7 +2585,12 @@ mod tests {
         match result {
             Err(AppError::Io(e)) => {
                 assert!(
-                    e.to_string().contains("file replaced during retry"),
+                    e.to_string().contains(
+                        &crate::domain::error::ErrorDetail::key(
+                            "error-detail-source-replaced-during-retry"
+                        )
+                        .to_string()
+                    ),
                     "a failure other than the reader's identity mismatch: {e}"
                 );
             }
@@ -2578,8 +2641,12 @@ mod tests {
                 Err(AppError::ArchiveError(detail)) => {
                     let msg = detail.to_string();
                     assert!(
-                        msg.contains("source changed while archiving")
-                            && msg.contains("swapped.txt"),
+                        msg.contains(
+                            &crate::domain::error::ErrorDetail::key(
+                                "error-detail-archive-source-changed"
+                            )
+                            .to_string()
+                        ) && msg.contains("swapped.txt"),
                         "{label}: the message lacks the path and the reason: {msg}"
                     );
                 }

@@ -562,12 +562,16 @@ impl MegaClient {
 
             if status.as_u16() == 402 {
                 let header = hashcash.ok_or_else(|| {
-                    AppError::MegaError("HTTP 402 without an X-Hashcash challenge".to_string())
+                    AppError::MegaError(
+                        "HTTP 402 without an X-Hashcash challenge"
+                            .to_string()
+                            .into(),
+                    )
                 })?;
                 hashcash_rounds += 1;
                 if hashcash_rounds > self.policy.max_hashcash_rounds {
                     return Err(AppError::MegaError(
-                        "MEGA keeps requesting proof of work".to_string(),
+                        "MEGA keeps requesting proof of work".to_string().into(),
                     ));
                 }
                 let challenge = hashcash::parse_challenge(&header)?;
@@ -579,9 +583,10 @@ impl MegaClient {
             if status.as_u16() == 500 {
                 failures += 1;
                 if failures >= self.policy.max_attempts {
-                    return Err(AppError::MegaError(format!(
-                        "MEGA request: HTTP {status} (gave up after {failures} attempts)"
-                    )));
+                    return Err(AppError::MegaError(
+                        format!("MEGA request: HTTP {status} (gave up after {failures} attempts)")
+                            .into(),
+                    ));
                 }
                 sleep_cancellable(self.policy.backoff(failures), cancel).await?;
                 continue;
@@ -984,9 +989,10 @@ impl MegaClient {
             if status.as_u16() == 500 {
                 failures += 1;
                 if failures >= self.policy.max_attempts {
-                    return Err(AppError::MegaError(format!(
-                        "MEGA sc: HTTP {status} (gave up after {failures} attempts)"
-                    )));
+                    return Err(AppError::MegaError(
+                        format!("MEGA sc: HTTP {status} (gave up after {failures} attempts)")
+                            .into(),
+                    ));
                 }
                 sleep_cancellable(self.policy.backoff(failures), cancel).await?;
                 continue;

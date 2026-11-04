@@ -131,7 +131,7 @@ async fn check_graph_response_wraps_error_body_with_context() {
 
     match err {
         AppError::SharePointError(msg) => {
-            assert_eq!(msg, "Failed to resolve item ID: itemNotFound");
+            assert_eq!(msg.to_string(), "Failed to resolve item ID: itemNotFound");
         }
         other => panic!(
             "should return in the variant make_err specified: {:?}",

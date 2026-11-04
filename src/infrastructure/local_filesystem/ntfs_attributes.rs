@@ -16,7 +16,7 @@
 //!   compression, and so on) and encryption on Windows Home fail with
 //!   `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) → [`AppError::Unsupported`].
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::io;
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
@@ -59,10 +59,10 @@ pub(super) enum Step {
 /// Builds the steps to change from the current attributes `cur` to `new` (a pure function).
 pub(super) fn plan_steps(cur: u32, new: u32) -> Result<Vec<Step>, AppError> {
     if new & COMPRESSED != 0 && new & ENCRYPTED != 0 {
-        return Err(AppError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "compression and encryption cannot be set at the same time",
-        )));
+        return Err(AppError::Io(
+            ErrorDetail::key("error-detail-compress-encrypt-exclusive")
+                .into_io(io::ErrorKind::InvalidInput),
+        ));
     }
     if (cur ^ new) & (COMPRESSED | ENCRYPTED) == 0 {
         return Ok(vec![Step::SetAttrs(new)]);

@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceOpener, io_or_recorded,
 };
@@ -161,9 +161,10 @@ fn read_entry_limited(
     let expected = inner_name(archive_path);
     let path_str = entry_path.to_string_lossy();
     if path_str != expected {
-        return Err(AppError::ArchiveError(
-            format!("Entry not found: {path_str}").into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-archive-entry-not-found",
+            vec![("path", path_str.to_string())],
+        )));
     }
     let ext = archive_path
         .extension()
@@ -188,9 +189,10 @@ fn decode_prefix<'a, O: SourceOpener + 'a>(
         "gz" => Box::new(GzDecoder::new(source)),
         "bz2" => Box::new(BzDecoder::new(source)),
         _ => {
-            return Err(AppError::ArchiveError(
-                format!("Unsupported extension: {ext}").into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-unsupported-extension",
+                vec![("ext", ext.to_string())],
+            )));
         }
     };
     io_or_recorded(&failure, read_prefix(reader, limit))

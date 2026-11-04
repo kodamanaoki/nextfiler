@@ -693,7 +693,11 @@ impl MegaFileSystem {
             .or_else(|| created.first())
             .cloned()
             .ok_or_else(|| {
-                AppError::MegaError("p: the server did not return the copied node".to_string())
+                AppError::MegaError(
+                    "p: the server did not return the copied node"
+                        .to_string()
+                        .into(),
+                )
             })
     }
 
@@ -978,14 +982,14 @@ impl MegaFileSystem {
                 if !tree.is_ancestor(&rubbish, parent) {
                     return Err(gone());
                 }
-                return Err(AppError::MegaError(format!(
-                    "Cannot restore {name}: its parent folder is not restored"
-                )));
+                return Err(AppError::MegaError(
+                    format!("Cannot restore {name}: its parent folder is not restored").into(),
+                ));
             };
             if parent_chain != chain {
-                return Err(AppError::MegaError(format!(
-                    "Cannot restore {name}: its original folder has been moved"
-                )));
+                return Err(AppError::MegaError(
+                    format!("Cannot restore {name}: its original folder has been moved").into(),
+                ));
             }
             if name_taken(tree, parent, &name, Some(&handle)) {
                 return Err(AppError::AlreadyExists(name));
@@ -1053,10 +1057,7 @@ fn unsupported(message: &str) -> AppError {
 
 /// A node whose key has not been decrypted (a shared node, etc.).
 fn key_unavailable(node: &MegaNode) -> AppError {
-    AppError::MegaError(format!(
-        "the key of node {} could not be decrypted",
-        node.handle
-    ))
+    AppError::MegaError(format!("the key of node {} could not be decrypted", node.handle).into())
 }
 
 /// The report when a stage after landing fails. It tells that the landed object remains on the
@@ -1097,9 +1098,9 @@ fn container<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode, AppErr
 }
 
 fn rubbish_of(tree: &MegaTree) -> Result<String, AppError> {
-    tree.rubbish_handle()
-        .map(str::to_string)
-        .ok_or_else(|| AppError::MegaError("the account has no rubbish bin node".to_string()))
+    tree.rubbish_handle().map(str::to_string).ok_or_else(|| {
+        AppError::MegaError("the account has no rubbish bin node".to_string().into())
+    })
 }
 
 /// Whether `name` (an exact, case-sensitive match) already exists directly under `parent`. `except`
@@ -1387,7 +1388,11 @@ impl WritableFileSystem for MegaFileSystem {
             .find(|n| n.p == parent)
             .or_else(|| created.first())
             .ok_or_else(|| {
-                AppError::MegaError("p: the server did not return the new folder".to_string())
+                AppError::MegaError(
+                    "p: the server did not return the new folder"
+                        .to_string()
+                        .into(),
+                )
             })?;
         Ok(child_boundary(&parent_norm, &folder.h))
     }
@@ -1445,7 +1450,11 @@ impl WritableFileSystem for MegaFileSystem {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| {
-                AppError::MegaError("p: the server did not return the new file".to_string())
+                AppError::MegaError(
+                    "p: the server did not return the new file"
+                        .to_string()
+                        .into(),
+                )
             })?;
         Ok(child_boundary(&parent_norm, &handle))
     }
@@ -1843,10 +1852,9 @@ impl WritableFileSystem for MegaFileSystem {
                     invalid_path(format!("{}: has no parent", path.to_string_lossy()))
                 })?;
                 let name = node.name.clone().ok_or_else(|| {
-                    AppError::MegaError(format!(
-                        "the name of node {} could not be decrypted",
-                        node.handle
-                    ))
+                    AppError::MegaError(
+                        format!("the name of node {} could not be decrypted", node.handle).into(),
+                    )
                 })?;
                 Ok(UploadTarget {
                     parent,

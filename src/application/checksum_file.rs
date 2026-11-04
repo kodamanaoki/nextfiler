@@ -515,8 +515,8 @@ pub struct ChecksumCreateOutcome {
 /// Problems of the checksum file itself (reported separately from the per-line results).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChecksumSourceProblem {
-    /// Cannot be opened or read. Holds a message.
-    ReadFailed(String),
+    /// Cannot be opened or read. Holds the reason, resolved when it is drawn.
+    ReadFailed(crate::domain::error::ErrorDetail),
     /// Exceeds [`MAX_CHECKSUM_FILE_BYTES`].
     TooLarge,
     /// There is not even one readable line (wrong format, empty, broken). It is not a "mismatch".
@@ -541,9 +541,9 @@ pub enum ChecksumVerdict {
     Mismatch,
     /// The written file is not under the base folder (or was a folder).
     Missing,
-    /// The file exists but could not be read (or the list could not be obtained). Holds the message
-    /// of the reason.
-    Unreadable(String),
+    /// The file exists but could not be read (or the list could not be obtained). Holds the reason,
+    /// resolved when it is drawn; `None` when there is no reason to show.
+    Unreadable(Option<crate::domain::error::ErrorDetail>),
     /// A path that can point outside the base folder (an absolute path, `..` and so on). Not read.
     Unresolvable,
     /// There are several items of the same name, and which one to match cannot be decided (Google

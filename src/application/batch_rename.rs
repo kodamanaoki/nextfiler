@@ -29,7 +29,7 @@ use crate::application::rename_tokens::{
     ValueEscape,
 };
 use crate::domain::FileSystem;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_name::split_stem_ext;
 use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
 use crate::domain::wildcard::wildcard_to_regex;
@@ -1351,10 +1351,9 @@ pub fn apply_plan(
 }
 
 fn unsupported_write_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support write operations",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-write").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 #[cfg(test)]

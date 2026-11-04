@@ -2817,10 +2817,10 @@ mod tests {
         let result = nav.set_path(archive_path);
         assert!(result.is_err());
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("No provider found")
+            result.unwrap_err().to_string().contains(
+                &crate::domain::error::ErrorDetail::key("error-detail-archive-provider-missing")
+                    .to_string()
+            )
         );
     }
 

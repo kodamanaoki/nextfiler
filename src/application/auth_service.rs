@@ -27,9 +27,12 @@ impl AuthService {
     }
 
     fn lock_token(&self) -> Result<MutexGuard<'_, Option<AuthToken>>, AppError> {
-        self.current_token
-            .lock()
-            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))
+        self.current_token.lock().map_err(|_| {
+            AppError::InternalError(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "Mutex poisoned",
+            ))
+        })
     }
 
     /// Returns a snapshot of the current authentication settings (for provider calls).
@@ -204,10 +207,10 @@ impl AuthService {
                 }
                 Err(e) => {
                     *self.lock_token()? = None; // Discard the session on failure
-                    Err(AppError::AuthenticationError(ErrorDetail::key_with(
-                        "error-detail-background-refresh-failed",
-                        vec![("message", e.to_string())],
-                    )))
+                    Err(AppError::AuthenticationError(ErrorDetail::Localized {
+                        key: "error-detail-background-refresh-failed",
+                        args: vec![("message", e.as_detail())],
+                    }))
                 }
             }
         } else {

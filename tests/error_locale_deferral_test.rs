@@ -64,6 +64,17 @@ fn the_detail_follows_the_locale_at_display_time() {
         "the output did not change although the language was switched"
     );
 
+    // A key carried inside an `io::Error` (#2972) is resolved at display time as well, and is not
+    // frozen into the text of the `io::Error`.
+    let io = AppError::Io(
+        ErrorDetail::key("error-detail-not-signed-in").into_io(std::io::ErrorKind::NotFound),
+    );
+    assert!(
+        ErrorPresenter::localize(&io).contains("未認証です"),
+        "the detail carried by Io should resolve in ja: {}",
+        ErrorPresenter::localize(&io)
+    );
+
     // Detail text with arguments works the same way (`{$path}` is not translated, only the outer
     // sentence switches).
     let smb = AppError::SmbConnectionError {

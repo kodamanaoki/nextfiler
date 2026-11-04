@@ -1,6 +1,6 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 // `unrar`'s `file_time` is an MS-DOS date/time bit string (u32). It is a local time with no
 // time zone information, so `dos_bits_to_system_time` interprets it as a local time (#1154).
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
@@ -535,13 +535,13 @@ fn ensure_not_truncated_in<R: Read + Seek>(
         Layout::Truncated {
             block_pos,
             block_end,
-        } => Err(AppError::ArchiveError(
+        } => Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
             format!(
                 "archive is truncated: the block at {block_pos} extends to {block_end} \
                  but the file is {file_len} bytes"
-            )
-            .into(),
-        )),
+            ),
+        ))),
     }
 }
 
@@ -829,9 +829,10 @@ impl RarArchiveProvider {
 
         drop(unrar);
         ensure_not_truncated(archive_path, cancel)?;
-        Err(AppError::ArchiveError(
-            format!("Entry not found: {path_str}").into(),
-        ))
+        Err(AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-archive-entry-not-found",
+            vec![("path", path_str.to_string())],
+        )))
     }
 
     /// The substance of [`ArchiveProvider::read_entries_bounded`] (#2640). The rules are in its
@@ -993,9 +994,10 @@ impl RarArchiveProvider {
                 for i in indices {
                     on_entry(
                         i,
-                        Err(AppError::ArchiveError(
-                            format!("Entry not found: {name}").into(),
-                        )),
+                        Err(AppError::ArchiveError(ErrorDetail::key_with(
+                            "error-detail-archive-entry-not-found",
+                            vec![("path", name.to_string())],
+                        ))),
                     );
                 }
             }
@@ -1007,7 +1009,6 @@ impl RarArchiveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::error::ErrorDetail;
     use std::path::PathBuf;
 
     fn fixture_path(name: &str) -> PathBuf {
@@ -1833,7 +1834,7 @@ mod tests {
             .read_entry(&truncated, Path::new("folder/inner.txt"), None)
             .expect_err("read_entry: succeeded on an entry after the cut");
         assert!(
-            matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive is truncated")),
             "should say truncated, not not found: {err:?}"
         );
 
@@ -2154,7 +2155,7 @@ mod tests {
         assert_eq!(opens, 1);
         assert_eq!(results[0].as_deref().expect("hello.txt"), b"Hello World");
         assert!(
-            matches!(&results[1], Err(AppError::ArchiveError(ErrorDetail::Raw(m))) if m.contains("not found")),
+            matches!(&results[1], Err(AppError::ArchiveError(m)) if m.to_string().contains(&crate::domain::error::ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
             "{:?}",
             results[1]
         );
@@ -2323,7 +2324,7 @@ mod tests {
         );
 
         assert!(
-            matches!(&results[0], Err(AppError::ArchiveError(ErrorDetail::Raw(m))) if m.contains("truncated")),
+            matches!(&results[0], Err(AppError::ArchiveError(m)) if m.to_string().contains("archive is truncated")),
             "should say truncated, not not found: {:?}",
             results[0]
         );

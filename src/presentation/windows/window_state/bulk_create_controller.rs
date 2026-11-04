@@ -204,7 +204,9 @@ impl BulkCreateController {
                 created = outcome.created,
                 failed = outcome.failed.len(),
                 first = first.as_str(),
-                reason = reason.as_str()
+                reason = crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                    reason
+                )
             )),
         };
         if let Some(toast) = &mut state.ui.toast_manager {

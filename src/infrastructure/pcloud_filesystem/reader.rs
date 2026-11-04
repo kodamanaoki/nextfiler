@@ -9,10 +9,9 @@ use std::io::Read;
 /// scheme is already present (`http://127.0.0.1:…` and the like, the mock server of the tests), it
 /// is used as is.
 pub(super) fn download_url(link: &FileLink) -> Result<String, AppError> {
-    let host = link
-        .hosts
-        .first()
-        .ok_or_else(|| AppError::PCloudError("getfilelink: no hosts in response".to_string()))?;
+    let host = link.hosts.first().ok_or_else(|| {
+        AppError::PCloudError("getfilelink: no hosts in response".to_string().into())
+    })?;
     if host.starts_with("http://") || host.starts_with("https://") {
         Ok(format!("{host}{}", link.path))
     } else {
@@ -35,7 +34,7 @@ pub fn open_read(
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("(failed to read body: {})", e));
-            AppError::PCloudError(format!("download: HTTP {status} - {body}"))
+            AppError::PCloudError(format!("download: HTTP {status} - {body}").into())
         })
         .await
     })

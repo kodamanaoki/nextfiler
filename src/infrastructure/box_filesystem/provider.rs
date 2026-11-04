@@ -72,7 +72,7 @@ pub(crate) async fn check_box_response(
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {})", e));
-        AppError::BoxError(format!("{}: HTTP {} - {}", context, status, body))
+        AppError::BoxError(format!("{}: HTTP {} - {}", context, status, body).into())
     })
     .await
 }
@@ -258,13 +258,13 @@ async fn fetch_entry(
                 .bearer_auth(http.token)
                 .send()
                 .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
         }
     })
     .await?;
     resp.json()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e).into()))
 }
 
 /// Tries `PUT /{kind}/{id}` in the order of `kinds`, and updates attributes with a JSON body.
@@ -288,7 +288,7 @@ async fn update_item(
                 .json(body)
                 .send()
                 .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
         }
     })
     .await
@@ -353,7 +353,7 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             if !rest.as_slice().is_empty() {
@@ -374,9 +374,9 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
                     .unwrap_or_else(|| format!("box://{id}"));
                 return Err(AppError::AlreadyExists(name));
             }
-            return Err(AppError::BoxError(format!(
-                "restore: HTTP {status} - {body}"
-            )));
+            return Err(AppError::BoxError(
+                format!("restore: HTTP {status} - {body}").into(),
+            ));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
             // POSTing to an item that was restored from outside gives a 403. If it is live now,
@@ -468,7 +468,7 @@ async fn multipart_upload(
         .multipart(form)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
     let resp = if resp.status() == reqwest::StatusCode::CONFLICT {
         let body = resp
             .text()
@@ -476,14 +476,14 @@ async fn multipart_upload(
             .unwrap_or_else(|e| format!("(failed to read body: {})", e));
         return Err(match created_name {
             Some(name) if is_item_name_in_use_body(&body) => AppError::AlreadyExists(name),
-            _ => AppError::BoxError(format!("upload: HTTP 409 Conflict - {}", body)),
+            _ => AppError::BoxError(format!("upload: HTTP 409 Conflict - {}", body).into()),
         });
     } else {
         check_box_response(resp, "upload").await?
     };
     resp.json()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e).into()))
 }
 
 /// Starts a chunked upload session and returns the session information (id, part_size, the actual
@@ -506,11 +506,11 @@ pub(crate) async fn create_upload_session(
         .json(&body)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
     let resp = check_box_response(resp, "create_upload_session").await?;
     resp.json()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e).into()))
 }
 
 // ─── CloudProvider implementation ──────────────────────────────────────────────────────
@@ -665,12 +665,11 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
         let resp = check_box_response(resp, "list_children").await?;
-        let page: BoxFolderItems = resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+        let page: BoxFolderItems = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::BoxError(format!("JSON parse error: {}", e).into())
+        })?;
 
         let items: Vec<FileItem> = page.entries.iter().map(|e| e.to_file_item()).collect();
         let fetched = page.offset + page.entries.len() as u64;
@@ -729,12 +728,11 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
         let resp = check_box_response(resp, "search").await?;
-        let page: BoxSearchResults = resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+        let page: BoxSearchResults = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::BoxError(format!("JSON parse error: {}", e).into())
+        })?;
 
         let base_id = extract_file_id(base);
         let items: Vec<FileItem> = page
@@ -807,12 +805,11 @@ impl CloudProvider for BoxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
         let resp = check_box_response(resp, "create_dir").await?;
-        let entry: BoxEntry = resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+        let entry: BoxEntry = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::BoxError(format!("JSON parse error: {}", e).into())
+        })?;
         // Return the newly assigned actual id (used as the parent of a cross-FS copy).
         Ok(PathBuf::from(entry.id))
     }
@@ -832,10 +829,9 @@ impl CloudProvider for BoxProvider {
             "parent": { "id": parent_id },
         });
         let result = multipart_upload(http, &url, Some(attributes), Vec::new()).await?;
-        let entry =
-            result.entries.into_iter().next().ok_or_else(|| {
-                AppError::BoxError("create_file: empty upload response".to_string())
-            })?;
+        let entry = result.entries.into_iter().next().ok_or_else(|| {
+            AppError::BoxError("create_file: empty upload response".to_string().into())
+        })?;
         Ok(PathBuf::from(entry.id))
     }
 
@@ -885,7 +881,7 @@ impl CloudProvider for BoxProvider {
                     .bearer_auth(http.token)
                     .send()
                     .await
-                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
+                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
             }
         })
         .await
@@ -934,7 +930,7 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
         check_box_response(resp, "remove_empty_dir").await?;
         Ok(EmptyDirRemoval::Removed)
     }
@@ -971,7 +967,7 @@ impl CloudProvider for BoxProvider {
                     .json(body)
                     .send()
                     .await
-                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
+                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
             }
         })
         .await
@@ -1220,10 +1216,9 @@ impl CloudProvider for BoxProvider {
     fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         let id = extract_file_id(path);
         if id.is_empty() {
-            return Err(AppError::BoxError(format!(
-                "No Box item id in path: {}",
-                path.display()
-            )));
+            return Err(AppError::BoxError(
+                format!("No Box item id in path: {}", path.display()).into(),
+            ));
         }
         let entry = block_on_async(async {
             let token = fs.get_token()?;

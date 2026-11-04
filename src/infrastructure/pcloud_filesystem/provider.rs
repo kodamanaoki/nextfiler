@@ -60,7 +60,7 @@ fn map_api_error(method: &str, result: i64, error: &str, subject: &str) -> AppEr
         r if is_auth_error(r) => AppError::Unauthorized,
         RESULT_FILE_NOT_FOUND | RESULT_DIR_NOT_FOUND => AppError::PathNotFound(subject.to_string()),
         RESULT_ALREADY_EXISTS => AppError::AlreadyExists(subject.to_string()),
-        _ => AppError::PCloudError(format!("{method}: {result} {error}")),
+        _ => AppError::PCloudError(format!("{method}: {result} {error}").into()),
     }
 }
 
@@ -157,11 +157,11 @@ pub(super) async fn read_json(
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {})", e));
-        AppError::PCloudError(format!("{method}: HTTP {status} - {body}"))
+        AppError::PCloudError(format!("{method}: HTTP {status} - {body}").into())
     })
     .await?;
     resp.json().await.map_err(|e: reqwest::Error| {
-        AppError::PCloudError(format!("{method}: JSON parse error: {e}"))
+        AppError::PCloudError(format!("{method}: JSON parse error: {e}").into())
     })
 }
 
@@ -182,9 +182,9 @@ pub(super) fn check_result(
             let error = value.get("error").and_then(|e| e.as_str()).unwrap_or("");
             Err(map_api_error(method, code, error, subject))
         }
-        None => Err(AppError::PCloudError(format!(
-            "{method}: response has no result field"
-        ))),
+        None => Err(AppError::PCloudError(
+            format!("{method}: response has no result field").into(),
+        )),
     }
 }
 
@@ -275,7 +275,7 @@ impl PCloudProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::PCloudError(format!("{method}: {e}")))?;
+            .map_err(|e: reqwest::Error| AppError::PCloudError(format!("{method}: {e}").into()))?;
         read_json(resp, method).await
     }
 
@@ -352,7 +352,7 @@ impl PCloudProvider {
     ) -> Result<T, AppError> {
         let value = self.api_call(http, method, params, subject).await?;
         serde_json::from_value(value)
-            .map_err(|e| AppError::PCloudError(format!("{method}: JSON parse error: {e}")))
+            .map_err(|e| AppError::PCloudError(format!("{method}: JSON parse error: {e}").into()))
     }
 
     /// The metadata of one entry (`listfolder` with `nofiles=1` for a folder, `stat` for a file).
@@ -405,7 +405,7 @@ impl PCloudProvider {
             }
             if chain.len() > MAX_ANCESTOR_DEPTH {
                 return Err(AppError::PCloudError(
-                    "ancestor chain is too deep".to_string(),
+                    "ancestor chain is too deep".to_string().into(),
                 ));
             }
             let parent_id = format_id(IdKind::Folder, parent_number);
@@ -417,7 +417,7 @@ impl PCloudProvider {
             // A chain that does not reach the root is not built (an absolute path that starts midway
             // would be self-consistent).
             return Err(AppError::PCloudError(
-                "ancestor chain does not reach the root".to_string(),
+                "ancestor chain does not reach the root".to_string().into(),
             ));
         }
         chain.push((ROOT_ID.to_string(), ROOT_DISPLAY_NAME.to_string()));
@@ -562,10 +562,11 @@ impl CloudProvider for PCloudProvider {
             )
             .await
             .map_err(|e| conflict_named(e, base_name))?;
-        let resp: UploadResponse = serde_json::from_value(value)
-            .map_err(|e| AppError::PCloudError(format!("uploadfile: JSON parse error: {e}")))?;
+        let resp: UploadResponse = serde_json::from_value(value).map_err(|e| {
+            AppError::PCloudError(format!("uploadfile: JSON parse error: {e}").into())
+        })?;
         let entry = resp.metadata.into_iter().next().ok_or_else(|| {
-            AppError::PCloudError("uploadfile: empty metadata in response".to_string())
+            AppError::PCloudError("uploadfile: empty metadata in response".to_string().into())
         })?;
         let id = entry.item_id();
         if entry.name != base_name {
@@ -797,7 +798,7 @@ impl CloudProvider for PCloudProvider {
                 .await?;
             let base = self.effective_base(http).ok_or(AppError::Unauthorized)?;
             let parent = resp.metadata.parentfolderid.ok_or_else(|| {
-                AppError::PCloudError("stat: response has no parentfolderid".to_string())
+                AppError::PCloudError("stat: response has no parentfolderid".to_string().into())
             })?;
             Ok::<_, AppError>((base, parent, resp.metadata.name))
         })??;
@@ -880,7 +881,7 @@ impl CloudProvider for PCloudProvider {
             .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let meta = self.entry_meta(http, &id).await?;
         let parent = meta.parentfolderid.ok_or_else(|| {
-            AppError::PCloudError("stat: response has no parentfolderid".to_string())
+            AppError::PCloudError("stat: response has no parentfolderid".to_string().into())
         })?;
         let parent = parent.to_string();
         // A self-copy makes the creation time "now" unless `ctime` is passed. If a change of only

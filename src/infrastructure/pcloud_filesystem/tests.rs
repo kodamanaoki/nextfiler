@@ -188,12 +188,15 @@ async fn other_result_codes_become_pcloud_error() {
     match err {
         AppError::PCloudError(m) => {
             assert!(
-                m.contains("listfolder"),
+                m.to_string().contains("listfolder"),
                 "should contain the method name: {m}"
             );
-            assert!(m.contains("2003"), "should contain the code: {m}");
             assert!(
-                m.contains("Access denied"),
+                m.to_string().contains("2003"),
+                "should contain the code: {m}"
+            );
+            assert!(
+                m.to_string().contains("Access denied"),
                 "should contain the message: {m}"
             );
         }
@@ -231,7 +234,7 @@ async fn http_level_failures_are_mapped() {
         .await
         .expect_err("500");
     assert!(
-        matches!(&err, AppError::PCloudError(m) if m.contains("500")),
+        matches!(&err, AppError::PCloudError(m) if m.to_string().contains("500")),
         "{err:?}"
     );
 }
@@ -1663,7 +1666,7 @@ async fn remove_empty_dir_uses_deletefolder() {
         .await
         .expect_err("2006");
     assert!(
-        matches!(&err, AppError::PCloudError(m) if m.contains("2006")),
+        matches!(&err, AppError::PCloudError(m) if m.to_string().contains("2006")),
         "{err:?}"
     );
     let err = provider

@@ -35,7 +35,7 @@
 compile_error!("the UDF on-disk structs are read assuming little endian");
 
 use super::{SharedSource, skip_or_io};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::archive_source::{SourceFailure, failure_or_io};
 use hadris_udf::descriptor::{
     DescriptorTag, ExtentType, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
@@ -93,7 +93,10 @@ impl<'a> UdfView<'a> {
     ) -> Result<Self, AppError> {
         let volume = UdfVolume::open(source).map_err(|e| {
             failure_or_io(&failure, e, |e| {
-                AppError::ArchiveError(format!("udf: {e:?}").into())
+                AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                    "error-detail-archive-damaged",
+                    format!("udf: {e:?}"),
+                ))
             })
         })?;
         let partition_start = volume.info().partition_start;
@@ -114,7 +117,10 @@ impl<'a> UdfView<'a> {
             .root_dir()
             .map_err(|e| {
                 failure_or_io(&failure, e, |e| {
-                    AppError::ArchiveError(format!("udf root: {e:?}").into())
+                    AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                        "error-detail-archive-damaged",
+                        format!("udf root: {e:?}"),
+                    ))
                 })
             })?
             .all_entries()
@@ -124,7 +130,10 @@ impl<'a> UdfView<'a> {
                 // `all_entries` silently ends at an unreadable FID, so check the record first
                 // here too.
                 failure_or_io(&failure, (), |()| {
-                    AppError::ArchiveError("udf root: the root directory has no parent FID".into())
+                    AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                        "error-detail-archive-damaged",
+                        "udf root: the root directory has no parent FID",
+                    ))
                 })
             })?;
 
@@ -152,7 +161,10 @@ impl<'a> UdfView<'a> {
     pub(super) fn read_dir(&self, dir: &IcbRef) -> Result<Vec<UdfEntry>, AppError> {
         let icb = self.read_icb(dir)?;
         if !icb.is_dir {
-            return Err(AppError::ArchiveError("udf: not a directory".into()));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf: not a directory",
+            )));
         }
         // The whole directory body is needed. `information_length` can be tampered with, so the
         // allocation is bounded by the image length (done by [`Self::read_bytes`]).
@@ -191,9 +203,10 @@ impl<'a> UdfView<'a> {
     ) -> Result<Vec<u8>, AppError> {
         let icb = self.read_icb(entry_icb)?;
         if icb.is_dir {
-            return Err(AppError::ArchiveError(
-                "udf: a directory cannot be read as a file".into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf: a directory cannot be read as a file",
+            )));
         }
         self.read_bytes(&icb, limit.unwrap_or(icb.size))
     }
@@ -212,14 +225,19 @@ impl<'a> UdfView<'a> {
         // so pass the identifier itself here to apply only the remaining checks (checksum,
         // version, reserved bytes, recorded position), and tell the kinds apart in the `match`
         // below.
-        tag.validate(identifier, block)
-            .map_err(|e| AppError::ArchiveError(format!("udf icb: {e:?}").into()))?;
+        tag.validate(identifier, block).map_err(|e| {
+            AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                format!("udf icb: {e:?}"),
+            ))
+        })?;
         // Check the CRC too. The crate's `validate_bytes` does the same in the same order, but
         // it is `pub(crate)` and out of reach.
         if tag.descriptor_crc_length > 0 && !tag.verify_crc(&buffer[DescriptorTag::SIZE..]) {
-            return Err(AppError::ArchiveError(
-                "udf icb: descriptor CRC mismatch".into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf icb: descriptor CRC mismatch",
+            )));
         }
 
         let (size, is_dir, allocation_type, alloc_offset, alloc_length, modified) = match identifier
@@ -249,9 +267,10 @@ impl<'a> UdfView<'a> {
                 )
             }
             other => {
-                return Err(AppError::ArchiveError(
-                    format!("udf icb: unexpected descriptor tag {other:?}").into(),
-                ));
+                return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                    "error-detail-archive-damaged",
+                    format!("udf icb: unexpected descriptor tag {other:?}"),
+                )));
             }
         };
 
@@ -261,9 +280,10 @@ impl<'a> UdfView<'a> {
             .checked_add(alloc_length)
             .filter(|end| *end <= buffer.len())
             .ok_or_else(|| {
-                AppError::ArchiveError(
-                    "udf icb: allocation descriptors point outside the sector".into(),
-                )
+                AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                    "error-detail-archive-damaged",
+                    "udf icb: allocation descriptors point outside the sector",
+                ))
             })?;
 
         Ok(Icb {
@@ -284,8 +304,12 @@ impl<'a> UdfView<'a> {
     /// of extent kinds directly.
     fn read_bytes(&self, icb: &Icb, limit: u64) -> Result<Vec<u8>, AppError> {
         let wanted = icb.size.min(limit).min(self.image_len);
-        let wanted = usize::try_from(wanted)
-            .map_err(|_| AppError::ArchiveError("udf entry does not fit in memory".into()))?;
+        let wanted = usize::try_from(wanted).map_err(|_| {
+            AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf entry does not fit in memory",
+            ))
+        })?;
         let partition_start = self.partition_start;
         gather_allocation(
             &icb.allocation,
@@ -304,9 +328,10 @@ impl<'a> UdfView<'a> {
     /// first — left to `read_exact`, even a broken image would get its allocation done.
     fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> Result<(), AppError> {
         if at.saturating_add(buffer.len() as u64) > self.image_len {
-            return Err(AppError::ArchiveError(
-                "udf: read past the end of the image".into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf: read past the end of the image",
+            )));
         }
         // `SharedSource` is a cloned handle holding a `RefCell` inside, so the reader can be taken
         // from `&self`.
@@ -410,9 +435,10 @@ fn gather_allocation(
         AllocationType::Short => SHORT_AD_SIZE,
         AllocationType::Long => LONG_AD_SIZE,
         AllocationType::Extended => {
-            return Err(AppError::ArchiveError(
-                "udf: extended allocation descriptors are not supported".into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf: extended allocation descriptors are not supported",
+            )));
         }
     };
 
@@ -451,9 +477,10 @@ fn gather_allocation(
 
         let Some((block, length)) = next else { break };
         if !seen_extents.insert(block) {
-            return Err(AppError::ArchiveError(
-                "udf: allocation extent descriptors form a cycle".into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "udf: allocation extent descriptors form a cycle",
+            )));
         }
         current = read_allocation_extent(block, length, read_block)?;
     }
@@ -495,7 +522,12 @@ fn read_allocation_extent(
 
     let tag = read_tag(&header);
     tag.validate(TagIdentifier::AllocationExtentDescriptor, block)
-        .map_err(|e| AppError::ArchiveError(format!("udf aed: {e:?}").into()))?;
+        .map_err(|e| {
+            AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                format!("udf aed: {e:?}"),
+            ))
+        })?;
 
     let declared = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
     let room = (extent_length as usize).saturating_sub(ALLOCATION_EXTENT_HEADER_SIZE);
@@ -503,14 +535,16 @@ fn read_allocation_extent(
     // would also make the CRC's covered range disagree with the declaration, mixing "broken but
     // passes" with "correct but fails".
     if declared > room {
-        return Err(AppError::ArchiveError(
-            "udf aed: allocation descriptors do not fit the extent".into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "udf aed: allocation descriptors do not fit the extent",
+        )));
     }
     if declared > MAX_ALLOCATION_EXTENT_BYTES {
-        return Err(AppError::ArchiveError(
-            "udf aed: allocation descriptor area is implausibly large".into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "udf aed: allocation descriptor area is implausibly large",
+        )));
     }
 
     let mut area = vec![0u8; ALLOCATION_EXTENT_HEADER_SIZE + declared];
@@ -520,14 +554,16 @@ fn read_allocation_extent(
     if crc_length != ALLOCATION_EXTENT_PAYLOAD_SIZE
         && crc_length != ALLOCATION_EXTENT_PAYLOAD_SIZE + declared
     {
-        return Err(AppError::ArchiveError(
-            "udf aed: unexpected descriptor CRC length".into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "udf aed: unexpected descriptor CRC length",
+        )));
     }
     if !tag.verify_crc(&area[DescriptorTag::SIZE..]) {
-        return Err(AppError::ArchiveError(
-            "udf aed: descriptor CRC mismatch".into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "udf aed: descriptor CRC mismatch",
+        )));
     }
 
     area.drain(..ALLOCATION_EXTENT_HEADER_SIZE);

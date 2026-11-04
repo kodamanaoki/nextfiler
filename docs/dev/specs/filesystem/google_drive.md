@@ -622,7 +622,7 @@ To call the internal async implementation from the synchronous signatures of `Fi
 
 ### 7.1 Error types
 
-`AppError::GoogleDriveError(String)` — covers the general Google Drive-related errors that cannot be sorted into an individual type in the table below
+`AppError::GoogleDriveError(ErrorDetail)` — covers the general Google Drive-related errors that cannot be sorted into an individual type in the table below
 (HTTP failure, network, JSON parse failure, etc.). Those that the UI handles differently, such as authentication and insufficient scope, are
 dropped to dedicated variants (the table below).
 

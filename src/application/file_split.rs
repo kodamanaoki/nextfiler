@@ -216,7 +216,7 @@ pub fn split_file(
     // being detected by the check below, "is there no same name in the same folder" (#868 review
     // P1).
     if !is_plain_child_name(base_name) {
-        return Err(AppError::InvalidFileName(base_name.to_string()));
+        return Err(AppError::InvalidFileName(base_name.to_string().into()));
     }
     if part_size == 0 {
         return Err(AppError::SplitTooManyParts(size_display.to_string()));
@@ -524,11 +524,11 @@ pub fn join_files(
 ) -> Result<PathBuf, AppError> {
     let w_fs = writable(fs)?;
     let (base, _) = parse_part_name(selected_part)
-        .ok_or_else(|| AppError::InvalidFileName(selected_part.to_string()))?;
+        .ok_or_else(|| AppError::InvalidFileName(selected_part.to_string().into()))?;
     // The output name is limited to one segment directly under the current (the same reason as the
     // split side. #868 review P1).
     if !is_plain_child_name(out_name) {
-        return Err(AppError::InvalidFileName(out_name.to_string()));
+        return Err(AppError::InvalidFileName(out_name.to_string().into()));
     }
 
     let equivalence = fs.name_equivalence();
@@ -1192,7 +1192,7 @@ mod tests {
             )
             .expect_err("A base name pointing outside the current is rejected");
             assert!(
-                matches!(err, AppError::InvalidFileName(ref n) if n == name),
+                matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == name),
                 "{name}"
             );
             assert!(
@@ -1213,7 +1213,7 @@ mod tests {
             )
             .expect_err("An output name pointing outside the current is rejected");
             assert!(
-                matches!(err, AppError::InvalidFileName(ref n) if n == name),
+                matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == name),
                 "{name}"
             );
         }
@@ -1277,7 +1277,9 @@ mod tests {
         )
         .expect_err("Number 0 is not a sequence of this convention");
 
-        assert!(matches!(err, AppError::InvalidFileName(ref n) if n == "report.pdf.000"));
+        assert!(
+            matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == "report.pdf.000")
+        );
         assert!(
             !fs.get_calls()
                 .iter()

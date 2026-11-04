@@ -506,7 +506,7 @@ When `GraphWriter` is dropped, the runtime is released at the same time.
 
 ### 7.1 Error type
 
-`AppError::OneDriveError(String)` — covers all OneDrive-related errors.
+`AppError::OneDriveError(ErrorDetail)` — covers all OneDrive-related errors.
 
 ### 7.2 Kinds of errors
 

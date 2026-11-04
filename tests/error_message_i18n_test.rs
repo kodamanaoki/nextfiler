@@ -123,11 +123,24 @@ fn match_bracket(masked: &str, open: usize) -> Option<usize> {
 /// [`ErrorDetail`]: nextfiler::domain::error::ErrorDetail
 const MARKERS: &[&str] = &["AppError::", "ErrorDetail::"];
 
+/// The prefixes the English check adds to [`MARKERS`] (#2972).
+///
+/// - `io::Error::` — an `io::Error` built from a literal reaches `{$message}` through
+///   `AppError::Io`, and much of it is built away from any `AppError::` (`Write` implementations,
+///   helper functions) and arrives through `?`.
+/// - `P::make_error` — the error constructor of the Graph file systems, which builds a
+///   `SharePointError` / `OneDriveError` without the variant being spelled at the call site.
+const ENGLISH_EXTRA_MARKERS: &[&str] = &["io::Error::", "P::make_"];
+
 fn error_spans(lexed: &Lexed) -> Vec<ErrorSpan> {
+    spans_of(lexed, MARKERS)
+}
+
+fn spans_of(lexed: &Lexed, markers: &[&str]) -> Vec<ErrorSpan> {
     let masked = &lexed.masked;
     let bytes = masked.as_bytes();
     let mut out = Vec::new();
-    for marker in MARKERS {
+    for marker in markers {
         let mut from = 0usize;
         while let Some(rel) = masked[from..].find(marker) {
             let at = from + rel;
@@ -434,6 +447,328 @@ fn scanner_handles_nested_error_construction() {
             ("AppError::Unknown".to_string(), "失敗".to_string()),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// 3. English prose in a payload (#2972)
+// ---------------------------------------------------------------------------
+//
+// The payload is inserted into the body as is, so English written here shows up under every other
+// locale (`アーカイブエラーが発生しました: Not a valid CAB file`), the mirror image of the Japanese
+// hole above.
+//
+// This check differs from the Japanese one in two ways, both forced by English being the language
+// the code and the tests are written in:
+//
+// - **Test code is left out**: expected failures in tests are legitimately English, and nothing of
+//   them reaches a user. The exclusion here is by path and `#[cfg(test)]`; if it misses a test
+//   module the result is a noisy failure, not a silent pass.
+// - **Whether a literal is "prose" is judged by shape**: a key, an argument name of `key_with`, a
+//   `scheme://` address, or text with no word left once the placeholders are stripped is data.
+//
+// English that has to stay is declared at the site with `ErrorDetail::with_diagnostic`, so there is
+// no allowlist that can go stale, and searching for that name lists all of it.
+//
+// A literal bound to a variable before it reaches the payload is not seen, as with the Japanese
+// check.
+
+/// How many English literals are still waiting to move to the catalogs (#2972).
+///
+/// The migration runs over several PRs, so this is an exact count rather than zero: a new literal
+/// fails right away, and a moved one has to lower this. When it reaches 0 the constant goes away.
+const REMAINING_ENGLISH_PROSE: usize = 264;
+
+/// Whether a source file only exists for tests.
+fn is_test_path(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    rel.starts_with("tests/")
+        || rel.starts_with("src/tests/")
+        || rel.contains("/tests/")
+        || rel.contains("_test/")
+        || base == "tests.rs"
+        || base == "mock.rs"
+        || base.ends_with("_tests.rs")
+        || base.ends_with("_test.rs")
+}
+
+/// The byte ranges of the items carrying `#[cfg(test)]` that have a body in this file.
+fn test_item_ranges(masked: &str) -> Vec<(usize, usize)> {
+    const ATTRIBUTE: &str = "#[cfg(";
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = masked[from..].find(ATTRIBUTE) {
+        let at = from + rel;
+        from = at + ATTRIBUTE.len();
+        // `#[cfg(test)]` and `#[cfg(all(test, windows))]`, not `#[cfg(not(test))]`.
+        if !masked[from..].starts_with("test)") && !masked[from..].starts_with("all(test") {
+            continue;
+        }
+        let open = masked[from..].find('{').map(|i| from + i);
+        let semicolon = masked[from..].find(';').map(|i| from + i);
+        match (open, semicolon) {
+            // `#[cfg(test)] mod tests;` — the body is another file, which `is_test_path` covers.
+            (Some(open), Some(semicolon)) if semicolon < open => {}
+            (Some(open), _) => {
+                if let Some(close) = match_bracket(masked, open) {
+                    out.push((at, close));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text left once the `{…}` placeholders and the `\x` escapes are removed.
+fn without_placeholders(literal: &str) -> String {
+    let mut out = String::new();
+    let mut chars = literal.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '\\' => {
+                chars.next();
+                out.push(' ');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn has_a_word(text: &str) -> bool {
+    let mut run = 0usize;
+    for c in text.chars() {
+        run = if c.is_ascii_alphabetic() { run + 1 } else { 0 };
+        if run >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `error-detail-foo`, `search-unsupported-base`: the shape of a catalog key.
+fn is_key_shaped(literal: &str) -> bool {
+    literal.contains('-')
+        && literal.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// `gdrive://{id}`, `sftp://{host}:{port}`: an address carried as data.
+fn is_address(literal: &str) -> bool {
+    literal.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !rest.contains(' ')
+    })
+}
+
+/// Whether a literal directly inside `variant` is English prose that belongs in a catalog.
+fn is_english_prose(variant: &str, literal: &str) -> bool {
+    if variant == "ErrorDetail::with_diagnostic" {
+        return false;
+    }
+    if is_key_shaped(literal) || is_address(literal) {
+        return false;
+    }
+    // The argument names of `key_with` and `Localized` (`vec![("message", …)]`).
+    if matches!(variant, "ErrorDetail::key_with" | "ErrorDetail::Localized")
+        && literal.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return false;
+    }
+    has_a_word(&without_placeholders(literal))
+}
+
+/// Collects the English literals of one production source.
+fn english_prose_in(src: &str) -> Vec<(usize, String, String)> {
+    let lexed = lex(src);
+    let markers: Vec<&str> = MARKERS
+        .iter()
+        .chain(ENGLISH_EXTRA_MARKERS)
+        .copied()
+        .collect();
+    let spans = spans_of(&lexed, &markers);
+    let test_items = test_item_ranges(&lexed.masked);
+    let mut out = Vec::new();
+    for literal in &lexed.literals {
+        // The innermost span decides: in `AppError::X(ErrorDetail::key("…"))` the literal is a key
+        // of `key`, not a payload of `X`.
+        let Some(span) = spans
+            .iter()
+            .filter(|s| literal.start >= s.start && literal.start < s.end)
+            .min_by_key(|s| s.end - s.start)
+        else {
+            continue;
+        };
+        if test_items
+            .iter()
+            .any(|(from, to)| span.at >= *from && span.at <= *to)
+        {
+            continue;
+        }
+        if is_english_prose(&span.variant, &literal.value) {
+            out.push((
+                line_of(src, span.at),
+                span.variant.clone(),
+                literal.value.clone(),
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn app_error_payloads_carry_no_english_prose_beyond_the_remaining_count() {
+    let mut report = String::new();
+    let mut count = 0usize;
+    let mut files = 0usize;
+
+    for path in rust_files() {
+        let rel_path = rel(&path);
+        if is_test_path(&rel_path) {
+            continue;
+        }
+        files += 1;
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        for (line, variant, value) in english_prose_in(&src) {
+            count += 1;
+            report.push_str(&format!("  {rel_path}:{line}  {variant}  {value:?}\n"));
+        }
+    }
+
+    assert!(files >= 300, "only {files} production files were scanned");
+    assert!(
+        count == REMAINING_ENGLISH_PROSE,
+        "{count} English literals in error payloads (expected {REMAINING_ENGLISH_PROSE}). A new one \
+         shows English under every locale: add an `error-detail-*` key to every catalog and pass \
+         `ErrorDetail::key`, or `ErrorDetail::with_diagnostic` for a technical token the user cannot \
+         act on. If you moved some to the catalogs, lower `REMAINING_ENGLISH_PROSE`:\n{report}"
+    );
+}
+
+fn english(src: &str) -> Vec<String> {
+    english_prose_in(src)
+        .into_iter()
+        .map(|(_, _, value)| value)
+        .collect()
+}
+
+#[test]
+fn english_scanner_flags_prose_in_each_kind_of_payload() {
+    for (src, expected) in [
+        (
+            r#"AppError::ArchiveError("Not a valid CAB file".into())"#,
+            "Not a valid CAB file",
+        ),
+        (
+            r#"AppError::ArchiveError(format!("Entry not found: {path}").into())"#,
+            "Entry not found: {path}",
+        ),
+        (
+            r#"std::io::Error::other("WPD folder is not empty")"#,
+            "WPD folder is not empty",
+        ),
+        (
+            r#"io::Error::new(kind, format!("hashcash task: {e}"))"#,
+            "hashcash task: {e}",
+        ),
+        (
+            r#"P::make_error(format!("Failed to rename: {body}").into())"#,
+            "Failed to rename: {body}",
+        ),
+        (r#"ErrorDetail::Raw("boom".into())"#, "boom"),
+    ] {
+        assert_eq!(english(src), vec![expected.to_string()], "{src}");
+    }
+}
+
+#[test]
+fn english_scanner_leaves_data_keys_and_declared_diagnostics_alone() {
+    for src in [
+        r#"AppError::ArchiveError(ErrorDetail::key("error-detail-cab-invalid"))"#,
+        r#"AppError::InvalidPath(ErrorDetail::key("search-unsupported-base"))"#,
+        r#"ErrorDetail::key_with("error-detail-x", vec![("message", e.to_string())])"#,
+        r#"ErrorDetail::with_diagnostic("error-detail-x", format!("udf aed: {e:?}"))"#,
+        r#"AppError::PathNotFound(format!("gdrive://{id}"))"#,
+        r#"AppError::ConnectionNotRegistered(format!("sftp://{host}:{port}"))"#,
+        r#"AppError::Unknown(format!("{}: {}", a, b).into())"#,
+        r#"AppError::Unknown(format!("{e:?}\n").into())"#,
+    ] {
+        assert_eq!(english(src), Vec::<String>::new(), "{src}");
+    }
+}
+
+#[test]
+fn english_scanner_flags_prose_in_the_arguments_of_a_key() {
+    // The key is fine, a sentence in its arguments is not.
+    let src =
+        r#"ErrorDetail::key_with("error-detail-x", vec![("reason", "out of space".to_string())])"#;
+    assert_eq!(english(src), vec!["out of space".to_string()]);
+}
+
+#[test]
+fn english_scanner_skips_test_items_but_not_the_code_around_them() {
+    let src = r#"
+fn real() { AppError::Unknown("shown to the user".into()); }
+#[cfg(test)]
+mod tests {
+    fn fixture() { AppError::Unknown("expected in a test".into()); }
+}
+"#;
+    assert_eq!(english(src), vec!["shown to the user".to_string()]);
+
+    let src = r#"
+#[cfg(all(test, windows))]
+mod tests { fn fixture() { AppError::Unknown("expected in a test".into()); } }
+#[cfg(not(test))]
+fn real() { AppError::Unknown("shown to the user".into()); }
+"#;
+    assert_eq!(english(src), vec!["shown to the user".to_string()]);
+
+    // A declaration without a body must not swallow what follows it.
+    let src = r#"
+#[cfg(test)]
+mod tests;
+fn real() { AppError::Unknown("shown to the user".into()); }
+"#;
+    assert_eq!(english(src), vec!["shown to the user".to_string()]);
+}
+
+#[test]
+fn test_only_paths_are_told_apart_from_production_ones() {
+    for rel in [
+        "tests/foo.rs",
+        "src/tests/mocks/x.rs",
+        "src/infrastructure/box_filesystem/tests.rs",
+        "src/infrastructure/mega_filesystem/client_tests.rs",
+        "src/infrastructure/sftp_filesystem/server_test.rs",
+        "src/application/job_manager_test/basic_ops_tests.rs",
+        "src/infrastructure/connection_filesystem/mock.rs",
+    ] {
+        assert!(is_test_path(rel), "{rel}");
+    }
+    for rel in [
+        "src/domain/error.rs",
+        "src/infrastructure/cab_provider.rs",
+        "src/infrastructure/latest_files.rs",
+    ] {
+        assert!(!is_test_path(rel), "{rel}");
+    }
 }
 
 // The pinning test of `contains_japanese` itself (which scripts it picks up) is in

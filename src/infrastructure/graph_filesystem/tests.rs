@@ -39,8 +39,8 @@ impl GraphProvider for TestProvider {
 
     const SERVICE_NAME: &'static str = "TestGraph";
 
-    fn make_error(msg: String) -> AppError {
-        AppError::InternalError(msg.into())
+    fn make_error(msg: crate::domain::error::ErrorDetail) -> AppError {
+        AppError::InternalError(msg)
     }
 
     fn should_refresh_on_unauthorized() -> bool {

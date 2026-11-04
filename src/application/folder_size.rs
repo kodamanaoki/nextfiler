@@ -175,7 +175,7 @@ impl FolderSizeTotals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSizeEntry {
     pub target: FolderSizeTarget,
-    pub outcome: Result<FolderSizeTotals, String>,
+    pub outcome: Result<FolderSizeTotals, crate::domain::error::ErrorDetail>,
 }
 
 /// In allocation mode (with a tally), the interval, in number of files, at which intermediate

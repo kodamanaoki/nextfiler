@@ -11,7 +11,7 @@
 //!   not) be saved. It is never written to the file and ends with the process. Lookups
 //!   ([`FingerprintStore::get`]) check it first.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::json_file::{
     StoreLoadProblem, load_json_for_cache, write_json_atomically,
 };
@@ -133,10 +133,13 @@ impl FingerprintStore {
     /// An original that could not be read or preserved is not overwritten in this session.
     fn refuse_if_not_writable(&self) -> Result<(), AppError> {
         if matches!(self.load_problem, Some(StoreLoadProblem::NotWritable)) {
-            return Err(AppError::Io(std::io::Error::other(format!(
-                "refusing to overwrite {}: the existing file could not be read or preserved",
-                self.file_path.display()
-            ))));
+            return Err(AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-refuse-overwrite",
+                    vec![("path", self.file_path.display().to_string())],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            ));
         }
         Ok(())
     }

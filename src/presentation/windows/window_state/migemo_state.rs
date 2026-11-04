@@ -23,8 +23,8 @@ pub enum MigemoStatus {
     Loading,
     /// Usable. The `usize` is the number of registered readings.
     Ready(usize),
-    /// The load failed. The string is the reason (shown in the settings dialog).
-    Failed(String),
+    /// The load failed. Holds the reason, resolved when the settings dialog draws it.
+    Failed(crate::domain::error::ErrorDetail),
 }
 
 /// A dictionary slot with a generation.
@@ -169,7 +169,7 @@ impl MigemoState {
                         }
                         Err(err) => {
                             log::warn!("migemo dictionary load failed: {err}");
-                            slot.status = MigemoStatus::Failed(err.to_string());
+                            slot.status = MigemoStatus::Failed(err.as_detail());
                             slot.dictionary = None;
                             false
                         }
@@ -197,7 +197,9 @@ impl MigemoState {
         if !spawned {
             self.replace(|slot| {
                 if slot.generation == generation {
-                    slot.status = MigemoStatus::Failed("failed to start loader thread".to_string());
+                    slot.status = MigemoStatus::Failed(crate::domain::error::ErrorDetail::key(
+                        "error-detail-migemo-loader-start-failed",
+                    ));
                 }
             });
         }

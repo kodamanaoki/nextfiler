@@ -31,7 +31,7 @@ The main ones are listed (the definition of `AppError` is authoritative for the 
 
 | Variant | Fields | Where it is used |
 |-----------|----------|---------|
-| `Io(io::Error)` | automatic conversion by `#[from]` | I/O operations of `std::fs` and the Win32 API |
+| `Io(io::Error)` | automatic conversion by `#[from]`, or an `ErrorDetail` carried inside through `into_io` | I/O operations of `std::fs` and the Win32 API |
 | `PermissionDenied(String)` | Path information | No read / write permission |
 | `PathNotFound(String)` | Path information | The file or directory does not exist |
 | `AlreadyExists(String)` | Path information | A file or directory with the same name exists |
@@ -45,17 +45,17 @@ The main ones are listed (the definition of `AppError` is authoritative for the 
 | `GoogleDriveNotDownloadable(Option<String>)` | Item name (`None` if it cannot be looked up) | Download of an item that exists only on Drive and **does not support export either** (#1868. 403 `fileNotDownloadable`). It is the same 403 as insufficient scope, so it is separated by type. **The key is split by whether a name is present** (PR#1876 review P2)—inserting an empty string would produce a broken sentence like "'' is …" (an empty quoted name). In #1874 Google Docs / Sheets / Slides and the like became exportable through `export`, so **the text does not name those** (what remains are Forms, Sites, etc.) |
 | `GoogleDriveExportTooLarge(Option<String>)` | Item name (`None` if it cannot be looked up) | The 10 MB limit of an export (`files/{id}/export`) was exceeded (#1874. 403 `exportSizeLimitExceeded`). It is the **same 403 as the two above but the user's next move differs** (not signing in again or giving up, but "download it from the browser"), so without separating it the raw JSON would be shown |
 | `InvalidPath(ErrorDetail)` | Detail text (key or raw string) | A path that cannot be parsed or is malformed |
-| `InvalidFileName(String)` | File name | A file name the OS does not accept |
+| `InvalidFileName(ErrorDetail)` | Detail text (key with the name, or the raw name) | A file name the OS does not accept |
 | `OperationCancelled` | — | The user canceled the progress dialog |
 | `ArchiveError(ErrorDetail)` | Detail text (key or raw string) | ZIP read / write failure |
-| `ConfigError(String)` | Error message | Failure to read or parse the settings file |
+| `ConfigError(ErrorDetail)` | Detail text (key or raw string) | Failure to read or parse the settings file |
 | `Unknown(ErrorDetail)` | Detail text (key or raw string) | Unknown cause (use minimally) |
 | `InternalError(ErrorDetail)` | Detail text (key or raw string) | An unexpected internal state such as Mutex poisoning |
-| `SharePointError(String)` | Error message | SharePoint Graph API error |
-| `OneDriveError(String)` | Error message | OneDrive Graph API error |
-| `GoogleDriveError(String)` | Error message | Google Drive REST API error |
-| `DropboxError(String)` | Error message | Dropbox REST API error |
-| `BoxError(String)` | Error message | Box REST API error |
+| `SharePointError(ErrorDetail)` | Detail text (key or raw string) | SharePoint Graph API error |
+| `OneDriveError(ErrorDetail)` | Detail text (key or raw string) | OneDrive Graph API error |
+| `GoogleDriveError(ErrorDetail)` | Detail text (key or raw string) | Google Drive REST API error |
+| `DropboxError(ErrorDetail)` | Detail text (key or raw string) | Dropbox REST API error |
+| `BoxError(ErrorDetail)` | Detail text (key or raw string) | Box REST API error |
 | `Unsupported` | — | An operation not implemented on this file system |
 | `ShellEnumUnsupported(String)` | Display name | An item of the shell namespace does not support enumeration (its parsing name can be resolved but it cannot be bound to the enumeration handler. #1572) |
 | `RecycleBinItemNotOpenable` | — | An attempt to open an item in the Recycle Bin (#1672). It takes no argument because what arrives is the `$R…` internal representation and there is no name that can be shown |
@@ -130,7 +130,22 @@ Err(AppError::ArchiveError(ErrorDetail::key_with(
 // Strings that are not to be translated (from the OS / an external API, paths, item names) are Raw. There are `From<String>` /
 // `From<&str>`, so `.into()` is enough.
 Err(AppError::AuthenticationError(e.to_string().into()))
+
+// A failure the user cannot act on beyond reporting it: a translated sentence plus one technical token in `{$detail}`
+Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+    "error-detail-archive-damaged",
+    "udf icb: descriptor CRC mismatch",
+)))
+
+// A failure that has to travel as an `io::Error` (`Write`, or code that dispatches on `kind()`)
+Err(AppError::Io(
+    ErrorDetail::key("error-detail-fs-no-write").into_io(io::ErrorKind::Unsupported),
+))
 ```
+
+`ErrorDetail::with_diagnostic` is the only way English prose written in this repository may stay in a payload, so searching for that name lists all of it. Reserve it for failures where the words carry nothing the user can use; anything with a next step gets a full sentence in the catalog.
+
+`into_io` wraps the detail in [`IoDetail`](../../../src/domain/error.rs), which keeps `kind()` and hands the key to `{$message}` at the one place that reads `Io`. Do not rebuild such an `io::Error` with `io::Error::new(e.kind(), e.to_string())`: `Display` prints the key, so the raw key reaches the screen. Use `duplicate_io_error`, and wrap an `AppError` with `io::Error::other(error)` rather than `io::Error::other(error.to_string())`.
 
 ### Do not resolve at creation time
 
@@ -156,16 +171,19 @@ The arguments of `ErrorDetail::key_with` are strings that are not translated, so
 
 Also do not create a consumer that **holds** an already-resolved string. `ViewPlaceholder::Error` holds the key and arguments and
 resolves them with `ErrorPresenter::localize_parts` at every draw (if it held a string, it would stay stuck in the old language
-even after the language is switched).
+even after the language is switched). The reasons kept per item for a later row or toast (`FileHashEntry`, `FolderSizeEntry`, the
+checksum verdicts, `CreateDirsOutcome::failed`) are `ErrorDetail`s for the same reason: take them with `AppError::as_detail()`,
+not `to_string()`.
 
 ### What binds this
 
 | Test | What makes it fail |
 | --- | --- |
 | [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | A string literal containing Japanese inside the parentheses that follow `AppError::<variant>` / `ErrorDetail::<…>` |
+| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) (English, #2972) | English prose in production code inside `AppError::…` / `ErrorDetail::…` / `io::Error::…` / `P::make_error`, other than `with_diagnostic`. The migration runs over several PRs, so it holds the exact count still waiting (`REMAINING_ENGLISH_PROSE`) |
 | [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | When the language is switched after creation, the outer text and the detail text (including the cause nested in `{$cause}` of a wrapper type, #2363) do not follow together |
 | `error_detail_messages_are_translated_in_the_reference_locale` (`i18n.rs`) | Japanese remaining in an `error-detail-*` of the en catalog |
-| [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | A key returned by `message_key()` that is in neither the ja nor the en catalog (#1868). **A misspelling still passes the type check and breaks only when that error actually occurs**—`all_locales_have_identical_message_keys` looks only at the agreement between ja and en, so a key missing from both slips through |
+| [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | A key returned by `message_key()` (#1868) or an `error-detail-*` key written in `src/` (#2972) that is missing from a catalog. **A misspelling still passes the type check and breaks only when that error actually occurs**—`all_locales_have_identical_message_keys` looks only at the agreement between ja and en, so a key missing from both slips through |
 
 The check for Japanese literals does not distinguish by variant (it is uniform). The `{$name}` / `{$path}` family of payloads is
 data, so Japanese would in principle be fine, but holding that distinction mechanically would lean toward silently passing when the table drifts,
@@ -212,7 +230,7 @@ Add context when converting an `Option` into a `Result`.
 ```rust
 // infrastructure/local_filesystem/crud.rs
 path.parent()
-    .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".into()))?;
+    .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-path-no-parent")))?;
 ```
 
 ### 4. Conditional branching with `match` (retry, fallback)

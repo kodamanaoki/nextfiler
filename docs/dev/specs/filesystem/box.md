@@ -432,7 +432,7 @@ cooperates with `write()`/`flush()` through an mpsc + ACK channel.
 
 ### 7.1 Error types
 
-`AppError::BoxError(String)` — covers all Box-related errors.
+`AppError::BoxError(ErrorDetail)` — covers all Box-related errors.
 
 | Error situation | Returned type |
 | --- | --- |

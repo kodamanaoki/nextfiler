@@ -5,7 +5,7 @@
 //! `REPARSE_DATA_BUFFER` (MountPoint form) is assembled by hand and written with
 //! `FSCTL_SET_REPARSE_POINT`.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::link::LinkKind;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::win32_path;
@@ -104,10 +104,10 @@ fn is_unc(target: &Path) -> bool {
 /// the folder was left is written to the log.
 fn create_junction(link_path: &Path, target: &Path) -> Result<(), AppError> {
     if is_unc(target) {
-        return Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Junctions cannot point at a network path",
-        )));
+        return Err(AppError::Io(
+            ErrorDetail::key("error-detail-junction-network")
+                .into_io(std::io::ErrorKind::Unsupported),
+        ));
     }
 
     std::fs::create_dir(link_path).map_err(AppError::Io)?;

@@ -45,6 +45,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+mod common;
+
 /// The scan target. The file that defines `AppError::message_key`.
 const ERROR_SOURCE: &str = "src/domain/error.rs";
 
@@ -144,6 +146,96 @@ fn every_message_key_exists_in_every_catalog() {
              would be shown on screen at run time): {missing:#?}"
         );
     }
+}
+
+/// The whole `error-detail-*` names written in a source (#2972).
+///
+/// A literal of that shape anywhere counts, not only inside `ErrorDetail::key(…)`: a key is also
+/// kept in a `const` and passed by name (`ENCRYPTED_LIBRARY_KEY` in Seafile). A prefix used to
+/// test a resolved message (`"error-detail-"`) ends in a hyphen and is not a key.
+///
+/// A literal passed straight to `ErrorDetail::key` / `key_with` / `with_diagnostic` counts whatever
+/// its name is (`file-verify-identity-unknown` in the job).
+fn detail_keys_in(source: &str) -> Vec<String> {
+    let lexed = common::lex(source);
+    lexed
+        .literals
+        .iter()
+        .filter(|literal| {
+            // `start` is just after the opening quote.
+            let before = lexed.masked[..literal.start.saturating_sub(1)].trim_end();
+            let passed_as_a_key = [
+                "ErrorDetail::key(",
+                "ErrorDetail::key_with(",
+                "ErrorDetail::with_diagnostic(",
+            ]
+            .iter()
+            .any(|call| before.ends_with(call));
+            let value = &literal.value;
+            passed_as_a_key
+                || (value.starts_with("error-detail-")
+                    && !value.ends_with('-')
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        })
+        .map(|literal| literal.value.clone())
+        .collect()
+}
+
+/// A misspelled `ErrorDetail::key` compiles and shows the raw key on screen only when that failure
+/// actually happens, the same hole as `message_key` above.
+#[test]
+fn every_error_detail_key_written_in_the_source_exists_in_every_catalog() {
+    let mut keys = BTreeSet::new();
+    for path in common::rust_files() {
+        // The integration tests hold made-up keys as scanner fixtures.
+        if common::rel(&path).starts_with("tests/") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        keys.extend(detail_keys_in(&source));
+    }
+    assert!(
+        keys.len() >= 20,
+        "only {} `error-detail-*` keys were picked up; the extractor is suspected broken",
+        keys.len()
+    );
+
+    for catalog in CATALOGS {
+        let text = std::fs::read_to_string(repo_root().join(catalog))
+            .unwrap_or_else(|e| panic!("cannot read {catalog}: {e}"));
+        let ids = message_ids(&text);
+        let missing: Vec<&String> = keys.iter().filter(|k| !ids.contains(*k)).collect();
+        assert!(
+            missing.is_empty(),
+            "{catalog}: an `error-detail-*` key written in the source is not in the catalog (a raw \
+             key would be shown on screen at run time): {missing:#?}"
+        );
+    }
+}
+
+#[test]
+fn detail_key_extractor_takes_keys_and_leaves_prefixes() {
+    let source = r#"
+        const KEY: &str = "error-detail-from-a-const";
+        // "error-detail-in-a-comment"
+        ErrorDetail::key("error-detail-inline");
+        assert!(!message.contains("error-detail-"));
+        AppError::Unknown("error-detail-with a space".into());
+        ErrorDetail::key(
+            "a-key-with-another-prefix",
+        );
+    "#;
+    assert_eq!(
+        detail_keys_in(source),
+        vec![
+            "error-detail-from-a-const".to_string(),
+            "error-detail-inline".to_string(),
+            "a-key-with-another-prefix".to_string()
+        ]
+    );
 }
 
 #[test]

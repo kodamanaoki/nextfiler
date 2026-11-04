@@ -63,7 +63,7 @@ fn panic_error_copy(err: &AppError) -> AppError {
         // The caller passes only what went through `is_job_panic`. Even if something else comes in
         // by chance, the purpose is to release the wait, so it falls to a form whose wording is
         // readable.
-        other => AppError::InternalError(crate::domain::error::ErrorDetail::Raw(other.to_string())),
+        other => AppError::InternalError(other.as_detail()),
     }
 }
 
@@ -398,7 +398,7 @@ mod tests {
         assert!(is_job_panic(&panic_err()));
         assert!(!is_job_panic(&AppError::OperationCancelled));
         assert!(!is_job_panic(&AppError::InternalError(ErrorDetail::key(
-            "error-detail-something-else"
+            "error-detail-not-signed-in"
         ))));
         assert!(!is_job_panic(&AppError::InternalError(ErrorDetail::Raw(
             JOB_PANICKED_KEY.to_string()
@@ -918,7 +918,7 @@ mod tests {
 
         for err in [
             AppError::OperationCancelled,
-            AppError::InternalError(ErrorDetail::key("error-detail-something-else")),
+            AppError::InternalError(ErrorDetail::key("error-detail-not-signed-in")),
         ] {
             FileOperationController::handle_file_op_complete(
                 &mut state,

@@ -41,6 +41,7 @@
 //! file I/O) so that it is not tied up while that stalls on a NAS. If only an out-of-proc handler
 //! stalls, the worker pumps sent messages while waiting in COM, so the UI is not made to wait.
 
+use crate::domain::error::ErrorDetail;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -337,9 +338,13 @@ impl HandlerSession {
                 worker_main(loader, rx, tid_tx, &w_holder, &w_outcome, notify);
                 drop(keep_alive);
             })?;
-        let thread_id = tid_rx
-            .recv()
-            .map_err(|_| std::io::Error::other("preview handler worker exited before start"))?;
+        let thread_id = tid_rx.recv().map_err(|_| {
+            ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "preview handler worker exited before start",
+            )
+            .into_io(std::io::ErrorKind::Other)
+        })?;
         Ok(Self {
             id,
             tx,

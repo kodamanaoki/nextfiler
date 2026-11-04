@@ -1,5 +1,5 @@
 use crate::domain::FileSystem;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -294,13 +294,13 @@ pub trait ArchiveProvider: Send + Sync {
         _limit: u64,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        Err(AppError::ArchiveError(
+        Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
             format!(
                 "bounded read is not supported by this archive provider: {}",
                 entry_path.display()
-            )
-            .into(),
-        ))
+            ),
+        )))
     }
 
     /// Reads each entry of `entry_paths` in bulk **up to the first `limit` bytes** and delivers them
@@ -361,14 +361,14 @@ pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
 /// the message are carried over, and for the rest the message is.
 fn duplicate_error(error: &AppError) -> AppError {
     match error {
-        AppError::Io(e) => AppError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        AppError::Io(e) => AppError::Io(crate::domain::error::duplicate_io_error(e)),
         AppError::ArchiveError(detail) => AppError::ArchiveError(detail.clone()),
         AppError::ArchivePasswordRequired(name) => AppError::ArchivePasswordRequired(name.clone()),
         AppError::ArchivePasswordIncorrect(name) => {
             AppError::ArchivePasswordIncorrect(name.clone())
         }
         AppError::OperationCancelled => AppError::OperationCancelled,
-        other => AppError::ArchiveError(other.to_string().into()),
+        other => AppError::ArchiveError(other.as_detail()),
     }
 }
 

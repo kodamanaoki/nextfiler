@@ -52,7 +52,7 @@ pub(crate) async fn create_upload_session(
 
     let token = auth_service
         .get_access_token()
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        .map_err(|e| e.to_io_error(std::io::ErrorKind::Other))?;
 
     #[derive(serde::Deserialize)]
     struct UploadSession {

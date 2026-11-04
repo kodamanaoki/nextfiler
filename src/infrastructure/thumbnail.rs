@@ -19,7 +19,7 @@ use crate::application::preview::{MAX_IMAGE_BYTES, PreviewCategory, classify_ext
 use crate::application::roles_updater::{
     RoleEntryFs, RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::system_icon::resolve_icon;
 use crate::infrastructure::wic_image;
@@ -215,10 +215,13 @@ impl Drop for ReadingGuard<'_> {
 }
 
 fn cancelled_read() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Interrupted,
-        "archive thumbnail job was cancelled",
-    ))
+    AppError::Io(
+        ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "archive thumbnail job was cancelled",
+        )
+        .into_io(std::io::ErrorKind::Interrupted),
+    )
 }
 
 impl ArchiveReadCoordinator {
@@ -370,9 +373,13 @@ impl ArchiveReadCoordinator {
         for i in missing {
             deliver(
                 i,
-                Err(AppError::Io(std::io::Error::other(
-                    "archive entry was not delivered",
-                ))),
+                Err(AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        "archive entry was not delivered",
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )),
             );
         }
     }
@@ -476,17 +483,23 @@ impl ThumbnailResolver {
     ) -> Result<Box<dyn ThumbBitmap>, AppError> {
         let bytes = ARCHIVE_READS.read(fs, path, MAX_IMAGE_BYTES + 1, cancel)?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "archive image entry exceeds the size cap",
-            )));
+            return Err(AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    "archive image entry exceeds the size cap",
+                )
+                .into_io(std::io::ErrorKind::InvalidData),
+            ));
         }
         let dib =
             wic_image::decode_image_to_dib(&bytes, Some(size.max(1) as u32)).map_err(|_| {
-                AppError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "archive image entry could not be decoded",
-                ))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        "archive image entry could not be decoded",
+                    )
+                    .into_io(std::io::ErrorKind::InvalidData),
+                )
             })?;
         Ok(Box::new(dib))
     }

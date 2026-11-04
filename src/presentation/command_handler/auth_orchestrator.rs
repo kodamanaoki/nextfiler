@@ -1,6 +1,6 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthToken, ServiceType};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -160,7 +160,10 @@ impl AuthenticationOrchestrator {
                 let mut locked = auth_thread_handle.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = locked.take() {
                     match t.join().unwrap_or_else(|_| {
-                        Err(AppError::InternalError("auth thread panicked".into()))
+                        Err(AppError::InternalError(ErrorDetail::with_diagnostic(
+                            "error-detail-unexpected-state",
+                            "auth thread panicked",
+                        )))
                     }) {
                         Ok(token) => {
                             log::info!("{} login success: {:?}", log_name, token.user_email);
