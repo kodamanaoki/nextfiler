@@ -54,13 +54,15 @@ fn verdict_text(verdict: &ChecksumVerdict) -> String {
         ChecksumVerdict::Match => crate::fl!("checksum-verify-status-match"),
         ChecksumVerdict::Mismatch => crate::fl!("checksum-verify-status-mismatch"),
         ChecksumVerdict::Missing => crate::fl!("checksum-verify-status-missing"),
-        ChecksumVerdict::Unreadable(message) if message.is_empty() => {
+        ChecksumVerdict::Unreadable(None) => {
             crate::fl!("checksum-verify-status-unreadable-plain")
         }
-        ChecksumVerdict::Unreadable(message) => {
+        ChecksumVerdict::Unreadable(Some(message)) => {
             crate::fl!(
                 "checksum-verify-status-unreadable",
-                message = message.as_str()
+                message = crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                    message
+                )
             )
         }
         ChecksumVerdict::Unresolvable => crate::fl!("checksum-verify-status-unresolvable"),
@@ -73,7 +75,9 @@ fn problem_text(problem: &ChecksumSourceProblem) -> String {
         ChecksumSourceProblem::ReadFailed(message) => {
             crate::fl!(
                 "checksum-verify-source-read-failed",
-                message = message.as_str()
+                message = crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                    message
+                )
             )
         }
         ChecksumSourceProblem::TooLarge => crate::fl!("checksum-verify-source-too-large"),
@@ -647,7 +651,7 @@ mod tests {
             vec![
                 row("m", ChecksumVerdict::Match),
                 row("x", ChecksumVerdict::Unresolvable),
-                row("u", ChecksumVerdict::Unreadable(String::new())),
+                row("u", ChecksumVerdict::Unreadable(None)),
                 row("s", ChecksumVerdict::Missing),
                 row("d", ChecksumVerdict::Mismatch),
             ],
@@ -655,6 +659,22 @@ mod tests {
         );
         let files: Vec<String> = verify_rows(&o).into_iter().map(|r| r[1].clone()).collect();
         assert_eq!(files, ["d", "s", "u", "x", "m"]);
+    }
+
+    /// The reasons keep their key until they are drawn, so they never show a raw key (#2972).
+    #[test]
+    fn reasons_with_a_key_are_resolved_for_display() {
+        crate::tests::i18n::init_i18n();
+        let detail = crate::domain::error::ErrorDetail::key("error-detail-not-signed-in");
+        let wording = crate::fl!("error-detail-not-signed-in");
+
+        let verdict = verdict_text(&ChecksumVerdict::Unreadable(Some(detail.clone())));
+        assert!(verdict.contains(&wording), "{verdict}");
+        assert!(!verdict.contains("error-detail-"), "{verdict}");
+
+        let problem = problem_text(&ChecksumSourceProblem::ReadFailed(detail));
+        assert!(problem.contains(&wording), "{problem}");
+        assert!(!problem.contains("error-detail-"), "{problem}");
     }
 
     #[test]
@@ -816,8 +836,8 @@ mod tests {
         crate::tests::i18n::init_i18n();
         let o = outcome(
             vec![
-                row("p", ChecksumVerdict::Unreadable(String::new())),
-                row("q", ChecksumVerdict::Unreadable("locked".into())),
+                row("p", ChecksumVerdict::Unreadable(None)),
+                row("q", ChecksumVerdict::Unreadable(Some("locked".into()))),
             ],
             vec![],
         );
@@ -841,7 +861,7 @@ mod tests {
                 row("2", ChecksumVerdict::Match),
                 row("3", ChecksumVerdict::Mismatch),
                 row("4", ChecksumVerdict::Missing),
-                row("5", ChecksumVerdict::Unreadable(String::new())),
+                row("5", ChecksumVerdict::Unreadable(None)),
             ],
             vec![source("a", 0, None)],
         );

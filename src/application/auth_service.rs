@@ -204,10 +204,10 @@ impl AuthService {
                 }
                 Err(e) => {
                     *self.lock_token()? = None; // Discard the session on failure
-                    Err(AppError::AuthenticationError(ErrorDetail::key_with(
-                        "error-detail-background-refresh-failed",
-                        vec![("message", e.to_string())],
-                    )))
+                    Err(AppError::AuthenticationError(ErrorDetail::Localized {
+                        key: "error-detail-background-refresh-failed",
+                        args: vec![("message", e.as_detail())],
+                    }))
                 }
             }
         } else {

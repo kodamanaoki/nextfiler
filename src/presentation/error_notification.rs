@@ -605,15 +605,18 @@ mod tests {
                 AppError::InvalidPath("invalid".to_string().into()),
                 "invalid",
             ),
-            (AppError::InvalidFileName("badname".to_string()), "badname"),
+            (
+                AppError::InvalidFileName("badname".to_string().into()),
+                "badname",
+            ),
             (
                 AppError::ArchiveError("archive".to_string().into()),
                 "archive",
             ),
-            (AppError::ConfigError("config".to_string()), "config"),
+            (AppError::ConfigError("config".to_string().into()), "config"),
             (AppError::Unknown("unknown".to_string().into()), "unknown"),
             (
-                AppError::SharePointError("sharepoint".to_string()),
+                AppError::SharePointError("sharepoint".to_string().into()),
                 "sharepoint",
             ),
             (

@@ -187,8 +187,11 @@ async fn test_list_page_other_403_stays_google_drive_error() {
 
     match err {
         AppError::GoogleDriveError(msg) => {
-            assert!(msg.contains("list_children"), "context preserved: {msg}");
-            assert!(msg.contains("403"), "status preserved: {msg}");
+            assert!(
+                msg.to_string().contains("list_children"),
+                "context preserved: {msg}"
+            );
+            assert!(msg.to_string().contains("403"), "status preserved: {msg}");
         }
         other => panic!("expected GoogleDriveError, got {other:?}"),
     }
@@ -277,8 +280,11 @@ async fn test_get_metadata_keeps_other_failures_as_google_drive_error() {
 
     match err {
         AppError::GoogleDriveError(msg) => {
-            assert!(msg.contains("get_drive_file"), "context preserved: {msg}");
-            assert!(msg.contains("500"), "status preserved: {msg}");
+            assert!(
+                msg.to_string().contains("get_drive_file"),
+                "context preserved: {msg}"
+            );
+            assert!(msg.to_string().contains("500"), "status preserved: {msg}");
         }
         other => panic!("expected GoogleDriveError, got {other:?}"),
     }
@@ -571,7 +577,9 @@ fn test_open_read_not_downloadable_wording_outside_403_stays_raw() {
         .expect("500 should error");
 
     match err {
-        AppError::GoogleDriveError(msg) => assert!(msg.contains("500"), "status preserved: {msg}"),
+        AppError::GoogleDriveError(msg) => {
+            assert!(msg.to_string().contains("500"), "status preserved: {msg}")
+        }
         other => panic!("expected GoogleDriveError, got {other:?}"),
     }
     probe.assert();
@@ -3754,7 +3762,7 @@ fn open_read_keeps_the_original_error_for_a_plain_file() {
     match err {
         AppError::GoogleDriveError(msg) => {
             assert!(
-                msg.contains("insufficientPermissions"),
+                msg.to_string().contains("insufficientPermissions"),
                 "the first failure did not remain: {msg}"
             );
         }

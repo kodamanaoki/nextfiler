@@ -56,7 +56,7 @@ pub(crate) async fn list_sharing_url_async(
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
     let response = graph_api_utils::check_graph_response(
         response,
         "Graph API error (driveItem)",
@@ -67,11 +67,11 @@ pub(crate) async fn list_sharing_url_async(
     let shared_item: SharedItem = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
     let folder_web_url = shared_item
         .web_url
-        .ok_or_else(|| AppError::SharePointError("Shared item has no webUrl".to_string()))?;
+        .ok_or_else(|| AppError::SharePointError("Shared item has no webUrl".to_string().into()))?;
     log::debug!(
         "[SharePoint::list_sharing_url_async] folder_web_url: {:?}",
         folder_web_url
@@ -108,7 +108,7 @@ pub(crate) async fn list_sharing_url_async(
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
     let response = graph_api_utils::check_graph_response(
         response,
         "Graph API error (children)",
@@ -119,7 +119,7 @@ pub(crate) async fn list_sharing_url_async(
     let json: GraphResponse<GraphItem> = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
     for gi in json.value {
         let file_type = if gi.folder.is_some() {
@@ -252,7 +252,7 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
     let response = graph_api_utils::check_graph_response(
         response,
         "Failed to resolve site",
@@ -263,12 +263,11 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
     let json: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
-    json["id"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| AppError::SharePointError("Site ID not found in response".to_string()))
+    json["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
+        AppError::SharePointError("Site ID not found in response".to_string().into())
+    })
 }
 
 /// Resolves the drive_id from site_id and library_name
@@ -288,12 +287,12 @@ async fn resolve_drive_id(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
     let json: GraphResponse<GraphDrive> = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
     let decoded_library_name = urlencoding::decode(library_name)
         .unwrap_or(std::borrow::Cow::Borrowed(library_name))
@@ -323,5 +322,7 @@ async fn resolve_drive_id(
             false
         })
         .map(|d| d.id.clone())
-        .ok_or_else(|| AppError::SharePointError(format!("Drive not found: {}", library_name)))
+        .ok_or_else(|| {
+            AppError::SharePointError(format!("Drive not found: {}", library_name).into())
+        })
 }

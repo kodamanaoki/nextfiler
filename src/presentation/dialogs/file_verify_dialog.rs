@@ -193,7 +193,13 @@ pub fn verify_rows(entries: &[FileHashEntry]) -> Vec<[String; 3]> {
             Err(message) => rows.push([
                 entry.target.name.clone(),
                 crate::fl!("file-verify-no-algorithm"),
-                crate::fl!("file-verify-error", message = message.clone()),
+                crate::fl!(
+                    "file-verify-error",
+                    message =
+                        crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                            message
+                        )
+                ),
             ]),
         }
         rows.extend(signature_rows(entry));
@@ -221,7 +227,13 @@ fn signature_rows(entry: &FileHashEntry) -> Vec<[String; 3]> {
             return vec![[
                 name.clone(),
                 crate::fl!("file-verify-item-signature"),
-                crate::fl!("file-verify-signature-error", message = message.clone()),
+                crate::fl!(
+                    "file-verify-signature-error",
+                    message =
+                        crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                            message
+                        )
+                ),
             ]];
         }
     };
@@ -921,7 +933,7 @@ mod tests {
     fn failed(name: &str, message: &str) -> FileHashEntry {
         FileHashEntry {
             target: target(name),
-            outcome: Err(message.to_string()),
+            outcome: Err(message.into()),
             signature: None,
         }
     }
@@ -978,6 +990,29 @@ mod tests {
         // The display order is the declaration order of `HashAlgorithm::ALL` (SHA-256 first).
         assert_eq!(rows[0][1], "SHA-256");
         assert_eq!(rows[0][2], sha256_of(&entries[0]));
+    }
+
+    /// A failure keeps its key until the row is built, so the row shows the wording of the current
+    /// language and never the raw key (#2972).
+    #[test]
+    fn a_failure_with_a_key_is_resolved_in_the_row() {
+        crate::tests::i18n::init_i18n();
+        let mut entry = failed("locked.bin", "");
+        entry.outcome = Err(crate::domain::error::AppError::ArchiveError(
+            crate::domain::error::ErrorDetail::key("error-detail-not-signed-in"),
+        )
+        .as_detail());
+
+        let rows = verify_rows(&[entry]);
+        let text = &rows[0][2];
+        assert!(
+            !text.contains("error-detail-"),
+            "raw key in the row: {text}"
+        );
+        assert!(
+            text.contains(&crate::fl!("error-detail-not-signed-in")),
+            "the detail is missing from the row: {text}"
+        );
     }
 
     /// A file that could not be read also stays in the list. **If dropped, only "I chose it but it
@@ -1412,7 +1447,7 @@ mod tests {
     fn a_verification_error_is_shown_with_its_reason() {
         crate::tests::i18n::init_i18n();
         let mut entry = hashed("setup.exe", b"abc");
-        entry.signature = Some(Err("ハンドルが無効です".to_string()));
+        entry.signature = Some(Err("ハンドルが無効です".into()));
         let rows = verify_rows(&[entry]);
 
         assert_eq!(rows.len(), 4);
@@ -1505,7 +1540,7 @@ mod tests {
     fn undecidable_verdicts_count_as_needing_review() {
         crate::tests::i18n::init_i18n();
         let mut error_entry = hashed("a.exe", b"abc");
-        error_entry.signature = Some(Err("boom".to_string()));
+        error_entry.signature = Some(Err("boom".into()));
         let entries = vec![error_entry, signed("b.exe", SignatureTrust::Other(-1))];
 
         assert_eq!(

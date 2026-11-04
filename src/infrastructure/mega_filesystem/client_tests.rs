@@ -193,7 +193,7 @@ async fn api_gives_up_after_policy_limit() {
     let client = client_for(&server);
     let err = client.api(vec![json!({"a": "x"})], None).await.unwrap_err();
     assert!(
-        matches!(&err, AppError::MegaError(m) if m.contains("API_EAGAIN")),
+        matches!(&err, AppError::MegaError(m) if m.to_string().contains("API_EAGAIN")),
         "{err:?}"
     );
     // It stops exactly at the limit (max_attempts = 4).
@@ -212,7 +212,7 @@ async fn api_gives_up_on_http_500_and_connection_failure() {
     let client = client_for(&server);
     assert!(matches!(
         client.api(vec![json!({"a": "x"})], None).await,
-        Err(AppError::MegaError(m)) if m.contains("500")
+        Err(AppError::MegaError(m)) if m.to_string().contains("500")
     ));
     always.assert_async().await;
 
@@ -312,7 +312,7 @@ async fn interactive_policy_solves_hashcash_only_once() {
         .with_retry_policy(RetryPolicy::interactive());
     let result = client.api(vec![json!({"a": "us0"})], None).await;
     assert!(
-        matches!(&result, Err(AppError::MegaError(m)) if m.contains("proof of work")),
+        matches!(&result, Err(AppError::MegaError(m)) if m.to_string().contains("proof of work")),
         "{result:?}"
     );
     challenges.assert_async().await;
@@ -333,7 +333,7 @@ async fn api_rejects_402_without_a_challenge() {
     let client = client_for(&server);
     assert!(matches!(
         client.api(vec![json!({"a": "x"})], None).await,
-        Err(AppError::MegaError(m)) if m.contains("402")
+        Err(AppError::MegaError(m)) if m.to_string().contains("402")
     ));
 }
 
@@ -677,7 +677,7 @@ async fn login_blocked_account_is_an_error_not_a_rejection() {
     let client = client_for(&server);
     assert!(matches!(
         client.login(EMAIL, PASSWORD, None, None).await,
-        Err(AppError::MegaError(m)) if m.contains("API_EBLOCKED")
+        Err(AppError::MegaError(m)) if m.to_string().contains("API_EBLOCKED")
     ));
 }
 
@@ -1174,7 +1174,7 @@ async fn download_url_quota_exceeded_reports_time_left() {
     let client = client_for(&server);
     let err = client.download_url("AAAAAAAA", None).await.unwrap_err();
     assert!(
-        matches!(&err, AppError::MegaError(m) if m.contains("transfer quota") && m.contains("1800 seconds")),
+        matches!(&err, AppError::MegaError(m) if m.to_string().contains("transfer quota") && m.to_string().contains("1800 seconds")),
         "{err:?}"
     );
 }
@@ -1198,7 +1198,7 @@ async fn download_url_without_url_or_with_block_is_an_error() {
     let client = client_for(&server);
     assert!(matches!(
         client.download_url("AAAAAAAA", None).await,
-        Err(AppError::MegaError(m)) if m.contains("API_EBLOCKED")
+        Err(AppError::MegaError(m)) if m.to_string().contains("API_EBLOCKED")
     ));
 }
 
@@ -1260,12 +1260,12 @@ async fn upload_chunk_parses_continue_and_token() {
     );
     assert!(matches!(
         client.upload_chunk(&url, 21, b"x".to_vec()).await,
-        Err(AppError::MegaError(m)) if m.contains("API_EOVERQUOTA")
+        Err(AppError::MegaError(m)) if m.to_string().contains("API_EOVERQUOTA")
     ));
     assert!(client.upload_chunk(&url, 28, b"x".to_vec()).await.is_err());
     assert!(matches!(
         client.upload_chunk(&url, 35, b"x".to_vec()).await,
-        Err(AppError::MegaError(m)) if m.contains("12 seconds")
+        Err(AppError::MegaError(m)) if m.to_string().contains("12 seconds")
     ));
     for mock in [empty, zero, done, quota, garbage, throttled] {
         mock.assert_async().await;

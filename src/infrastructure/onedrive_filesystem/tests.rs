@@ -479,7 +479,7 @@ async fn test_list_directory_429_returns_error() {
     match result {
         Err(AppError::OneDriveError(msg)) => {
             assert!(
-                msg.contains("Graph API error"),
+                msg.to_string().contains("Graph API error"),
                 "the error message should contain 'Graph API error': {}",
                 msg
             );
@@ -1577,7 +1577,7 @@ fn restore_404_with_parent_live_is_gone() {
 fn restore_with_parent_moved_keeps_record() {
     let err = assert_kept(restore_child(None, true));
     assert!(
-        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        matches!(&err, AppError::OneDriveError(m) if m.to_string().contains("moved")),
         "{err:?}"
     );
 }
@@ -1590,7 +1590,7 @@ fn restore_with_parent_moved_keeps_record() {
 fn restore_with_other_folder_at_parent_path_keeps_record() {
     let err = assert_kept(restore_child(Some("OTHER"), true));
     assert!(
-        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        matches!(&err, AppError::OneDriveError(m) if m.to_string().contains("moved")),
         "{err:?}"
     );
 }
@@ -2006,7 +2006,7 @@ fn business_restore_parent_moved_keeps_record() {
     let err = assert_kept(restore_bin(&server));
     r.assert();
     assert!(
-        matches!(&err, AppError::OneDriveError(m) if m.contains("moved")),
+        matches!(&err, AppError::OneDriveError(m) if m.to_string().contains("moved")),
         "{err:?}"
     );
 }
@@ -2029,7 +2029,7 @@ fn business_restore_item_error_in_207_is_error_not_gone() {
     let err = assert_kept(restore_bin(&server));
     r.assert();
     assert!(
-        matches!(&err, AppError::OneDriveError(m) if m.contains("Unsupported extension")),
+        matches!(&err, AppError::OneDriveError(m) if m.to_string().contains("Unsupported extension")),
         "{err:?}"
     );
 }

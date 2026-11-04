@@ -96,7 +96,7 @@ impl Write for PCloudWriter {
         let cancel = self.cancel.clone();
         block_on_async(upload(target, spool, len, progress, cancel))
             .map_err(io::Error::other)?
-            .map_err(|e| io::Error::other(e.to_string()))
+            .map_err(io::Error::other)
     }
 }
 
@@ -189,14 +189,14 @@ async fn upload(
         .bearer_auth(&target.token)
         .send()
         .await
-        .map_err(|e| AppError::PCloudError(format!("uploadfile: {e}")))?;
+        .map_err(|e| AppError::PCloudError(format!("uploadfile: {e}").into()))?;
     let value = read_json(resp, "uploadfile").await?;
     let value = check_result("uploadfile", value, &target.subject)?;
     let parsed: UploadResponse = serde_json::from_value(value)
-        .map_err(|e| AppError::PCloudError(format!("uploadfile: JSON parse error: {e}")))?;
+        .map_err(|e| AppError::PCloudError(format!("uploadfile: JSON parse error: {e}").into()))?;
     if parsed.metadata.is_empty() {
         return Err(AppError::PCloudError(
-            "uploadfile: empty metadata in response".to_string(),
+            "uploadfile: empty metadata in response".to_string().into(),
         ));
     }
     Ok(())

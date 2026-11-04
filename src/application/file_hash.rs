@@ -323,7 +323,7 @@ pub struct FileHashEntry {
     pub target: HashTarget,
     /// A failure is held as a message for display ([`AppError`] cannot be `Clone`d, and handing it
     /// to the UI thread needs conversion to a string anyway).
-    pub outcome: Result<HashOutcome, String>,
+    pub outcome: Result<HashOutcome, crate::domain::error::ErrorDetail>,
     /// The verification result of the digital signature (Authenticode) (#1240).
     ///
     /// `None` means **not verified** — an FS other than local (`WinVerifyTrust` requires a real
@@ -337,7 +337,12 @@ pub struct FileHashEntry {
     ///
     /// [`SignatureTrust::NoSignature`]:
     /// crate::application::file_signature::SignatureTrust::NoSignature
-    pub signature: Option<Result<crate::application::file_signature::SignatureReport, String>>,
+    pub signature: Option<
+        Result<
+            crate::application::file_signature::SignatureReport,
+            crate::domain::error::ErrorDetail,
+        >,
+    >,
 }
 
 /// The result of matching an expected value against the computation result.

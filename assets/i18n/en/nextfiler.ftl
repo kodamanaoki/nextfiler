@@ -1479,6 +1479,7 @@ error-network-unreachable = Cannot reach server { $server } (no response). Check
 # sentence written straight into the code shows up in every locale. Going through these keys
 # leaves only untranslatable text from the OS or a remote API in the payload.
 # Enforced by `tests/error_message_i18n_test.rs`.
+error-detail-migemo-loader-start-failed = Could not start loading the dictionary
 error-detail-not-signed-in = Not signed in
 error-detail-token-refresh-failed = Failed to refresh the token. Please sign in again.
 error-detail-no-refresh-token = No refresh token is available

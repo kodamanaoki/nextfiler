@@ -124,7 +124,9 @@ mod tests {
 
     fn dropbox_not_logged_in() -> UnresolvedFileSystem {
         UnresolvedFileSystem::new(AppError::DropboxError(
-            "Dropbox is not configured or not logged in".to_string(),
+            "Dropbox is not configured or not logged in"
+                .to_string()
+                .into(),
         ))
     }
 

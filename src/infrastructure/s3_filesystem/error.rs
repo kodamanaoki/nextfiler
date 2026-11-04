@@ -100,7 +100,7 @@ pub fn to_io_error(status: StatusCode, body: &str, context: &str) -> std::io::Er
         AppError::AlreadyExists(_) => ErrorKind::AlreadyExists,
         _ => ErrorKind::Other,
     };
-    std::io::Error::new(kind, app_error.to_string())
+    std::io::Error::new(kind, app_error)
 }
 
 /// Maps a reqwest error to an [`AppError`].

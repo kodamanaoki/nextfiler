@@ -24,10 +24,9 @@ pub fn load(path: &Path) -> Result<MigemoDictionary, AppError> {
     let dict = MigemoDictionary::parse(&text);
 
     if dict.is_empty() {
-        return Err(AppError::ConfigError(format!(
-            "migemo dictionary has no entries: {}",
-            path.display()
-        )));
+        return Err(AppError::ConfigError(
+            format!("migemo dictionary has no entries: {}", path.display()).into(),
+        ));
     }
     Ok(dict)
 }

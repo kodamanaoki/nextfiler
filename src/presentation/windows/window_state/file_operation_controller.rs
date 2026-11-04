@@ -888,7 +888,9 @@ impl FileOperationController {
                 skipped = outcome.skipped,
                 failed = outcome.failed.len(),
                 first = first.as_str(),
-                reason = reason.as_str()
+                reason = crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                    reason
+                )
             )),
         };
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -1164,7 +1166,7 @@ impl FileOperationController {
         // Return a save failure to the caller (the completion handler) so it is surfaced to the
         // user.
         repo.save(&config)
-            .map_err(|e| AppError::ConfigError(e.to_string()))
+            .map_err(|e| AppError::ConfigError(e.to_string().into()))
     }
 
     pub fn handle_file_op_progress(

@@ -107,14 +107,19 @@ pub fn map_api_error(code: i64, context: &str) -> AppError {
         API_EACCESS => AppError::PermissionDenied(message),
         API_EEXIST => AppError::AlreadyExists(message),
         API_ESID => AppError::Unauthorized,
-        API_EOVERQUOTA | API_EGOINGOVERQUOTA | API_EPAYWALL => AppError::MegaError(format!(
-            "{message} — the MEGA storage quota is exceeded or the account is over its limit"
-        )),
-        API_EKEY => AppError::MegaError(format!("{message} — integrity (cryptographic) error")),
-        API_EBLOCKED => AppError::MegaError(format!(
-            "{message} — the resource or account is blocked by MEGA"
-        )),
-        _ => AppError::MegaError(message),
+        API_EOVERQUOTA | API_EGOINGOVERQUOTA | API_EPAYWALL => AppError::MegaError(
+            format!(
+                "{message} — the MEGA storage quota is exceeded or the account is over its limit"
+            )
+            .into(),
+        ),
+        API_EKEY => {
+            AppError::MegaError(format!("{message} — integrity (cryptographic) error").into())
+        }
+        API_EBLOCKED => AppError::MegaError(
+            format!("{message} — the resource or account is blocked by MEGA").into(),
+        ),
+        _ => AppError::MegaError(message.into()),
     }
 }
 
@@ -123,10 +128,13 @@ pub fn map_api_error(code: i64, context: &str) -> AppError {
 /// if one waits).
 pub fn transfer_quota_error(context: &str, time_left_secs: Option<u64>) -> AppError {
     match time_left_secs {
-        Some(secs) => AppError::MegaError(format!(
-            "{context}: the MEGA transfer quota is exceeded; try again in {secs} seconds"
-        )),
-        None => AppError::MegaError(format!("{context}: the MEGA transfer quota is exceeded")),
+        Some(secs) => AppError::MegaError(
+            format!("{context}: the MEGA transfer quota is exceeded; try again in {secs} seconds")
+                .into(),
+        ),
+        None => {
+            AppError::MegaError(format!("{context}: the MEGA transfer quota is exceeded").into())
+        }
     }
 }
 
@@ -140,7 +148,7 @@ pub fn map_http_status(status: StatusCode, time_left_secs: Option<u64>, context:
         509 => transfer_quota_error(context, time_left_secs),
         404 | 410 => AppError::PathNotFound(message),
         403 => AppError::PermissionDenied(message),
-        _ => AppError::MegaError(message),
+        _ => AppError::MegaError(message.into()),
     }
 }
 

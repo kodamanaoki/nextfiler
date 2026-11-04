@@ -302,7 +302,7 @@ async fn upload_loop(
     let mut upload_id: Option<String> = None;
     let mut parts: Vec<(u32, String)> = Vec::new();
 
-    let to_io = |e: AppError| io::Error::other(e.to_string());
+    let to_io = |e: AppError| io::Error::other(e);
 
     loop {
         let command = match rx.recv() {
@@ -339,7 +339,7 @@ async fn upload_loop(
                         Err(e) => {
                             let _ = client.abort_multipart_upload(bucket, key, id).await;
                             let error = to_io(e);
-                            let _ = ack.send(Err(io::Error::new(error.kind(), error.to_string())));
+                            let _ = ack.send(Err(crate::domain::error::duplicate_io_error(&error)));
                             return Err(error);
                         }
                     }

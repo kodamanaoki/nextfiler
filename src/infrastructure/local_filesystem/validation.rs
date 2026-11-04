@@ -32,25 +32,23 @@ fn validate_path_syntax(name: &str) -> Result<(), AppError> {
     // 1. Empty string check
     if name.is_empty() {
         return Err(AppError::InvalidFileName(
-            "File name cannot be empty".to_string(),
+            "File name cannot be empty".to_string().into(),
         ));
     }
 
     // 2. Forbidden character check: \ / : * ? " < > |
     let forbidden_chars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
     if name.chars().any(|c| forbidden_chars.contains(&c)) {
-        return Err(AppError::InvalidFileName(format!(
-            "File name contains forbidden characters: {}",
-            name
-        )));
+        return Err(AppError::InvalidFileName(
+            format!("File name contains forbidden characters: {}", name).into(),
+        ));
     }
 
     // 3. Control character check (0x00-0x1F)
     if name.chars().any(|c| (c as u32) < 0x20) {
-        return Err(AppError::InvalidFileName(format!(
-            "File name contains control characters: {}",
-            name
-        )));
+        return Err(AppError::InvalidFileName(
+            format!("File name contains control characters: {}", name).into(),
+        ));
     }
 
     Ok(())
@@ -66,10 +64,9 @@ pub fn validate_new_file_name(name: &str) -> Result<(), AppError> {
 
     // 4. Trailing space and dot check
     if name.ends_with(' ') || name.ends_with('.') {
-        return Err(AppError::InvalidFileName(format!(
-            "File name cannot end with a space or a dot: {}",
-            name
-        )));
+        return Err(AppError::InvalidFileName(
+            format!("File name cannot end with a space or a dot: {}", name).into(),
+        ));
     }
 
     // 5. System reserved name check (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
@@ -79,10 +76,9 @@ pub fn validate_new_file_name(name: &str) -> Result<(), AppError> {
     // through a separate route that skipped this check, so spellings that the generating side
     // lets through but this check rejects could be produced (`CON.txt` when the separator is `.`).
     if crate::domain::file_name::is_reserved_device_name(name) {
-        return Err(AppError::InvalidFileName(format!(
-            "File name is a reserved system name: {}",
-            name
-        )));
+        return Err(AppError::InvalidFileName(
+            format!("File name is a reserved system name: {}", name).into(),
+        ));
     }
 
     Ok(())
@@ -93,24 +89,26 @@ pub fn validate_dir_path(path_str: &str) -> Result<(), AppError> {
     // 1. Empty string check
     if path_str.is_empty() {
         return Err(AppError::InvalidFileName(
-            "Directory path cannot be empty".to_string(),
+            "Directory path cannot be empty".to_string().into(),
         ));
     }
 
     // 2. Control character check (0x00-0x1F)
     if path_str.chars().any(|c| (c as u32) < 0x20) {
-        return Err(AppError::InvalidFileName(format!(
-            "Directory path contains control characters: {}",
-            path_str
-        )));
+        return Err(AppError::InvalidFileName(
+            format!("Directory path contains control characters: {}", path_str).into(),
+        ));
     }
 
     // 3. Slash (/) is forbidden (only the backslash \ is expected)
     if path_str.contains('/') {
-        return Err(AppError::InvalidFileName(format!(
-            "Directory path cannot contain forward slashes (/): {}",
-            path_str
-        )));
+        return Err(AppError::InvalidFileName(
+            format!(
+                "Directory path cannot contain forward slashes (/): {}",
+                path_str
+            )
+            .into(),
+        ));
     }
 
     // 4. Validation of each component
@@ -121,10 +119,9 @@ pub fn validate_dir_path(path_str: &str) -> Result<(), AppError> {
                 let name_str = name.to_string_lossy();
                 validate_new_file_name(&name_str).map_err(|e| {
                     if let AppError::InvalidFileName(msg) = e {
-                        AppError::InvalidFileName(format!(
-                            "Invalid component in path '{}': {}",
-                            name_str, msg
-                        ))
+                        AppError::InvalidFileName(
+                            format!("Invalid component in path '{}': {}", name_str, msg).into(),
+                        )
                     } else {
                         e
                     }

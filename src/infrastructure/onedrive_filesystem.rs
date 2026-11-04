@@ -6,7 +6,7 @@
 //! normalization). `OneDriveFileSystem` is a type alias of `GraphFileSystem<OneDriveProvider>`,
 //! so the existing callers are unchanged.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -203,7 +203,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "Graph API error",
@@ -213,7 +213,7 @@ impl GraphFileSystem<OneDriveProvider> {
         let root: DriveRoot = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         Ok(root.web_url)
     }
 
@@ -241,7 +241,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "Graph API error",
@@ -252,7 +252,7 @@ impl GraphFileSystem<OneDriveProvider> {
         let meta: ItemMeta = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
         // "/drive/root:/Documents/Temp" → "Documents/Temp"
         // "/drive/root:" → "" (directly under the root)
@@ -294,7 +294,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "Graph API error",
@@ -305,14 +305,14 @@ impl GraphFileSystem<OneDriveProvider> {
         let shared_item: GraphDriveItem = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
         let item_id = shared_item.id;
 
         // Derive url_prefix and item_path from the webUrl and build the path for navigation
-        let folder_web_url = shared_item
-            .web_url
-            .ok_or_else(|| AppError::OneDriveError("Shared item has no webUrl".to_string()))?;
+        let folder_web_url = shared_item.web_url.ok_or_else(|| {
+            AppError::OneDriveError("Shared item has no webUrl".to_string().into())
+        })?;
 
         // For a Personal OneDrive (1drv.ms):
         // The webUrl can take various forms (?id={resid}, etc.), so the canonical path is
@@ -373,7 +373,7 @@ impl GraphFileSystem<OneDriveProvider> {
                 .bearer_auth(&token)
                 .send()
                 .await
-                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+                .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
             let response = graph_api_utils::check_graph_response(
                 response,
                 "Graph API error",
@@ -384,7 +384,7 @@ impl GraphFileSystem<OneDriveProvider> {
             let json: GraphResponse<GraphItem> = response
                 .json()
                 .await
-                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+                .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
             for gi in json.value {
                 let file_type = if gi.folder.is_some() {
@@ -489,22 +489,25 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
     let response =
         graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
             .await?;
     let drive: GraphDriveItem = response
         .json()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
     normalize_cid(&drive.id)
         .or_else(|| drive.web_url.as_deref().and_then(cid_from_web_url))
         .ok_or_else(|| {
-            AppError::OneDriveError(format!(
-                "Could not determine the personal OneDrive CID (drive id: {})",
-                drive.id
-            ))
+            AppError::OneDriveError(
+                format!(
+                    "Could not determine the personal OneDrive CID (drive id: {})",
+                    drive.id
+                )
+                .into(),
+            )
         })
 }
 
@@ -522,17 +525,17 @@ async fn fetch_item_web_url(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
     let response =
         graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
             .await?;
     let item: GraphDriveItem = response
         .json()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
     item.web_url
-        .ok_or_else(|| AppError::OneDriveError(format!("No webUrl for item: {item_path}")))
+        .ok_or_else(|| AppError::OneDriveError(format!("No webUrl for item: {item_path}").into()))
 }
 
 // ─── GraphProvider implementation ──────────────────────────────────────────────────
@@ -542,7 +545,7 @@ impl GraphProvider for OneDriveProvider {
 
     const SERVICE_NAME: &'static str = "OneDrive";
 
-    fn make_error(msg: String) -> AppError {
+    fn make_error(msg: ErrorDetail) -> AppError {
         AppError::OneDriveError(msg)
     }
 
@@ -581,7 +584,7 @@ impl GraphProvider for OneDriveProvider {
         let ctx = block_on_async(self.resolve_context(fs, path))??;
         if ctx.item_path.is_empty() {
             return Err(AppError::OneDriveError(
-                "The drive root has no document URL".to_string(),
+                "The drive root has no document URL".to_string().into(),
             ));
         }
         let cid = self.resolve_cid(fs)?;

@@ -102,7 +102,12 @@ fn status_text(status: &MigemoStatus) -> String {
             crate::fl!("settings-migemo-status-ready", count = count.to_string())
         }
         MigemoStatus::Failed(reason) => {
-            crate::fl!("settings-migemo-status-failed", reason = reason.clone())
+            crate::fl!(
+                "settings-migemo-status-failed",
+                reason = crate::presentation::error_notification::ErrorPresenter::localize_detail(
+                    reason
+                )
+            )
         }
     }
 }
@@ -509,7 +514,7 @@ mod tests {
             (MigemoStatus::Loading, "settings-migemo-status-loading"),
             (MigemoStatus::Ready(1), "settings-migemo-status-ready"),
             (
-                MigemoStatus::Failed("boom".to_string()),
+                MigemoStatus::Failed("boom".into()),
                 "settings-migemo-status-failed",
             ),
         ] {

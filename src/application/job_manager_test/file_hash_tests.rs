@@ -204,7 +204,12 @@ fn one_unreadable_file_does_not_abort_the_batch() {
         "the fact that it could not be read should remain"
     );
     assert!(
-        !entries[1].outcome.as_ref().unwrap_err().is_empty(),
+        !entries[1]
+            .outcome
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .is_empty(),
         "an empty reason text does not tell what happened"
     );
     assert!(
@@ -534,7 +539,10 @@ fn a_failing_verifier_does_not_abort_the_batch() {
         .expect("a record of the verification attempt should remain")
         .as_ref()
         .expect_err("it should remain as a failure");
-    assert!(message.contains("wintrust boom"), "actual: {message}");
+    assert!(
+        message.to_string().contains("wintrust boom"),
+        "actual: {message}"
+    );
 }
 
 /// Verifies one item and returns the entries collected.

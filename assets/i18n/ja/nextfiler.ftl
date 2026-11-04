@@ -1471,6 +1471,7 @@ error-network-unreachable = サーバー { $server } に接続できません（
 # 直書きすると en ロケールでも日本語が出る。ここを通せば payload に残るのは OS／外部由来の
 # 翻訳できない文字列（`e.to_string()`、API のエラー JSON）だけになる。
 # 縛りは `tests/error_message_i18n_test.rs`。
+error-detail-migemo-loader-start-failed = 辞書の読み込みを開始できませんでした
 error-detail-not-signed-in = 未認証です
 error-detail-token-refresh-failed = トークンのリフレッシュに失敗しました。再ログインしてください。
 error-detail-no-refresh-token = リフレッシュトークンがありません

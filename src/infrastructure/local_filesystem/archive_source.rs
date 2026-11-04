@@ -74,7 +74,7 @@ impl SourceFailure {
     pub fn record(&self, e: &io::Error) {
         let copy = match e.raw_os_error() {
             Some(code) => io::Error::from_raw_os_error(code),
-            None => io::Error::new(e.kind(), e.to_string()),
+            None => crate::domain::error::duplicate_io_error(e),
         };
         *self.0.borrow_mut() = Some(copy);
     }

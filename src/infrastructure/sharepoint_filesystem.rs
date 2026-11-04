@@ -15,7 +15,7 @@
 //! existing callers are unchanged.
 
 use crate::application::auth_service::AuthService;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_filesystem::{GraphFileSystem, GraphProvider};
@@ -71,7 +71,7 @@ impl GraphProvider for SharePointProvider {
 
     const SERVICE_NAME: &'static str = "SharePoint";
 
-    fn make_error(msg: String) -> AppError {
+    fn make_error(msg: ErrorDetail) -> AppError {
         AppError::SharePointError(msg)
     }
 
@@ -144,7 +144,7 @@ impl GraphProvider for SharePointProvider {
     ) -> Result<serde_json::Value, AppError> {
         if src_ctx.drive_id != dest_ctx.drive_id {
             return Err(AppError::SharePointError(
-                "Cross-drive copy/move is not supported".to_string(),
+                "Cross-drive copy/move is not supported".to_string().into(),
             ));
         }
         let dest_content_root = Self::content_root(fs, dest_ctx);

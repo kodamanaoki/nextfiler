@@ -57,7 +57,7 @@ pub fn map_error_response(status: StatusCode, body: &str, context: &str) -> AppE
             .as_deref()
             .is_some_and(|d| d.to_ascii_lowercase().contains("name invalid")) =>
         {
-            AppError::InvalidFileName(message)
+            AppError::InvalidFileName(message.into())
         }
         STATUS_STORAGE_QUOTA_EXCEEDED => AppError::Io(std::io::Error::other(format!(
             "{message} — the Seafile storage quota is exceeded"
@@ -80,7 +80,7 @@ pub fn to_io_error(status: StatusCode, body: &str, context: &str) -> std::io::Er
         AppError::AlreadyExists(_) => ErrorKind::AlreadyExists,
         _ => ErrorKind::Other,
     };
-    std::io::Error::new(kind, app_error.to_string())
+    std::io::Error::new(kind, app_error)
 }
 
 /// Maps a reqwest error to an [`AppError`].

@@ -1157,7 +1157,9 @@ pub(super) fn build_scheme_providers(
             make_fs: Box::new(|auth| Arc::new(SharePointFileSystem::new(auth))),
             not_configured: Box::new(|| {
                 AppError::SharePointError(
-                    "SharePoint is not configured or not logged in".to_string(),
+                    "SharePoint is not configured or not logged in"
+                        .to_string()
+                        .into(),
                 )
             }),
         }),
@@ -1178,7 +1180,9 @@ pub(super) fn build_scheme_providers(
             },
             not_configured: Box::new(|| {
                 AppError::GoogleDriveError(
-                    "Google Drive is not configured or not logged in".to_string(),
+                    "Google Drive is not configured or not logged in"
+                        .to_string()
+                        .into(),
                 )
             }),
         }),
@@ -1190,7 +1194,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_dropbox(fs)),
             make_fs: Box::new(|auth| Arc::new(DropboxFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::DropboxError("Dropbox is not configured or not logged in".to_string())
+                AppError::DropboxError(
+                    "Dropbox is not configured or not logged in"
+                        .to_string()
+                        .into(),
+                )
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1201,7 +1209,7 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_box_storage(fs)),
             make_fs: Box::new(|auth| Arc::new(BoxFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::BoxError("Box is not configured or not logged in".to_string())
+                AppError::BoxError("Box is not configured or not logged in".to_string().into())
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1212,7 +1220,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_pcloud(fs)),
             make_fs: Box::new(|auth| Arc::new(PCloudFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::PCloudError("pCloud is not configured or not logged in".to_string())
+                AppError::PCloudError(
+                    "pCloud is not configured or not logged in"
+                        .to_string()
+                        .into(),
+                )
             }),
         }),
         // OneDrive Personal / Business tell the same `OneDrive` variant apart by URL.
@@ -1229,7 +1241,9 @@ pub(super) fn build_scheme_providers(
             }),
             not_configured: Box::new(|| {
                 AppError::OneDriveError(
-                    "OneDrive Personal is not configured or not logged in".to_string(),
+                    "OneDrive Personal is not configured or not logged in"
+                        .to_string()
+                        .into(),
                 )
             }),
         }),
@@ -1246,7 +1260,9 @@ pub(super) fn build_scheme_providers(
             }),
             not_configured: Box::new(|| {
                 AppError::OneDriveError(
-                    "OneDrive for Business is not configured or not logged in".to_string(),
+                    "OneDrive for Business is not configured or not logged in"
+                        .to_string()
+                        .into(),
                 )
             }),
         }),

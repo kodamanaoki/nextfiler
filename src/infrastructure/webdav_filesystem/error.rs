@@ -111,7 +111,7 @@ pub fn status_to_io_error(
         StatusCode::NOT_FOUND | StatusCode::GONE => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };
-    std::io::Error::new(kind, map_status(status, location, context).to_string())
+    std::io::Error::new(kind, map_status(status, location, context))
 }
 
 /// Maps a reqwest error to [`AppError`].

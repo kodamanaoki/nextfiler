@@ -1297,7 +1297,7 @@ pub struct CreateDirsOutcome {
     /// The number of items that already existed down to the leaf.
     pub skipped: usize,
     /// The items that failed. `(display of the item (segments joined with `\`), error message)`.
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(String, crate::domain::error::ErrorDetail)>,
     /// When there is only one item and it could be resolved down to the end, **the real path of
     /// each level** (in order of closeness to the parent; whether created or already existing).
     /// Opening the new folder and moving the selected items into it, which follow a hierarchy
@@ -1497,7 +1497,7 @@ impl FileJob for CreateDirsJob {
             }
             match r.error {
                 Some(e) => {
-                    outcome.failed.push((segments.join("\\"), e.to_string()));
+                    outcome.failed.push((segments.join("\\"), e.as_detail()));
                     first_error.get_or_insert(e);
                 }
                 None if r.created == 0 => outcome.skipped += 1,
@@ -1681,7 +1681,7 @@ pub(crate) fn record_template_result(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            outcome.failed.push((name, e.error.to_string()));
+            outcome.failed.push((name, e.error.as_detail()));
             Err(e.error)
         }
     }
@@ -1695,7 +1695,7 @@ pub struct CreateFilesOutcome {
     /// The number of files newly created.
     pub created: usize,
     /// The items that failed. `(name, error message)`.
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(String, crate::domain::error::ErrorDetail)>,
 }
 
 /// A job that creates files in bulk from a ShellNew template with a list of already fixed names
@@ -6595,7 +6595,7 @@ impl FileHashJob {
             Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
             other => Ok(FileHashEntry {
                 target: target.clone(),
-                outcome: other.map_err(|e| e.to_string()),
+                outcome: other.map_err(|e| e.as_detail()),
                 signature: None,
             }),
         }
@@ -6610,14 +6610,19 @@ impl FileHashJob {
     fn verify_signature(
         &self,
         target: &HashTarget,
-    ) -> Option<Result<crate::application::file_signature::SignatureReport, String>> {
+    ) -> Option<
+        Result<
+            crate::application::file_signature::SignatureReport,
+            crate::domain::error::ErrorDetail,
+        >,
+    > {
         let verifier = self.verifier.as_ref()?;
         Some(verifier.verify(&target.path).map_err(|e| {
             log::warn!(
                 "signature verification failed: {}: {e}",
                 target.path.display()
             );
-            e.to_string()
+            e.as_detail()
         }))
     }
 
@@ -6718,7 +6723,9 @@ impl FileJob for FileHashJob {
                                 "the file changed during verification: {}",
                                 target.path.display()
                             );
-                            entry.outcome = Err(crate::fl!("file-verify-changed-during-check"));
+                            entry.outcome = Err(crate::domain::error::ErrorDetail::key(
+                                "file-verify-changed-during-check",
+                            ));
                             entry.signature = None;
                         }
                         _ => {
@@ -6726,7 +6733,9 @@ impl FileJob for FileHashJob {
                                 "could not confirm that the file did not change during verification: {}",
                                 target.path.display()
                             );
-                            entry.outcome = Err(crate::fl!("file-verify-identity-unknown"));
+                            entry.outcome = Err(crate::domain::error::ErrorDetail::key(
+                                "file-verify-identity-unknown",
+                            ));
                             entry.signature = None;
                         }
                     }
@@ -6917,7 +6926,7 @@ impl FileJob for FolderSizeJob {
                     done.unreadable += 1;
                     self.push(FolderSizeEntry {
                         target: target.clone(),
-                        outcome: Err(e.to_string()),
+                        outcome: Err(e.as_detail()),
                     });
                 }
             }

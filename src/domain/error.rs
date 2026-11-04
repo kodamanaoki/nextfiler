@@ -52,6 +52,71 @@ impl ErrorDetail {
                 .collect(),
         }
     }
+
+    /// A translated sentence that carries one untranslated technical token in `{$detail}` (#2972).
+    ///
+    /// For a failure the user cannot act on beyond reporting it, such as a malformed record inside
+    /// an archive or an unexpected server response. The sentence goes through the catalog; `token`
+    /// stays in English because it is a diagnostic for a bug report, and translating every one of
+    /// them would only add wording to each catalog without telling the user anything more.
+    ///
+    /// This is the only way English prose written in this repository may stay in a payload, so
+    /// searching for this name lists all of it (`tests/error_message_i18n_test.rs`).
+    pub fn with_diagnostic(key: &'static str, token: impl Into<String>) -> Self {
+        Self::Localized {
+            key,
+            args: vec![("detail", Self::Raw(token.into()))],
+        }
+    }
+
+    /// Wraps this detail in an `io::Error` of the given kind, for the failures that have to travel
+    /// as an `io::Error` (`Read` / `Write`, or code that dispatches on `kind()`). See [`IoDetail`].
+    pub fn into_io(self, kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, IoDetail(self))
+    }
+}
+
+/// An [`ErrorDetail`] carried inside an `io::Error` (#2972).
+///
+/// [`AppError::Io`] holds an `io::Error`, and many callers dispatch on its `kind()`, so moving the
+/// wording to another variant would silently change those branches. An `io::Error` can carry any
+/// error type, so the key travels inside it and `message_args` takes it back out at the one place
+/// that hands `Io` to the catalog.
+#[derive(Debug)]
+pub struct IoDetail(pub ErrorDetail);
+
+impl std::fmt::Display for IoDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for IoDetail {}
+
+/// The `{$message}` of [`AppError::Io`]: what the `io::Error` carries if it carries a key,
+/// otherwise the text of the OS or library error.
+///
+/// An `AppError` wrapped with `io::Error::other` (a `Write` implementation has nothing else to
+/// return) counts as well. `from_io` restores those, but a `?` through `From<io::Error>` does not,
+/// and flattening one to text would show the raw key of its detail.
+fn io_message(error: &io::Error) -> ErrorDetail {
+    let inner = error.get_ref();
+    if let Some(detail) = inner.and_then(|inner| inner.downcast_ref::<IoDetail>()) {
+        return detail.0.clone();
+    }
+    if let Some(app) = inner.and_then(|inner| inner.downcast_ref::<AppError>()) {
+        return app.as_detail();
+    }
+    error.to_string().into()
+}
+
+/// Rebuilds an `io::Error` for a second recipient (`io::Error` is not `Clone`): the kind, and the
+/// same `{$message}` as the original.
+pub fn duplicate_io_error(error: &io::Error) -> io::Error {
+    match io_message(error) {
+        ErrorDetail::Raw(text) => io::Error::new(error.kind(), text),
+        detail => detail.into_io(error.kind()),
+    }
 }
 
 impl From<String> for ErrorDetail {
@@ -286,7 +351,7 @@ pub enum AppError {
     SharingLinkNotInAccount(String),
 
     #[error("Invalid file name: {0}")]
-    InvalidFileName(String),
+    InvalidFileName(ErrorDetail),
 
     /// An item whose name cannot be sent to the Recycle Bin was about to be deleted as a
     /// Recycle Bin delete (#1706). `0` is the name of the target (built with
@@ -647,7 +712,7 @@ pub enum AppError {
     SplitPartsAmbiguous(String),
 
     #[error("Configuration error: {0}")]
-    ConfigError(String),
+    ConfigError(ErrorDetail),
 
     #[error("Unknown error: {0}")]
     Unknown(ErrorDetail),
@@ -656,11 +721,11 @@ pub enum AppError {
     InternalError(ErrorDetail),
 
     #[error("SharePoint error: {0}")]
-    SharePointError(String),
+    SharePointError(ErrorDetail),
     #[error("OneDrive error: {0}")]
-    OneDriveError(String),
+    OneDriveError(ErrorDetail),
     #[error("Google Drive error: {0}")]
-    GoogleDriveError(String),
+    GoogleDriveError(ErrorDetail),
     /// A Google Drive item has no body data that can be downloaded (#1868).
     ///
     /// Google Docs / Sheets / Slides and the like (`application/vnd.google-apps.*`) can be edited
@@ -715,15 +780,15 @@ pub enum AppError {
     #[error("Google Drive export exceeds the size limit: {0:?}")]
     GoogleDriveExportTooLarge(Option<String>),
     #[error("Dropbox error: {0}")]
-    DropboxError(String),
+    DropboxError(ErrorDetail),
     #[error("Box error: {0}")]
-    BoxError(String),
+    BoxError(ErrorDetail),
     /// An error of the pCloud API (#2534). pCloud returns HTTP 200 even on failure and conveys
     /// success or failure with the `result` in the body. What goes here is the remaining failures
     /// that could not be mapped to an expired authentication (→ `Unauthorized`) or a missing item
     /// (→ `PathNotFound`).
     #[error("pCloud error: {0}")]
-    PCloudError(String),
+    PCloudError(ErrorDetail),
     /// An error of the MEGA API (#2536). The MEGA API returns HTTP 200 even on failure and
     /// conveys success or failure with a negative code in the body. What goes here is the
     /// remaining failures that could not be mapped to a missing item (→ `PathNotFound`),
@@ -731,7 +796,7 @@ pub enum AppError {
     /// session (→ `Unauthorized`) (storage and transfer quotas, integrity, account suspension,
     /// and so on).
     #[error("MEGA error: {0}")]
-    MegaError(String),
+    MegaError(ErrorDetail),
     #[error("Unsupported operation")]
     Unsupported,
 
@@ -1354,7 +1419,7 @@ impl AppError {
             // Since the key is taken from the inner error, the arguments must also be taken from
             // the inner one, or the substitution does not match up.
             AppError::Unresolved(inner) => inner.message_args(),
-            AppError::Io(e) => vec![("message", e.to_string().into())],
+            AppError::Io(e) => vec![("message", io_message(e))],
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
             AppError::PathNotFound(p) => vec![("message", p.clone().into())],
             AppError::AlreadyExists(p) => vec![("message", p.clone().into())],
@@ -1396,7 +1461,7 @@ impl AppError {
             AppError::AliasSubpathUnsupported(alias) => vec![("alias", alias.clone().into())],
             AppError::LocationAliasNotFound(alias) => vec![("alias", alias.clone().into())],
             AppError::SharingLinkNotInAccount(url) => vec![("url", url.clone().into())],
-            AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
+            AppError::InvalidFileName(n) => vec![("name", n.clone())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::VirtualTrashTooLarge { names, limit } => vec![
                 ("names", names.clone().into()),
@@ -1467,12 +1532,12 @@ impl AppError {
             AppError::SplitTooManyParts(size) => vec![("size", size.clone().into())],
             AppError::SplitPartsMissing(name) => vec![("name", name.clone().into())],
             AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone().into())],
-            AppError::ConfigError(m) => vec![("message", m.clone().into())],
+            AppError::ConfigError(m) => vec![("message", m.clone())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],
-            AppError::SharePointError(m) => vec![("message", m.clone().into())],
-            AppError::OneDriveError(m) => vec![("message", m.clone().into())],
-            AppError::GoogleDriveError(m) => vec![("message", m.clone().into())],
+            AppError::SharePointError(m) => vec![("message", m.clone())],
+            AppError::OneDriveError(m) => vec![("message", m.clone())],
+            AppError::GoogleDriveError(m) => vec![("message", m.clone())],
             AppError::GoogleDriveNotDownloadable(name) => match name {
                 Some(n) => vec![("name", n.clone().into())],
                 None => vec![],
@@ -1481,10 +1546,10 @@ impl AppError {
                 Some(n) => vec![("name", n.clone().into())],
                 None => vec![],
             },
-            AppError::DropboxError(m) => vec![("message", m.clone().into())],
-            AppError::BoxError(m) => vec![("message", m.clone().into())],
-            AppError::PCloudError(m) => vec![("message", m.clone().into())],
-            AppError::MegaError(m) => vec![("message", m.clone().into())],
+            AppError::DropboxError(m) => vec![("message", m.clone())],
+            AppError::BoxError(m) => vec![("message", m.clone())],
+            AppError::PCloudError(m) => vec![("message", m.clone())],
+            AppError::MegaError(m) => vec![("message", m.clone())],
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],
@@ -1664,6 +1729,60 @@ mod tests {
         assert_eq!(
             ErrorDetail::Raw("exit status 128".into()).to_string(),
             "exit status 128"
+        );
+    }
+
+    /// The key carried inside an `io::Error` reaches `{$message}`, and the wrapping does not
+    /// disturb `kind()`, which many callers dispatch on (#2972).
+    #[test]
+    fn io_detail_keeps_the_kind_and_hands_the_key_to_the_catalog() {
+        let detail = ErrorDetail::key("error-detail-not-signed-in");
+        let err = AppError::Io(detail.clone().into_io(io::ErrorKind::PermissionDenied));
+        assert!(matches!(&err, AppError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(err.message_args(), vec![("message", detail)]);
+
+        // An error from the OS or a library still shows its own text.
+        let plain = AppError::Io(io::Error::other("os text"));
+        assert_eq!(
+            plain.message_args(),
+            vec![("message", ErrorDetail::Raw("os text".to_string()))]
+        );
+    }
+
+    /// An `AppError` wrapped with `io::Error::other` shows its own wording rather than the raw key
+    /// of its detail, even through a `?` that does not go through `from_io` (#2972).
+    #[test]
+    fn io_message_looks_through_a_carried_app_error() {
+        let inner = AppError::ArchiveError(ErrorDetail::key("error-detail-not-signed-in"));
+        let expected = inner.as_detail();
+        let err = AppError::from(io::Error::other(inner));
+        assert_eq!(err.message_args(), vec![("message", expected)]);
+    }
+
+    /// The copy for a second recipient keeps the key and the kind; flattening it to text would put
+    /// the raw key on screen (#2972).
+    #[test]
+    fn duplicate_io_error_keeps_the_kind_and_the_detail() {
+        let detail = ErrorDetail::key("error-detail-not-signed-in");
+        let original = detail.clone().into_io(io::ErrorKind::PermissionDenied);
+        let copy = duplicate_io_error(&original);
+        assert_eq!(copy.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(io_message(&copy), detail);
+
+        let plain = duplicate_io_error(&io::Error::new(io::ErrorKind::NotFound, "os text"));
+        assert_eq!(plain.kind(), io::ErrorKind::NotFound);
+        assert_eq!(plain.to_string(), "os text");
+    }
+
+    /// The token stays out of translation but keeps its place in the arguments (#2972).
+    #[test]
+    fn with_diagnostic_carries_the_token_in_the_detail_argument() {
+        assert_eq!(
+            ErrorDetail::with_diagnostic("error-detail-not-signed-in", "udf aed: CRC"),
+            ErrorDetail::Localized {
+                key: "error-detail-not-signed-in",
+                args: vec![("detail", ErrorDetail::Raw("udf aed: CRC".to_string()))],
+            }
         );
     }
 
@@ -2497,7 +2616,13 @@ mod tests {
         // is held as a factory (this inconvenience is the very reason `Unresolved` wraps an
         // `Arc`).
         let reasons: [fn() -> AppError; 4] = [
-            || AppError::DropboxError("Dropbox is not configured or not logged in".to_string()),
+            || {
+                AppError::DropboxError(
+                    "Dropbox is not configured or not logged in"
+                        .to_string()
+                        .into(),
+                )
+            },
             || AppError::ConnectionNotRegistered("sftp://nas.local:22".to_string()),
             || AppError::PathNotFound("gdrive://id3".to_string()),
             // A cancel-derived error is `Notice`. If the wrapper made everything `Blocking`, only
@@ -2547,7 +2672,9 @@ mod tests {
     #[test]
     fn display_keeps_the_unresolved_provenance_for_logs() {
         let err = AppError::Unresolved(std::sync::Arc::new(AppError::DropboxError(
-            "Dropbox is not configured or not logged in".to_string(),
+            "Dropbox is not configured or not logged in"
+                .to_string()
+                .into(),
         )));
         assert_eq!(
             err.to_string(),

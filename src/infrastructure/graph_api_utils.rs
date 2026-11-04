@@ -2,7 +2,7 @@
 //! Both OneDrive and SharePoint use the Graph API (`graph.microsoft.com`), so the
 //! percent-encoding and URL construction logic is gathered here.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use serde::Deserialize;
 use std::time::SystemTime;
 
@@ -147,14 +147,14 @@ pub async fn check_graph_response<F>(
     make_err: F,
 ) -> Result<reqwest::Response, AppError>
 where
-    F: Fn(String) -> AppError,
+    F: Fn(ErrorDetail) -> AppError,
 {
     if !response.status().is_success() {
         let err_body = response
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-        return Err(make_err(format!("{}: {}", context, err_body)));
+        return Err(make_err(format!("{}: {}", context, err_body).into()));
     }
     Ok(response)
 }

@@ -318,7 +318,7 @@ impl ChunkPipeline {
                                 log::debug!("MEGA upload chunk retry after: {e}");
                                 continue;
                             }
-                            Err(e) => return Err(io::Error::other(e.to_string())),
+                            Err(e) => return Err(io::Error::other(e)),
                         }
                     };
                     if let UploadChunkResponse::Completed(t) = response {
@@ -526,7 +526,7 @@ impl MegaWriter {
                     self.nonce,
                     self.cancel.clone(),
                 )
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(io::Error::other)?;
                 let reader = &mut file;
                 reader.seek(SeekFrom::Start(0))?;
                 let mut buf = vec![0u8; 1 << 20];
@@ -550,8 +550,7 @@ impl MegaWriter {
 
         let packed = pack_file_key(&self.key, &self.nonce, &meta_mac);
         let mut wrapped = packed;
-        aes_ecb_encrypt(&self.target.master_key, &mut wrapped)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        aes_ecb_encrypt(&self.target.master_key, &mut wrapped).map_err(io::Error::other)?;
         let attributes = encrypt_attributes(&self.key, &json!({ "n": self.target.name }));
         let mut node = json!({
             "h": token,
@@ -564,7 +563,7 @@ impl MegaWriter {
         }
         let created = block_on_async(self.client.put_nodes(&self.target.parent, vec![node], None))
             .and_then(|r| r)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(io::Error::other)?;
         if created.is_empty() {
             return Err(io::Error::other("MEGA did not return the uploaded node"));
         }

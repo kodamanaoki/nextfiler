@@ -4081,7 +4081,9 @@ mod tests {
             match &self.fs {
                 Some(fs) => Ok(fs.clone()),
                 None => Err(AppError::GoogleDriveError(
-                    "Google Drive is not configured or not logged in".to_string(),
+                    "Google Drive is not configured or not logged in"
+                        .to_string()
+                        .into(),
                 )),
             }
         }

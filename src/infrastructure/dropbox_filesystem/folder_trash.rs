@@ -193,9 +193,9 @@ impl FolderManifest {
         let Some(json) = key.strip_prefix(FOLDER_KEY_PREFIX) else {
             return Ok(None);
         };
-        serde_json::from_str(json)
-            .map(Some)
-            .map_err(|e| AppError::DropboxError(format!("restore: invalid folder key — {e}")))
+        serde_json::from_str(json).map(Some).map_err(|e| {
+            AppError::DropboxError(format!("restore: invalid folder key — {e}").into())
+        })
     }
 }
 
@@ -238,9 +238,9 @@ pub(super) async fn list_tree(
         if summary_starts(&body, "path/not_folder") {
             return Ok(Tree::NotFolder);
         }
-        return Err(AppError::DropboxError(format!(
-            "list_folder: HTTP 409 — {body}"
-        )));
+        return Err(AppError::DropboxError(
+            format!("list_folder: HTTP 409 — {body}").into(),
+        ));
     }
     let mut v: serde_json::Value =
         json_of(check_dropbox_response(resp, "list_folder").await?).await?;
@@ -421,9 +421,9 @@ async fn restore_file(
         return Ok(FileRestore::Gone);
     }
     if !summary_starts(&body, "in_progress") {
-        return Err(AppError::DropboxError(format!(
-            "restore: HTTP 409 — {body}"
-        )));
+        return Err(AppError::DropboxError(
+            format!("restore: HTTP 409 — {body}").into(),
+        ));
     }
     // Accepted but not finished. Calling again would make a duplicate, so wait until it is live
     // with the same id.
@@ -433,10 +433,13 @@ async fn restore_file(
             return Ok(FileRestore::Restored);
         }
         if start.elapsed() >= IN_PROGRESS_WAIT {
-            return Err(AppError::DropboxError(format!(
-                "restore: still in progress after {}s — {path}",
-                IN_PROGRESS_WAIT.as_secs()
-            )));
+            return Err(AppError::DropboxError(
+                format!(
+                    "restore: still in progress after {}s — {path}",
+                    IN_PROGRESS_WAIT.as_secs()
+                )
+                .into(),
+            ));
         }
         check_cancel(cancel)?;
         tokio::time::sleep(IN_PROGRESS_POLL).await;
@@ -455,9 +458,9 @@ async fn is_live_with_id(http: &CloudHttp<'_>, path: &str, id: &str) -> Result<b
         return if is_path_not_found_summary(&body) {
             Ok(false)
         } else {
-            Err(AppError::DropboxError(format!(
-                "get_metadata: HTTP 409 — {body}"
-            )))
+            Err(AppError::DropboxError(
+                format!("get_metadata: HTTP 409 — {body}").into(),
+            ))
         };
     }
     let v = json_of(check_dropbox_response(resp, "get_metadata").await?).await?;
@@ -482,9 +485,9 @@ async fn create_folder_if_missing(http: &CloudHttp<'_>, api_path: &str) -> Resul
             let name = api_path.rsplit('/').next().unwrap_or(api_path).to_string();
             return Err(AppError::AlreadyExists(name));
         }
-        return Err(AppError::DropboxError(format!(
-            "create_folder_v2: HTTP 409 — {body}"
-        )));
+        return Err(AppError::DropboxError(
+            format!("create_folder_v2: HTTP 409 — {body}").into(),
+        ));
     }
     check_dropbox_response(resp, "create_folder_v2").await?;
     Ok(())
@@ -508,7 +511,7 @@ fn summary_starts(body: &str, prefix: &str) -> bool {
 async fn json_of(resp: reqwest::Response) -> Result<serde_json::Value, AppError> {
     resp.json()
         .await
-        .map_err(|e| AppError::DropboxError(e.to_string()))
+        .map_err(|e| AppError::DropboxError(e.to_string().into()))
 }
 
 #[cfg(test)]

@@ -407,7 +407,7 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
     );
     let err = run(&job).expect_err("it cannot be written in SFV");
     assert!(
-        matches!(err, AppError::InvalidFileName(ref n) if n == ";readme.txt"),
+        matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == ";readme.txt"),
         "{err:?}"
     );
     assert!(
@@ -449,7 +449,7 @@ fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
         );
         let err = run(&job).expect_err("it cannot be written in SFV");
         assert!(
-            matches!(err, AppError::InvalidFileName(ref n) if n == name),
+            matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == name),
             "{name:?}: {err:?}"
         );
         assert!(
@@ -491,7 +491,7 @@ fn create_refuses_names_with_a_slash_in_every_format() {
         );
         let err = run(&job).expect_err("`/` cannot be written in any format");
         assert!(
-            matches!(err, AppError::InvalidFileName(ref n) if n == name),
+            matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == name),
             "{format:?}: {err:?}"
         );
         assert!(
@@ -514,7 +514,7 @@ fn create_refuses_names_with_a_slash_in_every_format() {
     );
     let err = run(&job).expect_err("it cannot be written per file either");
     assert!(
-        matches!(err, AppError::InvalidFileName(ref n) if n == name),
+        matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == name),
         "{err:?}"
     );
 }
@@ -557,7 +557,7 @@ fn create_rejects_path_like_combined_name() {
         },
     );
     let err = run(&job).expect_err("it is rejected");
-    assert!(matches!(err, AppError::InvalidFileName(ref n) if n == r"..\x.sha256"));
+    assert!(matches!(err, AppError::InvalidFileName(ref n) if n.to_string() == r"..\x.sha256"));
     assert_eq!(open_reads(&fs, &path("a.txt")), 0);
 }
 

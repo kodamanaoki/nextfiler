@@ -361,14 +361,14 @@ pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
 /// the message are carried over, and for the rest the message is.
 fn duplicate_error(error: &AppError) -> AppError {
     match error {
-        AppError::Io(e) => AppError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        AppError::Io(e) => AppError::Io(crate::domain::error::duplicate_io_error(e)),
         AppError::ArchiveError(detail) => AppError::ArchiveError(detail.clone()),
         AppError::ArchivePasswordRequired(name) => AppError::ArchivePasswordRequired(name.clone()),
         AppError::ArchivePasswordIncorrect(name) => {
             AppError::ArchivePasswordIncorrect(name.clone())
         }
         AppError::OperationCancelled => AppError::OperationCancelled,
-        other => AppError::ArchiveError(other.to_string().into()),
+        other => AppError::ArchiveError(other.as_detail()),
     }
 }
 
