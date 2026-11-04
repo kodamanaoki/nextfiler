@@ -80,11 +80,12 @@ pub(super) fn trash_into_virtual(
     match measure_within(fs.as_ref(), paths, policy.max_bytes, ctx) {
         Ok(true) => {}
         Ok(false) => {
+            let limit = format!("{} MiB", policy.max_bytes / (1024 * 1024));
             return (
                 none,
                 Err(AppError::VirtualTrashTooLarge {
                     names: summarize_names(names.iter()),
-                    limit: format!("{} MiB", policy.max_bytes / (1024 * 1024)),
+                    limit,
                 }),
             );
         }

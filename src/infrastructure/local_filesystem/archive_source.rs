@@ -35,7 +35,7 @@
 //! across opens, and measured to change after a replacement).
 
 use super::win32_error_codes;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -540,9 +540,10 @@ pub(super) fn verify_reopened_identity(
             log::warn!(
                 "The {what} reopen target is a different file from the first. Aborting without resuming (expected {expected:?}, got {actual:?})"
             );
-            return Err(io::Error::other(
-                "file replaced during retry: reopened a different file",
-            ));
+            return Err(
+                ErrorDetail::key("error-detail-source-replaced-during-retry")
+                    .into_io(io::ErrorKind::Other),
+            );
         }
         Some(_) => {}
         // It was obtained the first time but can no longer be. The same path = the same volume,
@@ -1223,7 +1224,12 @@ mod tests {
             "an identity mismatch is not an OS error (it must not look like a retry target): {err}"
         );
         assert!(
-            err.to_string().contains("file replaced during retry"),
+            err.to_string().contains(
+                &crate::domain::error::ErrorDetail::key(
+                    "error-detail-source-replaced-during-retry"
+                )
+                .to_string()
+            ),
             "the message has no reason: {err}"
         );
         assert_eq!(opens.get(), 2, "it reopened again after the mismatch");
@@ -1236,7 +1242,14 @@ mod tests {
             .failure()
             .take()
             .expect("recorded as a reader failure (must not fall to the decoder classification)");
-        assert!(recorded.to_string().contains("file replaced during retry"));
+        assert!(
+            recorded.to_string().contains(
+                &crate::domain::error::ErrorDetail::key(
+                    "error-detail-source-replaced-during-retry"
+                )
+                .to_string()
+            )
+        );
     }
 
     /// On an FS that yields no identity (`None` from the first), no check is made and it resumes

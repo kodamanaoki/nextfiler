@@ -849,13 +849,15 @@ impl SearchFileSystem {
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let searchable =
-            self.base_fs.as_searchable().ok_or_else(|| {
-                AppError::InvalidPath(format!(
-                "server-side search requested for a base filesystem without the capability: {}",
-                self.base_path.display()
-            ).into())
-            })?;
+        let searchable = self.base_fs.as_searchable().ok_or_else(|| {
+            AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!(
+                    "server-side search requested for a base filesystem without the capability: {}",
+                    self.base_path.display()
+                ),
+            ))
+        })?;
         let mut filtered = FilteringSink {
             filter,
             ancestors: filter.ancestors(None, cancel),
@@ -1745,13 +1747,13 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !self.supports(base, query) {
-            return Err(AppError::InvalidPath(
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
                 format!(
                     "recursive-walk search backend supports only absolute local folders: {}",
                     base.to_string_lossy()
-                )
-                .into(),
-            ));
+                ),
+            )));
         }
         let roots = local_search_roots(base, query)?;
         Ok(Arc::new(
@@ -1814,13 +1816,13 @@ impl SearchBackendProvider for CloudSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !base.is_cloud() {
-            return Err(AppError::InvalidPath(
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
                 format!(
                     "cloud search backend supports only cloud folders: {}",
                     base.to_string_lossy()
-                )
-                .into(),
-            ));
+                ),
+            )));
         }
         // Multiple origins (`in:`) are not accepted by a cloud base (#1400). A cloud base has no
         // parent-child relationship of a single `Path` like the local file system, so the prefix
@@ -1935,13 +1937,13 @@ impl SearchBackendProvider for ConnectionSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !base.is_connection() {
-            return Err(AppError::InvalidPath(
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
                 format!(
                     "connection search backend supports only connection folders: {}",
                     base.to_string_lossy()
-                )
-                .into(),
-            ));
+                ),
+            )));
         }
         if !query.roots.is_empty() {
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
@@ -2030,13 +2032,13 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !is_recycle_bin_shell_base(base) {
-            return Err(AppError::InvalidPath(
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
                 format!(
                     "recycle bin search backend supports only the recycle bin: {}",
                     base.to_string_lossy()
-                )
-                .into(),
-            ));
+                ),
+            )));
         }
         // Multiple origins (`in:`) are not accepted by the Recycle Bin (#1400) — the Recycle Bin is
         // a one-level enumeration through the shell and does not have the local file system

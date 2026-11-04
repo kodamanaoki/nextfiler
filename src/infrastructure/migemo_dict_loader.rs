@@ -10,7 +10,7 @@
 //! #1198).
 
 use crate::application::migemo::MigemoDictionary;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::path::Path;
 
 /// Loads a dictionary file.
@@ -24,9 +24,10 @@ pub fn load(path: &Path) -> Result<MigemoDictionary, AppError> {
     let dict = MigemoDictionary::parse(&text);
 
     if dict.is_empty() {
-        return Err(AppError::ConfigError(
-            format!("migemo dictionary has no entries: {}", path.display()).into(),
-        ));
+        return Err(AppError::ConfigError(ErrorDetail::key_with(
+            "error-detail-migemo-no-entries",
+            vec![("path", path.display().to_string())],
+        )));
     }
     Ok(dict)
 }

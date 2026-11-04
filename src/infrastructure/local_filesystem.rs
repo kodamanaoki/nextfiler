@@ -1,5 +1,5 @@
 use crate::domain::archive_format::CompressOptions;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, NativeCopyOutcome,
     ProgressInfo, ResourceKey, RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem,
@@ -283,9 +283,16 @@ impl WatchableFileSystem for LocalFileSystem {
             path, on_change, events, debounce, false,
         )
         .map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "failed to watch directory {path:?}: {e}"
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-watch-failed",
+                    vec![
+                        ("path", path.display().to_string()),
+                        ("message", e.to_string()),
+                    ],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
         Ok(Box::new(watcher))
     }
@@ -307,9 +314,16 @@ impl WatchableFileSystem for LocalFileSystem {
             path, on_change, events, debounce, true,
         )
         .map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "failed to watch directory subtree {path:?}: {e}"
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-watch-failed",
+                    vec![
+                        ("path", path.display().to_string()),
+                        ("message", e.to_string()),
+                    ],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
         Ok(Box::new(watcher))
     }

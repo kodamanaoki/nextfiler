@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
 };
@@ -42,8 +42,9 @@ fn open_tar<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
 ) -> Result<(tar::Archive<TarReader<'a>>, SourceFailure), AppError> {
-    let ext = ext_of(archive_path)
-        .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
+    let ext = ext_of(archive_path).ok_or_else(|| {
+        AppError::ArchiveError(ErrorDetail::key("error-detail-archive-unknown-extension"))
+    })?;
     let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     open_tar_with(source, &ext)
 }
@@ -67,9 +68,10 @@ fn open_tar_with<'a, O: SourceOpener + 'a>(
         "tar.zst" => Box::new(zstd::Decoder::new(source).map_err(AppError::Io)?),
         "tar.lz4" | "tlz4" => Box::new(lz4_flex::frame::FrameDecoder::new(source)),
         _ => {
-            return Err(AppError::ArchiveError(
-                format!("Unsupported extension: {ext}").into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-unsupported-extension",
+                vec![("ext", ext.to_string())],
+            )));
         }
     };
     Ok((tar::Archive::new(reader), failure))
@@ -318,9 +320,10 @@ fn read_entry_in(
     // though it was stopped).
     check_cancellation(cancel)?;
 
-    Err(AppError::ArchiveError(
-        format!("Entry not found: {path_str}").into(),
-    ))
+    Err(AppError::ArchiveError(ErrorDetail::key_with(
+        "error-detail-archive-entry-not-found",
+        vec![("path", path_str.to_string())],
+    )))
 }
 
 impl ArchiveProvider for TarArchiveProvider {

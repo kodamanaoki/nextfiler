@@ -1,4 +1,4 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{DeleteOutcome, RestoreOutcome};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HANDLE, HWND, PROPERTYKEY};
@@ -81,9 +81,13 @@ fn execute_error(win32: u32, instance: usize) -> AppError {
     if win32 == ERROR_CANCELLED {
         AppError::OperationCancelled
     } else {
-        AppError::Io(std::io::Error::other(format!(
-            "ShellExecuteExW failed with error code: {instance} (last error: {win32})"
-        )))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-shell-failed",
+                format!("ShellExecuteExW failed with error code: {instance} (last error: {win32})"),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     }
 }
 
@@ -674,10 +678,13 @@ pub(crate) fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
     // SAFETY: The name is static null-terminated UTF-16. `key` is a valid write destination.
     unsafe { PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut key) }.map_err(
         |e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to resolve System.Recycle.DeletedFrom: {}",
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-recycle-bin-failed",
+                    vec![("message", e.to_string())],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         },
     )?;
     Ok(key)
@@ -778,10 +785,13 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
         // time the user cancels). The current shell does not return this, but an environment that
         // does return it is still treated as success.
         Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => Ok(()),
-        Err(e) => Err(AppError::Io(std::io::Error::other(format!(
-            "Failed to empty Recycle Bin: {}",
-            e
-        )))),
+        Err(e) => Err(AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-recycle-bin-failed",
+                vec![("message", e.to_string())],
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )),
     };
 
     // The sample after the run is taken **only when it could not be named** (always taking it would
@@ -893,28 +903,37 @@ pub(crate) fn sample_recycle_bin() -> Result<RecycleBinSample, AppError> {
     // SAFETY: `bin_wide` is null-terminated UTF-16. Called from a COM-initialized thread.
     let bin: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(bin_wide.as_ptr()), None) }
         .map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
-            "Failed to open Recycle Bin: {}",
-            e
-        )))
+        AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-recycle-bin-failed",
+                vec![("message", e.to_string())],
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })?;
     // SAFETY: `bin` is a valid IShellItem. BHID_EnumItems is the correct BHID of the enumeration
     // handler.
     let enum_items: IEnumShellItems =
         unsafe { bin.BindToHandler(None, &BHID_EnumItems) }.map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to enumerate Recycle Bin: {}",
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-recycle-bin-failed",
+                    vec![("message", e.to_string())],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
     let mut child: [Option<IShellItem>; 1] = [None];
     let mut fetched = 0u32;
     // SAFETY: `enum_items` is valid. Requests just one item. When fetched==1, child[0]=Some.
     unsafe { enum_items.Next(&mut child, Some(&mut fetched)) }.map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
-            "Failed to read the Recycle Bin: {}",
-            e
-        )))
+        AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-recycle-bin-failed",
+                vec![("message", e.to_string())],
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })?;
     // **Whether it is empty is decided by `fetched` alone.** By the contract of `Next`, fetched ==
     // 0 when there are no items.
@@ -963,19 +982,25 @@ fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
     //         main thread is initialized at startup and the job worker threads by `ComScope`.
     let bin: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(bin_wide.as_ptr()), None) }
         .map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
-            "Failed to open Recycle Bin: {}",
-            e
-        )))
+        AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-recycle-bin-failed",
+                vec![("message", e.to_string())],
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })?;
     // SAFETY: `bin` is a valid IShellItem. BHID_EnumItems is the correct BHID of the enumeration
     // handler.
     let enum_items: IEnumShellItems =
         unsafe { bin.BindToHandler(None, &BHID_EnumItems) }.map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to enumerate Recycle Bin: {}",
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-recycle-bin-failed",
+                    vec![("message", e.to_string())],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
 
     let mut items = Vec::new();
@@ -992,10 +1017,13 @@ fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
         // without touching the rest, so **it becomes "restored everything" with items still left in
         // the Recycle Bin**. Only the terminal is treated as normal.
         unsafe { enum_items.Next(&mut child_arr, Some(&mut fetched)) }.map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to enumerate Recycle Bin: {}",
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-recycle-bin-failed",
+                    vec![("message", e.to_string())],
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
         if fetched != 1 {
             break;
@@ -1014,10 +1042,13 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
     // (IContextMenu).
     let ctx_menu: IContextMenu =
         unsafe { item.BindToHandler(None, &BHID_SFUIObject) }.map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to get IContextMenu: {}",
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-shell-failed",
+                    format!("Failed to get IContextMenu: {}", e),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
     invoke_verb(&ctx_menu, hwnd, UNDELETE_VERB)
 }
@@ -1029,10 +1060,13 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
 fn invoke_verb(ctx_menu: &IContextMenu, hwnd: HWND, verb: &'static [u8]) -> Result<(), AppError> {
     // SAFETY: CreatePopupMenu returns a valid HMENU. Err on failure.
     let menu = unsafe { CreatePopupMenu() }.map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
-            "Failed to create menu: {}",
-            e
-        )))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-shell-failed",
+                format!("Failed to create menu: {}", e),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })?;
 
     // SAFETY: `ctx_menu`/`menu` are valid. QueryContextMenu builds the handler's verb map. The
@@ -1049,11 +1083,17 @@ fn invoke_verb(ctx_menu: &IContextMenu, hwnd: HWND, verb: &'static [u8]) -> Resu
             ..Default::default()
         };
         ctx_menu.InvokeCommand(&invoke_info).map_err(|e| {
-            AppError::Io(std::io::Error::other(format!(
-                "Failed to invoke the '{}' verb: {}",
-                String::from_utf8_lossy(&verb[..verb.len().saturating_sub(1)]),
-                e
-            )))
+            AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-shell-failed",
+                    format!(
+                        "Failed to invoke the '{}' verb: {}",
+                        String::from_utf8_lossy(&verb[..verb.len().saturating_sub(1)]),
+                        e
+                    ),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })
     };
     // SAFETY: `menu` is a valid handle obtained from CreatePopupMenu. Destroy it to release it.
@@ -1108,11 +1148,17 @@ fn invoke_delete(items: &[IShellItem], hwnd: HWND) -> Result<(), AppError> {
                         )
                     })
                     .map_err(|e| {
-                        AppError::Io(std::io::Error::other(format!(
-                            "Failed to get IContextMenu for {} item(s): {}",
-                            apidl.len(),
-                            e
-                        )))
+                        AppError::Io(
+                            ErrorDetail::with_diagnostic(
+                                "error-detail-shell-failed",
+                                format!(
+                                    "Failed to get IContextMenu for {} item(s): {}",
+                                    apidl.len(),
+                                    e
+                                ),
+                            )
+                            .into_io(std::io::ErrorKind::Other),
+                        )
                     })
                     .and_then(|ctx_menu| invoke_verb(&ctx_menu, hwnd, DELETE_VERB))
             }
@@ -1237,10 +1283,16 @@ pub fn shell_edit_tracked(
         {
             Err(AppError::EditActionUnavailable)
         } else {
-            Err(AppError::Io(std::io::Error::other(format!(
-                "ShellExecuteExW(edit) failed: {error} (hInstApp: {})",
-                info.hInstApp.0 as usize
-            ))))
+            Err(AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-shell-failed",
+                    format!(
+                        "ShellExecuteExW(edit) failed: {error} (hInstApp: {})",
+                        info.hInstApp.0 as usize
+                    ),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            ))
         };
     }
 
@@ -1300,7 +1352,10 @@ pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), 
     //         failure). SHParseDisplayName must be called on a COM-initialized thread, and this
     //         app's main thread is initialized with CoInitializeEx at startup.
     unsafe { SHParseDisplayName(PCWSTR(path_wide.as_ptr()), None, &mut pidl, 0, None) }.map_err(
-        |e| AppError::PathNotFound(format!("Failed to parse shell path for properties: {}", e)),
+        |e| {
+            log::debug!("Failed to parse shell path for properties: {e}");
+            AppError::PathNotFound(path.to_string_lossy().to_string())
+        },
     )?;
 
     let mut info = SHELLEXECUTEINFOW {
@@ -1323,10 +1378,16 @@ pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), 
     unsafe { CoTaskMemFree(Some(pidl as *const _)) };
 
     result.map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
-            "ShellExecuteExW(properties) failed: {} (hInstApp: {})",
-            e, info.hInstApp.0 as usize
-        )))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-shell-failed",
+                format!(
+                    "ShellExecuteExW(properties) failed: {} (hInstApp: {})",
+                    e, info.hInstApp.0 as usize
+                ),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })
 }
 
@@ -1365,9 +1426,13 @@ fn shell_execute_code(
 
 /// The default way of folding a failure without telling its kind apart.
 fn shell_execute_error(code: usize) -> AppError {
-    AppError::Io(std::io::Error::other(format!(
-        "ShellExecuteW failed with error code: {code}"
-    )))
+    AppError::Io(
+        ErrorDetail::with_diagnostic(
+            "error-detail-shell-failed",
+            format!("ShellExecuteW failed with error code: {code}"),
+        )
+        .into_io(std::io::ErrorKind::Other),
+    )
 }
 
 /// How the failure of the `edit` verb is folded (#1886). **It does not raise the shell.**

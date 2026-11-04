@@ -373,13 +373,13 @@ impl SearchBackendProvider for EverythingSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !self.supports(base, query) {
-            return Err(AppError::InvalidPath(
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
                 format!(
                     "everything search backend supports only absolute local folders: {}",
                     base.to_string_lossy()
-                )
-                .into(),
-            ));
+                ),
+            )));
         }
         let roots = crate::infrastructure::search_filesystem::local_search_roots(base, query)?;
         Ok(Arc::new(

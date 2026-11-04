@@ -309,9 +309,10 @@ impl SchemeProvider for SectionSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Physical(p) = path else {
-            return Err(AppError::InvalidPath(
-                format!("Not a section root: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not a section root: {}", path.to_string_lossy()),
+            )));
         };
         let spec = section_spec_for(&p.to_string_lossy())
             .expect("supports() guard guarantees a matching section spec");
@@ -381,13 +382,13 @@ impl SchemeLocationResolver {
             .iter()
             .find(|provider| provider.supports(location))
             .ok_or_else(|| {
-                AppError::InvalidPath(
+                AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                    "error-detail-location-mismatch",
                     format!(
                         "No scheme provider for location: {}",
                         location.to_string_lossy()
-                    )
-                    .into(),
-                )
+                    ),
+                ))
             })?;
         if verified {
             provider.resolve(location, &ctx)
@@ -433,9 +434,10 @@ impl SchemeProvider for SearchSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Search { base, query } = path else {
-            return Err(AppError::InvalidPath(
-                format!("Not a search path: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not a search path: {}", path.to_string_lossy()),
+            )));
         };
         // Choose the first-match backend by the capability declaration (`supports`) of the base
         // scheme and query conditions. The old "absolute local only" judgment has been moved to
@@ -499,14 +501,16 @@ impl SchemeProvider for TagQuerySchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::TagQuery { id } = path else {
-            return Err(AppError::InvalidPath(
-                format!("Not a tag path: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not a tag path: {}", path.to_string_lossy()),
+            )));
         };
         let Some(store) = self.cloud_fs.tag_manager() else {
-            return Err(AppError::InvalidPath(
-                format!("Tags are not available: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                "error-detail-tags-unavailable",
+                vec![("path", path.to_string_lossy().to_string())],
+            )));
         };
         Ok(Arc::new(TagAggregateFileSystem::new(
             store,
@@ -534,10 +538,7 @@ impl SchemeProvider for ShellSchemeProvider {
         let (fs, s) = self.fs_and_shell_path(path)?;
         let p = PathBuf::from(s);
         if !fs.exists(&p) {
-            return Err(AppError::PathNotFound(format!(
-                "Shell path does not exist: {}",
-                s
-            )));
+            return Err(AppError::PathNotFound(s.to_string()));
         }
         Ok(fs)
     }
@@ -561,9 +562,10 @@ impl ShellSchemeProvider {
         path: &'p VirtualPath,
     ) -> Result<(Arc<dyn FileSystem>, &'p str), AppError> {
         let VirtualPath::Shell(s) = path else {
-            return Err(AppError::InvalidPath(
-                format!("Not a shell path: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not a shell path: {}", path.to_string_lossy()),
+            )));
         };
         Ok((self.shell_fs.clone(), s.as_str()))
     }
@@ -675,9 +677,10 @@ impl ArchiveSchemeProvider {
                     crate::application::archive_password::identity_of(archive_file),
                 ))
             }
-            other => Err(AppError::ArchiveError(
-                format!("Not an archive path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not an archive path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 
@@ -694,9 +697,10 @@ impl ArchiveSchemeProvider {
             internal_path,
         } = path
         else {
-            return Err(AppError::ArchiveError(
-                format!("Not an archive path: {}", path.to_string_lossy()).into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("Not an archive path: {}", path.to_string_lossy()),
+            )));
         };
 
         // When moving within the same archive, the FS is not regenerated. The premise is that
@@ -722,9 +726,10 @@ impl ArchiveSchemeProvider {
             .find(|p| p.supports(path))
             .cloned()
             .ok_or_else(|| {
-                AppError::ArchiveError(
-                    format!("No provider found for archive: {}", path.display()).into(),
-                )
+                AppError::ArchiveError(ErrorDetail::key_with(
+                    "error-detail-archive-provider-missing",
+                    vec![("path", path.display().to_string())],
+                ))
             })
     }
 }
@@ -747,10 +752,7 @@ impl SchemeProvider for ArchiveSchemeProvider {
         // `exists`, a momentary drop turned into "path not found", and for a child path of a
         // header-encrypted 7z the route that asks for the key (#1397) disappeared along with it.
         if !fs.try_exists(internal_path)? {
-            return Err(AppError::PathNotFound(format!(
-                "Path does not exist in archive: {}",
-                internal_path.display()
-            )));
+            return Err(AppError::PathNotFound(internal_path.display().to_string()));
         }
         Ok(fs)
     }
@@ -857,9 +859,10 @@ impl SchemeProvider for SftpSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Sftp { host, port, .. } => self.connections.resolve(host, *port),
-            other => Err(AppError::InvalidPath(
-                format!("not an sftp path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not an sftp path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -889,9 +892,10 @@ impl SchemeProvider for FtpSchemeProvider {
             VirtualPath::Ftp {
                 host, port, secure, ..
             } => self.connections.resolve(host, *port, *secure),
-            other => Err(AppError::InvalidPath(
-                format!("not an ftp path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not an ftp path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -920,9 +924,10 @@ impl SchemeProvider for WebDavSchemeProvider {
             VirtualPath::WebDav {
                 host, port, secure, ..
             } => self.connections.resolve(host, *port, *secure),
-            other => Err(AppError::InvalidPath(
-                format!("not a webdav path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not a webdav path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -956,9 +961,10 @@ impl SchemeProvider for S3SchemeProvider {
                 secure,
                 ..
             } => self.connections.resolve(host, *port, user, *secure),
-            other => Err(AppError::InvalidPath(
-                format!("not an s3 path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not an s3 path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -991,9 +997,10 @@ impl SchemeProvider for SeafileSchemeProvider {
                 secure,
                 ..
             } => self.connections.resolve(host, *port, user, *secure),
-            other => Err(AppError::InvalidPath(
-                format!("not a seafile path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not a seafile path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -1020,9 +1027,10 @@ impl SchemeProvider for MegaSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Mega { user, .. } => Ok(self.connections.resolve(user)?),
-            other => Err(AppError::InvalidPath(
-                format!("not a mega path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not a mega path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -1048,9 +1056,10 @@ impl SchemeProvider for WpdSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Wpd { device, .. } => self.devices.resolve(device),
-            other => Err(AppError::InvalidPath(
-                format!("not a wpd path: {}", other.to_string_lossy()).into(),
-            )),
+            other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("not a wpd path: {}", other.to_string_lossy()),
+            ))),
         }
     }
 }
@@ -1156,11 +1165,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_sharepoint(fs)),
             make_fs: Box::new(|auth| Arc::new(SharePointFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::SharePointError(
-                    "SharePoint is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "SharePoint".to_string();
+                AppError::SharePointError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1179,11 +1188,11 @@ pub(super) fn build_scheme_providers(
                 })
             },
             not_configured: Box::new(|| {
-                AppError::GoogleDriveError(
-                    "Google Drive is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "Google Drive".to_string();
+                AppError::GoogleDriveError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1194,11 +1203,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_dropbox(fs)),
             make_fs: Box::new(|auth| Arc::new(DropboxFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::DropboxError(
-                    "Dropbox is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "Dropbox".to_string();
+                AppError::DropboxError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1209,7 +1218,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_box_storage(fs)),
             make_fs: Box::new(|auth| Arc::new(BoxFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::BoxError("Box is not configured or not logged in".to_string().into())
+                let service = "Box".to_string();
+                AppError::BoxError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1220,11 +1233,11 @@ pub(super) fn build_scheme_providers(
             set_slot: Box::new(|c, fs| c.set_pcloud(fs)),
             make_fs: Box::new(|auth| Arc::new(PCloudFileSystem::new(auth))),
             not_configured: Box::new(|| {
-                AppError::PCloudError(
-                    "pCloud is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "pCloud".to_string();
+                AppError::PCloudError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         // OneDrive Personal / Business tell the same `OneDrive` variant apart by URL.
@@ -1240,11 +1253,11 @@ pub(super) fn build_scheme_providers(
                 Arc::new(OneDriveFileSystem::new(auth, OneDriveType::Personal))
             }),
             not_configured: Box::new(|| {
-                AppError::OneDriveError(
-                    "OneDrive Personal is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "OneDrive Personal".to_string();
+                AppError::OneDriveError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         Arc::new(CloudSchemeProvider {
@@ -1259,11 +1272,11 @@ pub(super) fn build_scheme_providers(
                 Arc::new(OneDriveFileSystem::new(auth, OneDriveType::Business))
             }),
             not_configured: Box::new(|| {
-                AppError::OneDriveError(
-                    "OneDrive for Business is not configured or not logged in"
-                        .to_string()
-                        .into(),
-                )
+                let service = "OneDrive for Business".to_string();
+                AppError::OneDriveError(ErrorDetail::key_with(
+                    "error-detail-service-not-signed-in",
+                    vec![("service", service)],
+                ))
             }),
         }),
         // -- Unsupported scheme (#1302). A `scheme://` that has passed through all the pseudo roots

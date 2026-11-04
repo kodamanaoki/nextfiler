@@ -1,4 +1,4 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{DeleteOutcome, RenameBatchOutcome, RenameIntent};
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::display_names;
@@ -199,12 +199,12 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError
 
     let parent = path
         .parent()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
+        .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-path-no-parent")))?;
     // The check that the tail is a name (rejects `C:\foo\..` etc.). It is also used to show the
     // collision error, so it is taken and held **once, here**, instead of being derived twice.
     let name = path
         .file_name()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?
+        .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-path-no-name")))?
         .to_string_lossy()
         .into_owned();
 
@@ -940,7 +940,7 @@ pub(crate) fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), 
     let target = &crate::domain::virtual_path::normalize_path_buf(target);
     let parent = target
         .parent()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
+        .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-path-no-parent")))?;
     let dest = parent.join(new_name);
 
     // The conversion is needed on **both sides**. Even if the destination is an ordinary name, if
@@ -1921,11 +1921,9 @@ pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
     let path = resolved_item_path(path);
     let meta = std::fs::symlink_metadata(&path).map_err(AppError::Io)?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(AppError::InvalidPath(
-            "Reparse point: not removed here because the link target may not be empty"
-                .to_string()
-                .into(),
-        ));
+        return Err(AppError::InvalidPath(ErrorDetail::key(
+            "error-detail-reparse-not-removed",
+        )));
     }
     std::fs::remove_dir(&path).map_err(AppError::Io)
 }

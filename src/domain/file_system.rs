@@ -1220,10 +1220,9 @@ pub trait FileSystem: Send + Sync {
 
     /// Open a path for reading bytes
     fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Read operation is not supported by this file system",
-        )))
+        Err(AppError::Io(
+            ErrorDetail::key("error-detail-fs-no-read").into_io(std::io::ErrorKind::Unsupported),
+        ))
     }
 
     /// Returns a read stream that reads up to the first `limit` bytes (#1091).
@@ -2126,19 +2125,19 @@ impl RestoreOutcome {
 /// it, so it is placed in one place — if the wording split, the caller would see a different reason
 /// depending on the route.
 pub fn unsupported_permanent_delete_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support permanent delete",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-permanent-delete")
+            .into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 /// The error when [`WritableFileSystem::restore_trashed`] is requested of an FS that does not
 /// support restoring from the Recycle Bin (#2712).
 pub fn unsupported_trash_restore_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support trash restore",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-trash-restore")
+            .into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 /// Unpacks a `Result<Vec<TrashedItem>, _>` into a pair of "results" and "outcome" (#1764).
@@ -3873,10 +3872,9 @@ pub trait WritableFileSystem: Send + Sync {
         _target: &Path,
         _kind: crate::domain::link::LinkKind,
     ) -> Result<PathBuf, AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "File system does not support link creation",
-        )))
+        Err(AppError::Io(
+            ErrorDetail::key("error-detail-fs-no-links").into_io(std::io::ErrorKind::Unsupported),
+        ))
     }
 
     /// Reads the three kinds of timestamps of the given path (#939).
@@ -3905,10 +3903,9 @@ pub trait WritableFileSystem: Send + Sync {
         _progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         _cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Write operation is not supported by this file system",
-        )))
+        Err(AppError::Io(
+            ErrorDetail::key("error-detail-fs-no-write").into_io(std::io::ErrorKind::Unsupported),
+        ))
     }
 
     /// A write entry that replaces the contents of an existing file (#1369). It does not create and

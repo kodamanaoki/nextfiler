@@ -1,7 +1,7 @@
 use crate::domain::archive_format::{
     ArchiveFormat, CompressOptions, CompressionLevel, ExtractOptions,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
 use crate::infrastructure::local_filesystem::extract_output::{
@@ -464,14 +464,15 @@ where
             // has data left after copying `size` bytes.
             let grew = short_by == 0 && src.read(&mut [0u8; 1]).map_err(AppError::Io)? != 0;
             if short_by != 0 || grew {
-                return Err(AppError::ArchiveError(
-                    format!(
-                        "source changed while archiving ({}): header says {expected} bytes, body {}",
-                        entry.path.display(),
-                        if grew { "is longer" } else { "is shorter" },
-                    )
-                    .into(),
-                ));
+                log::warn!(
+                    "source changed while archiving ({}): header says {expected} bytes, body {}",
+                    entry.path.display(),
+                    if grew { "is longer" } else { "is shorter" },
+                );
+                return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                    "error-detail-archive-source-changed",
+                    vec![("path", entry.path.display().to_string())],
+                )));
             }
             Ok(())
         })
@@ -1954,9 +1955,10 @@ fn open_tar_stream<'a>(
         ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
         ArchiveFormat::TarZst => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
         ArchiveFormat::Zip | ArchiveFormat::SevenZ => {
-            return Err(AppError::ArchiveError(
-                format!("not a tar-family format: {format:?}").into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                format!("not a tar-family format: {format:?}"),
+            )));
         }
     })
 }
@@ -2527,7 +2529,12 @@ mod tests {
         match result {
             Err(AppError::Io(e)) => {
                 assert!(
-                    e.to_string().contains("file replaced during retry"),
+                    e.to_string().contains(
+                        &crate::domain::error::ErrorDetail::key(
+                            "error-detail-source-replaced-during-retry"
+                        )
+                        .to_string()
+                    ),
                     "a failure other than the reader's identity mismatch: {e}"
                 );
             }
@@ -2578,8 +2585,12 @@ mod tests {
                 Err(AppError::ArchiveError(detail)) => {
                     let msg = detail.to_string();
                     assert!(
-                        msg.contains("source changed while archiving")
-                            && msg.contains("swapped.txt"),
+                        msg.contains(
+                            &crate::domain::error::ErrorDetail::key(
+                                "error-detail-archive-source-changed"
+                            )
+                            .to_string()
+                        ) && msg.contains("swapped.txt"),
                         "{label}: the message lacks the path and the reason: {msg}"
                     );
                 }

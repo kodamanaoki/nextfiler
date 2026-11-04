@@ -264,9 +264,10 @@ impl ArchiveFileSystem {
             .into_iter()
             .find(|e| e.name == name)
             .ok_or_else(|| {
-                AppError::ArchiveError(
-                    format!("Path not found in archive: {}", path.display()).into(),
-                )
+                AppError::ArchiveError(ErrorDetail::key_with(
+                    "error-detail-archive-entry-not-found",
+                    vec![("path", path.display().to_string())],
+                ))
             })?;
 
         let file_type = if entry.is_dir {

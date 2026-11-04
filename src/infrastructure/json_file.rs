@@ -7,7 +7,7 @@
 //! `<name>.invalid` before it is overwritten, and replace files atomically.
 //! This is the same approach as `tag_repository` and `tab_set_repository`.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -203,12 +203,19 @@ pub fn load_json_for_cache<T: DeserializeOwned + Default>(
 /// only be momentarily locked), the write is refused and the original is left alone.
 pub fn guard_overwrite<T: DeserializeOwned>(path: &Path, label: &str) -> Result<(), AppError> {
     let refuse = |reason: String| {
-        AppError::Io(std::io::Error::other(format!(
+        log::warn!(
             "refusing to overwrite {} {}: {}",
             label,
             path.display(),
             reason
-        )))
+        );
+        AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-refuse-overwrite",
+                vec![("path", path.display().to_string())],
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     };
     match read_json::<T>(path) {
         Ok(_) => Ok(()),

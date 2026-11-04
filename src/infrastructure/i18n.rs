@@ -1,4 +1,4 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
 use i18n_embed::{DesktopLanguageRequester, I18nAssets, LanguageLoader};
 use rust_embed::RustEmbed;
@@ -169,13 +169,17 @@ fn self_name(source: &str) -> Option<String> {
 
 pub fn init(language: Option<String>) -> Result<(), AppError> {
     let loader = build_loader(language)?;
-    let mut guard = LOADER
-        .write()
-        .map_err(|_| AppError::InternalError("I18N LOADER lock poisoned".into()))?;
+    let mut guard = LOADER.write().map_err(|_| {
+        AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "I18N LOADER lock poisoned",
+        ))
+    })?;
     if guard.is_some() {
-        return Err(AppError::InternalError(
-            "I18N LOADER already initialized".into(),
-        ));
+        return Err(AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "I18N LOADER already initialized",
+        )));
     }
     *guard = Some(loader);
     Ok(())
@@ -185,9 +189,12 @@ pub fn init(language: Option<String>) -> Result<(), AppError> {
 /// language setting.
 pub fn change_language(language: Option<String>) -> Result<(), AppError> {
     let loader = build_loader(language)?;
-    let mut guard = LOADER
-        .write()
-        .map_err(|_| AppError::InternalError("I18N LOADER lock poisoned".into()))?;
+    let mut guard = LOADER.write().map_err(|_| {
+        AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "I18N LOADER lock poisoned",
+        ))
+    })?;
     *guard = Some(loader);
     Ok(())
 }

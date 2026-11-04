@@ -1,6 +1,6 @@
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileTimestamps, ProgressInfo, ResourceKey, TransferSource};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
@@ -4360,10 +4360,10 @@ pub(crate) fn cross_fs_copy_items(
         return (
             Vec::new(),
             Vec::new(),
-            Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Destination file system does not support writing",
-            ))),
+            Err(AppError::Io(
+                ErrorDetail::key("error-detail-fs-no-write")
+                    .into_io(std::io::ErrorKind::Unsupported),
+            )),
         );
     };
     // If begin fails, nothing was written (commit is not called either).
@@ -4460,10 +4460,10 @@ fn cross_fs_copy_items_in_batch(
         return (
             outcomes,
             Vec::new(),
-            Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Destination file system does not support writing",
-            ))),
+            Err(AppError::Io(
+                ErrorDetail::key("error-detail-fs-no-write")
+                    .into_io(std::io::ErrorKind::Unsupported),
+            )),
         );
     };
 

@@ -27,9 +27,12 @@ impl AuthService {
     }
 
     fn lock_token(&self) -> Result<MutexGuard<'_, Option<AuthToken>>, AppError> {
-        self.current_token
-            .lock()
-            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))
+        self.current_token.lock().map_err(|_| {
+            AppError::InternalError(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "Mutex poisoned",
+            ))
+        })
     }
 
     /// Returns a snapshot of the current authentication settings (for provider calls).

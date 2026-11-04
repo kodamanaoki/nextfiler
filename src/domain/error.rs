@@ -1184,7 +1184,7 @@ impl AppError {
             // This cannot happen because the type was checked just before. Even if it did, the
             // failure is not discarded.
             Some(Err(other)) => AppError::Io(io::Error::other(other)),
-            None => AppError::Io(io::Error::other("I/O error")),
+            None => AppError::Io(io::Error::from(io::ErrorKind::Other)),
         }
     }
 

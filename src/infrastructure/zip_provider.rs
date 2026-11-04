@@ -3,7 +3,7 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{
     ArchiveEditPlan, ArchiveEditor, ArchiveEntry, ArchiveProvider, read_prefix,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::code_page;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
@@ -270,7 +270,10 @@ impl ZipArchiveProvider {
         }
 
         let index = found_index.ok_or_else(|| {
-            AppError::ArchiveError(format!("entry not found: {}", path_str).into())
+            AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", path_str.to_string())],
+            ))
         })?;
         // If a stored key exists, use it. If not, `by_index` fails with "a key is needed", so
         // move that onto a type and return it (see the doc of [`Self::password`]; it does not ask

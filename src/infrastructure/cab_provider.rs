@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::dos_time;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
@@ -46,9 +46,9 @@ fn read_raw_file_names(f: &mut (impl Read + Seek)) -> Result<Vec<(Vec<u8>, bool)
     let mut sig = [0u8; 4];
     f.read_exact(&mut sig).map_err(AppError::Io)?;
     if &sig != b"MSCF" {
-        return Err(AppError::ArchiveError(
-            "Not a valid CAB file".to_string().into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::key(
+            "error-detail-archive-invalid-cab",
+        )));
     }
 
     // coffFiles (offset 16): the offset of the first CFFILE entry
@@ -397,7 +397,10 @@ fn read_entry_from<R: Read + Seek>(
         }
 
         let name = found.ok_or_else(|| {
-            AppError::ArchiveError(format!("File not found in archive: {}", target_path).into())
+            AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", target_path.to_string())],
+            ))
         })?;
 
         // If several files end up with the same internal name after the lossy conversion of the
@@ -408,13 +411,10 @@ fn read_entry_from<R: Read + Seek>(
             .filter(|fe| fe.name() == name)
             .count();
         if duplicate_count > 1 {
-            return Err(AppError::ArchiveError(
-                format!(
-                    "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
-                    target_path
-                )
-                .into(),
-            ));
+            return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-name-collision",
+                vec![("name", target_path.to_string())],
+            )));
         }
 
         name

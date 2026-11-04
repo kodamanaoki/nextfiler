@@ -1,5 +1,6 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+use crate::domain::error::ErrorDetail;
 use crate::domain::{
     error::AppError,
     file_system::{
@@ -692,7 +693,8 @@ impl FileSystem for ShellFileSystem {
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None)
                 .map_err(|e| {
-                    AppError::PathNotFound(format!("Failed to parse shell path: {}", e))
+                    log::debug!("Failed to parse shell path {path_str}: {e}");
+                    AppError::PathNotFound(path_str.to_string())
                 })?;
 
             // Some items cannot be bound to an enumeration handler (#1572). **Switching to
@@ -839,7 +841,8 @@ impl FileSystem for ShellFileSystem {
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None)
                 .map_err(|e| {
-                    AppError::PathNotFound(format!("Failed to parse shell path: {}", e))
+                    log::debug!("Failed to parse shell path {}: {e}", path.display());
+                    AppError::PathNotFound(path.to_string_lossy().to_string())
                 })?;
 
             let name = self.get_display_name_of_item(&item).unwrap_or_default();
@@ -942,10 +945,13 @@ impl ShellFileSystem {
             );
 
             if result.0 as usize <= 32 {
-                return Err(AppError::Io(std::io::Error::other(format!(
-                    "ShellExecuteW failed with error code: {:?}",
-                    result.0
-                ))));
+                return Err(AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-shell-failed",
+                        format!("ShellExecuteW failed with error code: {:?}", result.0),
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                ));
             }
         }
         Ok(())

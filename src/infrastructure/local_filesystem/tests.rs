@@ -225,8 +225,11 @@ fn test_create_dir_forward_slashes() {
     if let Err(e) = result {
         let msg = e.to_string();
         assert!(
-            msg.contains("forward slashes"),
-            "Error message should mention forward slashes, but was: {}",
+            msg.contains(
+                &crate::domain::error::ErrorDetail::key("error-detail-folder-path-slash")
+                    .to_string()
+            ),
+            "Error message should name the forward-slash key, but was: {}",
             msg
         );
     }

@@ -18,14 +18,14 @@
 //! [`PaneLifecycleController`]: super::PaneLifecycleController
 
 use super::WindowState;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::presentation::components::pane::Pane;
 
 pub struct PaneController;
 
 impl PaneController {
     /// A shared helper that mutably borrows the given pane and applies the closure `f`. A pane
-    /// index that does not exist becomes `AppError::PathNotFound`. It is the foundation shared by
+    /// index that does not exist becomes `AppError::InternalError`. It is the foundation shared by
     /// the controllers after the split (navigation and others).
     pub(crate) fn with_pane_mut<T, F>(
         state: &mut WindowState,
@@ -40,7 +40,12 @@ impl PaneController {
             .pane_manager
             .panes
             .get_mut(pane_index)
-            .ok_or_else(|| AppError::PathNotFound("Pane not found".to_string()))
+            .ok_or_else(|| {
+                AppError::InternalError(ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    "Pane not found",
+                ))
+            })
             .and_then(f)
     }
 }

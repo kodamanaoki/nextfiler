@@ -1,5 +1,5 @@
 use crate::domain::FileSystem;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -294,13 +294,13 @@ pub trait ArchiveProvider: Send + Sync {
         _limit: u64,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        Err(AppError::ArchiveError(
+        Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
             format!(
                 "bounded read is not supported by this archive provider: {}",
                 entry_path.display()
-            )
-            .into(),
-        ))
+            ),
+        )))
     }
 
     /// Reads each entry of `entry_paths` in bulk **up to the first `limit` bytes** and delivers them

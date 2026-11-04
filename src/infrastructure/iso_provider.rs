@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, failure_or_io,
 };
@@ -314,9 +314,10 @@ impl<'a> IsoView<'a> {
             }
             // A `DirRef` is always handed back to the `IsoView` that returned it (it is not let
             // out of this type).
-            _ => Err(AppError::ArchiveError(
-                "iso: namespace and directory reference do not match".into(),
-            )),
+            _ => Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "iso: namespace and directory reference do not match",
+            ))),
         }
     }
 
@@ -357,9 +358,10 @@ impl<'a> IsoView<'a> {
                 }),
                 Some(limit) => read_entry_prefix(image, item, limit, failure),
             },
-            _ => Err(AppError::ArchiveError(
-                "iso: namespace and entry do not match".into(),
-            )),
+            _ => Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+                "error-detail-archive-damaged",
+                "iso: namespace and entry do not match",
+            ))),
         }
     }
 }
@@ -644,7 +646,10 @@ impl ArchiveProvider for IsoArchiveProvider {
 
         let view = IsoView::open(archive_path, cancel)?;
         let dir = open_dir_at(&view, &path_str)?.ok_or_else(|| {
-            AppError::ArchiveError(format!("Directory not found: {path_str}").into())
+            AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", path_str.to_string())],
+            ))
         })?;
 
         let parent_prefix = if path_str.is_empty() {
@@ -739,8 +744,12 @@ fn read_entry_limited(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, AppError> {
     let path_str = normalize_internal_path(entry_path);
-    let not_found =
-        || AppError::ArchiveError(format!("Entry not found: {path_str}").into()) as AppError;
+    let not_found = || {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-archive-entry-not-found",
+            vec![("path", path_str.to_string())],
+        )) as AppError
+    };
 
     let view = IsoView::open(archive_path, cancel)?;
     let (parent_path, target_name) = split_parent(&path_str).ok_or_else(not_found)?;
@@ -788,8 +797,12 @@ fn read_entry_prefix(
     failure: &SourceFailure,
 ) -> Result<Vec<u8>, AppError> {
     let wanted = entry.total_size().min(limit);
-    let wanted = usize::try_from(wanted)
-        .map_err(|_| AppError::ArchiveError("iso entry prefix does not fit in memory".into()))?;
+    let wanted = usize::try_from(wanted).map_err(|_| {
+        AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "iso entry prefix does not fit in memory",
+        ))
+    })?;
     let mut buffer = vec![0u8; wanted];
     let mut offset = 0usize;
     for extent in entry.extents() {

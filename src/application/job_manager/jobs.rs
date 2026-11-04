@@ -8,7 +8,7 @@ use crate::application::unique_name::{
 };
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey,
     TransferSource, TrashedItem, is_same_filesystem, resource_key_of,
@@ -1192,31 +1192,27 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
 }
 
 fn unsupported_write_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support write operations",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-write").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 fn unsupported_compress_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support compression operations",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-compress").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 fn unsupported_extract_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support extraction operations",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-extract").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 fn unsupported_link_err() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "File system does not support link creation",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-fs-no-links").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 pub struct CreateDirJob {
@@ -1951,10 +1947,10 @@ fn replace_existing_with_link(
     let removed = if existing_is_plain_dir {
         match w.remove_empty_dir(&backup) {
             Ok(EmptyDirRemoval::Removed) => Ok(()),
-            Ok(EmptyDirRemoval::Unsupported) => Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "File system cannot replace a directory with a link",
-            ))),
+            Ok(EmptyDirRemoval::Unsupported) => Err(AppError::Io(
+                ErrorDetail::key("error-detail-fs-no-link-over-folder")
+                    .into_io(std::io::ErrorKind::Unsupported),
+            )),
             Err(e) => Err(e),
         }
     } else {
@@ -5989,9 +5985,13 @@ impl FileJob for TreeExpansionJob {
                     }
                     Err(e) => Err(e),
                 },
-                None => Err(AppError::Io(std::io::Error::other(
-                    "TreeExpansionJob producer already consumed",
-                ))),
+                None => Err(AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        "TreeExpansionJob producer already consumed",
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )),
             }
         };
 

@@ -1,6 +1,6 @@
 use crate::application::archive_encoding::ArchiveEncoding;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::code_page::CodePageDecoder;
 use crate::infrastructure::dos_time;
 use crate::infrastructure::local_filesystem::archive_source::{
@@ -411,9 +411,10 @@ fn ensure_nothing_follows<R: Read>(mut rest: R, failure: &SourceFailure) -> Resu
         .read(&mut probe)
         .map_err(|e| failure_or_io(failure, e, AppError::Io))?;
     if n != 0 {
-        return Err(AppError::ArchiveError(
-            "archive has no header but data follows the end-of-archive marker".into(),
-        ));
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
+            "archive has no header but data follows the end-of-archive marker",
+        )));
     }
     Ok(())
 }
@@ -491,13 +492,13 @@ fn end_of_walk(
     check_cancellation(cancel)?;
     let consumed = consumed.get();
     if consumed < body_end {
-        return Err(AppError::ArchiveError(
+        return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(
+            "error-detail-archive-damaged",
             format!(
                 "archive is truncated: the body of the last entry extends to {body_end} \
                  but the stream ends at {consumed} bytes"
-            )
-            .into(),
-        ));
+            ),
+        )));
     }
     Ok(())
 }
@@ -834,15 +835,15 @@ fn read_entry_in<R: Read>(
     // `entries_in` (a cut archive does not say "Entry not found").
     end_of_walk(&consumed, body_end, cancel)?;
 
-    Err(AppError::ArchiveError(
-        format!("Entry not found: {target}").into(),
-    ))
+    Err(AppError::ArchiveError(ErrorDetail::key_with(
+        "error-detail-archive-entry-not-found",
+        vec![("path", target.to_string())],
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::error::ErrorDetail;
     use crate::infrastructure::archive_entry_test_support::summarize;
     use crate::infrastructure::code_page::CP_UTF8;
 
@@ -1810,7 +1811,7 @@ mod tests {
         ] {
             let err = result.expect_err(&format!("{label}: {entry} succeeded on an empty archive"));
             assert!(
-                matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("Entry not found")),
+                matches!(&err, AppError::ArchiveError(m) if m.to_string().contains(&crate::domain::error::ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
                 "{label}: {entry} returned something other than \"not found\": {err:?}"
             );
         }
@@ -1853,7 +1854,7 @@ mod tests {
             .list_entries(&path, None)
             .expect_err("opened as an empty listing though data follows the leading 0x00");
         assert!(
-            matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("follows")),
+            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("follows")),
             "returned something other than ArchiveError: {err:?}"
         );
         let err = provider
@@ -2100,7 +2101,7 @@ mod tests {
                     panic!("{entry} of the archive cut at the {label} returned Ok (partial listing / certainly not there)")
                 });
                 assert!(
-                    matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+                    matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive is truncated")),
                     "{entry} of the archive cut at the {label}: returned something other than a truncated ArchiveError: {err:?}"
                 );
             }
@@ -2227,7 +2228,7 @@ mod tests {
                 "{label}: an archive cut in the middle of a body listed as Ok"
             ));
             assert!(
-                matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
+                matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive is truncated")),
                 "{label}: returned something other than a truncated ArchiveError: {err:?}"
             );
 

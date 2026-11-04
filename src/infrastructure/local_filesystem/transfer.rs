@@ -1,4 +1,4 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     FailureDetail, NativeCopyOutcome, TransferDest, UnfinishedItem, UnfinishedKind,
 };
@@ -1983,9 +1983,9 @@ pub fn duplicate_item(
         let Some(parent_path) = src.parent() else {
             return (
                 None,
-                Err(AppError::InvalidPath(
-                    "Source has no parent".to_string().into(),
-                )),
+                Err(AppError::InvalidPath(ErrorDetail::key(
+                    "error-detail-path-no-parent",
+                ))),
             );
         };
         let parent_wide = to_wide(parent_path.as_os_str());
@@ -2145,7 +2145,7 @@ fn shell_rename_flags() -> FILEOPERATION_FLAGS {
 fn rename_via_shell(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
     let new_name = dest
         .file_name()
-        .ok_or_else(|| AppError::InvalidPath("Destination has no name".to_string().into()))?;
+        .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-path-no-name")))?;
     let temp_wide = to_wide(temp.as_os_str());
     let name_wide = to_wide(new_name);
     // SAFETY: The wide strings passed are null-terminated and live for the duration of the call.

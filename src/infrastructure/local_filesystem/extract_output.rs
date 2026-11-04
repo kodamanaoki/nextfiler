@@ -50,6 +50,7 @@ use super::archive_source::{
     MAX_RETRIES, SourceFileId, SourceIdentity, is_transient_network_error, pause_unless_cancelled,
     verify_reopened_identity,
 };
+use crate::domain::error::ErrorDetail;
 use crate::infrastructure::network_path::is_network_path;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -390,7 +391,11 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
                 Ok(0) if offset < len => {
                     self.recover(
                         &mut retries,
-                        io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-write-incomplete",
+                            "failed to write whole buffer",
+                        )
+                        .into_io(io::ErrorKind::WriteZero),
                     )?;
                 }
                 Ok(n) => {
@@ -452,10 +457,14 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         let reopened = self.reopen_same_file()?;
         let len = reopened.len()?;
         if len < self.acked {
-            return Err(io::Error::other(format!(
-                "destination lost acknowledged bytes: acked {} bytes but reopened file has only {len} bytes",
-                self.acked
-            )));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-write-incomplete",
+                format!(
+                    "destination lost acknowledged bytes: acked {} bytes but reopened file has only {len} bytes",
+                    self.acked
+                ),
+            )
+            .into_io(io::ErrorKind::Other));
         }
         self.inner = reopened;
         self.inner.seek(SeekFrom::Start(self.acked))?;
@@ -790,7 +799,12 @@ mod tests {
             "it must not look retryable: {err}"
         );
         assert!(
-            err.to_string().contains("file replaced during retry"),
+            err.to_string().contains(
+                &crate::domain::error::ErrorDetail::key(
+                    "error-detail-source-replaced-during-retry"
+                )
+                .to_string()
+            ),
             "it was not returned as an identity mismatch: {err}"
         );
         let store = store.borrow();
@@ -850,7 +864,12 @@ mod tests {
             .finish()
             .expect_err("a truncation of a different file is refused");
         assert!(
-            err.to_string().contains("file replaced during retry"),
+            err.to_string().contains(
+                &crate::domain::error::ErrorDetail::key(
+                    "error-detail-source-replaced-during-retry"
+                )
+                .to_string()
+            ),
             "{err}"
         );
         // The different file was not truncated (it stays at the zero-padded 4096 bytes).
