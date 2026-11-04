@@ -2349,7 +2349,8 @@ impl FileOperationController {
         }
     }
 
-    /// Creates an empty file (`New File`) in the current folder (`N` / `IDM_FILE_NEW`).
+    /// Creates an empty file (named by `new-file-default-name`) in the current folder (`N` /
+    /// `IDM_FILE_NEW`).
     ///
     /// **The resolution of a unique name is not done here** (#1079). The judgment is calls to
     /// `exists` / `resolve_existing`, which on cloud FSs become synchronous HTTP via
@@ -2363,8 +2364,6 @@ impl FileOperationController {
     /// which the completion notification carries (the same form as copy/move #560, delete #563 and
     /// batch rename #935).
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        use crate::application::unique_name::NEW_FILE_BASE_NAME;
-
         let pane = &state.ui.pane_manager.panes[active_idx];
         // Pass the FS boundary path (to avoid it becoming the canonical URL for connection file
         // systems; see `handle_create_dir`).
@@ -2375,10 +2374,12 @@ impl FileOperationController {
         if !Self::real_dest_or_warn(state, active_idx, &active_fs) {
             return;
         }
+        // On a collision the job moves on to `<name> (2)`, `<name> (3)` ...
+        let base_name = crate::fl!("new-file-default-name");
         let pending = PendingCreateFile {
             fs: active_fs.clone(),
             parent: current_path.clone(),
-            base_name: NEW_FILE_BASE_NAME.to_string(),
+            base_name: base_name.clone(),
         };
         // The target name is assigned by the job after submission (moved on to `(2)` etc. to avoid
         // a collision), so only the verb is set up here.
@@ -2387,14 +2388,7 @@ impl FileOperationController {
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardCreateFile(pending)),
-            |fs| {
-                fs.request_create_file(
-                    current_path,
-                    NEW_FILE_BASE_NAME.to_string(),
-                    active_fs,
-                    Some(window.into()),
-                )
-            },
+            |fs| fs.request_create_file(current_path, base_name, active_fs, Some(window.into())),
         );
     }
 

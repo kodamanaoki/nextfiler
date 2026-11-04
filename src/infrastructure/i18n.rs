@@ -1,6 +1,6 @@
 use crate::domain::error::AppError;
-use i18n_embed::DesktopLanguageRequester;
 use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
+use i18n_embed::{DesktopLanguageRequester, I18nAssets, LanguageLoader};
 use rust_embed::RustEmbed;
 use std::str::FromStr;
 use std::sync::RwLock;
@@ -14,9 +14,11 @@ pub static LOADER: RwLock<Option<FluentLanguageLoader>> = RwLock::new(None);
 
 pub use crate::presentation::constants::APP_NAME;
 
-fn build_loader(language: Option<String>) -> Result<FluentLanguageLoader, AppError> {
-    let loader = fluent_language_loader!();
+/// The message every catalog names its own language with, the name a speaker of that language
+/// recognizes (`日本語`, not `Japanese`). The language panel lists these.
+const SELF_NAME_PREFIX: &str = "language-self-name = ";
 
+fn build_loader(language: Option<String>) -> Result<FluentLanguageLoader, AppError> {
     let requested_languages = if let Some(lang_code) = language {
         match LanguageIdentifier::from_str(&lang_code) {
             Ok(lang_id) => vec![lang_id],
@@ -32,10 +34,137 @@ fn build_loader(language: Option<String>) -> Result<FluentLanguageLoader, AppErr
     } else {
         DesktopLanguageRequester::requested_languages()
     };
-    let _ = i18n_embed::select(&loader, &Localizations, &requested_languages);
-    loader.set_use_isolating(false);
+    Ok(build_loader_from(&Localizations, &requested_languages))
+}
 
-    Ok(loader)
+/// Builds a loader holding **one** language, the first of `requested` that has a catalog, and
+/// English when none has.
+///
+/// `i18n_embed::select` is not used. It loads every language that matches, in the order requested,
+/// and a message is then resolved in the first of them that has it: with the Windows display
+/// languages `de-DE, ja-JP`, a message missing from `de` came out in Japanese instead of English.
+/// `load_languages` appends the fallback language by itself, so the chain is always `chosen → en`.
+fn build_loader_from(
+    assets: &dyn I18nAssets,
+    requested: &[LanguageIdentifier],
+) -> FluentLanguageLoader {
+    let loader = fluent_language_loader!();
+    let available = loader.available_languages(assets).unwrap_or_else(|e| {
+        log::error!("Failed to enumerate the language catalogs: {e}");
+        Vec::new()
+    });
+    let chosen = best_catalog(requested, &available)
+        .unwrap_or_else(|| loader.fallback_language())
+        .clone();
+    if let Err(e) = loader.load_languages(assets, std::slice::from_ref(&chosen)) {
+        log::error!("Failed to load the language catalog {chosen}: {e}");
+    }
+    loader.set_use_isolating(false);
+    loader
+}
+
+/// The catalog to show for `requested`, tried in order of preference.
+///
+/// `fluent_langneg` (behind `i18n_embed::select`) is not used for this because its last step drops
+/// the region and treats the missing script as a wildcard, which sends `zh-TW` and `zh-Hant-TW` to
+/// the `zh-CN` catalog (measured in #2600). A catalog of the other script is not a translation
+/// for that reader, so they stay on English until a `zh-TW` catalog exists.
+///
+/// Within a language and script, the same region wins, then a catalog with no region, then any
+/// other region: `ja-JP` reaches `ja`, and `en-GB` reaches `en`.
+fn best_catalog<'a>(
+    requested: &[LanguageIdentifier],
+    available: &'a [LanguageIdentifier],
+) -> Option<&'a LanguageIdentifier> {
+    requested.iter().find_map(|wanted| {
+        let candidates: Vec<&LanguageIdentifier> = available
+            .iter()
+            .filter(|catalog| catalog.language == wanted.language)
+            .filter(|catalog| same_script(catalog, wanted))
+            .collect();
+        candidates
+            .iter()
+            .find(|catalog| catalog.region == wanted.region)
+            .or_else(|| candidates.iter().find(|catalog| catalog.region.is_none()))
+            .or_else(|| candidates.first())
+            .copied()
+    })
+}
+
+/// Whether two tags are written in the same script. A tag that does not state its script is taken
+/// to agree, except Chinese, where the script decides whether the text can be read at all.
+fn same_script(a: &LanguageIdentifier, b: &LanguageIdentifier) -> bool {
+    match (script_of(a), script_of(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The script a tag states, or for Chinese the one its region implies: Windows reports both
+/// `zh-CN` and `zh-Hans-CN`.
+fn script_of(language: &LanguageIdentifier) -> Option<String> {
+    if let Some(script) = language.script {
+        return Some(script.to_string());
+    }
+    if language.language.as_str() != "zh" {
+        return None;
+    }
+    let region = language.region.as_ref().map(|region| region.as_str());
+    let script = if matches!(region, Some("TW" | "HK" | "MO")) {
+        "Hant"
+    } else {
+        "Hans"
+    };
+    Some(script.to_string())
+}
+
+/// A language the application has a catalog for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiLanguage {
+    /// The tag, which is also what `language` in the configuration holds (`ja`, `zh-CN`).
+    pub tag: String,
+    /// The name of the language in that language.
+    pub name: String,
+}
+
+/// The embedded catalogs in the order of their tags. Adding a catalog directory adds a language
+/// here without touching the language panel.
+pub fn available_languages() -> Vec<UiLanguage> {
+    languages_in(&Localizations)
+}
+
+fn languages_in(assets: &dyn I18nAssets) -> Vec<UiLanguage> {
+    let loader = fluent_language_loader!();
+    let available = loader.available_languages(assets).unwrap_or_else(|e| {
+        log::error!("Failed to enumerate the language catalogs: {e}");
+        Vec::new()
+    });
+    let mut languages: Vec<UiLanguage> = available
+        .iter()
+        .map(|language| {
+            let tag = language.to_string();
+            let (_, files) = loader.language_files(language, assets);
+            let name = files
+                .first()
+                .and_then(|file| self_name(&String::from_utf8_lossy(file)))
+                .unwrap_or_else(|| tag.clone());
+            UiLanguage { tag, name }
+        })
+        .collect();
+    languages.sort_by(|a, b| a.tag.cmp(&b.tag));
+    languages
+}
+
+/// Reads the self-name out of a catalog's source.
+///
+/// A line is enough: parsing a whole catalog per language only to read one value would cost every
+/// opening of the settings dialog. `every_catalog_names_itself` binds this to what the real parser
+/// reads.
+fn self_name(source: &str) -> Option<String> {
+    source
+        .lines()
+        .find_map(|line| line.strip_prefix(SELF_NAME_PREFIX))
+        .map(|name| name.trim().to_string())
 }
 
 pub fn init(language: Option<String>) -> Result<(), AppError> {
@@ -63,7 +192,7 @@ pub fn change_language(language: Option<String>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Returns the language code currently loaded (for example "ja", "en").
+/// Returns the tag of the catalog currently loaded (for example "ja", "en", "zh-CN").
 /// `None` if i18n has not been initialized.
 pub fn current_language_code() -> Option<String> {
     with_loader(|loader| language_code(loader?))
@@ -73,14 +202,16 @@ pub fn current_language_code() -> Option<String> {
 /// [`with_loader`] snapshot.
 ///
 /// It shares its derivation with [`current_language_code`] — if they were written separately,
-/// changing only one of them (for example to include the region) would make `<html lang>` and
-/// the language of the screen disagree.
+/// changing only one of them would make `<html lang>` and the language of the screen disagree.
+///
+/// It carries the whole tag: with only the language subtag, `zh-CN` and a later `zh-TW` would look
+/// the same to the language panel and to `<html lang>` (#2600).
 pub fn language_code(loader: &FluentLanguageLoader) -> Option<String> {
     loader
         .current_languages()
         .into_iter()
         .next()
-        .map(|l| l.language.to_string())
+        .map(|l| l.to_string())
 }
 
 /// Takes the loader's read guard **exactly once** and resolves several strings together while
@@ -434,21 +565,44 @@ pub(crate) mod menu_access_key {
     /// The point is to **measure anchored at the end**. Measuring by whether it contains `(&`
     /// would read a string where the parentheses are part of the word, such as
     /// `OneDrive (&Personal) Login`, as "has a notation" (a form that really existed when #1666
-    /// was filed). A trailing ellipsis (`...` / `…`) is outside the notation, so it is dropped
-    /// first.
+    /// was filed). A trailing ellipsis (`...` / `…`) and the colon of a field label (`変換先(&T):`)
+    /// are outside the notation, so they are dropped first.
     ///
     /// The inline form (`&Network`), and a string in which an `&` remains besides the trailing
     /// notation, give `None`. Whether "the access key is closed in the single place at the end"
     /// is also decided here.
     pub(crate) fn of(label: &str) -> Option<char> {
-        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}']);
+        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}', ':', '：']);
         let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
         let mut keys = key.chars();
         let access_key = keys.next()?;
-        if keys.next().is_some() || !access_key.is_ascii_alphanumeric() || head.contains('&') {
+        if keys.next().is_some()
+            || !access_key.is_ascii_alphanumeric()
+            || head.replace("&&", "").contains('&')
+        {
             return None;
         }
         Some(access_key)
+    }
+
+    /// The character after the first `&` of the inline form (`&Overwrite`, `Rege&x`), which only
+    /// the English labels outside menus use. `&&` is a literal ampersand, not a key.
+    pub(crate) fn inline(label: &str) -> Option<char> {
+        let label = label.replace("&&", "");
+        let (_, after) = label.split_once('&')?;
+        after.chars().next().filter(char::is_ascii_alphanumeric)
+    }
+
+    /// Whether `label` has an `&` that is neither a key nor the literal `&&`. A Win32 control takes
+    /// it as a prefix: `Disconnect & Remove` loses the `&` and underlines the space.
+    pub(crate) fn has_bare_ampersand(label: &str) -> bool {
+        let label = label.replace("&&", "");
+        label.match_indices('&').any(|(at, _)| {
+            !label[at + 1..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+        })
     }
 
     /// The display strings of `menu-*` for each locale.
@@ -478,9 +632,15 @@ pub(crate) mod menu_access_key {
 /// keys of all locales and the set of variables each message references match.
 #[cfg(test)]
 mod tests {
-    use super::{APP_NAME, JA_TERMS, Localizations, contains_japanese, spellings_of, term_usage};
+    use super::{
+        APP_NAME, JA_TERMS, Localizations, best_catalog, build_loader_from, contains_japanese,
+        language_code, languages_in, self_name, spellings_of, term_usage,
+    };
     use fluent_syntax::ast;
+    use i18n_embed::I18nAssets;
+    use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet};
+    use unic_langid::LanguageIdentifier;
 
     /// The reference locale. All other locales must have the same set of keys as this one.
     const REFERENCE_LOCALE: &str = "en";
@@ -1032,6 +1192,82 @@ selected = { $n ->
         );
     }
 
+    /// The labels outside menus keep the English access key in every locale, at the end as `(&X)`
+    /// (#2600, policy §3.2). English itself may write it inline (`&Overwrite`).
+    ///
+    /// `menu-*` is left to the tests above, which also read what a menu needs beyond this.
+    ///
+    /// Every other message is read, not only those that reach a control, because the catalog does
+    /// not say which do. So a bare `&` fails even in text that no control prefixes, such as the
+    /// browser page: there, reword it instead of writing `&&`, which would show both characters.
+    #[test]
+    fn labels_keep_their_access_key_across_locales() {
+        use super::menu_access_key::{has_bare_ampersand, inline, of};
+        let is_label = |key: &str| !key.starts_with("menu-");
+        let reference = message_texts(REFERENCE_LOCALE);
+        let translations: Vec<(String, BTreeMap<String, String>)> = comparison_locales()
+            .into_iter()
+            .map(|locale| {
+                let texts = message_texts(&locale);
+                (locale, texts)
+            })
+            .collect();
+        let mut labels_with_a_key = 0usize;
+        let mut violations = Vec::new();
+        for (key, label) in reference.iter().filter(|(key, _)| is_label(key)) {
+            if has_bare_ampersand(label) {
+                violations.push(format!("  {key}: bare `&` in {REFERENCE_LOCALE}: {label}"));
+            }
+            let expected = of(label).or_else(|| inline(label));
+            labels_with_a_key += usize::from(expected.is_some());
+            for (locale, texts) in &translations {
+                // A mismatch of the key sets is covered by
+                // `all_locales_have_identical_message_keys`.
+                let Some(translated) = texts.get(key) else {
+                    continue;
+                };
+                let same_key = of(translated).map(|c| c.to_ascii_uppercase())
+                    == expected.map(|c| c.to_ascii_uppercase());
+                // `of` reads only the trailing form, so an inline key in a label with no English
+                // key would otherwise look like no key at all.
+                let inline_key = of(translated).is_none() && inline(translated).is_some();
+                if !same_key || inline_key || has_bare_ampersand(translated) {
+                    violations.push(format!(
+                        "  {key}: {REFERENCE_LOCALE} = {label} / {locale} = {translated}"
+                    ));
+                }
+            }
+        }
+        // Guard against vacuity: the reader would find nothing if the notation changed.
+        assert!(
+            labels_with_a_key >= 30,
+            "only {labels_with_a_key} labels outside menus have an access key"
+        );
+        assert!(
+            violations.is_empty(),
+            "the access keys of labels disagree across locales:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_label_reader_tells_the_forms_apart() {
+        use super::menu_access_key::{has_bare_ampersand, inline, of};
+        assert_eq!(of("変換先(&T):"), Some('T'));
+        assert_eq!(of("差し込み(&M)..."), Some('M'));
+        assert_eq!(of("&Overwrite"), None);
+        assert_eq!(of("A && B(&R)"), Some('R'));
+        assert_eq!(of("A & B(&R)"), None);
+        assert_eq!(inline("削除&D"), Some('D'));
+        assert_eq!(inline("&Overwrite"), Some('O'));
+        assert_eq!(inline("Rege&x"), Some('x'));
+        assert_eq!(inline("Disconnect && Remove"), None);
+        assert!(has_bare_ampersand("Disconnect & Remove"));
+        assert!(has_bare_ampersand("trailing &"));
+        assert!(!has_bare_ampersand("Disconnect && Remove"));
+        assert!(!has_bare_ampersand("&Overwrite"));
+    }
+
     /// Login and logout have the same access key (#1666).
     ///
     /// These two are **swapped into the same position of the menu** (`WM_INITMENUPOPUP` swaps
@@ -1173,6 +1409,197 @@ selected = { $n ->
         }
     }
 
+    /// Catalogs held in memory, so that a language can be tested before it has a real catalog, and
+    /// a catalog can lack a message although the key-parity tests forbid that in the real ones.
+    struct MemoryAssets(&'static [(&'static str, &'static str)]);
+
+    impl I18nAssets for MemoryAssets {
+        fn get_files(&self, file_path: &str) -> Vec<Cow<'_, [u8]>> {
+            self.0
+                .iter()
+                .filter(|(path, _)| *path == file_path)
+                .map(|(_, source)| Cow::Borrowed(source.as_bytes()))
+                .collect()
+        }
+
+        fn filenames_iter(&self) -> Box<dyn Iterator<Item = String> + '_> {
+            Box::new(self.0.iter().map(|(path, _)| path.to_string()))
+        }
+    }
+
+    const CHAIN_ASSETS: MemoryAssets = MemoryAssets(&[
+        ("de/nextfiler.ftl", "only-de = de\n"),
+        (
+            "en/nextfiler.ftl",
+            "only-de = en\nin-ja = en\nonly-en = en\n",
+        ),
+        ("ja/nextfiler.ftl", "only-de = ja\nin-ja = ja\n"),
+        (
+            "zh-CN/nextfiler.ftl",
+            "language-self-name = 简体中文\nonly-de = zh\n",
+        ),
+    ]);
+
+    fn tags(tags: &[&str]) -> Vec<LanguageIdentifier> {
+        tags.iter()
+            .map(|tag| {
+                tag.parse()
+                    .unwrap_or_else(|e| panic!("{tag} is not a tag: {e}"))
+            })
+            .collect()
+    }
+
+    /// The catalog `requested` reaches among the first wave's languages.
+    fn reached(requested: &[&str], available: &[&str]) -> Option<String> {
+        best_catalog(&tags(requested), &tags(available)).map(ToString::to_string)
+    }
+
+    const FIRST_WAVE: &[&str] = &["de", "en", "ja", "ko", "zh-CN"];
+
+    /// Windows reports Simplified Chinese with or without the script, and these all read it.
+    #[test]
+    fn simplified_chinese_tags_reach_the_zh_cn_catalog() {
+        for tag in [
+            "zh-CN",
+            "zh-Hans-CN",
+            "zh-Hans",
+            "zh",
+            "zh-SG",
+            "zh-Hans-SG",
+        ] {
+            assert_eq!(
+                reached(&[tag], FIRST_WAVE).as_deref(),
+                Some("zh-CN"),
+                "{tag}"
+            );
+        }
+    }
+
+    /// A Traditional Chinese reader is not sent to the Simplified catalog, which is what
+    /// `fluent_langneg` did (#2600), and reaches `zh-TW` the moment it exists.
+    #[test]
+    fn traditional_chinese_does_not_fall_into_simplified() {
+        for tag in ["zh-TW", "zh-Hant", "zh-Hant-TW", "zh-HK", "zh-Hant-HK"] {
+            assert_eq!(reached(&[tag], FIRST_WAVE), None, "{tag}");
+            assert_eq!(
+                reached(&[tag], &["en", "zh-CN", "zh-TW"]).as_deref(),
+                Some("zh-TW"),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn region_variants_reach_a_regionless_catalog() {
+        for (tag, catalog) in [
+            ("ja-JP", "ja"),
+            ("en-US", "en"),
+            ("en-GB", "en"),
+            ("de-AT", "de"),
+            ("ko-KR", "ko"),
+        ] {
+            assert_eq!(
+                reached(&[tag], FIRST_WAVE).as_deref(),
+                Some(catalog),
+                "{tag}"
+            );
+        }
+        assert_eq!(reached(&["fr-FR"], FIRST_WAVE), None);
+    }
+
+    #[test]
+    fn the_first_request_with_a_catalog_wins() {
+        assert_eq!(
+            reached(&["fr-FR", "ja-JP", "en-US"], FIRST_WAVE).as_deref(),
+            Some("ja")
+        );
+        assert_eq!(
+            reached(&["en-US", "ja-JP"], FIRST_WAVE).as_deref(),
+            Some("en")
+        );
+    }
+
+    /// A message missing from the chosen language is resolved in English, not in the next language
+    /// the user happens to have listed in Windows, which is what `i18n_embed::select` did.
+    #[test]
+    fn a_missing_message_falls_back_to_english() {
+        let loader = build_loader_from(&CHAIN_ASSETS, &tags(&["de-DE", "ja-JP"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("de"));
+        assert_eq!(loader.get("only-de"), "de");
+        assert_eq!(
+            loader.get("in-ja"),
+            "en",
+            "resolved in a language other than the chosen one and English"
+        );
+        assert_eq!(loader.get("only-en"), "en");
+    }
+
+    /// With no catalog for anything requested, the application still has a language.
+    #[test]
+    fn a_language_without_a_catalog_is_shown_in_english() {
+        let loader = build_loader_from(&CHAIN_ASSETS, &tags(&["fr-FR"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("en"));
+        assert_eq!(loader.get("only-en"), "en");
+    }
+
+    #[test]
+    fn language_code_keeps_the_region() {
+        let loader = build_loader_from(&CHAIN_ASSETS, &tags(&["zh-Hans-CN"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("zh-CN"));
+    }
+
+    /// A catalog directory is a language in the list without anything else being touched.
+    #[test]
+    fn available_languages_follow_the_catalogs() {
+        let languages = languages_in(&CHAIN_ASSETS);
+        let tags: Vec<&str> = languages.iter().map(|l| l.tag.as_str()).collect();
+        assert_eq!(tags, ["de", "en", "ja", "zh-CN"]);
+        assert_eq!(languages[3].name, "简体中文");
+    }
+
+    /// Every real catalog names its own language, and the line read for the language panel is what
+    /// the real parser reads: a multi-line value or another spacing would come out wrong in the
+    /// panel only.
+    #[test]
+    fn every_catalog_names_itself() {
+        let languages = super::available_languages();
+        let tags: BTreeSet<String> = languages.iter().map(|l| l.tag.clone()).collect();
+        assert_eq!(tags, locales());
+        for (locale, path) in embedded_catalogs() {
+            let parsed = message_texts(&locale)
+                .remove("language-self-name")
+                .unwrap_or_else(|| panic!("{locale} does not name itself"));
+            assert_eq!(
+                self_name(&read_source(&path)).as_deref(),
+                Some(parsed.as_str()),
+                "{locale}"
+            );
+            assert!(!parsed.trim().is_empty(), "{locale}");
+        }
+        let names: BTreeSet<&str> = languages.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            languages.len(),
+            "two languages share a name: {languages:?}"
+        );
+        let name_of = |tag: &str| languages.iter().find(|l| l.tag == tag).map(|l| &*l.name);
+        assert_eq!(name_of("en"), Some("English"));
+        assert_eq!(name_of("ja"), Some("日本語"));
+    }
+
+    /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A
+    /// directory named `zh-cn` would be listed, and selecting it finds no file, which panics inside
+    /// `load_languages` (i18n_embed 0.16 expects a bundle per language other than the fallback too).
+    #[test]
+    fn catalog_directories_are_canonical_tags() {
+        for locale in locales() {
+            let parsed: LanguageIdentifier = locale
+                .parse()
+                .unwrap_or_else(|e| panic!("{locale} is not a tag: {e}"));
+            assert_eq!(parsed.to_string(), locale);
+        }
+    }
+
     #[test]
     fn catalogs_parse_without_syntax_errors() {
         let files = embedded_catalogs();
@@ -1283,6 +1710,27 @@ selected = { $n ->
                 mismatches.is_empty(),
                 "the variables referenced differ between {locale} and {REFERENCE_LOCALE}\n{}",
                 mismatches.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn the_new_file_name_is_a_valid_file_name() {
+        // The value becomes the name of the file the create-file command makes, so a translation
+        // that Windows rejects would make the command fail.
+        for locale in locales() {
+            let texts = message_texts(&locale);
+            let name = texts
+                .get("new-file-default-name")
+                .unwrap_or_else(|| panic!("{locale}: new-file-default-name is missing"));
+            assert!(!name.is_empty(), "{locale}: the name is empty");
+            assert!(
+                !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']),
+                "{locale}: {name:?} has a character a file name cannot have"
+            );
+            assert!(
+                !name.ends_with([' ', '.']),
+                "{locale}: {name:?} ends with a space or a dot"
             );
         }
     }

@@ -112,7 +112,8 @@ const U32_MAX: i64 = u32::MAX as i64;
 /// All the keys shown in the list. The order is the order of the sections of `config.toml`.
 pub const CATALOG: &[ConfigKeySpec] = &[
     // ── Top level ──
-    choice("language", &["ja", "en"]).owner("language"),
+    // A language tag, not an enumeration: the languages are the embedded catalogs (#2600).
+    text("language").owner("language"),
     choice("keyboard_layout", &["jis", "us"]).effective(|c| {
         crate::domain::config::KeyboardLayout::from_config_value(c.keyboard_layout.as_deref())
             .as_config_value()
@@ -1231,7 +1232,8 @@ mod tests {
     /// regardless of this table.
     ///
     /// - `command-bar` (#2605): writes no `[command_bar]` when unchanged (`panel_command_bar.rs`).
-    const WRITES_ONLY_WHEN_EDITED: &[&str] = &["command-bar"];
+    /// - `language` (#2600): leaves `language` as it is when unchanged (`panel_language.rs`).
+    const WRITES_ONLY_WHEN_EDITED: &[&str] = &["command-bar", "language"];
 
     #[test]
     fn panel_owned_keys_match_what_panels_write() {

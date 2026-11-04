@@ -25,6 +25,8 @@ The state at #2599, which every decision below starts from:
 | Dates | Every date the app shows uses a fixed numeric form (`%Y/%m/%d %H:%M`, with `:%S` in some places): the file list, the overwrite and verification dialogs, the preview, the job and notification history and the operation log — not the user's regional format |
 | Fonts | The UI font (Segoe UI Variable) has no CJK glyphs; Japanese is drawn through GDI font linking, which the layout measurements already account for |
 
+What #2600 changed in the rows on access keys, language resolution and the Language panel is described in §4.1.
+
 ---
 
 ## 2. Which languages
@@ -44,7 +46,7 @@ The state at #2599, which every decision below starts from:
 
 | Language | Tag | Why |
 | --- | --- | --- |
-| Simplified Chinese | `zh-CN` | The largest group of Windows users after English. It is also the first tag with a region: it proves that #2600 keeps the region (`language_code` drops it today) and leaves room for `zh-TW` |
+| Simplified Chinese | `zh-CN` | The largest group of Windows users after English. It is also the first tag with a region: it proves that #2600 keeps the region (`language_code` dropped it before #2600) and leaves room for `zh-TW` |
 | Korean | `ko` | A large desktop user base, and the first script (Hangul) that reaches the screen only through font linking and was never measured in the layout |
 | German | `de` | A large desktop user base in Europe, and the language whose text runs longest: it is the case that #2601 measures buttons, column headers and dialogs against |
 
@@ -92,8 +94,11 @@ A new language is translated as a whole, in one PR per language:
   translating them would break the rule that the same operation has the same keystroke after
   switching languages, and could make two buttons of one dialog share a key. Every translated label
   carries its key **at the end**, `(&X)` with the English letter — also where English writes it
-  inline: `&Overwrite` becomes `Überschreiben(&O)`, never `&Überschreiben`. Only menus are bound
-  by a test today (§1); extending the check to the other labels is part of #2600.
+  inline: `&Overwrite` becomes `Überschreiben(&O)`, never `&Überschreiben`. Menus are bound by
+  `menu_access_keys_agree_across_locales`, and the labels outside menus by
+  `labels_keep_their_access_key_across_locales` in `src/infrastructure/i18n.rs`: the same letter as
+  English, a trailing `(&X)` in translations (a following `:` or `...` is allowed) and no bare `&`
+  (a literal one is written `&&`).
 - The comment lines of the English catalog are not copied; the catalog of a translation carries
   only its own term list and comments about the translation itself.
 - **Japanese is the exception** that keeps the form it already has: its comments are translations
@@ -132,19 +137,47 @@ the cost is what keeps the number of languages small (§2.1).
 
 ### 4.1 #2600 — infrastructure
 
-- **Keep the region.** `language_code` returns only the language subtag, so `zh-CN` and a later
-  `zh-TW` would look the same to the language panel, to `<html lang>` on the OAuth callback page and
-  to the configuration. The configured value and the reported code carry the full tag.
-- **The language list comes from the catalogs.** The panel's two fixed entries become the list of
-  embedded locales, each shown by its own name (the name a speaker of that language recognizes, not
-  its English name), so that adding a catalog adds the language without touching the panel.
-- **Choosing from the Windows display languages** needs to match `zh-Hans-CN` and similar tags
-  that Windows reports to the `zh-CN` catalog.
+What was decided and done:
+
+- **The region is kept.** `language_code` used to return only the language subtag, so `zh-CN` and a
+  later `zh-TW` would have looked the same to the language panel, to `<html lang>` on the OAuth
+  callback page and to the configuration. It now reports the whole tag, and the configured value
+  carries the full tag too.
+- **One catalog is shown, and the rest is English.** `build_loader_from` loads the catalog of the
+  first requested language that has one (`best_catalog`), plus English. A message missing from that
+  catalog is resolved in English, never in the catalog of the next Windows display language, so one
+  screen does not mix three languages.
+- **Windows display languages are matched with the script.** `zh-Hans-CN`, `zh-Hans`, `zh` and
+  `zh-SG` reach the `zh-CN` catalog. `zh-TW`, `zh-HK` and `zh-Hant*` do **not**: Traditional
+  characters shown through a Simplified catalog would be wrong text, not a fallback, so they stay on
+  English until a `zh-TW` catalog exists (a decision made for #2600).
+- **The language list comes from the catalogs.** The Language panel lists
+  `i18n::available_languages()`: each embedded catalog, shown by its own `language-self-name` (the
+  name a speaker of that language recognizes, not its English name). The selected row is the
+  catalog that is being shown. An unchanged selection writes nothing, so a `language` such as
+  `ja-JP` or `fr`, or an unset one, survives pressing OK; a changed selection writes the tag of the
+  catalog.
+- **Adding a language touches nothing else for the list.** Create
+  `assets/i18n/<tag>/nextfiler.ftl`, with the canonical tag (`zh-CN`, not `zh_cn`) as the directory
+  name, and put `language-self-name` in it on one line. The panel, the matching and the
+  key-parity tests pick the catalog up from the directory.
 - **The missing-key check needs no new test**: it already covers every embedded locale (§1).
-  What #2600 adds is the access-key check of the labels outside menus (§3.2). The new languages
+  What #2600 added is the access-key check of the labels outside menus (§3.2). The new languages
   join `JA_TERMS`-style spelling checks only when a language turns out to need one.
 - **Text outside the catalogs** (§3.3 of the English Migration Policy) is collected into them, so
-  that a new language does not leave English or Japanese behind on some screen.
+  that a new language does not leave English or Japanese behind on some screen. #2600 moved the
+  default name of *New File* (`new-file-default-name`; it was the literal `New File`). What stays
+  outside on purpose:
+  - units (`KB`);
+  - key names (`Ctrl`, `Delete`): whether German shows `Strg` is decided in the Issue of that
+    language;
+  - format names (`Plain Text (.txt)`), and proper nouns by the convention on `label` in
+    `src/domain/google_export.rs`;
+  - `Debug` / `Release`, which are cargo profile names;
+  - service names (`OneDrive Personal`, spelled the same in the `ja` catalog);
+  - dates, which keep their fixed numeric form (§4.3).
+
+  English text inside the payload of an `AppError` also remains; it is tracked by #2972.
 
 ### 4.2 #2601 — layout
 

@@ -1557,7 +1557,8 @@ impl FileJob for CreateDirsJob {
 /// even on id-based clouds (Box/GD).
 pub struct CreateFileJob {
     pub parent_path: PathBuf,
-    /// The **base name** of the file to create (normally `New File`). If the same name already
+    /// The **base name** of the file to create (normally `new-file-default-name`, already resolved
+    /// in the language shown when the command ran). If the same name already
     /// exists, `(2)`, `(3)` … are appended to avoid the collision. Redo (#541) also passes the
     /// resolved name as the base, so if the same name has reappeared after Undo, a number is
     /// assigned on the safe side.

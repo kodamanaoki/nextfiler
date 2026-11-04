@@ -31,9 +31,6 @@ use crate::domain::file_system::{FileSystem, NameEquivalence};
 use crate::domain::fs_boundary_path::join_child;
 use std::path::Path;
 
-/// The base name of a new file. On a collision it moves on to `New File (2)`, `New File (3)` ...
-pub const NEW_FILE_BASE_NAME: &str = "New File";
-
 /// Based on `base`, returns the first name for which `exists` is false, in the order `base`, `base
 /// (2)`, `base (3)` ...
 ///
@@ -237,10 +234,7 @@ mod tests {
 
     #[test]
     fn resolve_unique_name_returns_base_when_free() {
-        assert_eq!(
-            resolve_unique_name(NEW_FILE_BASE_NAME, |_n| false),
-            "New File"
-        );
+        assert_eq!(resolve_unique_name("New File", |_n| false), "New File");
     }
 
     #[test]
@@ -248,7 +242,7 @@ mod tests {
         // "New File" and "New File (2)" exist -> "New File (3)"
         let existing: std::collections::HashSet<&str> =
             ["New File", "New File (2)"].into_iter().collect();
-        let name = resolve_unique_name(NEW_FILE_BASE_NAME, |n| existing.contains(n));
+        let name = resolve_unique_name("New File", |n| existing.contains(n));
         assert_eq!(name, "New File (3)");
     }
 
@@ -486,7 +480,7 @@ mod tests {
         // #774: On flat-ID systems, if "New File" exists, it must be numbered to "New File (2)".
         let fs = MockFileSystem::new(vec![]).with_flat_id_children("box://0", vec!["New File"]);
         let dir = PathBuf::from("box://0");
-        let name = resolve_unique_name(NEW_FILE_BASE_NAME, |n| name_exists(&fs, &dir, n));
+        let name = resolve_unique_name("New File", |n| name_exists(&fs, &dir, n));
         assert_eq!(name, "New File (2)");
     }
 

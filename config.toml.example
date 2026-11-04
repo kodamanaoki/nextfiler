@@ -22,7 +22,7 @@
 # The version of the settings schema. The app fills it in even if you do not write it.
 version = 2
 
-# The UI language. "ja" / "en". If omitted, it is decided from the system locale.
+# The UI language, as a language tag such as "ja" / "en". If omitted, it is decided from the system locale.
 language = "ja"
 
 [theme]

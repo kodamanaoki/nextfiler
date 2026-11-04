@@ -2490,8 +2490,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 
 - **Behavior**: Creates a new empty file in the current folder.
 - **Details**:
-  - **No dialog is shown.** The name is fixed to `New File`, and if it already exists, a
-    non-duplicate name such as `New File (2)`, `New File (3)` … is decided automatically.
+  - **No dialog is shown.** The name is fixed to the catalog's `new-file-default-name` (`New File`
+    in English), and if it already exists, a non-duplicate name such as `New File (2)`,
+    `New File (3)` … is decided automatically.
   - The name is decided before the creation, so [Undo](#undo) can identify the created item and
     delete it.
   - In a place that requires administrator permission, it can be created after the confirmation and

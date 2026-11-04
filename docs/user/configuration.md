@@ -80,7 +80,7 @@ font, language, dual pane, tree display, sorting, key bindings and so on).
 ### Display language
 
 ```toml
-language = "ja"   # "ja" or "en". If omitted, it is decided from the Windows language
+language = "ja"   # A language tag such as "ja" or "en". If omitted, it is decided from the Windows language
 ```
 
 ### Color scheme and font

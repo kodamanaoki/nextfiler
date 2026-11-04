@@ -82,8 +82,8 @@ code does not compile until its page is written.
 - **The wording comes from the catalog** (`auth-callback-*`), looked up with `fl!`. The locale is the
   app's language setting, and the request's `Accept-Language` is not consulted: this screen appears
   as the continuation of the user pressing "Sign in" in the app, so it is kept in the same language
-  as the app. `<html lang>` also comes from the same source (`i18n::language_code`, looked up inside
-  `i18n::with_loader`).
+  as the app. `<html lang>` also comes from the same source (`i18n::language_code`, the whole tag
+  such as `zh-CN`, looked up inside `i18n::with_loader`).
 - **The markup exists only in this file.** Catalog values are plain text; they do not even contain
   `<br>`, and 2 sentences are split into separate keys. The values are HTML-escaped before being
   inserted, so a `<` or `&` in a translation does not break the page (the convention "do not write

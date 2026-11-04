@@ -337,7 +337,7 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
 }
 
 /// The rows of the incremental search (#1380). Built from the effective values of the launch
-/// modifiers as in `Alt+A 〜 Alt+Z`, and a direction with no binding is left out with its row.
+/// modifiers as in `Alt+A ~ Alt+Z`, and a direction with no binding is left out with its row.
 fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
     let range = |m: Modifiers| {
         let at = |key| {
@@ -348,7 +348,7 @@ fn isearch_entries(keys: IncrementalSearchKeys) -> Vec<ShortcutEntry> {
                 alt: m.alt,
             })
         };
-        format!("{} 〜 {}", at(KEY_A), at(KEY_Z))
+        format!("{} ~ {}", at(KEY_A), at(KEY_Z))
     };
     let mut entries: Vec<ShortcutEntry> = [
         (keys.forward, "shortcut-special-incremental-search"),
@@ -664,8 +664,8 @@ mod tests {
         const MOVE: &str = "shortcut-special-isearch-move";
 
         let sheet = build_with(IncrementalSearchKeys::default());
-        assert_eq!(keys_of(&sheet, FWD), ["Shift+A 〜 Shift+Z"]);
-        assert_eq!(keys_of(&sheet, BACK), ["Ctrl+Shift+A 〜 Ctrl+Shift+Z"]);
+        assert_eq!(keys_of(&sheet, FWD), ["Shift+A ~ Shift+Z"]);
+        assert_eq!(keys_of(&sheet, BACK), ["Ctrl+Shift+A ~ Ctrl+Shift+Z"]);
         assert!(
             sheet
                 .iter()
@@ -684,8 +684,8 @@ mod tests {
             forward: m(false, false, true),
             backward: m(false, true, true),
         });
-        assert_eq!(keys_of(&sheet, FWD), ["Alt+A 〜 Alt+Z"]);
-        assert_eq!(keys_of(&sheet, BACK), ["Alt+Shift+A 〜 Alt+Shift+Z"]);
+        assert_eq!(keys_of(&sheet, FWD), ["Alt+A ~ Alt+Z"]);
+        assert_eq!(keys_of(&sheet, BACK), ["Alt+Shift+A ~ Alt+Shift+Z"]);
 
         let sheet = build_with(IncrementalSearchKeys {
             forward: None,
@@ -704,7 +704,7 @@ mod tests {
             forward: m(true, false, false),
             backward: None,
         });
-        assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A 〜 Ctrl+Z"]);
+        assert_eq!(keys_of(&sheet, FWD), ["Ctrl+A ~ Ctrl+Z"]);
         assert!(keys_of(&sheet, BACK).is_empty());
     }
 

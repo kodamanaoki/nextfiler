@@ -22,6 +22,36 @@ const CB_GETCURSEL: u32 = 0x0147;
 pub struct LanguagePanel {
     container: HWND,
     combo: HWND,
+    /// The tag of each combo row, in row order.
+    tags: Vec<String>,
+    /// The row selected when the panel opened.
+    initial_row: usize,
+}
+
+/// The row of the language the application is showing.
+///
+/// It is looked up from the tag of the loaded catalog rather than from `config.language`: a value
+/// such as `ja-JP` shows the `ja` catalog, and a language with no catalog (`fr`) shows English, so
+/// the raw setting would select the wrong row. Without a match it is the English row.
+fn row_of_language(tags: &[String], current: Option<&str>) -> usize {
+    let row_of = |tag: &str| tags.iter().position(|candidate| candidate == tag);
+    current
+        .and_then(row_of)
+        .or_else(|| row_of("en"))
+        .unwrap_or(0)
+}
+
+/// What to write into `config.language` for the selected row, `None` to leave it alone.
+///
+/// An unchanged selection writes nothing. The row only says which catalog is showing, not what is
+/// configured: writing it back would turn `ja-JP` into `ja`, `fr` into `en`, and an unset language,
+/// which follows Windows, into a fixed one, just by pressing OK.
+fn language_to_save(tags: &[String], initial_row: usize, selected_row: isize) -> Option<&str> {
+    let selected_row = usize::try_from(selected_row).ok()?;
+    if selected_row == initial_row {
+        return None;
+    }
+    tags.get(selected_row).map(String::as_str)
 }
 
 /// Creates the controls of the Language panel.
@@ -29,7 +59,7 @@ pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
-    config: &Config,
+    _config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-language-label"))
@@ -44,34 +74,32 @@ pub fn create(
         .id(ID_LANG_COMBO)
         .build()?;
 
-    let ja_text: Vec<u16> = crate::fl!("settings-language-japanese")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let en_text: Vec<u16> = crate::fl!("settings-language-english")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let languages = crate::infrastructure::i18n::available_languages();
+    for language in &languages {
+        let name: Vec<u16> = language
+            .name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(name.as_ptr() as isize)),
+            );
+        }
+    }
+    let tags: Vec<String> = languages.into_iter().map(|language| language.tag).collect();
+    let current = crate::infrastructure::i18n::current_language_code();
+    let initial_row = row_of_language(&tags, current.as_deref());
     unsafe {
         SendMessageW(
             combo,
-            CB_ADDSTRING,
-            Some(WPARAM(0)),
-            Some(LPARAM(ja_text.as_ptr() as isize)),
+            CB_SETCURSEL,
+            Some(WPARAM(initial_row)),
+            Some(LPARAM(0)),
         );
-        SendMessageW(
-            combo,
-            CB_ADDSTRING,
-            Some(WPARAM(0)),
-            Some(LPARAM(en_text.as_ptr() as isize)),
-        );
-        let effective = config
-            .language
-            .clone()
-            .or_else(crate::infrastructure::i18n::current_language_code)
-            .unwrap_or_else(|| "en".to_string());
-        let sel = if effective == "ja" { 0usize } else { 1usize };
-        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(sel)), Some(LPARAM(0)));
     }
 
     DialogHelper::apply_font_to_controls(parent, &[ID_LANG_LABEL, ID_LANG_COMBO], h_font);
@@ -79,6 +107,8 @@ pub fn create(
     Ok(Box::new(LanguagePanel {
         container: parent,
         combo,
+        tags,
+        initial_row,
     }))
 }
 
@@ -88,10 +118,11 @@ impl SettingsPanel for LanguagePanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        let idx =
+        let selected_row =
             unsafe { SendMessageW(self.combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
-        let lang = if idx == 0 { "ja" } else { "en" };
-        config.language = Some(lang.to_string());
+        if let Some(tag) = language_to_save(&self.tags, self.initial_row, selected_row) {
+            config.language = Some(tag.to_string());
+        }
     }
 
     fn reposition(&self, dpi: u32) {
@@ -124,5 +155,104 @@ impl SettingsPanel for LanguagePanel {
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &[ID_LANG_LABEL, ID_LANG_COMBO], font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    const CB_GETLBTEXT: u32 = 0x0148;
+
+    fn row_text(combo: HWND, row: usize) -> String {
+        let mut buffer = [0u16; 64];
+        let length = unsafe {
+            SendMessageW(
+                combo,
+                CB_GETLBTEXT,
+                Some(WPARAM(row)),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+            .0
+        };
+        String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
+    }
+
+    /// The real panel, because the row-to-tag correspondence exists only in the control: it fails
+    /// if `write_to_config` stops writing, and if the rows are reordered against `tags`, which would
+    /// save another language than the one chosen. (`CBS_SORT` keeps `English` / `日本語` in tag
+    /// order, so that form shows only once a catalog's name sorts apart from its tag.)
+    ///
+    /// `panel_owned_keys_match_what_panels_write` cannot see this, since an untouched panel writes
+    /// nothing.
+    #[test]
+    fn the_panel_saves_the_tag_of_the_row_it_shows() {
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("the Language panel should be created");
+        let combo = host.control(ID_LANG_COMBO);
+        let languages = crate::infrastructure::i18n::available_languages();
+        assert!(languages.len() >= 2, "{languages:?}");
+
+        let initial =
+            unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+        let mut untouched = Config {
+            language: Some("ja-JP".to_string()),
+            ..Config::default()
+        };
+        panel.write_to_config(&mut untouched);
+        assert_eq!(untouched.language.as_deref(), Some("ja-JP"));
+
+        for (row, language) in languages.iter().enumerate() {
+            assert_eq!(row_text(combo, row), language.name, "row {row}");
+            if isize::try_from(row).ok() == Some(initial) {
+                continue;
+            }
+            unsafe {
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(row)), Some(LPARAM(0)));
+            }
+            let mut config = Config::default();
+            panel.write_to_config(&mut config);
+            assert_eq!(config.language.as_deref(), Some(language.tag.as_str()));
+        }
+    }
+
+    fn tags() -> Vec<String> {
+        ["de", "en", "ja", "zh-CN"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn the_row_is_the_language_being_shown() {
+        let tags = tags();
+        assert_eq!(row_of_language(&tags, Some("ja")), 2);
+        assert_eq!(row_of_language(&tags, Some("zh-CN")), 3);
+    }
+
+    #[test]
+    fn without_a_match_the_row_is_english() {
+        let tags = tags();
+        assert_eq!(row_of_language(&tags, None), 1);
+        assert_eq!(row_of_language(&tags, Some("fr")), 1);
+    }
+
+    /// Pressing OK does not rewrite `ja-JP`, `fr` or an unset language (the row they show is only
+    /// the catalog they reached).
+    #[test]
+    fn an_unchanged_selection_writes_nothing() {
+        assert_eq!(language_to_save(&tags(), 2, 2), None);
+    }
+
+    #[test]
+    fn a_changed_selection_writes_the_whole_tag() {
+        assert_eq!(language_to_save(&tags(), 2, 1), Some("en"));
+        assert_eq!(language_to_save(&tags(), 2, 3), Some("zh-CN"));
+    }
+
+    /// `CB_GETCURSEL` returns `CB_ERR` (-1) with no selection, and a row past the end has no tag.
+    #[test]
+    fn no_selection_writes_nothing() {
+        assert_eq!(language_to_save(&tags(), 2, -1), None);
+        assert_eq!(language_to_save(&tags(), 2, 4), None);
     }
 }
