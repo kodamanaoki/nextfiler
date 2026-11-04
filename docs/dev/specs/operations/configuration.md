@@ -24,7 +24,7 @@ application. It is serialized to and deserialized from TOML directly.
 | --- | --- | --- |
 | `version` | `u32` | The version number of the settings schema. When absent it is treated as `0` (before the version was introduced). See [2.3](#23-schema-versioning) |
 | `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-read--write-flow)) |
-| `language` | `Option<String>` | The UI language code (`"ja"` / `"en"`). `None` means it is decided from the system locale |
+| `language` | `Option<String>` | The UI language tag (`"ja"`, `"en"`, `"zh-CN"`, …). `None` means it follows the Windows display languages. A value without a catalog shows English and is left as it is (it is not rewritten on save) |
 | `theme` | `Option<ThemeConfig>` | The theme (color mode) and font settings, the rendering effects (#1421), and the alternating row color (#1430) |
 | `history` | `Option<HistoryConfig>` | The navigation history and the address bar input history |
 | `sharepoint` | `Option<SharePointConfig>` | The OAuth client information for SharePoint |
@@ -3890,7 +3890,7 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | Category | File | Controls | Corresponding settings |
 | --- | --- | --- | --- |
 | General (0) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Language (1) | `panel_language.rs` | A combo box (Japanese / English) | `language` |
+| Language (1) | `panel_language.rs` | A combo box listing the embedded catalogs, each by its own name (`language-self-name`) | `language` |
 | Startup (2) | `panel_startup.rs` | 3 radio buttons (where to open at startup: restore the previous session / open the specified folder / open Home) + a folder edit + "Browse..." button (enabled only while the fixed folder is selected) + a checkbox (start when signing in to Windows) + a checkbox (store in the system tray on close / minimize) + a hotkey control (`msctls_hotkey32`; the global hotkey that brings the window to the front) + a status label | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` / (the registry `Run` value, via `StartupRegistrar`) |
 | Backup (3) | `panel_settings_transfer.rs` | A description label + "Export..." and "Import..." buttons + the location of the settings file (read-only edit) | An operation, not a setting value ([3.4](#34-exporting-and-importing-settings)) |
 | View (4) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
