@@ -1416,7 +1416,10 @@ selected = { $n ->
 
     const CHAIN_ASSETS: MemoryAssets = MemoryAssets(&[
         ("de/nextfiler.ftl", "only-de = de\n"),
-        ("en/nextfiler.ftl", "only-de = en\nin-ja = en\nonly-en = en\n"),
+        (
+            "en/nextfiler.ftl",
+            "only-de = en\nin-ja = en\nonly-en = en\n",
+        ),
         ("ja/nextfiler.ftl", "only-de = ja\nin-ja = ja\n"),
         (
             "zh-CN/nextfiler.ftl",
@@ -1443,7 +1446,14 @@ selected = { $n ->
     /// Windows reports Simplified Chinese with or without the script, and these all read it.
     #[test]
     fn simplified_chinese_tags_reach_the_zh_cn_catalog() {
-        for tag in ["zh-CN", "zh-Hans-CN", "zh-Hans", "zh", "zh-SG", "zh-Hans-SG"] {
+        for tag in [
+            "zh-CN",
+            "zh-Hans-CN",
+            "zh-Hans",
+            "zh",
+            "zh-SG",
+            "zh-Hans-SG",
+        ] {
             assert_eq!(
                 reached(&[tag], FIRST_WAVE).as_deref(),
                 Some("zh-CN"),
@@ -1686,6 +1696,27 @@ selected = { $n ->
                 mismatches.is_empty(),
                 "the variables referenced differ between {locale} and {REFERENCE_LOCALE}\n{}",
                 mismatches.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn the_new_file_name_is_a_valid_file_name() {
+        // The value becomes the name of the file the create-file command makes, so a translation
+        // that Windows rejects would make the command fail.
+        for locale in locales() {
+            let texts = message_texts(&locale);
+            let name = texts
+                .get("new-file-default-name")
+                .unwrap_or_else(|| panic!("{locale}: new-file-default-name is missing"));
+            assert!(!name.is_empty(), "{locale}: the name is empty");
+            assert!(
+                !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']),
+                "{locale}: {name:?} has a character a file name cannot have"
+            );
+            assert!(
+                !name.ends_with([' ', '.']),
+                "{locale}: {name:?} ends with a space or a dot"
             );
         }
     }

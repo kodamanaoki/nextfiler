@@ -35,7 +35,10 @@ pub struct LanguagePanel {
 /// the raw setting would select the wrong row. Without a match it is the English row.
 fn row_of_language(tags: &[String], current: Option<&str>) -> usize {
     let row_of = |tag: &str| tags.iter().position(|candidate| candidate == tag);
-    current.and_then(row_of).or_else(|| row_of("en")).unwrap_or(0)
+    current
+        .and_then(row_of)
+        .or_else(|| row_of("en"))
+        .unwrap_or(0)
 }
 
 /// What to write into `config.language` for the selected row, `None` to leave it alone.
