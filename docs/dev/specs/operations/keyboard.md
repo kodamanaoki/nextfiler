@@ -3,7 +3,7 @@
 A list of the keyboard shortcuts available in NextFiler.
 
 **The same list can also be opened inside the app with `F1`** (#906). That list is grouped by
-category, available in Japanese and English, and reflects keys reassigned in `[keybindings]` of
+category, available in every UI language, and reflects keys reassigned in `[keybindings]` of
 `config.toml` as they are. This document is a reading aid that explains the default bindings and
 their background (the fallback rules and the breakdown of what happens in the tree).
 

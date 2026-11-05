@@ -54,8 +54,8 @@ Before you send a Pull Request, check the following.
   on).
 - The four checks listed under "CI workflow" in the same guide (`cargo fmt` / `cargo check` /
   `cargo clippy --all-targets -- -D warnings` / `cargo test`) all pass.
-- When you add text shown on screen, you have added it in both Japanese and English
-  (`assets/i18n/ja/` and `assets/i18n/en/`).
+- When you add text shown on screen, you have added it to every catalog
+  (`assets/i18n/*/nextfiler.ftl`).
 - When you change behavior, you have also fixed the related documents (the
   [user guide](docs/user/README.md) and the
   [developer documentation](docs/dev/README.md)).

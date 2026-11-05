@@ -165,9 +165,9 @@ What was decided and done:
   What #2600 added is the access-key check of the labels outside menus (§3.2). The new languages
   join `JA_TERMS`-style spelling checks only when a language turns out to need one.
 - **Parity does not see an English copy.** A value copied from English passes the key-parity
-  tests, so `zh_cn_catalog_holds_no_english_or_kana` (#2958) binds the `zh-CN` catalog to no
-  English beyond a listed set of names, and no kana. A later language adds its own check when it
-  needs one.
+  tests, so `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958) fails on a value that
+  is wholly the English one, beyond a listed set of names, and on kana. A value translated only
+  in part is not detected. A later language adds its own check when it needs one.
 - **Text outside the catalogs** (§3.3 of the English Migration Policy) is collected into them, so
   that a new language does not leave English or Japanese behind on some screen. #2600 moved the
   default name of *New File* (`new-file-default-name`; it was the literal `New File`). What stays

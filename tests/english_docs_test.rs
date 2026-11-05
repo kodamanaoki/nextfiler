@@ -56,9 +56,10 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
 /// in the file (`every_pending_document_still_needs_translation`).
 const JAPANESE_LITERALS: &[(&str, &[&str], &str)] = &[(
     "docs/dev/specs/operations/commands.md",
-    &["完全に削除しますか?", " - コピー"],
-    "the permanent-deletion prompt of the Japanese shell, and the copy suffix that Japanese \
-     Windows appends, which the rename suffix removal matches (english_policy.md §2)",
+    &["完全に削除しますか?", " - コピー", " - 副本"],
+    "the permanent-deletion prompt of the Japanese shell, and the copy suffixes that Japanese and \
+     Simplified Chinese Windows append, which the rename suffix removal matches \
+     (english_policy.md §2)",
 )];
 
 fn markdown_files() -> Vec<String> {

@@ -1115,13 +1115,14 @@ selected = { $n ->
         "zone-internet",
     ];
 
-    /// The `zh-CN` catalog leaves no English behind and did not pick up Japanese (#2958).
+    /// No value of the `zh-CN` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#2958). A value translated only in part is not detected.
     ///
     /// The key-parity tests are satisfied by a copy of the English value, and a new message added
     /// that way (policy §3.4) would reach the screen in English with every test green. Kana is
     /// the mark of a value taken from the `ja` catalog, which policy §3.1 forbids.
     #[test]
-    fn zh_cn_catalog_holds_no_english_or_kana() {
+    fn zh_cn_catalog_copies_no_english_value_and_has_no_kana() {
         let reference = message_texts(REFERENCE_LOCALE);
         let texts = message_texts("zh-CN");
         // Guard against vacuity: a catalog that could not be read has nothing to compare.

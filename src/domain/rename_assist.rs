@@ -36,7 +36,7 @@ pub fn name_part(original: &str, part: NamePart) -> &str {
 }
 
 /// Removes the suffix added by duplication or collision avoidance (` - コピー` / ` - Copy` /
-/// ` (2)` / `~1`). `None` if nothing changes.
+/// ` - 副本` / ` (2)` / `~1`). `None` if nothing changes.
 ///
 /// Stacked suffixes (`a - コピー - コピー (2)`) are removed repeatedly until none is left. The
 /// numbers of ` (N)` and `~N` are limited to 1 to 3 digits — removing even a year such as
