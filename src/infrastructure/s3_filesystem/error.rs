@@ -7,7 +7,7 @@
 //! `SignatureDoesNotMatch` were simply shown as "Access denied", the user would suspect the
 //! permission settings instead of the secret.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::s3_filesystem::xml;
 use reqwest::StatusCode;
 
@@ -36,17 +36,21 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
         // The credentials themselves are wrong / the signature is off. Do not mix this with a
         // permission problem.
         "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidSecurity" => {
-            AppError::AuthenticationError(message.into())
+            AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                "error-detail-credentials-rejected",
+                message,
+            ))
         }
         // If the machine's clock is off, the request is rejected even when the signature is
         // correct. Unless we tell the user that the cause is not the credentials, they reissue the
         // key and repeat the same failure.
-        "RequestTimeTooSkewed" => AppError::AuthenticationError(
-            format!("{message} — check that this computer's clock is correct").into(),
-        ),
+        "RequestTimeTooSkewed" => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-s3-clock-skew",
+            message,
+        )),
         // If the region is wrong, the credential scope of the signature does not match.
         "AuthorizationHeaderMalformed" => AppError::AuthenticationError(
-            format!("{message} — check the region of this connection").into(),
+            ErrorDetail::with_diagnostic("error-detail-s3-wrong-region", message),
         ),
         "AccessDenied" | "AllAccessDisabled" => AppError::PermissionDenied(message),
         "NoSuchKey" | "NoSuchBucket" | "NoSuchUpload" => AppError::PathNotFound(message),
@@ -55,12 +59,14 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
             AppError::InvalidPath(message.into())
         }
         // The bucket is in another region. A mistake in specifying the endpoint.
-        "PermanentRedirect" | "TemporaryRedirect" => AppError::Io(std::io::Error::other(format!(
-            "{message} — the bucket lives in another region; \
-             check the endpoint and region of this connection"
-        ))),
+        "PermanentRedirect" | "TemporaryRedirect" => AppError::Io(
+            ErrorDetail::with_diagnostic("error-detail-s3-bucket-elsewhere", message)
+                .into_io(std::io::ErrorKind::Other),
+        ),
         _ => match status {
-            StatusCode::UNAUTHORIZED => AppError::AuthenticationError(message.into()),
+            StatusCode::UNAUTHORIZED => AppError::AuthenticationError(
+                ErrorDetail::with_diagnostic("error-detail-credentials-rejected", message),
+            ),
             StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
             StatusCode::NOT_FOUND => AppError::PathNotFound(message),
             _ => AppError::Io(std::io::Error::other(message)),
@@ -74,9 +80,13 @@ pub fn map_status(status: StatusCode, context: &str) -> AppError {
     match status {
         // A 401 is rare with S3 (an invalid signature is a 403). It comes in setups with a proxy in
         // between.
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(message.into())
-        }
+        StatusCode::UNAUTHORIZED => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            message,
+        )),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => AppError::AuthenticationError(
+            ErrorDetail::with_diagnostic("error-detail-proxy-auth-required", message),
+        ),
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
         StatusCode::NOT_FOUND | StatusCode::GONE => AppError::PathNotFound(message),
         StatusCode::CONFLICT => AppError::AlreadyExists(message),

@@ -28,6 +28,8 @@ struct FaultyLocalFs {
     fail_overwrite_open: AtomicBool,
     /// `open_overwrite_existing` can open, but the write fails (the original has become empty).
     fail_overwrite_write: AtomicBool,
+    /// `create_file` of this name reports that the server renamed it (a race on Seafile).
+    server_renames: Mutex<Option<String>>,
 }
 
 impl FaultyLocalFs {
@@ -36,6 +38,7 @@ impl FaultyLocalFs {
             inner: LocalFileSystem::new(),
             fail_overwrite_open: AtomicBool::new(false),
             fail_overwrite_write: AtomicBool::new(false),
+            server_renames: Mutex::new(None),
         })
     }
 }
@@ -99,6 +102,12 @@ impl WritableFileSystem for FaultyLocalFs {
         base_name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
+        if self.server_renames.lock().unwrap().as_deref() == Some(base_name) {
+            return Err(AppError::ServerRenamed {
+                requested: base_name.to_string(),
+                actual: format!("{base_name} (1)"),
+            });
+        }
         self.inner.create_file(parent_path, base_name, owner)
     }
 
@@ -539,6 +548,29 @@ fn existing_bak_is_not_overwritten() {
         b"KEEP ME",
         "the existing .bak was rewritten"
     );
+    assert_eq!(read(&dir, "a.txt (2).bak"), original);
+    assert_eq!(outcome.lock().unwrap().backups, vec!["a.txt (2).bak"]);
+}
+
+/// A candidate the server renamed was taken, so it proceeds to the next one as for an existing
+/// `.bak` (#2975).
+///
+/// Fails when: `ServerRenamed` is not treated as a taken name, and the conversion stops.
+#[test]
+fn reserve_backup_advances_when_the_server_renamed_the_candidate() {
+    let dir = TempDir::new().unwrap();
+    let original = sjis("日本語");
+    let a = put(&dir, "a.txt", &original);
+    let fs = FaultyLocalFs::new();
+    *fs.server_renames.lock().unwrap() = Some("a.txt.bak".to_string());
+    let (job, outcome) = convert_job(
+        fs,
+        vec![item(&a, TextEncoding::ShiftJis)],
+        TargetEncoding::Utf8,
+        true,
+    );
+    run(&job).expect("convert");
+
     assert_eq!(read(&dir, "a.txt (2).bak"), original);
     assert_eq!(outcome.lock().unwrap().backups, vec!["a.txt (2).bak"]);
 }

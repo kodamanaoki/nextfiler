@@ -29,6 +29,7 @@
 //! kind that comes from `RustlsFtpStream`).
 
 use crate::domain::connection_provider::SessionLease;
+use crate::domain::error::ErrorDetail;
 use crate::infrastructure::ftp_filesystem::session::FtpSession;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -115,7 +116,11 @@ impl<T: TlsStream> FtpReader<T> {
             // Transfer abnormality. Break the session so it is not returned to the pool, and
             // propagate the error.
             self.lease.poison();
-            return Err(io::Error::other(format!("FTP retr finish failed: {e}")));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("FTP RETR: {e}"),
+            )
+            .into_io(io::ErrorKind::Other));
         }
         Ok(())
     }
@@ -219,7 +224,11 @@ impl<T: TlsStream> FtpWriter<T> {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.lease.poison();
-                Err(io::Error::other(format!("FTP put finish failed: {e}")))
+                Err(ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    format!("FTP STOR: {e}"),
+                )
+                .into_io(io::ErrorKind::Other))
             }
         }
     }
@@ -238,10 +247,16 @@ impl<T: TlsStream> Write for FtpWriter<T> {
             // Do not use `ErrorKind::Interrupted`: `write_all` treats it as a signal to retry and
             // loops forever. Also avoid disconnect kinds (ConnectionReset, etc.) so as not to
             // wrongly trigger the pool's automatic reconnection.
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         let Some(data) = self.data.as_mut() else {
-            return Err(io::Error::other("FTP upload stream already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "FTP upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         match data.write(buf) {
             Ok(n) => {

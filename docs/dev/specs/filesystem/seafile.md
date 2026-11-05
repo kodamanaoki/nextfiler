@@ -353,14 +353,15 @@ server's version and language (`map_error_response`):
 | `403` | `PermissionDenied` — a read-only share, and an expired download link |
 | `404`, `410` | `PathNotFound` — the only result `try_exists` reads as "absent" |
 | `400` whose message contains `name invalid` | `InvalidFileName` — for example a new name containing `/` |
-| `443` (Seafile's own status for an exceeded quota) | `Io` (other), with "the Seafile storage quota is exceeded" |
+| `443` (Seafile's own status for an exceeded quota) | `Io` (other), with the `error-detail-seafile-quota` sentence |
 | anything else, a redirect and other `400`s included | `Io` (other), with `HTTP <status>` |
 
 The only text that is read is `name invalid`, because within one `400` it is the only thing that
 says the name is the problem.
 
 A successful status with an unexpected body — invalid JSON, a missing `obj_name` or `token`, a
-link that is not a string — is `Io` (other) with "unexpected response from the Seafile server".
+link that is not a string — is `Io` (other) with the `error-detail-server-response-invalid`
+sentence.
 
 `error::map_reqwest_error` (no response at all): a timeout is `Io(TimedOut)`, a connect-stage
 failure is `Io(ConnectionRefused)`, and anything else is `Io(Other)`. A failed TLS handshake is a
@@ -449,8 +450,8 @@ stat'ed. Unlocking (sending the library password) is not supported.
 
 **Library-level operations are refused.** Creating, deleting, renaming, copying, moving or
 duplicating a library — any of these addressed at `/` or at `/<repo_id>` as the item — fails before
-any request with `Io(Unsupported)`: "creating, deleting, renaming or transferring libraries is not
-supported; manage libraries in the Seafile web interface" (`reject_library_level`). Copying *into*
+any request with `Io(Unsupported)` and the `error-detail-seafile-no-library-ops` sentence, which
+tells the user to manage libraries in the Seafile web interface (`reject_library_level`). Copying *into*
 a library (`/<repo_id>` as the destination) is allowed.
 
 ### 9.3 The server renames on a conflict
@@ -473,9 +474,9 @@ two steps:
    a `403`, a timeout — stays an error; only `PathNotFound` means free, so a failed check never
    becomes "absent, go ahead" (#2139).
 2. **After the request, it compares the returned name with the requested one.** A different name
-   means another client took the name in between; the result is `AlreadyExists` naming the item
-   that remains on the server ("…the server named it 'x (1)' instead; the item remains on the server
-   as 'x (1)'") rather than a silent success under the wrong name.
+   means another client took the name in between; the result is `ServerRenamed { requested, actual }`,
+   naming the item that remains on the server, rather than a silent success under the wrong name. The
+   callers that treat a taken name as a race match it together with `AlreadyExists`.
 
 ### 9.4 New files, folders and renaming
 
@@ -483,7 +484,7 @@ two steps:
   landed under another name is left on the server and reported.
 - **New file** (`create_file`): destination check, `create`, name comparison. When the server
   created `x (1).ext` instead, the file system **deletes that empty file** and returns
-  `AlreadyExists`; only if the deletion fails does it report the name that remains. The existing
+  `AlreadyExists`; only if the deletion fails does it report the name that remains (`ServerRenamed`). The existing
   file is never touched, so Seafile declares `supports_exclusive_create` (#2627), which the features
   that clean up only what they created rely on
   ([Commands](../operations/commands.md), checksum files).

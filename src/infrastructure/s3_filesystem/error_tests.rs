@@ -87,7 +87,36 @@ fn test_permanent_redirect_points_at_endpoint() {
     );
     let err = map_error_response(StatusCode::MOVED_PERMANENTLY, &body, "GET /b");
     let text = err.to_string();
-    assert!(text.contains("endpoint"), "got {text}");
+    let expected = ErrorDetail::key("error-detail-s3-bucket-elsewhere").to_string();
+    assert!(text.contains(&expected), "got {text}");
+    assert!(
+        matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::Other),
+        "got {err:?}"
+    );
+}
+
+/// The failures that come with a next step use their catalog sentence, not a literal.
+#[test]
+fn s3_auth_failures_use_catalog_sentences() {
+    let cases = [
+        ("RequestTimeTooSkewed", "error-detail-s3-clock-skew"),
+        (
+            "AuthorizationHeaderMalformed",
+            "error-detail-s3-wrong-region",
+        ),
+        ("SignatureDoesNotMatch", "error-detail-credentials-rejected"),
+    ];
+    for (code, key) in cases {
+        let body = error_xml(code, "rejected");
+        let err = map_error_response(StatusCode::FORBIDDEN, &body, "GET /b/k");
+        let AppError::AuthenticationError(detail) = &err else {
+            panic!("{code}: expected AuthenticationError, got {err:?}");
+        };
+        let ErrorDetail::Localized { key: got, .. } = detail else {
+            panic!("{code}: payload must be Localized, got {detail:?}");
+        };
+        assert_eq!(*got, key, "{code}");
+    }
 }
 
 /// Even an unknown code falls back to the status, while the code and the body are kept.

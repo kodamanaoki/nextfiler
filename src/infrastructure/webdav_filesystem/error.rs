@@ -4,7 +4,7 @@
 //! Unlike the FTP inference from the reply text (`classify_550`), the code alone settles the kind
 //! in many cases.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use reqwest::{Response, StatusCode};
 
 /// Extracts the `Location` header of a response (for the diagnostic message of a 3xx).
@@ -29,16 +29,28 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
     // A 304 has no destination and does not mean "redirected", so it gets the ordinary text (this
     // client sends no conditional requests, so it does not actually arrive, but this keeps it from
     // misleading if it ever does).
-    let message = if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
-        redirect_message(status, location, context)
-    } else {
-        format!("{context}: HTTP {status}")
-    };
+    if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+        // Redirects are not followed automatically, so they reach the client. It is not
+        // necessarily a mistake in the path (an http->https upgrade, etc.), so the kind stays Io
+        // and the catalog sentence carries the hint for telling the causes apart.
+        return AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-webdav-redirected",
+                redirect_message(status, location, context),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        );
+    }
+    let message = format!("{context}: HTTP {status}");
     match status {
         // 401/407: authentication required / proxy authentication. Wrong credentials are typical.
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(message.into())
-        }
+        StatusCode::UNAUTHORIZED => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            message,
+        )),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => AppError::AuthenticationError(
+            ErrorDetail::with_diagnostic("error-detail-proxy-auth-required", message),
+        ),
         // 403: authentication passed but there is no permission.
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
         // 404/410: the target does not exist.
@@ -55,22 +67,19 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
         StatusCode::LOCKED => AppError::PermissionDenied(message),
         // 507: insufficient storage.
         StatusCode::INSUFFICIENT_STORAGE => AppError::Io(std::io::Error::other(message)),
-        // 3xx also falls here (redirects are not followed automatically, so they reach the
-        // client). It is not necessarily a mistake in the path (an http→https upgrade, etc.), so
-        // the kind stays Io and the hint for telling the causes apart goes in the message
-        // ([`redirect_message`]).
+        // Any other status (3xx is handled above).
         _ => AppError::Io(std::io::Error::other(message)),
     }
 }
 
-/// Builds the message for a 3xx response.
+/// Builds the technical token for a 3xx response.
 ///
 /// In the design that does not follow redirects automatically (see the module documentation of
-/// [`WebDavClient`]), a 3xx surfaces as a failure as it is. A bare "HTTP 301" gives the user no
-/// hint, so the typical causes are written alongside it, together with the destination
-/// (`Location`) when there is one. Knowing the destination tells on the spot whether it is "a
-/// missing trailing `/` on a collection" or "a wrong base URL / scheme (an http→https upgrade,
-/// etc.)".
+/// [`WebDavClient`]), a 3xx surfaces as a failure as it is. The hint about the typical causes is
+/// the catalog sentence `error-detail-webdav-redirected`; this token adds the context, the status
+/// and the destination (`Location`) when there is one. Knowing the destination tells on the spot
+/// whether it is "a missing trailing `/` on a collection" or "a wrong base URL / scheme (an
+/// http->https upgrade, etc.)".
 ///
 /// [`WebDavClient`]: crate::infrastructure::webdav_filesystem::client::WebDavClient
 fn redirect_message(status: StatusCode, location: Option<&str>, context: &str) -> String {
@@ -78,19 +87,14 @@ fn redirect_message(status: StatusCode, location: Option<&str>, context: &str) -
         Some(loc) => format!(" -> {loc}"),
         None => String::new(),
     };
-    format!(
-        "{context}: HTTP {status}{destination} \
-         (server redirected; check the trailing slash for collections, \
-         or the base URL/scheme of the connection)"
-    )
+    format!("{context}: HTTP {status}{destination}")
 }
 
 /// Maps a failure status to [`std::io::Error`] (for the `Read` / `Write` contract).
 ///
 /// The transfer streams implement [`std::io::Read`] / [`std::io::Write`], so they cannot return
-/// [`AppError`] as it is. The message uses the `Display` of [`AppError`] (from `thiserror`, e.g.
-/// `Authentication error: ...`), which keeps the `Debug` notation from reaching the user as it
-/// is.
+/// [`AppError`] as it is. The wording travels as a detail ([`AppError::to_io_error`]), so it is
+/// still translated at display time.
 ///
 /// The kind is also lowered to the nearest [`ErrorKind`](std::io::ErrorKind), so that even if a
 /// higher layer folds it into `AppError::Io`, at least the distinction between permission and
@@ -140,7 +144,10 @@ pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     let text = error.to_string();
     let lower = text.to_ascii_lowercase();
     if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
-        return AppError::AuthenticationError(format!("{context}: {text}").into());
+        return AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-tls-failed",
+            format!("{context}: {text}"),
+        ));
     }
     AppError::Io(std::io::Error::other(format!("{context}: {text}")))
 }
@@ -227,11 +234,58 @@ mod tests {
         ] {
             let err = map_status(status, None, "DELETE /dav/docs");
             let text = err.to_string();
-            assert!(text.contains("redirected"), "{status}: got {text}");
-            assert!(text.contains("trailing slash"), "{status}: got {text}");
-            assert!(text.contains("base URL"), "{status}: got {text}");
+            let hint = ErrorDetail::key("error-detail-webdav-redirected").to_string();
+            assert!(text.contains(&hint), "{status}: got {text}");
             assert!(text.contains("DELETE /dav/docs"), "{status}: got {text}");
         }
+    }
+
+    /// A proxy that wants authentication is not a problem of this connection's sign-in information,
+    /// so it does not tell the user to check that (#2975).
+    ///
+    /// Fails when: 407 goes back to the sentence of a rejected credential.
+    #[test]
+    fn proxy_authentication_has_its_own_sentence() {
+        let expected = ErrorDetail::with_diagnostic(
+            "error-detail-proxy-auth-required",
+            "GET /a: HTTP 407 Proxy Authentication Required",
+        );
+        let err = map_status(StatusCode::PROXY_AUTHENTICATION_REQUIRED, None, "GET /a");
+        assert!(
+            matches!(&err, AppError::AuthenticationError(detail) if *detail == expected),
+            "got {err:?}"
+        );
+    }
+
+    /// The redirect stays an `Io` of kind `Other`, and its payload is the catalog sentence with the
+    /// context and the destination as the technical token.
+    #[test]
+    fn webdav_redirect_keeps_io_and_says_what_to_check() {
+        let err = map_status(
+            StatusCode::MOVED_PERMANENTLY,
+            Some("https://nas.local/dav/docs/"),
+            "DELETE /dav/docs",
+        );
+        assert!(
+            matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::Other),
+            "got {err:?}"
+        );
+        let expected_key = ErrorDetail::key("error-detail-webdav-redirected").to_string();
+        let args = err.message_args();
+        let Some((_, ErrorDetail::Localized { key, args })) = args.first() else {
+            panic!("the payload must be a Localized detail: {args:?}");
+        };
+        assert_eq!(ErrorDetail::key(key).to_string(), expected_key);
+        let detail = args
+            .iter()
+            .find(|(name, _)| *name == "detail")
+            .map(|(_, d)| d.to_string())
+            .expect("the detail argument");
+        assert!(detail.contains("DELETE /dav/docs"), "got {detail}");
+        assert!(
+            detail.contains("https://nas.local/dav/docs/"),
+            "got {detail}"
+        );
     }
 
     #[test]
@@ -251,7 +305,8 @@ mod tests {
     fn test_not_modified_is_not_described_as_a_redirect() {
         // A 3xx, but with no destination. "Check the trailing /" would be an unrelated hint.
         let text = map_status(StatusCode::NOT_MODIFIED, None, "GET /a").to_string();
-        assert!(!text.contains("redirected"), "got {text}");
+        let hint = ErrorDetail::key("error-detail-webdav-redirected").to_string();
+        assert!(!text.contains(&hint), "got {text}");
     }
 
     #[test]
@@ -274,7 +329,8 @@ mod tests {
             "GET /dav/a.txt",
         );
         let text = err.to_string();
-        assert!(text.contains("redirected"), "got {text}");
+        let hint = ErrorDetail::key("error-detail-webdav-redirected").to_string();
+        assert!(text.contains(&hint), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
     }
 

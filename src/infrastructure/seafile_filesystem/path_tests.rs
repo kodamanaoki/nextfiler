@@ -97,11 +97,11 @@ fn test_parent_and_name() {
 
 #[test]
 fn test_reject_library_level_is_unsupported_with_reason() {
-    match reject_library_level("create_dir") {
+    let expected = ErrorDetail::key("error-detail-seafile-no-library-ops").to_string();
+    match reject_library_level() {
         AppError::Io(e) => {
             assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
-            assert!(e.to_string().contains("create_dir"));
-            assert!(e.to_string().contains("libraries"));
+            assert_eq!(e.to_string(), expected);
         }
         other => panic!("expected Io(Unsupported), got {other:?}"),
     }

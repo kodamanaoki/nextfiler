@@ -433,10 +433,10 @@ source URL, the destination gets the trailing `/` too, so a request never treats
 collection and the other as a file.
 
 A 3xx that reaches the caller (every case above that is not retried, a retry that is redirected
-again, 300 and 303) becomes `Io` with the status, the `Location` and the hint "server redirected;
-check the trailing slash for collections, or the base URL/scheme of the connection". `304` is not
-described as a redirect. It is `Io` and not a path error because the cause is often the scheme
-(plain HTTP to HTTPS) and not the path.
+again, 300 and 303) becomes `Io` with the status, the `Location` and the sentence
+`error-detail-webdav-redirected` (check the trailing slash of folders, or the base URL and
+scheme). `304` is not described as a redirect. It is `Io` and not a path error because the cause
+is often the scheme (plain HTTP to HTTPS) and not the path.
 
 ### 8.3 Errors
 

@@ -8,7 +8,7 @@
 //! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) contract.
 
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::sftp_filesystem::agent::{DynAgentClient, connect_agent};
 use crate::infrastructure::sftp_filesystem::host_key::{
     CapturedHostKey, HostKeyStatus, KnownHostsStore,
@@ -120,18 +120,20 @@ pub(crate) async fn probe_host_key(
         Ok(Ok(_handle)) => {}
         Ok(Err(e)) => return Err(map_ssh_error(e)),
         Err(_elapsed) => {
-            return Err(AppError::Io(std::io::Error::new(
-                ErrorKind::TimedOut,
-                format!("SFTP connect timed out: {host}:{port}"),
-            )));
+            return Err(AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-connect-timeout",
+                    vec![("host", format!("{host}:{port}"))],
+                )
+                .into_io(ErrorKind::TimedOut),
+            ));
         }
     }
     captured.lock().unwrap().clone().ok_or_else(|| {
-        AppError::InternalError(
-            "SFTP host key was not captured during handshake"
-                .to_string()
-                .into(),
-        )
+        AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "SFTP host key was not captured during handshake",
+        ))
     })
 }
 
@@ -194,10 +196,13 @@ pub(crate) async fn connect_handle(
         // The connection failed. If the host key was refused (unknown / mismatch), make the
         // message easy to understand.
         Ok(Err(e)) => Err(map_connect_error(e, &captured)),
-        Err(_elapsed) => Err(AppError::Io(std::io::Error::new(
-            ErrorKind::TimedOut,
-            format!("SFTP connect timed out: {host}:{port}"),
-        ))),
+        Err(_elapsed) => Err(AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-connect-timeout",
+                vec![("host", format!("{host}:{port}"))],
+            )
+            .into_io(ErrorKind::TimedOut),
+        )),
     }
 }
 
@@ -233,7 +238,10 @@ async fn authenticate(
         }) => {
             let user = resolve_user(user, username)?;
             let key = load_secret_key(key_path, passphrase.as_deref()).map_err(|e| {
-                AppError::AuthenticationError(format!("failed to load private key: {e}").into())
+                AppError::AuthenticationError(ErrorDetail::key_with(
+                    "error-detail-private-key-load-failed",
+                    vec![("message", e.to_string())],
+                ))
             })?;
             // For an RSA key, choose the best hash the server accepts (rsa-sha2-256/512). For a
             // non-RSA key it is ignored on the PrivateKeyWithHashAlg side.
@@ -263,22 +271,19 @@ async fn authenticate(
         | Some(Credential::MegaSession { .. })
         | Some(Credential::Oauth(_))
         | None => {
-            return Err(AppError::AuthenticationError(
-                "SFTP requires a password, private key, or SSH agent credential"
-                    .to_string()
-                    .into(),
-            ));
+            return Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-credentials-unusable",
+            )));
         }
     };
 
     if success {
         Ok(())
     } else {
-        Err(AppError::AuthenticationError(
-            "SFTP authentication failed (credentials rejected)"
-                .to_string()
-                .into(),
-        ))
+        Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            "SFTP",
+        )))
     }
 }
 
@@ -305,18 +310,17 @@ pub(crate) async fn authenticate_with_agent(
     let identities = match tokio::time::timeout(identity_timeout, agent.request_identities()).await
     {
         Ok(result) => result.map_err(|e| {
-            AppError::AuthenticationError(
-                format!("failed to list SSH agent identities: {e}").into(),
-            )
+            AppError::AuthenticationError(ErrorDetail::key_with(
+                "error-detail-ssh-agent-list-failed",
+                vec![("message", e.to_string())],
+            ))
         })?,
-        Err(_elapsed) => return Err(agent_timeout_error("listing identities")),
+        Err(_elapsed) => return Err(agent_timeout_error()),
     };
     if identities.is_empty() {
-        return Err(AppError::AuthenticationError(
-            "the SSH agent holds no identity (add one with `ssh-add`)"
-                .to_string()
-                .into(),
-        ));
+        return Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-ssh-agent-empty",
+        )));
     }
 
     // For an RSA key, choose the best hash the server accepts (rsa-sha2-256/512). For a non-RSA
@@ -350,33 +354,27 @@ pub(crate) async fn authenticate_with_agent(
                 );
             }
             Err(e) => {
-                return Err(AppError::AuthenticationError(
-                    format!(
-                        "SSH agent failed to sign with identity '{}': {e}",
-                        identity.comment()
-                    )
-                    .into(),
-                ));
+                return Err(AppError::AuthenticationError(ErrorDetail::key_with(
+                    "error-detail-ssh-agent-sign-failed",
+                    vec![
+                        ("name", identity.comment().to_string()),
+                        ("message", e.to_string()),
+                    ],
+                )));
             }
         }
     }
 
-    Err(AppError::AuthenticationError(
-        format!(
-            "SFTP authentication failed (the server rejected all {} SSH agent identities)",
-            identities.len()
-        )
-        .into(),
-    ))
+    Err(AppError::AuthenticationError(ErrorDetail::key_with(
+        "error-detail-ssh-agent-keys-rejected",
+        vec![("count", identities.len().to_string())],
+    )))
 }
 
 /// The error for when the agent did not respond within the deadline. It is aligned with the
 /// existing connect timeout, [`AppError::Io`] ([`ErrorKind::TimedOut`]).
-fn agent_timeout_error(what: &str) -> AppError {
-    AppError::Io(std::io::Error::new(
-        ErrorKind::TimedOut,
-        format!("SSH agent did not respond while {what}"),
-    ))
+fn agent_timeout_error() -> AppError {
+    AppError::Io(ErrorDetail::key("error-detail-ssh-agent-timeout").into_io(ErrorKind::TimedOut))
 }
 
 /// Decides the user name to connect with. The user of the profile (URL) takes priority, and if it
@@ -388,9 +386,9 @@ fn resolve_user<'a>(profile_user: &'a str, credential_user: &'a str) -> Result<&
         credential_user
     };
     if user.is_empty() {
-        Err(AppError::AuthenticationError(
-            "SFTP username is required".to_string().into(),
-        ))
+        Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-username-required",
+        )))
     } else {
         Ok(user)
     }
@@ -408,19 +406,19 @@ fn map_connect_error(
     if let Some(captured) = captured.lock().unwrap().clone() {
         match captured.status {
             HostKeyStatus::New => {
-                return AppError::AuthenticationError(
-                    format!(
-                        "unknown host key (not yet trusted): {}",
-                        captured.fingerprint
-                    )
-                    .into(),
-                );
+                return AppError::AuthenticationError(ErrorDetail::key_with(
+                    "error-detail-host-key-unknown",
+                    vec![("fingerprint", captured.fingerprint.to_string())],
+                ));
             }
             HostKeyStatus::Mismatch { stored } => {
-                return AppError::AuthenticationError(format!(
-                    "host key mismatch! stored={stored} presented={} — possible man-in-the-middle",
-                    captured.fingerprint
-                ).into());
+                return AppError::AuthenticationError(ErrorDetail::key_with(
+                    "error-detail-host-key-mismatch",
+                    vec![
+                        ("stored", stored.to_string()),
+                        ("presented", captured.fingerprint.to_string()),
+                    ],
+                ));
             }
             HostKeyStatus::Match => {}
         }
@@ -456,7 +454,10 @@ pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
         | russh::Error::PacketAuth
         | russh::Error::WrongServerSig
         | russh::Error::Keys(_) => AppError::AuthenticationError(error.to_string().into()),
-        other => AppError::InternalError(format!("SSH error: {other}").into()),
+        other => AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-connection-failed",
+            format!("SSH: {other}"),
+        )),
     }
 }
 
@@ -469,19 +470,28 @@ pub(crate) fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppErro
         SftpError::Status(status) => match status.status_code {
             StatusCode::NoSuchFile => AppError::PathNotFound(status.error_message),
             StatusCode::PermissionDenied => AppError::PermissionDenied(status.error_message),
-            _ => AppError::Io(std::io::Error::other(format!(
-                "SFTP error ({:?}): {}",
-                status.status_code, status.error_message
-            ))),
+            _ => AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    format!("SFTP {:?}: {}", status.status_code, status.error_message),
+                )
+                .into_io(ErrorKind::Other),
+            ),
         },
         // A channel / socket drop is treated as a disconnect kind, so that the pool's reconnection
         // takes effect.
         SftpError::IO(msg) | SftpError::UnexpectedBehavior(msg) => {
             AppError::Io(std::io::Error::new(ErrorKind::ConnectionReset, msg))
         }
-        SftpError::Timeout => {
-            AppError::Io(std::io::Error::new(ErrorKind::TimedOut, "SFTP timeout"))
-        }
-        other => AppError::Io(std::io::Error::other(format!("SFTP error: {other}"))),
+        SftpError::Timeout => AppError::Io(
+            ErrorDetail::key("error-detail-server-timeout").into_io(ErrorKind::TimedOut),
+        ),
+        other => AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("SFTP: {other}"),
+            )
+            .into_io(ErrorKind::Other),
+        ),
     }
 }

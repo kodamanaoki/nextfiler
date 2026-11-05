@@ -5,7 +5,7 @@
 //! rather than by name because libraries with the same name can be listed side by side
 //! (measurement). A path inside a library is in the absolute form `/a/b` (the root is `/`).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use std::path::Path;
 
@@ -103,14 +103,11 @@ pub fn parent_and_name(inner: &str) -> (String, String) {
 /// Creating, deleting, renaming or transferring directly under the root would become an operation
 /// on the **library itself** (outside the scope of this Issue), so they are stopped up front with
 /// an error whose reason is clear rather than with a raw API error.
-pub fn reject_library_level(operation: &str) -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!(
-            "{operation}: creating, deleting, renaming or transferring libraries is not \
-             supported; manage libraries in the Seafile web interface"
-        ),
-    ))
+pub fn reject_library_level() -> AppError {
+    AppError::Io(
+        ErrorDetail::key("error-detail-seafile-no-library-ops")
+            .into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 #[cfg(test)]

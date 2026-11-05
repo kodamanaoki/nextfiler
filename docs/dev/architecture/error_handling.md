@@ -35,6 +35,7 @@ The main ones are listed (the definition of `AppError` is authoritative for the 
 | `PermissionDenied(String)` | Path information | No read / write permission |
 | `PathNotFound(String)` | Path information | The file or directory does not exist |
 | `AlreadyExists(String)` | Path information | A file or directory with the same name exists |
+| `ServerRenamed { requested, actual }` | The two names | The name was taken concurrently and the server gave the item another name, under which it remains (#2975) |
 | `AuthenticationError(ErrorDetail)` | Detail text (key or raw string) | OAuth flow failure, token acquisition failure |
 | `AuthenticationCancelled` | — | The user denied or canceled on the OAuth consent screen (`error=access_denied` in the callback). The only place that creates it is `oauth_token_provider::outcome_into_result`. It is separate from `AuthenticationError` because the surface differs—this one is a `Notice` (an informational toast), so that no modal is shown for a "deny" the user pressed themselves (#1659) |
 | `CredentialsNotConfigured(String)` | Service name | The client_id / client_secret etc. of a cloud service (OAuth) are not registered. For connection file systems, see `ConnectionNotRegistered` below |

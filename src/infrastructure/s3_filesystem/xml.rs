@@ -17,7 +17,7 @@
 //! different meanings: directly under `ListBucketResult` it is the bucket name, and inside
 //! `<Bucket>` it is one entry of the bucket list).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,7 +134,13 @@ where
     let mut buf = Vec::new();
 
     let invalid = |e: &dyn std::fmt::Display| {
-        AppError::Io(std::io::Error::other(format!("invalid {what} XML: {e}")))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("{what} XML: {e}"),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     };
 
     loop {
@@ -342,9 +348,13 @@ pub fn parse_upload_id(xml: &str) -> Result<String, AppError> {
         }
     })?;
     upload_id.ok_or_else(|| {
-        AppError::Io(std::io::Error::other(
-            "S3 multipart upload response did not contain an UploadId",
-        ))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                "S3 multipart upload response did not contain an UploadId",
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     })
 }
 

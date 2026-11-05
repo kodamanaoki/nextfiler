@@ -37,7 +37,7 @@
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
 use crate::domain::connection_provider::SessionLease;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -329,10 +329,11 @@ impl<S: UploadDevice> WpdWriter<S> {
             Body::Direct { upload, remaining } => {
                 if remaining != 0 {
                     upload.cancel();
-                    return Err(io::Error::new(
-                        ErrorKind::UnexpectedEof,
+                    return Err(ErrorDetail::with_diagnostic(
+                        "error-detail-device-failed",
                         format!("WPD upload ended {remaining} bytes short of the declared size"),
-                    ));
+                    )
+                    .into_io(ErrorKind::UnexpectedEof));
                 }
                 upload
             }
@@ -357,7 +358,9 @@ impl<S: UploadDevice> WpdWriter<S> {
         loop {
             if self.is_cancelled() {
                 upload.cancel();
-                return Err(io::Error::other("WPD upload cancelled"));
+                return Err(
+                    ErrorDetail::key("error-detail-upload-cancelled").into_io(ErrorKind::Other)
+                );
             }
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -384,17 +387,22 @@ impl<S: UploadDevice> Write for WpdWriter<S> {
         if self.is_cancelled() {
             self.abort();
             // `Interrupted` is not used, because `write_all` would retry and loop forever.
-            return Err(io::Error::other("WPD upload cancelled"));
+            return Err(ErrorDetail::key("error-detail-upload-cancelled").into_io(ErrorKind::Other));
         }
         let result = match &mut self.body {
-            Body::Done => Err(io::Error::other("WPD upload already finished")),
+            Body::Done => Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "WPD upload already finished",
+            )
+            .into_io(ErrorKind::Other)),
             Body::Spool(file) => file.write_all(buf),
             Body::Direct { upload, remaining } => {
                 if buf.len() as u64 > *remaining {
-                    Err(io::Error::new(
-                        ErrorKind::InvalidInput,
+                    Err(ErrorDetail::with_diagnostic(
+                        "error-detail-device-failed",
                         "WPD upload exceeds the declared size",
-                    ))
+                    )
+                    .into_io(ErrorKind::InvalidInput))
                 } else {
                     upload
                         .write_all(buf)

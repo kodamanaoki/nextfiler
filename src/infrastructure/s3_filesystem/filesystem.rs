@@ -30,7 +30,7 @@
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
 use crate::application::unique_name::resolve_duplicate_name;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
     NativeCopyOutcome, ProgressInfo, TimestampSupport, TransferDest, TrashedItem,
@@ -216,15 +216,13 @@ impl S3FileSystem {
                 to_fs_path(bucket, key)
             ))),
             // **Both exist.** It cannot decide which one to operate on, so it stops up front.
-            (Some(_), false) => Err(AppError::InvalidPath(
-                format!(
-                    "{}{} is both an object and a folder prefix in S3; \
-                 rename one of them before copying, moving or deleting it",
-                    self.endpoint_label,
-                    to_fs_path(bucket, key)
-                )
-                .into(),
-            )),
+            (Some(_), false) => Err(AppError::InvalidPath(ErrorDetail::key_with(
+                "error-detail-s3-object-and-prefix",
+                vec![(
+                    "path",
+                    format!("{}{}", self.endpoint_label, to_fs_path(bucket, key)),
+                )],
+            ))),
         }
     }
 
@@ -296,22 +294,16 @@ impl S3FileSystem {
         // item is stopped in the FS as well.
         if src_bucket == dest_bucket {
             if join_key(dest_parent_key, name) == src_key {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} onto itself",
-                        to_fs_path(src_bucket, src_key)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-onto-itself",
+                    vec![("path", to_fs_path(src_bucket, src_key))],
+                )));
             }
             if is_dir && (dest_parent_key == src_key || dest_parent_key.starts_with(&src_prefix)) {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} into itself",
-                        to_fs_path(src_bucket, src_key)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", to_fs_path(src_bucket, src_key))],
+                )));
             }
         }
 
@@ -412,7 +404,7 @@ impl S3FileSystem {
         let dest_location = parse_location(dest);
         let Some(dest_bucket) = dest_location.bucket() else {
             // It cannot be placed at the root (the bucket list), as that would be creating a bucket.
-            return Err(reject_bucket_level("copy or move into the bucket list"));
+            return Err(reject_bucket_level());
         };
         let dest_parent_key = dest_location.key().trim_end_matches('/').to_string();
 
@@ -423,12 +415,12 @@ impl S3FileSystem {
             }
             let src_location = parse_location(src);
             let (Some(src_bucket), src_key) = (src_location.bucket(), src_location.key()) else {
-                return Err(reject_bucket_level("copy or move the bucket list"));
+                return Err(reject_bucket_level());
             };
             if src_key.is_empty() {
                 // Transferring a whole bucket needs a bucket to be created at the destination (out
                 // of scope).
-                return Err(reject_bucket_level("copy or move a whole bucket"));
+                return Err(reject_bucket_level());
             }
             // The name to be used at the destination (#1479). [`Self::transfer_one`] uses `name` as
             // **the name on the destination side** — the conflict detection key, the alias for
@@ -629,14 +621,14 @@ impl FileSystem for S3FileSystem {
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let location = parse_location(path);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
-            return Err(AppError::InvalidPath(
-                "cannot read the bucket list as a file".to_string().into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-not-a-file",
+            )));
         };
         if key.is_empty() {
-            return Err(AppError::InvalidPath(
-                format!("cannot read the bucket {bucket} as a file").into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-not-a-file",
+            )));
         }
         let request = self.client.get_object_request(bucket, key)?;
         open_read(request, format!("GET /{bucket}/{key}"))
@@ -689,7 +681,7 @@ impl WritableFileSystem for S3FileSystem {
         let location = parse_location(parent_path);
         let Some(bucket) = location.bucket() else {
             // Directly under the root = creating a bucket.
-            return Err(reject_bucket_level("create a folder here"));
+            return Err(reject_bucket_level());
         };
         let key = join_key(location.key(), name);
         let marker = format!("{}/", key.trim_end_matches('/'));
@@ -716,7 +708,7 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<PathBuf, AppError> {
         let location = parse_location(parent_path);
         let Some(bucket) = location.bucket() else {
-            return Err(reject_bucket_level("create a file here"));
+            return Err(reject_bucket_level());
         };
         let key = join_key(location.key(), base_name);
         block_on_async(self.client.put_object_if_absent(bucket, &key))??;
@@ -728,10 +720,10 @@ impl WritableFileSystem for S3FileSystem {
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let location = parse_location(target);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
-            return Err(reject_bucket_level("rename"));
+            return Err(reject_bucket_level());
         };
         if key.is_empty() {
-            return Err(reject_bucket_level("rename a bucket"));
+            return Err(reject_bucket_level());
         }
         let parent_key = match key.rfind('/') {
             Some(pos) => key[..pos].to_string(),
@@ -824,10 +816,10 @@ impl WritableFileSystem for S3FileSystem {
                 }
                 let location = parse_location(path);
                 let (Some(bucket), key) = (location.bucket(), location.key()) else {
-                    return Err(reject_bucket_level("delete the bucket list"));
+                    return Err(reject_bucket_level());
                 };
                 if key.is_empty() {
-                    return Err(reject_bucket_level("delete a bucket"));
+                    return Err(reject_bucket_level());
                 }
 
                 // For a folder, all the keys below it (marker included); for a file, that one key.
@@ -888,16 +880,19 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
         let location = parse_location(path);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
-            return Err(reject_bucket_level("remove the bucket list"));
+            return Err(reject_bucket_level());
         };
         if key.is_empty() {
-            return Err(reject_bucket_level("remove a bucket"));
+            return Err(reject_bucket_level());
         }
         let prefix = format!("{}/", key.trim_end_matches('/'));
         let page = block_on_async(self.client.list_objects_v2(bucket, &prefix, None, None))??;
         let has_other_children = page.objects.iter().any(|o| o.key != prefix);
         if has_other_children || page.next_continuation_token.is_some() {
-            return Err(AppError::InvalidPath(format!("not empty: {prefix}").into()));
+            return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                "error-detail-folder-not-empty",
+                vec![("path", prefix.to_string())],
+            )));
         }
         block_on_async(self.client.delete_object(bucket, &prefix))??;
         Ok(crate::domain::file_system::EmptyDirRemoval::Removed)
@@ -994,16 +989,13 @@ impl WritableFileSystem for S3FileSystem {
         let src_location = parse_location(src);
         let dest_location = parse_location(dest_dir);
         let (Some(src_bucket), src_key) = (src_location.bucket(), src_location.key()) else {
-            return (None, Err(reject_bucket_level("duplicate")));
+            return (None, Err(reject_bucket_level()));
         };
         let Some(dest_bucket) = dest_location.bucket() else {
-            return (
-                None,
-                Err(reject_bucket_level("duplicate into the bucket list")),
-            );
+            return (None, Err(reject_bucket_level()));
         };
         if src_key.is_empty() {
-            return (None, Err(reject_bucket_level("duplicate a bucket")));
+            return (None, Err(reject_bucket_level()));
         }
         let dest_key = join_key(dest_location.key(), new_name);
         match self.dest_exists(dest_bucket, &dest_key) {
@@ -1075,10 +1067,10 @@ impl WritableFileSystem for S3FileSystem {
         _accessed: Option<SystemTime>,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "S3 does not allow the modification time of an object to be set",
-        )))
+        Err(AppError::Io(
+            ErrorDetail::key("error-detail-fs-no-set-time")
+                .into_io(std::io::ErrorKind::Unsupported),
+        ))
     }
 
     fn supports_attribute_change(&self) -> bool {
@@ -1099,10 +1091,10 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let location = parse_location(path);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
-            return Err(reject_bucket_level("write here"));
+            return Err(reject_bucket_level());
         };
         if key.is_empty() {
-            return Err(reject_bucket_level("write to a bucket itself"));
+            return Err(reject_bucket_level());
         }
         Ok(Box::new(S3Writer::start(
             self.client.clone(),

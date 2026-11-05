@@ -164,8 +164,8 @@ restart.
 - After login the session switches to binary mode (`TYPE I`) once; files are never converted as
   text.
 
-A rejected login (`530`) becomes `AuthenticationError` with the server's reply text
-([§8.3](#83-errors-and-reconnection)).
+A rejected login (`530`) becomes `AuthenticationError` with `error-detail-credentials-rejected` and
+the server's reply text ([§8.3](#83-errors-and-reconnection)).
 
 ---
 
@@ -300,7 +300,7 @@ session that the server closed while idle fails on its next use and is reconnect
 | socket error, including a timeout | `AppError::Io` with the original `ErrorKind` |
 | certificate rejected by the verifier during the handshake | `Io(InvalidData)` with the verifier's message ([§5](#5-ftps-and-certificate-verification-tofu)) |
 | other TLS setup error reported by `suppaftp` (`SecureError`) | `AuthenticationError("FTPS TLS error: …")` |
-| `530` (not logged in) | `AuthenticationError` with the reply text |
+| `530` (not logged in) | `AuthenticationError` with `error-detail-credentials-rejected` and the reply text |
 | `550` | by the reply text (below) |
 | any other unexpected reply | `Io(Other)` with the status and the reply text |
 | a reply that cannot be parsed | `Io(InvalidData)` |
@@ -394,7 +394,7 @@ POSIX `ls -l` form first, then the DOS / IIS form (`parse_list_line`).
 - **The listing skips** lines that neither parser accepts.
 - **The lookup counts them** (`stat_from_listing`, #2162). If the name is found, it is returned.
   If not, the result is `PathNotFound` only when every line was parsed; one unparsable line makes
-  it `Io(InvalidData)` ("cannot confirm … is absent") and logs the raw line. The reason is the same
+  it `Io(InvalidData)` (`error-detail-existence-unconfirmed`) and logs the raw line. The reason is the same
   as for `550` in [§8.3](#83-errors-and-reconnection): a server whose format NextFiler cannot read
   must not make an existing item count as gone.
 - Blank lines are ignored. The `total N` summary that `ls`-based servers (busybox ftpd and others)

@@ -4,6 +4,7 @@
 //! detail**". Even among 400s, only `name invalid.` is distinguished as an invalid name.
 
 use super::*;
+use crate::domain::error::IoDetail;
 
 #[test]
 fn test_extract_message_from_each_body_shape() {
@@ -95,6 +96,36 @@ fn test_443_mentions_quota() {
         AppError::Io(e) => assert!(e.to_string().contains("quota"), "{e}"),
         other => panic!("expected Io, got {other:?}"),
     }
+}
+
+#[test]
+fn seafile_quota_and_rejected_credentials_use_catalog_sentences() {
+    let quota = map_error_response(StatusCode::from_u16(443).unwrap(), "", "POST upload");
+    let AppError::Io(e) = quota else {
+        panic!("expected Io");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::Other);
+    let inner = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<IoDetail>())
+        .expect("the quota error carries an IoDetail");
+    let ErrorDetail::Localized { key, args } = &inner.0 else {
+        panic!("expected a localized detail");
+    };
+    let expected_key = ErrorDetail::key("error-detail-seafile-quota").to_string();
+    assert_eq!(*key, expected_key);
+    assert!(
+        args.iter()
+            .any(|(name, value)| *name == "detail" && value.to_string().contains("POST upload")),
+        "{args:?}"
+    );
+
+    let rejected = map_error_response(StatusCode::UNAUTHORIZED, "", "GET /x");
+    let AppError::AuthenticationError(ErrorDetail::Localized { key, .. }) = rejected else {
+        panic!("expected AuthenticationError(Localized)");
+    };
+    let expected_key = ErrorDetail::key("error-detail-credentials-rejected").to_string();
+    assert_eq!(key, expected_key);
 }
 
 #[test]

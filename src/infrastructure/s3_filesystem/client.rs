@@ -23,7 +23,7 @@
 //! part by part before it is sent). [`UNSIGNED_PAYLOAD`](super::sigv4::UNSIGNED_PAYLOAD) is not
 //! used.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::http_client;
 use crate::infrastructure::s3_filesystem::error::{map_error_response, map_reqwest_error};
 use crate::infrastructure::s3_filesystem::sigv4::{
@@ -283,9 +283,13 @@ impl S3Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
-                AppError::Io(std::io::Error::other(format!(
-                    "failed to build the S3 HTTP client: {e}"
-                )))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("S3 HTTP client: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )
             })?;
         Ok(Self {
             http,
@@ -734,9 +738,13 @@ impl S3Client {
             return Err(map_error_response(status, &text, &context));
         }
         etag_header(&response).ok_or_else(|| {
-            AppError::Io(std::io::Error::other(format!(
-                "{context}: the server did not return an ETag for the uploaded part"
-            )))
+            AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    format!("{context}: the server did not return an ETag for the uploaded part"),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })
     }
 

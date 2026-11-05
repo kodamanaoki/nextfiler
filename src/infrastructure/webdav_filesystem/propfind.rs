@@ -10,7 +10,7 @@
 //! This module depends on neither HTTP nor reqwest and performs only a pure conversion from a
 //! string to [`DavEntry`] (it can be unit-tested without a network).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -139,7 +139,13 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
 
     loop {
         let event = reader.read_event_into(&mut buf).map_err(|e| {
-            AppError::Io(std::io::Error::other(format!("invalid PROPFIND XML: {e}")))
+            AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    format!("PROPFIND XML: {e}"),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            )
         })?;
         match event {
             Event::Eof => {
@@ -147,9 +153,13 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                 // partway. Silently returning a partial listing would look like "a directory
                 // with few items", so it is made an error and conveyed to the caller.
                 if entry.is_some() {
-                    return Err(AppError::Io(std::io::Error::other(
-                        "truncated PROPFIND XML: unterminated <response>",
-                    )));
+                    return Err(AppError::Io(
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-server-response-invalid",
+                            "truncated PROPFIND XML: unterminated <response>",
+                        )
+                        .into_io(std::io::ErrorKind::Other),
+                    ));
                 }
                 break;
             }

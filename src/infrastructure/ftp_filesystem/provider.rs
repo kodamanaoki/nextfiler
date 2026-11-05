@@ -19,7 +19,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType, TimestampSupport};
 use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -196,13 +196,14 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
         unparsable += 1;
     }
     if unparsable > 0 {
-        return Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "FTP LIST of {parent} has {unparsable} unparsable line(s); \
-                 cannot confirm {remote} is absent"
-            ),
-        )));
+        log::info!("FTP LIST of {parent} has {unparsable} unparsable line(s)");
+        return Err(AppError::Io(
+            ErrorDetail::key_with(
+                "error-detail-existence-unconfirmed",
+                vec![("path", remote.to_string()), ("parent", parent.to_string())],
+            )
+            .into_io(std::io::ErrorKind::InvalidData),
+        ));
     }
     Err(AppError::PathNotFound(remote.to_string()))
 }
@@ -525,10 +526,10 @@ fn to_mfmt_timestamp(mtime: std::time::SystemTime) -> Result<String, AppError> {
     let stamp = secs
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .ok_or_else(|| {
-            AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "timestamp is out of range for FTP MFMT",
-            ))
+            AppError::Io(
+                ErrorDetail::key("error-detail-timestamp-out-of-range")
+                    .into_io(std::io::ErrorKind::InvalidInput),
+            )
         })?;
     Ok(stamp.format("%Y%m%d%H%M%S").to_string())
 }
@@ -808,10 +809,16 @@ mod tests {
         match &err {
             AppError::Io(e) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
-                let msg = e.to_string();
-                assert!(
-                    msg.contains("/pub") && msg.contains("1 unparsable"),
-                    "{msg}"
+                assert_eq!(
+                    e.to_string(),
+                    ErrorDetail::key_with(
+                        "error-detail-existence-unconfirmed",
+                        vec![
+                            ("path", "/pub/missing.txt".to_string()),
+                            ("parent", "/pub".to_string()),
+                        ],
+                    )
+                    .to_string()
                 );
             }
             other => panic!("expected Io, got {other:?}"),

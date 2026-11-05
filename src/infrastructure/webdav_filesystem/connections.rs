@@ -16,7 +16,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cert_tofu::{
@@ -84,11 +84,9 @@ fn user_password(credential: Option<&Credential>) -> Result<(String, Option<Stri
         | Some(Credential::AccessKey { .. })
         | Some(Credential::ApiToken { .. })
         | Some(Credential::MegaSession { .. })
-        | Some(Credential::Oauth(_)) => Err(AppError::AuthenticationError(
-            "WebDAV requires a username/password or anonymous access"
-                .to_string()
-                .into(),
-        )),
+        | Some(Credential::Oauth(_)) => Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-credentials-unusable",
+        ))),
     }
 }
 
@@ -191,9 +189,10 @@ impl WebDavConnections {
         let client = self.build_client(host, port, true, None, CertMode::CaptureOnly)?;
         block_on_async(client.probe_handshake())??;
         client.captured_cert().ok_or_else(|| {
-            AppError::InternalError(
-                "WebDAV server certificate was not captured during handshake".into(),
-            )
+            AppError::InternalError(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "WebDAV server certificate was not captured during handshake",
+            ))
         })
     }
 

@@ -345,23 +345,17 @@ impl SeafileFileSystem {
         // sync-batch-move and 520 with fileops (measurement). The same decision as S3.
         if source.repo_id == dst_repo {
             if target_inner == source.inner {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} onto itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-onto-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
             let own_prefix = format!("{}/", source.inner.trim_end_matches('/'));
             if source.is_dir() && (dst_dir == source.inner || dst_dir.starts_with(&own_prefix)) {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} into itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
         }
 
@@ -416,13 +410,11 @@ impl SeafileFileSystem {
             }
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
                 .and_then(|r| r)
-                .map_err(|e| {
-                    landed_remains(&actual, "deleting the existing file to overwrite it", &e)
-                })?;
+                .map_err(|e| landed_remains(&actual, LandedStep::DeleteExisting, &e))?;
             let landed_inner = join_inner(dst_dir, &actual);
             let renamed = self
                 .rename_kind(dst_repo, &landed_inner, source.kind(), &target)
-                .map_err(|e| landed_remains(&actual, "renaming it to the target name", &e))?;
+                .map_err(|e| landed_remains(&actual, LandedStep::Rename, &e))?;
             if renamed != target {
                 return Err(server_renamed_error(&target, &renamed));
             }
@@ -443,20 +435,14 @@ impl SeafileFileSystem {
             // Only **now**, when the landed item is safely there, delete the old destination.
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
                 .and_then(|r| r)
-                .map_err(|e| {
-                    landed_remains(
-                        &landed_name,
-                        "deleting the existing file to overwrite it",
-                        &e,
-                    )
-                })?;
+                .map_err(|e| landed_remains(&landed_name, LandedStep::DeleteExisting, &e))?;
         }
 
         if landed_name != target {
             let landed_inner = join_inner(dst_dir, &landed_name);
             let actual = self
                 .rename_kind(dst_repo, &landed_inner, source.kind(), &target)
-                .map_err(|e| landed_remains(&landed_name, "renaming it to the target name", &e))?;
+                .map_err(|e| landed_remains(&landed_name, LandedStep::Rename, &e))?;
             if actual != target {
                 return Err(server_renamed_error(&target, &actual));
             }
@@ -481,7 +467,7 @@ impl SeafileFileSystem {
         (|| -> Result<(), AppError> {
             let (dst_repo, dst_dir) = match parse_location(dest) {
                 SeafileLocation::Root => {
-                    return Err(reject_library_level("copy or move into the library list"));
+                    return Err(reject_library_level());
                 }
                 SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
                 SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -494,7 +480,7 @@ impl SeafileFileSystem {
                     return Err(AppError::OperationCancelled);
                 }
                 let SeafileLocation::Item { repo_id, path } = parse_location(src) else {
-                    return Err(reject_library_level("copy or move a library"));
+                    return Err(reject_library_level());
                 };
                 self.ensure_open(&repo_id)?;
                 let source = self.source_of(&repo_id, &path)?;
@@ -524,7 +510,7 @@ impl SeafileFileSystem {
     /// Deletes one item (the file / dir endpoint according to the kind).
     fn delete_one(&self, path: &Path) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(reject_library_level("delete"));
+            return Err(reject_library_level());
         };
         // Measurement: the file endpoint returns 200 even for something that does not exist. The
         // existence is checked, which doubles as the decision of the kind.
@@ -557,18 +543,37 @@ fn encrypted_error(library_name: &str) -> AppError {
 /// The report that, through a race, the server gave a name different from the request. **The
 /// automatically renamed item remains on the server.**
 fn server_renamed_error(requested: &str, actual: &str) -> AppError {
-    AppError::AlreadyExists(format!(
-        "{requested}: the name was taken concurrently, so the server named it '{actual}' \
-         instead; the item remains on the server as '{actual}'"
-    ))
+    AppError::ServerRenamed {
+        requested: requested.to_string(),
+        actual: actual.to_string(),
+    }
+}
+
+/// The stage after the landing that failed, for [`landed_remains`].
+#[derive(Clone, Copy)]
+enum LandedStep {
+    DeleteExisting,
+    Rename,
 }
 
 /// The report for when a stage after the landing (deleting the old destination, renaming) fails.
-/// It keeps the actual name of the landed item.
-fn landed_remains(landed_name: &str, step: &str, cause: &AppError) -> AppError {
-    AppError::Io(std::io::Error::other(format!(
-        "{step} failed: {cause}; the transferred item remains on the server as '{landed_name}'"
-    )))
+/// It keeps the actual name of the landed item, and carries the cause as a detail so that it is
+/// still translated at display time.
+fn landed_remains(landed_name: &str, step: LandedStep, cause: &AppError) -> AppError {
+    let key = match step {
+        LandedStep::DeleteExisting => "error-detail-landed-remains-delete",
+        LandedStep::Rename => "error-detail-landed-remains-rename",
+    };
+    AppError::Io(
+        ErrorDetail::Localized {
+            key,
+            args: vec![
+                ("name", ErrorDetail::Raw(landed_name.to_string())),
+                ("cause", cause.as_detail()),
+            ],
+        }
+        .into_io(std::io::ErrorKind::Other),
+    )
 }
 
 fn attributes_of(encrypted: bool, readonly: bool) -> u32 {
@@ -723,11 +728,9 @@ impl FileSystem for SeafileFileSystem {
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(AppError::InvalidPath(
-                "cannot read a library or the library list as a file"
-                    .to_string()
-                    .into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-not-a-file",
+            )));
         };
         self.ensure_open(&repo_id)?;
         open_reader(&self.client, &repo_id, &path)
@@ -815,7 +818,7 @@ impl WritableFileSystem for SeafileFileSystem {
     ) -> Result<PathBuf, AppError> {
         let (repo_id, parent_inner) = match parse_location(parent_path) {
             SeafileLocation::Root => {
-                return Err(reject_library_level("create a folder here"));
+                return Err(reject_library_level());
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -851,7 +854,7 @@ impl WritableFileSystem for SeafileFileSystem {
     ) -> Result<PathBuf, AppError> {
         let (repo_id, parent_inner) = match parse_location(parent_path) {
             SeafileLocation::Root => {
-                return Err(reject_library_level("create a file here"));
+                return Err(reject_library_level());
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -884,7 +887,7 @@ impl WritableFileSystem for SeafileFileSystem {
     /// (sending it would trigger an automatic rename).
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(target) else {
-            return Err(reject_library_level("rename"));
+            return Err(reject_library_level());
         };
         let source = self.source_of(&repo_id, &path)?;
         if source.name == new_name {
@@ -1089,14 +1092,11 @@ impl WritableFileSystem for SeafileFileSystem {
         cancellation_token: Option<&AtomicBool>,
     ) -> (Option<PathBuf>, Result<(), AppError>) {
         let SeafileLocation::Item { repo_id, path } = parse_location(src) else {
-            return (None, Err(reject_library_level("duplicate")));
+            return (None, Err(reject_library_level()));
         };
         let (dst_repo, dst_dir) = match parse_location(dest_dir) {
             SeafileLocation::Root => {
-                return (
-                    None,
-                    Err(reject_library_level("duplicate into the library list")),
-                );
+                return (None, Err(reject_library_level()));
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -1110,13 +1110,10 @@ impl WritableFileSystem for SeafileFileSystem {
                 && repo_id == dst_repo
                 && (dst_dir == source.inner || dst_dir.starts_with(&own_prefix))
             {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot duplicate {} into itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
             self.ensure_free(&dst_repo, &join_inner(&dst_dir, new_name))?;
             Ok(source)
@@ -1145,11 +1142,7 @@ impl WritableFileSystem for SeafileFileSystem {
             ),
             Err(e) => (
                 Some(at(&landed_name)),
-                Err(landed_remains(
-                    &landed_name,
-                    "renaming it to the requested name",
-                    &e,
-                )),
+                Err(landed_remains(&landed_name, LandedStep::Rename, &e)),
             ),
         }
     }
@@ -1181,7 +1174,7 @@ impl WritableFileSystem for SeafileFileSystem {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(reject_library_level("write here"));
+            return Err(reject_library_level());
         };
         self.ensure_open(&repo_id)?;
         let (parent, name) = parent_and_name(&path);

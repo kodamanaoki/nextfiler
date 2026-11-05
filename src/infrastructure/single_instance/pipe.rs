@@ -17,7 +17,7 @@
 //! the use is low-frequency, it does not create multiple instances; one pipe is enough.
 
 use super::protocol::IpcCommand;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::io::Write;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
@@ -224,9 +224,12 @@ fn read_command(handle: HANDLE) -> Option<IpcCommand> {
 /// To absorb the brief not-yet-created / busy window right after the server starts, it retries a
 /// few times at a short interval.
 pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
-    let json = cmd
-        .serialize()
-        .map_err(|e| AppError::Unknown(format!("failed to serialize IPC command: {e}").into()))?;
+    let json = cmd.serialize().map_err(|e| {
+        AppError::Unknown(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            format!("IPC command: {e}"),
+        ))
+    })?;
 
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..CLIENT_RETRIES {
@@ -251,7 +254,8 @@ pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
         }
     }
     Err(AppError::Io(last_err.unwrap_or_else(|| {
-        std::io::Error::other("failed to connect to existing instance pipe")
+        ErrorDetail::key("error-detail-running-instance-unreachable")
+            .into_io(std::io::ErrorKind::Other)
     })))
 }
 

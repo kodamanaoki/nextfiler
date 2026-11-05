@@ -11,7 +11,7 @@
 //! only exception is the 400 `name invalid.` (for example the name contains `/`), where the body is
 //! the only thing that can say "the name is bad" within the same 400.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use reqwest::StatusCode;
 
 /// The status Seafile uses for exceeding the quota (not a standard HTTP status).
@@ -50,7 +50,14 @@ pub fn map_error_response(status: StatusCode, body: &str, context: &str) -> AppE
         None => format!("{context}: HTTP {status}"),
     };
     match status.as_u16() {
-        401 | 407 => AppError::AuthenticationError(message.into()),
+        401 => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            message,
+        )),
+        407 => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-proxy-auth-required",
+            message,
+        )),
         403 => AppError::PermissionDenied(message),
         404 | 410 => AppError::PathNotFound(message),
         400 if detail
@@ -59,9 +66,10 @@ pub fn map_error_response(status: StatusCode, body: &str, context: &str) -> AppE
         {
             AppError::InvalidFileName(message.into())
         }
-        STATUS_STORAGE_QUOTA_EXCEEDED => AppError::Io(std::io::Error::other(format!(
-            "{message} — the Seafile storage quota is exceeded"
-        ))),
+        STATUS_STORAGE_QUOTA_EXCEEDED => AppError::Io(
+            ErrorDetail::with_diagnostic("error-detail-seafile-quota", message)
+                .into_io(std::io::ErrorKind::Other),
+        ),
         _ => AppError::Io(std::io::Error::other(message)),
     }
 }

@@ -16,6 +16,7 @@
 //! check costs one `Handle::try_current()` and does not affect streaming on the job thread.
 
 use crate::domain::connection_provider::SessionLease;
+use crate::domain::error::ErrorDetail;
 use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::session::SftpSession;
@@ -133,7 +134,9 @@ impl Write for SftpWriter {
             // returned with a kind that is not retried (`Other`). Disconnect kinds
             // (ConnectionReset and the like) are avoided too, so as not to trigger the pool's
             // automatic reconnection by mistake.
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         match blocking::block_on(&self.runtime, self.file.write(buf)) {
             Ok(n) => {

@@ -1692,6 +1692,44 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
     );
 }
 
+/// A wrong password is reported with the catalog sentence, not an English literal (#2975). The
+/// `AuthenticationError` carries the key, so the dialog shows the sentence of the UI language.
+#[test]
+fn sftp_wrong_password_uses_the_catalog_sentence() {
+    use crate::domain::error::{AppError, ErrorDetail};
+
+    let (port, _server_rt) = start_server(writable_tree());
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .unwrap();
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+
+    let wrong = Credential::UsernamePassword {
+        username: "alice".to_string(),
+        domain: None,
+        password: "wrong-password".to_string(),
+    };
+    let err = provider
+        .validate_connection(&profile(port), &wrong, Duration::from_secs(10))
+        .expect_err("wrong credential must be rejected");
+    match err {
+        AppError::AuthenticationError(detail @ ErrorDetail::Localized { .. }) => {
+            let expected =
+                ErrorDetail::with_diagnostic("error-detail-credentials-rejected", "SFTP");
+            assert_eq!(detail.to_string(), expected.to_string());
+        }
+        other => panic!("expected a catalog AuthenticationError, got {other:?}"),
+    }
+}
+
 // ─── SSH agent authentication (#949) ────────────────────────────────────
 
 /// The client key for tests that is registered with the agent (a throwaway ed25519).
@@ -1823,11 +1861,14 @@ fn test_agent_auth_fails_when_no_identity_is_authorized() {
             .expect_err("the server authorizes no identity held by this agent");
         match err {
             AppError::AuthenticationError(message) => {
-                assert!(
-                    message
-                        .to_string()
-                        .contains("rejected all 1 SSH agent identities"),
-                    "message should say how many identities were tried: {message}"
+                assert_eq!(
+                    message.to_string(),
+                    crate::domain::error::ErrorDetail::key_with(
+                        "error-detail-ssh-agent-keys-rejected",
+                        vec![("count", "1".to_string())],
+                    )
+                    .to_string(),
+                    "message should say how many identities were tried"
                 );
             }
             other => panic!("expected AuthenticationError, got {other:?}"),
@@ -1891,9 +1932,11 @@ fn test_agent_auth_reports_empty_agent() {
             .expect_err("an agent with no identity cannot authenticate");
         match err {
             AppError::AuthenticationError(message) => {
-                assert!(
-                    message.to_string().contains("holds no identity"),
-                    "message should point at the empty agent: {message}"
+                assert_eq!(
+                    message.to_string(),
+                    crate::domain::error::ErrorDetail::key("error-detail-ssh-agent-empty")
+                        .to_string(),
+                    "message should point at the empty agent"
                 );
             }
             other => panic!("expected AuthenticationError, got {other:?}"),

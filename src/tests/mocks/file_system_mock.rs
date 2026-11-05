@@ -114,6 +114,8 @@ pub struct MockFileSystem {
     /// type, the cancellation of a security warning (`OperationCancelled`) and a genuine launch
     /// failure (`Io`) can be told apart.
     pub execute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
+    /// Makes `create_dir` fail for one created path, with a specific type (#2975).
+    pub create_dir_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// The paths for which `get_item(path)` fails (#1984).
     ///
     /// It is a **separate slot** from [`errors`](Self::errors) because making that one apply to
@@ -561,6 +563,7 @@ impl MockFileSystem {
             attribute_errors: Arc::new(Mutex::new(HashMap::new())),
             timestamp_errors: Arc::new(Mutex::new(HashMap::new())),
             execute_errors: Arc::new(Mutex::new(HashMap::new())),
+            create_dir_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_script: Arc::new(Mutex::new(HashMap::new())),
@@ -1767,6 +1770,9 @@ impl WritableFileSystem for MockFileSystem {
         // paths and for FS-boundary URL / ID chains, and a Windows `\` must not be inserted into
         // the latter.
         let path = &crate::domain::fs_boundary_path::join_child(path, name);
+        if let Some(make) = self.create_dir_errors.lock().unwrap().get(path) {
+            return Err(make());
+        }
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
         }

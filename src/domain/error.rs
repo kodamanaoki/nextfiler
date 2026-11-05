@@ -178,6 +178,14 @@ pub enum AppError {
     #[error("File already exists: {0}")]
     AlreadyExists(String),
 
+    /// The requested name was taken concurrently and the server gave the item another name instead
+    /// of refusing (#2975). **The item remains on the server as `actual`.**
+    ///
+    /// It is a separate variant from [`AppError::AlreadyExists`] because its wording says what is
+    /// left behind. Code that treats a taken name as a race has to match both.
+    #[error("Server renamed {requested} to {actual}")]
+    ServerRenamed { requested: String, actual: String },
+
     #[error("Authentication error: {0}")]
     AuthenticationError(ErrorDetail),
     #[error("Authentication cancelled")]
@@ -1196,7 +1204,12 @@ impl AppError {
     /// `severity()` and `is_connection_lost()` would then treat the same failure differently
     /// depending on whether it surfaced in `write` or in `flush`.
     pub fn to_io_error(&self, kind: io::ErrorKind) -> io::Error {
-        self.as_detail().into_io(kind)
+        match self {
+            // What comes back is shown through `error-io` again, so this one's wording goes in
+            // without it: otherwise the prefix would appear twice.
+            AppError::Io(e) => io_message(e).into_io(kind),
+            other => other.as_detail().into_io(kind),
+        }
     }
 
     /// Returns the **real failure reason** with the wrapper stripped (#1802). If it is not
@@ -1244,6 +1257,7 @@ impl AppError {
             AppError::PermissionDenied(_) => "error-permission-denied",
             AppError::PathNotFound(_) => "error-path-not-found",
             AppError::AlreadyExists(_) => "error-already-exists",
+            AppError::ServerRenamed { .. } => "error-server-renamed",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             // Dropbox has no secret (PKCE) and its registration target is `dropbox.client_id` in the
@@ -1434,6 +1448,10 @@ impl AppError {
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
             AppError::PathNotFound(p) => vec![("message", p.clone().into())],
             AppError::AlreadyExists(p) => vec![("message", p.clone().into())],
+            AppError::ServerRenamed { requested, actual } => vec![
+                ("requested", requested.clone().into()),
+                ("actual", actual.clone().into()),
+            ],
             AppError::AuthenticationError(m) => vec![("message", m.clone())],
             AppError::AuthenticationCancelled => vec![],
             AppError::CredentialsNotConfigured(service) => {
@@ -1631,6 +1649,7 @@ impl AppError {
                 ErrorSeverity::Notice
             }
             AppError::AlreadyExists(_)
+            | AppError::ServerRenamed { .. }
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
@@ -1825,11 +1844,69 @@ mod tests {
         );
     }
 
+    /// An `Io` that goes through `to_io_error` is shown through `error-io` once (#2975): a report
+    /// such as an exceeded quota used to read "I/O error: I/O error: …".
+    ///
+    /// Fails when: the wording is wrapped in the key of `Io` a second time.
+    #[test]
+    fn to_io_error_of_an_io_does_not_repeat_its_prefix() {
+        let detail = ErrorDetail::with_diagnostic("error-detail-seafile-quota", "token");
+        let original = AppError::Io(detail.clone().into_io(io::ErrorKind::Other));
+        let back = AppError::from_io(original.to_io_error(io::ErrorKind::NotFound));
+        assert!(
+            matches!(&back, AppError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{back:?}"
+        );
+        assert_eq!(back.message_args(), vec![("message", detail)]);
+    }
+
+    /// The name that remains on the server is why `ServerRenamed` exists, so both names have to
+    /// reach the sentence (#2975).
+    ///
+    /// Fails when: an argument name and a placeholder drift apart, or a catalog drops a name.
+    #[test]
+    fn server_renamed_shows_both_names_in_both_locales() {
+        let err = AppError::ServerRenamed {
+            requested: "new".into(),
+            actual: "new (1)".into(),
+        };
+        assert_eq!(
+            err.message_args(),
+            vec![
+                ("requested", ErrorDetail::Raw("new".to_string())),
+                ("actual", ErrorDetail::Raw("new (1)".to_string())),
+            ]
+        );
+        let prefix = format!("{} =", err.message_key());
+        for source in [
+            include_str!("../../assets/i18n/en/nextfiler.ftl"),
+            include_str!("../../assets/i18n/ja/nextfiler.ftl"),
+        ] {
+            let line = source
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .expect("the message exists");
+            assert!(
+                line.contains("{$requested}") && line.contains("{$actual}"),
+                "{line}"
+            );
+        }
+    }
+
     #[test]
     fn severity_classifies_recoverable_errors() {
         assert_eq!(
             AppError::AlreadyExists("x".into()).severity(),
             ErrorSeverity::Recoverable
+        );
+        assert_eq!(
+            AppError::ServerRenamed {
+                requested: "x".into(),
+                actual: "x (1)".into(),
+            }
+            .severity(),
+            ErrorSeverity::Recoverable,
+            "it replaced `AlreadyExists` at its origin, so it has to be shown the same way"
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
         // A shell item that does not support enumeration (#1572). Going back is enough, so it is

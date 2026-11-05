@@ -154,11 +154,11 @@ For a private key file:
 - The russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
   RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not
   measured).
-- A load failure is `AuthenticationError("failed to load private key: …")`.
+- A load failure is `AuthenticationError` with `error-detail-private-key-load-failed`.
 - For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen.
 
-A server that rejects the credential gives `AuthenticationError("SFTP authentication failed
-(credentials rejected)")`.
+A server that rejects the credential gives `AuthenticationError` with
+`error-detail-credentials-rejected`.
 
 ### 4.1 SSH agent
 
@@ -207,9 +207,9 @@ is why the agent round trips have a limit at all.
 
 | Status | Meaning | Normal connection (`Strict`) | Dialog |
 | --- | --- | --- | --- |
-| `New` | no record for `host:port` | rejected: `unknown host key (not yet trusted): …` | *Verify SFTP Host Key*: the fingerprint and *Are you sure you want to continue connecting?* |
+| `New` | no record for `host:port` | rejected: `error-detail-host-key-unknown` | *Verify SFTP Host Key*: the fingerprint and *Are you sure you want to continue connecting?* |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `host key mismatch! … possible man-in-the-middle` | the warning with both fingerprints |
+| `Mismatch { stored }` | differs from the record | rejected: `error-detail-host-key-mismatch` | the warning with both fingerprints |
 
 The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
 without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,

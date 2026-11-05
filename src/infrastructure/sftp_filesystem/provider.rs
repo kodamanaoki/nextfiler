@@ -24,7 +24,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType, TimestampSupport};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::blocking;
@@ -483,10 +483,10 @@ fn to_sftp_seconds(time: std::time::SystemTime) -> Result<u32, AppError> {
 
 /// The out-of-range error of [`to_sftp_seconds`].
 fn out_of_range_error() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "SFTP timestamps are 32-bit Unix seconds (1970-01-01 .. 2106-02-07)",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-timestamp-out-of-range")
+            .into_io(std::io::ErrorKind::InvalidInput),
+    )
 }
 
 /// Joins a directory path and a child name with `/` (without creating a duplicate slash).
