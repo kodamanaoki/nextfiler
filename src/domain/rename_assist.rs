@@ -129,7 +129,7 @@ fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
 
 /// Removes exactly one suffix. `None` if none can be removed.
 fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
-    const COPY_MARKERS: [&str; 2] = [" - コピー", " - Copy"];
+    const COPY_MARKERS: [&str; 3] = [" - コピー", " - Copy", " - 副本"];
     if let Some(rest) = strip_numbered(stem, " (", ")") {
         return Some(rest);
     }
@@ -174,6 +174,9 @@ mod tests {
             ("report - コピー.txt", "report.txt"),
             ("report - コピー (2).txt", "report.txt"),
             ("report - Copy (12).txt", "report.txt"),
+            // What Simplified Chinese Windows names a duplicate.
+            ("report - 副本.txt", "report.txt"),
+            ("report - 副本 (2).txt", "report.txt"),
             ("report (3).txt", "report.txt"),
             ("report~1.txt", "report.txt"),
             ("report - コピー - コピー.txt", "report.txt"),
