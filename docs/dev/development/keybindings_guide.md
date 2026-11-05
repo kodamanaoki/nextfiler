@@ -339,7 +339,7 @@ An id that intentionally does not fire a command (such as one listed only as a d
 
 ### Step 5: i18n strings / palette listing (optional)
 
-Add strings shown to the user to the Fluent files (`assets/i18n/{en,ja}/nextfiler.ftl`) and
+Add strings shown to the user to the Fluent files (`assets/i18n/*/nextfiler.ftl`) and
 refer to them with `crate::fl!("...")`. Registration in `COMMANDS` of `src/presentation/command_registry.rs` is
 **not optional** (in order, it is done before step 3) — because the unique command name
 (#1355), the display name in the shortcut list, and the `scope` / `category` (#1530) exist only there,

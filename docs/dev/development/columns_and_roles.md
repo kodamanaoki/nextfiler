@@ -93,7 +93,7 @@ If the latter were the default set, a column that is hidden by default would nev
 2. If the value referenced by the `value` closure is not in `ItemRoles`, add one field to `ItemRoles` and fill it in
    `file_item_roles` (`item_model.rs`). **For a value that cannot be obtained by enumeration (= outside the FS),
    use the asynchronous resolution route in the next section instead of this procedure.** See also "Policy for extending FileItem metadata" below.
-3. i18n: add the message for `label_key` to `assets/i18n/{en,ja}/nextfiler.ftl`.
+3. i18n: add the message for `label_key` to `assets/i18n/*/nextfiler.ftl`.
 4. To make it toggleable, add a menu ID (`menu.rs`), one arm of `columns::toggle_command_id`, and
    a command branch (`command_handler/view.rs`; `dispatch_commands!` requires a literal id). The header menu itself is assembled by walking `toggleable_columns()` (#1317),
    so there is no need to line it up by hand.
@@ -347,7 +347,7 @@ Completion of navigation/re-enumeration (apply_items_to_pane)
    a second one requesting the same corner is ignored. Choose a corner different from the existing ones.
 3. If a state with a new meaning is needed, add a variant of `OverlayState` to `domain/overlay_state.rs`,
    one line to `label_key`, one line to `DEFAULT_COLORS` in `overlay_badges.rs` (light/dark), and
-   one message to both en/ja of the i18n catalog. **Do not place a variant that has no producer**
+   one message to every i18n catalog. **Do not place a variant that has no producer**
    (the display entry point cannot be verified).
 
 ### Decisions

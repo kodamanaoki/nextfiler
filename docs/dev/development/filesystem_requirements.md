@@ -511,7 +511,7 @@ Declarations and entry points that have defaults and are overridden only by the 
 - **Scheme registration** (`src/application/navigator/scheme_provider.rs`): implement `SchemeProvider` and register it in
   `build_scheme_providers()` (first-match dispatch. Place it before the catch-all `LocalSchemeProvider`). For clouds/sections, also add a descriptor to the unified table in `scheme_registry.rs`.
 - **Errors**: map everything to `AppError` (`src/domain/error.rs`) and propagate with `?`.
-- **i18n**: put user-visible strings in Fluent (`assets/i18n/{en,ja}/nextfiler.ftl`).
+- **i18n**: put user-visible strings in Fluent (`assets/i18n/*/nextfiler.ftl`).
 - **Module layout**: `module.rs` + a `module/` subdirectory (`mod.rs` is forbidden).
 - **Tests**: `MockFileSystem` for domain/application, `tempfile` for infrastructure. CI is `windows-latest` only.
 

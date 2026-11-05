@@ -529,7 +529,7 @@ pub fn column_for_sort_role(role: SortRole) -> Option<ColumnId> {
 /// [`tr`](crate::infrastructure::i18n::tr) rather than the `fl!` macro (literals only, key
 /// existence checked at compile time). As a trade-off, a typo or omission in `label_key` still
 /// builds, and the ID string is shown as is at run time. When adding a column, always add the
-/// corresponding key to `assets/i18n/{en,ja}/nextfiler.ftl`.
+/// corresponding key to `assets/i18n/*/nextfiler.ftl`.
 pub fn column_label(id: ColumnId) -> String {
     match column_def(id) {
         Some(d) => crate::infrastructure::i18n::tr(d.label_key),
