@@ -26,7 +26,7 @@
 //!
 //! It does not touch COM (enumeration goes through [`ObjectSource`]). Tests run on a fake tree.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
@@ -265,13 +265,13 @@ impl ObjectIdCache {
                 // skip the overwrite confirmation and proceed to a new creation (review of
                 // PR #2753). It is made an I/O error meaning "cannot be decided".
                 if children.iter().any(|c| c.kind == WpdObjectKind::Unreadable) {
-                    return Err(WalkError::App(AppError::Io(std::io::Error::other(
-                        format!(
-                            "WPD: cannot confirm whether {} exists; some items under {} cannot be read",
-                            key_of(segs),
-                            key_of(&segs[..depth])
-                        ),
-                    ))));
+                    return Err(WalkError::App(AppError::Io(
+                        ErrorDetail::key_with(
+                            "error-detail-existence-unconfirmed",
+                            vec![("path", key_of(segs)), ("parent", key_of(&segs[..depth]))],
+                        )
+                        .into_io(std::io::ErrorKind::Other),
+                    )));
                 }
                 return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
             };

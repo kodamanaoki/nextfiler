@@ -345,23 +345,17 @@ impl SeafileFileSystem {
         // sync-batch-move and 520 with fileops (measurement). The same decision as S3.
         if source.repo_id == dst_repo {
             if target_inner == source.inner {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} onto itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-onto-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
             let own_prefix = format!("{}/", source.inner.trim_end_matches('/'));
             if source.is_dir() && (dst_dir == source.inner || dst_dir.starts_with(&own_prefix)) {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot copy or move {} into itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
         }
 
@@ -473,7 +467,7 @@ impl SeafileFileSystem {
         (|| -> Result<(), AppError> {
             let (dst_repo, dst_dir) = match parse_location(dest) {
                 SeafileLocation::Root => {
-                    return Err(reject_library_level("copy or move into the library list"));
+                    return Err(reject_library_level());
                 }
                 SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
                 SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -486,7 +480,7 @@ impl SeafileFileSystem {
                     return Err(AppError::OperationCancelled);
                 }
                 let SeafileLocation::Item { repo_id, path } = parse_location(src) else {
-                    return Err(reject_library_level("copy or move a library"));
+                    return Err(reject_library_level());
                 };
                 self.ensure_open(&repo_id)?;
                 let source = self.source_of(&repo_id, &path)?;
@@ -516,7 +510,7 @@ impl SeafileFileSystem {
     /// Deletes one item (the file / dir endpoint according to the kind).
     fn delete_one(&self, path: &Path) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(reject_library_level("delete"));
+            return Err(reject_library_level());
         };
         // Measurement: the file endpoint returns 200 even for something that does not exist. The
         // existence is checked, which doubles as the decision of the kind.
@@ -734,11 +728,9 @@ impl FileSystem for SeafileFileSystem {
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(AppError::InvalidPath(
-                "cannot read a library or the library list as a file"
-                    .to_string()
-                    .into(),
-            ));
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-not-a-file",
+            )));
         };
         self.ensure_open(&repo_id)?;
         open_reader(&self.client, &repo_id, &path)
@@ -826,7 +818,7 @@ impl WritableFileSystem for SeafileFileSystem {
     ) -> Result<PathBuf, AppError> {
         let (repo_id, parent_inner) = match parse_location(parent_path) {
             SeafileLocation::Root => {
-                return Err(reject_library_level("create a folder here"));
+                return Err(reject_library_level());
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -862,7 +854,7 @@ impl WritableFileSystem for SeafileFileSystem {
     ) -> Result<PathBuf, AppError> {
         let (repo_id, parent_inner) = match parse_location(parent_path) {
             SeafileLocation::Root => {
-                return Err(reject_library_level("create a file here"));
+                return Err(reject_library_level());
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -895,7 +887,7 @@ impl WritableFileSystem for SeafileFileSystem {
     /// (sending it would trigger an automatic rename).
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(target) else {
-            return Err(reject_library_level("rename"));
+            return Err(reject_library_level());
         };
         let source = self.source_of(&repo_id, &path)?;
         if source.name == new_name {
@@ -1100,14 +1092,11 @@ impl WritableFileSystem for SeafileFileSystem {
         cancellation_token: Option<&AtomicBool>,
     ) -> (Option<PathBuf>, Result<(), AppError>) {
         let SeafileLocation::Item { repo_id, path } = parse_location(src) else {
-            return (None, Err(reject_library_level("duplicate")));
+            return (None, Err(reject_library_level()));
         };
         let (dst_repo, dst_dir) = match parse_location(dest_dir) {
             SeafileLocation::Root => {
-                return (
-                    None,
-                    Err(reject_library_level("duplicate into the library list")),
-                );
+                return (None, Err(reject_library_level()));
             }
             SeafileLocation::Library { repo_id } => (repo_id, "/".to_string()),
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
@@ -1121,13 +1110,10 @@ impl WritableFileSystem for SeafileFileSystem {
                 && repo_id == dst_repo
                 && (dst_dir == source.inner || dst_dir.starts_with(&own_prefix))
             {
-                return Err(AppError::InvalidPath(
-                    format!(
-                        "cannot duplicate {} into itself",
-                        to_fs_path(&source.repo_id, &source.inner)
-                    )
-                    .into(),
-                ));
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", to_fs_path(&source.repo_id, &source.inner))],
+                )));
             }
             self.ensure_free(&dst_repo, &join_inner(&dst_dir, new_name))?;
             Ok(source)
@@ -1188,7 +1174,7 @@ impl WritableFileSystem for SeafileFileSystem {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
-            return Err(reject_library_level("write here"));
+            return Err(reject_library_level());
         };
         self.ensure_open(&repo_id)?;
         let (parent, name) = parent_and_name(&path);

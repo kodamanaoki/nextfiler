@@ -172,7 +172,11 @@ fn test_writer_flush_rejects_non_array_success_body() {
     let err = writer
         .flush()
         .expect_err("a 200 that is not an array is a failure");
-    assert!(err.to_string().contains("unexpected response"), "{err}");
+    let expected =
+        ErrorDetail::with_diagnostic("error-detail-server-response-invalid", "").to_string();
+    let expected_key = expected.split(' ').next().unwrap();
+    assert!(err.to_string().starts_with(expected_key), "{err}");
+    assert!(err.to_string().contains("expected a JSON array"), "{err}");
 }
 
 /// If the upload link cannot be obtained (a 404 because the parent does not exist), `start` fails.

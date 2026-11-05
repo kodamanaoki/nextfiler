@@ -31,7 +31,7 @@
 //! the subtree with `fileops` gives 520). Copy / move use `POST /api2/repos/{id}/fileops/{copy|move}/`,
 //! which returns the landing name.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::http_client;
 use crate::infrastructure::seafile_filesystem::error::{map_error_response, map_reqwest_error};
 use reqwest::{Method, RequestBuilder};
@@ -171,9 +171,13 @@ impl SeafileClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
-                AppError::Io(std::io::Error::other(format!(
-                    "failed to build the Seafile HTTP client: {e}"
-                )))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Seafile HTTP client: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )
             })?;
         Ok(Self {
             http,
@@ -543,12 +547,10 @@ impl SeafileClient {
         dst_dir: &str,
     ) -> Result<String, AppError> {
         if name.contains(':') {
-            return Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!(
-                    "{verb}: names containing ':' are not supported by the Seafile fileops API"
-                ),
-            )));
+            return Err(AppError::Io(
+                ErrorDetail::key("error-detail-seafile-colon-name")
+                    .into_io(std::io::ErrorKind::Unsupported),
+            ));
         }
         let path = format!(
             "/api2/repos/{}/fileops/{verb}/?p={}",
@@ -629,9 +631,13 @@ fn enc(value: &str) -> String {
 }
 
 fn unexpected(context: &str, what: &str) -> AppError {
-    AppError::Io(std::io::Error::other(format!(
-        "{context}: unexpected response from the Seafile server ({what})"
-    )))
+    AppError::Io(
+        ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("{context}: {what}"),
+        )
+        .into_io(std::io::ErrorKind::Other),
+    )
 }
 
 fn parse_json(body: &str, context: &str) -> Result<Value, AppError> {

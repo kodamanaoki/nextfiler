@@ -32,7 +32,7 @@
 //!   FTM, so it can be called directly from an STA too).
 
 use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::com_scope::ComScope;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -310,9 +310,13 @@ impl WpdSession {
             // An object whose name cannot be read is not called "absent" (it may be a real object.
             // `WpdObjectKind::Unreadable`). Unreadable = returned as an I/O failure.
             if is_unreadable(&values) {
-                return Err(AppError::Io(io::Error::other(format!(
-                    "WPD: the properties of {object_id} cannot be read (is the device locked?)"
-                ))));
+                return Err(AppError::Io(
+                    ErrorDetail::key_with(
+                        "error-detail-device-item-unreadable",
+                        vec![("name", object_id.to_string())],
+                    )
+                    .into_io(io::ErrorKind::Other),
+                ));
             }
             Ok(to_object(object_id, &values))
         }
@@ -423,7 +427,13 @@ impl WpdSession {
                 )
                 .map_err(map_hresult)?;
             let stream = stream.ok_or_else(|| {
-                AppError::Io(io::Error::other("WPD did not return an upload stream"))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-device-failed",
+                        "WPD did not return an upload stream",
+                    )
+                    .into_io(io::ErrorKind::Other),
+                )
             })?;
             Ok(WpdUpload {
                 stream,
@@ -453,7 +463,13 @@ impl WpdSession {
             })
             .map_err(|e| self.read_error(e))?;
             let stream = stream.ok_or_else(|| {
-                AppError::Io(io::Error::other("WPD did not return a download stream"))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-device-failed",
+                        "WPD did not return a download stream",
+                    )
+                    .into_io(io::ErrorKind::Other),
+                )
             })?;
             Ok(WpdDownload { stream })
         }
@@ -623,10 +639,11 @@ impl WpdUpload {
                 return Err(io_error_of(hr.into()));
             }
             if written == 0 {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
+                return Err(ErrorDetail::with_diagnostic(
+                    "error-detail-device-failed",
                     "WPD stream wrote 0 bytes",
-                ));
+                )
+                .into_io(ErrorKind::WriteZero));
             }
             buf = &buf[written as usize..];
         }
@@ -974,7 +991,7 @@ fn io_error_of(e: windows::core::Error) -> io::Error {
     } else {
         ErrorKind::Other
     };
-    io::Error::new(kind, format!("WPD: {e}"))
+    ErrorDetail::with_diagnostic("error-detail-device-failed", format!("WPD: {e}")).into_io(kind)
 }
 
 /// Maps a WPD HRESULT to [`AppError`].

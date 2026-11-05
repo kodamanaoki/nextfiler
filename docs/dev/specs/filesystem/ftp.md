@@ -394,7 +394,7 @@ POSIX `ls -l` form first, then the DOS / IIS form (`parse_list_line`).
 - **The listing skips** lines that neither parser accepts.
 - **The lookup counts them** (`stat_from_listing`, #2162). If the name is found, it is returned.
   If not, the result is `PathNotFound` only when every line was parsed; one unparsable line makes
-  it `Io(InvalidData)` ("cannot confirm … is absent") and logs the raw line. The reason is the same
+  it `Io(InvalidData)` (`error-detail-existence-unconfirmed`) and logs the raw line. The reason is the same
   as for `550` in [§8.3](#83-errors-and-reconnection): a server whose format NextFiler cannot read
   must not make an existing item count as gone.
 - Blank lines are ignored. The `total N` summary that `ls`-based servers (busybox ftpd and others)

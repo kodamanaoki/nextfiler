@@ -10,7 +10,7 @@
 //! [`block_on_async`], the same as the existing cloud FSs. **Do not call it from the UI thread**
 //! (the caller runs it on a background thread and passes the result to the UI with `AppMessage`).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::update_check::{ReleaseInfo, ReleaseSource};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::http_client;
@@ -93,19 +93,26 @@ impl ReleaseSource for GitHubReleaseSource {
                 .send()
                 .await
                 .map_err(|e| {
-                    AppError::Unknown(format!("update check request failed: {e}").into())
+                    AppError::Unknown(ErrorDetail::with_diagnostic(
+                        "error-detail-update-check-failed",
+                        format!("request: {e}"),
+                    ))
                 })?;
 
             let status = response.status();
             if !status.is_success() {
                 // No release yet (404) and rate limiting (403) also come here.
-                return Err(AppError::Unknown(
-                    format!("update check returned HTTP {status}").into(),
-                ));
+                return Err(AppError::Unknown(ErrorDetail::with_diagnostic(
+                    "error-detail-update-check-failed",
+                    format!("HTTP {status}"),
+                )));
             }
 
             response.json::<LatestRelease>().await.map_err(|e| {
-                AppError::Unknown(format!("update check response was invalid: {e}").into())
+                AppError::Unknown(ErrorDetail::with_diagnostic(
+                    "error-detail-update-check-failed",
+                    format!("response: {e}"),
+                ))
             })
         })??;
 
@@ -181,6 +188,30 @@ mod tests {
 
         let source = GitHubReleaseSource::with_api_base(server.url());
         assert!(source.latest_release().is_err());
+    }
+
+    /// The failure wording lives in the catalog; the status stays in the diagnostic token.
+    #[test]
+    fn update_check_failures_use_the_catalog_sentence() {
+        let mut server = Server::new();
+        let _m = server
+            .mock("GET", LATEST_PATH)
+            .with_status(404)
+            .with_body(r#"{"message":"Not Found"}"#)
+            .create();
+
+        let source = GitHubReleaseSource::with_api_base(server.url());
+        let err = source.latest_release().expect_err("404 is a failure");
+        let AppError::Unknown(ErrorDetail::Localized { key, args }) = err else {
+            panic!("expected Unknown(Localized)");
+        };
+        let expected_key = ErrorDetail::key("error-detail-update-check-failed").to_string();
+        assert_eq!(key, expected_key);
+        assert!(
+            args.iter()
+                .any(|(name, value)| *name == "detail" && value.to_string().contains("404")),
+            "{args:?}"
+        );
     }
 
     /// Rate limiting (403) is also treated as an error.

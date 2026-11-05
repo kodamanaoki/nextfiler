@@ -22,7 +22,7 @@
 //! the content of the existing file**). Committing the actual file is limited to an explicit
 //! `flush()`.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::seafile_filesystem::client::SeafileClient;
@@ -82,9 +82,11 @@ impl futures_core::Stream for ChunkStream {
                 if self.finished.load(Ordering::Acquire) {
                     Poll::Ready(None)
                 } else {
-                    Poll::Ready(Some(Err(io::Error::other(
+                    Poll::Ready(Some(Err(ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
                         "Seafile upload aborted before completion",
-                    ))))
+                    )
+                    .into_io(io::ErrorKind::Other))))
                 }
             }
             Poll::Pending => Poll::Pending,
@@ -152,9 +154,11 @@ impl SeafileWriter {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = done_tx.send(Err(io::Error::other(format!(
-                        "failed to build the Tokio runtime for the Seafile upload: {e}"
-                    ))));
+                    let _ = done_tx.send(Err(ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Tokio runtime for the Seafile upload: {e}"),
+                    )
+                    .into_io(io::ErrorKind::Other)));
                     return;
                 }
             };
@@ -202,9 +206,11 @@ impl SeafileWriter {
         self.tx.take();
         match self.done.recv() {
             Ok(result) => result,
-            Err(_) => Err(io::Error::other(
+            Err(_) => Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
                 "the Seafile upload thread ended without reporting a result",
-            )),
+            )
+            .into_io(io::ErrorKind::Other)),
         }
     }
 
@@ -254,9 +260,11 @@ async fn upload(
     }
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Array(_)) => Ok(()),
-        _ => Err(io::Error::other(format!(
-            "{context}: unexpected response from the Seafile server (expected a JSON array)"
-        ))),
+        _ => Err(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("{context}: expected a JSON array"),
+        )
+        .into_io(io::ErrorKind::Other)),
     }
 }
 
@@ -266,10 +274,16 @@ impl Write for SeafileWriter {
             self.abort();
             // `ErrorKind::Interrupted` is not used because `write_all` treats it as a signal to
             // retry, which loops forever (the same decision as the WebDAV / S3 writers).
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         let Some(tx) = self.tx.as_ref() else {
-            return Err(io::Error::other("Seafile upload stream already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "Seafile upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         if buf.is_empty() {
             return Ok(0);
@@ -283,7 +297,11 @@ impl Write for SeafileWriter {
             self.tx.take();
             return Err(match self.done.recv() {
                 Ok(Err(e)) => e,
-                _ => io::Error::other("Seafile upload aborted"),
+                _ => ErrorDetail::with_diagnostic(
+                    "error-detail-upload-interrupted",
+                    "Seafile upload aborted",
+                )
+                .into_io(io::ErrorKind::Other),
             });
         }
         self.written += buf.len() as u64;

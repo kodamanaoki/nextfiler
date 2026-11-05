@@ -29,7 +29,7 @@ use super::transfer::{
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -341,10 +341,13 @@ impl ConnectionProvider for WpdProvider {
         }
         self.with_object(session, path, |id| {
             if !session.children(id)?.is_empty() {
-                return Err(AppError::Io(io::Error::new(
-                    io::ErrorKind::DirectoryNotEmpty,
-                    "WPD folder is not empty",
-                )));
+                return Err(AppError::Io(
+                    ErrorDetail::key_with(
+                        "error-detail-folder-not-empty",
+                        vec![("path", path.to_string_lossy().into_owned())],
+                    )
+                    .into_io(io::ErrorKind::DirectoryNotEmpty),
+                ));
             }
             session.delete_single(id)
         })?;
