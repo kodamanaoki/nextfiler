@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest as _, Sha256};
 
 use super::crypto::{b64_decode, b64_encode};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -44,10 +44,13 @@ pub struct Challenge {
 /// easiness is not 0 to 255, or the token is not 64 characters. The timestamp is not used.
 pub fn parse_challenge(header: &str) -> Result<Challenge> {
     let bad = |what: &str| {
-        AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid X-Hashcash header: {what}"),
-        ))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("X-Hashcash header: {what}"),
+            )
+            .into_io(std::io::ErrorKind::InvalidData),
+        )
     };
     let mut parts = header.trim().splitn(4, ':');
     let version = parts.next().ok_or_else(|| bad("version"))?;
@@ -144,10 +147,9 @@ pub fn solve(
 }
 
 fn timed_out() -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "hashcash deadline exceeded",
-    ))
+    AppError::Io(
+        ErrorDetail::key("error-detail-mega-proof-of-work").into_io(std::io::ErrorKind::TimedOut),
+    )
 }
 
 /// The value of `X-Hashcash` to attach to the request that is resent

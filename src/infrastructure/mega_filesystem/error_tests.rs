@@ -19,19 +19,22 @@ fn api_codes_map_to_the_documented_kinds() {
     ));
     // An expired session needs a new sign-in.
     assert!(matches!(map_api_error(-15, "f"), AppError::Unauthorized));
+    let quota = ErrorDetail::key("error-detail-mega-storage-quota").to_string();
     for code in [-17, -24, -29] {
         assert!(
-            matches!(map_api_error(code, "p"), AppError::MegaError(m) if m.to_string().contains("quota")),
+            matches!(map_api_error(code, "p"), AppError::MegaError(m) if m.to_string().contains(&quota)),
             "{code}"
         );
     }
+    let integrity = ErrorDetail::key("error-detail-mega-integrity").to_string();
     assert!(matches!(
         map_api_error(-14, "g"),
-        AppError::MegaError(m) if m.to_string().contains("integrity")
+        AppError::MegaError(m) if m.to_string().contains(&integrity)
     ));
+    let blocked = ErrorDetail::key("error-detail-mega-blocked").to_string();
     assert!(matches!(
         map_api_error(-16, "us"),
-        AppError::MegaError(m) if m.to_string().contains("blocked")
+        AppError::MegaError(m) if m.to_string().contains(&blocked)
     ));
     // A code that is known but has no dedicated mapping carries the code name.
     assert!(matches!(
@@ -55,17 +58,43 @@ fn api_error_wrapper_exposes_name_and_mapping() {
 
 #[test]
 fn transfer_quota_message_carries_time_left() {
+    let wait = ErrorDetail::key("error-detail-mega-transfer-quota-wait").to_string();
+    let plain = ErrorDetail::key("error-detail-mega-transfer-quota").to_string();
     let with = transfer_quota_error("g", Some(1800));
-    assert!(matches!(&with, AppError::MegaError(m) if m.to_string().contains("1800 seconds")));
+    assert!(
+        matches!(&with, AppError::MegaError(m) if m.to_string().contains(&wait) && m.to_string().contains("seconds=1800"))
+    );
     let without = transfer_quota_error("g", None);
-    assert!(matches!(&without, AppError::MegaError(m) if !m.to_string().contains("seconds")));
+    assert!(
+        matches!(&without, AppError::MegaError(m) if m.to_string().contains(&plain) && !m.to_string().contains(&wait))
+    );
+}
+
+#[test]
+fn transfer_quota_carries_the_wait_in_its_arguments() {
+    // The wait and the context travel as arguments of the key, not as text in a sentence.
+    let AppError::MegaError(detail) = transfer_quota_error("g", Some(1800)) else {
+        panic!("expected MegaError");
+    };
+    assert_eq!(
+        detail,
+        ErrorDetail::key_with(
+            "error-detail-mega-transfer-quota-wait",
+            vec![("seconds", "1800".to_string()), ("detail", "g".to_string())],
+        )
+    );
+    let AppError::MegaError(detail) = transfer_quota_error("g", None) else {
+        panic!("expected MegaError");
+    };
+    let expected = ErrorDetail::with_diagnostic("error-detail-mega-transfer-quota", "g");
+    assert_eq!(detail, expected);
 }
 
 #[test]
 fn http_statuses_map_to_the_documented_kinds() {
     let map = |code: u16, left| map_http_status(StatusCode::from_u16(code).unwrap(), left, "GET");
     assert!(
-        matches!(map(509, Some(30)), AppError::MegaError(m) if m.to_string().contains("30 seconds"))
+        matches!(map(509, Some(30)), AppError::MegaError(m) if m.to_string().contains(&ErrorDetail::key("error-detail-mega-transfer-quota-wait").to_string()) && m.to_string().contains("seconds=30"))
     );
     assert!(matches!(map(404, None), AppError::PathNotFound(_)));
     assert!(matches!(map(410, None), AppError::PathNotFound(_)));

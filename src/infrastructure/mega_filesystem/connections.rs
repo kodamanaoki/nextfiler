@@ -43,7 +43,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::mega_filesystem::client::{
@@ -191,11 +191,9 @@ impl MegaConnections {
                 Ok(LoginOutcome::LoggedIn(session_credential(email, &session)))
             }
             ClientLoginOutcome::MfaRequired => Ok(LoginOutcome::MfaRequired),
-            ClientLoginOutcome::Rejected => Err(AppError::AuthenticationError(
-                "MEGA rejected the email address, the password, or the two-factor code"
-                    .to_string()
-                    .into(),
-            )),
+            ClientLoginOutcome::Rejected => Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-mega-credentials-rejected",
+            ))),
         }
     }
 

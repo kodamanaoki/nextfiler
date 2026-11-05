@@ -70,6 +70,9 @@ const CURSOR_SEP: char = '\u{1}';
 
 // ─── HTTP utilities ──────────────────────────────────────────────────────────
 
+/// The product name carried by `AuthorizationScopeInsufficient`; it is a name, not prose.
+const SERVICE_NAME: &str = "Google Drive";
+
 /// Checks the status of a Google Drive API response and returns an error if it is one.
 pub(crate) async fn check_drive_response(
     response: reqwest::Response,
@@ -85,7 +88,7 @@ pub(crate) async fn check_drive_response(
         // refresh does not resolve it, so instead of the raw JSON it falls to a dedicated error
         // that prompts a new sign-in (forced re-consent).
         if status.as_u16() == 403 && body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
-            return AppError::AuthorizationScopeInsufficient("Google Drive".to_string());
+            return AppError::AuthorizationScopeInsufficient(SERVICE_NAME.to_string());
         }
         // The refusal to download an item that has no body bytes is also returned as 403 (#1868).
         // **No round trip to check the kind is needed** — the server names the reason
@@ -112,7 +115,10 @@ pub(crate) async fn check_drive_response(
         if status.as_u16() == 403 && body.contains("exportSizeLimitExceeded") {
             return AppError::GoogleDriveExportTooLarge(None);
         }
-        AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body).into())
+        AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("{}: HTTP {} - {}", context, status, body),
+        ))
     })
     .await
 }
@@ -227,7 +233,10 @@ async fn fetch_drive_file(
     }
     let resp = check_drive_response(resp, "get_drive_file").await?;
     resp.json().await.map_err(|e: reqwest::Error| {
-        AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+        AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("JSON parse error: {}", e),
+        ))
     })
 }
 
@@ -310,7 +319,10 @@ async fn list_children_page(
         .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
     let resp = check_drive_response(resp, "list_children").await?;
     let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-        AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+        AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("JSON parse error: {}", e),
+        ))
     })?;
 
     let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
@@ -636,7 +648,10 @@ impl CloudProvider for GoogleDriveProvider {
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "create_dir").await?;
         let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("JSON parse error: {}", e),
+            ))
         })?;
         // Return the newly assigned real id (used as the parent of a cross-FS copy).
         Ok(PathBuf::from(file.id))
@@ -663,7 +678,10 @@ impl CloudProvider for GoogleDriveProvider {
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "create_file").await?;
         let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("JSON parse error: {}", e),
+            ))
         })?;
         Ok(PathBuf::from(file.id))
     }
@@ -822,7 +840,10 @@ impl CloudProvider for GoogleDriveProvider {
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let meta_resp = check_drive_response(meta_resp, "move: get parents").await?;
         let meta: serde_json::Value = meta_resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("JSON parse error: {}", e),
+            ))
         })?;
         let current_parents = meta["parents"]
             .as_array()
@@ -908,7 +929,10 @@ impl CloudProvider for GoogleDriveProvider {
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
         let resp = check_drive_response(resp, "find_existing").await?;
         let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e).into())
+            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("JSON parse error: {}", e),
+            ))
         })?;
         Ok(page.files.first().map(|f| f.to_file_item()))
     }
@@ -920,8 +944,9 @@ impl CloudProvider for GoogleDriveProvider {
         mtime: SystemTime,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(path);
-        let rfc3339 = to_drive_time(mtime)
-            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
+        let rfc3339 = to_drive_time(mtime).ok_or_else(|| {
+            AppError::InvalidPath(ErrorDetail::key("error-detail-invalid-timestamp"))
+        })?;
         let body = serde_json::json!({ "modifiedTime": rfc3339 });
         let resp = http
             .client
@@ -1160,7 +1185,7 @@ impl CloudProvider for GoogleDriveProvider {
         })??;
 
         file.web_view_link.ok_or_else(|| {
-            AppError::GoogleDriveError(format!("No webViewLink for: {file_id}").into())
+            AppError::GoogleDriveError(ErrorDetail::key("error-detail-cloud-no-web-url"))
         })
     }
 }

@@ -6,7 +6,7 @@
 //! internal dedup, and each file system plugs in only "building the download request" and
 //! "response validation (its own error formatting)".
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::NameEquivalence;
 use std::future::Future;
 use std::io::{self, Read};
@@ -155,10 +155,13 @@ where
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = ready_tx.send(Err(AppError::Io(io::Error::other(format!(
-                    "Failed to build Tokio runtime for cloud download: {}",
-                    e
-                )))));
+                let _ = ready_tx.send(Err(AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Tokio runtime for cloud download: {}", e),
+                    )
+                    .into_io(io::ErrorKind::Other),
+                )));
                 return;
             }
         };
@@ -209,9 +212,13 @@ where
     match ready_rx.recv() {
         Ok(Ok(len)) => Ok((Box::new(CloudStreamingReader::new(rx)), len)),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(AppError::Io(io::Error::other(
-            "cloud download thread ended before the response was checked",
-        ))),
+        Err(_) => Err(AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-download-failed",
+                "cloud download thread ended before the response was checked",
+            )
+            .into_io(io::ErrorKind::Other),
+        )),
     }
 }
 

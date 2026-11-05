@@ -478,9 +478,17 @@ async fn test_list_directory_429_returns_error() {
     assert!(result.is_err(), "429 should return an error");
     match result {
         Err(AppError::OneDriveError(msg)) => {
+            let text = msg.to_string();
             assert!(
-                msg.to_string().contains("Graph API error"),
-                "the error message should contain 'Graph API error': {}",
+                text.contains(
+                    &ErrorDetail::key("error-detail-server-operation-failed").to_string()
+                ),
+                "the error should carry the shared key: {}",
+                msg
+            );
+            assert!(
+                text.contains("list children"),
+                "the error should name the operation: {}",
                 msg
             );
         }

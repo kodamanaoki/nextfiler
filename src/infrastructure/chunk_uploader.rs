@@ -9,6 +9,7 @@
 //! The end (the last chunk) rides in the same message as the data, as [`UploadChunk::is_last`].
 //! A disconnected channel is not a signal of the end (#1553).
 
+use crate::domain::error::ErrorDetail;
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
 use std::sync::Arc;
@@ -43,10 +44,16 @@ pub(crate) fn upload_failure(
 ) -> std::io::Error {
     match result_rx.recv() {
         Ok(Err(e)) => e,
-        Ok(Ok(())) => {
-            std::io::Error::other("Upload task finished before all chunks were sent".to_string())
-        }
-        Err(e) => std::io::Error::other(format!("Upload task ended without a result: {}", e)),
+        Ok(Ok(())) => ErrorDetail::with_diagnostic(
+            "error-detail-upload-interrupted",
+            "upload task finished before all chunks were sent",
+        )
+        .into_io(std::io::ErrorKind::Other),
+        Err(e) => ErrorDetail::with_diagnostic(
+            "error-detail-upload-interrupted",
+            format!("upload task ended without a result: {}", e),
+        )
+        .into_io(std::io::ErrorKind::Other),
     }
 }
 
@@ -125,10 +132,8 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                 .as_ref()
                 .is_some_and(|t| t.load(Ordering::Relaxed))
             {
-                upload_result = Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "Upload cancelled",
-                ));
+                upload_result = Err(ErrorDetail::key("error-detail-upload-cancelled")
+                    .into_io(std::io::ErrorKind::Interrupted));
                 break;
             }
 
@@ -172,9 +177,11 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
         // through here, it would commit only the ACKed parts and **finalize a partial file as a
         // finished product**.
         if upload_result.is_ok() && !saw_last {
-            upload_result = Err(std::io::Error::other(
-                "Upload ended before the final chunk was sent",
-            ));
+            upload_result = Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "upload ended before the final chunk was sent",
+            )
+            .into_io(std::io::ErrorKind::Other));
         }
 
         // Run finalization only when all parts were sent successfully (Box's commit, etc.).
@@ -269,10 +276,11 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                     } else {
                         // 4xx and others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
-                        return Err(std::io::Error::other(format!(
-                            "Upload chunk failed ({}): {}",
-                            range, body
-                        )));
+                        return Err(ErrorDetail::with_diagnostic(
+                            "error-detail-upload-failed",
+                            format!("chunk ({}): {}", range, body),
+                        )
+                        .into_io(std::io::ErrorKind::Other));
                     }
                 }
             }
@@ -364,10 +372,11 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                     } else {
                         // 4xx, a 308 for the last chunk, others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
-                        return Err(std::io::Error::other(format!(
-                            "Upload chunk failed ({}): {}",
-                            range, body
-                        )));
+                        return Err(ErrorDetail::with_diagnostic(
+                            "error-detail-upload-failed",
+                            format!("chunk ({}): {}", range, body),
+                        )
+                        .into_io(std::io::ErrorKind::Other));
                     }
                 }
             }
@@ -486,7 +495,11 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                             .await
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                         let part = body.get("part").cloned().ok_or_else(|| {
-                            std::io::Error::other("Box upload part response missing 'part'")
+                            ErrorDetail::with_diagnostic(
+                                "error-detail-server-response-invalid",
+                                "Box upload part response missing 'part'",
+                            )
+                            .into_io(std::io::ErrorKind::Other)
                         })?;
                         if let Ok(mut parts) = self.parts.lock() {
                             parts.push(part);
@@ -501,10 +514,11 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                     } else {
                         // 4xx and others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
-                        return Err(std::io::Error::other(format!(
-                            "Box upload part failed ({}): {}",
-                            range, body
-                        )));
+                        return Err(ErrorDetail::with_diagnostic(
+                            "error-detail-upload-failed",
+                            format!("Box part ({}): {}", range, body),
+                        )
+                        .into_io(std::io::ErrorKind::Other));
                     }
                 }
             }
@@ -519,7 +533,13 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
             let hasher = self
                 .whole_sha1
                 .lock()
-                .map_err(|_| std::io::Error::other("whole-file SHA-1 mutex poisoned"))?
+                .map_err(|_| {
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        "whole-file SHA-1 mutex poisoned",
+                    )
+                    .into_io(std::io::ErrorKind::Other)
+                })?
                 .clone();
             let digest = hasher.finalize();
             format!(
@@ -570,10 +590,11 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                         .await;
                     } else {
                         let body = r.text().await.unwrap_or_default();
-                        return Err(std::io::Error::other(format!(
-                            "Box upload commit failed: HTTP {} - {}",
-                            status, body
-                        )));
+                        return Err(ErrorDetail::with_diagnostic(
+                            "error-detail-upload-failed",
+                            format!("Box commit: HTTP {} - {}", status, body),
+                        )
+                        .into_io(std::io::ErrorKind::Other));
                     }
                 }
             }

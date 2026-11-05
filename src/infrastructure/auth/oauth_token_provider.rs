@@ -99,7 +99,9 @@ impl OAuthTokenProvider {
         match outcome {
             CallbackOutcome::Success(code) => Ok(code),
             CallbackOutcome::Denied => Err(AppError::AuthenticationCancelled),
-            CallbackOutcome::Failed(detail) => Err(AppError::AuthenticationError(detail.into())),
+            CallbackOutcome::Failed(detail) => Err(AppError::AuthenticationError(
+                ErrorDetail::with_diagnostic("error-detail-sign-in-failed", detail),
+            )),
         }
     }
 
@@ -397,9 +399,10 @@ impl OAuthTokenProvider {
                 .get("error_description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown error");
-            return Err(AppError::AuthenticationError(
-                format!("{}: {}", error, desc).into(),
-            ));
+            return Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                "error-detail-sign-in-failed",
+                format!("{}: {}", error, desc),
+            )));
         }
 
         let expires_in = json
@@ -667,9 +670,10 @@ impl OAuthTokenProvider {
                 .get("error_description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(AppError::AuthenticationError(
-                format!("{}: {}", error, desc).into(),
-            ));
+            return Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                "error-detail-sign-in-failed",
+                format!("{}: {}", error, desc),
+            )));
         }
 
         let expires_in = json
@@ -727,7 +731,10 @@ impl OAuthTokenProvider {
                     .copied()
                     .or_else(|| e.downcast_ref::<String>().map(|s| s.as_str()))
                     .unwrap_or("<unknown panic>");
-                AppError::AuthenticationError(format!("auth async thread panicked: {msg}").into())
+                AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    format!("auth async thread panicked: {msg}"),
+                ))
             })?
         })
     }

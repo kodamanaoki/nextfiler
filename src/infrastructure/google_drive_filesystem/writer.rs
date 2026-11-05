@@ -1,5 +1,5 @@
 use super::provider::extract_file_id;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy, UploadChunk};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
@@ -114,10 +114,11 @@ async fn do_simple_put(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(io::Error::other(format!(
-            "Google Drive upload failed: HTTP {} - {}",
-            status, body
-        )));
+        return Err(ErrorDetail::with_diagnostic(
+            "error-detail-upload-failed",
+            format!("Google Drive upload: HTTP {} - {}", status, body),
+        )
+        .into_io(io::ErrorKind::Other));
     }
     Ok(())
 }
@@ -144,16 +145,23 @@ async fn create_resumable_session(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(io::Error::other(format!(
-            "Failed to create resumable session: HTTP {} - {}",
-            status, body
-        )));
+        return Err(ErrorDetail::with_diagnostic(
+            "error-detail-upload-failed",
+            format!("create resumable session: HTTP {} - {}", status, body),
+        )
+        .into_io(io::ErrorKind::Other));
     }
     let location = resp
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| io::Error::other("resumable session response missing Location header"))?
+        .ok_or_else(|| {
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                "resumable session response missing Location header",
+            )
+            .into_io(io::ErrorKind::Other)
+        })?
         .to_string();
     Ok(location)
 }
@@ -243,10 +251,11 @@ impl Write for GoogleDriveWriter {
                                 is_last: false,
                             })
                             .map_err(|e| {
-                                io::Error::other(format!(
-                                    "Upload task terminated unexpectedly: {}",
-                                    e
-                                ))
+                                ErrorDetail::with_diagnostic(
+                                    "error-detail-upload-interrupted",
+                                    format!("upload task terminated unexpectedly: {}", e),
+                                )
+                                .into_io(io::ErrorKind::Other)
                             })?;
                         // The ACK channel is cut = the background finished first. The disconnection
                         // itself is only a symptom, so return the real failure reason that was
@@ -300,13 +309,21 @@ impl Write for GoogleDriveWriter {
                             is_last: true,
                         })
                         .map_err(|e| {
-                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
+                            ErrorDetail::with_diagnostic(
+                                "error-detail-upload-interrupted",
+                                format!("upload task terminated unexpectedly: {}", e),
+                            )
+                            .into_io(io::ErrorKind::Other)
                         })?;
                 }
                 // Drop the sender to release the background task.
                 *tx = None;
                 result_rx.recv().map_err(|e| {
-                    io::Error::other(format!("Upload task did not return a result: {}", e))
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
+                        format!("upload task did not return a result: {}", e),
+                    )
+                    .into_io(io::ErrorKind::Other)
                 })?
             }
         }

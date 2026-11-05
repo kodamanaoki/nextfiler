@@ -11,7 +11,7 @@
 use super::models::{DropboxEntry, ListFolderResponse, path_display_to_url, url_to_api_path};
 use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
 use crate::domain::auth::ServiceType;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     FileSystem, FileType, SearchableFileSystem, TrashedItem, VecSink, WebOpenableFileSystem,
     WritableFileSystem, collect_directory,
@@ -2358,6 +2358,13 @@ fn untrash_folder_in_progress_times_out_and_stops() {
     restore.assert();
     mkdir.assert();
     assert!(matches!(result, Err(AppError::DropboxError(_))));
+    // The give-up error names the path that is still being restored.
+    let m = result.unwrap_err().to_string();
+    assert!(
+        m.contains(&ErrorDetail::key("error-detail-restore-in-progress").to_string()),
+        "{m}"
+    );
+    assert!(m.contains("a.txt"), "{m}");
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
 }
 

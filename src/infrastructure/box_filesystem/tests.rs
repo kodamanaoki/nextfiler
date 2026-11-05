@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::auth::ServiceType;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     EmptyDirRemoval, FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem,
     WritableFileSystem,
@@ -984,6 +984,37 @@ async fn untrash_forbidden_and_not_active_is_error() {
         .await;
     let err = untrash(&server.url(), "9").await.unwrap_err();
     assert!(matches!(err, AppError::BoxError(_)), "{err:?}");
+}
+
+/// A failure that goes through `check_box_response` carries the shared catalog sentence, and the
+/// status and the body stay in the diagnostic token.
+/// Fails when: the key is lost (an English sentence comes back) / the status or the body is dropped.
+#[tokio::test]
+async fn http_failure_is_the_shared_sentence_with_status_and_body() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", "/boom")
+        .with_status(500)
+        .with_body("quota-body-marker")
+        .create_async()
+        .await;
+    let client = client();
+    let resp = client
+        .get(format!("{}/boom", server.url()))
+        .send()
+        .await
+        .unwrap();
+    let err = provider::check_box_response(resp, "probe")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::BoxError(_)), "{err:?}");
+    let m = err.to_string();
+    assert!(
+        m.contains(&ErrorDetail::key("error-detail-server-operation-failed").to_string()),
+        "{m}"
+    );
+    assert!(m.contains("500"), "{m}");
+    assert!(m.contains("quota-body-marker"), "{m}");
 }
 
 /// An ordinary deletion via the FS is a DELETE (sent to the trash), and returns material with

@@ -392,7 +392,7 @@ to a renamed copy or deleting the destination).
 
 **Constraints**:
 
-- Only within the same drive is supported. A cross-drive copy is `AppError::SharePointError("Cross-drive copy/move is not supported")`
+- Only within the same drive is supported. A cross-drive copy is `AppError::SharePointError(ErrorDetail::key("error-detail-graph-cross-drive"))`
   (a judgment shared by copy/move. `SharePointProvider::dest_parent_reference` detects `src_ctx.drive_id != dest_ctx.drive_id` and returns it)
 - If the copy source is the root of the drive (document library) itself, it is stopped with `AppError::Unsupported`
   (`graph_filesystem::ensure_not_drive_root`; shared by copy/move). A root cannot be copied or moved as a driveItem, and
@@ -433,7 +433,7 @@ OneDrive Consumer) is stopped before sending with `AppError::OverwriteUnsupporte
 [ext-report]: https://github.com/OneDrive/onedrive-api-docs/issues/1383
 
 **Constraints**: Only within the same drive is supported. A cross-drive move gives the same error as copy,
-`"Cross-drive copy/move is not supported"` (the judgment is integrated into `dest_parent_reference`).
+`error-detail-graph-cross-drive` (the judgment is integrated into `dest_parent_reference`).
 When the move source is the drive root itself, it is the same `AppError::Unsupported` as copy.
 
 ### 5.6 Duplicate operation (`duplicate_item`)
@@ -524,15 +524,15 @@ Internal `serde` structs used to deserialize Graph API responses:
 
 | Error situation | Cause | User notification |
 | --- | --- | --- |
-| Authentication not completed | `sharepoint_fs` is `None` | `"SharePoint is not configured or not logged in"` |
-| Site resolution failed | Invalid URL / insufficient permission | `"Failed to resolve site: {details}"` |
-| Drive not found | A nonexistent library name | `"Drive not found: {name}"` |
-| Item ID resolution failed | A nonexistent path | `"Failed to resolve item ID: {details}"` |
-| API error | Network / server error | `"Graph API error: {details}"` |
-| Copy failed | Cross-drive / insufficient permission | `"Failed to copy item: {details}"` |
-| Move failed | Cross-drive / insufficient permission | `"Failed to move item: {details}"` |
-| Rename failed | Insufficient permission / duplicate name | `"Failed to rename: {details}"` |
-| Upload failed | Session creation / chunk failure | `"Failed to upload to Graph drive: {details}"` (`graph_filesystem/upload.rs`) |
+| Authentication not completed | `sharepoint_fs` is `None` | `error-detail-service-not-signed-in` |
+| Site resolution failed | Invalid URL / insufficient permission | `error-detail-server-operation-failed` (`{$detail}`: `resolve site: …`) |
+| Drive not found | A nonexistent library name | `error-detail-graph-drive-not-found` |
+| Item ID resolution failed | A nonexistent path | `error-detail-server-operation-failed` (`{$detail}`: `resolve item id: …`) |
+| API error | Network / server error | `error-detail-server-operation-failed` (`{$detail}` is the operation name and the response body) |
+| Copy failed | Cross-drive / insufficient permission | `error-detail-server-operation-failed` (`{$detail}`: `copy item: …`) |
+| Move failed | Cross-drive / insufficient permission | `error-detail-server-operation-failed` (`{$detail}`: `move item: …`) |
+| Rename failed | Insufficient permission / duplicate name | `error-detail-server-operation-failed` (`{$detail}`: `rename: …`) |
+| Upload failed | Session creation / chunk failure | `error-detail-upload-failed` (`graph_filesystem/upload.rs`) |
 | Cancellation | User action | `AppError::OperationCancelled` |
 
 ### 7.3 Unsupported operations

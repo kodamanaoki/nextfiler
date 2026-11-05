@@ -1,5 +1,5 @@
 use super::provider::{create_upload_session, extract_file_id, upload_base};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{BoxChunkStrategy, ChunkUploader, UploadChunk};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
@@ -133,10 +133,11 @@ async fn do_simple_upload(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(io::Error::other(format!(
-            "Box upload failed: HTTP {} - {}",
-            status, body
-        )));
+        return Err(ErrorDetail::with_diagnostic(
+            "error-detail-upload-failed",
+            format!("Box upload: HTTP {} - {}", status, body),
+        )
+        .into_io(io::ErrorKind::Other));
     }
     Ok(())
 }
@@ -232,10 +233,11 @@ impl Write for BoxWriter {
                                 is_last: false,
                             })
                             .map_err(|e| {
-                                io::Error::other(format!(
-                                    "Upload task terminated unexpectedly: {}",
-                                    e
-                                ))
+                                ErrorDetail::with_diagnostic(
+                                    "error-detail-upload-interrupted",
+                                    format!("upload task terminated unexpectedly: {}", e),
+                                )
+                                .into_io(io::ErrorKind::Other)
                             })?;
                         // The ACK channel closing = the background finished first. The
                         // disconnection itself is a symptom, so return the real reason for the
@@ -286,13 +288,21 @@ impl Write for BoxWriter {
                             is_last: true,
                         })
                         .map_err(|e| {
-                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
+                            ErrorDetail::with_diagnostic(
+                                "error-detail-upload-interrupted",
+                                format!("upload task terminated unexpectedly: {}", e),
+                            )
+                            .into_io(io::ErrorKind::Other)
                         })?;
                 }
                 // Drop the sender to release the background task (the commit runs).
                 *tx = None;
                 result_rx.recv().map_err(|e| {
-                    io::Error::other(format!("Upload task did not return a result: {}", e))
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
+                        format!("upload task did not return a result: {}", e),
+                    )
+                    .into_io(io::ErrorKind::Other)
                 })?
             }
         }

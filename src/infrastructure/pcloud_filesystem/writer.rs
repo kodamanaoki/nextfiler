@@ -1,6 +1,6 @@
 use super::models::UploadResponse;
 use super::provider::{build_url, check_result, empty_upload_form, read_json};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -69,10 +69,16 @@ impl Write for PCloudWriter {
         // `write_all` treats `ErrorKind::Interrupted` as a signal to retry, which loops forever.
         if is_cancelled(&self.cancel) {
             self.target = None;
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         let Some(spool) = self.spool.as_mut() else {
-            return Err(io::Error::other("pCloud upload already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "pCloud upload already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         spool.write_all(buf)?;
         self.written += buf.len() as u64;
@@ -87,7 +93,9 @@ impl Write for PCloudWriter {
             return Ok(());
         };
         if is_cancelled(&self.cancel) {
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         spool.flush()?;
         spool.seek(SeekFrom::Start(0))?;
@@ -118,15 +126,18 @@ impl futures_core::Stream for SpoolStream {
             return Poll::Ready(None);
         }
         if is_cancelled(&self.cancel) {
-            return Poll::Ready(Some(Err(io::Error::other("upload cancelled"))));
+            return Poll::Ready(Some(Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            )));
         }
         let want = (self.remaining as usize).min(SEND_CHUNK);
         let mut buf = vec![0u8; want];
         match self.file.read(&mut buf) {
-            Ok(0) => Poll::Ready(Some(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+            Ok(0) => Poll::Ready(Some(Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
                 "spool file ended before the announced length",
-            )))),
+            )
+            .into_io(io::ErrorKind::UnexpectedEof)))),
             Ok(n) => {
                 buf.truncate(n);
                 self.remaining -= n as u64;
@@ -189,15 +200,25 @@ async fn upload(
         .bearer_auth(&target.token)
         .send()
         .await
-        .map_err(|e| AppError::PCloudError(format!("uploadfile: {e}").into()))?;
+        .map_err(|e| {
+            AppError::PCloudError(ErrorDetail::with_diagnostic(
+                "error-detail-upload-failed",
+                format!("uploadfile: {e}"),
+            ))
+        })?;
     let value = read_json(resp, "uploadfile").await?;
     let value = check_result("uploadfile", value, &target.subject)?;
-    let parsed: UploadResponse = serde_json::from_value(value)
-        .map_err(|e| AppError::PCloudError(format!("uploadfile: JSON parse error: {e}").into()))?;
+    let parsed: UploadResponse = serde_json::from_value(value).map_err(|e| {
+        AppError::PCloudError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("uploadfile: JSON parse error: {e}"),
+        ))
+    })?;
     if parsed.metadata.is_empty() {
-        return Err(AppError::PCloudError(
-            "uploadfile: empty metadata in response".to_string().into(),
-        ));
+        return Err(AppError::PCloudError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            "uploadfile: empty metadata in response",
+        )));
     }
     Ok(())
 }

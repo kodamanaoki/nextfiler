@@ -29,7 +29,7 @@
 //! was sent partway leaves nothing at the destination (overwriting an existing file also happens
 //! through `ov` of `p`, so drop leaves the existing file unchanged).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::mega_filesystem::client::{MegaClient, RawNode, UploadChunkResponse};
@@ -187,19 +187,18 @@ impl<R: Read> DecryptingReader<R> {
     fn finish(&mut self) -> io::Result<()> {
         self.finished = true;
         if self.pos < self.total {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "MEGA download ended after {} of {} bytes",
-                    self.pos, self.total
-                ),
-            ));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-download-failed",
+                format!("ended after {} of {} bytes", self.pos, self.total),
+            )
+            .into_io(io::ErrorKind::UnexpectedEof));
         }
         if self.verify && condense_macs(&self.macs, &self.key.aes_key) != self.key.meta_mac {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MEGA download failed the integrity check (MAC mismatch)",
-            ));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-mega-integrity",
+                "MAC mismatch",
+            )
+            .into_io(io::ErrorKind::InvalidData));
         }
         Ok(())
     }
@@ -231,6 +230,11 @@ impl<R: Read> Read for DecryptingReader<R> {
 }
 
 // ─── Upload ──────────────────────────────────────────────────────────
+
+/// The error of an upload stopped by the user.
+fn upload_cancelled() -> io::Error {
+    ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+}
 
 /// The destination of an upload, and what is needed to turn it into a node.
 pub struct UploadTarget {
@@ -287,9 +291,11 @@ impl ChunkPipeline {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = done_tx.send(Err(io::Error::other(format!(
-                        "failed to build the Tokio runtime for the MEGA upload: {e}"
-                    ))));
+                    let _ = done_tx.send(Err(ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Tokio runtime for the MEGA upload: {e}"),
+                    )
+                    .into_io(io::ErrorKind::Other)));
                     return;
                 }
             };
@@ -297,7 +303,7 @@ impl ChunkPipeline {
                 let mut token = None;
                 while let Some(chunk) = rx.recv().await {
                     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(io::Error::other("upload cancelled"));
+                        return Err(upload_cancelled());
                     }
                     let mut attempt = 0;
                     let response = loop {
@@ -327,8 +333,13 @@ impl ChunkPipeline {
                 }
                 // The sender end went down. The marker of commitment (all chunks have been sent) is
                 // held by the caller, so only the presence or absence of the token is returned here.
-                token
-                    .ok_or_else(|| io::Error::other("MEGA upload ended without a completion token"))
+                token.ok_or_else(|| {
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
+                        "no completion token",
+                    )
+                    .into_io(io::ErrorKind::Other)
+                })
             });
             let _ = done_tx.send(outcome);
         });
@@ -353,13 +364,18 @@ impl ChunkPipeline {
         self.tx.take();
         match self.done.recv() {
             Ok(Err(e)) => e,
-            _ => io::Error::other("MEGA upload aborted"),
+            _ => ErrorDetail::with_diagnostic("error-detail-upload-interrupted", "aborted")
+                .into_io(io::ErrorKind::Other),
         }
     }
 
     fn send(&mut self, offset: u64, body: Vec<u8>) -> io::Result<()> {
         let Some(tx) = self.tx.as_ref() else {
-            return Err(io::Error::other("MEGA upload already finished"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "MEGA upload already finished",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         // If full, block to apply backpressure (the caller is the job's worker thread).
         if tx.blocking_send(Chunk { offset, body }).is_err() {
@@ -371,10 +387,14 @@ impl ChunkPipeline {
     fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
             let Some((start, len)) = self.current else {
-                return Err(io::Error::other(format!(
-                    "MEGA upload received more than the declared {} bytes",
-                    self.size
-                )));
+                return Err(ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    format!(
+                        "MEGA upload received more than the declared {} bytes",
+                        self.size
+                    ),
+                )
+                .into_io(io::ErrorKind::Other));
             };
             let room = (len as usize) - self.buf.len();
             let take = room.min(data.len());
@@ -395,11 +415,15 @@ impl ChunkPipeline {
     /// Confirms that all chunks have been sent, and returns the completion token and the meta MAC.
     fn finish(mut self) -> io::Result<(String, [u8; 8])> {
         if self.sent != self.size || self.current.is_some() {
-            return Err(io::Error::other(format!(
-                "MEGA upload got {} of the declared {} bytes",
-                self.sent + self.buf.len() as u64,
-                self.size
-            )));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                format!(
+                    "got {} of the declared {} bytes",
+                    self.sent + self.buf.len() as u64,
+                    self.size
+                ),
+            )
+            .into_io(io::ErrorKind::Other));
         }
         if self.size == 0 {
             // Even for 0 bytes, sending an empty POST once returns a completion token (measurement).
@@ -409,9 +433,11 @@ impl ChunkPipeline {
         let token = match self.done.recv() {
             Ok(result) => result?,
             Err(_) => {
-                return Err(io::Error::other(
-                    "the MEGA upload thread ended without reporting a result",
-                ));
+                return Err(ErrorDetail::with_diagnostic(
+                    "error-detail-upload-interrupted",
+                    "the upload thread ended without reporting a result",
+                )
+                .into_io(io::ErrorKind::Other));
             }
         };
         Ok((token, condense_macs(&self.macs, &self.key)))
@@ -532,7 +558,7 @@ impl MegaWriter {
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
                     if self.is_cancelled() {
-                        return Err(io::Error::other("upload cancelled"));
+                        return Err(upload_cancelled());
                     }
                     let n = reader.read(&mut buf)?;
                     if n == 0 {
@@ -544,7 +570,7 @@ impl MegaWriter {
             }
         };
         if self.is_cancelled() {
-            return Err(io::Error::other("upload cancelled"));
+            return Err(upload_cancelled());
         }
         let (token, meta_mac) = pipeline.finish()?;
 
@@ -566,7 +592,11 @@ impl MegaWriter {
             .and_then(|r| r)
             .map_err(|e| e.to_io_error(io::ErrorKind::Other))?;
         if created.is_empty() {
-            return Err(io::Error::other("MEGA did not return the uploaded node"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                "MEGA did not return the uploaded node",
+            )
+            .into_io(io::ErrorKind::Other));
         }
         if let Some(on_created) = self.on_created.take() {
             on_created(&created);
@@ -581,7 +611,7 @@ impl Write for MegaWriter {
             self.abort();
             // `ErrorKind::Interrupted` is not used, because `write_all` treats it as a signal to
             // retry and it would loop forever (the same judgment as the Seafile / S3 writers).
-            return Err(io::Error::other("upload cancelled"));
+            return Err(upload_cancelled());
         }
         if buf.is_empty() {
             return Ok(0);
@@ -589,7 +619,11 @@ impl Write for MegaWriter {
         let result = match &mut self.mode {
             Mode::Streaming(pipeline) => pipeline.push(buf),
             Mode::Spooling(file) => file.write_all(buf),
-            Mode::Done => Err(io::Error::other("MEGA upload stream already finalized")),
+            Mode::Done => Err(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "MEGA upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other)),
         };
         if let Err(e) = result {
             self.abort();

@@ -150,6 +150,19 @@ pub fn rel(path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Whether a source file only exists for tests.
+pub fn is_test_path(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    rel.starts_with("tests/")
+        || rel.starts_with("src/tests/")
+        || rel.contains("/tests/")
+        || rel.contains("_test/")
+        || base == "tests.rs"
+        || base == "mock.rs"
+        || base.ends_with("_tests.rs")
+        || base.ends_with("_test.rs")
+}
+
 pub fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1
 }

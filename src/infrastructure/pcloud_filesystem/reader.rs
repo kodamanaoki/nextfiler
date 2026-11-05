@@ -1,5 +1,5 @@
 use super::models::FileLink;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::cloud_primitives::{check_rest_response, spawn_streaming_download};
 use std::io::Read;
 
@@ -10,7 +10,10 @@ use std::io::Read;
 /// is used as is.
 pub(super) fn download_url(link: &FileLink) -> Result<String, AppError> {
     let host = link.hosts.first().ok_or_else(|| {
-        AppError::PCloudError("getfilelink: no hosts in response".to_string().into())
+        AppError::PCloudError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            "getfilelink: no hosts in response",
+        ))
     })?;
     if host.starts_with("http://") || host.starts_with("https://") {
         Ok(format!("{host}{}", link.path))
@@ -34,7 +37,10 @@ pub fn open_read(
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("(failed to read body: {})", e));
-            AppError::PCloudError(format!("download: HTTP {status} - {body}").into())
+            AppError::PCloudError(ErrorDetail::with_diagnostic(
+                "error-detail-download-failed",
+                format!("download: HTTP {status} - {body}"),
+            ))
         })
         .await
     })

@@ -63,7 +63,7 @@ use std::fs;
 use nextfiler::infrastructure::i18n::contains_japanese;
 
 mod common;
-use common::{Lexed, lex, line_of, rel, rust_files};
+use common::{Lexed, is_test_path, lex, line_of, rel, rust_files};
 
 // ---------------------------------------------------------------------------
 // Carving out `AppError::<variant>( … )`
@@ -472,25 +472,6 @@ fn scanner_handles_nested_error_construction() {
 // A literal bound to a variable before it reaches the payload is not seen, as with the Japanese
 // check.
 
-/// How many English literals are still waiting to move to the catalogs (#2972).
-///
-/// The migration runs over several PRs, so this is an exact count rather than zero: a new literal
-/// fails right away, and a moved one has to lower this. When it reaches 0 the constant goes away.
-const REMAINING_ENGLISH_PROSE: usize = 160;
-
-/// Whether a source file only exists for tests.
-fn is_test_path(rel: &str) -> bool {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    rel.starts_with("tests/")
-        || rel.starts_with("src/tests/")
-        || rel.contains("/tests/")
-        || rel.contains("_test/")
-        || base == "tests.rs"
-        || base == "mock.rs"
-        || base.ends_with("_tests.rs")
-        || base.ends_with("_test.rs")
-}
-
 /// The byte ranges of the items carrying `#[cfg(test)]` that have a body in this file.
 fn test_item_ranges(masked: &str) -> Vec<(usize, usize)> {
     const ATTRIBUTE: &str = "#[cfg(";
@@ -632,7 +613,7 @@ fn english_prose_in(src: &str) -> Vec<(usize, String, String)> {
 }
 
 #[test]
-fn app_error_payloads_carry_no_english_prose_beyond_the_remaining_count() {
+fn app_error_payloads_carry_no_english_prose() {
     let mut report = String::new();
     let mut count = 0usize;
     let mut files = 0usize;
@@ -653,11 +634,10 @@ fn app_error_payloads_carry_no_english_prose_beyond_the_remaining_count() {
 
     assert!(files >= 300, "only {files} production files were scanned");
     assert!(
-        count == REMAINING_ENGLISH_PROSE,
-        "{count} English literals in error payloads (expected {REMAINING_ENGLISH_PROSE}). A new one \
-         shows English under every locale: add an `error-detail-*` key to every catalog and pass \
-         `ErrorDetail::key`, or `ErrorDetail::with_diagnostic` for a technical token the user cannot \
-         act on. If you moved some to the catalogs, lower `REMAINING_ENGLISH_PROSE`:\n{report}"
+        count == 0,
+        "{count} English literals in error payloads. They show English under every locale: add an \
+         `error-detail-*` key to every catalog and pass `ErrorDetail::key`, or \
+         `ErrorDetail::with_diagnostic` for a technical token the user cannot act on:\n{report}"
     );
 }
 

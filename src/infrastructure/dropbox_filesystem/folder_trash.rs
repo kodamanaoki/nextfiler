@@ -29,7 +29,7 @@ use super::models::url_to_api_path;
 use super::provider::{
     check_dropbox_response, is_path_conflict_summary, is_path_not_found_summary, post_json,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -194,7 +194,10 @@ impl FolderManifest {
             return Ok(None);
         };
         serde_json::from_str(json).map(Some).map_err(|e| {
-            AppError::DropboxError(format!("restore: invalid folder key — {e}").into())
+            AppError::DropboxError(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("restore: invalid folder key — {e}"),
+            ))
         })
     }
 }
@@ -238,9 +241,10 @@ pub(super) async fn list_tree(
         if summary_starts(&body, "path/not_folder") {
             return Ok(Tree::NotFolder);
         }
-        return Err(AppError::DropboxError(
-            format!("list_folder: HTTP 409 — {body}").into(),
-        ));
+        return Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("list_folder: HTTP 409 — {body}"),
+        )));
     }
     let mut v: serde_json::Value =
         json_of(check_dropbox_response(resp, "list_folder").await?).await?;
@@ -421,9 +425,10 @@ async fn restore_file(
         return Ok(FileRestore::Gone);
     }
     if !summary_starts(&body, "in_progress") {
-        return Err(AppError::DropboxError(
-            format!("restore: HTTP 409 — {body}").into(),
-        ));
+        return Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("restore: HTTP 409 — {body}"),
+        )));
     }
     // Accepted but not finished. Calling again would make a duplicate, so wait until it is live
     // with the same id.
@@ -433,13 +438,10 @@ async fn restore_file(
             return Ok(FileRestore::Restored);
         }
         if start.elapsed() >= IN_PROGRESS_WAIT {
-            return Err(AppError::DropboxError(
-                format!(
-                    "restore: still in progress after {}s — {path}",
-                    IN_PROGRESS_WAIT.as_secs()
-                )
-                .into(),
-            ));
+            return Err(AppError::DropboxError(ErrorDetail::key_with(
+                "error-detail-restore-in-progress",
+                vec![("path", path.to_string())],
+            )));
         }
         check_cancel(cancel)?;
         tokio::time::sleep(IN_PROGRESS_POLL).await;
@@ -458,9 +460,10 @@ async fn is_live_with_id(http: &CloudHttp<'_>, path: &str, id: &str) -> Result<b
         return if is_path_not_found_summary(&body) {
             Ok(false)
         } else {
-            Err(AppError::DropboxError(
-                format!("get_metadata: HTTP 409 — {body}").into(),
-            ))
+            Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("get_metadata: HTTP 409 — {body}"),
+            )))
         };
     }
     let v = json_of(check_dropbox_response(resp, "get_metadata").await?).await?;
@@ -485,9 +488,10 @@ async fn create_folder_if_missing(http: &CloudHttp<'_>, api_path: &str) -> Resul
             let name = api_path.rsplit('/').next().unwrap_or(api_path).to_string();
             return Err(AppError::AlreadyExists(name));
         }
-        return Err(AppError::DropboxError(
-            format!("create_folder_v2: HTTP 409 — {body}").into(),
-        ));
+        return Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("create_folder_v2: HTTP 409 — {body}"),
+        )));
     }
     check_dropbox_response(resp, "create_folder_v2").await?;
     Ok(())

@@ -20,7 +20,7 @@
 //! | -16 | EBLOCKED | `MegaError` |
 //! | Others | — | `MegaError("<code name>")` |
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use reqwest::StatusCode;
 
 /// A single negative code returned by MEGA's API. A type for the caller to tell a failure of an
@@ -108,17 +108,16 @@ pub fn map_api_error(code: i64, context: &str) -> AppError {
         API_EEXIST => AppError::AlreadyExists(message),
         API_ESID => AppError::Unauthorized,
         API_EOVERQUOTA | API_EGOINGOVERQUOTA | API_EPAYWALL => AppError::MegaError(
-            format!(
-                "{message} — the MEGA storage quota is exceeded or the account is over its limit"
-            )
-            .into(),
+            ErrorDetail::with_diagnostic("error-detail-mega-storage-quota", message),
         ),
-        API_EKEY => {
-            AppError::MegaError(format!("{message} — integrity (cryptographic) error").into())
-        }
-        API_EBLOCKED => AppError::MegaError(
-            format!("{message} — the resource or account is blocked by MEGA").into(),
-        ),
+        API_EKEY => AppError::MegaError(ErrorDetail::with_diagnostic(
+            "error-detail-mega-integrity",
+            message,
+        )),
+        API_EBLOCKED => AppError::MegaError(ErrorDetail::with_diagnostic(
+            "error-detail-mega-blocked",
+            message,
+        )),
         _ => AppError::MegaError(message.into()),
     }
 }
@@ -128,13 +127,17 @@ pub fn map_api_error(code: i64, context: &str) -> AppError {
 /// if one waits).
 pub fn transfer_quota_error(context: &str, time_left_secs: Option<u64>) -> AppError {
     match time_left_secs {
-        Some(secs) => AppError::MegaError(
-            format!("{context}: the MEGA transfer quota is exceeded; try again in {secs} seconds")
-                .into(),
-        ),
-        None => {
-            AppError::MegaError(format!("{context}: the MEGA transfer quota is exceeded").into())
-        }
+        Some(secs) => AppError::MegaError(ErrorDetail::key_with(
+            "error-detail-mega-transfer-quota-wait",
+            vec![
+                ("seconds", secs.to_string()),
+                ("detail", context.to_string()),
+            ],
+        )),
+        None => AppError::MegaError(ErrorDetail::with_diagnostic(
+            "error-detail-mega-transfer-quota",
+            context,
+        )),
     }
 }
 
@@ -148,7 +151,10 @@ pub fn map_http_status(status: StatusCode, time_left_secs: Option<u64>, context:
         509 => transfer_quota_error(context, time_left_secs),
         404 | 410 => AppError::PathNotFound(message),
         403 => AppError::PermissionDenied(message),
-        _ => AppError::MegaError(message.into()),
+        _ => AppError::MegaError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            message,
+        )),
     }
 }
 

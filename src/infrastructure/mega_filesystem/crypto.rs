@@ -19,7 +19,7 @@ use base64::Engine as _;
 use num_bigint::BigUint;
 use sha2::Sha512;
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -35,10 +35,10 @@ const PW_KEY_V1_INIT: [u8; 16] = [
 /// An error representing invalid cryptographic input (length, format). No dedicated variant is
 /// added to `AppError`.
 fn invalid(message: impl Into<String>) -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        message.into(),
-    ))
+    AppError::Io(
+        ErrorDetail::with_diagnostic("error-detail-mega-integrity", message)
+            .into_io(std::io::ErrorKind::InvalidData),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

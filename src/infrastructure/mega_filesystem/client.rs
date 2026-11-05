@@ -51,7 +51,7 @@ use super::error::{
     MegaApiError, map_api_error, map_http_status, map_reqwest_error, transfer_quota_error,
 };
 use super::hashcash;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::http_client;
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -82,11 +82,19 @@ const SEQ_MODULUS: u64 = 141_167_095_653_376;
 
 /// An error representing invalid input (the shape of the server response differs from what was
 /// expected).
+/// The session saved on this computer is unusable, and signing in again is the way out.
+fn invalid_session(token: &str) -> AppError {
+    AppError::Io(
+        ErrorDetail::with_diagnostic("error-detail-mega-session-invalid", token)
+            .into_io(std::io::ErrorKind::InvalidData),
+    )
+}
+
 fn invalid(message: impl Into<String>) -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        message.into(),
-    ))
+    AppError::Io(
+        ErrorDetail::with_diagnostic("error-detail-server-response-invalid", message)
+            .into_io(std::io::ErrorKind::InvalidData),
+    )
 }
 
 /// The retry policy. It holds the upper limit on attempts and the base value of the wait (shrunk to
@@ -419,9 +427,13 @@ impl MegaClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
-                AppError::Io(std::io::Error::other(format!(
-                    "failed to build the MEGA HTTP client: {e}"
-                )))
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("MEGA HTTP client: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )
             })?;
         let start: u64 = rand::random::<u64>() % SEQ_MODULUS;
         Ok(Self {
@@ -512,8 +524,15 @@ impl MegaClient {
         commands: &[Value],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<CommandResult>> {
-        let body = serde_json::to_string(commands)
-            .map_err(|e| invalid(format!("cannot serialize the request: {e}")))?;
+        let body = serde_json::to_string(commands).map_err(|e| {
+            AppError::Io(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    format!("cannot serialize the request: {e}"),
+                )
+                .into_io(std::io::ErrorKind::InvalidData),
+            )
+        })?;
         // Use the same id and the same body on a resend too (idempotency).
         let id = self.next_id();
         let mut url = format!("{}/cs?id={id}", self.api_base);
@@ -562,17 +581,16 @@ impl MegaClient {
 
             if status.as_u16() == 402 {
                 let header = hashcash.ok_or_else(|| {
-                    AppError::MegaError(
-                        "HTTP 402 without an X-Hashcash challenge"
-                            .to_string()
-                            .into(),
-                    )
+                    AppError::MegaError(ErrorDetail::with_diagnostic(
+                        "error-detail-server-operation-failed",
+                        "HTTP 402 without an X-Hashcash challenge",
+                    ))
                 })?;
                 hashcash_rounds += 1;
                 if hashcash_rounds > self.policy.max_hashcash_rounds {
-                    return Err(AppError::MegaError(
-                        "MEGA keeps requesting proof of work".to_string().into(),
-                    ));
+                    return Err(AppError::MegaError(ErrorDetail::key(
+                        "error-detail-mega-proof-of-work",
+                    )));
                 }
                 let challenge = hashcash::parse_challenge(&header)?;
                 let nonce =
@@ -583,10 +601,10 @@ impl MegaClient {
             if status.as_u16() == 500 {
                 failures += 1;
                 if failures >= self.policy.max_attempts {
-                    return Err(AppError::MegaError(
-                        format!("MEGA request: HTTP {status} (gave up after {failures} attempts)")
-                            .into(),
-                    ));
+                    return Err(AppError::MegaError(ErrorDetail::with_diagnostic(
+                        "error-detail-server-operation-failed",
+                        format!("MEGA request: HTTP {status} (gave up after {failures} attempts)"),
+                    )));
                 }
                 sleep_cancellable(self.policy.backoff(failures), cancel).await?;
                 continue;
@@ -659,7 +677,15 @@ impl MegaClient {
             tokio::select! {
                 joined = &mut handle => {
                     return joined
-                        .map_err(|e| AppError::Io(std::io::Error::other(format!("hashcash task: {e}"))))?;
+                        .map_err(|e| {
+                            AppError::Io(
+                                ErrorDetail::with_diagnostic(
+                                    "error-detail-unexpected-state",
+                                    format!("hashcash task: {e}"),
+                                )
+                                .into_io(std::io::ErrorKind::Other),
+                            )
+                        })?;
                 }
                 _ = tokio::time::sleep(CANCEL_POLL) => {
                     if is_cancelled(cancel) {
@@ -734,7 +760,15 @@ impl MegaClient {
                 derive_login_keys(version, &password, &email, &salt)
             })
             .await
-            .map_err(|e| AppError::Io(std::io::Error::other(format!("key derivation task: {e}"))))?
+            .map_err(|e| {
+                AppError::Io(
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        format!("key derivation task: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other),
+                )
+            })?
         };
 
         // 3. us
@@ -844,12 +878,12 @@ impl MegaClient {
         let (version, rest) = match blob.len() {
             n if n == 1 + 16 + SID_LEN => {
                 if blob[0] != 1 {
-                    return Err(invalid("unsupported session blob version"));
+                    return Err(invalid_session("unsupported session blob version"));
                 }
                 (1, &blob[1..])
             }
             n if n == 16 + SID_LEN => (0, blob),
-            _ => return Err(invalid("unrecognized session blob")),
+            _ => return Err(invalid_session("unrecognized session blob")),
         };
         let (stored_master, sid_raw) = rest.split_at(16);
         let sid = b64_encode(sid_raw);
@@ -989,10 +1023,10 @@ impl MegaClient {
             if status.as_u16() == 500 {
                 failures += 1;
                 if failures >= self.policy.max_attempts {
-                    return Err(AppError::MegaError(
-                        format!("MEGA sc: HTTP {status} (gave up after {failures} attempts)")
-                            .into(),
-                    ));
+                    return Err(AppError::MegaError(ErrorDetail::with_diagnostic(
+                        "error-detail-server-operation-failed",
+                        format!("MEGA sc: HTTP {status} (gave up after {failures} attempts)"),
+                    )));
                 }
                 sleep_cancellable(self.policy.backoff(failures), cancel).await?;
                 continue;

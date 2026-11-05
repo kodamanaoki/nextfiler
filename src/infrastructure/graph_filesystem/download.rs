@@ -1,5 +1,5 @@
 use super::{GraphFileSystem, GraphProvider};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::graph_api_utils;
@@ -40,11 +40,11 @@ pub(crate) fn open_read<P: GraphProvider>(
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            Err(io::Error::other(format!(
-                "Failed to download from {}: {}",
-                P::SERVICE_NAME,
-                err
-            )))
+            Err(ErrorDetail::with_diagnostic(
+                "error-detail-download-failed",
+                format!("{}: {}", P::SERVICE_NAME, err),
+            )
+            .into_io(io::ErrorKind::Other))
         }
     })
 }

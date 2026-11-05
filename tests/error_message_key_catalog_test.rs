@@ -270,3 +270,234 @@ fn extractor_ignores_other_functions() {
     "#;
     assert_eq!(keys_in_message_key(fixture), vec!["error-only-this"]);
 }
+
+/// The variables each message of an ftl uses (from the `fluent-syntax` AST, so spacing, line breaks
+/// and the branches of a selector all count).
+fn message_variables(source: &str) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    use fluent_syntax::ast;
+
+    fn in_pattern(pattern: &ast::Pattern<&str>, out: &mut BTreeSet<String>) {
+        for element in &pattern.elements {
+            if let ast::PatternElement::Placeable { expression } = element {
+                in_expression(expression, out);
+            }
+        }
+    }
+
+    fn in_inline(inline: &ast::InlineExpression<&str>, out: &mut BTreeSet<String>) {
+        match inline {
+            ast::InlineExpression::VariableReference { id } => {
+                out.insert(id.name.to_string());
+            }
+            ast::InlineExpression::Placeable { expression } => in_expression(expression, out),
+            _ => {}
+        }
+    }
+
+    fn in_expression(expression: &ast::Expression<&str>, out: &mut BTreeSet<String>) {
+        match expression {
+            ast::Expression::Inline(inline) => in_inline(inline, out),
+            ast::Expression::Select { selector, variants } => {
+                in_inline(selector, out);
+                for variant in variants {
+                    in_pattern(&variant.value, out);
+                }
+            }
+        }
+    }
+
+    let resource =
+        fluent_syntax::parser::parse(source).unwrap_or_else(|(resource, _errors)| resource);
+    resource
+        .body
+        .iter()
+        .filter_map(|entry| match entry {
+            ast::Entry::Message(message) => {
+                let mut variables = BTreeSet::new();
+                if let Some(value) = &message.value {
+                    in_pattern(value, &mut variables);
+                }
+                Some((message.id.name.to_string(), variables))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(key, argument names)` of each `ErrorDetail::key` / `key_with` / `with_diagnostic` of a source,
+/// outside `#[cfg(test)]`. A `key_with` whose arguments are not a `vec![…]` written at the call is
+/// left out, as is a call inside another macro: `syn` does not see into those.
+fn detail_constructions(source: &str) -> Vec<(String, BTreeSet<String>)> {
+    use syn::punctuated::Punctuated;
+    use syn::visit::Visit;
+
+    fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| match &attr.meta {
+            syn::Meta::List(list) if list.path.is_ident("cfg") => {
+                let tokens = list.tokens.to_string();
+                tokens.starts_with("test") || tokens.starts_with("all (test")
+            }
+            _ => false,
+        })
+    }
+
+    fn string_of(expr: &syn::Expr) -> Option<String> {
+        match expr {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) => Some(s.value()),
+            _ => None,
+        }
+    }
+
+    fn names_in_vec(expr: &syn::Expr) -> Option<BTreeSet<String>> {
+        let syn::Expr::Macro(mac) = expr else {
+            return None;
+        };
+        if !mac.mac.path.is_ident("vec") {
+            return None;
+        }
+        let items = mac
+            .mac
+            .parse_body_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
+            .ok()?;
+        items
+            .iter()
+            .map(|item| match item {
+                syn::Expr::Tuple(tuple) => tuple.elems.first().and_then(string_of),
+                _ => None,
+            })
+            .collect()
+    }
+
+    struct Calls(Vec<(String, BTreeSet<String>)>);
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if !is_test_only(&node.attrs) {
+                syn::visit::visit_item_mod(self, node);
+            }
+        }
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if !is_test_only(&node.attrs) {
+                syn::visit::visit_item_fn(self, node);
+            }
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            syn::visit::visit_expr_call(self, node);
+            let syn::Expr::Path(func) = &*node.func else {
+                return;
+            };
+            let names: Vec<String> = func
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let [.., ty, constructor] = names.as_slice() else {
+                return;
+            };
+            if ty != "ErrorDetail" {
+                return;
+            }
+            let Some(key) = node.args.first().and_then(string_of) else {
+                return;
+            };
+            let args = match constructor.as_str() {
+                "key" => Some(BTreeSet::new()),
+                "with_diagnostic" => Some(BTreeSet::from(["detail".to_string()])),
+                "key_with" => node.args.iter().nth(1).and_then(names_in_vec),
+                _ => None,
+            };
+            if let Some(args) = args {
+                self.0.push((key, args));
+            }
+        }
+    }
+
+    let file = syn::parse_file(source).expect("a source file should parse as Rust");
+    let mut calls = Calls(Vec::new());
+    calls.visit_file(&file);
+    calls.0
+}
+
+/// A misnamed argument compiles too, and shows `{$detail}` on screen only when that failure
+/// actually happens (#2974).
+#[test]
+fn every_error_detail_construction_passes_the_arguments_its_text_uses() {
+    let mut constructions = Vec::new();
+    for path in common::rust_files() {
+        let rel = common::rel(&path);
+        if common::is_test_path(&rel) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        for (key, args) in detail_constructions(&source) {
+            constructions.push((rel.clone(), key, args));
+        }
+    }
+    assert!(
+        constructions.len() >= 200,
+        "only {} constructions were picked up; the extractor is suspected broken",
+        constructions.len()
+    );
+
+    for catalog in CATALOGS {
+        let text = std::fs::read_to_string(repo_root().join(catalog))
+            .unwrap_or_else(|e| panic!("cannot read {catalog}: {e}"));
+        let variables = message_variables(&text);
+        for (rel, key, args) in &constructions {
+            let Some(used) = variables.get(key) else {
+                continue;
+            };
+            assert_eq!(
+                used, args,
+                "{catalog}: `{key}` uses these variables, but {rel} passes the other set"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_construction_extractor_reads_each_constructor_and_skips_tests() {
+    let source = r#"
+        fn real() {
+            ErrorDetail::key("a-b");
+            ErrorDetail::with_diagnostic("c-d", token);
+            ErrorDetail::key_with("e-f", vec![("name", x), ("path", y)]);
+            ErrorDetail::key_with("g-h", args);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn fixture() { ErrorDetail::key("i-j"); }
+        }
+        #[cfg(all(test, windows))]
+        fn fixture() { ErrorDetail::key("k-l"); }
+    "#;
+    let set = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    assert_eq!(
+        detail_constructions(source),
+        vec![
+            ("a-b".to_string(), set(&[])),
+            ("c-d".to_string(), set(&["detail"])),
+            ("e-f".to_string(), set(&["name", "path"])),
+        ]
+    );
+}
+
+#[test]
+fn variables_are_read_from_every_shape_of_a_message() {
+    let source = "plain = Cannot {$name} ({ $detail })\n\
+                  several = first { $a }\n    second { $b }\n\
+                  selector = { $count ->\n    [one] one { $x }\n   *[other] { $y }\n  }\n";
+    let variables = message_variables(source);
+    let set = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    assert_eq!(variables["plain"], set(&["detail", "name"]));
+    assert_eq!(variables["several"], set(&["a", "b"]));
+    assert_eq!(variables["selector"], set(&["count", "x", "y"]));
+}

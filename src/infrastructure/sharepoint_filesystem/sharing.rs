@@ -5,7 +5,7 @@
 //! provider (`fs.provider.drive_id_cache`).
 
 use super::SharePointFileSystem;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_api_utils;
@@ -57,21 +57,18 @@ pub(crate) async fn list_sharing_url_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
-    let response = graph_api_utils::check_graph_response(
-        response,
-        "Graph API error (driveItem)",
-        AppError::SharePointError,
-    )
-    .await?;
+    let response =
+        graph_api_utils::check_graph_response(response, "driveItem", AppError::SharePointError)
+            .await?;
 
     let shared_item: SharedItem = response
         .json()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
-    let folder_web_url = shared_item
-        .web_url
-        .ok_or_else(|| AppError::SharePointError("Shared item has no webUrl".to_string().into()))?;
+    let folder_web_url = shared_item.web_url.ok_or_else(|| {
+        AppError::SharePointError(ErrorDetail::key("error-detail-cloud-no-web-url"))
+    })?;
     log::debug!(
         "[SharePoint::list_sharing_url_async] folder_web_url: {:?}",
         folder_web_url
@@ -109,12 +106,9 @@ pub(crate) async fn list_sharing_url_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
-    let response = graph_api_utils::check_graph_response(
-        response,
-        "Graph API error (children)",
-        AppError::SharePointError,
-    )
-    .await?;
+    let response =
+        graph_api_utils::check_graph_response(response, "children", AppError::SharePointError)
+            .await?;
 
     let json: GraphResponse<GraphItem> = response
         .json()
@@ -253,12 +247,9 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
-    let response = graph_api_utils::check_graph_response(
-        response,
-        "Failed to resolve site",
-        AppError::SharePointError,
-    )
-    .await?;
+    let response =
+        graph_api_utils::check_graph_response(response, "resolve site", AppError::SharePointError)
+            .await?;
 
     let json: serde_json::Value = response
         .json()
@@ -266,7 +257,10 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
     json["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
-        AppError::SharePointError("Site ID not found in response".to_string().into())
+        AppError::SharePointError(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            "site id not found",
+        ))
     })
 }
 
@@ -323,6 +317,9 @@ async fn resolve_drive_id(
         })
         .map(|d| d.id.clone())
         .ok_or_else(|| {
-            AppError::SharePointError(format!("Drive not found: {}", library_name).into())
+            AppError::SharePointError(ErrorDetail::key_with(
+                "error-detail-graph-drive-not-found",
+                vec![("name", library_name.to_string())],
+            ))
         })
 }

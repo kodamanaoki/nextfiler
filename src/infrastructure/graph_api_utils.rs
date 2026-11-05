@@ -135,11 +135,12 @@ pub fn encode_item_path_for_api(item_path: &str) -> String {
 ///
 /// On success it returns the original response as is (so a following `.json()` or header lookup
 /// is possible). On an error it reads the response body and returns
-/// `make_err("{context}: {body}")`.
+/// `make_err` of a catalog error whose diagnostic is `"{context}: {body}"`.
 ///
 /// # Arguments
 /// - `response`: the HTTP response returned by `reqwest::Client`
-/// - `context`: the prefix of the error message (e.g. `"Graph API error"`, `"Failed to copy item"`)
+/// - `context`: a short operation name that goes into the diagnostic, not a sentence
+///   (e.g. `"copy item"`, `"list children"`)
 /// - `make_err`: `AppError::OneDriveError`, `AppError::SharePointError`, etc.
 pub async fn check_graph_response<F>(
     response: reqwest::Response,
@@ -154,7 +155,10 @@ where
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-        return Err(make_err(format!("{}: {}", context, err_body).into()));
+        return Err(make_err(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("{context}: {err_body}"),
+        )));
     }
     Ok(response)
 }

@@ -550,7 +550,15 @@ fn test_list_directory_500() {
     assert!(res.is_err());
     match res {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.to_string().contains("Graph API error"), "got: {}", msg)
+            let text = msg.to_string();
+            assert!(
+                text.contains(
+                    &ErrorDetail::key("error-detail-server-operation-failed").to_string()
+                ),
+                "got: {}",
+                msg
+            );
+            assert!(text.contains("list children"), "got: {}", msg)
         }
         _ => panic!("Expected SharePointError"),
     }
@@ -655,7 +663,15 @@ fn test_rename_async_error() {
     assert!(res.is_err());
     match res {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.to_string().contains("Failed to rename"), "got: {}", msg)
+            let text = msg.to_string();
+            assert!(
+                text.contains(
+                    &ErrorDetail::key("error-detail-server-operation-failed").to_string()
+                ),
+                "got: {}",
+                msg
+            );
+            assert!(text.contains("rename"), "got: {}", msg)
         }
         _ => panic!("Expected SharePointError"),
     }
@@ -1022,7 +1038,15 @@ async fn test_list_directory_pagination_error() {
     );
     match result {
         Err(AppError::SharePointError(msg)) => {
-            assert!(msg.to_string().contains("Graph API error"), "got: {}", msg)
+            let text = msg.to_string();
+            assert!(
+                text.contains(
+                    &ErrorDetail::key("error-detail-server-operation-failed").to_string()
+                ),
+                "got: {}",
+                msg
+            );
+            assert!(text.contains("list children"), "got: {}", msg)
         }
         other => panic!("Expected SharePointError, got: {:?}", other),
     }

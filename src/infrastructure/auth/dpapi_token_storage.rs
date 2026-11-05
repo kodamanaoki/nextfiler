@@ -1,6 +1,6 @@
 use crate::domain::auth::{AuthToken, TokenStorage};
 use crate::domain::credential::{Credential, CredentialStore};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::credential::DpapiCredentialStore;
 
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
@@ -65,7 +65,10 @@ impl DpapiTokenStorage {
         }
         // Legacy format (bare AuthToken JSON) → subject to migration.
         let token = serde_json::from_slice::<AuthToken>(bytes).map_err(|e| {
-            AppError::AuthenticationError(format!("Failed to parse token file: {e}").into())
+            AppError::AuthenticationError(ErrorDetail::key_with(
+                "error-detail-token-file-unreadable",
+                vec![("message", e.to_string())],
+            ))
         })?;
         Ok(Some((token, true)))
     }
