@@ -1204,7 +1204,12 @@ impl AppError {
     /// `severity()` and `is_connection_lost()` would then treat the same failure differently
     /// depending on whether it surfaced in `write` or in `flush`.
     pub fn to_io_error(&self, kind: io::ErrorKind) -> io::Error {
-        self.as_detail().into_io(kind)
+        match self {
+            // What comes back is shown through `error-io` again, so this one's wording goes in
+            // without it: otherwise the prefix would appear twice.
+            AppError::Io(e) => io_message(e).into_io(kind),
+            other => other.as_detail().into_io(kind),
+        }
     }
 
     /// Returns the **real failure reason** with the wrapper stripped (#1802). If it is not
@@ -1837,6 +1842,55 @@ mod tests {
             AppError::AuthenticationCancelled.severity(),
             ErrorSeverity::Notice
         );
+    }
+
+    /// An `Io` that goes through `to_io_error` is shown through `error-io` once (#2975): a report
+    /// such as an exceeded quota used to read "I/O error: I/O error: …".
+    ///
+    /// Fails when: the wording is wrapped in the key of `Io` a second time.
+    #[test]
+    fn to_io_error_of_an_io_does_not_repeat_its_prefix() {
+        let detail = ErrorDetail::with_diagnostic("error-detail-seafile-quota", "token");
+        let original = AppError::Io(detail.clone().into_io(io::ErrorKind::Other));
+        let back = AppError::from_io(original.to_io_error(io::ErrorKind::NotFound));
+        assert!(
+            matches!(&back, AppError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{back:?}"
+        );
+        assert_eq!(back.message_args(), vec![("message", detail)]);
+    }
+
+    /// The name that remains on the server is why `ServerRenamed` exists, so both names have to
+    /// reach the sentence (#2975).
+    ///
+    /// Fails when: an argument name and a placeholder drift apart, or a catalog drops a name.
+    #[test]
+    fn server_renamed_shows_both_names_in_both_locales() {
+        let err = AppError::ServerRenamed {
+            requested: "new".into(),
+            actual: "new (1)".into(),
+        };
+        assert_eq!(
+            err.message_args(),
+            vec![
+                ("requested", ErrorDetail::Raw("new".to_string())),
+                ("actual", ErrorDetail::Raw("new (1)".to_string())),
+            ]
+        );
+        let prefix = format!("{} =", err.message_key());
+        for source in [
+            include_str!("../../assets/i18n/en/nextfiler.ftl"),
+            include_str!("../../assets/i18n/ja/nextfiler.ftl"),
+        ] {
+            let line = source
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .expect("the message exists");
+            assert!(
+                line.contains("{$requested}") && line.contains("{$actual}"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -50,8 +50,12 @@ pub fn map_error_response(status: StatusCode, body: &str, context: &str) -> AppE
         None => format!("{context}: HTTP {status}"),
     };
     match status.as_u16() {
-        401 | 407 => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+        401 => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
             "error-detail-credentials-rejected",
+            message,
+        )),
+        407 => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-proxy-auth-required",
             message,
         )),
         403 => AppError::PermissionDenied(message),

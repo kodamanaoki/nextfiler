@@ -3314,7 +3314,10 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// When the same name already exists, true if it can return in either of these ways:
     ///
-    /// - (a) Return `AppError::AlreadyExists` without touching the existing one.
+    /// - (a) Return `AppError::AlreadyExists` without touching the existing one. A server that
+    ///   renames instead of refusing may leave its new empty file behind if it cannot be removed,
+    ///   and then returns `AppError::ServerRenamed` naming it (Seafile); the existing one is still
+    ///   untouched.
     /// - (b) Create a **new substance separate from** the existing one and return its handle (Google
     ///   Drive: even with the same name it becomes a different id. The existing one does not change,
     ///   and the cleanup deletes only the returned id, so it does not touch anyone else's. The point

@@ -29,7 +29,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
@@ -185,9 +185,9 @@ impl SeafileConnections {
         match block_on_async(client.auth_token(user, password, otp))?? {
             AuthTokenOutcome::Token(token) => Ok(LoginOutcome::Token(token)),
             AuthTokenOutcome::OtpRequired => Ok(LoginOutcome::OtpRequired),
-            AuthTokenOutcome::Rejected(message) => {
-                Err(AppError::AuthenticationError(message.into()))
-            }
+            AuthTokenOutcome::Rejected(message) => Err(AppError::AuthenticationError(
+                ErrorDetail::with_diagnostic("error-detail-credentials-rejected", message),
+            )),
         }
     }
 

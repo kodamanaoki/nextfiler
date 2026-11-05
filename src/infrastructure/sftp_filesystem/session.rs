@@ -455,7 +455,7 @@ pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
         | russh::Error::WrongServerSig
         | russh::Error::Keys(_) => AppError::AuthenticationError(error.to_string().into()),
         other => AppError::InternalError(ErrorDetail::with_diagnostic(
-            "error-detail-server-operation-failed",
+            "error-detail-connection-failed",
             format!("SSH: {other}"),
         )),
     }

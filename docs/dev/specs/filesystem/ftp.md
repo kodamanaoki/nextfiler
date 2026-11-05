@@ -164,8 +164,8 @@ restart.
 - After login the session switches to binary mode (`TYPE I`) once; files are never converted as
   text.
 
-A rejected login (`530`) becomes `AuthenticationError` with the server's reply text
-([§8.3](#83-errors-and-reconnection)).
+A rejected login (`530`) becomes `AuthenticationError` with `error-detail-credentials-rejected` and
+the server's reply text ([§8.3](#83-errors-and-reconnection)).
 
 ---
 
@@ -300,7 +300,7 @@ session that the server closed while idle fails on its next use and is reconnect
 | socket error, including a timeout | `AppError::Io` with the original `ErrorKind` |
 | certificate rejected by the verifier during the handshake | `Io(InvalidData)` with the verifier's message ([§5](#5-ftps-and-certificate-verification-tofu)) |
 | other TLS setup error reported by `suppaftp` (`SecureError`) | `AuthenticationError("FTPS TLS error: …")` |
-| `530` (not logged in) | `AuthenticationError` with the reply text |
+| `530` (not logged in) | `AuthenticationError` with `error-detail-credentials-rejected` and the reply text |
 | `550` | by the reply text (below) |
 | any other unexpected reply | `Io(Other)` with the status and the reply text |
 | a reply that cannot be parsed | `Io(InvalidData)` |

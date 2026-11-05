@@ -84,7 +84,7 @@ impl FtpSession {
         if self.broken.get() {
             return Err(FtpError::ConnectionError(
                 ErrorDetail::with_diagnostic(
-                    "error-detail-server-operation-failed",
+                    "error-detail-connection-failed",
                     "FTP control connection is out of sync",
                 )
                 .into_io(ErrorKind::NotConnected),
@@ -331,7 +331,7 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
         FtpError::InvalidAddress(e) => AppError::InvalidPath(e.to_string().into()),
         FtpError::DataConnectionAlreadyOpen => AppError::Io(
             ErrorDetail::with_diagnostic(
-                "error-detail-server-operation-failed",
+                "error-detail-connection-failed",
                 "FTP data connection already open",
             )
             .into_io(ErrorKind::Other),
@@ -349,7 +349,10 @@ fn map_response(resp: Response) -> AppError {
         // falling to "does not exist" (#2139).
         Status::FileUnavailable => classify_550(body),
         // 530: not logged in (authentication failure).
-        Status::NotLoggedIn => AppError::AuthenticationError(body.into()),
+        Status::NotLoggedIn => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            body,
+        )),
         other => AppError::Io(
             ErrorDetail::with_diagnostic(
                 "error-detail-server-operation-failed",
@@ -492,10 +495,14 @@ mod tests {
     #[test]
     fn test_map_response_530_is_auth_error() {
         let resp = Response::new(Status::NotLoggedIn, b"Login incorrect".to_vec());
-        assert!(matches!(
-            map_response(resp),
-            AppError::AuthenticationError(_)
-        ));
+        let AppError::AuthenticationError(detail) = map_response(resp) else {
+            panic!("should be an authentication error");
+        };
+        // A rejected login tells the user what to do; the server's reply stays as the token.
+        let expected = ErrorDetail::key("error-detail-credentials-rejected").to_string();
+        let text = detail.to_string();
+        assert!(text.starts_with(&expected), "{text}");
+        assert!(text.contains("Login incorrect"), "{text}");
     }
 
     #[test]

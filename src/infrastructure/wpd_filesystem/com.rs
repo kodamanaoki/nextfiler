@@ -311,9 +311,9 @@ impl WpdSession {
             // `WpdObjectKind::Unreadable`). Unreadable = returned as an I/O failure.
             if is_unreadable(&values) {
                 return Err(AppError::Io(
-                    ErrorDetail::key_with(
+                    ErrorDetail::with_diagnostic(
                         "error-detail-device-item-unreadable",
-                        vec![("name", object_id.to_string())],
+                        object_id.to_string(),
                     )
                     .into_io(io::ErrorKind::Other),
                 ));

@@ -44,12 +44,13 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
     let message = format!("{context}: HTTP {status}");
     match status {
         // 401/407: authentication required / proxy authentication. Wrong credentials are typical.
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(ErrorDetail::with_diagnostic(
-                "error-detail-credentials-rejected",
-                message,
-            ))
-        }
+        StatusCode::UNAUTHORIZED => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            message,
+        )),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => AppError::AuthenticationError(
+            ErrorDetail::with_diagnostic("error-detail-proxy-auth-required", message),
+        ),
         // 403: authentication passed but there is no permission.
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
         // 404/410: the target does not exist.
@@ -92,9 +93,8 @@ fn redirect_message(status: StatusCode, location: Option<&str>, context: &str) -
 /// Maps a failure status to [`std::io::Error`] (for the `Read` / `Write` contract).
 ///
 /// The transfer streams implement [`std::io::Read`] / [`std::io::Write`], so they cannot return
-/// [`AppError`] as it is. The message uses the `Display` of [`AppError`] (from `thiserror`, e.g.
-/// `Authentication error: ...`), which keeps the `Debug` notation from reaching the user as it
-/// is.
+/// [`AppError`] as it is. The wording travels as a detail ([`AppError::to_io_error`]), so it is
+/// still translated at display time.
 ///
 /// The kind is also lowered to the nearest [`ErrorKind`](std::io::ErrorKind), so that even if a
 /// higher layer folds it into `AppError::Io`, at least the distinction between permission and
@@ -238,6 +238,23 @@ mod tests {
             assert!(text.contains(&hint), "{status}: got {text}");
             assert!(text.contains("DELETE /dav/docs"), "{status}: got {text}");
         }
+    }
+
+    /// A proxy that wants authentication is not a problem of this connection's sign-in information,
+    /// so it does not tell the user to check that (#2975).
+    ///
+    /// Fails when: 407 goes back to the sentence of a rejected credential.
+    #[test]
+    fn proxy_authentication_has_its_own_sentence() {
+        let expected = ErrorDetail::with_diagnostic(
+            "error-detail-proxy-auth-required",
+            "GET /a: HTTP 407 Proxy Authentication Required",
+        );
+        let err = map_status(StatusCode::PROXY_AUTHENTICATION_REQUIRED, None, "GET /a");
+        assert!(
+            matches!(&err, AppError::AuthenticationError(detail) if *detail == expected),
+            "got {err:?}"
+        );
     }
 
     /// The redirect stays an `Io` of kind `Other`, and its payload is the catalog sentence with the

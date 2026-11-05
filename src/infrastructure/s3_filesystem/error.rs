@@ -80,12 +80,13 @@ pub fn map_status(status: StatusCode, context: &str) -> AppError {
     match status {
         // A 401 is rare with S3 (an invalid signature is a 403). It comes in setups with a proxy in
         // between.
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(ErrorDetail::with_diagnostic(
-                "error-detail-credentials-rejected",
-                message,
-            ))
-        }
+        StatusCode::UNAUTHORIZED => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-credentials-rejected",
+            message,
+        )),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => AppError::AuthenticationError(
+            ErrorDetail::with_diagnostic("error-detail-proxy-auth-required", message),
+        ),
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
         StatusCode::NOT_FOUND | StatusCode::GONE => AppError::PathNotFound(message),
         StatusCode::CONFLICT => AppError::AlreadyExists(message),
