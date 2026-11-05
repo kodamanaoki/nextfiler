@@ -19,7 +19,7 @@
 //! Both are treated as the same folder. The marker is **hidden** in listings (because it would
 //! otherwise appear as its own content).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use std::path::Path;
 
@@ -151,14 +151,10 @@ pub fn join_key(parent_key: &str, name: &str) -> String {
 ///
 /// A creation / deletion directly under the root would mean **creating / deleting a bucket**, so
 /// it is stopped up front with an error whose reason is clear instead of a raw API error.
-pub fn reject_bucket_level(operation: &str) -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!(
-            "{operation}: creating or deleting buckets is not supported; \
-             use the AWS console or CLI to manage buckets"
-        ),
-    ))
+pub fn reject_bucket_level() -> AppError {
+    AppError::Io(
+        ErrorDetail::key("error-detail-s3-no-bucket-ops").into_io(std::io::ErrorKind::Unsupported),
+    )
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@
 //! again so that even a large file does not hit the limit on the number of parts (with a fixed
 //! 8 MiB it would top out at 80 GiB).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::s3_filesystem::client::S3Client;
 use crate::infrastructure::s3_filesystem::error::to_io_error;
@@ -137,9 +137,11 @@ impl S3Writer {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = done_tx.send(Err(io::Error::other(format!(
-                        "failed to build the Tokio runtime for the S3 upload: {e}"
-                    ))));
+                    let _ = done_tx.send(Err(ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Tokio runtime for the S3 upload: {e}"),
+                    )
+                    .into_io(io::ErrorKind::Other)));
                     return;
                 }
             };
@@ -170,7 +172,11 @@ impl S3Writer {
     /// Sends one accumulated part and waits for completion (backpressure).
     fn send_chunk(&mut self, chunk: Vec<u8>) -> io::Result<()> {
         let Some(tx) = self.tx.as_ref() else {
-            return Err(io::Error::other("S3 upload stream already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "S3 upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         if tx.send(UploadCommand::Chunk(chunk)).is_err() {
             // The receiving side is gone, i.e. the upload failed and ended. Take out the real cause
@@ -189,7 +195,11 @@ impl S3Writer {
         self.tx.take();
         match self.done.recv() {
             Ok(Err(e)) => e,
-            _ => io::Error::other("the S3 upload ended without reporting a result"),
+            _ => ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "the S3 upload ended without reporting a result",
+            )
+            .into_io(io::ErrorKind::Other),
         }
     }
 
@@ -213,9 +223,11 @@ impl S3Writer {
         self.tx.take();
         match self.done.recv() {
             Ok(result) => result,
-            Err(_) => Err(io::Error::other(
+            Err(_) => Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
                 "the S3 upload thread ended without reporting a result",
-            )),
+            )
+            .into_io(io::ErrorKind::Other)),
         }
     }
 
@@ -237,10 +249,16 @@ impl Write for S3Writer {
             self.abort();
             // `ErrorKind::Interrupted` is not used because `write_all` treats it as a signal to
             // retry and loops forever (the same decision as the writers of WebDAV / FTP).
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         if self.finalized {
-            return Err(io::Error::other("S3 upload stream already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "S3 upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         }
         if buf.is_empty() {
             return Ok(0);
@@ -313,7 +331,11 @@ async fn upload_loop(
                 if let Some(id) = &upload_id {
                     let _ = client.abort_multipart_upload(bucket, key, id).await;
                 }
-                return Err(io::Error::other("the S3 upload was abandoned"));
+                return Err(ErrorDetail::with_diagnostic(
+                    "error-detail-upload-interrupted",
+                    "the S3 upload was abandoned",
+                )
+                .into_io(io::ErrorKind::Other));
             }
         };
 
@@ -326,9 +348,11 @@ async fn upload_loop(
                             Ok(id) => upload_id = Some(id),
                             Err(e) => {
                                 let _ = ack.send(Err(to_io(e)));
-                                return Err(io::Error::other(
+                                return Err(ErrorDetail::with_diagnostic(
+                                    "error-detail-upload-interrupted",
                                     "failed to start the S3 multipart upload",
-                                ));
+                                )
+                                .into_io(io::ErrorKind::Other));
                             }
                         }
                     }

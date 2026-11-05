@@ -114,10 +114,14 @@ fn test_join_key() {
 /// error).
 #[test]
 fn test_reject_bucket_level_mentions_buckets() {
-    let err = reject_bucket_level("create folder");
+    let err = reject_bucket_level();
     let text = err.to_string();
-    assert!(text.contains("bucket"), "got {text}");
-    assert!(text.contains("create folder"), "got {text}");
+    let expected = ErrorDetail::key("error-detail-s3-no-bucket-ops").to_string();
+    assert!(text.contains(&expected), "got {text}");
+    assert!(
+        matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::Unsupported),
+        "got {err:?}"
+    );
 }
 
 /// A `%` or a space contained in the key is kept as it is (encoding is the responsibility of the

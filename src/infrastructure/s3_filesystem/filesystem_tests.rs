@@ -925,9 +925,9 @@ fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
         .unwrap()
         .delete_items(&[PathBuf::from("/b/foo")], None, None, None, None)
         .unwrap_err();
+    let ambiguous = ErrorDetail::key("error-detail-s3-object-and-prefix").to_string();
     assert!(
-        err.to_string()
-            .contains("both an object and a folder prefix"),
+        err.to_string().contains(&ambiguous),
         "the text must convey that it is ambiguous: {err}"
     );
 
@@ -1045,7 +1045,8 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
             None,
         )
         .unwrap_err();
-    assert!(err.to_string().contains("onto itself"), "got {err}");
+    let onto_itself = ErrorDetail::key("error-detail-copy-onto-itself").to_string();
+    assert!(err.to_string().contains(&onto_itself), "got {err}");
 
     copy.assert();
     delete.assert();
@@ -1090,7 +1091,8 @@ fn test_move_a_folder_into_its_own_descendant_is_rejected() {
             None,
         )
         .unwrap_err();
-    assert!(err.to_string().contains("into itself"), "got {err}");
+    let into_itself = ErrorDetail::key("error-detail-copy-into-itself").to_string();
+    assert!(err.to_string().contains(&into_itself), "got {err}");
 
     delete.assert();
 }

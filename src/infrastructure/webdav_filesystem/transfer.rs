@@ -11,7 +11,7 @@
 //!   memory, the synchronous `write` sends into a bounded channel, and the upload thread consumes
 //!   it as a [`reqwest::Body::wrap_stream`] stream.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::webdav_filesystem::error::{location_header, status_to_io_error};
 use reqwest::RequestBuilder;
@@ -109,9 +109,11 @@ impl WebDavWriter {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = done_tx.send(Err(io::Error::other(format!(
-                        "Failed to build Tokio runtime for WebDAV upload: {e}"
-                    ))));
+                    let _ = done_tx.send(Err(ErrorDetail::with_diagnostic(
+                        "error-detail-client-start-failed",
+                        format!("Tokio runtime for the WebDAV upload: {e}"),
+                    )
+                    .into_io(io::ErrorKind::Other)));
                     return;
                 }
             };
@@ -168,9 +170,11 @@ impl WebDavWriter {
         match self.done.recv() {
             Ok(result) => result,
             // The upload thread ended without returning a result (a panic, etc.).
-            Err(_) => Err(io::Error::other(
+            Err(_) => Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
                 "WebDAV upload thread ended without reporting a result",
-            )),
+            )
+            .into_io(io::ErrorKind::Other)),
         }
     }
 
@@ -188,10 +192,16 @@ impl Write for WebDavWriter {
             self.abort();
             // `ErrorKind::Interrupted` is not used, because `write_all` treats it as a signal to
             // retry and loops forever (the same decision as the FTP writer).
-            return Err(io::Error::other("upload cancelled"));
+            return Err(
+                ErrorDetail::key("error-detail-upload-cancelled").into_io(io::ErrorKind::Other)
+            );
         }
         let Some(tx) = self.tx.as_ref() else {
-            return Err(io::Error::other("WebDAV upload stream already finalized"));
+            return Err(ErrorDetail::with_diagnostic(
+                "error-detail-upload-interrupted",
+                "WebDAV upload stream already finalized",
+            )
+            .into_io(io::ErrorKind::Other));
         };
         if buf.is_empty() {
             return Ok(0);
@@ -205,7 +215,11 @@ impl Write for WebDavWriter {
             self.tx.take();
             return Err(match self.done.recv() {
                 Ok(Err(e)) => e,
-                _ => io::Error::other("WebDAV upload aborted"),
+                _ => ErrorDetail::with_diagnostic(
+                    "error-detail-upload-interrupted",
+                    "WebDAV upload aborted",
+                )
+                .into_io(io::ErrorKind::Other),
             });
         }
         self.written += buf.len() as u64;

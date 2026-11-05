@@ -23,7 +23,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
@@ -86,11 +86,9 @@ fn signing_credentials(credential: Option<&Credential>) -> Result<SigningCredent
         }),
         // Anonymous access is not handled. S3 does not accept an unsigned request (except a GET on
         // a public bucket) and cannot even list, so connecting without credentials shows nothing.
-        _ => Err(AppError::AuthenticationError(
-            "S3 requires an access key ID and a secret access key"
-                .to_string()
-                .into(),
-        )),
+        _ => Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-credentials-unusable",
+        ))),
     }
 }
 
