@@ -20,7 +20,7 @@
 //! stays unresponsive and eats up the budget, the working later candidates (the default pipe and
 //! Pageant) would never be tried.
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use std::future::Future;
 use std::time::Duration;
@@ -134,9 +134,10 @@ where
             )),
         }
     }
-    Err(AppError::AuthenticationError(
-        format!("no SSH agent available (tried {})", failures.join("; ")).into(),
-    ))
+    Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+        "error-detail-ssh-agent-unavailable",
+        failures.join("; "),
+    )))
 }
 
 /// Connects to a running SSH agent. The priority order is that of [`endpoints`].

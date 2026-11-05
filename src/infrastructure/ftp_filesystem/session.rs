@@ -16,7 +16,7 @@
 //! and no tokio runtime like SFTP's (russh) is needed.
 
 use crate::domain::credential::Credential;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
@@ -82,10 +82,13 @@ impl FtpSession {
         f: impl FnOnce(&mut RustlsFtpStream) -> suppaftp::FtpResult<R>,
     ) -> suppaftp::FtpResult<R> {
         if self.broken.get() {
-            return Err(FtpError::ConnectionError(std::io::Error::new(
-                ErrorKind::NotConnected,
-                "FTP control connection is out of sync",
-            )));
+            return Err(FtpError::ConnectionError(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    "FTP control connection is out of sync",
+                )
+                .into_io(ErrorKind::NotConnected),
+            ));
         }
         let result = self.with(f);
         if let Err(e) = &result
@@ -127,10 +130,13 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, AppError> {
         .map_err(AppError::Io)?
         .next()
         .ok_or_else(|| {
-            AppError::Io(std::io::Error::new(
-                ErrorKind::NotFound,
-                format!("could not resolve host: {host}:{port}"),
-            ))
+            AppError::Io(
+                ErrorDetail::key_with(
+                    "error-detail-host-not-resolved",
+                    vec![("host", format!("{host}:{port}"))],
+                )
+                .into_io(ErrorKind::NotFound),
+            )
         })
 }
 
@@ -250,7 +256,10 @@ pub(crate) fn probe_cert(
     // (best-effort).
     session.quit();
     captured.ok_or_else(|| {
-        AppError::InternalError("FTPS server certificate was not captured during handshake".into())
+        AppError::InternalError(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            "FTPS server certificate was not captured during handshake",
+        ))
     })
 }
 
@@ -291,11 +300,9 @@ fn authenticate(
         | Some(Credential::ApiToken { .. })
         | Some(Credential::MegaSession { .. })
         | Some(Credential::Oauth(_)) => {
-            return Err(AppError::AuthenticationError(
-                "FTP requires a username/password or anonymous login"
-                    .to_string()
-                    .into(),
-            ));
+            return Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-credentials-unusable",
+            )));
         }
     };
     ftp.login(&user, &password).map_err(map_ftp_error)
@@ -309,18 +316,26 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
         // Errors of the underlying socket pass as is (the ErrorKind is kept).
         FtpError::ConnectionError(io) => AppError::Io(io),
         // TLS errors (including a certificate TOFU rejection) are stated as authentication errors.
-        FtpError::SecureError(msg) => {
-            AppError::AuthenticationError(format!("FTPS TLS error: {msg}").into())
-        }
-        FtpError::UnexpectedResponse(resp) => map_response(resp),
-        FtpError::BadResponse => AppError::Io(std::io::Error::new(
-            ErrorKind::InvalidData,
-            "invalid FTP response syntax",
+        FtpError::SecureError(msg) => AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            "error-detail-tls-failed",
+            msg.to_string(),
         )),
+        FtpError::UnexpectedResponse(resp) => map_response(resp),
+        FtpError::BadResponse => AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                "FTP response syntax",
+            )
+            .into_io(ErrorKind::InvalidData),
+        ),
         FtpError::InvalidAddress(e) => AppError::InvalidPath(e.to_string().into()),
-        FtpError::DataConnectionAlreadyOpen => {
-            AppError::Io(std::io::Error::other("FTP data connection already open"))
-        }
+        FtpError::DataConnectionAlreadyOpen => AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                "FTP data connection already open",
+            )
+            .into_io(ErrorKind::Other),
+        ),
     }
 }
 
@@ -335,9 +350,13 @@ fn map_response(resp: Response) -> AppError {
         Status::FileUnavailable => classify_550(body),
         // 530: not logged in (authentication failure).
         Status::NotLoggedIn => AppError::AuthenticationError(body.into()),
-        other => AppError::Io(std::io::Error::other(format!(
-            "FTP error ({other:?}): {body}"
-        ))),
+        other => AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("FTP {other:?}: {body}"),
+            )
+            .into_io(ErrorKind::Other),
+        ),
     }
 }
 
@@ -367,7 +386,13 @@ fn classify_550(body: String) -> AppError {
         // the like are picked up first by the nonexistence idioms above.
         AppError::AlreadyExists(body)
     } else {
-        AppError::Io(std::io::Error::other(format!("FTP error (550): {body}")))
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("FTP 550: {body}"),
+            )
+            .into_io(ErrorKind::Other),
+        )
     }
 }
 
@@ -383,6 +408,27 @@ fn is_not_found_idiom(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moving the wording to the catalog must not change the `io::ErrorKind` that callers
+    /// dispatch on (#2975).
+    #[test]
+    fn connection_io_errors_keep_their_kind() {
+        match map_ftp_error(FtpError::BadResponse) {
+            AppError::Io(e) => {
+                assert_eq!(e.kind(), ErrorKind::InvalidData);
+                let expected = ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "FTP response syntax",
+                );
+                assert_eq!(e.to_string(), expected.to_string());
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+        match map_ftp_error(FtpError::DataConnectionAlreadyOpen) {
+            AppError::Io(e) => assert_eq!(e.kind(), ErrorKind::Other),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_map_response_550_is_path_not_found() {
