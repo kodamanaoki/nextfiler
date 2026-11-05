@@ -4,7 +4,7 @@
 //! primitive shared by OAuth tokens ([`super::auth::dpapi_token_storage`]), BYO secrets
 //! ([`super::auth::dpapi_secret_store`]) and general-purpose credentials ([`super::credential`]).
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 
 /// Encrypts with DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
 pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -27,7 +27,10 @@ pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
             &mut output,
         )
         .map_err(|e| {
-            AppError::AuthenticationError(format!("DPAPI encrypt failed: {}", e).into())
+            AppError::AuthenticationError(ErrorDetail::key_with(
+                "error-detail-credential-encrypt-failed",
+                vec![("message", e.to_string())],
+            ))
         })?;
         let encrypted = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
@@ -58,7 +61,10 @@ pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
             &mut output,
         )
         .map_err(|e| {
-            AppError::AuthenticationError(format!("DPAPI decrypt failed: {}", e).into())
+            AppError::AuthenticationError(ErrorDetail::key_with(
+                "error-detail-credential-decrypt-failed",
+                vec![("message", e.to_string())],
+            ))
         })?;
         let decrypted = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(

@@ -52,7 +52,7 @@
 //! old handle that the caller holds becomes invalid.
 
 use crate::application::unique_name::resolve_duplicate_name;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
     NativeCopyOutcome, ProgressInfo, TransferDest, TrashRestoreOutcome, TrashedItem,
@@ -538,7 +538,10 @@ impl MegaFileSystem {
         self.ensure_fresh()?;
         let guard = lock(&self.tree);
         let tree = guard.as_ref().ok_or_else(|| {
-            AppError::InternalError("the MEGA node tree is not loaded".to_string().into())
+            AppError::InternalError(ErrorDetail::with_diagnostic(
+                "error-detail-unexpected-state",
+                "the MEGA node tree is not loaded",
+            ))
         })?;
         f(tree)
     }
@@ -575,9 +578,8 @@ impl MegaFileSystem {
     fn file_for_read(&self, path: &Path) -> Result<(MegaNode, FileKey), AppError> {
         let node = self.with_tree(|tree| path::resolve(tree, path).cloned())?;
         if node.kind != NodeKind::File {
-            return Err(invalid_path(format!(
-                "{}: not a file",
-                path.to_string_lossy()
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-not-a-file",
             )));
         }
         match &node.key {
@@ -693,11 +695,10 @@ impl MegaFileSystem {
             .or_else(|| created.first())
             .cloned()
             .ok_or_else(|| {
-                AppError::MegaError(
-                    "p: the server did not return the copied node"
-                        .to_string()
-                        .into(),
-                )
+                AppError::MegaError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "p: the server did not return the copied node",
+                ))
             })
     }
 
@@ -735,16 +736,16 @@ impl MegaFileSystem {
                 && (target.handle == source.handle
                     || tree.is_ancestor(&source.handle, &target.handle))
             {
-                return Err(invalid_path(format!(
-                    "cannot copy or move {} into itself",
-                    src.to_string_lossy()
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-into-itself",
+                    vec![("path", display_name(&source))],
                 )));
             }
             let same_parent = source.parent.as_deref() == Some(target.handle.as_str());
             if same_parent && source.name.as_deref() == Some(name) {
-                return Err(invalid_path(format!(
-                    "cannot copy or move {} onto itself",
-                    src.to_string_lossy()
+                return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                    "error-detail-copy-onto-itself",
+                    vec![("path", display_name(&source))],
                 )));
             }
             let existing = tree
@@ -832,7 +833,7 @@ impl MegaFileSystem {
                 });
                 if source.name.as_deref() != Some(final_name.as_str()) {
                     self.set_name(&source, &final_name).map_err(|e| {
-                        landed_remains(&source.handle, "renaming it to the target name", &e)
+                        landed_remains(&source.handle, "error-detail-mega-landed-rename-failed", &e)
                     })?;
                 }
             }
@@ -842,11 +843,7 @@ impl MegaFileSystem {
         if let Some(old) = overwriting {
             let rubbish = self.with_tree(rubbish_of)?;
             self.trash_node(&old, &rubbish).map_err(|e| {
-                landed_remains(
-                    &old.handle,
-                    "moving the existing file to the rubbish bin to overwrite it",
-                    &e,
-                )
+                landed_remains(&old.handle, "error-detail-mega-landed-trash-failed", &e)
             })?;
         }
         Ok(true)
@@ -982,14 +979,16 @@ impl MegaFileSystem {
                 if !tree.is_ancestor(&rubbish, parent) {
                     return Err(gone());
                 }
-                return Err(AppError::MegaError(
-                    format!("Cannot restore {name}: its parent folder is not restored").into(),
-                ));
+                return Err(AppError::MegaError(ErrorDetail::key_with(
+                    "error-detail-restore-parent-not-restored",
+                    vec![("name", name.to_string())],
+                )));
             };
             if parent_chain != chain {
-                return Err(AppError::MegaError(
-                    format!("Cannot restore {name}: its original folder has been moved").into(),
-                ));
+                return Err(AppError::MegaError(ErrorDetail::key_with(
+                    "error-detail-restore-parent-moved",
+                    vec![("name", name.to_string())],
+                )));
             }
             if name_taken(tree, parent, &name, Some(&handle)) {
                 return Err(AppError::AlreadyExists(name));
@@ -1044,28 +1043,43 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.is_some_and(|t| t.load(Ordering::Relaxed))
 }
 
-fn invalid_path(message: String) -> AppError {
-    AppError::InvalidPath(message.into())
+/// A boundary path of the wrong shape or kind. Nothing here is for the user to act on, so the
+/// token only serves a bug report.
+fn invalid_path(token: String) -> AppError {
+    AppError::InvalidPath(ErrorDetail::with_diagnostic(
+        "error-detail-location-mismatch",
+        token,
+    ))
 }
 
-fn unsupported(message: &str) -> AppError {
-    AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        message.to_string(),
-    ))
+fn unsupported(key: &'static str) -> AppError {
+    AppError::Io(ErrorDetail::key(key).into_io(std::io::ErrorKind::Unsupported))
 }
 
 /// A node whose key has not been decrypted (a shared node, etc.).
 fn key_unavailable(node: &MegaNode) -> AppError {
-    AppError::MegaError(format!("the key of node {} could not be decrypted", node.handle).into())
+    AppError::MegaError(ErrorDetail::key_with(
+        "error-detail-mega-node-undecryptable",
+        vec![("node", node.handle.to_string())],
+    ))
 }
 
 /// The report when a stage after landing fails. It tells that the landed object remains on the
 /// server.
-fn landed_remains(handle: &str, step: &str, cause: &AppError) -> AppError {
-    AppError::Io(std::io::Error::other(format!(
-        "{step} failed: {cause}; the transferred item remains on the server (node {handle})"
-    )))
+///
+/// `cause` is carried as a nested detail (not flattened to text), so that its own wording is
+/// translated at display time.
+fn landed_remains(handle: &str, key: &'static str, cause: &AppError) -> AppError {
+    AppError::Io(
+        ErrorDetail::Localized {
+            key,
+            args: vec![
+                ("node", ErrorDetail::Raw(handle.to_string())),
+                ("cause", cause.as_detail()),
+            ],
+        }
+        .into_io(std::io::ErrorKind::Other),
+    )
 }
 
 /// Puts a boundary path in canonical form (`/`-separated, leading `/`). A segment that is not in the
@@ -1089,18 +1103,18 @@ fn ensure_item(node: &MegaNode, path: &Path) -> Result<(), AppError> {
 fn container<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode, AppError> {
     let node = path::resolve(tree, path)?;
     if !node.kind.is_container() {
-        return Err(invalid_path(format!(
-            "{}: not a folder",
-            path.to_string_lossy()
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-path-not-folder",
+            vec![("path", display_name(node))],
         )));
     }
     Ok(node)
 }
 
 fn rubbish_of(tree: &MegaTree) -> Result<String, AppError> {
-    tree.rubbish_handle().map(str::to_string).ok_or_else(|| {
-        AppError::MegaError("the account has no rubbish bin node".to_string().into())
-    })
+    tree.rubbish_handle()
+        .map(str::to_string)
+        .ok_or_else(|| AppError::MegaError(ErrorDetail::key("error-detail-mega-no-rubbish-bin")))
 }
 
 /// Whether `name` (an exact, case-sensitive match) already exists directly under `parent`. `except`
@@ -1178,9 +1192,9 @@ fn build_copy(
     let mut out = Vec::new();
     let mut stack = vec![(root.to_string(), true)];
     while let Some((handle, top)) = stack.pop() {
-        let node = tree.get(&handle).ok_or_else(|| {
-            AppError::PathNotFound(format!("MEGA node {handle} is no longer in the tree"))
-        })?;
+        let node = tree
+            .get(&handle)
+            .ok_or_else(|| AppError::PathNotFound(handle.clone()))?;
         let (secret, attribute_key, t): (Vec<u8>, [u8; 16], i64) = match (&node.kind, &node.key) {
             (NodeKind::File, Some(NodeKey::File { packed, key })) => {
                 (packed.to_vec(), key.aes_key, 0)
@@ -1388,11 +1402,10 @@ impl WritableFileSystem for MegaFileSystem {
             .find(|n| n.p == parent)
             .or_else(|| created.first())
             .ok_or_else(|| {
-                AppError::MegaError(
-                    "p: the server did not return the new folder"
-                        .to_string()
-                        .into(),
-                )
+                AppError::MegaError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "p: the server did not return the new folder",
+                ))
             })?;
         Ok(child_boundary(&parent_norm, &folder.h))
     }
@@ -1450,11 +1463,10 @@ impl WritableFileSystem for MegaFileSystem {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| {
-                AppError::MegaError(
-                    "p: the server did not return the new file"
-                        .to_string()
-                        .into(),
-                )
+                AppError::MegaError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "p: the server did not return the new file",
+                ))
             })?;
         Ok(child_boundary(&parent_norm, &handle))
     }
@@ -1768,9 +1780,9 @@ impl WritableFileSystem for MegaFileSystem {
                     && (target.handle == source.handle
                         || tree.is_ancestor(&source.handle, &target.handle))
                 {
-                    return Err(invalid_path(format!(
-                        "cannot duplicate {} into itself",
-                        src.to_string_lossy()
+                    return Err(AppError::InvalidPath(ErrorDetail::key_with(
+                        "error-detail-copy-into-itself",
+                        vec![("path", display_name(&source))],
                     )));
                 }
                 if name_taken(tree, &target.handle, new_name, None) {
@@ -1806,15 +1818,11 @@ impl WritableFileSystem for MegaFileSystem {
         _accessed: Option<SystemTime>,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        Err(unsupported(
-            "MEGA does not allow the modification time of an item to be set",
-        ))
+        Err(unsupported("error-detail-fs-no-set-time"))
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        Err(unsupported(
-            "MEGA does not support changing file attributes",
-        ))
+        Err(unsupported("error-detail-fs-no-set-attributes"))
     }
 
     /// Resolves the boundary path of the write destination with [`path::resolve_for_write`].
@@ -1843,18 +1851,18 @@ impl WritableFileSystem for MegaFileSystem {
         let target = self.with_tree(|tree| match path::resolve_for_write(tree, path)? {
             WriteTarget::Existing(node) => {
                 if node.kind != NodeKind::File {
-                    return Err(invalid_path(format!(
-                        "{}: not a file",
-                        path.to_string_lossy()
+                    return Err(AppError::InvalidPath(ErrorDetail::key(
+                        "error-detail-not-a-file-write",
                     )));
                 }
                 let parent = node.parent.clone().ok_or_else(|| {
                     invalid_path(format!("{}: has no parent", path.to_string_lossy()))
                 })?;
                 let name = node.name.clone().ok_or_else(|| {
-                    AppError::MegaError(
-                        format!("the name of node {} could not be decrypted", node.handle).into(),
-                    )
+                    AppError::MegaError(ErrorDetail::key_with(
+                        "error-detail-mega-node-undecryptable",
+                        vec![("node", node.handle.to_string())],
+                    ))
                 })?;
                 Ok(UploadTarget {
                     parent,

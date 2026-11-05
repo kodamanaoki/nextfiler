@@ -2099,3 +2099,31 @@ fn landed_identity_keeps_only_the_latest_write_of_the_thread() {
     assert_eq!(writable(&fs).landed_identity(first), None);
     std::mem::forget(next);
 }
+
+#[test]
+fn landed_remains_carries_the_cause_as_a_nested_detail() {
+    let cause = AppError::MegaError(ErrorDetail::key("error-detail-mega-no-rubbish-bin"));
+    let err = landed_remains("HANDLE01", "error-detail-mega-landed-rename-failed", &cause);
+    assert!(matches!(&err, AppError::Io(_)));
+    // `AppError::Io` hands the detail carried by its `io::Error` to the catalog as `message`.
+    let ErrorDetail::Localized { args: outer, .. } = err.as_detail() else {
+        panic!("the Io detail collapsed into Raw");
+    };
+    let Some((_, ErrorDetail::Localized { key, args })) =
+        outer.into_iter().find(|(name, _)| *name == "message")
+    else {
+        panic!("the wording collapsed into Raw");
+    };
+    let expected_key = "error-detail-mega-landed-rename-failed";
+    assert_eq!(key, expected_key);
+    assert!(args.contains(&("node", ErrorDetail::Raw("HANDLE01".to_string()))));
+    let nested = args
+        .iter()
+        .find(|(name, _)| *name == "cause")
+        .map(|(_, v)| v);
+    // A flattened cause would be Raw text, which would print the raw key on screen.
+    assert!(
+        matches!(nested, Some(ErrorDetail::Localized { .. })),
+        "{nested:?}"
+    );
+}

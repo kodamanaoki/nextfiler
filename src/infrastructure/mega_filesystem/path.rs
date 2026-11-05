@@ -19,8 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::tree::{MegaNode, MegaTree};
-use crate::domain::error::AppError;
+use super::tree::{MegaNode, MegaTree, display_name};
+use crate::domain::error::{AppError, ErrorDetail};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -45,8 +45,13 @@ fn segments(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A boundary path of the wrong shape. Nothing here is for the user to act on, so the token only
+/// serves a bug report.
 fn invalid_path(path: &Path, why: &str) -> AppError {
-    AppError::InvalidPath(format!("{}: {why}", path.to_string_lossy()).into())
+    AppError::InvalidPath(ErrorDetail::with_diagnostic(
+        "error-detail-location-mismatch",
+        format!("{}: {why}", path.to_string_lossy()),
+    ))
 }
 
 /// Turns a boundary path into a chain of handles. `/` is the empty chain. If a segment does not have
@@ -136,7 +141,10 @@ pub fn resolve<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode> {
         ));
     }
     if last == "." || last == ".." {
-        return Err(invalid_path(path, "`.` and `..` are not valid names"));
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-name-dots",
+            vec![("name", last.clone())],
+        )));
     }
     let parent = walk(tree, &chain, path)?;
     find_last(tree, parent, &last)
@@ -178,10 +186,16 @@ pub fn resolve_for_write<'a>(tree: &'a MegaTree, path: &Path) -> Result<WriteTar
     }
     let parent = walk(tree, &chain, path)?;
     if !parent.kind.is_container() {
-        return Err(invalid_path(path, "the parent is not a folder"));
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-path-not-folder",
+            vec![("path", display_name(parent))],
+        )));
     }
     if last == "." || last == ".." {
-        return Err(invalid_path(path, "`.` and `..` are not valid names"));
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-name-dots",
+            vec![("name", last.clone())],
+        )));
     }
     if let Some(existing) = find_last(tree, parent, &last) {
         return Ok(WriteTarget::Existing(existing));

@@ -1287,3 +1287,43 @@ fn new_bin_items_at_requires_matching_location() {
         vec!["R1".to_string(), "R2".to_string()]
     );
 }
+
+/// A per-item failure that the recycleBin restore carries in `value[0].error` (HTTP 207) keeps the
+/// item name and the server's own message under the shared restore key. Fails against: an
+/// implementation that drops the name or the message, or that goes back to a hard-coded sentence.
+#[tokio::test]
+async fn restore_failure_carries_the_name_and_the_server_message() {
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("POST", "/beta/sites/s1/recycleBin/items/restore")
+        .with_status(207)
+        .with_body(r#"{"value":[{"error":{"message":"the parent is gone"}}]}"#)
+        .create_async()
+        .await;
+
+    let fs = test_fs(&server.url());
+    let bin = SiteBinItem {
+        site: "s1".to_string(),
+        id: "bin1".to_string(),
+    };
+    let err = fs
+        .restore_from_site_bin(TEST_TOKEN, &bin, "report.txt")
+        .await
+        .expect_err("a per-item error should fail the restore");
+
+    match err {
+        AppError::InternalError(detail) => {
+            let text = detail.to_string();
+            assert!(
+                text.contains(&ErrorDetail::key("error-detail-restore-failed").to_string()),
+                "the restore key is lost: {text}"
+            );
+            assert!(text.contains("report.txt"), "the item name is lost: {text}");
+            assert!(
+                text.contains("the parent is gone"),
+                "the server's message is lost: {text}"
+            );
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}

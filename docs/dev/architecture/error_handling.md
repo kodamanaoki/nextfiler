@@ -181,10 +181,12 @@ not `to_string()`.
 | Test | What makes it fail |
 | --- | --- |
 | [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | A string literal containing Japanese inside the parentheses that follow `AppError::<variant>` / `ErrorDetail::<…>` |
-| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) (English, #2972) | English prose in production code inside `AppError::…` / `ErrorDetail::…` / `io::Error::…` / `P::make_error`, other than `with_diagnostic`. The migration runs over several PRs, so it holds the exact count still waiting (`REMAINING_ENGLISH_PROSE`) |
+| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) (English, #2972) | English prose in production code inside `AppError::…` / `ErrorDetail::…` / `io::Error::…` / `P::make_error`, other than `with_diagnostic`. |
 | [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | When the language is switched after creation, the outer text and the detail text (including the cause nested in `{$cause}` of a wrapper type, #2363) do not follow together |
 | `error_detail_messages_are_translated_in_the_reference_locale` (`i18n.rs`) | Japanese remaining in an `error-detail-*` of the en catalog |
 | [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | A key returned by `message_key()` (#1868) or an `error-detail-*` key written in `src/` (#2972) that is missing from a catalog. **A misspelling still passes the type check and breaks only when that error actually occurs**—`all_locales_have_identical_message_keys` looks only at the agreement between ja and en, so a key missing from both slips through |
+| `every_error_detail_construction_passes_the_arguments_its_text_uses` (`tests/error_message_key_catalog_test.rs`, #2974) | An `ErrorDetail::key` / `key_with` / `with_diagnostic` in `src/` whose arguments differ from the variables its catalog text uses, which would show `{$detail}` on screen. A call inside another macro, or a `key_with` whose arguments are not a `vec![…]` at the call, is not seen |
+| [`tests/cloud_error_locale_test.rs`](../../../tests/cloud_error_locale_test.rs) (#2974) | A cloud error that does not read in Japanese through `ErrorPresenter::localize`: a raw key, an unfilled argument, or an untranslated nested cause |
 
 The check for Japanese literals does not distinguish by variant (it is uniform). The `{$name}` / `{$path}` family of payloads is
 data, so Japanese would in principle be fine, but holding that distinction mechanically would lean toward silently passing when the table drifts,

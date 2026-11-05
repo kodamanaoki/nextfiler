@@ -1,3 +1,4 @@
+use crate::domain::error::ErrorDetail;
 use crate::infrastructure::chunk_uploader::UploadChunk;
 use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
 
@@ -40,10 +41,11 @@ impl std::io::Write for GraphWriter {
             GraphUploadMode::SimplePut { buffer, tx, .. } => {
                 // After flush() there is no send route, so an error is returned.
                 if tx.is_none() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "Cannot write to GraphWriter after flush",
-                    ));
+                    return Err(ErrorDetail::with_diagnostic(
+                        "error-detail-unexpected-state",
+                        "write after flush",
+                    )
+                    .into_io(std::io::ErrorKind::BrokenPipe));
                 }
                 buffer.extend_from_slice(buf);
                 Ok(buf.len())
@@ -68,10 +70,11 @@ impl std::io::Write for GraphWriter {
                                 is_last: false,
                             })
                             .map_err(|e| {
-                                std::io::Error::other(format!(
-                                    "Upload task terminated unexpectedly: {}",
-                                    e
-                                ))
+                                ErrorDetail::with_diagnostic(
+                                    "error-detail-upload-interrupted",
+                                    format!("task terminated: {e}"),
+                                )
+                                .into_io(std::io::ErrorKind::Other)
                             })?;
                         // The ACK was cut off, i.e. the background finished first. The
                         // disconnection itself is only a symptom, so the real reason for the
@@ -108,7 +111,11 @@ impl std::io::Write for GraphWriter {
                     let _ = sender.send(bytes);
                 }
                 rx.recv().map_err(|e| {
-                    std::io::Error::other(format!("Upload task did not return a result: {}", e))
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
+                        format!("no result: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other)
                 })?
             }
             GraphUploadMode::UploadSession {
@@ -130,15 +137,20 @@ impl std::io::Write for GraphWriter {
                             is_last: true,
                         })
                         .map_err(|e| {
-                            std::io::Error::other(format!(
-                                "Upload task terminated unexpectedly: {}",
-                                e
-                            ))
+                            ErrorDetail::with_diagnostic(
+                                "error-detail-upload-interrupted",
+                                format!("task terminated: {e}"),
+                            )
+                            .into_io(std::io::ErrorKind::Other)
                         })?;
                 }
                 *tx = None;
                 result_rx.recv().map_err(|e| {
-                    std::io::Error::other(format!("Upload task did not return a result: {}", e))
+                    ErrorDetail::with_diagnostic(
+                        "error-detail-upload-interrupted",
+                        format!("no result: {e}"),
+                    )
+                    .into_io(std::io::ErrorKind::Other)
                 })?
             }
         }

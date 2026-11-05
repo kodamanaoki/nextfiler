@@ -347,6 +347,28 @@ async fn run_stops_on_cancellation() {
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
 }
 
+/// The cancel site carries the catalog key and keeps the `Interrupted` kind it had before the
+/// wording moved to the catalogs (#2974).
+#[tokio::test]
+async fn cancelled_upload_keeps_the_interrupted_kind() {
+    let token = Arc::new(AtomicBool::new(true));
+    let (result, _acks) = run_with_chunks(
+        MockChunkStrategy::new(),
+        &[b"aa", b"bb"],
+        None,
+        None,
+        Some(token),
+    )
+    .await;
+
+    let err = result.expect_err("a raised token must abort the upload");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(
+        err.to_string(),
+        ErrorDetail::key("error-detail-upload-cancelled").to_string()
+    );
+}
+
 /// It aborts on a strategy error and propagates it to the result; later chunks and finalize are
 /// not executed.
 #[tokio::test]

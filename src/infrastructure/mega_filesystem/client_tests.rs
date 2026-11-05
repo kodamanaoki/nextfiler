@@ -312,7 +312,7 @@ async fn interactive_policy_solves_hashcash_only_once() {
         .with_retry_policy(RetryPolicy::interactive());
     let result = client.api(vec![json!({"a": "us0"})], None).await;
     assert!(
-        matches!(&result, Err(AppError::MegaError(m)) if m.to_string().contains("proof of work")),
+        matches!(&result, Err(AppError::MegaError(m)) if *m == ErrorDetail::key("error-detail-mega-proof-of-work")),
         "{result:?}"
     );
     challenges.assert_async().await;
@@ -1174,7 +1174,7 @@ async fn download_url_quota_exceeded_reports_time_left() {
     let client = client_for(&server);
     let err = client.download_url("AAAAAAAA", None).await.unwrap_err();
     assert!(
-        matches!(&err, AppError::MegaError(m) if m.to_string().contains("transfer quota") && m.to_string().contains("1800 seconds")),
+        matches!(&err, AppError::MegaError(m) if m.to_string().contains(&ErrorDetail::key("error-detail-mega-transfer-quota-wait").to_string()) && m.to_string().contains("seconds=1800")),
         "{err:?}"
     );
 }
@@ -1265,7 +1265,7 @@ async fn upload_chunk_parses_continue_and_token() {
     assert!(client.upload_chunk(&url, 28, b"x".to_vec()).await.is_err());
     assert!(matches!(
         client.upload_chunk(&url, 35, b"x".to_vec()).await,
-        Err(AppError::MegaError(m)) if m.to_string().contains("12 seconds")
+        Err(AppError::MegaError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-mega-transfer-quota-wait").to_string()) && m.to_string().contains("seconds=12")
     ));
     for mock in [empty, zero, done, quota, garbage, throttled] {
         mock.assert_async().await;
@@ -1283,4 +1283,15 @@ fn request_ids_are_ten_lowercase_letters() {
             .bytes()
             .all(|b| b.is_ascii_lowercase())
     );
+}
+
+#[test]
+fn invalid_mega_response_keeps_the_invalid_data_kind() {
+    let AppError::Io(e) = invalid("bad shape") else {
+        panic!("expected Io");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    let text = e.to_string();
+    assert!(text.contains(&ErrorDetail::key("error-detail-server-response-invalid").to_string()));
+    assert!(text.contains("bad shape"));
 }

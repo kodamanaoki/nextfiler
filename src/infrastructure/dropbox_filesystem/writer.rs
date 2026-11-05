@@ -1,7 +1,7 @@
 use super::DropboxProvider;
 use super::models::url_to_api_path;
 use super::provider::check_dropbox_response;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::{self, Write};
 use std::path::Path;
@@ -127,7 +127,13 @@ impl DropboxWriter {
                     serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 let session_id = json["session_id"]
                     .as_str()
-                    .ok_or_else(|| io::Error::other("missing session_id in upload_session/start"))?
+                    .ok_or_else(|| {
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-server-response-invalid",
+                            "missing session_id in upload_session/start",
+                        )
+                        .into_io(io::ErrorKind::Other)
+                    })?
                     .to_string();
                 Ok::<String, io::Error>(session_id)
             })?

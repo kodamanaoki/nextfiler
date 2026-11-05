@@ -4,7 +4,7 @@ use super::models::{
     url_to_api_path,
 };
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileItem;
 use crate::domain::file_system::RelativeLocation;
 use crate::domain::fs_boundary_path::join_child;
@@ -33,7 +33,10 @@ pub(crate) async fn check_dropbox_response(
 ) -> Result<reqwest::Response, AppError> {
     check_rest_response(response, |r, status| async move {
         let body = r.text().await.unwrap_or_default();
-        AppError::DropboxError(format!("{}: HTTP {} — {}", context, status, body).into())
+        AppError::DropboxError(ErrorDetail::with_diagnostic(
+            "error-detail-server-operation-failed",
+            format!("{}: HTTP {} — {}", context, status, body),
+        ))
     })
     .await
 }
@@ -221,9 +224,10 @@ impl CloudProvider for DropboxProvider {
         // contradict the facts (the user would read it as having tried to open someone else's
         // link). Report as is that the response is unexpected.
         let id = meta.id.ok_or_else(|| {
-            AppError::DropboxError(
-                format!("get_shared_link_metadata returned no id for {url}").into(),
-            )
+            AppError::DropboxError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("get_shared_link_metadata returned no id for {url}"),
+            ))
         })?;
 
         let resp = http
@@ -241,7 +245,10 @@ impl CloudProvider for DropboxProvider {
             .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
 
         let path_display = entry.path_display.as_deref().ok_or_else(|| {
-            AppError::DropboxError(format!("get_metadata returned no path_display for {id}").into())
+            AppError::DropboxError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("get_metadata returned no path_display for {id}"),
+            ))
         })?;
         let target = if entry.tag == "folder" {
             path_display
@@ -454,7 +461,10 @@ impl CloudProvider for DropboxProvider {
             return Err(if is_path_not_found_summary(&body) {
                 AppError::PathNotFound(path.to_string_lossy().to_string())
             } else {
-                AppError::DropboxError(format!("get_metadata: HTTP {} — {}", status, body).into())
+                AppError::DropboxError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    format!("get_metadata: HTTP {} — {}", status, body),
+                ))
             });
         }
         let resp = check_dropbox_response(resp, "get_metadata").await?;
@@ -547,9 +557,10 @@ impl CloudProvider for DropboxProvider {
             return Err(if is_path_conflict_summary(&body) {
                 AppError::AlreadyExists(api_path)
             } else {
-                AppError::DropboxError(
-                    format!("upload (create_file): HTTP {} — {}", status, body).into(),
-                )
+                AppError::DropboxError(ErrorDetail::with_diagnostic(
+                    "error-detail-upload-failed",
+                    format!("upload (create_file): HTTP {} — {}", status, body),
+                ))
             });
         }
         let resp = check_dropbox_response(resp, "upload (create_file)").await?;
@@ -676,9 +687,10 @@ impl CloudProvider for DropboxProvider {
         }
         let id = trash.to_string_lossy().into_owned();
         if !id.starts_with("id:") {
-            return Err(AppError::DropboxError(
-                format!("restore: invalid key {id}").into(),
-            ));
+            return Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+                "error-detail-location-mismatch",
+                format!("restore: invalid key {id}"),
+            )));
         }
         let api_path = url_to_api_path(&src.to_string_lossy())?;
 
@@ -692,9 +704,10 @@ impl CloudProvider for DropboxProvider {
         if resp.status().as_u16() == 409 {
             let body = resp.text().await.unwrap_or_default();
             if !is_path_not_found_summary(&body) {
-                return Err(AppError::DropboxError(
-                    format!("get_metadata: HTTP 409 — {body}").into(),
-                ));
+                return Err(AppError::DropboxError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    format!("get_metadata: HTTP 409 — {body}"),
+                )));
             }
         } else {
             let v: serde_json::Value = check_dropbox_response(resp, "get_metadata")
@@ -726,7 +739,10 @@ impl CloudProvider for DropboxProvider {
             return Err(if is_path_not_found_summary(&body) {
                 gone()
             } else {
-                AppError::DropboxError(format!("list_revisions: HTTP 409 — {body}").into())
+                AppError::DropboxError(ErrorDetail::with_diagnostic(
+                    "error-detail-server-operation-failed",
+                    format!("list_revisions: HTTP 409 — {body}"),
+                ))
             });
         }
         let v: serde_json::Value = check_dropbox_response(resp, "list_revisions")
@@ -757,7 +773,10 @@ impl CloudProvider for DropboxProvider {
                 if summary_starts("path/not_found") || summary_starts("invalid_revision") {
                     gone()
                 } else {
-                    AppError::DropboxError(format!("restore: HTTP 409 — {body}").into())
+                    AppError::DropboxError(ErrorDetail::with_diagnostic(
+                        "error-detail-server-operation-failed",
+                        format!("restore: HTTP 409 — {body}"),
+                    ))
                 },
             );
         }
@@ -933,9 +952,10 @@ impl CloudProvider for DropboxProvider {
     ) -> Result<String, AppError> {
         let url = path.to_string_lossy();
         if !url.starts_with("https://") {
-            return Err(AppError::DropboxError(
-                format!("Not a web URL: {url}").into(),
-            ));
+            return Err(AppError::DropboxError(ErrorDetail::key_with(
+                "error-detail-cloud-not-web-url",
+                vec![("url", url.to_string())],
+            )));
         }
         Ok(file_preview_url(&url))
     }

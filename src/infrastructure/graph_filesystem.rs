@@ -282,15 +282,10 @@ pub(crate) fn reject_name_containing_a_separator<P: GraphProvider>(
             .map(|c| c.into_owned())
             .unwrap_or_else(|_| segment.to_string());
         if decoded.contains('/') {
-            return Err(P::make_error(
-                format!(
-                    "{} cannot address an item whose name contains '/': {:?}. \
-                 The name would be read as a folder boundary and point at a different item.",
-                    P::SERVICE_NAME,
-                    decoded
-                )
-                .into(),
-            ));
+            return Err(P::make_error(ErrorDetail::key_with(
+                "error-detail-graph-name-has-slash",
+                vec![("service", P::SERVICE_NAME.to_string()), ("name", decoded)],
+            )));
         }
     }
     Ok(())
@@ -394,22 +389,21 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        let response = graph_api_utils::check_graph_response(
-            response,
-            "Failed to resolve item ID",
-            P::make_error,
-        )
-        .await?;
+        let response =
+            graph_api_utils::check_graph_response(response, "resolve item id", P::make_error)
+                .await?;
 
         let json: serde_json::Value = response
             .json()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
 
-        json["id"]
-            .as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| P::make_error("Item ID not found in response".to_string().into()))
+        json["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
+            P::make_error(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                "item id not found",
+            ))
+        })
     }
 
     // ─── list_directory ──────────────────────────────────────────────────
@@ -476,7 +470,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }
 
             let response =
-                graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                graph_api_utils::check_graph_response(response, "list children", P::make_error)
                     .await?;
 
             let json: GraphResponse<GraphItem> = response
@@ -585,8 +579,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
 
         let response =
-            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
-                .await?;
+            graph_api_utils::check_graph_response(response, "search", P::make_error).await?;
         let json: GraphResponse<GraphItem> = response
             .json()
             .await
@@ -737,7 +730,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             return Err(AppError::PathNotFound(url));
         }
         let response =
-            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+            graph_api_utils::check_graph_response(response, "get parent item", P::make_error)
                 .await?;
         let gi: GraphItem = response
             .json()
@@ -782,8 +775,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             return Err(AppError::PathNotFound(path.display().to_string()));
         }
         let response =
-            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
-                .await?;
+            graph_api_utils::check_graph_response(response, "get item", P::make_error).await?;
 
         let gi: GraphItem = response
             .json()
@@ -830,7 +822,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        graph_api_utils::check_graph_response(response, "Graph API error", P::make_error).await?;
+        graph_api_utils::check_graph_response(response, "check exists", P::make_error).await?;
 
         Ok(true)
     }
@@ -871,12 +863,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        graph_api_utils::check_graph_response(
-            response,
-            "Failed to create directory",
-            P::make_error,
-        )
-        .await?;
+        graph_api_utils::check_graph_response(response, "create directory", P::make_error).await?;
 
         Ok(())
     }
@@ -934,12 +921,12 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             if is_name_already_exists_body(&body) {
                 return Err(AppError::AlreadyExists(full_item_path));
             }
-            return Err(P::make_error(
-                format!("Failed to create file: {}", body).into(),
-            ));
+            return Err(P::make_error(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("create file: {body}"),
+            )));
         }
-        graph_api_utils::check_graph_response(response, "Failed to create file", P::make_error)
-            .await?;
+        graph_api_utils::check_graph_response(response, "create file", P::make_error).await?;
 
         Ok(P::build_result_path(&ctx, &full_item_path))
     }
@@ -962,7 +949,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        graph_api_utils::check_graph_response(response, "Failed to rename", P::make_error).await?;
+        graph_api_utils::check_graph_response(response, "rename", P::make_error).await?;
 
         Ok(())
     }
@@ -1042,8 +1029,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
         let response =
-            graph_api_utils::check_graph_response(response, "Failed to copy item", P::make_error)
-                .await?;
+            graph_api_utils::check_graph_response(response, "copy item", P::make_error).await?;
 
         // For 202 Accepted + a Location header, poll the monitor URL.
         #[allow(clippy::collapsible_if)]
@@ -1078,7 +1064,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                         .map_err(|e| P::make_error(e.to_string().into()))?;
                     let monitor_resp = graph_api_utils::check_graph_response(
                         monitor_resp,
-                        "Monitor polling failed",
+                        "copy monitor",
                         P::make_error,
                     )
                     .await?;
@@ -1090,9 +1076,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
                     let is_completed = if let Some(status) = monitor_data.status.as_deref() {
                         if status == "failed" {
-                            return Err(P::make_error(
-                                format!("Copy job failed: {:?}", monitor_data.error).into(),
-                            ));
+                            return Err(P::make_error(ErrorDetail::with_diagnostic(
+                                "error-detail-server-operation-failed",
+                                format!("copy job: {:?}", monitor_data.error),
+                            )));
                         }
                         status == "completed"
                     } else {
@@ -1258,8 +1245,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        graph_api_utils::check_graph_response(response, "Failed to move item", P::make_error)
-            .await?;
+        graph_api_utils::check_graph_response(response, "move item", P::make_error).await?;
 
         Ok(())
     }
@@ -1482,7 +1468,10 @@ pub(crate) fn item_path_as_url<P: GraphProvider>(path: &Path) -> Result<String, 
     if url.starts_with("https://") || url.starts_with("http://") {
         Ok(url.into_owned())
     } else {
-        Err(P::make_error(format!("Not a web URL: {url}").into()))
+        Err(P::make_error(ErrorDetail::key_with(
+            "error-detail-cloud-not-web-url",
+            vec![("url", url.to_string())],
+        )))
     }
 }
 
@@ -1526,11 +1515,7 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let needle = query.server_search_needle().ok_or_else(|| {
-            P::make_error(
-                "search requires a term or content needle"
-                    .to_string()
-                    .into(),
-            )
+            P::make_error(ErrorDetail::key("error-detail-graph-search-needs-term"))
         })?;
 
         // The resolution results of parent folders are reused across pages (the same folder is
@@ -1754,11 +1739,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .send()
                 .await
                 .map_err(|e| P::make_error(e.to_string().into()))?;
-            let json =
-                Self::json_from_response(response, path, "Failed to resolve item ID").await?;
-            let id = json["id"]
-                .as_str()
-                .ok_or_else(|| P::make_error("Item ID not found in response".to_string().into()))?;
+            let json = Self::json_from_response(response, path, "resolve item id").await?;
+            let id = json["id"].as_str().ok_or_else(|| {
+                P::make_error(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "item id not found",
+                ))
+            })?;
             let parent_id = json["parentReference"]["id"].as_str().unwrap_or_default();
             let key = format!(
                 "{id}{TRASH_KEY_SEP}{parent_id}{TRASH_KEY_SEP}{}",
@@ -1787,9 +1774,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
             }
             let body = response.text().await.unwrap_or_default();
-            return Err(P::make_error(
-                format!("Failed to delete {}: {}", path.display(), body).into(),
-            ));
+            return Err(P::make_error(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("delete {}: {}", path.display(), body),
+            )));
         }
         if !site_bin {
             return Ok(key.map(PathBuf::from));
@@ -1826,7 +1814,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .await?
                 .as_deref()
                 .and_then(|web_url| deleted_from_location(web_url, item_path))
-                .ok_or_else(|| P::make_error("Drive webUrl not usable".to_string().into()))?;
+                .ok_or_else(|| P::make_error(ErrorDetail::key("error-detail-cloud-no-web-url")))?;
             let before = self.list_site_bin_named(token, &site, &name).await?;
             Ok::<_, AppError>((location, before))
         };
@@ -1863,7 +1851,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
         let json: serde_json::Value =
-            graph_api_utils::check_graph_response(response, "Failed to get drive", P::make_error)
+            graph_api_utils::check_graph_response(response, "get drive", P::make_error)
                 .await?
                 .json()
                 .await
@@ -1965,15 +1953,12 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .send()
                 .await
                 .map_err(|e| P::make_error(e.to_string().into()))?;
-            let json: serde_json::Value = graph_api_utils::check_graph_response(
-                response,
-                "Failed to list recycle bin",
-                P::make_error,
-            )
-            .await?
-            .json()
-            .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            let json: serde_json::Value =
+                graph_api_utils::check_graph_response(response, "list recycle bin", P::make_error)
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| P::make_error(e.to_string().into()))?;
             for v in json["value"].as_array().into_iter().flatten() {
                 if let Some(id) = v["id"].as_str() {
                     items.push((
@@ -1984,9 +1969,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }
             next = json["@odata.nextLink"].as_str().map(str::to_string);
         }
-        Err(P::make_error(
-            "Recycle bin listing did not finish".to_string().into(),
-        ))
+        Err(P::make_error(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            "recycle bin listing did not finish",
+        )))
     }
 
     /// Whether the recycleBin item still exists (#2750). A single `GET recycleBin/items/{id}`
@@ -2023,7 +2009,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
         let json: serde_json::Value =
-            graph_api_utils::check_graph_response(response, "Failed to restore", P::make_error)
+            graph_api_utils::check_graph_response(response, "restore", P::make_error)
                 .await?
                 .json()
                 .await
@@ -2032,16 +2018,22 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .as_array()
             .and_then(|items| items.first())
             .ok_or_else(|| {
-                P::make_error(format!("Cannot restore {name}: empty response").into())
+                P::make_error(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    format!("restore {name}: empty response"),
+                ))
             })?;
         match entry.get("error") {
-            Some(err) => Err(P::make_error(
-                format!(
-                    "Cannot restore {name}: {}",
-                    err["message"].as_str().unwrap_or("unknown error")
-                )
-                .into(),
-            )),
+            Some(err) => {
+                // Without a `message` the whole error object is what is left to report.
+                let server_message = err["message"]
+                    .as_str()
+                    .map_or_else(|| err.to_string(), str::to_string);
+                Err(P::make_error(ErrorDetail::key_with(
+                    "error-detail-restore-failed",
+                    vec![("name", name.to_string()), ("detail", server_message)],
+                )))
+            }
             None => Ok(()),
         }
     }
@@ -2072,7 +2064,12 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Self::json_from_response(response, path, context).await?["id"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| P::make_error("Item ID not found in response".to_string().into()))
+            .ok_or_else(|| {
+                P::make_error(ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    "item id not found",
+                ))
+            })
     }
 
     /// Restores an item in the trash (key = item id) to its original location (#2713).
@@ -2157,17 +2154,18 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .live_item_id(token, &content_root, parent_path, src)
                 .await?;
             if at_parent_path.as_deref() != Some(parent_id.as_str()) {
-                let why = if self
+                let key = if self
                     .item_is_live(token, &content_root, parent_id, src)
                     .await?
                 {
-                    "its original folder has been moved"
+                    "error-detail-restore-parent-moved"
                 } else {
-                    "its parent folder is not restored"
+                    "error-detail-restore-parent-not-restored"
                 };
-                return Err(P::make_error(
-                    format!("Cannot restore {name}: {why}").into(),
-                ));
+                return Err(P::make_error(ErrorDetail::key_with(
+                    key,
+                    vec![("name", name)],
+                )));
             }
         }
 
@@ -2194,11 +2192,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
             }
             reqwest::StatusCode::CONFLICT => Err(AppError::AlreadyExists(name)),
-            _ => {
-                graph_api_utils::check_graph_response(response, "Failed to restore", P::make_error)
-                    .await
-                    .map(|_| ())
-            }
+            _ => graph_api_utils::check_graph_response(response, "restore", P::make_error)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -2217,7 +2213,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        match Self::id_from_response(response, src, "Failed to check parent").await {
+        match Self::id_from_response(response, src, "check parent").await {
             Ok(_) => Ok(true),
             Err(AppError::PathNotFound(_)) => Ok(false),
             Err(e) => Err(e),
@@ -2240,7 +2236,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
-        match Self::id_from_response(response, src, "Failed to check origin").await {
+        match Self::id_from_response(response, src, "check origin").await {
             Ok(id) => Ok(Some(id)),
             Err(AppError::PathNotFound(_)) => Ok(None),
             Err(e) => Err(e),
@@ -2303,9 +2299,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         let item_path = P::item_path(&ctx);
 
         if item_path.is_empty() {
-            return Err(P::make_error(
-                "Cannot write file content to drive root".to_string().into(),
-            ));
+            return Err(P::make_error(ErrorDetail::key(
+                "error-detail-graph-no-write-at-root",
+            )));
         }
 
         let content_root = P::content_root(self, &ctx);

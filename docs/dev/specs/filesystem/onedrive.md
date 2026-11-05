@@ -512,16 +512,16 @@ When `GraphWriter` is dropped, the runtime is released at the same time.
 
 | Error situation | Cause | Example message |
 | --- | --- | --- |
-| Authentication not completed | The slot of `CloudSchemeProvider` (`get_slot`) is empty → `not_configured` | `"OneDrive Personal is not configured or not logged in"` (Personal) / `"OneDrive for Business is not configured or not logged in"` (Business) (`scheme_provider.rs`) |
-| Sharing link resolution failed | Invalid link / insufficient permission | `"Graph API error: {details}"` |
-| webUrl not obtained | The shared item has no `webUrl` | `"Shared item has no webUrl"` |
-| Item ID resolution failed | A nonexistent path | `"Failed to resolve item ID: {details}"` |
-| API error | Network / server error | `"Graph API error: {details}"` |
-| Copy failed | Insufficient permission | `"Failed to copy item: {details}"` |
-| Move failed | Insufficient permission | `"Failed to move item: {details}"` |
-| Rename failed | Insufficient permission / duplicate name | `"Failed to rename: {details}"` |
-| Upload failed | Session creation / chunk failure | `"Failed to upload to Graph drive: {details}"` (`graph_filesystem/upload.rs`) |
-| Writing to the drive root | item_path is empty | `"Cannot write file content to drive root"` |
+| Authentication not completed | The slot of `CloudSchemeProvider` (`get_slot`) is empty → `not_configured` | `error-detail-service-not-signed-in` (`{$service}`: OneDrive Personal / OneDrive for Business) (`scheme_provider.rs`) |
+| Sharing link resolution failed | Invalid link / insufficient permission | `error-detail-server-operation-failed` (`{$detail}` is the operation name and the response body) |
+| webUrl not obtained | The shared item has no `webUrl` | `error-detail-cloud-no-web-url` |
+| Item ID resolution failed | A nonexistent path | `error-detail-server-operation-failed` (`{$detail}`: `resolve item id: …`) |
+| API error | Network / server error | `error-detail-server-operation-failed` (`{$detail}` is the operation name and the response body) |
+| Copy failed | Insufficient permission | `error-detail-server-operation-failed` (`{$detail}`: `copy item: …`) |
+| Move failed | Insufficient permission | `error-detail-server-operation-failed` (`{$detail}`: `move item: …`) |
+| Rename failed | Insufficient permission / duplicate name | `error-detail-server-operation-failed` (`{$detail}`: `rename: …`) |
+| Upload failed | Session creation / chunk failure | `error-detail-upload-failed` (`graph_filesystem/upload.rs`) |
+| Writing to the drive root | item_path is empty | `error-detail-graph-no-write-at-root` |
 | Cancellation | User action | `AppError::OperationCancelled` |
 
 ### 7.3 Unsupported operations

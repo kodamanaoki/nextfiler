@@ -143,9 +143,9 @@ impl GraphProvider for SharePointProvider {
         dest_ctx: &Self::Ctx,
     ) -> Result<serde_json::Value, AppError> {
         if src_ctx.drive_id != dest_ctx.drive_id {
-            return Err(AppError::SharePointError(
-                "Cross-drive copy/move is not supported".to_string().into(),
-            ));
+            return Err(AppError::SharePointError(ErrorDetail::key(
+                "error-detail-graph-cross-drive",
+            )));
         }
         let dest_content_root = Self::content_root(fs, dest_ctx);
         let dest_id = fs

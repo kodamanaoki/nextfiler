@@ -206,7 +206,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
-            "Graph API error",
+            "get drive root",
             AppError::OneDriveError,
         )
         .await?;
@@ -244,7 +244,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
-            "Graph API error",
+            "resolve item id",
             AppError::OneDriveError,
         )
         .await?;
@@ -297,7 +297,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
-            "Graph API error",
+            "get shared item",
             AppError::OneDriveError,
         )
         .await?;
@@ -311,7 +311,7 @@ impl GraphFileSystem<OneDriveProvider> {
 
         // Derive url_prefix and item_path from the webUrl and build the path for navigation
         let folder_web_url = shared_item.web_url.ok_or_else(|| {
-            AppError::OneDriveError("Shared item has no webUrl".to_string().into())
+            AppError::OneDriveError(ErrorDetail::key("error-detail-cloud-no-web-url"))
         })?;
 
         // For a Personal OneDrive (1drv.ms):
@@ -376,7 +376,7 @@ impl GraphFileSystem<OneDriveProvider> {
                 .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
             let response = graph_api_utils::check_graph_response(
                 response,
-                "Graph API error",
+                "list shared children",
                 AppError::OneDriveError,
             )
             .await?;
@@ -490,9 +490,12 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
         .send()
         .await
         .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
-            .await?;
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "get personal drive",
+        AppError::OneDriveError,
+    )
+    .await?;
     let drive: GraphDriveItem = response
         .json()
         .await
@@ -501,13 +504,10 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
     normalize_cid(&drive.id)
         .or_else(|| drive.web_url.as_deref().and_then(cid_from_web_url))
         .ok_or_else(|| {
-            AppError::OneDriveError(
-                format!(
-                    "Could not determine the personal OneDrive CID (drive id: {})",
-                    drive.id
-                )
-                .into(),
-            )
+            AppError::OneDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("personal OneDrive CID, drive id: {}", drive.id),
+            ))
         })
 }
 
@@ -526,16 +526,19 @@ async fn fetch_item_web_url(
         .send()
         .await
         .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
-            .await?;
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "get item web url",
+        AppError::OneDriveError,
+    )
+    .await?;
     let item: GraphDriveItem = response
         .json()
         .await
         .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
     item.web_url
-        .ok_or_else(|| AppError::OneDriveError(format!("No webUrl for item: {item_path}").into()))
+        .ok_or_else(|| AppError::OneDriveError(ErrorDetail::key("error-detail-cloud-no-web-url")))
 }
 
 // ─── GraphProvider implementation ──────────────────────────────────────────────────
@@ -583,9 +586,9 @@ impl GraphProvider for OneDriveProvider {
 
         let ctx = block_on_async(self.resolve_context(fs, path))??;
         if ctx.item_path.is_empty() {
-            return Err(AppError::OneDriveError(
-                "The drive root has no document URL".to_string().into(),
-            ));
+            return Err(AppError::OneDriveError(ErrorDetail::key(
+                "error-detail-cloud-no-web-url",
+            )));
         }
         let cid = self.resolve_cid(fs)?;
         Ok(graph_api_utils::build_graph_url(

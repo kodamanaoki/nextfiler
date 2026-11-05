@@ -1589,6 +1589,33 @@ fn open_write_cancel_never_uploads() {
     upload.assert();
 }
 
+/// The error of a write after the cancel flag is raised keeps the kind it always had and carries
+/// the catalog key instead of an English sentence.
+#[test]
+fn cancelled_pcloud_upload_keeps_its_kind_and_key() {
+    let mut server = Server::new();
+    let _stat = server
+        .mock("GET", stat_pattern(5))
+        .with_status(200)
+        .with_body(file_meta(5, 1, "c.bin"))
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writer = fs
+        .open_write(Path::new("f5"), None, None, Some(cancel.clone()))
+        .expect("open_write");
+    cancel.store(true, Ordering::SeqCst);
+    let err = writer
+        .write_all(b"abc")
+        .expect_err("a write after cancellation fails");
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert_eq!(
+        err.to_string(),
+        crate::domain::error::ErrorDetail::key("error-detail-upload-cancelled").to_string()
+    );
+}
+
 /// Deletion uses the APIs that send to the trash: `deletefile` for a file, `deletefolderrecursive`
 /// for a folder. It is not a permanent deletion, and with OAuth it cannot be restored
 /// (`trashes_restorably` is not declared).

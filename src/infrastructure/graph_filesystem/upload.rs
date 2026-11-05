@@ -1,4 +1,5 @@
 use crate::application::auth_service::AuthService;
+use crate::domain::error::ErrorDetail;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy, UploadChunk};
 use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::sync::Arc;
@@ -33,10 +34,11 @@ pub(crate) async fn do_simple_put(
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-        return Err(std::io::Error::other(format!(
-            "Failed to upload to Graph drive: {}",
-            err
-        )));
+        return Err(ErrorDetail::with_diagnostic(
+            "error-detail-upload-failed",
+            format!("graph drive: {err}"),
+        )
+        .into_io(std::io::ErrorKind::Other));
     }
     Ok(())
 }
@@ -77,10 +79,11 @@ pub(crate) async fn create_upload_session(
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-        return Err(std::io::Error::other(format!(
-            "Failed to create upload session: {}",
-            err
-        )));
+        return Err(ErrorDetail::with_diagnostic(
+            "error-detail-upload-failed",
+            format!("create upload session: {err}"),
+        )
+        .into_io(std::io::ErrorKind::Other));
     }
 
     let session: UploadSession = resp

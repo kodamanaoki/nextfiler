@@ -92,7 +92,7 @@ async fn check_graph_response_passes_success_through() {
         .send()
         .await
         .unwrap();
-    let passed = check_graph_response(response, "Graph API error", AppError::OneDriveError)
+    let passed = check_graph_response(response, "get item", AppError::OneDriveError)
         .await
         .expect("2xx should be passed through");
 
@@ -103,8 +103,8 @@ async fn check_graph_response_passes_success_through() {
     );
 }
 
-// On an error it is formatted as `{context}: {body}` and returned in the variant the caller
-// specified.
+// On an error the operation name and the body go into the diagnostic, and the error is returned
+// in the variant the caller specified.
 #[tokio::test]
 async fn check_graph_response_wraps_error_body_with_context() {
     let mut server = Server::new_async().await;
@@ -121,22 +121,67 @@ async fn check_graph_response_wraps_error_body_with_context() {
         .send()
         .await
         .unwrap();
-    let err = check_graph_response(
-        response,
-        "Failed to resolve item ID",
-        AppError::SharePointError,
-    )
-    .await
-    .expect_err("404 should be an error");
+    let err = check_graph_response(response, "resolve item id", AppError::SharePointError)
+        .await
+        .expect_err("404 should be an error");
 
     match err {
         AppError::SharePointError(msg) => {
-            assert_eq!(msg.to_string(), "Failed to resolve item ID: itemNotFound");
+            let expected = ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                "resolve item id: itemNotFound",
+            )
+            .to_string();
+            assert_eq!(msg.to_string(), expected);
         }
         other => panic!(
             "should return in the variant make_err specified: {:?}",
             other
         ),
+    }
+}
+
+// The error is the shared catalog key; the operation name and the response body stay in the
+// diagnostic so that a bug report is still useful.
+#[tokio::test]
+async fn check_graph_response_keeps_the_body_in_the_diagnostic() {
+    let mut server = Server::new_async().await;
+    let _mock = server
+        .mock("GET", "/item")
+        .with_status(403)
+        .with_body("accessDenied-body")
+        .create_async()
+        .await;
+
+    let client = crate::infrastructure::http_client::new_client();
+    let response = client
+        .get(format!("{}/item", server.url()))
+        .send()
+        .await
+        .unwrap();
+    let err = check_graph_response(response, "copy item", AppError::OneDriveError)
+        .await
+        .expect_err("403 should be an error");
+
+    match err {
+        AppError::OneDriveError(detail) => {
+            let text = detail.to_string();
+            assert!(
+                text.contains(
+                    &ErrorDetail::key("error-detail-server-operation-failed").to_string()
+                ),
+                "the shared key is lost: {text}"
+            );
+            assert!(
+                text.contains("copy item"),
+                "the operation name is lost: {text}"
+            );
+            assert!(
+                text.contains("accessDenied-body"),
+                "the response body is lost: {text}"
+            );
+        }
+        other => panic!("unexpected variant: {other:?}"),
     }
 }
 
