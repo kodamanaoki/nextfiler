@@ -1182,6 +1182,34 @@ fn create_dir_calls(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
+/// A server that renames instead of refusing reports the same race as `AlreadyExists`, so on a
+/// path-based FS the job continues with the folder that took the name (#2975).
+///
+/// Fails when: `ServerRenamed` is not treated as a taken name, and the item becomes a failure.
+#[test]
+fn step_continues_when_the_server_renamed_a_created_folder() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+    fs.create_dir_errors
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\test\\new"), || AppError::ServerRenamed {
+            requested: "new".to_string(),
+            actual: "new (1)".to_string(),
+        });
+    let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["new", "sub"]]);
+
+    assert!(run_job(&job).is_ok());
+    assert_eq!(outcome.lock().unwrap().failed, Vec::new());
+    assert_eq!(
+        create_dir_calls(&fs),
+        vec![
+            (PathBuf::from("C:\\test"), "new".to_string()),
+            (PathBuf::from("C:\\test\\new"), "sub".to_string()),
+        ],
+        "the next level goes under the requested name"
+    );
+}
+
 /// Levels that already exist are not created; only the missing levels are. An item whose leaf
 /// already exists is counted as a skip.
 #[test]

@@ -476,7 +476,7 @@ fn scanner_handles_nested_error_construction() {
 ///
 /// The migration runs over several PRs, so this is an exact count rather than zero: a new literal
 /// fails right away, and a moved one has to lower this. When it reaches 0 the constant goes away.
-const REMAINING_ENGLISH_PROSE: usize = 264;
+const REMAINING_ENGLISH_PROSE: usize = 262;
 
 /// Whether a source file only exists for tests.
 fn is_test_path(rel: &str) -> bool {

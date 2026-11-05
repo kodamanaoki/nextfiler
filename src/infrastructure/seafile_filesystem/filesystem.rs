@@ -416,13 +416,11 @@ impl SeafileFileSystem {
             }
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
                 .and_then(|r| r)
-                .map_err(|e| {
-                    landed_remains(&actual, "deleting the existing file to overwrite it", &e)
-                })?;
+                .map_err(|e| landed_remains(&actual, LandedStep::DeleteExisting, &e))?;
             let landed_inner = join_inner(dst_dir, &actual);
             let renamed = self
                 .rename_kind(dst_repo, &landed_inner, source.kind(), &target)
-                .map_err(|e| landed_remains(&actual, "renaming it to the target name", &e))?;
+                .map_err(|e| landed_remains(&actual, LandedStep::Rename, &e))?;
             if renamed != target {
                 return Err(server_renamed_error(&target, &renamed));
             }
@@ -443,20 +441,14 @@ impl SeafileFileSystem {
             // Only **now**, when the landed item is safely there, delete the old destination.
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
                 .and_then(|r| r)
-                .map_err(|e| {
-                    landed_remains(
-                        &landed_name,
-                        "deleting the existing file to overwrite it",
-                        &e,
-                    )
-                })?;
+                .map_err(|e| landed_remains(&landed_name, LandedStep::DeleteExisting, &e))?;
         }
 
         if landed_name != target {
             let landed_inner = join_inner(dst_dir, &landed_name);
             let actual = self
                 .rename_kind(dst_repo, &landed_inner, source.kind(), &target)
-                .map_err(|e| landed_remains(&landed_name, "renaming it to the target name", &e))?;
+                .map_err(|e| landed_remains(&landed_name, LandedStep::Rename, &e))?;
             if actual != target {
                 return Err(server_renamed_error(&target, &actual));
             }
@@ -557,18 +549,37 @@ fn encrypted_error(library_name: &str) -> AppError {
 /// The report that, through a race, the server gave a name different from the request. **The
 /// automatically renamed item remains on the server.**
 fn server_renamed_error(requested: &str, actual: &str) -> AppError {
-    AppError::AlreadyExists(format!(
-        "{requested}: the name was taken concurrently, so the server named it '{actual}' \
-         instead; the item remains on the server as '{actual}'"
-    ))
+    AppError::ServerRenamed {
+        requested: requested.to_string(),
+        actual: actual.to_string(),
+    }
+}
+
+/// The stage after the landing that failed, for [`landed_remains`].
+#[derive(Clone, Copy)]
+enum LandedStep {
+    DeleteExisting,
+    Rename,
 }
 
 /// The report for when a stage after the landing (deleting the old destination, renaming) fails.
-/// It keeps the actual name of the landed item.
-fn landed_remains(landed_name: &str, step: &str, cause: &AppError) -> AppError {
-    AppError::Io(std::io::Error::other(format!(
-        "{step} failed: {cause}; the transferred item remains on the server as '{landed_name}'"
-    )))
+/// It keeps the actual name of the landed item, and carries the cause as a detail so that it is
+/// still translated at display time.
+fn landed_remains(landed_name: &str, step: LandedStep, cause: &AppError) -> AppError {
+    let key = match step {
+        LandedStep::DeleteExisting => "error-detail-landed-remains-delete",
+        LandedStep::Rename => "error-detail-landed-remains-rename",
+    };
+    AppError::Io(
+        ErrorDetail::Localized {
+            key,
+            args: vec![
+                ("name", ErrorDetail::Raw(landed_name.to_string())),
+                ("cause", cause.as_detail()),
+            ],
+        }
+        .into_io(std::io::ErrorKind::Other),
+    )
 }
 
 fn attributes_of(encrypted: bool, readonly: bool) -> u32 {
@@ -1145,11 +1156,7 @@ impl WritableFileSystem for SeafileFileSystem {
             ),
             Err(e) => (
                 Some(at(&landed_name)),
-                Err(landed_remains(
-                    &landed_name,
-                    "renaming it to the requested name",
-                    &e,
-                )),
+                Err(landed_remains(&landed_name, LandedStep::Rename, &e)),
             ),
         }
     }

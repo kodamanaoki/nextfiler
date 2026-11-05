@@ -178,6 +178,14 @@ pub enum AppError {
     #[error("File already exists: {0}")]
     AlreadyExists(String),
 
+    /// The requested name was taken concurrently and the server gave the item another name instead
+    /// of refusing (#2975). **The item remains on the server as `actual`.**
+    ///
+    /// It is a separate variant from [`AppError::AlreadyExists`] because its wording says what is
+    /// left behind. Code that treats a taken name as a race has to match both.
+    #[error("Server renamed {requested} to {actual}")]
+    ServerRenamed { requested: String, actual: String },
+
     #[error("Authentication error: {0}")]
     AuthenticationError(ErrorDetail),
     #[error("Authentication cancelled")]
@@ -1244,6 +1252,7 @@ impl AppError {
             AppError::PermissionDenied(_) => "error-permission-denied",
             AppError::PathNotFound(_) => "error-path-not-found",
             AppError::AlreadyExists(_) => "error-already-exists",
+            AppError::ServerRenamed { .. } => "error-server-renamed",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             // Dropbox has no secret (PKCE) and its registration target is `dropbox.client_id` in the
@@ -1434,6 +1443,10 @@ impl AppError {
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
             AppError::PathNotFound(p) => vec![("message", p.clone().into())],
             AppError::AlreadyExists(p) => vec![("message", p.clone().into())],
+            AppError::ServerRenamed { requested, actual } => vec![
+                ("requested", requested.clone().into()),
+                ("actual", actual.clone().into()),
+            ],
             AppError::AuthenticationError(m) => vec![("message", m.clone())],
             AppError::AuthenticationCancelled => vec![],
             AppError::CredentialsNotConfigured(service) => {
@@ -1631,6 +1644,7 @@ impl AppError {
                 ErrorSeverity::Notice
             }
             AppError::AlreadyExists(_)
+            | AppError::ServerRenamed { .. }
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
@@ -1830,6 +1844,15 @@ mod tests {
         assert_eq!(
             AppError::AlreadyExists("x".into()).severity(),
             ErrorSeverity::Recoverable
+        );
+        assert_eq!(
+            AppError::ServerRenamed {
+                requested: "x".into(),
+                actual: "x (1)".into(),
+            }
+            .severity(),
+            ErrorSeverity::Recoverable,
+            "it replaced `AlreadyExists` at its origin, so it has to be shown the same way"
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
         // A shell item that does not support enumeration (#1572). Going back is enough, so it is

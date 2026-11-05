@@ -470,13 +470,11 @@ fn test_create_dir_reports_server_renamed_as_conflict() {
         .unwrap_err();
     mkdir.assert();
     match err {
-        AppError::AlreadyExists(message) => {
-            assert!(
-                message.contains("new (1)"),
-                "carries the actual name: {message}"
-            )
+        AppError::ServerRenamed { requested, actual } => {
+            assert_eq!(requested, "new");
+            assert_eq!(actual, "new (1)", "carries the actual name");
         }
-        other => panic!("should be AlreadyExists: {other:?}"),
+        other => panic!("should be ServerRenamed: {other:?}"),
     }
 }
 
@@ -570,13 +568,11 @@ fn test_create_file_reports_remaining_name_when_cleanup_fails() {
         .unwrap_err();
     delete.assert();
     match err {
-        AppError::AlreadyExists(message) => {
-            assert!(
-                message.contains("f (1).txt"),
-                "carries the name that remained: {message}"
-            )
+        AppError::ServerRenamed { requested, actual } => {
+            assert_eq!(requested, "f.txt");
+            assert_eq!(actual, "f (1).txt", "carries the name that remained");
         }
-        other => panic!("should be AlreadyExists: {other:?}"),
+        other => panic!("should be ServerRenamed: {other:?}"),
     }
 }
 
@@ -1074,6 +1070,27 @@ fn test_overwrite_delete_failure_keeps_landed_item_and_reports_its_name() {
     let err = result.unwrap_err();
     assert!(err.to_string().contains("a (1).txt"), "{err}");
     rename.assert();
+    // The cause stays a detail, so it is still translated at display time: flattening it to text
+    // would put its raw key on the screen.
+    let AppError::Io(io) = &err else {
+        panic!("should be Io: {err:?}");
+    };
+    let detail = io
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::domain::error::IoDetail>())
+        .expect("carries a detail");
+    let ErrorDetail::Localized { key, args } = &detail.0 else {
+        panic!("should be a key: {detail:?}");
+    };
+    assert_eq!(
+        *key,
+        ErrorDetail::key("error-detail-landed-remains-delete").to_string()
+    );
+    assert!(
+        args.iter()
+            .any(|(name, value)| *name == "cause" && matches!(value, ErrorDetail::Localized { .. })),
+        "{args:?}"
+    );
 }
 
 #[test]

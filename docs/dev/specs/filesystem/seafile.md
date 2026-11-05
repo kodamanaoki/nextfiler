@@ -473,9 +473,9 @@ two steps:
    a `403`, a timeout — stays an error; only `PathNotFound` means free, so a failed check never
    becomes "absent, go ahead" (#2139).
 2. **After the request, it compares the returned name with the requested one.** A different name
-   means another client took the name in between; the result is `AlreadyExists` naming the item
-   that remains on the server ("…the server named it 'x (1)' instead; the item remains on the server
-   as 'x (1)'") rather than a silent success under the wrong name.
+   means another client took the name in between; the result is `ServerRenamed { requested, actual }`,
+   naming the item that remains on the server, rather than a silent success under the wrong name. The
+   callers that treat a taken name as a race match it together with `AlreadyExists`.
 
 ### 9.4 New files, folders and renaming
 
@@ -483,7 +483,7 @@ two steps:
   landed under another name is left on the server and reported.
 - **New file** (`create_file`): destination check, `create`, name comparison. When the server
   created `x (1).ext` instead, the file system **deletes that empty file** and returns
-  `AlreadyExists`; only if the deletion fails does it report the name that remains. The existing
+  `AlreadyExists`; only if the deletion fails does it report the name that remains (`ServerRenamed`). The existing
   file is never touched, so Seafile declares `supports_exclusive_create` (#2627), which the features
   that clean up only what they created rely on
   ([Commands](../operations/commands.md), checksum files).

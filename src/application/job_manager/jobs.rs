@@ -1404,7 +1404,10 @@ impl CreateDirsJob {
             // On a path-based FS the synthetic path is valid, so it can continue even if the folder
             // was created first because of a race. On an id-based one (an FS that needs the entity
             // before creation) the synthetic path is invalid, so it is treated as a failure.
-            Err(AppError::AlreadyExists(_)) if !w.requires_create_before_write() => {
+            // `ServerRenamed` is the same race on a server that renames instead of refusing.
+            Err(AppError::AlreadyExists(_) | AppError::ServerRenamed { .. })
+                if !w.requires_create_before_write() =>
+            {
                 Ok((target, false))
             }
             Err(e) => Err(e),

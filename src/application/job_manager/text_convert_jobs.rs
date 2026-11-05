@@ -222,7 +222,7 @@ fn reserve_backup(
         };
         match w.create_file(parent, &candidate, None) {
             Ok(path) => return Ok((path, candidate)),
-            Err(AppError::AlreadyExists(_)) => continue,
+            Err(AppError::AlreadyExists(_) | AppError::ServerRenamed { .. }) => continue,
             Err(e) => return Err(e),
         }
     }
