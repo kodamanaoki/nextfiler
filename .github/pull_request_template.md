@@ -22,5 +22,5 @@ Closes #
 ## Checklist
 
 - [ ] `cargo fmt`, `cargo check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
-- [ ] New UI text is in both catalogs (`assets/i18n/en/` and `assets/i18n/ja/`), with the terms of `docs/dev/glossary.md`.
+- [ ] New UI text is in every catalog (`assets/i18n/*/nextfiler.ftl`), with the terms of `docs/dev/glossary.md` and of each catalog's term list.
 - [ ] Documents that describe the changed behavior are updated.

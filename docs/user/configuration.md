@@ -33,7 +33,7 @@ open the Settings dialog and press "OK").
 
 | Category | What you can change |
 | --- | --- |
-| General > Language | The display language (Japanese / English) |
+| General > Language | The display language (Japanese / English / Simplified Chinese) |
 | General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
 | General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
 | View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar |
@@ -80,7 +80,7 @@ font, language, dual pane, tree display, sorting, key bindings and so on).
 ### Display language
 
 ```toml
-language = "ja"   # A language tag such as "ja" or "en". If omitted, it is decided from the Windows language
+language = "ja"   # A language tag such as "ja", "en" or "zh-CN". If omitted, it is decided from the Windows language
 ```
 
 ### Color scheme and font

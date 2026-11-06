@@ -804,7 +804,7 @@ bulk application are registry-driven, so unchanged).
 
 ### Step 8: i18n and icon resources
 
-1. **`assets/i18n/ja/nextfiler.ftl` / `en/nextfiler.ftl`** — add `tree-my-service` / `menu-my-service-login` /
+1. **`assets/i18n/*/nextfiler.ftl`** — add `tree-my-service` / `menu-my-service-login` /
    `menu-my-service-logout` / `error-my-service` / `status-my-service-*`.
 2. Place **`assets/icons/my_service.svg`** and register it in **`resources.rc`** (cloud logos are
    numbered consecutively from 107. Currently 107=SharePoint / 108=OneDrive / 109=Google Drive / 110=Microsoft 365 / 111=Dropbox /
@@ -841,7 +841,7 @@ bulk application are registry-driven, so unchanged).
 | 7 | `src/presentation/components/menu.rs` | Menu IDs for sign-in/sign-out |
 | 7 | `src/presentation/command_handler/network.rs` | Sign-in/sign-out handlers (delegating to `run_login`) |
 | 7 | `src/presentation/components/cloud_status_icons.rs` | Status bar icon/connection state |
-| 8 | `assets/i18n/ja/nextfiler.ftl`, `en/nextfiler.ftl` | i18n strings |
+| 8 | `assets/i18n/*/nextfiler.ftl` | i18n strings |
 | 8 | `assets/icons/`, `resources.rc` | SVG icon and resource ID |
 
 ---

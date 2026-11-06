@@ -363,7 +363,7 @@ Because `error.rs` is the sole mapping source, no change to the notification sid
 2. Add the corresponding i18n key to `message_key()`
 3. Add the named arguments inserted into the message to `message_args()` (an empty `Vec` if there are none)
 4. Check the classification in `severity()` (`Notice` / `Recoverable` / `Blocking`. The default is `Blocking`)
-5. Add the message to `assets/i18n/en/nextfiler.ftl` and `ja/nextfiler.ftl`
-6. If you put message text in the payload, add that too as an `error-detail-*` key to both catalogs, and
+5. Add the message to every catalog (`assets/i18n/*/nextfiler.ftl`)
+6. If you put message text in the payload, add that too as an `error-detail-*` key to every catalog, and
    pass it **without resolving** via `ErrorDetail::key` / `key_with` ([Do not write message text into a payload](#do-not-write-message-text-into-a-payload-1652))
 7. If falling back to `Unknown` or `InternalError` is enough, no new variant is needed

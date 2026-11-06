@@ -870,4 +870,4 @@ The history is within the session only and is separate from the persistent opera
   - `toast-undo-not-reversible` / `toast-redo-not-reversible` (the last operation cannot be undone)
   - `toast-undo-target-missing` / `toast-redo-target-missing` (the target was not found and the operation was removed from the history)
 
-Every user-visible string goes through Fluent i18n (`assets/i18n/{en,ja}/nextfiler.ftl`).
+Every user-visible string goes through Fluent i18n (`assets/i18n/*/nextfiler.ftl`).

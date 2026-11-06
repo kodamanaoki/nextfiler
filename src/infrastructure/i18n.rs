@@ -1077,6 +1077,94 @@ selected = { $n ->
         );
     }
 
+    /// The messages of the `zh-CN` catalog that read the same as English on purpose: service,
+    /// protocol and product names, configuration keys, and the `URL:` label (policy §4.1).
+    const ZH_CN_SAME_AS_ENGLISH: &[&str] = &[
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "cloud-connection-edit-label-url",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-settings-category-box",
+        "dialog-settings-category-google-drive",
+        "file-size-dir",
+        "ipc-forward-failed-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "split-size-note-cd",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-onedrive-business",
+        "tree-onedrive-personal",
+        "tree-pcloud",
+        "tree-section-wsl",
+        "tree-sharepoint",
+        "zone-internet",
+    ];
+
+    /// No value of the `zh-CN` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#2958). A value translated only in part is not detected.
+    ///
+    /// The key-parity tests are satisfied by a copy of the English value, and a new message added
+    /// that way (policy §3.4) would reach the screen in English with every test green. Kana is
+    /// the mark of a value taken from the `ja` catalog, which policy §3.1 forbids.
+    #[test]
+    fn zh_cn_catalog_copies_no_english_value_and_has_no_kana() {
+        let reference = message_texts(REFERENCE_LOCALE);
+        let texts = message_texts("zh-CN");
+        // Guard against vacuity: a catalog that could not be read has nothing to compare.
+        assert!(texts.len() >= 2000, "only {} messages", texts.len());
+        let has_a_word = |text: &str| {
+            let mut letters = 0;
+            text.chars().any(|c| {
+                letters = if c.is_ascii_alphabetic() {
+                    letters + 1
+                } else {
+                    0
+                };
+                letters >= 2
+            })
+        };
+        let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0xFF66..=0xFF9F);
+
+        let same_as_english: BTreeSet<&str> = texts
+            .iter()
+            .filter(|(key, text)| reference.get(*key) == Some(*text) && has_a_word(text))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let allowed: BTreeSet<&str> = ZH_CN_SAME_AS_ENGLISH.iter().copied().collect();
+        assert_eq!(
+            same_as_english.difference(&allowed).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "these zh-CN messages are still English"
+        );
+        assert_eq!(
+            allowed.difference(&same_as_english).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "these entries of ZH_CN_SAME_AS_ENGLISH have been translated: remove them"
+        );
+
+        let with_kana: Vec<&String> = texts
+            .iter()
+            .filter(|(_, text)| text.chars().any(is_kana))
+            .map(|(key, _)| key)
+            .collect();
+        assert!(with_kana.is_empty(), "kana in zh-CN: {with_kana:?}");
+    }
+
     /// The `menu-*` entries for which having no access key is correct.
     ///
     /// **Only items that cannot be selected** are listed. `menu-tags-empty` is the placeholder
@@ -1592,6 +1680,7 @@ selected = { $n ->
         let name_of = |tag: &str| languages.iter().find(|l| l.tag == tag).map(|l| &*l.name);
         assert_eq!(name_of("en"), Some("English"));
         assert_eq!(name_of("ja"), Some("日本語"));
+        assert_eq!(name_of("zh-CN"), Some("简体中文"));
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A

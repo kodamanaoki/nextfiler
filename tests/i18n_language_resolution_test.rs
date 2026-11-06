@@ -14,6 +14,13 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("en", "en"),
         ("ja", "ja"),
         ("en-GB", "en"),
+        // The forms Windows reports for Simplified Chinese all reach the real catalog (#2958).
+        ("zh-CN", "zh-CN"),
+        ("zh-Hans-CN", "zh-CN"),
+        ("zh-Hans", "zh-CN"),
+        ("zh-SG", "zh-CN"),
+        // Traditional Chinese has no catalog yet and must not read the Simplified one.
+        ("zh-TW", "en"),
         // No catalog: the application shows English, and the setting is left to the caller.
         ("fr-FR", "en"),
     ] {
