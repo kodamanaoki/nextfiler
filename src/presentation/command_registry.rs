@@ -7944,6 +7944,42 @@ mod tests {
         }
     }
 
+    /// No two commands read the same in any catalog (#2985).
+    ///
+    /// The key bindings panel lists every command by this name, so two commands with one name are
+    /// two rows that nobody can tell apart. Key parity cannot see it: both keys exist. A language
+    /// can merge two English words into one (`place` and `location`), so every catalog is read.
+    /// Case and the access key are ignored, because they do not tell two rows apart for a reader.
+    #[test]
+    fn no_two_commands_share_a_name_in_any_catalog() {
+        use crate::presentation::dialogs::layout_constants::ftl_message;
+        use std::collections::BTreeMap;
+
+        let catalogs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/i18n");
+        let locales: Vec<String> = std::fs::read_dir(&catalogs)
+            .expect("reading the catalog directory")
+            .map(|entry| {
+                let entry = entry.expect("reading a catalog entry");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect();
+        // Guard against vacuity: the check says nothing without catalogs and commands to compare.
+        assert!(locales.len() >= 2, "only these catalogs: {locales:?}");
+        assert!(COMMANDS.len() >= 200, "only {} commands", COMMANDS.len());
+
+        for locale in &locales {
+            let mut owners: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+            for c in COMMANDS {
+                let text = ftl_message(locale, c.name_key);
+                let name = text.split("(&").next().unwrap_or_default();
+                let name = name.replace('&', "").trim().to_lowercase();
+                owners.entry(name).or_default().push(c.name_key);
+            }
+            owners.retain(|_, keys| keys.len() > 1);
+            assert!(owners.is_empty(), "shared names in {locale}: {owners:?}");
+        }
+    }
+
     /// The word space made of command names and aliases together is **unique overall** (#1355 /
     /// #1325).
     ///

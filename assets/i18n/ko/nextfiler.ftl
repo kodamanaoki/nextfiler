@@ -101,6 +101,7 @@
 # saved filter = 저장된 필터
 # mount (as a drive letter) = 탑재
 # safely remove (a drive) = 안전하게 제거
+# place / location (Go to place, Go to location) = 장소 / 위치
 # other pane = 반대쪽 창
 # dual pane = 2분할 창
 # single pane = 단일 창
@@ -579,7 +580,7 @@ omnibar-tabs-placeholder = 탭
 omnibar-tabs-pane-left = 왼쪽
 omnibar-tabs-pane-right = 오른쪽
 omnibar-tabs-closed = 닫음
-omnibar-go-placeholder = 위치로 이동 (책갈피, 고정됨, 드라이브, 기본 폴더, 기록)
+omnibar-go-placeholder = 장소로 이동 (책갈피, 고정됨, 드라이브, 기본 폴더, 기록)
 omnibar-go-group-registered = 책갈피
 omnibar-go-group-pinned = 고정됨
 omnibar-go-group-drive = 드라이브

@@ -1214,6 +1214,45 @@ selected = { $n ->
         assert_no_kana("zh-CN");
     }
 
+    /// The samples of a date format are translated outside English (#2985).
+    ///
+    /// In the English letters `M` is both the month and the minute, and the message about an
+    /// unreadable shift sends the reader to this very sample. A catalog with the sample left in
+    /// English passes every parity check. German is exempt from the time samples only: `H:M:S` and
+    /// `HHMM` are its own letters too (`Stunde`, `Minute`, `Sekunde`).
+    #[test]
+    fn date_samples_are_translated_outside_english() {
+        const DATE_SAMPLES: [&str; 2] = ["Y:M:D", "Y-M-D"];
+        const TIME_SAMPLES: [&str; 2] = ["H:M:S", "HHMM"];
+
+        // Guard against vacuity: if English rewords the samples, these lists have to follow.
+        let english = message_texts(REFERENCE_LOCALE);
+        for sample in DATE_SAMPLES.iter().chain(&TIME_SAMPLES) {
+            assert!(
+                english.values().any(|text| text.contains(sample)),
+                "{sample} is no longer an English sample"
+            );
+        }
+
+        for locale in comparison_locales() {
+            let time_samples: &[&str] = if locale == "de" { &[] } else { &TIME_SAMPLES };
+            let left: Vec<String> = message_texts(&locale)
+                .into_iter()
+                .filter(|(_, text)| {
+                    DATE_SAMPLES
+                        .iter()
+                        .chain(time_samples)
+                        .any(|sample| text.contains(sample))
+                })
+                .map(|(key, _)| key)
+                .collect();
+            assert!(
+                left.is_empty(),
+                "English date samples in {locale}: {left:?}"
+            );
+        }
+    }
+
     /// Asserts that no value of the `locale` catalog holds kana, the mark of a value taken from the
     /// `ja` catalog.
     fn assert_no_kana(locale: &str) {

@@ -102,6 +102,7 @@
 # endpoint = Endpunkt
 # mount (as a drive letter) = bereitstellen
 # safely remove (a drive) = sicher entfernen
+# place / location (Go to place, Go to location) = Ort / Speicherort
 # upload = hochladen
 # download = herunterladen
 # sweep (dead tag assignments) = bereinigen
@@ -1048,7 +1049,7 @@ cmd-shortcuts-help = Tastenkombinationen
 cmd-edit-rename-inline = Umbenennen (direkte Bearbeitung)
 cmd-select-toggle = Auswahl umschalten (zum nächsten Element)
 cmd-select-all-toggle = Alle markieren / Markierung aufheben
-cmd-nav-goto = Zu Ort wechseln
+cmd-nav-goto = Zu Speicherort wechseln
 cmd-nav-root = Zum Stammverzeichnis des Laufwerks wechseln
 cmd-omnibar-edit = Adressleiste fokussieren
 cmd-tab-new = Neue Registerkarte
@@ -2444,7 +2445,7 @@ settings-transfer-error-backup-failed = Der Import wurde abgebrochen, da die akt
     { $path }
 settings-transfer-error-io = Eine Datei konnte nicht gelesen oder geschrieben werden.
     { $path }
-op-goto-title = Zu Ort wechseln
+op-goto-title = Zu Speicherort wechseln
 shell-network = Netzwerk
 shell-recycle-bin = Papierkorb
 tree-home = Start
