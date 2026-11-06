@@ -85,7 +85,7 @@ const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_BTN_SEPARATOR, 372, 374, 132, 28),
     (ID_CB_BTN_RESET, 16, 412, 160, 28),
     // 2 lines: en and de need both (`the_note_fits_in_every_catalog`).
-    (ID_CB_NOTE, 184, 404, 320, 40),
+    (ID_CB_NOTE, 184, 406, 320, 40),
 ];
 
 /// The amount subtracted from the list's width to get the column width (the vertical scroll bar

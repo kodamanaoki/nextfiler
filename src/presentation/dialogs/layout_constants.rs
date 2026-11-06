@@ -96,56 +96,107 @@ pub(crate) fn catalog_locales() -> Vec<String> {
     locales
 }
 
-/// The height (px) `text` needs when it wraps in a label `width_px` wide, both at `dpi`, measured
-/// with the dialog font (test only).
+/// The height (px) `text` needs when it wraps in a label `width_px` wide with `font`, and the face
+/// that was selected (test only).
 ///
-/// [`estimated_label_rows`] counts characters and can come out a row short: the ja text of the Box
-/// description estimates 3 rows and measures 4 (#2984). This asks `DrawTextW`, which is what the
-/// static control draws with.
+/// [`estimated_label_rows`] approximates with an average character width and does not wrap anything;
+/// this asks `DrawTextW`, which is what the static control draws with.
 #[cfg(test)]
-pub(crate) fn measured_label_height(text: &str, width_px: i32, dpi: u32) -> i32 {
+fn measured_label_height(
+    font: windows::Win32::Graphics::Gdi::HFONT,
+    text: &str,
+    width_px: i32,
+) -> (i32, String) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DT_CALCRECT, DT_WORDBREAK, DeleteDC, DeleteObject, SelectObject,
+        CreateCompatibleDC, DT_CALCRECT, DT_WORDBREAK, DeleteDC, GetTextFaceW, SelectObject,
     };
 
-    use crate::presentation::dialogs::dialog_helper::DialogHelper;
     use crate::presentation::text_draw::draw_text;
 
-    let font = DialogHelper::create_dialog_font(dpi).expect("the dialog font");
     let mut rect = RECT {
         right: width_px,
         ..Default::default()
     };
+    let mut face = [0u16; 64];
     unsafe {
         let hdc = CreateCompatibleDC(None);
         let previous = SelectObject(hdc, font.into());
         draw_text(hdc, text, &mut rect, DT_WORDBREAK | DT_CALCRECT);
+        GetTextFaceW(hdc, Some(&mut face));
         SelectObject(hdc, previous);
         let _ = DeleteDC(hdc);
-        let _ = DeleteObject(font.into());
     }
-    rect.bottom - rect.top
+    let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    (
+        rect.bottom - rect.top,
+        String::from_utf16_lossy(&face[..end]),
+    )
+}
+
+/// The face of the system menu font (test only).
+#[cfg(test)]
+fn menu_font_face() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
+    };
+
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            Some(&mut metrics as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .expect("the non-client metrics");
+    let face = metrics.lfMenuFont.lfFaceName;
+    let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    String::from_utf16_lossy(&face[..end])
 }
 
 /// Panics unless the one-line message `key` fits a label of `width` × `height` (at 96 DPI) in every
-/// catalog and at each common DPI (test only).
+/// catalog, at each common DPI, with both fonts the settings dialog uses (test only).
 ///
 /// Lines past the bottom of a static control are cut off without any error, and the wrapping shifts
 /// with the rounding of the scaled font, so one language at one DPI proves little.
+///
+/// The dialog opens with the UI font (`create_menu_font`: the menu face, capped at 11 pt) and moves
+/// to `create_dialog_font` only after a DPI change. The first is measured at its cap, the largest
+/// it can be, rather than through `create_menu_font`: that starts from a system metric, which a test
+/// process with another DPI awareness may read differently from the app.
 #[cfg(test)]
 pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
-    use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
 
+    use crate::presentation::dialogs::dialog_helper::{DialogHelper, scale_to_dpi};
+    use crate::presentation::theme::{TextStyle, typography};
+
+    let menu_face = menu_font_face();
     for locale in catalog_locales() {
         let text = ftl_message(&locale, key);
         for dpi in [96, 120, 144, 192] {
-            let needed = measured_label_height(&text, scale_to_dpi(width, dpi), dpi);
-            let available = scale_to_dpi(height, dpi);
-            assert!(
-                needed <= available,
-                "{key} in {locale} at {dpi} DPI needs {needed} px but has {available} px: {text}"
-            );
+            let fonts = [
+                typography::create_font(TextStyle::Body, dpi, Some(&menu_face), Some(11)),
+                DialogHelper::create_dialog_font(dpi).expect("the dialog font"),
+            ];
+            for font in fonts {
+                let (needed, face) = measured_label_height(font, &text, scale_to_dpi(width, dpi));
+                unsafe {
+                    let _ = DeleteObject(font.into());
+                }
+                let available = scale_to_dpi(height, dpi);
+                assert!(
+                    needed <= available,
+                    "{key} in {locale} at {dpi} DPI with {face} needs {needed} px but has \
+                     {available} px: {text}"
+                );
+            }
         }
     }
 }
