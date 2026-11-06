@@ -585,7 +585,7 @@ cascade-dest-error = 无法读取子文件夹
 nav-history-truncated = 另有 {$count} 项未显示
 clipboard-history-items = { $others ->
     [0] {$name}
-   *[other] {$name} 等 {$others} 项
+   *[other] {$name} 及另外 {$others} 项
 }
 clipboard-history-kind-copy = 复制
 clipboard-history-kind-cut = 剪切
@@ -1595,7 +1595,7 @@ progress-operation-extract = 正在解压缩...
 progress-operation-split = 正在拆分...
 progress-operation-join = 正在合并...
 progress-operation-restore-all = 正在全部还原...
-op-target-many = { $name } 等 { $count } 项
+op-target-many = { $name } 及另外 { $count } 项
 op-target-to-dest = { $target } → { $dest }
 batch-rename-title = 批量重命名
 batch-rename-preset-label = 预设:
@@ -2535,7 +2535,7 @@ confirm-image-reencode-message = 由于尺寸原因，{$count} 个 JPEG 图像�
 toast-text-convert-nothing = 没有需要转换的文件
 toast-text-convert-backup-kept = 写入失败，已保留 {$name}{ $others ->
     [0] {""}
-   *[other] { " " }等另外 {$others} 个
+   *[other] { " " }及另外 {$others} 个
 }
 similar-sort-title = 按相似名称归入文件夹
 similar-sort-target-label = 候选:
@@ -2757,7 +2757,7 @@ operation-log-col-target = 目标
 operation-log-origin-forward = 正常
 operation-log-origin-undo = 撤消
 operation-log-origin-redo = 重做
-operation-log-target-many = { $first } 等 { $count } 项
+operation-log-target-many = { $first } 及另外 { $count } 项
 operation-log-detail-destination = 目标位置：{ $path }
 operation-log-detail-items = 项目（{ $count }）：
 operation-log-detail-truncated = 另有 { $count } 个项目未记录（单次操作只保留前 { $limit } 个项目）。
