@@ -1151,6 +1151,8 @@ selected = { $n ->
         "tree-dropbox",
         "tree-google-drive",
         "tree-onedrive",
+        "tree-onedrive-business",
+        "tree-onedrive-personal",
         "tree-pcloud",
         "tree-section-wsl",
         "tree-sharepoint",
