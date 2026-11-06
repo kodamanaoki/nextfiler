@@ -197,6 +197,32 @@ locale of Windows — on a Japanese system, Han characters shared with Japanese 
 the Japanese face — so Korean and Chinese are measured with Windows set to that language as well.
 RTL is out of scope (§2.4).
 
+What #2601 found and decided:
+
+- **Text was cut off in every language, not only German.** The running settings dialog cut off 54
+  controls across the five catalogs, Japanese included. The main window's menu bar, tabs and column
+  headers fit. The fix makes the settings dialog 820 × 560 with a tree of 220 (96 DPI), and each
+  panel reserves what its longest catalog needs. A language with shorter text sees blank space
+  instead of a cut-off line.
+- **A fixed message is measured, not estimated.** `assert_label_fits_in_every_catalog` and its
+  siblings in `src/presentation/dialogs/layout_constants.rs` measure the message with `DrawTextW`
+  in every catalog, at four DPIs, with the fonts the dialog can use. They replace the row estimate
+  that read only `ja` and `en`. Because the catalogs are listed from the directory, a new language
+  is checked without a test change.
+- **The running app is scanned as well.** A test sees the messages it names; a label filled in at
+  run time or a control nobody listed escapes it. `tools/scan_text_fit.py` measures every visible
+  control, so run it when a catalog is added:
+
+  ```powershell
+  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN
+  ```
+
+  The dialogs outside Settings still report cut-off text; #2988 fixes them, and until then only
+  the settings pages are expected to report nothing.
+- **Not measured:** Windows set to Korean or Chinese, which needs the development machine's display
+  language changed. The measurements above were made on a Japanese Windows, where Han characters
+  shared with Japanese may be drawn with the Japanese face.
+
 ### 4.3 Plurals and formats
 
 - Fluent chooses the plural category by the locale's CLDR rules, so a translation may select on a

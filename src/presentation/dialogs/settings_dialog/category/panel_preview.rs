@@ -40,7 +40,7 @@ const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24)
 const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, CONTENT_W, 40);
 const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 91, 120, 24);
 // A description that wraps. Its height is an integer multiple of `LABEL_LINE_H`, decided by the
-// **bulkiest language** (`label_heights_fit_both_languages` measures both ja and en).
+// **bulkiest language** (`the_labels_fit_in_every_catalog` measures every catalog).
 const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 131, CONTENT_W, LABEL_LINE_H * 5);
 // A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
 // (`BUTTON_AREA_TOP`, 506).

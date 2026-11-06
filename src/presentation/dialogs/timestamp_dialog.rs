@@ -46,15 +46,15 @@ const HINT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT; // 348
 /// The number of lines reserved for the hint. **Counting the explicit line breaks is not
 /// enough** — if one line does not fit in [`HINT_WIDTH`] it wraps and adds lines, and if the
 /// reservation falls short the bottom edge is silently cut off outside the frame (#1384). That ja
-/// and en both fit is pinned by `the_hint_fits_the_reserved_height_in_both_languages`.
-const HINT_ROWS: i32 = 3;
-const HINT_HEIGHT: i32 = LABEL_LINE_H * HINT_ROWS; // 60
+/// and en both fit is pinned by `the_hint_fits_the_reserved_height_in_every_catalog`.
+const HINT_ROWS: i32 = 4;
+const HINT_HEIGHT: i32 = LABEL_LINE_H * HINT_ROWS; // 80
 
-const ROW0_Y: i32 = HINT_Y + HINT_HEIGHT + 14; // 151
-const BUTTON_AREA_TOP: i32 = ROW0_Y + ROW_SPACING * 2 + ROW_HEIGHT + 16; // 260
+const ROW0_Y: i32 = HINT_Y + HINT_HEIGHT + 14; // 171
+const BUTTON_AREA_TOP: i32 = ROW0_Y + ROW_SPACING * 2 + ROW_HEIGHT + 16; // 280
 const BUTTON_AREA_TOP_MARGIN: i32 = 12;
-const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 272
-const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 314
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 292
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 334
 
 // Fixed to the order of three rows (created / modified / accessed). The index corresponds to the
 // fields of FileTimestamps.
@@ -675,25 +675,19 @@ fn win32_system_time_to_system_time(st: SYSTEMTIME) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
 
-    /// The format hint fits in the reserved height **including wrapping** (in both ja and en).
+    /// The format hint fits in the reserved height **including wrapping**, in every catalog, at
+    /// every common DPI and with every font the dialog uses.
     ///
     /// Counting the explicit line breaks is meaningless — if one line exceeds [`HINT_WIDTH`] it
     /// wraps and adds lines, and if the reservation falls short the bottom edge is silently cut
     /// off outside the frame (#1384). It is the only place that explains the format, so it is made
     /// to fail here when the text is lengthened. The number of lines needed differs by language,
-    /// so both are measured.
+    /// so every catalog is measured.
     #[test]
-    fn the_hint_fits_the_reserved_height_in_both_languages() {
-        for locale in ["ja", "en"] {
-            let text = ftl_message(locale, "dialog-timestamp-shift-hint");
-            let needed = estimated_label_rows(&text, HINT_WIDTH);
-            assert!(
-                needed <= HINT_ROWS,
-                "the {locale} hint takes {needed} lines ({HINT_ROWS} are reserved): {text}"
-            );
-        }
+    fn the_hint_fits_the_reserved_height_in_every_catalog() {
+        assert_label_fits_in_every_catalog("dialog-timestamp-shift-hint", HINT_WIDTH, HINT_HEIGHT);
     }
 
     /// The initial value of the input field **doubles as a sample of the format**, so the parser

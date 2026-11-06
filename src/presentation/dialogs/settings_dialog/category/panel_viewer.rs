@@ -62,25 +62,24 @@ pub const ID_VIEWER_BTN_RULE_DOWN: i32 = 1010;
 
 // The height of a label that wraps is taken as an integer multiple of `LABEL_LINE_H` (20px at
 // 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
-// the number of lines is pinned by `label_heights_fit_both_languages`.
-/// The description takes 3 lines (it comes to 3 lines in both ja and en).
+// the number of lines is pinned by `the_labels_fit_in_every_catalog`.
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 4);
-/// The dispatch heading takes 2 lines. en fits in 1 line, but **ja does not fit in 488px**.
 const RULES_LABEL: (i32, i32, i32, i32) = (16, 96, CONTENT_W, LABEL_LINE_H * 3);
 const LISTBOX: (i32, i32, i32, i32) = (16, 160, CONTENT_W, 170);
-const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 298
+const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8;
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 112;
 const BTN_ARROW_W: i32 = 40;
 const BTN_ADD_X: i32 = 16;
-const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
-const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
-const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
-const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
-/// The fallback heading is 1 line (it fits in 488px in both ja and en).
+const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8;
+const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8;
+const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8;
+const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8;
+/// The fallback heading is 1 line.
 const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 20);
-const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, BROWSE_FIELD_W, 24); // y = 364
-// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is CONTENT_RIGHT, aligned with the
+const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, BROWSE_FIELD_W, 24);
+// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is
+// CONTENT_RIGHT, aligned with the
 // input field).
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, EDIT.1, BROWSE_W, 24);
 

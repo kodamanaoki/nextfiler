@@ -26,20 +26,13 @@ const HALF_WIDTH_PX: i32 = 7;
 ///
 /// Non-ASCII characters are counted as full-width (two half-width characters). The row count
 /// needed differs between Japanese and English, which is the typical form of this kind of accident
-/// (a heading becomes two rows in ja only), so measure **in both languages**.
+/// (a heading becomes two rows in ja only). A fixed label is better measured with
+/// [`assert_label_fits_in_every_catalog`].
 pub fn estimated_label_rows(text: &str, width_px: i32) -> i32 {
     let units: i32 = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
     let needed_px = units * HALF_WIDTH_PX;
     // A fractional remainder counts as one row (round up).
     (needed_px + width_px - 1) / width_px.max(1)
-}
-
-/// How many rows fit in a label of height `height_px`.
-///
-/// By convention a one-row heading reserves 18px (the glyph height is lower than the line pitch),
-/// so the lower bound is one row.
-pub fn reserved_label_rows(height_px: i32) -> i32 {
-    (height_px / LABEL_LINE_H).max(1)
 }
 
 /// Reads the value of `key` from the `.ftl` of `locale` **as it is** (test only).
@@ -190,9 +183,21 @@ fn menu_font_face() -> String {
 /// not depend on the host's setting.
 #[cfg(test)]
 pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
+    assert_label_with_samples_fits_in_every_catalog(key, &[], width, height);
+}
+
+/// Like [`assert_label_fits_in_every_catalog`], but each `{ $name }` listed in `samples` is
+/// replaced with its text first, for a message whose placeable is long (test only).
+#[cfg(test)]
+pub(crate) fn assert_label_with_samples_fits_in_every_catalog(
+    key: &str,
+    samples: &[(&str, &str)],
+    width: i32,
+    height: i32,
+) {
     use windows::Win32::Graphics::Gdi::DT_WORDBREAK;
 
-    for_every_catalog_font(key, |locale, dpi, text, font| {
+    for_every_catalog_font(key, samples, |locale, dpi, text, font| {
         let measured = measure_text(font, text, scale_to_dpi(width, dpi), DT_WORDBREAK);
         let available = scale_to_dpi(height, dpi);
         assert!(
@@ -249,7 +254,7 @@ pub(crate) fn assert_combo_item_fits_in_every_catalog(key: &str, width: i32) {
 pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i32) {
     use windows::Win32::Graphics::Gdi::DT_SINGLELINE;
 
-    for_every_catalog_font(key, |locale, dpi, text, font| {
+    for_every_catalog_font(key, &[], |locale, dpi, text, font| {
         let measured = measure_text(font, text, 0, DT_SINGLELINE);
         let needed = measured.width + scale_to_dpi(chrome, dpi);
         let available = scale_to_dpi(width, dpi);
@@ -289,9 +294,12 @@ fn fill_placeables(text: &str) -> String {
 
 /// Calls `check` with the message `key` of every catalog, at each common DPI, with each font the
 /// settings dialog can use (test only). See [`assert_label_fits_in_every_catalog`] for why these.
+///
+/// A `{ $name }` listed in `samples` is replaced with its text; the rest become four digits.
 #[cfg(test)]
 fn for_every_catalog_font(
     key: &str,
+    samples: &[(&str, &str)],
     mut check: impl FnMut(&str, u32, &str, windows::Win32::Graphics::Gdi::HFONT),
 ) {
     use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -301,7 +309,11 @@ fn for_every_catalog_font(
 
     let menu_face = menu_font_face();
     for locale in catalog_locales() {
-        let text = fill_placeables(&ftl_message(&locale, key));
+        let mut text = ftl_message(&locale, key);
+        for (name, sample) in samples {
+            text = text.replace(&format!("{{ ${name} }}"), sample);
+        }
+        let text = fill_placeables(&text);
         for dpi in [96, 120, 144, 192] {
             let fonts = [
                 typography::create_font(TextStyle::Body, dpi, Some(&menu_face), Some(11)),

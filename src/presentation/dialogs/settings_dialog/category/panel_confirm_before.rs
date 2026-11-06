@@ -71,16 +71,14 @@ fn op_label(op: ConfirmableOp) -> String {
 
 // The height of a wrapping label is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
 // 96 dpi). **If too little is taken, the overflowing line is silently cut off below the frame**,
-// so `label_heights_fit_both_languages` binds the number of rows in both ja and en (the measuring
-// instrument of #1384; #1448 looked only at ja and dropped the last word of en).
+// so `the_labels_fit_in_every_catalog` measures every catalog (#1448 looked only at ja and dropped
+// the last word of en).
 //
-// The height of the panel area is 446px (`layout::BUTTON_AREA_TOP`), and 12px at the bottom is
-// left as a margin, so **the contents go up to 434px**. `every_control_fits_inside_the_panel`
-// binds it.
+// The contents stop 12px above the bottom of the panel area (`layout::BUTTON_AREA_TOP`).
+// `every_control_fits_inside_the_panel` binds it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
-/// The description is two rows' worth (one row in both ja and en, but **with zero rows of slack it
-/// is cut off by one word of the text**).
+/// The description is two rows' worth.
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The height and the line pitch of one check box (at 96 dpi). The label is kept to a length that
 /// fits on one row (if it wrapped, the point of lining up four would be lost).

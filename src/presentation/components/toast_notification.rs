@@ -1374,7 +1374,7 @@ mod tests {
     /// whole wrapped text does not reach the limit and fits in the window height.
     #[test]
     fn a_long_error_toast_holds_the_whole_text() {
-        for locale in ["ja", "en"] {
+        for locale in &crate::presentation::dialogs::layout_constants::catalog_locales() {
             for text in [device_not_connected(locale), device_unresponsive(locale)] {
                 for high_contrast in [false, true] {
                     let width = text_width_px(96, high_contrast);
@@ -1420,7 +1420,7 @@ mod tests {
         }
         // For text that breaks into 3 or more lines, the window itself grows (up to 2 lines fit in
         // the minimum height).
-        for locale in ["ja", "en"] {
+        for locale in &crate::presentation::dialogs::layout_constants::catalog_locales() {
             let measured = measure_message(&device_unresponsive(locale), 96, false);
             assert!(
                 measured.height > 2 * measured.line_height,
@@ -1664,7 +1664,7 @@ mod tests {
         use crate::presentation::dialogs::layout_constants::estimated_label_rows;
 
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
-        for locale in ["ja", "en"] {
+        for locale in &crate::presentation::dialogs::layout_constants::catalog_locales() {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("assets/i18n")
                 .join(locale)

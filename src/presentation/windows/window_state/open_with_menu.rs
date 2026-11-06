@@ -365,7 +365,7 @@ mod tests {
         use crate::presentation::dialogs::layout_constants::ftl_message;
 
         crate::tests::i18n::init_i18n();
-        for locale in ["ja", "en"] {
+        for locale in &crate::presentation::dialogs::layout_constants::catalog_locales() {
             let open = ftl_message(locale, "toast-open-rule-command-too-long");
             let view = ftl_message(locale, "toast-viewer-command-too-long");
             assert_ne!(open, view, "{locale}: the two wordings must differ");

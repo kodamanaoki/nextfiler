@@ -56,7 +56,7 @@ pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2207;
 
 // The height of a label that wraps is taken as an integer multiple of `LABEL_LINE_H` (20px at
 // 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
-// the number of lines is pinned by `label_heights_fit_both_languages`.
+// the number of lines is pinned by `the_labels_fit_in_every_catalog`.
 /// The description takes 5 lines (**ja needs 5 lines**; en fits in 4).
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 5);
 /// The dispatch heading takes 3 lines (**ja needs 3 lines**; en fits in 2).
@@ -64,7 +64,7 @@ const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 5);
 /// It grew by the amount that #1919 added: "writing two or more on one line shows a selection
 /// menu". **The added height is borrowed from the height of the list**, so the positions from the
 /// button band downward do not change (`buttons_stay_inside_the_panel` /
-/// `label_heights_fit_both_languages` watch both ends).
+/// `the_labels_fit_in_every_catalog` watch both ends).
 const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, LABEL_LINE_H * 4);
 const LISTBOX: (i32, i32, i32, i32) = (16, 208, CONTENT_W, 160);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 356

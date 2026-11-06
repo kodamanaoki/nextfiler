@@ -59,13 +59,12 @@ fn unmarked_label(action: UnmarkedAction) -> String {
 
 // The height of a label that wraps is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
 // 96dpi). **If too little is taken, the overflowing lines are silently cut off below the frame**,
-// so the number of lines is pinned for both ja and en by `label_heights_fit_both_languages`. The
-// height of the panel area is 446px (`layout::BUTTON_AREA_TOP`), and the bottom 12px is left as
-// margin, so **the content goes up to 434px**. `every_control_fits_inside_the_panel` pins it.
+// so `the_labels_fit_in_every_catalog` measures every catalog. The content stops 12px above the
+// bottom of the panel area (`layout::BUTTON_AREA_TOP`). `every_control_fits_inside_the_panel` pins
+// it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
-/// The heading takes 2 lines (1 line in both ja and en, but **with 0 lines of slack it is cut by a
-/// single word of wording**).
+/// The heading takes 2 lines.
 const LABEL: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 /// height is automatic).

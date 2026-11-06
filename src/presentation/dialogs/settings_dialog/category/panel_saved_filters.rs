@@ -77,13 +77,11 @@ const BTN_DOWN_X: i32 = BTN_UP_X + BTN_UP_W + 8; // 272
 const BTN_DOWN_W: i32 = 40;
 /// The description is split into two. **Do not merge them into one** — `ftl_message` (the entry
 /// the line-count estimate reads) handles only a `key = value` written on one line, so a
-/// multi-line Fluent value would make [`label_heights_fit_both_languages`] unable to measure, and
+/// multi-line Fluent value would make [`the_labels_fit_in_every_catalog`] unable to measure, and
 /// overflow could no longer be watched.
-const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 258
-/// The overview takes 4 lines (both ja and en need 3; one line is kept as margin).
+const HINT_Y: i32 = BTN_Y + BTN_H + 12;
 const HINT_H: i32 = LABEL_LINE_H * 5;
-const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4; // 342
-/// The syntax description also takes 4 lines (both ja and en need 3).
+const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4;
 const SYNTAX_H: i32 = LABEL_LINE_H * 4;
 
 const ALL_IDS: [i32; 11] = [

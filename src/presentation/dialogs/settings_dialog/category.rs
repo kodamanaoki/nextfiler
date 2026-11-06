@@ -627,6 +627,36 @@ pub fn root_of(index: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// Every tree label fits on one line in the left pane, in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). A tree item does not wrap: the end of a long
+    /// label is simply cut off.
+    #[test]
+    fn settings_tree_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+        use crate::presentation::dialogs::settings_dialog::layout::LEFT_PANE_WIDTH;
+
+        // At 96 DPI: the frame 2 + the vertical scroll bar 17 + the text margin 4, plus the indent
+        // of each level (18 for a parent, 36 for a child).
+        const FIXED_CHROME: i32 = 2 + 17 + 4;
+        const INDENT: i32 = 18;
+        let depth_of = |spec: &CategorySpec| {
+            let mut depth = 0;
+            let mut parent = spec.parent;
+            while let Some(id) = parent {
+                depth += 1;
+                parent = CATEGORIES
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.parent);
+            }
+            depth
+        };
+        for spec in CATEGORIES {
+            let chrome = FIXED_CHROME + INDENT * (1 + depth_of(spec));
+            lc::assert_line_fits_in_every_catalog(spec.i18n_key, LEFT_PANE_WIDTH, chrome);
+        }
+    }
+
     /// (language name, whole ftl text) for each locale. `include_str!` is resolved at compile time
     /// by a path relative to this source.
     fn catalogs() -> [(&'static str, &'static str); 2] {

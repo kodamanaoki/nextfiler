@@ -88,10 +88,9 @@ const HINT_LINES: i32 = 4;
 /// **Counting the explicit line breaks is not enough.** If one line does not fit in [`FIELD_W`],
 /// it wraps and occupies 2 lines, and if the reservation falls short the bottom edge is silently
 /// cut off outside the frame (the legend of #867 held only by accident, because each of its lines
-/// was short). There are lines that take 2 lines in both ja and en, so 2 is taken, and that they
-/// fit is pinned by `the_hint_fits_the_reserved_height_in_both_languages` with
-/// [`estimated_label_rows`].
-const HINT_MAX_ROWS_PER_LINE: i32 = 2;
+/// was short). There are lines that take 3 lines in German, so 3 is taken, and that they
+/// fit is pinned by `the_hint_fits_the_reserved_height_in_every_catalog`, which measures the text.
+const HINT_MAX_ROWS_PER_LINE: i32 = 3;
 const HINT_H: i32 = LABEL_LINE_H * HINT_LINES * HINT_MAX_ROWS_PER_LINE;
 const BUTTON_Y: i32 = HINT_Y + HINT_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
@@ -580,33 +579,23 @@ mod tests {
         }
     }
 
-    /// The hint fits in the reserved height **including wrapping** (in both ja and en).
+    /// The hint fits in the reserved height **including wrapping**, in every catalog, at every
+    /// common DPI and with every font the dialog uses.
     ///
     /// Counting only the explicit line breaks is meaningless — if one line exceeds [`FIELD_W`] it
     /// wraps and occupies 2 lines, and if the reservation falls short the bottom edge is silently
     /// cut off outside the frame. What would really hurt if cut off is the line "a notation
     /// without wildcards is a substring match", **the line most likely to cause a
     /// misunderstanding**, so it is made to fail here when the text is lengthened.
+    ///
+    /// Each line may take [`HINT_MAX_ROWS_PER_LINE`] rows, and the reservation holds that many for
+    /// every line, so measuring the lines one by one covers the whole label.
     #[test]
-    fn the_hint_fits_the_reserved_height_in_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+    fn the_hint_fits_the_reserved_height_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
 
-        let reserved_rows = HINT_H / LABEL_LINE_H;
-        for locale in ["ja", "en"] {
-            let mut rows = 0;
-            for key in HINT_KEYS {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, FIELD_W);
-                assert!(
-                    needed <= HINT_MAX_ROWS_PER_LINE,
-                    "{key} in {locale} takes {needed} lines (up to {HINT_MAX_ROWS_PER_LINE} per line): {text}"
-                );
-                rows += needed;
-            }
-            assert!(
-                rows <= reserved_rows,
-                "the {locale} hint needs {rows} lines but only {reserved_rows} are reserved"
-            );
+        for key in HINT_KEYS {
+            assert_label_fits_in_every_catalog(key, FIELD_W, LABEL_LINE_H * HINT_MAX_ROWS_PER_LINE);
         }
     }
 
