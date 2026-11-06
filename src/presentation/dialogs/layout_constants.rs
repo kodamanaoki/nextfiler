@@ -69,6 +69,9 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
         .to_string()
 }
 
+#[cfg(test)]
+use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
+
 /// Every locale that has a catalog under `assets/i18n` (test only).
 ///
 /// It lists the directory instead of naming the locales, so a test built on it also covers a
@@ -96,20 +99,30 @@ pub(crate) fn catalog_locales() -> Vec<String> {
     locales
 }
 
-/// The height (px) `text` needs when it wraps in a label `width_px` wide with `font`, and the face
-/// that was selected (test only).
+/// What `DrawTextW` reports for a text (test only).
+#[cfg(test)]
+struct MeasuredText {
+    width: i32,
+    height: i32,
+    /// The face that was selected, for the failure message.
+    face: String,
+}
+
+/// Measures `text` with `font` (test only). `width_px` is the wrapping width with `DT_WORDBREAK`
+/// and is ignored with `DT_SINGLELINE`.
 ///
 /// [`estimated_label_rows`] approximates with an average character width and does not wrap anything;
 /// this asks `DrawTextW`, which is what the static control draws with.
 #[cfg(test)]
-fn measured_label_height(
+fn measure_text(
     font: windows::Win32::Graphics::Gdi::HFONT,
     text: &str,
     width_px: i32,
-) -> (i32, String) {
+    format: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) -> MeasuredText {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DT_CALCRECT, DT_WORDBREAK, DeleteDC, GetTextFaceW, SelectObject,
+        CreateCompatibleDC, DT_CALCRECT, DeleteDC, GetTextFaceW, SelectObject,
     };
 
     use crate::presentation::text_draw::draw_text;
@@ -122,16 +135,17 @@ fn measured_label_height(
     unsafe {
         let hdc = CreateCompatibleDC(None);
         let previous = SelectObject(hdc, font.into());
-        draw_text(hdc, text, &mut rect, DT_WORDBREAK | DT_CALCRECT);
+        draw_text(hdc, text, &mut rect, format | DT_CALCRECT);
         GetTextFaceW(hdc, Some(&mut face));
         SelectObject(hdc, previous);
         let _ = DeleteDC(hdc);
     }
     let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
-    (
-        rect.bottom - rect.top,
-        String::from_utf16_lossy(&face[..end]),
-    )
+    MeasuredText {
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+        face: String::from_utf16_lossy(&face[..end]),
+    }
 }
 
 /// The face of the system menu font (test only).
@@ -176,9 +190,88 @@ fn menu_font_face() -> String {
 /// not depend on the host's setting.
 #[cfg(test)]
 pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
+    use windows::Win32::Graphics::Gdi::DT_WORDBREAK;
+
+    for_every_catalog_font(key, |locale, dpi, text, font| {
+        let measured = measure_text(font, text, scale_to_dpi(width, dpi), DT_WORDBREAK);
+        let available = scale_to_dpi(height, dpi);
+        assert!(
+            measured.height <= available,
+            "{key} in {locale} at {dpi} DPI with {} needs {} px of height but has {available} px: \
+             {text}",
+            measured.face,
+            measured.height,
+        );
+    });
+}
+
+/// The space a check box or a radio button takes for its glyph and the gap after it (at 96 DPI).
+#[cfg(test)]
+const CHECK_GLYPH_W: i32 = 17;
+
+/// The margin a push button keeps on each side of its text (at 96 DPI).
+#[cfg(test)]
+const BUTTON_TEXT_MARGIN: i32 = 6;
+
+/// The space a combo box takes for its arrow and the margins around its text (at 96 DPI).
+#[cfg(test)]
+const COMBO_CHROME_W: i32 = 23;
+
+/// Panics unless the message `key` fits one line of a check box or radio button `width` wide (test
+/// only). Without `BS_MULTILINE` a button does not wrap: the end of the text is cut off.
+#[cfg(test)]
+pub(crate) fn assert_check_fits_in_every_catalog(key: &str, width: i32) {
+    assert_line_fits_in_every_catalog(key, width, CHECK_GLYPH_W);
+}
+
+/// Panics unless the message `key` fits a `BS_MULTILINE` check box of `width` × `height` (test only).
+#[cfg(test)]
+pub(crate) fn assert_wrapping_check_fits_in_every_catalog(key: &str, width: i32, height: i32) {
+    assert_label_fits_in_every_catalog(key, width - CHECK_GLYPH_W, height);
+}
+
+/// Panics unless the message `key` fits a push button `width` wide (test only). A push button
+/// centers a text that is too long, so it loses both ends.
+#[cfg(test)]
+pub(crate) fn assert_button_fits_in_every_catalog(key: &str, width: i32) {
+    assert_line_fits_in_every_catalog(key, width, BUTTON_TEXT_MARGIN * 2);
+}
+
+/// Panics unless the message `key` fits the closed face of a combo box `width` wide (test only).
+#[cfg(test)]
+pub(crate) fn assert_combo_item_fits_in_every_catalog(key: &str, width: i32) {
+    assert_line_fits_in_every_catalog(key, width, COMBO_CHROME_W);
+}
+
+/// Panics unless the message `key` fits on one line of `width`, of which `chrome` belongs to the
+/// control (test only).
+#[cfg(test)]
+pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i32) {
+    use windows::Win32::Graphics::Gdi::DT_SINGLELINE;
+
+    for_every_catalog_font(key, |locale, dpi, text, font| {
+        let measured = measure_text(font, text, 0, DT_SINGLELINE);
+        let needed = measured.width + scale_to_dpi(chrome, dpi);
+        let available = scale_to_dpi(width, dpi);
+        assert!(
+            needed <= available,
+            "{key} in {locale} at {dpi} DPI with {} needs {needed} px of width but has {available} \
+             px: {text}",
+            measured.face,
+        );
+    });
+}
+
+/// Calls `check` with the message `key` of every catalog, at each common DPI, with each font the
+/// settings dialog can use (test only). See [`assert_label_fits_in_every_catalog`] for why these.
+#[cfg(test)]
+fn for_every_catalog_font(
+    key: &str,
+    mut check: impl FnMut(&str, u32, &str, windows::Win32::Graphics::Gdi::HFONT),
+) {
     use windows::Win32::Graphics::Gdi::DeleteObject;
 
-    use crate::presentation::dialogs::dialog_helper::{DialogHelper, scale_to_dpi};
+    use crate::presentation::dialogs::dialog_helper::DialogHelper;
     use crate::presentation::theme::{TextStyle, typography};
 
     let menu_face = menu_font_face();
@@ -191,16 +284,10 @@ pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: 
                 DialogHelper::create_dialog_font(dpi).expect("the dialog font"),
             ];
             for font in fonts {
-                let (needed, face) = measured_label_height(font, &text, scale_to_dpi(width, dpi));
+                check(&locale, dpi, &text, font);
                 unsafe {
                     let _ = DeleteObject(font.into());
                 }
-                let available = scale_to_dpi(height, dpi);
-                assert!(
-                    needed <= available,
-                    "{key} in {locale} at {dpi} DPI with {face} needs {needed} px but has \
-                     {available} px: {text}"
-                );
             }
         }
     }
