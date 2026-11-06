@@ -3107,7 +3107,8 @@ undo-history-col-status = Status
 undo-history-status-ready = Can undo
 undo-history-status-not-reversible = Cannot undo
 undo-history-status-blocked = Overlaps a newer operation
-undo-history-more = { $first } (+{ $count } total)
+# $count is the total, including the first name, unlike op-target-many, where it is the rest (#2980).
+undo-history-more = { $first } ({ $count } total)
 undo-history-empty = No operations to undo
 undo-history-summary-none = Select operations to undo (multiple selection allowed)
 undo-history-summary-ready = Undo the { $count } selected operation(s), newest first

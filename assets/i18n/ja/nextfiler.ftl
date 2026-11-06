@@ -3095,6 +3095,7 @@ undo-history-col-status = 状態
 undo-history-status-ready = 取り消せます
 undo-history-status-not-reversible = 取り消せません
 undo-history-status-blocked = 新しい操作と重なる
+# $count は先頭の名前を含む合計。残りの件数を受ける op-target-many とは違う（#2980）。
 undo-history-more = { $first } など 計 { $count } 件
 undo-history-empty = 取り消せる操作はありません
 undo-history-summary-none = 取り消す操作を選んでください（複数選択できます）
