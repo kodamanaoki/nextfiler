@@ -376,6 +376,39 @@ fn apply_match_mode(config: &mut Config, substring: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog("settings-isearch-match-substring", MATCH.2);
+        lc::assert_label_fits_in_every_catalog("settings-migemo-description", DESC.2, DESC.3);
+        lc::assert_check_fits_in_every_catalog("settings-migemo-enabled", ENABLED.2);
+        lc::assert_line_fits_in_every_catalog("settings-migemo-dict-label", PATH_LABEL.2, 0);
+        lc::assert_button_fits_in_every_catalog("settings-migemo-browse", BROWSE.2);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-migemo-status-disabled",
+            STATUS.2,
+            STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-migemo-status-loading",
+            STATUS.2,
+            STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog("settings-migemo-status-failed", STATUS.2, STATUS.3);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            MATCH, DESC, ENABLED, PATH_LABEL, PATH_EDIT, BROWSE, STATUS,
+        ]);
+    }
     use crate::domain::config::{IncrementalSearchConfig, MigemoConfig};
 
     /// The value the panel writes out is `Some("")` even for a blank. With `None`,

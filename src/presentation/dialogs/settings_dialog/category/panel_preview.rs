@@ -37,13 +37,14 @@ pub const ID_EDIT_PREVIEW_EXCLUDES: i32 = 3204;
 // `reposition` look only at this table** (this avoids the breakage on a DPI change that coordinates
 // written twice caused in the old "View" panel, #1505).
 const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
-const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, CONTENT_W, 24);
-const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 78, 120, 24);
+const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, CONTENT_W, 40);
+const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 91, 120, 24);
 // A description that wraps. Its height is an integer multiple of `LABEL_LINE_H`, decided by the
 // **bulkiest language** (`label_heights_fit_both_languages` measures both ja and en).
-const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 118, CONTENT_W, LABEL_LINE_H * 5);
-// A multi-line input, one pattern per line. It stops short of the OK/Cancel area (446).
-const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 222, CONTENT_W, 216);
+const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 131, CONTENT_W, LABEL_LINE_H * 5);
+// A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
+// (`BUTTON_AREA_TOP`, 506).
+const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 235, CONTENT_W, 263);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`PreviewPanel::controls_in_row_order`] as an **array of the same length**, so growing only
@@ -360,6 +361,41 @@ fn read_number(hwnd: HWND) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog(
+            "settings-display-preview-advance-across-folders",
+            ROW_ADVANCE_ACROSS_FOLDERS.2,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-display-preview-slideshow-interval",
+            ROW_SLIDESHOW_INTERVAL_LABEL.2,
+            ROW_SLIDESHOW_INTERVAL_LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-preview-excludes-desc",
+            ROW_EXCLUDES_DESC.2,
+            ROW_EXCLUDES_DESC.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            ROW_ADVANCE_ACROSS_FOLDERS,
+            ROW_SLIDESHOW_INTERVAL_LABEL,
+            ROW_SLIDESHOW_INTERVAL_EDIT,
+            ROW_EXCLUDES_DESC,
+            ROW_EXCLUDES_EDIT,
+        ]);
+    }
     use crate::domain::config::PreviewConfig;
 
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
@@ -392,26 +428,6 @@ mod tests {
             previous_bottom <= BUTTON_AREA_TOP,
             "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
         );
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en**. Lines that
-    /// overflow are silently cut off below the frame, so this fails when the wording is lengthened.
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        let key = "settings-preview-excludes-desc";
-        for locale in ["ja", "en"] {
-            let text = ftl_message(locale, key);
-            let needed = estimated_label_rows(&text, ROW_EXCLUDES_DESC.2);
-            let reserved = reserved_label_rows(ROW_EXCLUDES_DESC.3);
-            assert!(
-                needed <= reserved,
-                "{key} in {locale} needs {needed} lines but only {reserved} are reserved: {text}"
-            );
-        }
     }
 
     /// The exclude patterns do not change when they go through the field's text. Values that

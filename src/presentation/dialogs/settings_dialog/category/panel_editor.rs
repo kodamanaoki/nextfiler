@@ -79,7 +79,7 @@ const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 132, BROWSE_W, 24);
 const MULTIPLE_LABEL: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 40);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const MULTIPLE_COMBO: (i32, i32, i32, i32) = (16, 212, 300, 200);
+const MULTIPLE_COMBO: (i32, i32, i32, i32) = (16, 212, CONTENT_W, 200);
 const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, 244, CONTENT_W, 40);
 const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, 288, 120, 24);
 
@@ -374,6 +374,55 @@ fn read_number(hwnd: HWND) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-editor-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog("settings-editor-command-label", COMMAND_LABEL.2, 0);
+        lc::assert_button_fits_in_every_catalog("settings-editor-browse", BROWSE.2);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-editor-multiple-label",
+            MULTIPLE_LABEL.2,
+            MULTIPLE_LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-editor-threshold-label",
+            THRESHOLD_LABEL.2,
+            THRESHOLD_LABEL.3,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-editor-multiple-focused",
+            MULTIPLE_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-editor-multiple-together",
+            MULTIPLE_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-editor-multiple-separate",
+            MULTIPLE_COMBO.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            COMMAND_LABEL,
+            COMMAND_EDIT,
+            BROWSE,
+            MULTIPLE_LABEL,
+            (MULTIPLE_COMBO.0, MULTIPLE_COMBO.1, MULTIPLE_COMBO.2, 24),
+            THRESHOLD_LABEL,
+            THRESHOLD_EDIT,
+        ]);
+    }
     use crate::domain::config::EditorConfig;
 
     /// The round trip between the order of the combo and the config strings. The stored value does

@@ -33,7 +33,8 @@ const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 80, CONTENT_W, 24);
 const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 112, CONTENT_W, 24);
 // Whether to automatically hide columns, starting from those of low priority, when the width is not
 // enough (#1422). Right after auto-fit.
-const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 144, CONTENT_W, 24);
+// Two rows high: the German text wraps.
+const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 144, CONTENT_W, 44);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`ListPanel::controls_in_row_order`] as an **array of the same length**, so adding to only one
@@ -50,6 +51,10 @@ const ROWS: [(i32, i32, i32, i32); 5] = [
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
+// first line at the top of the rectangle, so every check box of the panel starts at the same place.
+const BS_MULTILINE: u32 = 0x2000;
+const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
@@ -84,7 +89,11 @@ pub fn create(
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
-    let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
+    let check_style = WS_CHILD
+        | WS_VISIBLE
+        | WINDOW_STYLE(BS_AUTOCHECKBOX)
+        | WINDOW_STYLE(BS_MULTILINE)
+        | WINDOW_STYLE(BS_TOP);
 
     // The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and the
     // order is the z order).
@@ -290,6 +299,45 @@ fn write_alternating_rows(config: &mut Config, checked: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog(
+            "settings-display-dim-inactive-pane",
+            ROW_DIM_INACTIVE_PANE.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-display-alternating-rows",
+            ROW_ALTERNATING_ROWS.2,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-display-natural-sort", ROW_NATURAL_SORT.2);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-display-auto-fit-columns",
+            ROW_AUTO_FIT_COLUMNS.2,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-display-auto-hide-columns",
+            ROW_AUTO_HIDE_COLUMNS.2,
+            ROW_AUTO_HIDE_COLUMNS.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            ROW_DIM_INACTIVE_PANE,
+            ROW_ALTERNATING_ROWS,
+            ROW_NATURAL_SORT,
+            ROW_AUTO_FIT_COLUMNS,
+            ROW_AUTO_HIDE_COLUMNS,
+        ]);
+    }
     use crate::domain::config::{ColumnsConfig, PaneConfig, ThemeConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 

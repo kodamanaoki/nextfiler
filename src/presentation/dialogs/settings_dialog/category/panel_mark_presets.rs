@@ -477,6 +477,24 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-mark-presets-hint",
+            (MARGIN, HINT_Y, CONTENT_W, HINT_H).2,
+            (MARGIN, HINT_Y, CONTENT_W, HINT_H).3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-mark-presets-syntax",
+            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).2,
+            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).3,
+        );
+    }
+
     /// **The list that was built is really in a form that sends `LBN_SELCHANGE` (#1946).**
     ///
     /// [`the_list_arm_only_runs_on_a_selection_change`] calls `on_command` directly, so **it stays
@@ -564,35 +582,6 @@ mod tests {
         }
         assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
         assert_eq!(read_edit(name_edit), "二つめ");
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
-    ///
-    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
-    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
-    /// language, so measuring only one is meaningless (the lesson of #1384).
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        let labels = [
-            ("settings-mark-presets-hint", HINT_H, "overview"),
-            ("settings-mark-presets-syntax", SYNTAX_H, "syntax text"),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, height, what) in labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, CONTENT_W);
-                let reserved = reserved_label_rows(height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
-                );
-            }
-        }
     }
 
     /// The layout fits inside the panel.

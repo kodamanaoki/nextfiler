@@ -81,7 +81,7 @@ const BTN_DOWN_W: i32 = 40;
 /// overflow could no longer be watched.
 const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 258
 /// The overview takes 4 lines (both ja and en need 3; one line is kept as margin).
-const HINT_H: i32 = LABEL_LINE_H * 4;
+const HINT_H: i32 = LABEL_LINE_H * 5;
 const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4; // 342
 /// The syntax description also takes 4 lines (both ja and en need 3).
 const SYNTAX_H: i32 = LABEL_LINE_H * 4;
@@ -478,6 +478,69 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog(
+            "settings-saved-filters-name-label",
+            (MARGIN, NAME_Y + 4, LABEL_W, 20).2,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-saved-filters-query-label",
+            (MARGIN, QUERY_Y + 4, LABEL_W, 20).2,
+            0,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-mark-presets-btn-save",
+            (BTN_SAVE_X, BTN_Y, BTN_SAVE_W, BTN_H).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-delete",
+            (BTN_DELETE_X, BTN_Y, BTN_DELETE_W, BTN_H).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-up",
+            (BTN_UP_X, BTN_Y, BTN_UP_W, BTN_H).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-down",
+            (BTN_DOWN_X, BTN_Y, BTN_DOWN_W, BTN_H).2,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-saved-filters-hint",
+            (MARGIN, HINT_Y, CONTENT_W, HINT_H).2,
+            (MARGIN, HINT_Y, CONTENT_W, HINT_H).3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-saved-filters-syntax",
+            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).2,
+            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            (MARGIN, LIST_Y, CONTENT_W, LIST_H),
+            (MARGIN, NAME_Y + 4, LABEL_W, 20),
+            (FIELD_X, NAME_Y, NAME_W, ROW_H),
+            (MARGIN, QUERY_Y + 4, LABEL_W, 20),
+            (FIELD_X, QUERY_Y, QUERY_W, ROW_H),
+            (BTN_SAVE_X, BTN_Y, BTN_SAVE_W, BTN_H),
+            (BTN_DELETE_X, BTN_Y, BTN_DELETE_W, BTN_H),
+            (BTN_UP_X, BTN_Y, BTN_UP_W, BTN_H),
+            (BTN_DOWN_X, BTN_Y, BTN_DOWN_W, BTN_H),
+            (MARGIN, HINT_Y, CONTENT_W, HINT_H),
+            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H),
+        ]);
+    }
+
     /// **The list that was built is really in a form that sends `LBN_SELCHANGE` (#1946).**
     ///
     /// [`the_list_arm_only_runs_on_a_selection_change`] calls `on_command` directly, so **it stays
@@ -702,35 +765,6 @@ mod tests {
         };
         panel.write_to_config(&mut out);
         assert_eq!(out.saved_filters, None);
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
-    ///
-    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
-    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
-    /// language, so measuring only one is meaningless (the lesson of #1384).
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        let labels = [
-            ("settings-saved-filters-hint", HINT_H, "overview"),
-            ("settings-saved-filters-syntax", SYNTAX_H, "syntax text"),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, height, what) in labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, CONTENT_W);
-                let reserved = reserved_label_rows(height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
-                );
-            }
-        }
     }
 
     /// The layout fits inside the panel.

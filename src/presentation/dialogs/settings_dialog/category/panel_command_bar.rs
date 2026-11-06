@@ -73,19 +73,20 @@ const I_IMAGENONE: i32 = -2;
 /// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_FILTER_LABEL, 16, 13, 60, 18),
-    (ID_CB_FILTER, 80, 10, 136, 24),
-    (ID_CB_CANDIDATES, 16, 42, 200, 292),
-    (ID_CB_BTN_ADD_PRIMARY, 16, 340, 200, 28),
-    (ID_CB_BTN_ADD_OVERFLOW, 16, 374, 200, 28),
-    (ID_CB_LAYOUT_LABEL, 232, 13, 272, 18),
-    (ID_CB_LAYOUT, 232, 42, 272, 292),
-    (ID_CB_BTN_UP, 232, 340, 132, 28),
-    (ID_CB_BTN_DOWN, 372, 340, 132, 28),
-    (ID_CB_BTN_REMOVE, 232, 374, 132, 28),
-    (ID_CB_BTN_SEPARATOR, 372, 374, 132, 28),
-    (ID_CB_BTN_RESET, 16, 412, 160, 28),
-    // 2 lines: en and de need both (`the_note_fits_in_every_catalog`).
-    (ID_CB_NOTE, 184, 406, 320, 40),
+    (ID_CB_FILTER, 80, 10, 152, 24),
+    (ID_CB_CANDIDATES, 16, 62, 216, 292),
+    (ID_CB_BTN_ADD_PRIMARY, 16, 360, 216, 28),
+    (ID_CB_BTN_ADD_OVERFLOW, 16, 394, 216, 28),
+    // 2 lines: the German heading needs both (`the_labels_fit_in_every_catalog`).
+    (ID_CB_LAYOUT_LABEL, 248, 13, 336, 40),
+    (ID_CB_LAYOUT, 248, 62, 336, 292),
+    (ID_CB_BTN_UP, 248, 360, 164, 28),
+    (ID_CB_BTN_DOWN, 420, 360, 164, 28),
+    (ID_CB_BTN_REMOVE, 248, 394, 164, 28),
+    (ID_CB_BTN_SEPARATOR, 420, 394, 164, 28),
+    (ID_CB_BTN_RESET, 16, 432, 216, 28),
+    // 2 lines: en and de need both (`the_labels_fit_in_every_catalog`).
+    (ID_CB_NOTE, 240, 426, 344, 40),
 ];
 
 /// The amount subtracted from the list's width to get the column width (the vertical scroll bar
@@ -656,7 +657,58 @@ impl SettingsPanel for CommandBarPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::dialogs::settings_dialog::layout::PANEL_W;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog(
+            "settings-command-bar-filter",
+            layout_of(ID_CB_FILTER_LABEL).2,
+            0,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-command-bar-layout",
+            layout_of(ID_CB_LAYOUT_LABEL).2,
+            layout_of(ID_CB_LAYOUT_LABEL).3,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-add-primary",
+            layout_of(ID_CB_BTN_ADD_PRIMARY).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-add-overflow",
+            layout_of(ID_CB_BTN_ADD_OVERFLOW).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-up",
+            layout_of(ID_CB_BTN_UP).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-down",
+            layout_of(ID_CB_BTN_DOWN).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-remove",
+            layout_of(ID_CB_BTN_REMOVE).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-separator",
+            layout_of(ID_CB_BTN_SEPARATOR).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-command-bar-btn-reset",
+            layout_of(ID_CB_BTN_RESET).2,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-command-bar-note",
+            layout_of(ID_CB_NOTE).2,
+            layout_of(ID_CB_NOTE).3,
+        );
+    }
+    use crate::presentation::dialogs::settings_dialog::layout::{BUTTON_AREA_TOP, PANEL_W};
 
     /// The placement does not stick out of the panel's frame (600×506), and the controls do not
     /// overlap each other.
@@ -664,25 +716,19 @@ mod tests {
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
             assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
-            assert!(y + height <= 446, "id={id} sticks out at the bottom");
-        }
-        for (i, a) in LAYOUT.iter().enumerate() {
-            for b in &LAYOUT[i + 1..] {
-                let overlap =
-                    a.1 < b.1 + b.3 && b.1 < a.1 + a.3 && a.2 < b.2 + b.4 && b.2 < a.2 + a.4;
-                assert!(!overlap, "id={} and id={} overlap", a.0, b.0);
-            }
+            assert!(
+                y + height <= BUTTON_AREA_TOP,
+                "id={id} sticks out at the bottom"
+            );
         }
     }
 
-    /// The note shows its whole text in every catalog (#2984). The last line would otherwise be cut
-    /// off below the frame without any error.
+    /// No two controls overlap.
     #[test]
-    fn the_note_fits_in_every_catalog() {
-        use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
-
-        let (_, _, width, height) = layout_of(ID_CB_NOTE);
-        assert_label_fits_in_every_catalog("settings-command-bar-note", width, height);
+    fn the_controls_do_not_overlap() {
+        let rects: Vec<(i32, i32, i32, i32)> =
+            LAYOUT.iter().map(|&(_, x, y, w, h)| (x, y, w, h)).collect();
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&rects);
     }
 
     /// The glyphs of all commands that can appear as candidates are in the image list's table

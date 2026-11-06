@@ -16,11 +16,11 @@ pub const CONTENT_W: i32 = PANEL_W - CONTENT_X * 2; // 568
 /// The right edge of a panel's content.
 pub const CONTENT_RIGHT: i32 = CONTENT_X + CONTENT_W; // 584
 /// The width of a "Browse..." button at the right end of a row. German needs the most.
-pub const BROWSE_W: i32 = 120;
+pub const BROWSE_W: i32 = 128;
 /// The left edge of that button.
-pub const BROWSE_X: i32 = CONTENT_RIGHT - BROWSE_W; // 464
+pub const BROWSE_X: i32 = CONTENT_RIGHT - BROWSE_W; // 456
 /// The width of the input field to the left of that button, 8 px from it.
-pub const BROWSE_FIELD_W: i32 = BROWSE_X - 8 - CONTENT_X; // 440
+pub const BROWSE_FIELD_W: i32 = BROWSE_X - 8 - CONTENT_X; // 432
 
 pub const ID_SETTINGS_TREE: i32 = 100;
 

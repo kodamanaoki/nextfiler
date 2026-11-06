@@ -262,6 +262,31 @@ pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i
     });
 }
 
+/// Replaces each Fluent placeable such as `{ $default }` with four digits (test only).
+///
+/// The raw `{ $name }` is longer than the number the dialog fills in, so measuring it as it is would
+/// ask for room that is never used. Four digits is as wide as the numbers these messages carry.
+#[cfg(test)]
+fn fill_placeables(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{ $") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find('}') {
+            Some(end) => {
+                out.push_str("9999");
+                rest = &rest[start + end + 1..];
+            }
+            None => {
+                rest = &rest[start..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Calls `check` with the message `key` of every catalog, at each common DPI, with each font the
 /// settings dialog can use (test only). See [`assert_label_fits_in_every_catalog`] for why these.
 #[cfg(test)]
@@ -276,7 +301,7 @@ fn for_every_catalog_font(
 
     let menu_face = menu_font_face();
     for locale in catalog_locales() {
-        let text = ftl_message(&locale, key);
+        let text = fill_placeables(&ftl_message(&locale, key));
         for dpi in [96, 120, 144, 192] {
             let fonts = [
                 typography::create_font(TextStyle::Body, dpi, Some(&menu_face), Some(11)),
@@ -289,6 +314,19 @@ fn for_every_catalog_font(
                     let _ = DeleteObject(font.into());
                 }
             }
+        }
+    }
+}
+
+/// Panics if two of `rects` (`(x, y, width, height)`, at 96 DPI) overlap in both directions (test
+/// only). A control moved down to make room for a taller one is easy to leave on top of the next.
+#[cfg(test)]
+pub(crate) fn assert_controls_do_not_overlap(rects: &[(i32, i32, i32, i32)]) {
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            let x_overlap = a.0 < b.0 + b.2 && b.0 < a.0 + a.2;
+            let y_overlap = a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+            assert!(!(x_overlap && y_overlap), "{a:?} overlaps {b:?}");
         }
     }
 }

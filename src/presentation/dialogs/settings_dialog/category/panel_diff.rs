@@ -39,14 +39,14 @@ pub const ID_DIFF_HINT_LABEL: i32 = 2904;
 pub const ID_DIFF_DETECTED_LABEL: i32 = 2905;
 
 // The line pitch is 20px at 96dpi.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 60);
-const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 80, 300, 20);
-const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 104, BROWSE_FIELD_W, 24);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 80);
+const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 100, 300, 20);
+const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 124, BROWSE_FIELD_W, 24);
 // Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is aligned with the input
 // field, at CONTENT_RIGHT).
-const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 104, BROWSE_W, 24);
-const HINT_LABEL: (i32, i32, i32, i32) = (16, 136, CONTENT_W, 20);
-const DETECTED_LABEL: (i32, i32, i32, i32) = (16, 158, CONTENT_W, 40);
+const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 124, BROWSE_W, 24);
+const HINT_LABEL: (i32, i32, i32, i32) = (16, 156, CONTENT_W, 20);
+const DETECTED_LABEL: (i32, i32, i32, i32) = (16, 178, CONTENT_W, 40);
 
 const ALL_IDS: [i32; 6] = [
     ID_DIFF_DESC_LABEL,
@@ -227,6 +227,37 @@ impl SettingsPanel for DiffPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-diff-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog("settings-diff-command", COMMAND_LABEL.2, 0);
+        lc::assert_button_fits_in_every_catalog("settings-diff-browse", BROWSE.2);
+        lc::assert_line_fits_in_every_catalog("settings-diff-hint", HINT_LABEL.2, 0);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-diff-not-detected",
+            DETECTED_LABEL.2,
+            DETECTED_LABEL.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            COMMAND_LABEL,
+            COMMAND_EDIT,
+            BROWSE,
+            HINT_LABEL,
+            DETECTED_LABEL,
+        ]);
+    }
 
     /// A blank or whitespace-only input erases the whole `[diff]` (the old config's setting is not
     /// left behind).

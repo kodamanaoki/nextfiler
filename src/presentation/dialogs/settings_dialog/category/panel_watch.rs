@@ -51,20 +51,20 @@ pub const ID_WATCH_CLOSE_TAB_CHECK: i32 = 1407;
 // error as the migemo panel stepped on in #867). The wording has been shortened too, but the
 // height is decided by the **bulkiest language** — English has more characters per line, so its
 // line count tends to grow.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
-const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, CONTENT_W, 20);
-const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 130, 120, 24);
-const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, CONTENT_W, 20);
-const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 184, 120, 24);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
+const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
+const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 142, 120, 24);
+const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 174, CONTENT_W, 40);
+const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 218, 120, 24);
 // **Takes 2 lines** (with `BS_MULTILINE`). The text is flowed into a width narrower by the check
-// box's box (about 20px), so it fits in a single line of 460 in neither Japanese nor English. If
-// it were cut at one line, the 2nd line would silently vanish (the same estimate error as stepped
-// on in #1384). The height is decided by the **bulkiest language**.
-const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 216, CONTENT_W, 40);
-const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 264, CONTENT_W, 40);
-// A multi-line input, one pattern per line. It stops short of the OK/Cancel area (446). To make
-// room for the one line added by #1991, the height here was cut from 180 to 132.
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 308, CONTENT_W, 132);
+// box's box, so it does not fit in a single line. If it were cut at one line, the 2nd line would
+// silently vanish (the same estimate error as stepped on in #1384). The height is decided by the
+// **bulkiest language**, and `the_labels_fit_in_every_catalog` measures every catalog.
+const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 250, CONTENT_W, 40);
+const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 298, CONTENT_W, 40);
+// A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
+// (`BUTTON_AREA_TOP`, 506).
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 342, CONTENT_W, 156);
 
 const ALL_IDS: [i32; 8] = [
     ID_WATCH_DESC_LABEL,
@@ -381,6 +381,47 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-watch-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog("settings-watch-debounce-label", DEBOUNCE_LABEL.2, 0);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-watch-max-items-label",
+            MAX_ITEMS_LABEL.2,
+            MAX_ITEMS_LABEL.3,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-watch-close-tab-label",
+            CLOSE_TAB_CHECK.2,
+            CLOSE_TAB_CHECK.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-watch-excludes-label",
+            EXCLUDES_LABEL.2,
+            EXCLUDES_LABEL.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            DEBOUNCE_LABEL,
+            DEBOUNCE_EDIT,
+            MAX_ITEMS_LABEL,
+            MAX_ITEMS_EDIT,
+            CLOSE_TAB_CHECK,
+            EXCLUDES_LABEL,
+            EXCLUDES_EDIT,
+        ]);
+    }
     use crate::application::watch_tuning::{DEFAULT_DEBOUNCE_MS, WatchTuning};
     use crate::domain::config::WatchConfig;
     use std::time::Duration;

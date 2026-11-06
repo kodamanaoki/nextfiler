@@ -41,10 +41,10 @@ pub const ID_VTRASH_MAX_LABEL: i32 = 3504;
 pub const ID_VTRASH_MAX_EDIT: i32 = 3505;
 pub const ID_VTRASH_MAX_DESC: i32 = 3506;
 
-// The line pitch is 20px at 96dpi. The calibration is the measurement in `panel_unattended.rs`
-// (width 460, 507 en characters in 8 lines), which gives **about 63 en characters per line**.
-// **Do not decide by looking only at ja** — even for the same text en overflows first (a shape
-// stepped on twice in #1448). It stops short of the OK/Cancel area (446).
+// The line pitch is 20px at 96dpi. **Do not decide by looking only at ja** — even for the same
+// text en overflows first (a shape stepped on twice in #1448), so the label heights are checked
+// against the text of every catalog, measured with the real fonts. It stops short of the
+// OK/Cancel area (`BUTTON_AREA_TOP`, 506).
 //
 // Page description: about 270 en characters = about 5 lines. The frame is 100px (5 lines).
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);

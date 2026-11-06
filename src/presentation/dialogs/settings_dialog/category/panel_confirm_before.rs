@@ -33,7 +33,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into bands per panel (the 1900s are Unattended).
@@ -48,6 +50,10 @@ pub const ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK: i32 = 2009;
 // The `windows` crate does not export the button style and message constants, so they are defined
 // here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
+// first line at the top of the rectangle, so every check box of the panel starts at the same place.
+const BS_MULTILINE: u32 = 0x2000;
+const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
@@ -86,7 +92,9 @@ const CHECK_WIDTH: i32 = CONTENT_W;
 /// The note for the check group is four rows' worth (three rows in ja and four in en). It is
 /// narrower because the left edge is shifted to the text position of the check boxes. Below the
 /// fifth (the pre-confirmation of the destination).
-const CHECKS_DESC: (i32, i32, i32, i32) = (34, 174, 442, LABEL_LINE_H * 4);
+const CHECKS_DESC: (i32, i32, i32, i32) = (34, 198, CONTENT_RIGHT - 34, LABEL_LINE_H * 5);
+/// The height of the pre-confirmation check box: two rows, because its German text wraps.
+const DEST_PROMPT_HEIGHT: i32 = 44;
 /// The id of a check box (in the order of the kinds).
 fn check_id(index: usize) -> i32 {
     ID_CONFIRM_BEFORE_CHECK_BASE + index as i32
@@ -105,7 +113,8 @@ fn check_rect(index: usize) -> (i32, i32, i32, i32) {
 /// The rectangle of the check box for the pre-confirmation of the destination (#1403). Exactly one
 /// is lined up right below `ConfirmableOp::ALL` with the same `CHECK_PITCH`.
 fn dest_prompt_rect() -> (i32, i32, i32, i32) {
-    check_rect(ConfirmableOp::ALL.len())
+    let row = check_rect(ConfirmableOp::ALL.len());
+    (row.0, row.1, row.2, DEST_PROMPT_HEIGHT)
 }
 
 /// All the ids that applying the font and repositioning touch. **The check boxes are derived from
@@ -161,7 +170,13 @@ pub fn create(
         let check = ControlBuilder::new(parent, dpi)
             .class(w!("BUTTON"))
             .text(&op_label(*op))
-            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+            .style(
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WINDOW_STYLE(BS_AUTOCHECKBOX)
+                    | WINDOW_STYLE(BS_MULTILINE)
+                    | WINDOW_STYLE(BS_TOP),
+            )
             .rect(rect.0, rect.1, rect.2, rect.3)
             .id(check_id(index))
             .build()?;
@@ -181,7 +196,13 @@ pub fn create(
     let dest_prompt = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-confirm-before-ask-destination"))
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WINDOW_STYLE(BS_AUTOCHECKBOX)
+                | WINDOW_STYLE(BS_MULTILINE)
+                | WINDOW_STYLE(BS_TOP),
+        )
         .rect(
             dest_prompt_rect.0,
             dest_prompt_rect.1,
@@ -283,13 +304,52 @@ impl SettingsPanel for ConfirmBeforePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::ConfirmationsConfig;
 
-    /// The gap between the square of a check box and the text (the equivalent at 96 dpi). **The
-    /// effective width in which the text fits is narrower by this much**, so it is subtracted in
-    /// the estimate of the number of rows. If the width of the rectangle were passed as it is, a
-    /// label estimated to fit on one row would take two rows on a real machine.
-    const CHECKBOX_GLYPH_W: i32 = 20;
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-before-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-before-checks-description",
+            CHECKS_DESC.2,
+            CHECKS_DESC.3,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-confirm-before-copy", check_rect(0).2);
+        lc::assert_check_fits_in_every_catalog("settings-confirm-before-move", check_rect(1).2);
+        lc::assert_check_fits_in_every_catalog("settings-confirm-before-delete", check_rect(2).2);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-confirm-before-delete-permanent",
+            check_rect(3).2,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-confirm-before-ask-destination",
+            dest_prompt_rect().2,
+            dest_prompt_rect().3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            check_rect(0),
+            check_rect(1),
+            check_rect(2),
+            check_rect(3),
+            dest_prompt_rect(),
+            CHECKS_DESC,
+        ]);
+    }
+    use crate::domain::config::ConfirmationsConfig;
 
     /// For a user who has not touched the settings, the panel has only the two delete boxes
     /// checked.
@@ -381,69 +441,6 @@ mod tests {
             last_type_check.1 + last_type_check.3 <= dest_row.1,
             "the row of the pre-confirmation of the destination overlaps the fourth"
         );
-    }
-
-    /// A wrapping label fits in the reserved number of rows in **both ja and en** (the measuring
-    /// instrument of #1384).
-    ///
-    /// An overflowing row is silently cut off below the frame — neither an error nor a warning
-    /// appears, so it goes unnoticed until it is seen on a real machine. **#1448 looked only at ja
-    /// and dropped the last row of en.** The number of rows needed differs by language, so
-    /// measuring only one is meaningless. It fails here when the text is lengthened.
-    ///
-    /// A check box is assumed to be one row, so it is measured with the effective width narrowed by
-    /// the square.
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        // (i18n key, width, height, description)
-        let mut labels = vec![
-            (
-                "settings-confirm-before-description",
-                DESC.2,
-                DESC.3,
-                "description",
-            ),
-            (
-                "settings-confirm-before-checks-description",
-                CHECKS_DESC.2,
-                CHECKS_DESC.3,
-                "note for the check group",
-            ),
-        ];
-        // The labels of the check boxes are kept to a length that fits on one row (the point of
-        // lining them up would be lost if they wrapped). Measured with the effective width after
-        // subtracting the gap between the square and the text.
-        for key in [
-            "settings-confirm-before-copy",
-            "settings-confirm-before-move",
-            "settings-confirm-before-delete",
-            "settings-confirm-before-delete-permanent",
-            "settings-confirm-before-ask-destination",
-        ] {
-            labels.push((
-                key,
-                CHECK_WIDTH - CHECKBOX_GLYPH_W,
-                CHECK_HEIGHT,
-                "check box",
-            ));
-        }
-
-        for locale in ["ja", "en"] {
-            for (key, width, height, what) in &labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, *width);
-                let reserved = reserved_label_rows(*height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} ({key}) of {locale} needs {needed} rows but only {reserved} rows \
-                     are reserved: {text}"
-                );
-            }
-        }
     }
 
     /// All controls fit inside the panel area (446px high at 96 dpi).

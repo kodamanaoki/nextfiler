@@ -37,7 +37,7 @@ use crate::domain::config::{
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into a band of 100 per panel (the 2300s are in use).
@@ -59,23 +59,23 @@ pub const ID_RADIO_NEW_TAB_POSITION_ADJACENT: i32 = 2412;
 // look only at this table** (the same style as `panel_layout.rs` / `panel_startup.rs`; if the
 // coordinates were written in both, whoever added a row would fix only one of them and the panel
 // would break on a DPI change).
-const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 16, 440, 20);
-const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 40, 440, 24);
-const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 68, 440, 24);
-const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 100, 440, 24);
+const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 20);
+const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 40, CONTENT_W, 24);
+const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 68, CONTENT_W, 24);
+const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 24);
 // The group for the insertion position (#1994). Put between the group of new tabs and the group of
 // "after closing a tab".
-const ROW_NEW_TAB_POSITION_LABEL: (i32, i32, i32, i32) = (16, 140, 440, 20);
-const ROW_NEW_TAB_POSITION_END: (i32, i32, i32, i32) = (16, 164, 440, 24);
-const ROW_NEW_TAB_POSITION_ADJACENT: (i32, i32, i32, i32) = (16, 192, 440, 24);
+const ROW_NEW_TAB_POSITION_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
+const ROW_NEW_TAB_POSITION_END: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 24);
+const ROW_NEW_TAB_POSITION_ADJACENT: (i32, i32, i32, i32) = (16, 192, CONTENT_W, 24);
 // The separation of the groups is handled by the label row of "after closing a tab" (the same
 // style as `panel_layout.rs`).
-const ROW_CLOSE_FOCUS_LABEL: (i32, i32, i32, i32) = (16, 232, 440, 20);
-const ROW_CLOSE_FOCUS_RIGHT: (i32, i32, i32, i32) = (16, 256, 440, 24);
-const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (16, 284, 440, 24);
-const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (16, 312, 440, 24);
-const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (16, 340, 440, 24);
-const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (16, 368, 440, 24);
+const ROW_CLOSE_FOCUS_LABEL: (i32, i32, i32, i32) = (16, 232, CONTENT_W, 20);
+const ROW_CLOSE_FOCUS_RIGHT: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (16, 284, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (16, 312, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (16, 340, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (16, 368, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`TabPanel::controls_in_row_order`] as an **array of the same length**, so adding to only one of
@@ -564,6 +564,83 @@ impl SettingsPanel for TabPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-tab-new-tab-label", ROW_NEW_TAB_LABEL.2, 0);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-new-tab-current",
+            ROW_NEW_TAB_CURRENT.2,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-tab-new-tab-home", ROW_NEW_TAB_HOME.2);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-new-tab-find-existing",
+            ROW_NEW_TAB_FIND_EXISTING.2,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-tab-new-tab-position-label",
+            ROW_NEW_TAB_POSITION_LABEL.2,
+            0,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-new-tab-position-end",
+            ROW_NEW_TAB_POSITION_END.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-new-tab-position-adjacent",
+            ROW_NEW_TAB_POSITION_ADJACENT.2,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-tab-close-focus-label",
+            ROW_CLOSE_FOCUS_LABEL.2,
+            0,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-close-focus-right",
+            ROW_CLOSE_FOCUS_RIGHT.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-close-focus-left",
+            ROW_CLOSE_FOCUS_LEFT.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-close-focus-first",
+            ROW_CLOSE_FOCUS_FIRST.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-close-focus-last",
+            ROW_CLOSE_FOCUS_LAST.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-tab-close-focus-recent",
+            ROW_CLOSE_FOCUS_RECENT.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            ROW_NEW_TAB_LABEL,
+            ROW_NEW_TAB_CURRENT,
+            ROW_NEW_TAB_HOME,
+            ROW_NEW_TAB_FIND_EXISTING,
+            ROW_NEW_TAB_POSITION_LABEL,
+            ROW_NEW_TAB_POSITION_END,
+            ROW_NEW_TAB_POSITION_ADJACENT,
+            ROW_CLOSE_FOCUS_LABEL,
+            ROW_CLOSE_FOCUS_RIGHT,
+            ROW_CLOSE_FOCUS_LEFT,
+            ROW_CLOSE_FOCUS_FIRST,
+            ROW_CLOSE_FOCUS_LAST,
+            ROW_CLOSE_FOCUS_RECENT,
+        ]);
+    }
     use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 

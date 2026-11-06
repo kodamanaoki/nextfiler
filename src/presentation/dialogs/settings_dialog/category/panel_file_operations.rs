@@ -74,17 +74,16 @@ fn move_label(choice: MoveAclChoice) -> String {
     }
 }
 
-// The line pitch is 20px at 96dpi (the same estimate as the Icons panel). The description gets
-// room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 4
-// lines. One line of slack is left to avoid the same estimation error as when the Auto Update
-// panel reserved 3 lines and cut off the fourth Japanese line.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
-const COPY_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
+// The line pitch is 20px at 96dpi. The heights below are the smallest multiples of it that hold
+// every catalog: `the_labels_fit_in_every_catalog` measures the text with the real fonts at every
+// common DPI, so a longer text fails there instead of being cut off on a real machine.
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 160);
+const COPY_LABEL: (i32, i32, i32, i32) = (16, 180, CONTENT_W, 20);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const COPY_COMBO: (i32, i32, i32, i32) = (16, 142, CONTENT_W, 200);
-const MOVE_LABEL: (i32, i32, i32, i32) = (16, 174, CONTENT_W, 20);
-const MOVE_COMBO: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 200);
+const COPY_COMBO: (i32, i32, i32, i32) = (16, 202, CONTENT_W, 200);
+const MOVE_LABEL: (i32, i32, i32, i32) = (16, 234, CONTENT_W, 20);
+const MOVE_COMBO: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 200);
 
 const ALL_IDS: [i32; 5] = [
     ID_FILEOPS_DESC_LABEL,
@@ -281,6 +280,62 @@ impl SettingsPanel for FileOperationsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-file-operations-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-file-operations-copy-acl-label",
+            COPY_LABEL.2,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-file-operations-move-acl-label",
+            MOVE_LABEL.2,
+            0,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-file-operations-copy-acl-inherit",
+            COPY_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-file-operations-copy-acl-preserve",
+            COPY_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-file-operations-move-acl-keep",
+            COPY_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-file-operations-move-acl-reinherit",
+            COPY_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-file-operations-move-acl-preserve",
+            COPY_COMBO.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            COPY_LABEL,
+            (COPY_COMBO.0, COPY_COMBO.1, COPY_COMBO.2, 24),
+            MOVE_LABEL,
+            (MOVE_COMBO.0, MOVE_COMBO.1, MOVE_COMBO.2, 24),
+        ]);
+    }
     use crate::domain::config::FileOperationsConfig;
 
     /// The combo's order and the config string round-trip one to one. If the order and the saved
