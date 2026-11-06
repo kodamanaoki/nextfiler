@@ -316,6 +316,7 @@ mod tests {
             ("en", "total"),
             ("ja", "計"),
             ("zh-CN", "共"),
+            ("ko", "총"),
             ("de", "insgesamt"),
         ] {
             let text = ftl_message(locale, "undo-history-more");

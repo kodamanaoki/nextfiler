@@ -37,6 +37,7 @@ fn cases() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
+    &'static str,
 )> {
     vec![
         (
@@ -45,6 +46,7 @@ fn cases() -> Vec<(
             "認証が完了しました",
             "身份验证完成",
             "Authentifizierung abgeschlossen",
+            "인증 완료",
         ),
         (
             CallbackOutcome::Denied,
@@ -52,6 +54,7 @@ fn cases() -> Vec<(
             "認証をキャンセルしました",
             "身份验证已取消",
             "Authentifizierung abgebrochen",
+            "인증이 취소됨",
         ),
         (
             CallbackOutcome::Failed("boom".to_string()),
@@ -59,13 +62,14 @@ fn cases() -> Vec<(
             "認証を完了できませんでした",
             "无法完成身份验证",
             "Die Authentifizierung konnte nicht abgeschlossen werden",
+            "인증을 완료할 수 없음",
         ),
     ]
 }
 
 #[test]
 fn every_page_is_rendered_in_the_current_locale() {
-    for (outcome, en_title, ja_title, zh_title, de_title) in cases() {
+    for (outcome, en_title, ja_title, zh_title, de_title, ko_title) in cases() {
         // --- en ---
         i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
@@ -144,10 +148,33 @@ fn every_page_is_rendered_in_the_current_locale() {
             "{outcome:?}: the lang attribute is not de"
         );
 
+        // --- ko ---
+        i18n::change_language(Some("ko".to_string())).expect("switching to ko should succeed");
+        let ko = response_for(&outcome);
+
+        assert!(
+            ko.contains(ko_title),
+            "{outcome:?}: the ko wording was not drawn from the catalog:\n{ko}"
+        );
+        assert!(
+            ko.contains("이 탭은 직접 닫아도 됩니다."),
+            "{outcome:?}: the ko hint was not drawn from the catalog:\n{ko}"
+        );
+        assert!(
+            ko.contains("lang=\"ko\""),
+            "{outcome:?}: the lang attribute is not ko"
+        );
+
         // `<title>` and the heading come from the same key. Translated separately, forgetting to
         // translate only one of them splits the locale within a single page (the cause of the
         // filing).
-        for (locale, page) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("de", &de)] {
+        for (locale, page) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
             assert_eq!(
@@ -162,7 +189,13 @@ fn every_page_is_rendered_in_the_current_locale() {
 
         // The application name matches the spelling of `APP_NAME` (at filing the f was written in
         // lower case).
-        for (locale, page) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("de", &de)] {
+        for (locale, page) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             assert!(
                 page.contains(APP_NAME),
                 "{outcome:?} / {locale}: the product name {APP_NAME} does not appear in the page:\n{page}"
@@ -175,7 +208,13 @@ fn every_page_is_rendered_in_the_current_locale() {
         // uninitialized, so the amount of multibyte text is orders of magnitude smaller (by
         // measurement the mutation is caught by the glyphs ✓ / ✕ alone, but we do not lean on
         // that).
-        for (locale, response) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("de", &de)] {
+        for (locale, response) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
                 panic!("{outcome:?} / {locale}: the headers and the body are not separated")
             });
