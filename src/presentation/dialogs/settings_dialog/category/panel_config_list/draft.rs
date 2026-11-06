@@ -163,10 +163,7 @@ fn canonical(value: &toml::Value) -> Option<String> {
 fn format_value(spec: &ConfigKeySpec, value: &toml::Value) -> String {
     match (spec.kind, value) {
         (KeyKind::TableArray, toml::Value::Array(items)) => {
-            crate::fl!(
-                "settings-config-list-count",
-                count = items.len().to_string()
-            )
+            crate::fl!("settings-config-list-count", count = items.len())
         }
         (_, toml::Value::String(s)) => s.clone(),
         (_, other) => other.to_string(),

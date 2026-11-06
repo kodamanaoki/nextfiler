@@ -751,7 +751,7 @@ impl PreviewController {
     fn show_multi_digest(state: &mut WindowState, summary: SelectionSummary) {
         let msg = crate::fl!(
             "preview-multi",
-            count = summary.count.to_string(),
+            count = summary.count,
             size = format_size(summary.size)
         );
         Self::set_window_title(state, msg.clone());
@@ -805,7 +805,7 @@ impl PreviewController {
             let icon_path = Self::folder_icon_path(state, &current_pb);
             let lines = vec![
                 crate::fl!("file-type-dir"),
-                crate::fl!("preview-folder-items", count = item_count.to_string()),
+                crate::fl!("preview-folder-items", count = item_count),
             ];
             (title, icon_path, lines)
         };
@@ -1234,7 +1234,7 @@ impl PreviewController {
                 }
             }
             InfoTarget::Multi(summary) => InfoView {
-                title: crate::fl!("info-title-multi", count = summary.count.to_string()),
+                title: crate::fl!("info-title-multi", count = summary.count),
                 rows: vec![
                     (crate::fl!("info-row-count"), summary.count.to_string()),
                     (crate::fl!("info-row-total-size"), format_size(summary.size)),
@@ -4519,7 +4519,7 @@ mod tests {
             .map(|v| v.title.clone());
         assert_eq!(
             multi,
-            Some(crate::fl!("info-title-multi", count = "2".to_string())),
+            Some(crate::fl!("info-title-multi", count = 2)),
             "the digest at first"
         );
 

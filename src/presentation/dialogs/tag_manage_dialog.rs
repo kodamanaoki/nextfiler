@@ -655,11 +655,7 @@ fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
 /// The confirmation for deletion. The number of assignments is shown because the decision differs
 /// between deleting a tag with 0 assignments and removing it from 50 items.
 fn confirm_delete(window: HWND, name: &str, assigned: usize) -> bool {
-    let text = crate::fl!(
-        "dialog-tags-delete-confirm",
-        name = name,
-        count = assigned.to_string()
-    );
+    let text = crate::fl!("dialog-tags-delete-confirm", name = name, count = assigned);
     let title = crate::fl!("dialog-tags-delete-confirm-title");
     let result = unsafe {
         MessageBoxW(

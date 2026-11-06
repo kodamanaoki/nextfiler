@@ -19,6 +19,11 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("zh-Hans-CN", "zh-CN"),
         ("zh-Hans", "zh-CN"),
         ("zh-SG", "zh-CN"),
+        // German as Windows reports it, in every region (#2960).
+        ("de", "de"),
+        ("de-DE", "de"),
+        ("de-AT", "de"),
+        ("de-CH", "de"),
         // Traditional Chinese has no catalog yet and must not read the Simplified one.
         ("zh-TW", "en"),
         // No catalog: the application shows English, and the setting is left to the caller.

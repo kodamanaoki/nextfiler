@@ -1380,10 +1380,7 @@ error-device-not-connected = Das Gerät {$name} ist nicht verbunden. Verbinden S
 error-device-busy = Das Gerät {$name} ist mit einer anderen Übertragung beschäftigt und kann derzeit nicht gelesen werden. Versuchen Sie es nach Abschluss der Übertragung erneut.
 error-device-unresponsive = Das Gerät {$name} antwortet nicht. Falls eine andere App darauf zugreift, schließen Sie diese App und versuchen Sie es erneut. Falls es sich weiterhin nicht öffnen lässt, entsperren Sie das Gerät und verbinden Sie das USB-Kabel neu.
 error-connection-not-registered = Sie sind noch nicht mit {$endpoint} verbunden (möglicherweise sind die Verbindung oder ihre Anmeldeinformationen nicht gespeichert). Stellen Sie die Verbindung über das Menü „Netzwerk“ her.
-error-connection-ambiguous = { $count ->
-        [one] Für { $endpoint } ist { $count } Verbindung gespeichert. Geben Sie den Benutzernamen (bei S3 die Zugriffsschlüssel-ID) in die Adresse ein, um eine auszuwählen.
-       *[other] Für { $endpoint } sind { $count } Verbindungen gespeichert. Geben Sie den Benutzernamen (bei S3 die Zugriffsschlüssel-ID) in die Adresse ein, um eine auszuwählen.
-    }
+error-connection-ambiguous = Für { $endpoint } sind { $count } Verbindungen gespeichert. Geben Sie den Benutzernamen (bei S3 die Zugriffsschlüssel-ID) in die Adresse ein, um eine auszuwählen.
 cloud-google-drive-credentials-title = Google Drive-Anmeldeinformationen
 cloud-box-credentials-title = Box-Anmeldeinformationen
 cloud-dropbox-credentials-title = Dropbox-Anmeldeinformationen
@@ -2986,14 +2983,8 @@ file-type-summary-col-share = Anteil
 file-type-summary-kind-folder = Ordner
 file-type-summary-kind-no-extension = Keine Erweiterung
 file-type-summary-selection-only = Nur ausgewählte Elemente(&S)
-file-type-summary-total = { $count ->
-    [one] { $count } Element / { $size } insgesamt
-   *[other] { $count } Elemente / { $size } insgesamt
-}
-file-type-summary-total-with-folders = { $count ->
-    [one] { $count } Element / { $size } insgesamt (der Inhalt von Ordnern ist nicht mitgezählt; Ordner: { $folders })
-   *[other] { $count } Elemente / { $size } insgesamt (der Inhalt von Ordnern ist nicht mitgezählt; Ordner: { $folders })
-}
+file-type-summary-total = Elemente: { $count } / insgesamt { $size }
+file-type-summary-total-with-folders = Elemente: { $count } / insgesamt { $size } ({ $folders } Ordner ohne Inhalt gezählt)
 file-type-group-executable = Ausführbare Datei
 file-type-group-image = Bild
 file-type-group-audio = Audio
