@@ -101,6 +101,7 @@
 # saved filter = 저장된 필터
 # mount (as a drive letter) = 탑재
 # safely remove (a drive) = 안전하게 제거
+# place / location (Go to place, Go to location) = 장소 / 위치
 # other pane = 반대쪽 창
 # dual pane = 2분할 창
 # single pane = 단일 창
