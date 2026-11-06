@@ -170,6 +170,10 @@ fn menu_font_face() -> String {
 /// to `create_dialog_font` only after a DPI change. The first is measured at its cap, the largest
 /// it can be, rather than through `create_menu_font`: that starts from a system metric, which a test
 /// process with another DPI awareness may read differently from the app.
+///
+/// `Meiryo UI` is measured as well, whatever the machine's menu font is. It needs the most of the
+/// menu faces measured for #2984, so the labels are sized for it and the result of this check does
+/// not depend on the host's setting.
 #[cfg(test)]
 pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
     use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -183,6 +187,7 @@ pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: 
         for dpi in [96, 120, 144, 192] {
             let fonts = [
                 typography::create_font(TextStyle::Body, dpi, Some(&menu_face), Some(11)),
+                typography::create_font(TextStyle::Body, dpi, Some("Meiryo UI"), Some(11)),
                 DialogHelper::create_dialog_font(dpi).expect("the dialog font"),
             ];
             for font in fonts {

@@ -44,9 +44,10 @@ pub const ID_UC_BTN_DOWN: i32 = 1106;
 pub const ID_UC_THRESHOLD_LABEL: i32 = 1107;
 pub const ID_UC_THRESHOLD_EDIT: i32 = 1108;
 
-/// 3 lines: en and de need all of them (`the_description_fits_in_every_catalog`).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 60);
-const LISTBOX: (i32, i32, i32, i32) = (16, 80, 488, 226);
+/// 4 lines: en and de take 3, and de takes the fourth when the menu font is `Meiryo UI`
+/// (`the_description_fits_in_every_catalog`).
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, 80);
+const LISTBOX: (i32, i32, i32, i32) = (16, 100, 488, 206);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 12; // 318
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 96;
