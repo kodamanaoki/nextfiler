@@ -44,8 +44,10 @@ pub const ID_UC_BTN_DOWN: i32 = 1106;
 pub const ID_UC_THRESHOLD_LABEL: i32 = 1107;
 pub const ID_UC_THRESHOLD_EDIT: i32 = 1108;
 
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 36);
-const LISTBOX: (i32, i32, i32, i32) = (16, 56, 488, 250);
+/// 4 lines: en and de take 3, and de takes the fourth when the menu font is `Meiryo UI`
+/// (`the_description_fits_in_every_catalog`).
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, 80);
+const LISTBOX: (i32, i32, i32, i32) = (16, 100, 488, 206);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 12; // 318
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 96;
@@ -491,6 +493,19 @@ mod tests {
         assert_ne!(
             unnamed, "  —  diff.exe",
             "even when the name field is empty, that fact is shown instead of blank"
+        );
+    }
+
+    /// The description shows its whole text in every catalog and stays above the list (#2984). The
+    /// last line would otherwise be cut off below the frame without any error.
+    #[test]
+    fn the_description_fits_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+
+        assert_label_fits_in_every_catalog("settings-user-commands-description", DESC.2, DESC.3);
+        assert!(
+            DESC.1 + DESC.3 <= LISTBOX.1,
+            "the description overlaps the list"
         );
     }
 

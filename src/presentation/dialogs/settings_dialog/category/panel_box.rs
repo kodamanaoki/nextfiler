@@ -30,6 +30,14 @@ const ALL_IDS: [i32; 5] = [
     ID_BOX_CLIENT_SECRET_EDIT,
 ];
 
+// The 96 DPI-based placement as (x, y, w, h), shared by creation and re-layout. The description
+// takes 4 lines: ja and de need all of them (`the_description_fits_in_every_catalog`).
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, 80);
+const CLIENT_ID_LABEL: (i32, i32, i32, i32) = (16, 104, 200, 20);
+const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (16, 128, 460, 24);
+const CLIENT_SECRET_LABEL: (i32, i32, i32, i32) = (16, 164, 200, 20);
+const CLIENT_SECRET_EDIT: (i32, i32, i32, i32) = (16, 188, 460, 24);
+
 /// The panel of the Box credentials (BYO credentials) category.
 ///
 /// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (the secret is not
@@ -64,13 +72,18 @@ pub fn create(
     // The description (guidance on bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-box-description"))
-        .rect(16, 12, 460, 56)
+        .rect(DESC.0, DESC.1, DESC.2, DESC.3)
         .id(ID_BOX_DESC_LABEL)
         .build()?;
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-box-client-id-label"))
-        .rect(16, 80, 200, 20)
+        .rect(
+            CLIENT_ID_LABEL.0,
+            CLIENT_ID_LABEL.1,
+            CLIENT_ID_LABEL.2,
+            CLIENT_ID_LABEL.3,
+        )
         .id(ID_BOX_CLIENT_ID_LABEL)
         .build()?;
 
@@ -79,13 +92,23 @@ pub fn create(
         .text(&client_id_init)
         // ES_AUTOHSCROLL: lets a long client_id be typed and shown with horizontal scrolling
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
-        .rect(16, 104, 460, 24)
+        .rect(
+            CLIENT_ID_EDIT.0,
+            CLIENT_ID_EDIT.1,
+            CLIENT_ID_EDIT.2,
+            CLIENT_ID_EDIT.3,
+        )
         .id(ID_BOX_CLIENT_ID_EDIT)
         .build()?;
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-box-client-secret-label"))
-        .rect(16, 140, 200, 20)
+        .rect(
+            CLIENT_SECRET_LABEL.0,
+            CLIENT_SECRET_LABEL.1,
+            CLIENT_SECRET_LABEL.2,
+            CLIENT_SECRET_LABEL.3,
+        )
         .id(ID_BOX_CLIENT_SECRET_LABEL)
         .build()?;
 
@@ -95,7 +118,12 @@ pub fn create(
         .style(
             WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
         )
-        .rect(16, 164, 460, 24)
+        .rect(
+            CLIENT_SECRET_EDIT.0,
+            CLIENT_SECRET_EDIT.1,
+            CLIENT_SECRET_EDIT.2,
+            CLIENT_SECRET_EDIT.3,
+        )
         .id(ID_BOX_CLIENT_SECRET_EDIT)
         .build()?;
 
@@ -137,30 +165,30 @@ impl SettingsPanel for BoxPanel {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
         };
-        let place = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| unsafe {
+        let place = |ctrl: HWND, r: (i32, i32, i32, i32)| unsafe {
             let _ = SetWindowPos(
                 ctrl,
                 None,
-                s(x, dpi),
-                s(y, dpi),
-                s(w, dpi),
-                s(h, dpi),
+                s(r.0, dpi),
+                s(r.1, dpi),
+                s(r.2, dpi),
+                s(r.3, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         };
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_BOX_DESC_LABEL) {
-                place(ctrl, 16, 12, 460, 56);
+                place(ctrl, DESC);
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_BOX_CLIENT_ID_LABEL) {
-                place(ctrl, 16, 80, 200, 20);
+                place(ctrl, CLIENT_ID_LABEL);
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_BOX_CLIENT_SECRET_LABEL) {
-                place(ctrl, 16, 140, 200, 20);
+                place(ctrl, CLIENT_SECRET_LABEL);
             }
         }
-        place(self.client_id, 16, 104, 460, 24);
-        place(self.client_secret, 16, 164, 460, 24);
+        place(self.client_id, CLIENT_ID_EDIT);
+        place(self.client_secret, CLIENT_SECRET_EDIT);
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -184,5 +212,41 @@ fn read_edit(hwnd: HWND) -> Option<String> {
         } else {
             Some(trimmed.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+    use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+    /// The description shows its whole text in every catalog (#2984). The last line would otherwise
+    /// be cut off below the frame without any error.
+    #[test]
+    fn the_description_fits_in_every_catalog() {
+        assert_label_fits_in_every_catalog("settings-box-description", DESC.2, DESC.3);
+    }
+
+    /// The controls run top to bottom without overlapping and stay above the button area, so growing
+    /// the description cannot cover a field.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        let rows = [
+            DESC,
+            CLIENT_ID_LABEL,
+            CLIENT_ID_EDIT,
+            CLIENT_SECRET_LABEL,
+            CLIENT_SECRET_EDIT,
+        ];
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].1 + pair[0].3 <= pair[1].1,
+                "{:?} overlaps {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(CLIENT_SECRET_EDIT.1 + CLIENT_SECRET_EDIT.3 <= BUTTON_AREA_TOP);
     }
 }

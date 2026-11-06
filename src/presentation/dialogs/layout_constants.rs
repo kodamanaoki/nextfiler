@@ -68,3 +68,140 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
         .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"))
         .to_string()
 }
+
+/// Every locale that has a catalog under `assets/i18n` (test only).
+///
+/// It lists the directory instead of naming the locales, so a test built on it also covers a
+/// catalog added later.
+#[cfg(test)]
+pub(crate) fn catalog_locales() -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/i18n");
+    let mut locales: Vec<String> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.join("nextfiler.ftl").is_file())
+        .map(|path| {
+            path.file_name()
+                .expect("a catalog directory has a name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    locales.sort();
+    assert!(
+        !locales.is_empty(),
+        "no catalogs found under {}",
+        root.display()
+    );
+    locales
+}
+
+/// The height (px) `text` needs when it wraps in a label `width_px` wide with `font`, and the face
+/// that was selected (test only).
+///
+/// [`estimated_label_rows`] approximates with an average character width and does not wrap anything;
+/// this asks `DrawTextW`, which is what the static control draws with.
+#[cfg(test)]
+fn measured_label_height(
+    font: windows::Win32::Graphics::Gdi::HFONT,
+    text: &str,
+    width_px: i32,
+) -> (i32, String) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DT_CALCRECT, DT_WORDBREAK, DeleteDC, GetTextFaceW, SelectObject,
+    };
+
+    use crate::presentation::text_draw::draw_text;
+
+    let mut rect = RECT {
+        right: width_px,
+        ..Default::default()
+    };
+    let mut face = [0u16; 64];
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        let previous = SelectObject(hdc, font.into());
+        draw_text(hdc, text, &mut rect, DT_WORDBREAK | DT_CALCRECT);
+        GetTextFaceW(hdc, Some(&mut face));
+        SelectObject(hdc, previous);
+        let _ = DeleteDC(hdc);
+    }
+    let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    (
+        rect.bottom - rect.top,
+        String::from_utf16_lossy(&face[..end]),
+    )
+}
+
+/// The face of the system menu font (test only).
+#[cfg(test)]
+fn menu_font_face() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
+    };
+
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            Some(&mut metrics as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .expect("the non-client metrics");
+    let face = metrics.lfMenuFont.lfFaceName;
+    let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    String::from_utf16_lossy(&face[..end])
+}
+
+/// Panics unless the one-line message `key` fits a label of `width` × `height` (at 96 DPI) in every
+/// catalog, at each common DPI, with both fonts the settings dialog uses (test only).
+///
+/// Lines past the bottom of a static control are cut off without any error, and the wrapping shifts
+/// with the rounding of the scaled font, so one language at one DPI proves little.
+///
+/// The dialog opens with the UI font (`create_menu_font`: the menu face, capped at 11 pt) and moves
+/// to `create_dialog_font` only after a DPI change. The first is measured at its cap, the largest
+/// it can be, rather than through `create_menu_font`: that starts from a system metric, which a test
+/// process with another DPI awareness may read differently from the app.
+///
+/// `Meiryo UI` is measured as well, whatever the machine's menu font is. It needs the most of the
+/// menu faces measured for #2984, so the labels are sized for it and the result of this check does
+/// not depend on the host's setting.
+#[cfg(test)]
+pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+
+    use crate::presentation::dialogs::dialog_helper::{DialogHelper, scale_to_dpi};
+    use crate::presentation::theme::{TextStyle, typography};
+
+    let menu_face = menu_font_face();
+    for locale in catalog_locales() {
+        let text = ftl_message(&locale, key);
+        for dpi in [96, 120, 144, 192] {
+            let fonts = [
+                typography::create_font(TextStyle::Body, dpi, Some(&menu_face), Some(11)),
+                typography::create_font(TextStyle::Body, dpi, Some("Meiryo UI"), Some(11)),
+                DialogHelper::create_dialog_font(dpi).expect("the dialog font"),
+            ];
+            for font in fonts {
+                let (needed, face) = measured_label_height(font, &text, scale_to_dpi(width, dpi));
+                unsafe {
+                    let _ = DeleteObject(font.into());
+                }
+                let available = scale_to_dpi(height, dpi);
+                assert!(
+                    needed <= available,
+                    "{key} in {locale} at {dpi} DPI with {face} needs {needed} px but has \
+                     {available} px: {text}"
+                );
+            }
+        }
+    }
+}
