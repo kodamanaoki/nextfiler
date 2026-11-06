@@ -36,7 +36,7 @@ and responsive.
 - **Resident mode, mouse gestures and command bar**: Choose how to call NextFiler to suit the way
   you work.
 - **Settings dialog**: Change the display, operation, key bindings and more on screen.
-- **Multilingual support (i18n)**: Japanese, English, Simplified Chinese and Korean are supported.
+- **Multilingual support (i18n)**: Japanese, English, Simplified Chinese, Korean and German are supported.
 
 ## Getting NextFiler
 

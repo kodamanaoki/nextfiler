@@ -1211,13 +1211,163 @@ selected = { $n ->
     #[test]
     fn zh_cn_catalog_copies_no_english_value_and_has_no_kana() {
         assert_translated("zh-CN", ZH_CN_SAME_AS_ENGLISH);
+        assert_no_kana("zh-CN");
+    }
+
+    /// Asserts that no value of the `locale` catalog holds kana, the mark of a value taken from the
+    /// `ja` catalog.
+    fn assert_no_kana(locale: &str) {
         let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0xFF66..=0xFF9F);
-        let with_kana: Vec<String> = message_texts("zh-CN")
+        let with_kana: Vec<String> = message_texts(locale)
             .into_iter()
             .filter(|(_, text)| text.chars().any(is_kana))
             .map(|(key, _)| key)
             .collect();
-        assert!(with_kana.is_empty(), "kana in zh-CN: {with_kana:?}");
+        assert!(with_kana.is_empty(), "kana in {locale}: {with_kana:?}");
+    }
+
+    /// The messages of the `de` catalog that read the same as English on purpose: names, and words
+    /// German shares with English (`Name`, `Status`, `Filter`, ...).
+    const DE_SAME_AS_ENGLISH: &[&str] = &[
+        "about-repository",
+        "about-version",
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "batch-rename-col-status",
+        "batch-rename-name-label",
+        "batch-rename-seq-start",
+        "batch-rename-token-album",
+        "bulk-create-col-name",
+        "bulk-create-col-status",
+        "bulk-create-start-label",
+        "bulk-create-suffix-label",
+        "checksum-create-format-label",
+        "checksum-verify-status-match",
+        "cloud-connection-edit-label-url",
+        "cloud-connections-col-label",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "common-ok",
+        "connections-col-status",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-property-system",
+        "dialog-settings-category-box",
+        "dialog-settings-category-editor",
+        "dialog-settings-category-filter",
+        "dialog-settings-category-google-drive",
+        "dialog-settings-category-layout",
+        "dialog-settings-category-movement",
+        "dialog-settings-category-navigation",
+        "dialog-settings-category-search",
+        "dialog-tags-label-name",
+        "duplicate-col-name",
+        "export-list-col-name",
+        "export-list-format-label",
+        "file-size-dir",
+        "file-type-group-audio",
+        "file-type-group-video",
+        "ftp-connect-dialog-host",
+        "ftp-connect-dialog-port",
+        "info-row-tags",
+        "info-tab-details",
+        "ipc-forward-failed-title",
+        "job-list-col-status",
+        "label-col-album",
+        "label-col-name",
+        "label-col-status",
+        "label-col-tags",
+        "label-col-zone",
+        "menu-tags-submenu",
+        "notification-kind-info",
+        "op-compress-format-label",
+        "op-compress-level-normal",
+        "op-transfer-as-name-label",
+        "operation-log-origin-forward",
+        "preview-attr-system",
+        "s3-connect-dialog-port",
+        "s3-connect-dialog-region",
+        "seafile-connect-dialog-port",
+        "seafile-connect-dialog-server",
+        "settings-bookmarks-alias",
+        "settings-bookmarks-alias-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-config-list-filter",
+        "settings-editor-command-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "settings-keybindings-filter",
+        "settings-mark-presets-name-label",
+        "settings-saved-filters-name-label",
+        "settings-theme-system",
+        "sftp-connect-dialog-host",
+        "sftp-connect-dialog-passphrase",
+        "sftp-connect-dialog-port",
+        "sharepoint-site-name-label",
+        "shortcut-category-navigation",
+        "similar-sort-col-name",
+        "smb-connect-dialog-server",
+        "smb-connections-dialog-col-server",
+        "smb-connections-dialog-col-status",
+        "split-size-note-cd",
+        "status-box-connected",
+        "status-dropbox-connected",
+        "status-gd-connected",
+        "status-m365-connected",
+        "status-odp-connected",
+        "status-pcloud-connected",
+        "tag-color-orange",
+        "tag-view-name",
+        "text-convert-col-status",
+        "transfer-report-col-name",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-onedrive-business",
+        "tree-onedrive-personal",
+        "tree-pcloud",
+        "tree-section-tags",
+        "tree-section-wsl",
+        "tree-sharepoint",
+        "undo-history-col-status",
+        "virtual-trash-col-name",
+        "virtual-trash-col-status",
+        "webdav-connect-dialog-host",
+        "webdav-connect-dialog-port",
+        "zone-internet",
+    ];
+
+    /// No value of the `de` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#2960). The same check as `zh_cn_catalog_copies_no_english_value_and_has_no_kana`.
+    #[test]
+    fn de_catalog_copies_no_english_value_and_has_no_kana() {
+        assert_translated("de", DE_SAME_AS_ENGLISH);
+        assert_no_kana("de");
+    }
+
+    /// A count is resolved with the plural rules of German: one takes `[one]`, the others
+    /// `*[other]`. It fails if the selector is dropped from the message, or if the plural rules do
+    /// not run for `de`. The count is a number, as policy §4.3 requires: a string selector is
+    /// compared literally and never matches `[one]`.
+    #[test]
+    fn german_counts_select_the_singular_for_one() {
+        let loader = build_loader_from(&Localizations, &tags(&["de"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("de"));
+        let resolve = |count: i64| {
+            let args: std::collections::HashMap<&str, i64> = [("count", count)].into();
+            loader.get_args("toast-unblock-done", args)
+        };
+        assert_eq!(resolve(1), "1 Element entsperrt");
+        assert_eq!(resolve(2), "2 Elemente entsperrt");
     }
 
     /// No value of the `ko` catalog is a whole copy of the English one, and none holds Han or
@@ -1769,6 +1919,7 @@ selected = { $n ->
         assert_eq!(name_of("ja"), Some("日本語"));
         assert_eq!(name_of("zh-CN"), Some("简体中文"));
         assert_eq!(name_of("ko"), Some("한국어"));
+        assert_eq!(name_of("de"), Some("Deutsch"));
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A

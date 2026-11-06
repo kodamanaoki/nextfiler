@@ -166,18 +166,19 @@ What was decided and done:
   join `JA_TERMS`-style spelling checks only when a language turns out to need one.
 - **Parity does not see an English copy.** A value copied from English passes the key-parity
   tests, so a shared helper fails on a value that is wholly the English one, beyond a listed set
-  of names. It is used by `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958), which
-  also fails on kana, and by `ko_catalog_copies_no_english_value_and_has_no_han_or_kana` (#2959),
-  which also fails on Han and kana except for the one message that shows a Japanese sample on
-  purpose. A value translated only in part is not detected. A later language adds its own check
-  when it needs one.
+  of names. It is used by `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958) and
+  `de_catalog_copies_no_english_value_and_has_no_kana` (#2960), which also fail on kana, and by
+  `ko_catalog_copies_no_english_value_and_has_no_han_or_kana` (#2959), which also fails on Han
+  and kana except for the one message that shows a Japanese sample on purpose. A value translated
+  only in part is not detected. A later language adds its own check when it needs one.
 - **Text outside the catalogs** (§3.3 of the English Migration Policy) is collected into them, so
   that a new language does not leave English or Japanese behind on some screen. #2600 moved the
   default name of *New File* (`new-file-default-name`; it was the literal `New File`). What stays
   outside on purpose:
   - units (`KB`);
-  - key names (`Ctrl`, `Delete`): whether German shows `Strg` is decided in the Issue of that
-    language;
+  - key names (`Ctrl`, `Delete`): they keep this spelling in every catalog, German included. The
+    key bindings and the keyboard shortcut list spell them in code, so `Strg` in a catalog alone
+    would show two spellings on one screen (#2960);
   - format names (`Plain Text (.txt)`), and proper nouns by the convention on `label` in
     `src/domain/google_export.rs`;
   - `Debug` / `Release`, which are cargo profile names;
@@ -204,6 +205,10 @@ RTL is out of scope (§2.4).
   fails on any other. Keeping a selector intact (§3.2) means not dropping one; adding one for the
   language's grammar is allowed. The English `file(s)` style is not copied into languages whose
   grammar has a better form.
+- A selector on a count needs the count as a number. A count passed as a string
+  (`count = n.to_string()`) never matches `[one]` and always takes `*[other]`, because Fluent
+  compares a string selector literally. So a message that selects on a count receives a number
+  (#2960); `tests/i18n_count_selector_test.rs` fails on a `.to_string()` in the arguments of one.
 - The dates stay in their fixed numeric form everywhere for now; making them follow the regional
   format is a separate decision, not part of adding a language, and it changes every place listed
   in §1 at once, so that the list and the dialogs never disagree.

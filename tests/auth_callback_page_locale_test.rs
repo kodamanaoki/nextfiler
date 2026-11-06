@@ -37,6 +37,7 @@ fn cases() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
+    &'static str,
 )> {
     vec![
         (
@@ -44,6 +45,7 @@ fn cases() -> Vec<(
             "Authentication complete",
             "認証が完了しました",
             "身份验证完成",
+            "Authentifizierung abgeschlossen",
             "인증 완료",
         ),
         (
@@ -51,6 +53,7 @@ fn cases() -> Vec<(
             "Authentication canceled",
             "認証をキャンセルしました",
             "身份验证已取消",
+            "Authentifizierung abgebrochen",
             "인증이 취소됨",
         ),
         (
@@ -58,6 +61,7 @@ fn cases() -> Vec<(
             "Authentication could not be completed",
             "認証を完了できませんでした",
             "无法完成身份验证",
+            "Die Authentifizierung konnte nicht abgeschlossen werden",
             "인증을 완료할 수 없음",
         ),
     ]
@@ -65,7 +69,7 @@ fn cases() -> Vec<(
 
 #[test]
 fn every_page_is_rendered_in_the_current_locale() {
-    for (outcome, en_title, ja_title, zh_title, ko_title) in cases() {
+    for (outcome, en_title, ja_title, zh_title, de_title, ko_title) in cases() {
         // --- en ---
         i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
@@ -127,6 +131,23 @@ fn every_page_is_rendered_in_the_current_locale() {
             "{outcome:?}: the lang attribute is not zh-CN"
         );
 
+        // --- de ---
+        i18n::change_language(Some("de".to_string())).expect("switching to de should succeed");
+        let de = response_for(&outcome);
+
+        assert!(
+            de.contains(de_title),
+            "{outcome:?}: the de wording was not drawn from the catalog:\n{de}"
+        );
+        assert!(
+            de.contains("Sie können diese Registerkarte bedenkenlos manuell schließen."),
+            "{outcome:?}: the de hint was not drawn from the catalog:\n{de}"
+        );
+        assert!(
+            de.contains("lang=\"de\""),
+            "{outcome:?}: the lang attribute is not de"
+        );
+
         // --- ko ---
         i18n::change_language(Some("ko".to_string())).expect("switching to ko should succeed");
         let ko = response_for(&outcome);
@@ -147,7 +168,13 @@ fn every_page_is_rendered_in_the_current_locale() {
         // `<title>` and the heading come from the same key. Translated separately, forgetting to
         // translate only one of them splits the locale within a single page (the cause of the
         // filing).
-        for (locale, page) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("ko", &ko)] {
+        for (locale, page) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
             assert_eq!(
@@ -162,7 +189,13 @@ fn every_page_is_rendered_in_the_current_locale() {
 
         // The application name matches the spelling of `APP_NAME` (at filing the f was written in
         // lower case).
-        for (locale, page) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("ko", &ko)] {
+        for (locale, page) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             assert!(
                 page.contains(APP_NAME),
                 "{outcome:?} / {locale}: the product name {APP_NAME} does not appear in the page:\n{page}"
@@ -175,7 +208,13 @@ fn every_page_is_rendered_in_the_current_locale() {
         // uninitialized, so the amount of multibyte text is orders of magnitude smaller (by
         // measurement the mutation is caught by the glyphs ✓ / ✕ alone, but we do not lean on
         // that).
-        for (locale, response) in [("en", &en), ("ja", &ja), ("zh-CN", &zh), ("ko", &ko)] {
+        for (locale, response) in [
+            ("en", &en),
+            ("ja", &ja),
+            ("zh-CN", &zh),
+            ("de", &de),
+            ("ko", &ko),
+        ] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
                 panic!("{outcome:?} / {locale}: the headers and the body are not separated")
             });

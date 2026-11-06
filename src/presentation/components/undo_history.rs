@@ -312,7 +312,13 @@ mod tests {
     #[test]
     fn undo_history_more_states_the_total_in_the_listed_catalogs() {
         use crate::presentation::dialogs::layout_constants::ftl_message;
-        for (locale, total) in [("en", "total"), ("ja", "計"), ("zh-CN", "共"), ("ko", "총")] {
+        for (locale, total) in [
+            ("en", "total"),
+            ("ja", "計"),
+            ("zh-CN", "共"),
+            ("ko", "총"),
+            ("de", "insgesamt"),
+        ] {
             let text = ftl_message(locale, "undo-history-more");
             assert!(text.contains(total), "{locale}: {text}");
             assert!(!text.contains('+'), "{locale} reads as added items: {text}");

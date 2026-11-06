@@ -754,7 +754,7 @@ impl TagController {
             ToastOptions::info(crate::fl!(
                 "toast-tag-temporary-created",
                 name = name,
-                count = keys.len().to_string()
+                count = keys.len()
             )),
         );
     }
@@ -1038,10 +1038,7 @@ impl TagController {
         }
         Self::toast(
             state,
-            ToastOptions::info(crate::fl!(
-                "toast-tags-sweep-done",
-                count = changes.len().to_string()
-            )),
+            ToastOptions::info(crate::fl!("toast-tags-sweep-done", count = changes.len())),
         );
     }
 
@@ -1293,7 +1290,7 @@ pub(crate) fn is_confirmed_missing(fs: &dyn crate::domain::FileSystem, path: &Pa
 /// Confirmation of the sweep. The count is shown because the decision differs between 1 item and
 /// 200 (the same form as the confirmation for deleting a tag).
 fn confirm_sweep(window: HWND, count: usize) -> bool {
-    let text = crate::fl!("dialog-tags-sweep-confirm", count = count.to_string());
+    let text = crate::fl!("dialog-tags-sweep-confirm", count = count);
     let title = crate::fl!("dialog-tags-sweep-confirm-title");
     let result = unsafe {
         MessageBoxW(

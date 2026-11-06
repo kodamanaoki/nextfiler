@@ -1465,7 +1465,7 @@ impl FileOperationController {
                     ),
                     many => crate::fl!(
                         "confirm-lift",
-                        count = many.len().to_string(),
+                        count = many.len(),
                         dest = dest_label.as_str()
                     ),
                 },
@@ -1482,7 +1482,7 @@ impl FileOperationController {
                     ),
                     many => crate::fl!(
                         "confirm-transfer-move",
-                        count = many.len().to_string(),
+                        count = many.len(),
                         dest = dest_label.as_str()
                     ),
                 },
@@ -1498,7 +1498,7 @@ impl FileOperationController {
                     ),
                     many => crate::fl!(
                         "confirm-transfer-copy",
-                        count = many.len().to_string(),
+                        count = many.len(),
                         dest = dest_label.as_str()
                     ),
                 },
@@ -9294,7 +9294,7 @@ impl FileOperationController {
         // destination is always the same folder as the target, and writing it would not be
         // information to choose by.
         let title = crate::fl!("confirm-duplicate-title");
-        let message = crate::fl!("confirm-duplicate", count = items.len().to_string());
+        let message = crate::fl!("confirm-duplicate", count = items.len());
         let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
         // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
