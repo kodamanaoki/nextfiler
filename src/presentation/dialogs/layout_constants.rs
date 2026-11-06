@@ -68,3 +68,84 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
         .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"))
         .to_string()
 }
+
+/// Every locale that has a catalog under `assets/i18n` (test only).
+///
+/// It lists the directory instead of naming the locales, so a test built on it also covers a
+/// catalog added later.
+#[cfg(test)]
+pub(crate) fn catalog_locales() -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/i18n");
+    let mut locales: Vec<String> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.join("nextfiler.ftl").is_file())
+        .map(|path| {
+            path.file_name()
+                .expect("a catalog directory has a name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    locales.sort();
+    assert!(
+        !locales.is_empty(),
+        "no catalogs found under {}",
+        root.display()
+    );
+    locales
+}
+
+/// The height (px) `text` needs when it wraps in a label `width_px` wide, both at `dpi`, measured
+/// with the dialog font (test only).
+///
+/// [`estimated_label_rows`] counts characters and can come out a row short: the ja text of the Box
+/// description estimates 3 rows and measures 4 (#2984). This asks `DrawTextW`, which is what the
+/// static control draws with.
+#[cfg(test)]
+pub(crate) fn measured_label_height(text: &str, width_px: i32, dpi: u32) -> i32 {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DT_CALCRECT, DT_WORDBREAK, DeleteDC, DeleteObject, SelectObject,
+    };
+
+    use crate::presentation::dialogs::dialog_helper::DialogHelper;
+    use crate::presentation::text_draw::draw_text;
+
+    let font = DialogHelper::create_dialog_font(dpi).expect("the dialog font");
+    let mut rect = RECT {
+        right: width_px,
+        ..Default::default()
+    };
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        let previous = SelectObject(hdc, font.into());
+        draw_text(hdc, text, &mut rect, DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(hdc, previous);
+        let _ = DeleteDC(hdc);
+        let _ = DeleteObject(font.into());
+    }
+    rect.bottom - rect.top
+}
+
+/// Panics unless the one-line message `key` fits a label of `width` × `height` (at 96 DPI) in every
+/// catalog and at each common DPI (test only).
+///
+/// Lines past the bottom of a static control are cut off without any error, and the wrapping shifts
+/// with the rounding of the scaled font, so one language at one DPI proves little.
+#[cfg(test)]
+pub(crate) fn assert_label_fits_in_every_catalog(key: &str, width: i32, height: i32) {
+    use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
+
+    for locale in catalog_locales() {
+        let text = ftl_message(&locale, key);
+        for dpi in [96, 120, 144, 192] {
+            let needed = measured_label_height(&text, scale_to_dpi(width, dpi), dpi);
+            let available = scale_to_dpi(height, dpi);
+            assert!(
+                needed <= available,
+                "{key} in {locale} at {dpi} DPI needs {needed} px but has {available} px: {text}"
+            );
+        }
+    }
+}

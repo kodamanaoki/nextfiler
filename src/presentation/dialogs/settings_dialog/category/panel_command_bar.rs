@@ -84,7 +84,8 @@ const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_BTN_REMOVE, 232, 374, 132, 28),
     (ID_CB_BTN_SEPARATOR, 372, 374, 132, 28),
     (ID_CB_BTN_RESET, 16, 412, 160, 28),
-    (ID_CB_NOTE, 184, 410, 320, 32),
+    // 2 lines: en and de need both (`the_note_fits_in_every_catalog`).
+    (ID_CB_NOTE, 184, 404, 320, 40),
 ];
 
 /// The amount subtracted from the list's width to get the column width (the vertical scroll bar
@@ -671,6 +672,16 @@ mod tests {
                 assert!(!overlap, "id={} and id={} overlap", a.0, b.0);
             }
         }
+    }
+
+    /// The note shows its whole text in every catalog (#2984). The last line would otherwise be cut
+    /// off below the frame without any error.
+    #[test]
+    fn the_note_fits_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+
+        let (_, _, width, height) = layout_of(ID_CB_NOTE);
+        assert_label_fits_in_every_catalog("settings-command-bar-note", width, height);
     }
 
     /// The glyphs of all commands that can appear as candidates are in the image list's table
