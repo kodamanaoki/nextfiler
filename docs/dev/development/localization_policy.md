@@ -206,7 +206,7 @@ RTL is out of scope (§2.4).
 - A selector on a count needs the count as a number. A count passed as a string
   (`count = n.to_string()`) never matches `[one]` and always takes `*[other]`, because Fluent
   compares a string selector literally. So a message that selects on a count receives a number
-  (#2960).
+  (#2960); `tests/i18n_count_selector_test.rs` fails on a `.to_string()` in the arguments of one.
 - The dates stay in their fixed numeric form everywhere for now; making them follow the regional
   format is a separate decision, not part of adding a language, and it changes every place listed
   in §1 at once, so that the list and the dialogs never disagree.

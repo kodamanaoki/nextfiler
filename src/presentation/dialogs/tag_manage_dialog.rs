@@ -635,11 +635,7 @@ fn add_string(control: HWND, message: u32, text: &str) {
 /// `tags.toml` immediately and is discarded with its assignments on exit — for the same reason as
 /// the confirmation for deletion, the number of assignments is put in the text.
 fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
-    let text = crate::fl!(
-        "dialog-tags-confirm-demote",
-        name = name,
-        count = assigned.to_string()
-    );
+    let text = crate::fl!("dialog-tags-confirm-demote", name = name, count = assigned);
     let title = crate::fl!("dialog-tags-confirm-demote-title");
     let result = unsafe {
         MessageBoxW(

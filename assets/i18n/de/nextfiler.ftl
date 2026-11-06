@@ -236,28 +236,22 @@ toast-undo-selective-done = { $count ->
     [one] { $count } Vorgang rückgängig gemacht
    *[other] { $count } Vorgänge rückgängig gemacht
 }
-toast-undo-selective-stopped = { $total ->
-    [one] Angehalten, nachdem { $done } von { $total } Vorgang rückgängig gemacht wurde
-   *[other] Angehalten, nachdem { $done } von { $total } Vorgängen rückgängig gemacht wurden
-}
+toast-undo-selective-stopped = Angehalten: { $done } von { $total } Vorgängen rückgängig gemacht
 toast-clipboard-cut-local-only = Nur lokale Dateien können in die Zwischenablage ausgeschnitten werden
 toast-clipboard-copy-unsupported = Diese Elemente können nicht in die Zwischenablage kopiert werden
 toast-clipboard-failed = Die Zwischenablage konnte nicht gesetzt werden
 toast-virtual-entries-failed = Die zu übertragenden Elemente konnten nicht aufgelistet werden
-toast-create-dirs-done = { $created ->
-    [one] { $created } Ordner erstellt
-   *[other] { $created } Ordner erstellt
-}
-toast-create-dirs-done-skipped = { $created ->
-    [one] { $created } Ordner erstellt ({$skipped} übersprungen)
-   *[other] { $created } Ordner erstellt ({$skipped} übersprungen)
-}
+toast-create-dirs-done = { $created } Ordner erstellt
+toast-create-dirs-done-skipped = { $created } Ordner erstellt ({$skipped} übersprungen)
 toast-create-dirs-partial = Erstellt: {$created}, übersprungen: {$skipped}, fehlgeschlagen: {$failed}: {$first} ({$reason})
 toast-create-dirs-invalid = Ungültiger Ordnername: {$item}
 toast-create-dirs-empty = Kein Ordnername zum Erstellen
 toast-create-dirs-move-needs-single = Das Verschieben der Auswahl ist nur beim Erstellen eines einzelnen Ordners verfügbar
 toast-path-copied = In die Zwischenablage kopiert ({$count})
-toast-path-copied-short-fallback = In die Zwischenablage kopiert ({$count}). {$fallback} konnte nicht in die 8.3-Form umgewandelt werden und wurde unverändert kopiert
+toast-path-copied-short-fallback = { $fallback ->
+    [one] In die Zwischenablage kopiert ({$count}). {$fallback} Pfad konnte nicht in die 8.3-Form umgewandelt werden und wurde unverändert kopiert
+   *[other] In die Zwischenablage kopiert ({$count}). {$fallback} Pfade konnten nicht in die 8.3-Form umgewandelt werden und wurden unverändert kopiert
+}
 toast-dir-tree-copied = Ordnerstruktur kopiert ({$count})
 toast-dir-tree-copied-partial = { $unreadable ->
     [one] Ordnerstruktur kopiert ({$count}). { $unreadable } Ordner konnte nicht gelesen werden und ist nicht enthalten
@@ -522,8 +516,8 @@ menu-view = Ansicht(&V)
 menu-view-refresh = Aktualisieren(&R)
 menu-view-auto-update = Automatische Aktualisierung anhalten(&A)
 menu-view-nav-sync = Navigationssynchronisierung(&2)
-menu-view-single-pane = Einzelbereich(&I)
-menu-view-dual-pane = Zweibereich(&E)
+menu-view-single-pane = Einzelbereichsansicht(&I)
+menu-view-dual-pane = Zweibereichsansicht(&E)
 menu-view-tree = Ordnerbaum(&T)
 menu-tree-reveal-current = Bis zum aktuellen Ordner erweitern(&E)
 menu-tree-collapse-all = Alle reduzieren(&C)
@@ -1238,7 +1232,10 @@ dialog-tags-delete-confirm = { $count ->
    *[other] Das Tag „{ $name }“ löschen? Es wird von { $count } Elementen entfernt. Fortfahren?
 }
 dialog-tags-confirm-demote-title = Tag temporär machen
-dialog-tags-confirm-demote = Wenn „{ $name }“ temporär gemacht wird, werden das Tag und seine { $count } Zuweisungen nicht mehr gespeichert; sie werden beim Beenden der App verworfen. Fortfahren?
+dialog-tags-confirm-demote = { $count ->
+    [one] Wenn „{ $name }“ temporär gemacht wird, werden das Tag und seine { $count } Zuweisung nicht mehr gespeichert; beide werden beim Beenden der App verworfen. Fortfahren?
+   *[other] Wenn „{ $name }“ temporär gemacht wird, werden das Tag und seine { $count } Zuweisungen nicht mehr gespeichert; sie werden beim Beenden der App verworfen. Fortfahren?
+}
 dialog-tags-sweep-confirm-title = Fehlende Zuweisungen bereinigen
 dialog-tags-sweep-confirm = { $count ->
     [one] { $count } Zuweisung verweist auf ein Element, das nicht mehr existiert. Das zugehörige Tag wird entfernt. Fortfahren?
@@ -1825,11 +1822,11 @@ apply-viewprops-progress = { $count ->
     [one] { $count } Ordner wird verarbeitet…
    *[other] { $count } Ordner werden verarbeitet…
 }
-unblock-progress-collecting = Ziele werden gesammelt… ({$count})
+unblock-progress-collecting = Ziele werden gesammelt... ({$count})
 menu-view-apply-viewprops = Ansichtseinstellungen auf alle Unterordner anwenden(&S)
 confirm-apply-viewprops-title = Ansichtseinstellungen auf Unterordner anwenden
 confirm-apply-viewprops-message = Die aktuellen Ansichtseinstellungen (Ansichtsmodus, Sortierung, Spalten, ausgeblendete Dateien) auf jeden Unterordner dieses Ordners anwenden? Die individuellen Einstellungen der einzelnen Unterordner werden überschrieben.
-confirm-unblock-title = Blockierung aufheben
+confirm-unblock-title = Entsperren
 confirm-unblock-message = { $count ->
     [one] Die Markierung „Mark of the Web“ (Zone.Identifier) von { $count } ausgewählten Element entfernen? Ordner werden rekursiv verarbeitet: Jede Datei und jeder Unterordner darin wird ebenfalls entsperrt (Junctions und symbolische Links werden nicht verfolgt).
    *[other] Die Markierung „Mark of the Web“ (Zone.Identifier) von { $count } ausgewählten Elementen entfernen? Ordner werden rekursiv verarbeitet: Jede Datei und jeder Unterordner darin wird ebenfalls entsperrt (Junctions und symbolische Links werden nicht verfolgt).
@@ -2447,7 +2444,7 @@ settings-transfer-error-backup-failed = Der Import wurde abgebrochen, da die akt
     { $path }
 settings-transfer-error-io = Eine Datei konnte nicht gelesen oder geschrieben werden.
     { $path }
-op-goto-title = Gehe zu Speicherort
+op-goto-title = Zu Ort wechseln
 shell-network = Netzwerk
 shell-recycle-bin = Papierkorb
 tree-home = Start
@@ -2605,7 +2602,10 @@ file-verify-summary = { $files ->
     [one] Hashwerte für { $files } Datei berechnet
    *[other] Hashwerte für { $files } Dateien berechnet
 }
-file-verify-summary-failed = {" "}/ {$count} konnten nicht gelesen werden
+file-verify-summary-failed = { $count ->
+    [one] {" "}/ {$count} konnte nicht gelesen werden
+   *[other] {" "}/ {$count} konnten nicht gelesen werden
+}
 file-verify-summary-signature-trusted = { $count ->
     [one] {" "}/ { $count } Signatur gültig
    *[other] {" "}/ { $count } Signaturen gültig
@@ -3019,12 +3019,12 @@ operation-log-detail-truncated = { $count ->
    *[other] { $count } weitere Elemente wurden nicht aufgezeichnet (von einem Vorgang werden nur die ersten { $limit } Elemente gespeichert).
 }
 operation-log-summary = { $count ->
-    [one] { $count } Vorgang wird angezeigt, die neuesten zuerst.
+    [one] { $count } Vorgang wird angezeigt.
    *[other] { $count } Vorgänge werden angezeigt, die neuesten zuerst.
 }
 operation-log-summary-filtered = { $total ->
-    [one] { $shown } von { $total } Vorgang stimmt überein.
-   *[other] { $shown } von { $total } Vorgängen stimmen überein.
+    [one] Treffer: { $shown } von { $total } Vorgang.
+   *[other] Treffer: { $shown } von { $total } Vorgängen.
 }
 operation-log-empty = Es wurden noch keine Vorgänge aufgezeichnet.
 operation-log-no-match = Keine Vorgänge stimmen überein.
@@ -3036,7 +3036,7 @@ operation-log-export-done = { $count ->
    *[other] { $count } Vorgänge nach { $path } exportiert.
 }
 operation-log-export-failed = Der Export war nicht möglich: { $error }
-undo-history-title = Verlauf für Rückgängig
+undo-history-title = Rückgängig-Verlauf
 undo-history-col-time = Zeit
 undo-history-col-operation = Vorgang
 undo-history-col-target = Ziel
@@ -3075,7 +3075,10 @@ virtual-trash-summary-partial = { $count ->
     [one] { $count } ausgewähltes Element wiederherstellen. Teilweise gelöschte Ordner werden mit dem am ursprünglichen Speicherort verbliebenen Ordner zusammengeführt, und die Kopie im Papierkorb bleibt erhalten
    *[other] { $count } ausgewählte Elemente wiederherstellen. Teilweise gelöschte Ordner werden mit dem am ursprünglichen Speicherort verbliebenen Ordner zusammengeführt, und die Kopie im Papierkorb bleibt erhalten
 }
-virtual-trash-summary-unrestorable = { $count } der ausgewählten Elemente können nicht wiederhergestellt werden, weil ihr ursprünglicher Speicherort unbekannt ist (sie können weiterhin endgültig gelöscht werden)
+virtual-trash-summary-unrestorable = { $count ->
+    [one] { $count } der ausgewählten Elemente kann nicht wiederhergestellt werden, weil sein ursprünglicher Speicherort unbekannt ist (es kann weiterhin endgültig gelöscht werden)
+   *[other] { $count } der ausgewählten Elemente können nicht wiederhergestellt werden, weil ihr ursprünglicher Speicherort unbekannt ist (sie können weiterhin endgültig gelöscht werden)
+}
 virtual-trash-button-restore = Wiederherstellen
 virtual-trash-button-discard = Löschen
 virtual-trash-button-empty = Alle leeren
