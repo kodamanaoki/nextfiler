@@ -1262,7 +1262,10 @@ selected = { $n ->
                 .filter(|(_, text)| SAMPLES.iter().any(|sample| text.contains(sample)))
                 .map(|(key, _)| key)
                 .collect();
-            assert!(left.is_empty(), "English date samples in {locale}: {left:?}");
+            assert!(
+                left.is_empty(),
+                "English date samples in {locale}: {left:?}"
+            );
         }
     }
 
