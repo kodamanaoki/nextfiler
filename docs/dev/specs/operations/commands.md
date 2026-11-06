@@ -2089,7 +2089,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     - Pasting the name at the time of opening: whole `Alt+F` / except the extension `Alt+W` / extension
       only (without `.`) `Alt+E` (the same binding as the extension rename of AFxW. They work only
       inside the input field and are unrelated to the main window's key bindings).
-    - Removal of a "copy" suffix (` - コピー` / ` - Copy` / ` - 副本` / ` (N)` / `~N`. N is 1 to 3 digits, and
+    - Removal of a "copy" suffix (` - コピー` / ` - Copy` / ` - 副本` / ` - 복사본` / ` (N)` / `~N`. N is 1 to 3 digits, and
       overlapping ones are removed completely).
     - Removal of the leading / trailing digits (including full-width ones), together with the adjacent
       separator (space, `_`, `-`, `.`).
