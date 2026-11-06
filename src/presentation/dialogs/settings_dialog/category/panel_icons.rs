@@ -24,7 +24,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1400s are Auto Update).
@@ -63,16 +63,16 @@ fn mode_label(mode: IconMode) -> String {
 // The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867). The description takes 4
 // lines (this avoids the same estimate error as the Auto Update panel, which took 3 lines and cut
 // the 4th line of the Japanese).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const MODE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
+const MODE_LABEL: (i32, i32, i32, i32) = (16, 108, CONTENT_W, 20);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
 const MODE_COMBO: (i32, i32, i32, i32) = (16, 130, 300, 200);
-const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 40);
+const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 162, CONTENT_W, 40);
 const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 206, 120, 24);
-const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 238, 460, 20);
+const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 238, CONTENT_W, 20);
 // A multi-line input, one extension per line. It stops short of the OK/Cancel area (446).
-const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 260, 460, 180);
+const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 260, CONTENT_W, 180);
 
 const ALL_IDS: [i32; 7] = [
     ID_ICONS_DESC_LABEL,

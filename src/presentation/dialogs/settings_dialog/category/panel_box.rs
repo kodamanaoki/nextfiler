@@ -13,7 +13,7 @@ use crate::infrastructure::auth::dpapi_secret_store::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_BOX_DESC_LABEL: i32 = 810;
@@ -32,11 +32,11 @@ const ALL_IDS: [i32; 5] = [
 
 // The 96 DPI-based placement as (x, y, w, h), shared by creation and re-layout. The description
 // takes 4 lines: ja and de need all of them (`the_description_fits_in_every_catalog`).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 80);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 80);
 const CLIENT_ID_LABEL: (i32, i32, i32, i32) = (16, 104, 200, 20);
-const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (16, 128, 460, 24);
+const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (16, 128, CONTENT_W, 24);
 const CLIENT_SECRET_LABEL: (i32, i32, i32, i32) = (16, 164, 200, 20);
-const CLIENT_SECRET_EDIT: (i32, i32, i32, i32) = (16, 188, 460, 24);
+const CLIENT_SECRET_EDIT: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 24);
 
 /// The panel of the Box credentials (BYO credentials) category.
 ///

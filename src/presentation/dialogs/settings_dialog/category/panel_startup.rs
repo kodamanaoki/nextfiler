@@ -44,7 +44,9 @@ use crate::presentation::keyboard::global_hotkey::{
     HotkeyRejection, from_hotkey_control, to_hotkey_control, validate_global_hotkey,
 };
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into a band of 100 per panel (the 1600s are in use). This is a
@@ -71,13 +73,13 @@ const ROW_RESTORE: (i32, i32, i32, i32) = (16, 40, 440, 24);
 const ROW_FOLDER: (i32, i32, i32, i32) = (16, 68, 440, 24);
 const ROW_HOME: (i32, i32, i32, i32) = (16, 96, 440, 24);
 // The input field of the fixed folder is indented one level so that it is clear which radio it
-// belongs to. The right edge (476) is aligned with the input field of the viewer panel.
-const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, 336, 24);
-const ROW_BROWSE: (i32, i32, i32, i32) = (380, 128, 96, 24);
+// belongs to. The right edge (CONTENT_RIGHT) is aligned with the input field of the viewer panel.
+const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, BROWSE_FIELD_W - 20, 24);
+const ROW_BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 128, BROWSE_W, 24);
 // The five rows of resident operation (#1441). They continue below `ROW_BROWSE` (y=128, h=24).
-const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, 460, 24);
-const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, 460, 24);
-const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 232, 460, 20);
+const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
+const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 24);
+const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 232, CONTENT_W, 20);
 const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 256, 200, 24);
 const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 286, 440, 44);
 

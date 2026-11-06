@@ -69,7 +69,7 @@ const BN_CLICKED: u32 = 0;
 /// Put no icon on the row (separator, boundary). A special value of `LVITEMW::iImage`.
 const I_IMAGENONE: i32 = -2;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 600×506
 /// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_FILTER_LABEL, 16, 13, 60, 18),
@@ -656,13 +656,14 @@ impl SettingsPanel for CommandBarPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::layout::PANEL_W;
 
-    /// The placement does not stick out of the panel's frame (520×446), and the controls do not
+    /// The placement does not stick out of the panel's frame (600×506), and the controls do not
     /// overlap each other.
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
             assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
         for (i, a) in LAYOUT.iter().enumerate() {

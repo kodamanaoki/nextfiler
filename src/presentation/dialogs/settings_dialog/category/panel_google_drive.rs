@@ -29,7 +29,7 @@ use crate::infrastructure::auth::dpapi_secret_store::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_GD_DESC_LABEL: i32 = 800;
@@ -83,7 +83,7 @@ const CB_GETCURSEL: u32 = 0x0147;
 /// choosing**, that CSV / TSV become only the first sheet — silently vanishes. The leftover height
 /// is just blank and harmless (the same idea as the general cloud description taking 56px for 2
 /// lines).
-const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, 460, 66);
+const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, CONTENT_W, 66);
 /// The y coordinate of one format row (based on 96 DPI). Document / Spreadsheet / Slides /
 /// Drawing.
 ///
@@ -213,7 +213,7 @@ pub fn create(
     // Description (guidance on Bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-description"))
-        .rect(16, 12, 460, 56)
+        .rect(16, 12, CONTENT_W, 56)
         .id(ID_GD_DESC_LABEL)
         .build()?;
 
@@ -228,7 +228,7 @@ pub fn create(
         .text(&client_id_init)
         // ES_AUTOHSCROLL: lets a long client_id be typed and shown with horizontal scrolling
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
-        .rect(16, 104, 460, 24)
+        .rect(16, 104, CONTENT_W, 24)
         .id(ID_GD_CLIENT_ID_EDIT)
         .build()?;
 
@@ -244,7 +244,7 @@ pub fn create(
         .style(
             WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
         )
-        .rect(16, 164, 460, 24)
+        .rect(16, 164, CONTENT_W, 24)
         .id(ID_GD_CLIENT_SECRET_EDIT)
         .build()?;
 
@@ -371,7 +371,7 @@ impl SettingsPanel for GoogleDrivePanel {
         };
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_DESC_LABEL) {
-                place(ctrl, 16, 12, 460, 56);
+                place(ctrl, 16, 12, CONTENT_W, 56);
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_CLIENT_ID_LABEL) {
                 place(ctrl, 16, 80, 200, 20);
@@ -404,8 +404,8 @@ impl SettingsPanel for GoogleDrivePanel {
                 }
             }
         }
-        place(self.client_id, 16, 104, 460, 24);
-        place(self.client_secret, 16, 164, 460, 24);
+        place(self.client_id, 16, 104, CONTENT_W, 24);
+        place(self.client_secret, 16, 164, CONTENT_W, 24);
         for (combo, y) in [
             self.export_document,
             self.export_spreadsheet,

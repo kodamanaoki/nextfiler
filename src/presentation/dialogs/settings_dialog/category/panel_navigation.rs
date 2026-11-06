@@ -35,7 +35,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (in use up to the 3000s).
@@ -48,12 +48,12 @@ pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 3105;
 
 // The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
 // `reposition` look only at this table** (the same convention as `panel_layout.rs`).
-const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, 460, 24);
-const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, 460, 24);
-const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 80, 460, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 112, 460, 24);
-const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 144, 460, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 176, 460, 24);
+const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
+const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, CONTENT_W, 24);
+const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 80, CONTENT_W, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 112, CONTENT_W, 24);
+const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 144, CONTENT_W, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 176, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`NavigationPanel::controls_in_row_order`] as an **array of the same length**, so growing only

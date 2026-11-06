@@ -32,7 +32,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (the 1500s are icons).
@@ -78,13 +78,13 @@ fn move_label(choice: MoveAclChoice) -> String {
 // room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 4
 // lines. One line of slack is left to avoid the same estimation error as when the Auto Update
 // panel reserved 3 lines and cut off the fourth Japanese line.
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
-const COPY_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
+const COPY_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const COPY_COMBO: (i32, i32, i32, i32) = (16, 142, 460, 200);
-const MOVE_LABEL: (i32, i32, i32, i32) = (16, 174, 460, 20);
-const MOVE_COMBO: (i32, i32, i32, i32) = (16, 196, 460, 200);
+const COPY_COMBO: (i32, i32, i32, i32) = (16, 142, CONTENT_W, 200);
+const MOVE_LABEL: (i32, i32, i32, i32) = (16, 174, CONTENT_W, 20);
+const MOVE_COMBO: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 200);
 
 const ALL_IDS: [i32; 5] = [
     ID_FILEOPS_DESC_LABEL,

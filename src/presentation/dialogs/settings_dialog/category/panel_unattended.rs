@@ -34,7 +34,7 @@ use crate::domain::job_ui::UnattendedPolicy;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band per panel (the 1600s are file operations, the 1800s the
@@ -70,21 +70,21 @@ fn choice_label(choice: Option<UnattendedPolicy>) -> String {
 // The line pitch is 20px at 96dpi (the same estimate as the other panels). The description gets
 // room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 3
 // lines while en is longer than that.
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
 // **Room for 2 lines.** The en text (`Unattended mode (what to do when an item has the same name)`)
 // is the longest in this panel, and in the measurement (144DPI / Yu Gothic UI) it fit in exactly 1
 // line in width but with **0px of slack**. If a few characters are added to the text, or on a
 // setup where the UI font is one size larger, it becomes 2 lines, and STATIC silently clips the
 // overflowing line.
-const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 40);
+const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 40);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, 460, 200);
+const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 200);
 // The description sits below the combo, leaving room for its **closed** height. It gets room for
 // **9 lines** — the en text measured 8 lines (144DPI / Yu Gothic UI), and with room for 7 lines
 // (=140) the last word was cut off. ja is 6 lines, so **you cannot notice it by looking only at
 // Japanese**. STATIC does not draw the leftover height, but it silently cuts lines that do not fit.
-const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, 460, 180);
+const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, CONTENT_W, 180);
 
 const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_DESC_LABEL,

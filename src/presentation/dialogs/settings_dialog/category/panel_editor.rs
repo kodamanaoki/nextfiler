@@ -26,7 +26,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band per panel (in use up to the 1700s).
@@ -68,17 +70,17 @@ fn mode_label(mode: EditorMultiple) -> String {
 }
 
 // The line pitch is 20px in 96dpi units (30px measured at 144dpi). The description takes 4 lines.
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
 const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 108, 200, 20);
-const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 132, 356, 24);
-// Right next to the input field. 16 + 356 + 8 = 380 (the right edge is 476, aligned with the
+const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 132, BROWSE_FIELD_W, 24);
+// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is CONTENT_RIGHT, aligned with the
 // input field).
-const BROWSE: (i32, i32, i32, i32) = (380, 132, 96, 24);
-const MULTIPLE_LABEL: (i32, i32, i32, i32) = (16, 168, 460, 40);
+const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 132, BROWSE_W, 24);
+const MULTIPLE_LABEL: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 40);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
 const MULTIPLE_COMBO: (i32, i32, i32, i32) = (16, 212, 300, 200);
-const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, 244, 460, 40);
+const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, 244, CONTENT_W, 40);
 const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, 288, 120, 24);
 
 const ALL_IDS: [i32; 8] = [

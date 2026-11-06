@@ -14,7 +14,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The id values were carried over from the "View" panel (the vacant numbers are not renumbered).
@@ -27,13 +27,13 @@ pub const ID_CHECK_AUTO_HIDE_COLUMNS: i32 = 414;
 // The rectangles of the rows (at 96 dpi, `(x, y, width, height)`). **`create` and `reposition`
 // look only at this table** (if the coordinates were written in both, whoever added a row would
 // fix only one of them and the panel would break on a DPI change; #1505).
-const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 16, 460, 24);
-const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 48, 460, 24);
-const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 80, 460, 24);
-const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 112, 460, 24);
+const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
+const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 48, CONTENT_W, 24);
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 80, CONTENT_W, 24);
+const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 112, CONTENT_W, 24);
 // Whether to automatically hide columns, starting from those of low priority, when the width is not
 // enough (#1422). Right after auto-fit.
-const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 144, 460, 24);
+const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 144, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`ListPanel::controls_in_row_order`] as an **array of the same length**, so adding to only one

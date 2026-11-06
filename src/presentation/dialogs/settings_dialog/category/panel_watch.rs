@@ -30,7 +30,7 @@ use crate::domain::config::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1300s are settings export/import).
@@ -51,20 +51,20 @@ pub const ID_WATCH_CLOSE_TAB_CHECK: i32 = 1407;
 // error as the migemo panel stepped on in #867). The wording has been shortened too, but the
 // height is decided by the **bulkiest language** — English has more characters per line, so its
 // line count tends to grow.
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
+const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, CONTENT_W, 20);
 const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 130, 120, 24);
-const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 20);
+const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, CONTENT_W, 20);
 const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 184, 120, 24);
 // **Takes 2 lines** (with `BS_MULTILINE`). The text is flowed into a width narrower by the check
 // box's box (about 20px), so it fits in a single line of 460 in neither Japanese nor English. If
 // it were cut at one line, the 2nd line would silently vanish (the same estimate error as stepped
 // on in #1384). The height is decided by the **bulkiest language**.
-const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 216, 460, 40);
-const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 264, 460, 40);
+const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 216, CONTENT_W, 40);
+const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 264, CONTENT_W, 40);
 // A multi-line input, one pattern per line. It stops short of the OK/Cancel area (446). To make
 // room for the one line added by #1991, the height here was cut from 180 to 132.
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 308, 460, 132);
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 308, CONTENT_W, 132);
 
 const ALL_IDS: [i32; 8] = [
     ID_WATCH_DESC_LABEL,

@@ -32,7 +32,7 @@ use crate::presentation::dialogs::control_builder::{
 };
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_SF_LISTBOX: i32 = 2800;
@@ -51,9 +51,8 @@ pub const ID_SF_SYNTAX: i32 = 2810;
 const SS_LEFT: u32 = 0x0000;
 
 // Layout (based on 96 DPI). The usable width of the panel is
-// DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488.
+// `layout::CONTENT_W` (568).
 const MARGIN: i32 = 16;
-const CONTENT_W: i32 = 488;
 const LIST_Y: i32 = 16;
 /// The height of the list. **Reserve the height the two descriptions need first, and give the
 /// remainder to this** (#1384). The descriptions wrap, so if it falls short, **the overflowing

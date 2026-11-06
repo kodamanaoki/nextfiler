@@ -7,7 +7,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_RADIO_THEME_SYSTEM: i32 = 500;
@@ -36,13 +36,13 @@ const MODE_LABEL: (i32, i32, i32, i32) = (16, 16, 120, 20);
 const MODE_SYSTEM: (i32, i32, i32, i32) = (16, 44, 160, 24);
 const MODE_LIGHT: (i32, i32, i32, i32) = (16, 72, 160, 24);
 const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
-const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, 460, 20);
-const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, 460, 24);
-const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, 460, 24);
+const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
+const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
+const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 24);
 // The description gets room for **4 lines**. The height is decided by the language that takes the
 // most space (the same estimate as the watch panel of #1375) — Japanese fits in 2 lines, but
 // English has more characters per line and so more lines.
-const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 88);
+const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 88);
 
 const THEME_IDS: [i32; 7] = [
     ID_RADIO_THEME_SYSTEM,

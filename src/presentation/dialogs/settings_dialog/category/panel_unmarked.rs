@@ -26,7 +26,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 3600s are Layout).
@@ -66,13 +66,13 @@ fn unmarked_label(action: UnmarkedAction) -> String {
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
 /// The heading takes 2 lines (1 line in both ja and en, but **with 0 lines of slack it is cut by a
 /// single word of wording**).
-const LABEL: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
+const LABEL: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 /// height is automatic).
-const COMBO: (i32, i32, i32, i32) = (16, 56, 460, 200);
+const COMBO: (i32, i32, i32, i32) = (16, 56, CONTENT_W, 200);
 /// The description goes below, leaving the **closed** height of the combo. It takes 5 lines (4 in
 /// ja, 5 in en).
-const DESC: (i32, i32, i32, i32) = (16, 84, 460, LABEL_LINE_H * 5);
+const DESC: (i32, i32, i32, i32) = (16, 84, CONTENT_W, LABEL_LINE_H * 5);
 
 /// All the ids that font application and re-layout touch.
 const UNMARKED_IDS: [i32; 3] = [ID_UNMARKED_LABEL, ID_UNMARKED_COMBO, ID_UNMARKED_DESC];

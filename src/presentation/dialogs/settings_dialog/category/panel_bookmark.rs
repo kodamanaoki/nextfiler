@@ -21,7 +21,7 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_BM_LISTBOX: i32 = 700;
@@ -52,8 +52,8 @@ const CASCADE_MARK: &str = " ▸";
 
 const BM_LISTBOX_X: i32 = 16;
 const BM_LISTBOX_Y: i32 = 16;
-// DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488
-const BM_LISTBOX_W: i32 = 488;
+// `layout::CONTENT_W` (568)
+const BM_LISTBOX_W: i32 = CONTENT_W;
 const BM_LISTBOX_H: i32 = 250;
 const BM_BTN_Y: i32 = BM_LISTBOX_Y + BM_LISTBOX_H + 12; // 278
 const BM_BTN_H: i32 = 30;

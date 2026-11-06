@@ -33,7 +33,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into bands per panel (the 1900s are Unattended).
@@ -75,14 +75,14 @@ fn op_label(op: ConfirmableOp) -> String {
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
 /// The description is two rows' worth (one row in both ja and en, but **with zero rows of slack it
 /// is cut off by one word of the text**).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The height and the line pitch of one check box (at 96 dpi). The label is kept to a length that
 /// fits on one row (if it wrapped, the point of lining up four would be lost).
 const CHECK_HEIGHT: i32 = LABEL_LINE_H;
 const CHECK_PITCH: i32 = 22;
 const CHECK_FIRST_Y: i32 = 60;
 const CHECK_X: i32 = 16;
-const CHECK_WIDTH: i32 = 460;
+const CHECK_WIDTH: i32 = CONTENT_W;
 /// The note for the check group is four rows' worth (three rows in ja and four in en). It is
 /// narrower because the left edge is shifted to the text position of the check boxes. Below the
 /// fifth (the pre-confirmation of the destination).

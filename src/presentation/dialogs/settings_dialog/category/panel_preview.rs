@@ -23,7 +23,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 3200s are the preview).
@@ -36,14 +36,14 @@ pub const ID_EDIT_PREVIEW_EXCLUDES: i32 = 3204;
 // The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
 // `reposition` look only at this table** (this avoids the breakage on a DPI change that coordinates
 // written twice caused in the old "View" panel, #1505).
-const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, 460, 24);
-const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, 460, 24);
+const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
+const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, CONTENT_W, 24);
 const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 78, 120, 24);
 // A description that wraps. Its height is an integer multiple of `LABEL_LINE_H`, decided by the
 // **bulkiest language** (`label_heights_fit_both_languages` measures both ja and en).
-const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 118, 460, LABEL_LINE_H * 5);
+const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 118, CONTENT_W, LABEL_LINE_H * 5);
 // A multi-line input, one pattern per line. It stops short of the OK/Cancel area (446).
-const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 222, 460, 216);
+const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 222, CONTENT_W, 216);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`PreviewPanel::controls_in_row_order`] as an **array of the same length**, so growing only

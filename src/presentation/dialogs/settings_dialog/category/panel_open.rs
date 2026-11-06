@@ -38,7 +38,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::launch_rule_edit_dialog::LaunchRuleEditDialog;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (in a panel that forwards `WM_COMMAND` to
@@ -58,15 +58,15 @@ pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2207;
 // 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
 // the number of lines is pinned by `label_heights_fit_both_languages`.
 /// The description takes 5 lines (**ja needs 5 lines**; en fits in 4).
-const DESC: (i32, i32, i32, i32) = (16, 12, 488, LABEL_LINE_H * 5);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 5);
 /// The dispatch heading takes 3 lines (**ja needs 3 lines**; en fits in 2).
 ///
 /// It grew by the amount that #1919 added: "writing two or more on one line shows a selection
 /// menu". **The added height is borrowed from the height of the list**, so the positions from the
 /// button band downward do not change (`buttons_stay_inside_the_panel` /
 /// `label_heights_fit_both_languages` watch both ends).
-const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, 488, LABEL_LINE_H * 3);
-const LISTBOX: (i32, i32, i32, i32) = (16, 188, 488, 160);
+const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, LABEL_LINE_H * 3);
+const LISTBOX: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 160);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 356
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 96;

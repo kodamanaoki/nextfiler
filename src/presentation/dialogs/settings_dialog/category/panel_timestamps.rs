@@ -34,7 +34,7 @@ use crate::domain::timestamp_tolerance::MAX_TOLERANCE_SECS;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (the 2000s are the confirmations
@@ -60,7 +60,7 @@ const BST_UNCHECKED: usize = 0;
 // The description of the folder modification time (#1486) gets room for **7 lines**. A width of
 // 442 is about 27 full-width characters, and the ja text measured 5 lines while en is longer than
 // that (the same estimate as when it sat in the Permissions panel).
-const DIR_TIMES: (i32, i32, i32, i32) = (16, 12, 460, 20);
+const DIR_TIMES: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
 const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, 442, 140);
 // The tolerance (#1485). The description gets room for **10 lines**. The calibration is the
 // measurement in `panel_unattended.rs` (width 460, 507 en characters in 8 lines), which gives
@@ -71,9 +71,9 @@ const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, 442, 140);
 // Details such as "0 means exact" and "3600 means daylight saving time" are left to the docs, and
 // this text is not made longer.
 // It stops short of the OK/Cancel area (446).
-const TOLERANCE_LABEL: (i32, i32, i32, i32) = (16, 186, 460, 20);
+const TOLERANCE_LABEL: (i32, i32, i32, i32) = (16, 186, CONTENT_W, 20);
 const TOLERANCE_EDIT: (i32, i32, i32, i32) = (16, 208, 120, 24);
-const TOLERANCE_DESC: (i32, i32, i32, i32) = (16, 238, 460, 200);
+const TOLERANCE_DESC: (i32, i32, i32, i32) = (16, 238, CONTENT_W, 200);
 
 const ALL_IDS: [i32; 5] = [
     ID_TIMESTAMPS_DIR_TIMES_CHECK,

@@ -26,7 +26,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (up to the 3300s is used).
@@ -43,8 +43,8 @@ const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
 // 96dpi-based (the panel area is 446px).
-const FLASH_CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
-const RESTORE_CHECK: (i32, i32, i32, i32) = (16, 38, 460, 20);
+const FLASH_CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const RESTORE_CHECK: (i32, i32, i32, i32) = (16, 38, CONTENT_W, 20);
 const DESC: (i32, i32, i32, i32) = (34, 70, 442, 200);
 
 const ALL_IDS: [i32; 3] = [

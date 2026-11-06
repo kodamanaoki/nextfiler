@@ -37,7 +37,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::{
     SettingsPanel, WM_SETTINGS_OPEN_CATEGORY,
 };
@@ -68,7 +68,7 @@ const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u32 = 1;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 600×506
 /// (`settings_dialog/layout.rs`).
 ///
 /// For editing the value, an EDIT and a COMBOBOX are overlaid at the same position, and only one
@@ -77,15 +77,15 @@ const CBN_SELCHANGE: u32 = 1;
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CL_FILTER_LABEL, 16, 13, 90, 18),
     (ID_CL_FILTER, 110, 10, 240, 24),
-    (ID_CL_LIST, 16, 42, 488, 200),
-    (ID_CL_KEY, 16, 248, 488, 18),
+    (ID_CL_LIST, 16, 42, CONTENT_W, 200),
+    (ID_CL_KEY, 16, 248, CONTENT_W, 18),
     (ID_CL_EDIT, 16, 272, 360, 24),
     (ID_CL_COMBO, 16, 272, 360, 170),
     (ID_CL_BTN_APPLY, 384, 272, 120, 28),
     (ID_CL_BTN_RESET, 384, 306, 120, 28),
     (ID_CL_BTN_OPEN, 384, 340, 120, 28),
     (ID_CL_HINT, 16, 304, 360, 72),
-    (ID_CL_MESSAGE, 16, 384, 488, 40),
+    (ID_CL_MESSAGE, 16, 384, CONTENT_W, 40),
 ];
 
 /// The column widths of the list (96 DPI-based). The total is about the list's width minus the
@@ -649,16 +649,17 @@ impl SettingsPanel for ConfigListPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::layout::PANEL_W;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// The placement does not stick out of the panel's frame (520×446).
+    /// The placement does not stick out of the panel's frame (600×506).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
             assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
-        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
+        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= CONTENT_W - 20);
     }
 
     const TIMEOUT: &str = "network.reachability_timeout_ms";

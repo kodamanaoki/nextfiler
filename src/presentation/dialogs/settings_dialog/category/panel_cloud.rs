@@ -7,7 +7,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_CLOUD_DESC_LABEL: i32 = 900;
@@ -42,7 +42,7 @@ pub struct CloudPanel {
 
 /// The rectangle of the description label (96 DPI-based). The height is reserved so that the
 /// 2-line description is not cut off.
-const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
+const DESC_RECT: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 56);
 
 /// The y coordinate of each check box (96 DPI-based). It corresponds to the display order and
 /// starts below the description label.

@@ -18,7 +18,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel. Up to the 2600s is used, so this is
@@ -29,11 +29,11 @@ pub const ID_GLOBAL_HIDE_PATTERNS_EDIT: i32 = 2702;
 
 // The description gets room for **4 lines** (the same judgment as `panel_watch`: decided by the
 // language that takes the most space).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 40);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
+const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 108, CONTENT_W, 40);
 // Multi-line input with one pattern per line. The bottom edge 436 stops short of the OK/Cancel
 // area (446).
-const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 156, 460, 280);
+const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 156, CONTENT_W, 280);
 
 const ALL_IDS: [i32; 3] = [
     ID_GLOBAL_HIDE_DESC_LABEL,

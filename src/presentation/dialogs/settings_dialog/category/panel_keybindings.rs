@@ -52,7 +52,7 @@ use crate::presentation::dialogs::keybinding_edit_dialog::{KeybindingEditDialog,
 use crate::presentation::keyboard::binding::Scope;
 use crate::presentation::keyboard::binding::keymap_draft::{DraftBinding, KeymapDraft, Target};
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are unique across the whole dialog (#855). Up to the 2900s is in use.
@@ -71,13 +71,13 @@ const EN_CHANGE: u32 = 0x0300;
 const LBN_SELCHANGE: u32 = 1;
 const BN_CLICKED: u32 = 0;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 600×506
 /// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_KB_FILTER_LABEL, 16, 13, 90, 18),
     (ID_KB_FILTER, 110, 10, 240, 24),
-    (ID_KB_LIST, 16, 42, 488, 208),
-    (ID_KB_KEYS_LABEL, 16, 258, 488, 18),
+    (ID_KB_LIST, 16, 42, CONTENT_W, 208),
+    (ID_KB_KEYS_LABEL, 16, 258, CONTENT_W, 18),
     (ID_KB_KEYS, 16, 278, 360, 96),
     (ID_KB_BTN_ADD, 384, 278, 120, 28),
     (ID_KB_BTN_REMOVE, 384, 312, 120, 28),
@@ -596,6 +596,7 @@ mod tests {
     use super::*;
     use crate::domain::config::{KeybindingEntry, UserCommandConfig};
     use crate::presentation::components::menu;
+    use crate::presentation::dialogs::settings_dialog::layout::PANEL_W;
     use std::collections::BTreeMap;
 
     /// All built-in commands are listed, and the user-defined commands that have an alias are
@@ -683,13 +684,13 @@ mod tests {
         assert_ne!(binding_label(&scoped), plain.seq.display());
     }
 
-    /// The placement does not stick out of the panel's frame (520×446).
+    /// The placement does not stick out of the panel's frame (600×506).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
             assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
-        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
+        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= CONTENT_W - 20);
     }
 }

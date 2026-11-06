@@ -29,7 +29,7 @@ use crate::domain::config::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (the 3400s are Attention).
@@ -47,16 +47,16 @@ pub const ID_VTRASH_MAX_DESC: i32 = 3506;
 // stepped on twice in #1448). It stops short of the OK/Cancel area (446).
 //
 // Page description: about 270 en characters = about 5 lines. The frame is 100px (5 lines).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
-const DAYS_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
+const DAYS_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
 const DAYS_EDIT: (i32, i32, i32, i32) = (16, 142, 120, 24);
 // Days description: about 290 en characters = about 5 lines. The frame is 100px (5 lines).
-const DAYS_DESC: (i32, i32, i32, i32) = (16, 172, 460, 100);
-const MAX_LABEL: (i32, i32, i32, i32) = (16, 280, 460, 20);
+const DAYS_DESC: (i32, i32, i32, i32) = (16, 172, CONTENT_W, 100);
+const MAX_LABEL: (i32, i32, i32, i32) = (16, 280, CONTENT_W, 20);
 const MAX_EDIT: (i32, i32, i32, i32) = (16, 302, 120, 24);
 // Limit description: about 200 en characters = about 4 lines. The frame is 100px (5 lines) and the
 // bottom edge is 432. **Do not lengthen the text of any description** — only 14px is left below.
-const MAX_DESC: (i32, i32, i32, i32) = (16, 332, 460, 100);
+const MAX_DESC: (i32, i32, i32, i32) = (16, 332, CONTENT_W, 100);
 
 const ALL_IDS: [i32; 7] = [
     ID_VTRASH_DESC,
