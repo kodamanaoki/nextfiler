@@ -19,6 +19,10 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("zh-Hans-CN", "zh-CN"),
         ("zh-Hans", "zh-CN"),
         ("zh-SG", "zh-CN"),
+        // The forms Windows reports for Korean all reach the real catalog (#2959).
+        ("ko", "ko"),
+        ("ko-KR", "ko"),
+        ("ko-Kore-KR", "ko"),
         // Traditional Chinese has no catalog yet and must not read the Simplified one.
         ("zh-TW", "en"),
         // No catalog: the application shows English, and the setting is left to the caller.

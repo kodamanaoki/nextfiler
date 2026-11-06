@@ -1115,18 +1115,66 @@ selected = { $n ->
         "zone-internet",
     ];
 
-    /// No value of the `zh-CN` catalog is a whole copy of the English one, and none picked up
-    /// Japanese (#2958). A value translated only in part is not detected.
+    /// The messages of the `ko` catalog that read the same as English on purpose: service,
+    /// protocol and product names, configuration keys, and the `URL:` label (policy §4.1).
+    const KO_SAME_AS_ENGLISH: &[&str] = &[
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "cloud-connection-edit-label-url",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-settings-category-box",
+        "dialog-settings-category-google-drive",
+        "file-size-dir",
+        "ipc-forward-failed-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "split-size-note-cd",
+        "status-box-connected",
+        "status-dropbox-connected",
+        "status-gd-connected",
+        "status-m365-connected",
+        "status-odp-connected",
+        "status-pcloud-connected",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-onedrive-business",
+        "tree-onedrive-personal",
+        "tree-pcloud",
+        "tree-section-wsl",
+        "tree-sharepoint",
+    ];
+
+    /// The messages of the `ko` catalog that show a Japanese sample on purpose.
+    const KO_JAPANESE_SAMPLE: &[&str] = &["settings-migemo-description"];
+
+    /// Asserts that no value of the `locale` catalog is a whole copy of the English one, apart
+    /// from `same_as_english`. A value translated only in part is not detected.
     ///
     /// The key-parity tests are satisfied by a copy of the English value, and a new message added
-    /// that way (policy §3.4) would reach the screen in English with every test green. Kana is
-    /// the mark of a value taken from the `ja` catalog, which policy §3.1 forbids.
-    #[test]
-    fn zh_cn_catalog_copies_no_english_value_and_has_no_kana() {
+    /// that way (policy §3.4) would reach the screen in English with every test green.
+    fn assert_translated(locale: &str, same_as_english: &[&str]) {
         let reference = message_texts(REFERENCE_LOCALE);
-        let texts = message_texts("zh-CN");
+        let texts = message_texts(locale);
         // Guard against vacuity: a catalog that could not be read has nothing to compare.
-        assert!(texts.len() >= 2000, "only {} messages", texts.len());
+        assert!(
+            texts.len() >= 2000,
+            "only {} messages in {locale}",
+            texts.len()
+        );
         let has_a_word = |text: &str| {
             let mut letters = 0;
             text.chars().any(|c| {
@@ -1138,31 +1186,70 @@ selected = { $n ->
                 letters >= 2
             })
         };
-        let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0xFF66..=0xFF9F);
 
-        let same_as_english: BTreeSet<&str> = texts
+        let copied: BTreeSet<&str> = texts
             .iter()
             .filter(|(key, text)| reference.get(*key) == Some(*text) && has_a_word(text))
             .map(|(key, _)| key.as_str())
             .collect();
-        let allowed: BTreeSet<&str> = ZH_CN_SAME_AS_ENGLISH.iter().copied().collect();
+        let allowed: BTreeSet<&str> = same_as_english.iter().copied().collect();
         assert_eq!(
-            same_as_english.difference(&allowed).collect::<Vec<_>>(),
+            copied.difference(&allowed).collect::<Vec<_>>(),
             Vec::<&&str>::new(),
-            "these zh-CN messages are still English"
+            "these {locale} messages are still English"
         );
         assert_eq!(
-            allowed.difference(&same_as_english).collect::<Vec<_>>(),
+            allowed.difference(&copied).collect::<Vec<_>>(),
             Vec::<&&str>::new(),
-            "these entries of ZH_CN_SAME_AS_ENGLISH have been translated: remove them"
+            "these entries of the {locale} same-as-English list have been translated: remove them"
         );
+    }
 
-        let with_kana: Vec<&String> = texts
-            .iter()
+    /// No value of the `zh-CN` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#2958). Kana is the mark of a value taken from the `ja` catalog, which policy
+    /// §3.1 forbids.
+    #[test]
+    fn zh_cn_catalog_copies_no_english_value_and_has_no_kana() {
+        assert_translated("zh-CN", ZH_CN_SAME_AS_ENGLISH);
+        let is_kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0xFF66..=0xFF9F);
+        let with_kana: Vec<String> = message_texts("zh-CN")
+            .into_iter()
             .filter(|(_, text)| text.chars().any(is_kana))
             .map(|(key, _)| key)
             .collect();
         assert!(with_kana.is_empty(), "kana in zh-CN: {with_kana:?}");
+    }
+
+    /// No value of the `ko` catalog is a whole copy of the English one, and none holds Han or
+    /// kana (#2959). Han or kana in this catalog is the mark of a value taken from the `ja` or
+    /// `zh-CN` catalog, which policy §3.1 forbids. The messages in `KO_JAPANESE_SAMPLE` are the
+    /// exception, and each of them must still hold Han so that the exception cannot outlive the
+    /// need.
+    #[test]
+    fn ko_catalog_copies_no_english_value_and_has_no_han_or_kana() {
+        assert_translated("ko", KO_SAME_AS_ENGLISH);
+        let is_han_or_kana = |c: char| {
+            matches!(
+                c as u32,
+                0x3040..=0x30FF | 0xFF66..=0xFF9F | 0x3400..=0x9FFF | 0xF900..=0xFAFF
+            )
+        };
+        let is_han = |c: char| matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF);
+        let texts = message_texts("ko");
+        let found: Vec<&String> = texts
+            .iter()
+            .filter(|(key, text)| {
+                !KO_JAPANESE_SAMPLE.contains(&key.as_str()) && text.chars().any(is_han_or_kana)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        assert!(found.is_empty(), "Han or kana in ko: {found:?}");
+        for key in KO_JAPANESE_SAMPLE {
+            assert!(
+                texts.get(*key).is_some_and(|t| t.chars().any(is_han)),
+                "{key} no longer holds Han: remove it from KO_JAPANESE_SAMPLE"
+            );
+        }
     }
 
     /// The `menu-*` entries for which having no access key is correct.
@@ -1681,6 +1768,7 @@ selected = { $n ->
         assert_eq!(name_of("en"), Some("English"));
         assert_eq!(name_of("ja"), Some("日本語"));
         assert_eq!(name_of("zh-CN"), Some("简体中文"));
+        assert_eq!(name_of("ko"), Some("한국어"));
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A
