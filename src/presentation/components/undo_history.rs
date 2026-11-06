@@ -304,6 +304,21 @@ mod tests {
         }
     }
 
+    /// `names_text` passes the total, so a catalog that words the number as "N others" reads one
+    /// item too many (#2980): Japanese once wrote `ほか 3 件`, and English `(+3 total)`.
+    ///
+    /// The word that says "total" differs per language, so a new catalog is not checked until it
+    /// adds its row here.
+    #[test]
+    fn undo_history_more_states_the_total_in_the_listed_catalogs() {
+        use crate::presentation::dialogs::layout_constants::ftl_message;
+        for (locale, total) in [("en", "total"), ("ja", "計"), ("zh-CN", "共")] {
+            let text = ftl_message(locale, "undo-history-more");
+            assert!(text.contains(total), "{locale}: {text}");
+            assert!(!text.contains('+'), "{locale} reads as added items: {text}");
+        }
+    }
+
     #[test]
     fn history_rows_newest_first_with_time_and_status() {
         // Oldest first: 0 = rename a→b, 1 = Opaque, 2 = an unrelated rename.
