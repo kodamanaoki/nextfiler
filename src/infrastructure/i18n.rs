@@ -1214,6 +1214,58 @@ selected = { $n ->
         assert_no_kana("zh-CN");
     }
 
+    /// No two commands of a catalog read the same (#2985).
+    ///
+    /// The key bindings panel lists every command by this name, so two commands with one name are
+    /// two rows that nobody can tell apart. Key parity cannot see it: both keys exist. A language
+    /// can merge two English words into one (`place` and `location`), so every catalog is checked.
+    #[test]
+    fn no_two_commands_of_a_catalog_share_a_name() {
+        for locale in locales() {
+            let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (key, text) in message_texts(&locale) {
+                if key.starts_with("cmd-") {
+                    owners.entry(text).or_default().push(key);
+                }
+            }
+            // Guard against vacuity: a renamed prefix would leave nothing to compare.
+            let count: usize = owners.values().map(Vec::len).sum();
+            assert!(count >= 200, "only {count} commands in {locale}");
+
+            owners.retain(|_, keys| keys.len() > 1);
+            assert!(owners.is_empty(), "shared names in {locale}: {owners:?}");
+        }
+    }
+
+    /// The samples of a date format are translated outside English (#2985).
+    ///
+    /// In the English letters `M` is both the month and the minute, and the message about an
+    /// unreadable shift sends the reader to this very sample. A catalog with the sample left in
+    /// English passes every parity check. `H:M:S` is not listed: German spells it the same
+    /// (`Stunde`, `Minute`, `Sekunde`), so it does not mark an untranslated sample.
+    #[test]
+    fn date_samples_are_translated_outside_english() {
+        const SAMPLES: [&str; 2] = ["Y:M:D", "Y-M-D"];
+
+        // Guard against vacuity: if English rewords the samples, this list has to follow.
+        let english = message_texts(REFERENCE_LOCALE);
+        for sample in SAMPLES {
+            assert!(
+                english.values().any(|text| text.contains(sample)),
+                "{sample} is no longer an English sample"
+            );
+        }
+
+        for locale in comparison_locales() {
+            let left: Vec<String> = message_texts(&locale)
+                .into_iter()
+                .filter(|(_, text)| SAMPLES.iter().any(|sample| text.contains(sample)))
+                .map(|(key, _)| key)
+                .collect();
+            assert!(left.is_empty(), "English date samples in {locale}: {left:?}");
+        }
+    }
+
     /// Asserts that no value of the `locale` catalog holds kana, the mark of a value taken from the
     /// `ja` catalog.
     fn assert_no_kana(locale: &str) {
