@@ -235,8 +235,9 @@ const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
 const ROW_H: i32 = 22;
 const EDIT_H: i32 = 24;
 const ROW_STEP: i32 = 32;
-/// The width of the labels. The left column (type, prefix, start value, extension).
-const LABEL_W: i32 = 80;
+/// The width of the labels. The left column (type, prefix, extension). Wide enough for the longest
+/// of every catalog (#2988); pinned by `bulk_create_labels_fit_every_catalog`.
+const LABEL_W: i32 = 96;
 /// The width of the labels of the right column (suffix, digits).
 const LABEL2_W: i32 = 64;
 /// The width of one column of a row laid out in 2 columns (including the label).
@@ -827,6 +828,28 @@ impl BulkCreateDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+
+    /// Every caption fits the label it is drawn in, in every catalog (#2988). The extension caption
+    /// of de ran a pixel past the old width.
+    #[test]
+    fn bulk_create_labels_fit_every_catalog() {
+        for key in [
+            "bulk-create-kind-label",
+            "bulk-create-prefix-label",
+            "bulk-create-ext-label",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL_W, ROW_H);
+        }
+        for key in [
+            "bulk-create-suffix-label",
+            "bulk-create-start-label",
+            "bulk-create-width-label",
+            "bulk-create-count-label",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL2_W, ROW_H);
+        }
+    }
 
     fn inputs(start: &str, width: &str, count: &str) -> BulkCreateInputs {
         BulkCreateInputs {
