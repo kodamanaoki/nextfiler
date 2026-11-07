@@ -21,7 +21,7 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_BM_LISTBOX: i32 = 700;
@@ -52,8 +52,8 @@ const CASCADE_MARK: &str = " ▸";
 
 const BM_LISTBOX_X: i32 = 16;
 const BM_LISTBOX_Y: i32 = 16;
-// DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488
-const BM_LISTBOX_W: i32 = 488;
+// `layout::CONTENT_W` (568)
+const BM_LISTBOX_W: i32 = CONTENT_W;
 const BM_LISTBOX_H: i32 = 250;
 const BM_BTN_Y: i32 = BM_LISTBOX_Y + BM_LISTBOX_H + 12; // 278
 const BM_BTN_H: i32 = 30;
@@ -579,6 +579,42 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_button_fits_in_every_catalog("settings-bookmarks-btn-add", BM_BTN_ADD_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-delete",
+            BM_BTN_DELETE_W,
+        );
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BM_BTN_UP_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-down",
+            BM_BTN_DOWN_W,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-bookmarks-cascade", BM_CASCADE_W);
+        lc::assert_line_fits_in_every_catalog("settings-bookmarks-alias", BM_ALIAS_LABEL_W, 0);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            (BM_LISTBOX_X, BM_LISTBOX_Y, BM_LISTBOX_W, BM_LISTBOX_H),
+            (BM_BTN_ADD_X, BM_BTN_Y, BM_BTN_ADD_W, BM_BTN_H),
+            (BM_BTN_DELETE_X, BM_BTN_Y, BM_BTN_DELETE_W, BM_BTN_H),
+            (BM_BTN_UP_X, BM_BTN_Y, BM_BTN_UP_W, BM_BTN_H),
+            (BM_BTN_DOWN_X, BM_BTN_Y, BM_BTN_DOWN_W, BM_BTN_H),
+            (BM_BTN_ADD_X, BM_CASCADE_Y, BM_CASCADE_W, BM_CASCADE_H),
+            (BM_BTN_ADD_X, BM_ALIAS_Y + 4, BM_ALIAS_LABEL_W, BM_ALIAS_H),
+            (BM_ALIAS_EDIT_X, BM_ALIAS_Y, BM_ALIAS_EDIT_W, BM_ALIAS_H),
+        ]);
+    }
 
     #[test]
     fn list_label_shows_alias_before_the_cascade_mark() {

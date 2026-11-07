@@ -24,7 +24,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1400s are Auto Update).
@@ -60,19 +60,20 @@ fn mode_label(mode: IconMode) -> String {
     }
 }
 
-// The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867). The description takes 4
-// lines (this avoids the same estimate error as the Auto Update panel, which took 3 lines and cut
-// the 4th line of the Japanese).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const MODE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
+// The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867). The heights are the
+// smallest multiples of it that hold every catalog (`the_labels_fit_in_every_catalog` measures
+// them), so a longer text is caught by the test instead of being cut off on a real machine.
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 120);
+const MODE_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const MODE_COMBO: (i32, i32, i32, i32) = (16, 130, 300, 200);
-const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 40);
-const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 206, 120, 24);
-const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 238, 460, 20);
-// A multi-line input, one extension per line. It stops short of the OK/Cancel area (446).
-const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 260, 460, 180);
+const MODE_COMBO: (i32, i32, i32, i32) = (16, 162, 300, 200);
+const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 194, CONTENT_W, 60);
+const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 258, 120, 24);
+const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 290, CONTENT_W, 40);
+// A multi-line input, one extension per line. It stops 8px short of the OK/Cancel area
+// (`BUTTON_AREA_TOP`).
+const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 332, CONTENT_W, 146);
 
 const ALL_IDS: [i32; 7] = [
     ID_ICONS_DESC_LABEL,
@@ -368,10 +369,51 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::icon_tuning::{IconTuning, NeverNetwork};
     use crate::domain::config::IconConfig;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-icons-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog("settings-icons-mode-label", MODE_LABEL.2, 0);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-icons-timeout-label",
+            TIMEOUT_LABEL.2,
+            TIMEOUT_LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-icons-extensions-label",
+            EXTENSIONS_LABEL.2,
+            EXTENSIONS_LABEL.3,
+        );
+        lc::assert_combo_item_fits_in_every_catalog("settings-icons-mode-normal", MODE_COMBO.2);
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-icons-mode-network-simple",
+            MODE_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog("settings-icons-mode-simple", MODE_COMBO.2);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            MODE_LABEL,
+            (MODE_COMBO.0, MODE_COMBO.1, MODE_COMBO.2, 24),
+            TIMEOUT_LABEL,
+            TIMEOUT_EDIT,
+            EXTENSIONS_LABEL,
+            EXTENSIONS_EDIT,
+        ]);
+    }
+    use crate::application::icon_tuning::{IconTuning, NeverNetwork};
 
     fn tuning_of(icons: IconConfig) -> IconTuning {
         IconTuning::from_config(

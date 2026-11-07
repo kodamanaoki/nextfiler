@@ -18,7 +18,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel. Up to the 2600s is used, so this is
@@ -27,13 +27,13 @@ pub const ID_GLOBAL_HIDE_DESC_LABEL: i32 = 2700;
 pub const ID_GLOBAL_HIDE_PATTERNS_LABEL: i32 = 2701;
 pub const ID_GLOBAL_HIDE_PATTERNS_EDIT: i32 = 2702;
 
-// The description gets room for **4 lines** (the same judgment as `panel_watch`: decided by the
-// language that takes the most space).
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
-const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 40);
-// Multi-line input with one pattern per line. The bottom edge 436 stops short of the OK/Cancel
-// area (446).
-const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 156, 460, 280);
+// The description gets room for **6 lines** (decided by the language that takes the most space,
+// as `the_labels_fit_in_every_catalog` measures).
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 120);
+const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 40);
+// Multi-line input with one pattern per line. The bottom edge stops 8px short of the
+// OK/Cancel area (`BUTTON_AREA_TOP`).
+const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 290);
 
 const ALL_IDS: [i32; 3] = [
     ID_GLOBAL_HIDE_DESC_LABEL,
@@ -171,6 +171,31 @@ impl SettingsPanel for GlobalHidePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-global-hide-description", DESC.2, DESC.3);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-global-hide-patterns-label",
+            PATTERNS_LABEL.2,
+            PATTERNS_LABEL.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            PATTERNS_LABEL,
+            PATTERNS_EDIT,
+        ]);
+    }
 
     /// A blank means "no patterns".
     #[test]

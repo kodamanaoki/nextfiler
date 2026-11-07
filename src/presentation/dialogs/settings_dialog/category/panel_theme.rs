@@ -7,7 +7,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_RADIO_THEME_SYSTEM: i32 = 500;
@@ -36,13 +36,12 @@ const MODE_LABEL: (i32, i32, i32, i32) = (16, 16, 120, 20);
 const MODE_SYSTEM: (i32, i32, i32, i32) = (16, 44, 160, 24);
 const MODE_LIGHT: (i32, i32, i32, i32) = (16, 72, 160, 24);
 const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
-const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, 460, 20);
-const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, 460, 24);
-const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, 460, 24);
-// The description gets room for **4 lines**. The height is decided by the language that takes the
-// most space (the same estimate as the watch panel of #1375) — Japanese fits in 2 lines, but
-// English has more characters per line and so more lines.
-const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 88);
+const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
+const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
+const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 24);
+// The description gets room for **5 lines**. The height is decided by the language that takes the
+// most space, and `the_labels_fit_in_every_catalog` measures every catalog.
+const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 100);
 
 const THEME_IDS: [i32; 7] = [
     ID_RADIO_THEME_SYSTEM,
@@ -280,6 +279,48 @@ mod tests {
     use super::*;
     use crate::domain::config::ThemeConfig;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-theme-label", MODE_LABEL.2, 0);
+        lc::assert_check_fits_in_every_catalog("settings-theme-system", MODE_SYSTEM.2);
+        lc::assert_check_fits_in_every_catalog("settings-theme-light", MODE_LIGHT.2);
+        lc::assert_check_fits_in_every_catalog("settings-theme-dark", MODE_DARK.2);
+        lc::assert_line_fits_in_every_catalog("settings-theme-effects-label", EFFECTS_LABEL.2, 0);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-theme-effects-backdrop",
+            EFFECTS_BACKDROP.2,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-theme-effects-animations",
+            EFFECTS_ANIMATIONS.2,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-theme-effects-description",
+            EFFECTS_DESC.2,
+            EFFECTS_DESC.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            MODE_LABEL,
+            MODE_SYSTEM,
+            MODE_LIGHT,
+            MODE_DARK,
+            EFFECTS_LABEL,
+            EFFECTS_BACKDROP,
+            EFFECTS_ANIMATIONS,
+            EFFECTS_DESC,
+        ]);
+    }
 
     /// #1681: The controls in the panel take part in the Tab cycle, and the theme radios are
     /// closed within their group for the arrow keys (the same shape as `panel_tab`).

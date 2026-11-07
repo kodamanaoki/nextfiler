@@ -8,7 +8,8 @@
 //! **"Confirmations" is a group**, and under it the side that **adds** confirmations
 //! ([`panel_confirm_before`](super::panel_confirm_before), #1484) and the side that **removes**
 //! them (this one) sit next to each other. It was not fit into a single panel because the height
-//! was not enough (the panel area is 446px at 96dpi, and the unattended mode alone uses 378px);
+//! was not enough (the panel area is `BUTTON_AREA_TOP` high, and the unattended mode alone uses
+//! 378px);
 //! putting them **under the same branch** keeps #1448's point that "if the settings that add and
 //! the settings that remove confirmations are in different places, the user finds only one of
 //! them".
@@ -34,7 +35,7 @@ use crate::domain::job_ui::UnattendedPolicy;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band per panel (the 1600s are file operations, the 1800s the
@@ -67,24 +68,24 @@ fn choice_label(choice: Option<UnattendedPolicy>) -> String {
     }
 }
 
-// The line pitch is 20px at 96dpi (the same estimate as the other panels). The description gets
-// room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 3
-// lines while en is longer than that.
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
+// The line pitch is 20px at 96dpi. The heights below are the smallest multiples of it that hold
+// every catalog: `the_labels_fit_in_every_catalog` measures the text with the real fonts at every
+// common DPI, so a longer text fails there instead of being cut off on a real machine.
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
 // **Room for 2 lines.** The en text (`Unattended mode (what to do when an item has the same name)`)
 // is the longest in this panel, and in the measurement (144DPI / Yu Gothic UI) it fit in exactly 1
 // line in width but with **0px of slack**. If a few characters are added to the text, or on a
 // setup where the UI font is one size larger, it becomes 2 lines, and STATIC silently clips the
 // overflowing line.
-const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 40);
+const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 40);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, 460, 200);
+const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 200);
 // The description sits below the combo, leaving room for its **closed** height. It gets room for
 // **9 lines** — the en text measured 8 lines (144DPI / Yu Gothic UI), and with room for 7 lines
 // (=140) the last word was cut off. ja is 6 lines, so **you cannot notice it by looking only at
 // Japanese**. STATIC does not draw the leftover height, but it silently cuts lines that do not fit.
-const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, 460, 180);
+const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, CONTENT_W, 180);
 
 const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_DESC_LABEL,
@@ -268,6 +269,66 @@ mod tests {
     use super::*;
     use crate::domain::config::FileOperationsConfig;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-automation-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-label",
+            UNATTENDED_LABEL.2,
+            UNATTENDED_LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-description",
+            UNATTENDED_DESC.2,
+            UNATTENDED_DESC.3,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-off",
+            UNATTENDED_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-overwrite",
+            UNATTENDED_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-skip",
+            UNATTENDED_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-keep-both",
+            UNATTENDED_COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-automation-unattended-newer",
+            UNATTENDED_COMBO.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            UNATTENDED_LABEL,
+            (
+                UNATTENDED_COMBO.0,
+                UNATTENDED_COMBO.1,
+                UNATTENDED_COMBO.2,
+                24,
+            ),
+            UNATTENDED_DESC,
+        ]);
+    }
+
     /// The combo's order and the config string round-trip one to one. If the order and the saved
     /// value were written separately, the moment one choice is inserted a different policy would
     /// be saved.
@@ -320,55 +381,6 @@ mod tests {
             unattended_index(saved.unattended.as_deref()),
             UnattendedPolicy::CHOICES.len() - 1
         );
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en** (the
-    /// measuring instrument of #1384).
-    ///
-    /// The height of this panel is a value #1448 settled on **after being cut twice on a real
-    /// machine** (the label's 0px of slack, and the description that took only 7 lines although en
-    /// alone needed 8). Unless it is bound by a formula, the same shape comes back the next time a
-    /// sentence is added to the text — `ja fits in 6 lines, so you cannot notice it by looking
-    /// only at Japanese`.
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        let labels = [
-            (
-                "settings-confirm-automation-description",
-                DESC.2,
-                DESC.3,
-                "description",
-            ),
-            (
-                "settings-confirm-automation-unattended-label",
-                UNATTENDED_LABEL.2,
-                UNATTENDED_LABEL.3,
-                "unattended mode heading",
-            ),
-            (
-                "settings-confirm-automation-unattended-description",
-                UNATTENDED_DESC.2,
-                UNATTENDED_DESC.3,
-                "unattended mode description",
-            ),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, width, height, what) in labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, width);
-                let reserved = reserved_label_rows(height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} ({key}) in {locale} needs {needed} lines but only {reserved} \
-                     are reserved: {text}"
-                );
-            }
-        }
     }
 
     /// Each choice has its own display name. If the same text appears twice, the user saves the

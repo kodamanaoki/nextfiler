@@ -41,7 +41,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::windows::window_state::{MigemoState, MigemoStatus};
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1000s are in use by the viewer).
@@ -56,20 +58,20 @@ pub const ID_MIGEMO_MATCH_SUBSTRING_CHECK: i32 = 1206;
 // Heights are decided by the **language whose text is bulkiest**. The line pitch is 20px in 96dpi
 // units (30px measured at 144dpi, #867). The match-mode check box is placed at the top of the
 // panel, and everything after it, in the original migemo order, is shifted down by +32 together.
-const MATCH: (i32, i32, i32, i32) = (16, 12, 460, 20);
+const MATCH: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
 // The description takes 4 lines in English (3 in Japanese), so 4 lines + margin are reserved. When
 // it was cut at 56, in the English locale the 4th line went outside the frame and the 3rd line
 // overlapped the check box.
-const DESC: (i32, i32, i32, i32) = (16, 12 + 32, 460, 88);
-const ENABLED: (i32, i32, i32, i32) = (16, 106 + 32, 460, 20);
+const DESC: (i32, i32, i32, i32) = (16, 12 + 32, CONTENT_W, 88);
+const ENABLED: (i32, i32, i32, i32) = (16, 106 + 32, CONTENT_W, 20);
 const PATH_LABEL: (i32, i32, i32, i32) = (16, 134 + 32, 200, 20);
-const PATH_EDIT: (i32, i32, i32, i32) = (16, 158 + 32, 356, 24);
-// Right next to the input field. 16 + 356 + 8 = 380 (the right edge is 476, aligned with the
-// description).
-const BROWSE: (i32, i32, i32, i32) = (380, 158 + 32, 96, 24);
+const PATH_EDIT: (i32, i32, i32, i32) = (16, 158 + 32, BROWSE_FIELD_W, 24);
+// Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
+// CONTENT_RIGHT, aligned with the description.
+const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 158 + 32, BROWSE_W, 24);
 // The status can contain an error reason (the OS message + the specified path), so 3 lines are
 // reserved.
-const STATUS: (i32, i32, i32, i32) = (16, 190 + 32, 460, 60);
+const STATUS: (i32, i32, i32, i32) = (16, 190 + 32, CONTENT_W, 60);
 
 const ALL_IDS: [i32; 7] = [
     ID_MIGEMO_MATCH_SUBSTRING_CHECK,
@@ -374,6 +376,48 @@ fn apply_match_mode(config: &mut Config, substring: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog("settings-isearch-match-substring", MATCH.2);
+        lc::assert_label_fits_in_every_catalog("settings-migemo-description", DESC.2, DESC.3);
+        lc::assert_check_fits_in_every_catalog("settings-migemo-enabled", ENABLED.2);
+        lc::assert_line_fits_in_every_catalog("settings-migemo-dict-label", PATH_LABEL.2, 0);
+        lc::assert_button_fits_in_every_catalog("settings-migemo-browse", BROWSE.2);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-migemo-status-disabled",
+            STATUS.2,
+            STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-migemo-status-loading",
+            STATUS.2,
+            STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog("settings-migemo-status-ready", STATUS.2, STATUS.3);
+        lc::assert_label_with_samples_fits_in_every_catalog(
+            "settings-migemo-status-failed",
+            &[(
+                "reason",
+                r"The system cannot find the path specified. (os error 3): C:\migemo\dict",
+            )],
+            STATUS.2,
+            STATUS.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            MATCH, DESC, ENABLED, PATH_LABEL, PATH_EDIT, BROWSE, STATUS,
+        ]);
+    }
     use crate::domain::config::{IncrementalSearchConfig, MigemoConfig};
 
     /// The value the panel writes out is `Some("")` even for a blank. With `None`,

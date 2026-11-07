@@ -35,7 +35,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (in use up to the 3000s).
@@ -48,12 +48,13 @@ pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 3105;
 
 // The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
 // `reposition` look only at this table** (the same convention as `panel_layout.rs`).
-const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, 460, 24);
-const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, 460, 24);
-const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 80, 460, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 112, 460, 24);
-const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 144, 460, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 176, 460, 24);
+const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
+// The four rows that wrap in German are two lines high.
+const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, CONTENT_W, 44);
+const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 44);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 152, CONTENT_W, 44);
+const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 204, CONTENT_W, 44);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`NavigationPanel::controls_in_row_order`] as an **array of the same length**, so growing only
@@ -78,6 +79,10 @@ const NAVIGATION_IDS: [i32; ROWS.len()] = [
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle, so every check box starts at the same place.
+const BS_MULTILINE: u32 = 0x2000;
+const BS_TOP: u32 = 0x0400;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
@@ -99,7 +104,11 @@ pub fn create(
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
-    let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
+    let check_style = WS_CHILD
+        | WS_VISIBLE
+        | WINDOW_STYLE(BS_AUTOCHECKBOX)
+        | WINDOW_STYLE(BS_MULTILINE)
+        | WINDOW_STYLE(BS_TOP);
 
     // The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and
     // the order is the z-order).
@@ -291,9 +300,59 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{FilterConfig, NavigationConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use std::collections::BTreeMap;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog(
+            "settings-navigation-wrap-cursor",
+            ROW_WRAP_CURSOR.2,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-navigation-side-arrow-go-up",
+            ROW_SIDE_ARROW_GO_UP.2,
+            ROW_SIDE_ARROW_GO_UP.3,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-navigation-root-backspace-drives",
+            ROW_ROOT_BACKSPACE_DRIVES.2,
+            ROW_ROOT_BACKSPACE_DRIVES.3,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-navigation-blank-dblclick-go-up",
+            ROW_BLANK_DBLCLICK_GO_UP.2,
+            ROW_BLANK_DBLCLICK_GO_UP.3,
+        );
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-tab-remember-drive-dirs",
+            ROW_REMEMBER_DRIVE_DIRS.2,
+            ROW_REMEMBER_DRIVE_DIRS.3,
+        );
+        lc::assert_check_fits_in_every_catalog(
+            "settings-display-filter-clear-on-go-up",
+            ROW_FILTER_CLEAR_ON_GO_UP.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            ROW_WRAP_CURSOR,
+            ROW_SIDE_ARROW_GO_UP,
+            ROW_ROOT_BACKSPACE_DRIVES,
+            ROW_BLANK_DBLCLICK_GO_UP,
+            ROW_REMEMBER_DRIVE_DIRS,
+            ROW_FILTER_CLEAR_ON_GO_UP,
+        ]);
+    }
+    use crate::domain::config::{FilterConfig, NavigationConfig};
 
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
     /// the panel. The count is matched against `NAVIGATION_IDS`, so this also fails when a control

@@ -127,7 +127,7 @@ pub struct CategorySpec {
 /// - **Directly under the root are only groups that have no panel**, and the depth is fixed to two
 ///   levels, "group › leaf" (bound by `the_tree_is_groups_then_leaves`).
 /// - Groups are divided by meaning, and one leaf = one topic. The granularity is aligned by topic,
-///   not by the number of items — the panel area is only 446px at 96 dpi, and an item with a long
+///   not by the number of items — the panel area is short, and an item with a long
 ///   description uses up a whole leaf with one or two of them.
 /// - The order follows the convention of Windows option dialogs (first "General", then "View"), and
 ///   then the order of the menu bar (Directory → Network → Edit → Tools → Settings). Topics that
@@ -609,8 +609,8 @@ fn has_children(id: &str) -> bool {
 /// root).
 ///
 /// The tree "expands only the selected group" (#2589). Opening everything makes 14 groups and 38
-/// leaves, 52 rows, which do not fit in a tree of height ~446px. Every time the selection changes,
-/// this function looks up the root, and the other roots are collapsed. An `index` out of range is
+/// leaves, 52 rows, which do not fit in a tree of the panel height. Every time the selection
+/// changes, this function looks up the root, and the other roots are collapsed. An `index` out of range is
 /// returned as is.
 pub fn root_of(index: usize) -> usize {
     let mut current = index;
@@ -626,6 +626,36 @@ pub fn root_of(index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every tree label fits on one line in the left pane, in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). A tree item does not wrap: the end of a long
+    /// label is simply cut off.
+    #[test]
+    fn settings_tree_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+        use crate::presentation::dialogs::settings_dialog::layout::LEFT_PANE_WIDTH;
+
+        // At 96 DPI: the frame 2 + the vertical scroll bar 17 + the text margin 4, plus the indent
+        // of each level (18 for a parent, 36 for a child).
+        const FIXED_CHROME: i32 = 2 + 17 + 4;
+        const INDENT: i32 = 18;
+        let depth_of = |spec: &CategorySpec| {
+            let mut depth = 0;
+            let mut parent = spec.parent;
+            while let Some(id) = parent {
+                depth += 1;
+                parent = CATEGORIES
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.parent);
+            }
+            depth
+        };
+        for spec in CATEGORIES {
+            let chrome = FIXED_CHROME + INDENT * (1 + depth_of(spec));
+            lc::assert_line_fits_in_every_catalog(spec.i18n_key, LEFT_PANE_WIDTH, chrome);
+        }
+    }
 
     /// (language name, whole ftl text) for each locale. `include_str!` is resolved at compile time
     /// by a path relative to this source.

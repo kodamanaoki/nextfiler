@@ -45,6 +45,13 @@ pub struct FontPanel {
     size_spin: HWND,
 }
 
+// The rectangles of the controls (96 DPI, `(x, y, width, height)`). `create` and `reposition` both
+// look at these constants.
+const FAMILY_LABEL: (i32, i32, i32, i32) = (16, 16, 100, 20);
+const FAMILY_EDIT: (i32, i32, i32, i32) = (16, 40, 240, 24);
+const SIZE_LABEL: (i32, i32, i32, i32) = (16, 76, 100, 20);
+const SIZE_EDIT: (i32, i32, i32, i32) = (16, 100, 60, 24);
+
 /// Creates the controls of the Font panel.
 pub fn create(
     parent: HWND,
@@ -56,7 +63,12 @@ pub fn create(
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-font-family-label"))
-        .rect(16, 16, 100, 20)
+        .rect(
+            FAMILY_LABEL.0,
+            FAMILY_LABEL.1,
+            FAMILY_LABEL.2,
+            FAMILY_LABEL.3,
+        )
         .id(ID_FONT_FAMILY_LABEL)
         .build()?;
 
@@ -64,20 +76,20 @@ pub fn create(
         .class(w!("EDIT"))
         .text(&theme_config.font_family.clone().unwrap_or_default())
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER)
-        .rect(16, 40, 240, 24)
+        .rect(FAMILY_EDIT.0, FAMILY_EDIT.1, FAMILY_EDIT.2, FAMILY_EDIT.3)
         .id(ID_FONT_FAMILY_EDIT)
         .build()?;
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-font-size-label"))
-        .rect(16, 76, 100, 20)
+        .rect(SIZE_LABEL.0, SIZE_LABEL.1, SIZE_LABEL.2, SIZE_LABEL.3)
         .id(ID_FONT_SIZE_LABEL)
         .build()?;
 
     let size_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER)
-        .rect(16, 100, 60, 24)
+        .rect(SIZE_EDIT.0, SIZE_EDIT.1, SIZE_EDIT.2, SIZE_EDIT.3)
         .id(ID_FONT_SIZE_EDIT)
         .build()?;
 
@@ -156,40 +168,40 @@ impl SettingsPanel for FontPanel {
                 let _ = SetWindowPos(
                     ctrl,
                     None,
-                    s(16, dpi),
-                    s(16, dpi),
-                    s(100, dpi),
-                    s(20, dpi),
+                    s(FAMILY_LABEL.0, dpi),
+                    s(FAMILY_LABEL.1, dpi),
+                    s(FAMILY_LABEL.2, dpi),
+                    s(FAMILY_LABEL.3, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             let _ = SetWindowPos(
                 self.family_edit,
                 None,
-                s(16, dpi),
-                s(40, dpi),
-                s(240, dpi),
-                s(24, dpi),
+                s(FAMILY_EDIT.0, dpi),
+                s(FAMILY_EDIT.1, dpi),
+                s(FAMILY_EDIT.2, dpi),
+                s(FAMILY_EDIT.3, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_FONT_SIZE_LABEL) {
                 let _ = SetWindowPos(
                     ctrl,
                     None,
-                    s(16, dpi),
-                    s(76, dpi),
-                    s(100, dpi),
-                    s(20, dpi),
+                    s(SIZE_LABEL.0, dpi),
+                    s(SIZE_LABEL.1, dpi),
+                    s(SIZE_LABEL.2, dpi),
+                    s(SIZE_LABEL.3, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             let _ = SetWindowPos(
                 self.size_edit,
                 None,
-                s(16, dpi),
-                s(100, dpi),
-                s(60, dpi),
-                s(24, dpi),
+                s(SIZE_EDIT.0, dpi),
+                s(SIZE_EDIT.1, dpi),
+                s(SIZE_EDIT.2, dpi),
+                s(SIZE_EDIT.3, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -197,5 +209,32 @@ impl SettingsPanel for FontPanel {
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &FONT_IDS, font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-font-family-label", FAMILY_LABEL.2, 0);
+        lc::assert_line_fits_in_every_catalog("settings-font-size-label", SIZE_LABEL.2, 0);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            FAMILY_LABEL,
+            FAMILY_EDIT,
+            SIZE_LABEL,
+            SIZE_EDIT,
+        ]);
     }
 }

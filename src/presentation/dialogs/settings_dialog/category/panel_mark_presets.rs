@@ -31,7 +31,7 @@ use crate::presentation::dialogs::control_builder::{
 };
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_MP_LISTBOX: i32 = 2300;
@@ -50,9 +50,8 @@ pub const ID_MP_SYNTAX: i32 = 2310;
 const SS_LEFT: u32 = 0x0000;
 
 // Layout (based on 96 DPI). The usable width of the panel is
-// DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488.
+// `layout::CONTENT_W` (568).
 const MARGIN: i32 = 16;
-const CONTENT_W: i32 = 488;
 const LIST_Y: i32 = 16;
 /// The height of the list. **Reserve the height the two descriptions need first, and give the
 /// remainder to this** (#1384). The descriptions wrap, so if it falls short, **the overflowing
@@ -64,7 +63,7 @@ const FIELD_X: i32 = MARGIN + LABEL_W; // 100
 const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 148
 const NAME_W: i32 = 200;
 const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 180
-const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 404
+const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 484
 const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 216
 const BTN_H: i32 = 30;
 const BTN_SAVE_X: i32 = MARGIN;
@@ -77,13 +76,11 @@ const BTN_DOWN_X: i32 = BTN_UP_X + BTN_UP_W + 8; // 272
 const BTN_DOWN_W: i32 = 40;
 /// The description is split into two. **Do not merge them into one** — `ftl_message` (the entry
 /// the line-count estimate reads) handles only a `key = value` written on one line, so a
-/// multi-line Fluent value would make [`label_heights_fit_both_languages`] unable to measure, and
+/// multi-line Fluent value would make [`the_labels_fit_in_every_catalog`] unable to measure, and
 /// overflow could no longer be watched.
-const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 258
-/// The overview takes 4 lines (both ja and en need 3; one line is kept as margin).
+const HINT_Y: i32 = BTN_Y + BTN_H + 12;
 const HINT_H: i32 = LABEL_LINE_H * 4;
-const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4; // 342
-/// The syntax description also takes 4 lines (both ja and en need 3).
+const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4;
 const SYNTAX_H: i32 = LABEL_LINE_H * 4;
 
 const ALL_IDS: [i32; 11] = [
@@ -478,6 +475,25 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-mark-presets-name-label", LABEL_W, 0);
+        lc::assert_line_fits_in_every_catalog("settings-mark-presets-pattern-label", LABEL_W, 0);
+        lc::assert_button_fits_in_every_catalog("settings-mark-presets-btn-save", BTN_SAVE_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-delete",
+            BTN_DELETE_W,
+        );
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BTN_UP_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-down", BTN_DOWN_W);
+        lc::assert_label_fits_in_every_catalog("settings-mark-presets-hint", CONTENT_W, HINT_H);
+        lc::assert_label_fits_in_every_catalog("settings-mark-presets-syntax", CONTENT_W, SYNTAX_H);
+    }
+
     /// **The list that was built is really in a form that sends `LBN_SELCHANGE` (#1946).**
     ///
     /// [`the_list_arm_only_runs_on_a_selection_change`] calls `on_command` directly, so **it stays
@@ -565,35 +581,6 @@ mod tests {
         }
         assert!(panel.on_command(host.container(), ID_MP_LISTBOX, LBN_SELCHANGE));
         assert_eq!(read_edit(name_edit), "二つめ");
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
-    ///
-    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
-    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
-    /// language, so measuring only one is meaningless (the lesson of #1384).
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        let labels = [
-            ("settings-mark-presets-hint", HINT_H, "overview"),
-            ("settings-mark-presets-syntax", SYNTAX_H, "syntax text"),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, height, what) in labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, CONTENT_W);
-                let reserved = reserved_label_rows(height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
-                );
-            }
-        }
     }
 
     /// The layout fits inside the panel.

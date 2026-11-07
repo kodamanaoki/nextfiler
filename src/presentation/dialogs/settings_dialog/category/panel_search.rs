@@ -17,7 +17,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (up to the 2600s is used).
@@ -34,9 +36,10 @@ const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
 // 96dpi-based.
-const CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
-const STATUS: (i32, i32, i32, i32) = (34, 34, 442, 20);
-const DESC: (i32, i32, i32, i32) = (34, 60, 442, 200);
+const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+// Two rows: the "Everything is not running" message wraps in some catalogs.
+const STATUS: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 40);
+const DESC: (i32, i32, i32, i32) = (34, 80, CONTENT_RIGHT - 34, 200);
 
 const ALL_IDS: [i32; 3] = [
     ID_SEARCH_EVERYTHING_CHECK,
@@ -177,6 +180,40 @@ impl SettingsPanel for SearchPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog("settings-search-everything-check", CHECK.2);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-search-everything-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-search-everything-status-missing",
+            STATUS.2,
+            STATUS.3,
+        );
+        lc::assert_label_with_samples_fits_in_every_catalog(
+            "settings-search-everything-status-running",
+            &[("version", "1.4.1.1024")],
+            STATUS.2,
+            STATUS.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            CHECK, STATUS, DESC,
+        ]);
+    }
 
     /// The initial display on load follows the saved value. `None` is default on, so it is
     /// checked — if this drifts, merely opening and closing writes back a value different from the

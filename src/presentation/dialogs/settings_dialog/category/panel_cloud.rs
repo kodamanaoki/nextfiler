@@ -7,7 +7,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_CLOUD_DESC_LABEL: i32 = 900;
@@ -42,7 +42,10 @@ pub struct CloudPanel {
 
 /// The rectangle of the description label (96 DPI-based). The height is reserved so that the
 /// 2-line description is not cut off.
-const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
+const DESC_RECT: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 56);
+
+/// The width of a check box (96 DPI-based).
+const CHECK_W: i32 = 300;
 
 /// The y coordinate of each check box (96 DPI-based). It corresponds to the display order and
 /// starts below the description label.
@@ -150,7 +153,7 @@ fn make_check(
         .class(w!("BUTTON"))
         .text(label)
         .style(check_style)
-        .rect(16, y, 300, 24)
+        .rect(16, y, CHECK_W, 24)
         .id(id)
         .build()?;
     unsafe {
@@ -235,11 +238,50 @@ impl SettingsPanel for CloudPanel {
             ID_CHECK_PCLOUD,
         ];
         for (id, y) in ids.iter().zip(ROW_Y.iter()) {
-            place(*id, 16, *y, 300, 24);
+            place(*id, 16, *y, CHECK_W, 24);
         }
     }
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-cloud-description",
+            DESC_RECT.2,
+            DESC_RECT.3,
+        );
+        lc::assert_check_fits_in_every_catalog("tree-sharepoint", CHECK_W);
+        lc::assert_check_fits_in_every_catalog("tree-onedrive", CHECK_W);
+        lc::assert_check_fits_in_every_catalog("tree-google-drive", CHECK_W);
+        lc::assert_check_fits_in_every_catalog("tree-dropbox", CHECK_W);
+        lc::assert_check_fits_in_every_catalog("tree-box", CHECK_W);
+        lc::assert_check_fits_in_every_catalog("tree-pcloud", CHECK_W);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC_RECT,
+            (16, ROW_Y[0], CHECK_W, 24),
+            (16, ROW_Y[1], CHECK_W, 24),
+            (16, ROW_Y[2], CHECK_W, 24),
+            (16, ROW_Y[3], CHECK_W, 24),
+            (16, ROW_Y[4], CHECK_W, 24),
+            (16, ROW_Y[5], CHECK_W, 24),
+        ]);
     }
 }

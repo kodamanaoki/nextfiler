@@ -18,7 +18,7 @@
 //!
 //! It was not merged with the "Timestamps" page because the two existing pages (Permissions 394px,
 //! Timestamps 438px) no longer have the height to add this one setting row (the panel area is
-//! 446px at 96dpi).
+//! `BUTTON_AREA_TOP` high).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -29,7 +29,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (up to the 2400s is used).
@@ -44,10 +46,10 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi-based. The description is expected to take around 8 lines in en (see the calibration note
-// "about 63 en characters per line" in `panel_timestamps.rs`).
-const CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
-const DESC: (i32, i32, i32, i32) = (34, 34, 442, 200);
+// 96dpi-based. The description height is checked against every catalog by
+// `the_labels_fit_in_every_catalog`.
+const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 200);
 
 const ALL_IDS: [i32; 2] = [ID_PARALLEL_CHECK, ID_PARALLEL_DESC];
 
@@ -154,6 +156,25 @@ impl SettingsPanel for ParallelPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog("settings-parallel-check", CHECK.2);
+        lc::assert_label_fits_in_every_catalog("settings-parallel-description", DESC.2, DESC.3);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            CHECK, DESC,
+        ]);
+    }
 
     /// The initial display on load follows the saved value. `None`/`Some(false)` is unchecked and
     /// `Some(true)` is checked — if this drifts, merely opening and closing writes back a value

@@ -38,7 +38,9 @@ use crate::presentation::dialogs::launch_rule_edit_dialog::LaunchRuleEditDialog;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 900s are in use by the cloud).
@@ -60,27 +62,25 @@ pub const ID_VIEWER_BTN_RULE_DOWN: i32 = 1010;
 
 // The height of a label that wraps is taken as an integer multiple of `LABEL_LINE_H` (20px at
 // 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
-// the number of lines is pinned by `label_heights_fit_both_languages`.
-/// The description takes 3 lines (it comes to 3 lines in both ja and en).
-const DESC: (i32, i32, i32, i32) = (16, 12, 488, LABEL_LINE_H * 3);
-/// The dispatch heading takes 2 lines. en fits in 1 line, but **ja does not fit in 488px**.
-const RULES_LABEL: (i32, i32, i32, i32) = (16, 76, 488, LABEL_LINE_H * 2);
-const LISTBOX: (i32, i32, i32, i32) = (16, 120, 488, 170);
-const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 298
+// the number of lines is pinned by `the_labels_fit_in_every_catalog`.
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 4);
+const RULES_LABEL: (i32, i32, i32, i32) = (16, 96, CONTENT_W, LABEL_LINE_H * 3);
+const LISTBOX: (i32, i32, i32, i32) = (16, 160, CONTENT_W, 170);
+const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8;
 const BTN_H: i32 = 30;
-const BTN_W: i32 = 96;
+const BTN_W: i32 = 112;
 const BTN_ARROW_W: i32 = 40;
 const BTN_ADD_X: i32 = 16;
-const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
-const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
-const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
-const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
-/// The fallback heading is 1 line (it fits in 488px in both ja and en).
-const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, 488, 18); // y = 340
-const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, 356, 24); // y = 364
-// Right next to the input field. 16 + 356 + 8 = 380 (the right edge is 476, aligned with the
-// input field).
-const BROWSE: (i32, i32, i32, i32) = (380, EDIT.1, 96, 24);
+const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8;
+const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8;
+const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8;
+const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8;
+/// The fallback heading is 1 line.
+const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 20);
+const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, BROWSE_FIELD_W, 24);
+// Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
+// CONTENT_RIGHT, aligned with the input field.
+const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, EDIT.1, BROWSE_W, 24);
 
 /// (id, x, width). Shared by creation and re-layout.
 const BUTTONS: &[(i32, i32, i32)] = &[
@@ -435,6 +435,46 @@ mod tests {
     use super::*;
     use crate::domain::config::ViewerConfig;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-viewer-description", DESC.2, DESC.3);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-viewer-rules-label",
+            RULES_LABEL.2,
+            RULES_LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog("settings-viewer-command-label", LABEL.2, LABEL.3);
+        lc::assert_button_fits_in_every_catalog("settings-viewer-browse", BROWSE.2);
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-add", BTN_W);
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-edit", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-delete", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BTN_ARROW_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-down", BTN_ARROW_W);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            RULES_LABEL,
+            LISTBOX,
+            (BTN_ADD_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_EDIT_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_DELETE_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_UP_X, BTN_Y, BTN_ARROW_W, BTN_H),
+            (BTN_DOWN_X, BTN_Y, BTN_ARROW_W, BTN_H),
+            LABEL,
+            EDIT,
+            BROWSE,
+        ]);
+    }
+
     fn rule(patterns: Option<&str>, command: Option<&str>) -> LaunchRuleConfig {
         LaunchRuleConfig {
             patterns: patterns.map(str::to_string),
@@ -566,48 +606,6 @@ mod tests {
             BROWSE.0 + BROWSE.2 <= LISTBOX.0 + LISTBOX.2,
             "\"Browse...\" sticks out past the right edge of the list"
         );
-    }
-
-    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
-    ///
-    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
-    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
-    /// language (in this panel the description is longer in en, and the heading takes 2 lines only
-    /// in ja), so measuring only one is meaningless. This fails when the wording is lengthened.
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        // (i18n key, width, height, description)
-        let labels = [
-            ("settings-viewer-description", DESC.2, DESC.3, "description"),
-            (
-                "settings-viewer-rules-label",
-                RULES_LABEL.2,
-                RULES_LABEL.3,
-                "dispatch heading",
-            ),
-            (
-                "settings-viewer-command-label",
-                LABEL.2,
-                LABEL.3,
-                "fallback heading",
-            ),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, width, height, what) in labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, width);
-                let reserved = reserved_label_rows(height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
-                );
-            }
-        }
     }
 
     /// Control ids do not duplicate each other (font application and re-layout look them up by id).

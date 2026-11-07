@@ -29,7 +29,7 @@ use crate::infrastructure::auth::dpapi_secret_store::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_GD_DESC_LABEL: i32 = 800;
@@ -75,6 +75,14 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
+// The rectangles of the credential rows (at 96 DPI, `(x, y, width, height)`). **`create` and
+// `reposition` both look at these constants**, so one of them cannot be fixed without the other.
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 56);
+const CLIENT_ID_LABEL: (i32, i32, i32, i32) = (16, 80, 200, 20);
+const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (16, 104, CONTENT_W, 24);
+const SECRET_LABEL: (i32, i32, i32, i32) = (16, 140, 200, 20);
+const SECRET_EDIT: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 24);
+
 /// The description label of the export formats (based on 96 DPI). It starts below the credential
 /// input fields.
 ///
@@ -83,12 +91,12 @@ const CB_GETCURSEL: u32 = 0x0147;
 /// choosing**, that CSV / TSV become only the first sheet — silently vanishes. The leftover height
 /// is just blank and harmless (the same idea as the general cloud description taking 56px for 2
 /// lines).
-const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, 460, 66);
+const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, CONTENT_W, 66);
 /// The y coordinate of one format row (based on 96 DPI). Document / Spreadsheet / Slides /
 /// Drawing.
 ///
 /// The bottom edge of the closed combo in the last row (368 + 24) fits short of the OK / Cancel
-/// band (446).
+/// band (`BUTTON_AREA_TOP`).
 const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
 /// The rectangle of a label (x, width, height). y is [`EXPORT_ROW_Y`].
 const EXPORT_LABEL: (i32, i32, i32) = (16, 190, 20);
@@ -213,13 +221,18 @@ pub fn create(
     // Description (guidance on Bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-description"))
-        .rect(16, 12, 460, 56)
+        .rect(DESC.0, DESC.1, DESC.2, DESC.3)
         .id(ID_GD_DESC_LABEL)
         .build()?;
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-client-id-label"))
-        .rect(16, 80, 200, 20)
+        .rect(
+            CLIENT_ID_LABEL.0,
+            CLIENT_ID_LABEL.1,
+            CLIENT_ID_LABEL.2,
+            CLIENT_ID_LABEL.3,
+        )
         .id(ID_GD_CLIENT_ID_LABEL)
         .build()?;
 
@@ -228,13 +241,23 @@ pub fn create(
         .text(&client_id_init)
         // ES_AUTOHSCROLL: lets a long client_id be typed and shown with horizontal scrolling
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
-        .rect(16, 104, 460, 24)
+        .rect(
+            CLIENT_ID_EDIT.0,
+            CLIENT_ID_EDIT.1,
+            CLIENT_ID_EDIT.2,
+            CLIENT_ID_EDIT.3,
+        )
         .id(ID_GD_CLIENT_ID_EDIT)
         .build()?;
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-client-secret-label"))
-        .rect(16, 140, 200, 20)
+        .rect(
+            SECRET_LABEL.0,
+            SECRET_LABEL.1,
+            SECRET_LABEL.2,
+            SECRET_LABEL.3,
+        )
         .id(ID_GD_CLIENT_SECRET_LABEL)
         .build()?;
 
@@ -244,7 +267,7 @@ pub fn create(
         .style(
             WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
         )
-        .rect(16, 164, 460, 24)
+        .rect(SECRET_EDIT.0, SECRET_EDIT.1, SECRET_EDIT.2, SECRET_EDIT.3)
         .id(ID_GD_CLIENT_SECRET_EDIT)
         .build()?;
 
@@ -371,13 +394,25 @@ impl SettingsPanel for GoogleDrivePanel {
         };
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_DESC_LABEL) {
-                place(ctrl, 16, 12, 460, 56);
+                place(ctrl, DESC.0, DESC.1, DESC.2, DESC.3);
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_CLIENT_ID_LABEL) {
-                place(ctrl, 16, 80, 200, 20);
+                place(
+                    ctrl,
+                    CLIENT_ID_LABEL.0,
+                    CLIENT_ID_LABEL.1,
+                    CLIENT_ID_LABEL.2,
+                    CLIENT_ID_LABEL.3,
+                );
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_CLIENT_SECRET_LABEL) {
-                place(ctrl, 16, 140, 200, 20);
+                place(
+                    ctrl,
+                    SECRET_LABEL.0,
+                    SECRET_LABEL.1,
+                    SECRET_LABEL.2,
+                    SECRET_LABEL.3,
+                );
             }
             if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_EXPORT_DESC_LABEL) {
                 place(
@@ -404,8 +439,20 @@ impl SettingsPanel for GoogleDrivePanel {
                 }
             }
         }
-        place(self.client_id, 16, 104, 460, 24);
-        place(self.client_secret, 16, 164, 460, 24);
+        place(
+            self.client_id,
+            CLIENT_ID_EDIT.0,
+            CLIENT_ID_EDIT.1,
+            CLIENT_ID_EDIT.2,
+            CLIENT_ID_EDIT.3,
+        );
+        place(
+            self.client_secret,
+            SECRET_EDIT.0,
+            SECRET_EDIT.1,
+            SECRET_EDIT.2,
+            SECRET_EDIT.3,
+        );
         for (combo, y) in [
             self.export_document,
             self.export_spreadsheet,
@@ -446,6 +493,92 @@ fn read_edit(hwnd: HWND) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-google-drive-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-client-id-label",
+            CLIENT_ID_LABEL.2,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-client-secret-label",
+            SECRET_LABEL.2,
+            0,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-google-drive-export-description",
+            EXPORT_DESC.2,
+            EXPORT_DESC.3,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-export-document-label",
+            EXPORT_LABEL.1,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-export-spreadsheet-label",
+            EXPORT_LABEL.1,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-export-presentation-label",
+            EXPORT_LABEL.1,
+            0,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-google-drive-export-drawing-label",
+            EXPORT_LABEL.1,
+            0,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            CLIENT_ID_LABEL,
+            CLIENT_ID_EDIT,
+            SECRET_LABEL,
+            SECRET_EDIT,
+            EXPORT_DESC,
+            (
+                EXPORT_LABEL.0,
+                EXPORT_ROW_Y[0],
+                EXPORT_LABEL.1,
+                EXPORT_LABEL.2,
+            ),
+            (
+                EXPORT_LABEL.0,
+                EXPORT_ROW_Y[1],
+                EXPORT_LABEL.1,
+                EXPORT_LABEL.2,
+            ),
+            (
+                EXPORT_LABEL.0,
+                EXPORT_ROW_Y[2],
+                EXPORT_LABEL.1,
+                EXPORT_LABEL.2,
+            ),
+            (
+                EXPORT_LABEL.0,
+                EXPORT_ROW_Y[3],
+                EXPORT_LABEL.1,
+                EXPORT_LABEL.2,
+            ),
+            (EXPORT_COMBO.0, EXPORT_ROW_Y[0] - 2, EXPORT_COMBO.1, 24),
+            (EXPORT_COMBO.0, EXPORT_ROW_Y[1] - 2, EXPORT_COMBO.1, 24),
+            (EXPORT_COMBO.0, EXPORT_ROW_Y[2] - 2, EXPORT_COMBO.1, 24),
+            (EXPORT_COMBO.0, EXPORT_ROW_Y[3] - 2, EXPORT_COMBO.1, 24),
+        ]);
+    }
 
     /// **A saved spelling selects the position of that format.** With an implementation that copies
     /// the index, the moment one choice was inserted "something different from the saved format

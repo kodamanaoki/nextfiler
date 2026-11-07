@@ -34,7 +34,7 @@ use windows::core::w;
 use crate::infrastructure::app_paths;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 use crate::presentation::dialogs::settings_transfer;
 
@@ -48,11 +48,11 @@ pub const ID_ST_LOCATION_EDIT: i32 = 1304;
 // The height is decided by **the language whose text takes the most space**. The line pitch is
 // 20px at 96dpi (the same as #867 / #864). The description takes 5 lines in Japanese, so room for
 // 5 lines plus a margin is reserved.
-const DESC: (i32, i32, i32, i32) = (16, 12, 476, 108);
-const BTN_EXPORT: (i32, i32, i32, i32) = (16, 128, 140, 30);
-const BTN_IMPORT: (i32, i32, i32, i32) = (164, 128, 140, 30);
-const LOCATION_LABEL: (i32, i32, i32, i32) = (16, 172, 476, 20);
-const LOCATION_EDIT: (i32, i32, i32, i32) = (16, 196, 476, 24);
+const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 140);
+const BTN_EXPORT: (i32, i32, i32, i32) = (16, 160, 140, 30);
+const BTN_IMPORT: (i32, i32, i32, i32) = (164, 160, 140, 30);
+const LOCATION_LABEL: (i32, i32, i32, i32) = (16, 204, CONTENT_W, 20);
+const LOCATION_EDIT: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 24);
 
 const ALL_IDS: [i32; 5] = [
     ID_ST_DESC_LABEL,
@@ -189,5 +189,39 @@ impl SettingsPanel for SettingsTransferPanel {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-transfer-description", DESC.2, DESC.3);
+        lc::assert_button_fits_in_every_catalog("settings-transfer-export-button", BTN_EXPORT.2);
+        lc::assert_button_fits_in_every_catalog("settings-transfer-import-button", BTN_IMPORT.2);
+        lc::assert_line_fits_in_every_catalog(
+            "settings-transfer-location-label",
+            LOCATION_LABEL.2,
+            0,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            BTN_EXPORT,
+            BTN_IMPORT,
+            LOCATION_LABEL,
+            LOCATION_EDIT,
+        ]);
     }
 }

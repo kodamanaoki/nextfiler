@@ -26,7 +26,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (up to the 3300s is used).
@@ -37,15 +39,20 @@ pub const ID_ATTENTION_DESC: i32 = 3402;
 // The `windows` crate does not expose the button style and message constants, so they are
 // defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle, so every check box starts at the same place.
+const BS_MULTILINE: u32 = 0x2000;
+const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi-based (the panel area is 446px).
-const FLASH_CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
-const RESTORE_CHECK: (i32, i32, i32, i32) = (16, 38, 460, 20);
-const DESC: (i32, i32, i32, i32) = (34, 70, 442, 200);
+// 96dpi-based (the panel area ends at `BUTTON_AREA_TOP`).
+// The first check box is two rows high: its text wraps in German.
+const FLASH_CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 44);
+const RESTORE_CHECK: (i32, i32, i32, i32) = (16, 62, CONTENT_W, 20);
+const DESC: (i32, i32, i32, i32) = (34, 94, CONTENT_RIGHT - 34, 200);
 
 const ALL_IDS: [i32; 3] = [
     ID_ATTENTION_FLASH_CHECK,
@@ -86,7 +93,13 @@ fn build_check(
     let check = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(text)
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WINDOW_STYLE(BS_AUTOCHECKBOX)
+                | WINDOW_STYLE(BS_MULTILINE)
+                | WINDOW_STYLE(BS_TOP),
+        )
         .rect(rect.0, rect.1, rect.2, rect.3)
         .id(id)
         .build()?;
@@ -185,6 +198,32 @@ impl SettingsPanel for AttentionPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-attention-flash-check",
+            FLASH_CHECK.2,
+            FLASH_CHECK.3,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-attention-restore-check", RESTORE_CHECK.2);
+        lc::assert_label_fits_in_every_catalog("settings-attention-description", DESC.2, DESC.3);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            FLASH_CHECK,
+            RESTORE_CHECK,
+            DESC,
+        ]);
+    }
 
     /// The initial display on load follows the saved value. `None`/`Some(false)` is unchecked and
     /// `Some(true)` is checked — if this drifts, merely opening and closing writes back a value

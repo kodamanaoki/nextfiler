@@ -26,7 +26,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 3600s are Layout).
@@ -59,20 +59,18 @@ fn unmarked_label(action: UnmarkedAction) -> String {
 
 // The height of a label that wraps is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
 // 96dpi). **If too little is taken, the overflowing lines are silently cut off below the frame**,
-// so the number of lines is pinned for both ja and en by `label_heights_fit_both_languages`. The
-// height of the panel area is 446px (`layout::BUTTON_AREA_TOP`), and the bottom 12px is left as
-// margin, so **the content goes up to 434px**. `every_control_fits_inside_the_panel` pins it.
+// so `the_labels_fit_in_every_catalog` measures every catalog. The content stops 12px above the
+// bottom of the panel area (`layout::BUTTON_AREA_TOP`). `every_control_fits_inside_the_panel` pins
+// it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
-/// The heading takes 2 lines (1 line in both ja and en, but **with 0 lines of slack it is cut by a
-/// single word of wording**).
-const LABEL: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
+/// The heading takes 2 lines.
+const LABEL: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 /// height is automatic).
-const COMBO: (i32, i32, i32, i32) = (16, 56, 460, 200);
-/// The description goes below, leaving the **closed** height of the combo. It takes 5 lines (4 in
-/// ja, 5 in en).
-const DESC: (i32, i32, i32, i32) = (16, 84, 460, LABEL_LINE_H * 5);
+const COMBO: (i32, i32, i32, i32) = (16, 56, CONTENT_W, 200);
+/// The description goes below, leaving the **closed** height of the combo. It takes 6 lines.
+const DESC: (i32, i32, i32, i32) = (16, 84, CONTENT_W, LABEL_LINE_H * 6);
 
 /// All the ids that font application and re-layout touch.
 const UNMARKED_IDS: [i32; 3] = [ID_UNMARKED_LABEL, ID_UNMARKED_COMBO, ID_UNMARKED_DESC];
@@ -215,9 +213,46 @@ mod tests {
     use super::*;
     use crate::domain::config::ConfirmationsConfig;
 
-    /// The part taken by the dropdown arrow of a closed combo. **The effective width the text can
-    /// occupy is narrower by this much**, so it is subtracted from the line-count estimate.
-    const COMBO_ARROW_W: i32 = 24;
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-before-unmarked-label",
+            LABEL.2,
+            LABEL.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-confirm-before-unmarked-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-before-unmarked-operate",
+            COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-before-unmarked-mark",
+            COMBO.2,
+        );
+        lc::assert_combo_item_fits_in_every_catalog(
+            "settings-confirm-before-unmarked-nothing",
+            COMBO.2,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            LABEL,
+            (COMBO.0, COMBO.1, COMBO.2, 24),
+            DESC,
+        ]);
+    }
 
     /// Reading back a saved spelling returns the index of the same choice. If the order and the
     /// stored values were written separately, a different action would be saved the moment one
@@ -273,69 +308,7 @@ mod tests {
         assert_eq!(unique.len(), choices.len(), "{choices:?}");
     }
 
-    /// A label that wraps fits in the reserved number of lines in **both ja and en** (the gauge of
-    /// #1384).
-    ///
-    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
-    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
-    /// language, so measuring only one is meaningless.
-    #[test]
-    fn label_heights_fit_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{
-            estimated_label_rows, ftl_message, reserved_label_rows,
-        };
-
-        // (i18n key, width, height, description)
-        let labels = [
-            (
-                "settings-confirm-before-unmarked-label",
-                LABEL.2,
-                LABEL.3,
-                "unmarked heading",
-            ),
-            (
-                "settings-confirm-before-unmarked-description",
-                DESC.2,
-                DESC.3,
-                "unmarked description",
-            ),
-        ];
-
-        for locale in ["ja", "en"] {
-            for (key, width, height, what) in &labels {
-                let text = ftl_message(locale, key);
-                let needed = estimated_label_rows(&text, *width);
-                let reserved = reserved_label_rows(*height);
-                assert!(
-                    needed <= reserved,
-                    "the {what} ({key}) in {locale} needs {needed} lines but only {reserved} \
-                     reserved: {text}"
-                );
-            }
-        }
-    }
-
-    /// The combo's choices also fit on one line. A closed combo does not wrap, and the part that
-    /// sticks out is **simply invisible** (cut off sideways) rather than shown as "…".
-    #[test]
-    fn combo_choices_fit_on_one_line() {
-        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
-
-        for locale in ["ja", "en"] {
-            for key in [
-                "settings-confirm-before-unmarked-operate",
-                "settings-confirm-before-unmarked-mark",
-                "settings-confirm-before-unmarked-nothing",
-            ] {
-                let text = ftl_message(locale, key);
-                // The effective width with the dropdown arrow subtracted.
-                let rows = estimated_label_rows(&text, COMBO.2 - COMBO_ARROW_W);
-                assert_eq!(rows, 1, "{key} in {locale} does not fit on 1 line: {text}");
-            }
-        }
-    }
-
-    /// All the controls fit inside the panel area (446px high in 96dpi units) and are lined up
+    /// All the controls fit inside the panel area (`BUTTON_AREA_TOP` high) and are lined up
     /// from top to bottom without overlapping. **A STATIC silently cuts off whatever height is
     /// lacking.** The bottom 12px is margin.
     #[test]

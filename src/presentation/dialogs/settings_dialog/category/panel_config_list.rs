@@ -37,7 +37,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::{
     SettingsPanel, WM_SETTINGS_OPEN_CATEGORY,
 };
@@ -68,7 +68,8 @@ const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u32 = 1;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is `PANEL_W` wide and
+/// `BUTTON_AREA_TOP` high
 /// (`settings_dialog/layout.rs`).
 ///
 /// For editing the value, an EDIT and a COMBOBOX are overlaid at the same position, and only one
@@ -77,20 +78,20 @@ const CBN_SELCHANGE: u32 = 1;
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CL_FILTER_LABEL, 16, 13, 90, 18),
     (ID_CL_FILTER, 110, 10, 240, 24),
-    (ID_CL_LIST, 16, 42, 488, 200),
-    (ID_CL_KEY, 16, 248, 488, 18),
-    (ID_CL_EDIT, 16, 272, 360, 24),
-    (ID_CL_COMBO, 16, 272, 360, 170),
-    (ID_CL_BTN_APPLY, 384, 272, 120, 28),
-    (ID_CL_BTN_RESET, 384, 306, 120, 28),
-    (ID_CL_BTN_OPEN, 384, 340, 120, 28),
-    (ID_CL_HINT, 16, 304, 360, 72),
-    (ID_CL_MESSAGE, 16, 384, 488, 40),
+    (ID_CL_LIST, 16, 42, CONTENT_W, 200),
+    (ID_CL_KEY, 16, 248, CONTENT_W, 18),
+    (ID_CL_EDIT, 16, 272, 352, 24),
+    (ID_CL_COMBO, 16, 272, 352, 170),
+    (ID_CL_BTN_APPLY, 376, 272, 208, 28),
+    (ID_CL_BTN_RESET, 376, 306, 208, 28),
+    (ID_CL_BTN_OPEN, 376, 340, 208, 28),
+    (ID_CL_HINT, 16, 304, 352, 72),
+    (ID_CL_MESSAGE, 16, 384, CONTENT_W, 40),
 ];
 
 /// The column widths of the list (96 DPI-based). The total is about the list's width minus the
 /// vertical scroll bar.
-const COLUMN_WIDTHS: [i32; 3] = [220, 170, 70];
+const COLUMN_WIDTHS: [i32; 3] = [240, 200, 90];
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -651,14 +652,87 @@ mod tests {
     use super::*;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// The placement does not stick out of the panel's frame (520×446).
+    /// No two controls overlap. The combo is left out: it sits on the edit on purpose, and only
+    /// one of them is shown at a time.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        let rects: Vec<(i32, i32, i32, i32)> = LAYOUT
+            .iter()
+            .filter(|(id, ..)| *id != ID_CL_COMBO)
+            .map(|&(_, x, y, w, h)| (x, y, w, h))
+            .collect();
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&rects);
+    }
+
+    /// The `(x, y, width, height)` of a control in [`LAYOUT`].
+    fn layout_of(ctrl_id: i32) -> (i32, i32, i32, i32) {
+        let &(_, x, y, width, height) = LAYOUT.iter().find(|(id, ..)| *id == ctrl_id).unwrap();
+        (x, y, width, height)
+    }
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-filter",
+            layout_of(ID_CL_FILTER_LABEL).2,
+            0,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-config-list-btn-apply",
+            layout_of(ID_CL_BTN_APPLY).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-config-list-btn-reset",
+            layout_of(ID_CL_BTN_RESET).2,
+        );
+        lc::assert_button_fits_in_every_catalog(
+            "settings-config-list-btn-open",
+            layout_of(ID_CL_BTN_OPEN).2,
+        );
+        lc::assert_line_fits_in_every_catalog("settings-config-list-col-key", COLUMN_WIDTHS[0], 12);
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-col-value",
+            COLUMN_WIDTHS[1],
+            12,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-col-state",
+            COLUMN_WIDTHS[2],
+            12,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-state-default",
+            COLUMN_WIDTHS[2],
+            12,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-state-set",
+            COLUMN_WIDTHS[2],
+            12,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-config-list-state-edited",
+            COLUMN_WIDTHS[2],
+            12,
+        );
+    }
+    use crate::presentation::dialogs::settings_dialog::layout::{BUTTON_AREA_TOP, PANEL_W};
+
+    /// The placement does not stick out of the panel's frame (`PANEL_W` × `BUTTON_AREA_TOP`).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
-            assert!(y + height <= 446, "id={id} sticks out at the bottom");
+            assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
+            assert!(
+                y + height <= BUTTON_AREA_TOP,
+                "id={id} sticks out at the bottom"
+            );
         }
-        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
+        assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= CONTENT_W - 20);
     }
 
     const TIMEOUT: &str = "network.reachability_timeout_ms";

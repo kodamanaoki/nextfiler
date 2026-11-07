@@ -54,6 +54,11 @@ fn language_to_save(tags: &[String], initial_row: usize, selected_row: isize) ->
     tags.get(selected_row).map(String::as_str)
 }
 
+// The rectangles of the controls (96 DPI, `(x, y, width, height)`). `create` and `reposition` both
+// look at these constants.
+const LANG_LABEL: (i32, i32, i32, i32) = (16, 16, 80, 20);
+const LANG_COMBO: (i32, i32, i32, i32) = (16, 40, 200, 200);
+
 /// Creates the controls of the Language panel.
 pub fn create(
     parent: HWND,
@@ -63,14 +68,14 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-language-label"))
-        .rect(16, 16, 80, 20)
+        .rect(LANG_LABEL.0, LANG_LABEL.1, LANG_LABEL.2, LANG_LABEL.3)
         .id(ID_LANG_LABEL)
         .build()?;
 
     let combo = ControlBuilder::new(parent, dpi)
         .class(w!("COMBOBOX"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST))
-        .rect(16, 40, 200, 200)
+        .rect(LANG_COMBO.0, LANG_COMBO.1, LANG_COMBO.2, LANG_COMBO.3)
         .id(ID_LANG_COMBO)
         .build()?;
 
@@ -134,20 +139,20 @@ impl SettingsPanel for LanguagePanel {
                 let _ = SetWindowPos(
                     label,
                     None,
-                    s(16, dpi),
-                    s(16, dpi),
-                    s(80, dpi),
-                    s(20, dpi),
+                    s(LANG_LABEL.0, dpi),
+                    s(LANG_LABEL.1, dpi),
+                    s(LANG_LABEL.2, dpi),
+                    s(LANG_LABEL.3, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             let _ = SetWindowPos(
                 self.combo,
                 None,
-                s(16, dpi),
-                s(40, dpi),
-                s(200, dpi),
-                s(200, dpi),
+                s(LANG_COMBO.0, dpi),
+                s(LANG_COMBO.1, dpi),
+                s(LANG_COMBO.2, dpi),
+                s(LANG_COMBO.3, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -162,6 +167,25 @@ impl SettingsPanel for LanguagePanel {
 mod tests {
     use super::*;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-language-label", LANG_LABEL.2, 0);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            LANG_LABEL,
+            (LANG_COMBO.0, LANG_COMBO.1, LANG_COMBO.2, 24),
+        ]);
+    }
 
     const CB_GETLBTEXT: u32 = 0x0148;
 

@@ -96,7 +96,7 @@ const ROW_H: i32 = 22;
 const LABEL_H: i32 = 18;
 const STATUS_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 /// The number of lines of the status display. The replacement warning lists the names of the
-/// target commands, so it can get long (pinned by `the_status_messages_fit_in_both_languages`).
+/// target commands, so it can get long (pinned by `the_status_messages_fit_in_every_catalog`).
 const STATUS_LINES: i32 = 4;
 
 const COMMAND_Y: i32 = 12;
@@ -935,32 +935,31 @@ mod tests {
         assert!(replaced.is_some(), "F2 can be assigned by replacing");
     }
 
-    /// The status texts fit in the reserved number of lines (in both ja and en). The replacement
-    /// warning is measured at the length with two names lined up.
+    /// The status texts fit in the reserved height, in every catalog, at every common DPI and with
+    /// every font the dialog uses. The replacement warning is measured at the length with two
+    /// names lined up.
     #[test]
-    fn the_status_messages_fit_in_both_languages() {
-        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+    fn the_status_messages_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_label_with_samples_fits_in_every_catalog;
 
-        for locale in ["ja", "en"] {
-            for key in [
-                "keybinding-edit-prompt",
-                "keybinding-edit-reserved",
-                "keybinding-edit-escape-second",
-                "keybinding-edit-unsupported",
-                "keybinding-edit-replaces",
-                "keybinding-edit-already",
-                "keybinding-edit-free",
-            ] {
-                let text = ftl_message(locale, key).replace(
-                    "{ $names }",
+        for key in [
+            "keybinding-edit-prompt",
+            "keybinding-edit-reserved",
+            "keybinding-edit-escape-second",
+            "keybinding-edit-unsupported",
+            "keybinding-edit-replaces",
+            "keybinding-edit-already",
+            "keybinding-edit-free",
+        ] {
+            assert_label_with_samples_fits_in_every_catalog(
+                key,
+                &[(
+                    "names",
                     "Rename in place (F2), Create a new folder (Ctrl+Shift+F12)",
-                );
-                let rows = estimated_label_rows(&text, STATUS_W);
-                assert!(
-                    rows <= STATUS_LINES,
-                    "{key} in {locale} takes {rows} lines (up to {STATUS_LINES}): {text}"
-                );
-            }
+                )],
+                STATUS_W,
+                STATUS_H,
+            );
         }
     }
 

@@ -44,7 +44,9 @@ use crate::presentation::keyboard::global_hotkey::{
     HotkeyRejection, from_hotkey_control, to_hotkey_control, validate_global_hotkey,
 };
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into a band of 100 per panel (the 1600s are in use). This is a
@@ -66,20 +68,22 @@ pub const ID_STARTUP_HOTKEY_STATUS: i32 = 1710;
 // look only at this table** (the same style as `panel_layout.rs` / `panel_theme.rs`; if the
 // coordinates were written in both, whoever added a row would fix only one of them and the panel
 // would break on a DPI change).
-const ROW_LABEL: (i32, i32, i32, i32) = (16, 16, 440, 20);
-const ROW_RESTORE: (i32, i32, i32, i32) = (16, 40, 440, 24);
-const ROW_FOLDER: (i32, i32, i32, i32) = (16, 68, 440, 24);
-const ROW_HOME: (i32, i32, i32, i32) = (16, 96, 440, 24);
+const ROW_LABEL: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 20);
+const ROW_RESTORE: (i32, i32, i32, i32) = (16, 40, CONTENT_W, 24);
+const ROW_FOLDER: (i32, i32, i32, i32) = (16, 68, CONTENT_W, 24);
+const ROW_HOME: (i32, i32, i32, i32) = (16, 96, CONTENT_W, 24);
 // The input field of the fixed folder is indented one level so that it is clear which radio it
-// belongs to. The right edge (476) is aligned with the input field of the viewer panel.
-const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, 336, 24);
-const ROW_BROWSE: (i32, i32, i32, i32) = (380, 128, 96, 24);
+// belongs to. The right edge (CONTENT_RIGHT) is aligned with the input field of the viewer panel.
+const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, BROWSE_FIELD_W - 20, 24);
+const ROW_BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 128, BROWSE_W, 24);
 // The five rows of resident operation (#1441). They continue below `ROW_BROWSE` (y=128, h=24).
-const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, 460, 24);
-const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, 460, 24);
-const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 232, 460, 20);
-const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 256, 200, 24);
-const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 286, 440, 44);
+const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
+// The tray check box is two rows high (its German text wraps), and the status line below the
+// hotkey field is four rows high (the longest message needs four in German).
+const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 44);
+const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 252, CONTENT_W, 20);
+const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 276, 200, 24);
+const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 306, CONTENT_W - 20, 80);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`StartupPanel::controls_in_row_order`] as an **array of the same length**, so adding to only
@@ -115,6 +119,10 @@ const STARTUP_IDS: [i32; 11] = [
 ];
 
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle.
+const BS_MULTILINE: u32 = 0x2000;
+const BS_TOP: u32 = 0x0400;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
@@ -232,7 +240,13 @@ pub fn create_with(
     let register_check = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-startup-register-check"))
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)
+                | WINDOW_STYLE(BS_MULTILINE)
+                | WINDOW_STYLE(BS_TOP),
+        )
         .rect(
             ROW_REGISTER.0,
             ROW_REGISTER.1,
@@ -257,7 +271,13 @@ pub fn create_with(
     let tray_check = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-startup-tray-check"))
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)
+                | WINDOW_STYLE(BS_MULTILINE)
+                | WINDOW_STYLE(BS_TOP),
+        )
         .rect(ROW_TRAY.0, ROW_TRAY.1, ROW_TRAY.2, ROW_TRAY.3)
         .id(ID_STARTUP_TRAY_CHECK)
         .build()?;
@@ -594,13 +614,76 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{ResidentConfig, WindowConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use crate::presentation::keyboard::binding::Chord;
-    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_E, VK_F9, VK_F12};
     use windows::Win32::UI::WindowsAndMessaging::BN_CLICKED;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_line_fits_in_every_catalog("settings-startup-label", ROW_LABEL.2, 0);
+        lc::assert_check_fits_in_every_catalog("settings-startup-restore", ROW_RESTORE.2);
+        lc::assert_check_fits_in_every_catalog("settings-startup-folder", ROW_FOLDER.2);
+        lc::assert_check_fits_in_every_catalog("settings-startup-home", ROW_HOME.2);
+        lc::assert_button_fits_in_every_catalog("settings-startup-browse", ROW_BROWSE.2);
+        lc::assert_check_fits_in_every_catalog("settings-startup-register-check", ROW_REGISTER.2);
+        lc::assert_wrapping_check_fits_in_every_catalog(
+            "settings-startup-tray-check",
+            ROW_TRAY.2,
+            ROW_TRAY.3,
+        );
+        lc::assert_line_fits_in_every_catalog(
+            "settings-startup-hotkey-label",
+            ROW_HOTKEY_LABEL.2,
+            0,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-startup-hotkey-note",
+            ROW_HOTKEY_STATUS.2,
+            ROW_HOTKEY_STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-startup-hotkey-invalid-modifier",
+            ROW_HOTKEY_STATUS.2,
+            ROW_HOTKEY_STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-startup-hotkey-invalid-reserved",
+            ROW_HOTKEY_STATUS.2,
+            ROW_HOTKEY_STATUS.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-startup-hotkey-invalid-key",
+            ROW_HOTKEY_STATUS.2,
+            ROW_HOTKEY_STATUS.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            ROW_LABEL,
+            ROW_RESTORE,
+            ROW_FOLDER,
+            ROW_HOME,
+            ROW_FOLDER_EDIT,
+            ROW_BROWSE,
+            ROW_REGISTER,
+            ROW_TRAY,
+            ROW_HOTKEY_LABEL,
+            ROW_HOTKEY,
+            ROW_HOTKEY_STATUS,
+        ]);
+    }
+    use crate::domain::config::{ResidentConfig, WindowConfig};
+    use std::cell::{Cell, RefCell};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_E, VK_F9, VK_F12};
 
     fn config_with(startup_location: Option<&str>, startup_folder: Option<&str>) -> Config {
         Config {
