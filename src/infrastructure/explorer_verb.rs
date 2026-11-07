@@ -173,13 +173,15 @@ impl HkcuVerbRegistrar {
             }
             changed = true;
 
-            let key = RegKey::open_for_write(HKEY_CURRENT_USER, &verb_path)
-                .map_err(|e| format!("failed to open/create {verb_path}: {e:?}"))?;
-            key.set_string("", label)?;
-            key.set_string("Icon", &icon)?;
+            // The command first and the label last: a failure midway then leaves no entry that is
+            // shown in the menu but starts nothing.
             RegKey::open_for_write(HKEY_CURRENT_USER, &command_path)
                 .map_err(|e| format!("failed to open/create {command_path}: {e:?}"))?
                 .set_string("", &command)?;
+            let key = RegKey::open_for_write(HKEY_CURRENT_USER, &verb_path)
+                .map_err(|e| format!("failed to open/create {verb_path}: {e:?}"))?;
+            key.set_string("Icon", &icon)?;
+            key.set_string("", label)?;
         }
         Ok(changed)
     }

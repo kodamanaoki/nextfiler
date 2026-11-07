@@ -619,8 +619,8 @@ fn has_children(id: &str) -> bool {
 /// The index of the root group that the node at `index` belongs to (`index` itself if it is a
 /// root).
 ///
-/// The tree "expands only the selected group" (#2589). Opening everything makes 14 groups and 38
-/// leaves, 52 rows, which do not fit in a tree of the panel height. Every time the selection
+/// The tree "expands only the selected group" (#2589). Opening every group makes more rows than fit
+/// in a tree of the panel height (the counts are in `configuration.md` §3.1). Every time the selection
 /// changes, this function looks up the root, and the other roots are collapsed. An `index` out of range is
 /// returned as is.
 pub fn root_of(index: usize) -> usize {

@@ -3383,8 +3383,8 @@ The example above is the default configuration itself.
 - It is reflected immediately on OK of the settings dialog (`SettingsChanged`) (no restart
   needed). The child id for assistive technology is the declaration order of the primary button
   row of the effective configuration + "…".
-- It can be edited in the settings dialog "Customize › Command bar" (panel index 49, the end of
-  `CATEGORIES`) (#2605).
+- It can be edited in the settings dialog "Customize › Command bar" (panel index 50; see
+  [3.1](#31-overall-structure)) (#2605).
   - Layout: a search edit + a ListView of candidates (icon + name; the wired = `in_palette` built-in
     commands, and the not-yet-placed ones among the user-defined commands that have an alias) +
     the "Add to bar" and "Add to "…" menu" buttons + a ListView of the order (the buttons of the
@@ -4092,8 +4092,14 @@ the catalog key `shell-context-menu-verb`; the default value of each `NextFiler`
   registry every time, and nothing is stored in `config.toml`. The registry can be changed from
   outside (by hand, by another copy of NextFiler), so a copy in the config would drift from it. As
   a consequence the state is **not carried by settings export / import** ([3.4](#34-exporting-and-importing-settings)).
-- **Partial = unregistered.** If only some of the three keys exist, or one of them is incomplete,
-  the panel shows the check box unchecked.
+- **Partial = unregistered.** The registration counts only when all three `command` keys carry a
+  command line; otherwise the panel shows the check box unchecked. A missing label or `Icon` alone
+  is not detected, but it is rewritten by the next OK with the box checked. `register` writes the
+  `command` key before the label, so a failure midway never leaves an entry that is shown but starts
+  nothing.
+- **NextFiler's own context menu.** The verb also appears in the shell menu that NextFiler's
+  context menu nests under "More" (#797). Choosing it there starts a second process that hands the
+  folder to the running window as a new tab, the same as from Explorer, so it is left as it is.
 - **Written only on OK.** While the box is checked, every OK rewrites all three keys; this is also
   the repair after the exe is moved (the `command` points at the old path until OK is pressed
   again). When unchecked, the panel removes the verb only if it was registered when the dialog was
