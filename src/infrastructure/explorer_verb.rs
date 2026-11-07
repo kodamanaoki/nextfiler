@@ -377,6 +377,26 @@ mod tests {
         );
     }
 
+    /// Unregistering a partial registration removes what is left. The panel reads it as
+    /// unregistered and opens unchecked, so this is the only way its entries leave Explorer
+    /// (PR #2991 review).
+    #[test]
+    fn unregistering_a_partial_registration_removes_what_is_left() {
+        let (registrar, _cleanup) = test_registrar();
+        registrar.register(Path::new(EXE), "Open").unwrap();
+        delete_tree(HKEY_CURRENT_USER, &registrar.verb_key("Drive")).unwrap();
+        assert!(!registrar.is_registered());
+
+        assert!(registrar.unregister().unwrap(), "two keys were left");
+        for target in &TARGETS {
+            assert!(
+                RegKey::open(HKEY_CURRENT_USER, &registrar.verb_key(target.class)).is_none(),
+                "{}: left behind",
+                target.class
+            );
+        }
+    }
+
     /// Unregistering what was never registered succeeds, reports no change and **creates no key**
     /// (the same rule as the startup registration, #2698).
     #[test]

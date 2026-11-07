@@ -4102,9 +4102,10 @@ the catalog key `shell-context-menu-verb`; the default value of each `NextFiler`
   folder to the running window as a new tab, the same as from Explorer, so it is left as it is.
 - **Written only on OK.** While the box is checked, every OK rewrites all three keys; this is also
   the repair after the exe is moved (the `command` points at the old path until OK is pressed
-  again). When unchecked, the panel removes the verb only if it was registered when the dialog was
-  opened. Unregistering deletes only the three `NextFiler` verb keys; the `shell` keys above them
-  are left alone.
+  again). While unchecked, every OK removes whatever is left — including a partial registration,
+  which opens unchecked and could otherwise never be removed from the panel. Unregistering what is
+  absent only reads (no key is created, no notification is sent). Unregistering deletes only the
+  three `NextFiler` verb keys; the `shell` keys above them are left alone.
 - **HKCU only.** No UAC prompt and no admin rights are needed, and HKLM is never touched.
 - **Notification only on change.** `SHChangeNotify(SHCNE_ASSOCCHANGED)` is sent only when a write
   actually changed something, so an OK that changes nothing does not make Explorer refresh.
