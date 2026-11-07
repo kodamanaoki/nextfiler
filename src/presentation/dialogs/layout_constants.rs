@@ -287,7 +287,8 @@ pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i
 fn fill_placeables(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("{ $") {
+    // The catalogs write a placeable both ways, with and without the spaces.
+    while let Some(start) = rest.find("{ $").into_iter().chain(rest.find("{$")).min() {
         out.push_str(&rest[..start]);
         match rest[start..].find('}') {
             Some(end) => {
@@ -323,7 +324,9 @@ fn for_every_catalog_font(
     for locale in catalog_locales() {
         let mut text = ftl_message(&locale, key);
         for (name, sample) in samples {
-            text = text.replace(&format!("{{ ${name} }}"), sample);
+            text = text
+                .replace(&format!("{{ ${name} }}"), sample)
+                .replace(&format!("{{${name}}}"), sample);
         }
         let text = fill_placeables(&text);
         for dpi in [96, 120, 144, 192] {
@@ -340,6 +343,13 @@ fn for_every_catalog_font(
             }
         }
     }
+}
+
+#[test]
+fn fill_placeables_fills_both_spellings() {
+    assert_eq!(fill_placeables("a { $n } b {$m} c"), "a 9999 b 9999 c");
+    assert_eq!(fill_placeables("{$m}{ $n }"), "99999999");
+    assert_eq!(fill_placeables("no placeable"), "no placeable");
 }
 
 /// Panics if two of `rects` (`(x, y, width, height)`, at 96 DPI) overlap in both directions (test
