@@ -584,9 +584,9 @@ mod tests {
             .expect("a day period")
             .resolve_in(&MidnightDstZone)
             .expect("resolved despite the skipped midnight");
-        let switch = utc(2026, 9, 6, 4);
+        let switch = utc(2026, 9, 6, 3, 30);
         // The next day starts at 00:00 on the daylight offset (UTC-3).
-        let next_day = utc(2026, 9, 7, 3);
+        let next_day = utc(2026, 9, 7, 3, 0);
         assert!(range.contains(switch));
         assert!(!range.contains(switch - Duration::from_secs(1)));
         assert!(range.contains(next_day - Duration::from_secs(1)));

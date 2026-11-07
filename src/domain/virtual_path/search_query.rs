@@ -28,7 +28,9 @@ use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
 use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::name_matcher::{self, NameMatcher};
-use chrono::{Local, LocalResult, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone};
+use chrono::{
+    Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
+};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -510,7 +512,7 @@ impl SearchQuery {
 
     /// [`matcher`](Self::matcher) with the dates resolved in `tz` (the tests pass a zone with DST,
     /// #2994). The metadata conditions stay on `Local`; `taken:` has its own seam
-    /// (`TakenCondition::resolve_in`).
+    /// (`TakenFilter::resolve_in`).
     fn matcher_in<Tz: TimeZone>(&self, tz: &Tz) -> SearchMatcher<'_> {
         SearchMatcher {
             query: self,
@@ -1045,9 +1047,12 @@ pub fn format_date(date: NaiveDate) -> String {
 ///
 /// - 00:00 exists once → that instant.
 /// - 00:00 occurs twice (a DST switch turns the clock back over midnight) → the earlier one.
-/// - 00:00 is skipped (a DST switch jumps from 23:59:59 to 01:00, as in Chile, Cuba or Lebanon) →
-///   the switch instant itself, which is 00:00 on the offset in force just before it. It is the
-///   first instant whose local date is `date`, so the boundary stays inside the requested day.
+/// - 00:00 is skipped (a DST switch jumps the clock over midnight, as in Chile, Cuba or Lebanon) →
+///   the switch instant itself: the first instant whose local date is `date`, so the boundary
+///   stays inside the requested day. It is searched for rather than computed as "00:00 on the
+///   offset in force before the switch", because the gap need not start at exactly 00:00 —
+///   Windows records Chile's switch at 23:59:59.999, and a gap that opened at 23:30 would put that
+///   computed instant 30 minutes into the day.
 ///
 /// Before #2994 a skipped midnight gave `None`, which the callers read as "no condition"
 /// (`after:` / `before:` let every item through) or "unresolvable period" (`taken:` matched
@@ -1058,25 +1063,42 @@ pub(super) fn start_of_day_in<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Option<
     match tz.from_local_datetime(&midnight) {
         LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Some(SystemTime::from(dt)),
         LocalResult::None => {
-            // The offset a day earlier is the one the clock had when it reached this midnight
-            // (no zone switches twice within a day).
+            // 00:00 on the offset in force a day earlier lies after the switch (the clock jumped
+            // past it), so its local date is already `date`; a day before that it is not. The
+            // local date only moves forward across a forward switch, so bisect between the two
+            // (about 47 steps down to a nanosecond, once per query).
             let day_before = midnight.checked_sub_signed(TimeDelta::days(1))?;
             let before = tz.from_local_datetime(&day_before).earliest()?;
             let offset = TimeDelta::seconds(i64::from(before.offset().fix().local_minus_utc()));
-            let switch_utc = midnight.checked_sub_signed(offset)?;
-            Some(SystemTime::from(tz.from_utc_datetime(&switch_utc)))
+            let mut hi = midnight.checked_sub_signed(offset)?;
+            let mut lo = hi.checked_sub_signed(TimeDelta::days(1))?;
+            let local_date = |utc: &NaiveDateTime| tz.from_utc_datetime(utc).date_naive();
+            if local_date(&hi) != date || local_date(&lo) >= date {
+                return None;
+            }
+            while hi - lo > TimeDelta::nanoseconds(1) {
+                let mid = lo + (hi - lo) / 2;
+                if local_date(&mid) >= date {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Some(SystemTime::from(tz.from_utc_datetime(&hi)))
         }
     }
 }
 
-/// A time zone for verification whose DST switches happen at midnight (#2994).
+/// A time zone for verification whose DST switches move the clock over midnight (#2994).
 ///
 /// The development machine (JST) has no DST, so `Local` never passes through these branches; the
 /// date conditions take the zone as a type parameter and the tests plug this one in. It imitates
 /// Chile (standard UTC-4, DST UTC-3) and has only the switches of 2026:
 ///
 /// - Back: 2026-04-05 04:00 UTC (local 01:00 → 00:00). **00:00 to 01:00 occurs twice.**
-/// - Forward: 2026-09-06 04:00 UTC (local 00:00 → 01:00). **00:00 to 01:00 does not exist.**
+/// - Forward: 2026-09-06 03:30 UTC (local 2026-09-05 23:30 → 2026-09-06 00:30). **23:30 to 00:30
+///   does not exist.** The gap opens before midnight on purpose: a resolution that takes "00:00 on
+///   the old offset" lands 30 minutes after the switch, and only an off-midnight gap shows it.
 #[cfg(test)]
 pub(super) mod midnight_dst_zone {
     use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
@@ -1093,21 +1115,21 @@ pub(super) mod midnight_dst_zone {
         FixedOffset::east_opt(-3 * 3600).expect("daylight offset")
     }
 
-    fn naive(y: i32, mo: u32, d: u32, h: u32) -> NaiveDateTime {
+    fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, mo, d)
-            .and_then(|date| date.and_hms_opt(h, 0, 0))
+            .and_then(|date| date.and_hms_opt(h, mi, 0))
             .expect("boundary")
     }
 
     /// An instant given in UTC.
-    pub fn utc(y: i32, mo: u32, d: u32, h: u32) -> SystemTime {
-        SystemTime::from(Utc.from_utc_datetime(&naive(y, mo, d, h)))
+    pub fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> SystemTime {
+        SystemTime::from(Utc.from_utc_datetime(&naive(y, mo, d, h, mi)))
     }
 
-    /// The local wall clock of an instant in this zone, as `(date, hour)`.
-    pub fn wall(t: SystemTime) -> (NaiveDate, u32) {
+    /// The local wall clock of an instant in this zone, as `(date, hour, minute)`.
+    pub fn wall(t: SystemTime) -> (NaiveDate, u32, u32) {
         let dt = chrono::DateTime::<Utc>::from(t).with_timezone(&MidnightDstZone);
-        (dt.date_naive(), dt.hour())
+        (dt.date_naive(), dt.hour(), dt.minute())
     }
 
     impl TimeZone for MidnightDstZone {
@@ -1126,13 +1148,13 @@ pub(super) mod midnight_dst_zone {
             &self,
             local: &NaiveDateTime,
         ) -> MappedLocalTime<FixedOffset> {
-            if *local < naive(2026, 4, 5, 0) {
+            if *local < naive(2026, 4, 5, 0, 0) {
                 MappedLocalTime::Single(daylight())
-            } else if *local < naive(2026, 4, 5, 1) {
+            } else if *local < naive(2026, 4, 5, 1, 0) {
                 MappedLocalTime::Ambiguous(daylight(), standard())
-            } else if *local < naive(2026, 9, 6, 0) {
+            } else if *local < naive(2026, 9, 5, 23, 30) {
                 MappedLocalTime::Single(standard())
-            } else if *local < naive(2026, 9, 6, 1) {
+            } else if *local < naive(2026, 9, 6, 0, 30) {
                 MappedLocalTime::None
             } else {
                 MappedLocalTime::Single(daylight())
@@ -1144,7 +1166,7 @@ pub(super) mod midnight_dst_zone {
         }
 
         fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
-            if *utc >= naive(2026, 4, 5, 4) && *utc < naive(2026, 9, 6, 4) {
+            if *utc >= naive(2026, 4, 5, 4, 0) && *utc < naive(2026, 9, 6, 3, 30) {
                 standard()
             } else {
                 daylight()
@@ -1165,15 +1187,15 @@ mod tests {
 
     /// A day whose 00:00 is skipped starts at the switch instant — the first instant whose local
     /// date is that day. Fails if the resolution returns `None` (the pre-#2994 behaviour) or lands
-    /// on another instant.
+    /// on another instant (taking "00:00 on the old offset" gives 04:00 UTC, 30 minutes late).
     #[test]
     fn start_of_day_on_a_skipped_midnight_is_the_switch_instant() {
         let start = start_of_day_in(&MidnightDstZone, date("2026-09-06")).expect("resolved");
-        assert_eq!(start, utc(2026, 9, 6, 4));
+        assert_eq!(start, utc(2026, 9, 6, 3, 30));
         assert_eq!(
             wall(start),
-            (date("2026-09-06"), 1),
-            "the clock reads 01:00"
+            (date("2026-09-06"), 0, 30),
+            "the clock reads 00:30"
         );
         assert_eq!(
             wall(start - Duration::from_secs(1)).0,
@@ -1188,7 +1210,7 @@ mod tests {
         let start = start_of_day_in(&MidnightDstZone, date("2026-04-05")).expect("resolved");
         assert_eq!(
             start,
-            utc(2026, 4, 5, 3),
+            utc(2026, 4, 5, 3, 0),
             "00:00 on the daylight offset (UTC-3)"
         );
         assert_eq!(wall(start - Duration::from_secs(1)).0, date("2026-04-04"));
@@ -1198,9 +1220,9 @@ mod tests {
     /// switch instant. Fails if the condition is dropped (every item passes).
     #[test]
     fn after_and_before_still_filter_on_a_skipped_midnight() {
-        let switch = utc(2026, 9, 6, 4);
+        let switch = utc(2026, 9, 6, 3, 30);
         let just_before = switch - Duration::from_secs(1);
-        let a_week_earlier = utc(2026, 8, 30, 12);
+        let a_week_earlier = utc(2026, 8, 30, 12, 0);
 
         let q = SearchQuery {
             modified_since: Some(date("2026-09-06")),
