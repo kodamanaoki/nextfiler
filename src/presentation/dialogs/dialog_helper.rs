@@ -347,6 +347,26 @@ impl DialogHelper {
             .collect()
     }
 
+    /// Like [`Self::calc_right_aligned_buttons`], for buttons of different `widths` (at 96 DPI),
+    /// given from the leftmost (#2988). A dialog whose buttons need more than [`BUTTON_WIDTH`] in
+    /// some catalog gives each of them only what its text asks for.
+    pub fn right_aligned_button_xs(dialog_width: i32, widths: &[i32], dpi: u32) -> Vec<i32> {
+        let s = |v: i32| v * dpi as i32 / 96;
+        let mut x = dialog_width - s(MARGIN_RIGHT);
+        let mut xs: Vec<i32> = widths
+            .iter()
+            .rev()
+            .map(|&width| {
+                x -= s(width);
+                let left = x;
+                x -= s(BUTTON_GAP);
+                left
+            })
+            .collect();
+        xs.reverse();
+        xs
+    }
+
     /// Creates the OK/Cancel buttons.
     ///
     /// The button width and height are scaled by `dpi` (passing 96 means no scaling).
@@ -635,6 +655,39 @@ mod tests {
         CreateWindowExW, DestroyWindow, GWL_STYLE, GetDlgItem, GetNextDlgTabItem,
         GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP, WS_TABSTOP,
     };
+
+    #[test]
+    fn right_aligned_button_xs_keeps_margins_and_gaps() {
+        for dpi in [96, 120, 144, 192] {
+            let scale = |v: i32| v * dpi as i32 / 96;
+            let widths = [136, 123, 155, BUTTON_WIDTH];
+            let dialog_width = scale(600);
+            let xs = DialogHelper::right_aligned_button_xs(dialog_width, &widths, dpi);
+
+            assert_eq!(xs.len(), widths.len());
+            for i in 0..widths.len() - 1 {
+                assert_eq!(
+                    xs[i] + scale(widths[i]) + scale(BUTTON_GAP),
+                    xs[i + 1],
+                    "button {i} at {dpi} DPI"
+                );
+            }
+            assert_eq!(
+                xs[3] + scale(BUTTON_WIDTH) + scale(MARGIN_RIGHT),
+                dialog_width
+            );
+        }
+    }
+
+    #[test]
+    fn right_aligned_button_xs_matches_the_equal_width_form() {
+        for dpi in [96, 120, 144, 192] {
+            assert_eq!(
+                DialogHelper::right_aligned_button_xs(1000, &[BUTTON_WIDTH; 3], dpi),
+                DialogHelper::calc_right_aligned_buttons(1000, 3, dpi)
+            );
+        }
+    }
     use windows::core::w;
 
     /// Fits the result of the centering into the work area (#1537). On a real machine with the
