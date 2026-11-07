@@ -101,76 +101,12 @@ impl StartupRegistrar for RunKeyRegistrar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use windows::Win32::Foundation::ERROR_KEY_DELETED;
-    use windows::Win32::System::Registry::RegDeleteKeyW;
-    use windows::core::PCWSTR;
+    use crate::infrastructure::registry::test_keys::{Cleanup, create_subkey};
 
-    /// An RAII guard that cleans up the subkey a test created, whether it succeeded or failed.
-    /// **It never touches the real [`RUN_SUBKEY`]** (it targets only the test-only subkey).
-    struct CleanupGuard(String);
-
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            // Delete from the leaf up to the parents. If another test's leaf remains under a
-            // parent, `RegDeleteKeyW` simply fails, and the side that deletes last cleans up the
-            // parent that became empty (so `Software\NextFiler\Tests` is not left on the
-            // development machine). Nothing above `TEST_ROOT` is deleted.
-            let mut subkey = self.0.as_str();
-            loop {
-                let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
-                }
-                match subkey.rsplit_once('\\') {
-                    Some((parent, _)) if parent.starts_with(TEST_ROOT) => subkey = parent,
-                    _ => break,
-                }
-            }
-        }
-    }
-
-    /// The root of the test-only subkeys. The guard deletes up to here (`Software\NextFiler` is
-    /// kept).
-    const TEST_ROOT: &str = r"Software\NextFiler\Tests";
-
-    /// Makes a test-only subkey name that does not collide even when run in parallel.
+    // The test-only keys and their race-safe creation and cleanup (#2698) are shared with the
+    // Explorer verb tests in `registry::test_keys`. They **never touch the real [`RUN_SUBKEY`]**.
     fn unique_test_subkey() -> String {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        format!(
-            r"{TEST_ROOT}\StartupRegistration\{}-{}",
-            std::process::id(),
-            n
-        )
-    }
-
-    /// **Creates the leaf** of the test-only subkey. The shared parents (`Tests` /
-    /// `StartupRegistration`) are deleted by the [`CleanupGuard`] of another test (whether run in
-    /// parallel in the same process or by `cargo test` in another worktree) at the moment they
-    /// become empty, so if a parent is deleted while the leaf is being created, `RegCreateKeyExW`
-    /// fails with `ERROR_KEY_DELETED` (#2698). It retries only for that code. **Other codes fail
-    /// without retrying** (retrying without telling them apart would swallow real failures).
-    ///
-    /// Once the leaf exists, a parent that has a subkey cannot be deleted by `RegDeleteKeyW`, so
-    /// the later `set_registered` / `is_registered` do not run into this race.
-    ///
-    /// Each retry writes one line to standard error. Counting with `--nocapture` confirms how many
-    /// times the gatekeeper actually worked (= how many times it would have failed without it).
-    fn create_test_subkey(subkey: &str) {
-        const MAX_ATTEMPTS: u32 = 100;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match RegKey::open_for_write(HKEY_CURRENT_USER, subkey) {
-                Ok(_) => return,
-                Err(e) if e == ERROR_KEY_DELETED => {
-                    eprintln!(
-                        "create_test_subkey: ERROR_KEY_DELETED, retrying (attempt {attempt})"
-                    );
-                }
-                Err(e) => panic!("failed to create test subkey {subkey}: {e:?}"),
-            }
-        }
-        panic!("failed to create test subkey {subkey}: ERROR_KEY_DELETED {MAX_ATTEMPTS} times");
+        crate::infrastructure::registry::test_keys::unique_subkey("StartupRegistration")
     }
 
     /// `--tray` is appended after the quoted exe (#2191). If the switch drops, it goes back to the
@@ -187,8 +123,8 @@ mod tests {
     #[test]
     fn registering_writes_and_unregistering_removes_the_run_value() {
         let subkey = unique_test_subkey();
-        let _cleanup = CleanupGuard(subkey.clone());
-        create_test_subkey(&subkey);
+        let _cleanup = Cleanup::new(&subkey);
+        create_subkey(&subkey);
         let registrar = RunKeyRegistrar::at(subkey.clone());
 
         assert!(!registrar.is_registered());
@@ -214,8 +150,8 @@ mod tests {
     #[test]
     fn unregistering_an_absent_value_is_ok() {
         let subkey = unique_test_subkey();
-        let _cleanup = CleanupGuard(subkey.clone());
-        create_test_subkey(&subkey);
+        let _cleanup = Cleanup::new(&subkey);
+        create_subkey(&subkey);
         let registrar = RunKeyRegistrar::at(subkey);
 
         assert!(registrar.set_registered(false).is_ok());
@@ -227,7 +163,7 @@ mod tests {
     #[test]
     fn unregistering_does_not_create_the_key() {
         let subkey = unique_test_subkey();
-        let _cleanup = CleanupGuard(subkey.clone());
+        let _cleanup = Cleanup::new(&subkey);
         let registrar = RunKeyRegistrar::at(subkey.clone());
 
         assert!(registrar.set_registered(false).is_ok());

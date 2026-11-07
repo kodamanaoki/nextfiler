@@ -50,6 +50,7 @@ pub mod panel_config_list;
 pub mod panel_confirm_before;
 pub mod panel_diff;
 pub mod panel_editor;
+pub mod panel_explorer_integration;
 pub mod panel_file_operations;
 pub mod panel_font;
 pub mod panel_global_hide;
@@ -160,6 +161,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_startup::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // Explorer integration (#1398). "Open with NextFiler" in Explorer's context menu; the state is
+    // the HKCU registration, not config.
+    CategorySpec {
+        id: "explorer-integration",
+        i18n_key: "dialog-settings-category-explorer-integration",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, _deps| {
+            panel_explorer_integration::create(hwnd, font, dpi)
         }),
     },
     // Backup (#1504; exporting / importing the whole set of settings). It is an operation executed
@@ -608,8 +619,8 @@ fn has_children(id: &str) -> bool {
 /// The index of the root group that the node at `index` belongs to (`index` itself if it is a
 /// root).
 ///
-/// The tree "expands only the selected group" (#2589). Opening everything makes 14 groups and 38
-/// leaves, 52 rows, which do not fit in a tree of the panel height. Every time the selection
+/// The tree "expands only the selected group" (#2589). Opening every group makes more rows than fit
+/// in a tree of the panel height (the counts are in `configuration.md` §3.1). Every time the selection
 /// changes, this function looks up the root, and the other roots are collapsed. An `index` out of range is
 /// returned as is.
 pub fn root_of(index: usize) -> usize {
@@ -860,7 +871,15 @@ mod tests {
     #[test]
     fn the_tree_matches_the_approved_layout() {
         let expected: &[(&str, &[&str])] = &[
-            ("general", &["language", "startup", "settings-transfer"]),
+            (
+                "general",
+                &[
+                    "language",
+                    "startup",
+                    "explorer-integration",
+                    "settings-transfer",
+                ],
+            ),
             ("view", &["layout", "list", "icons", "preview", "watch"]),
             ("appearance", &["theme", "font"]),
             ("filter", &["global-hide", "saved-filters"]),

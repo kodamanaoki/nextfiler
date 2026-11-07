@@ -32,6 +32,7 @@ pub mod dropbox_filesystem;
 pub mod elevation_trust;
 pub mod everything_search;
 pub mod explorer_launch;
+pub mod explorer_verb;
 pub mod external_app_launch;
 pub mod external_open;
 pub mod filetime_utils;

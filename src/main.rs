@@ -54,7 +54,11 @@ fn show_forward_error() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    logging::init()?;
+    // A log that cannot be opened (a read-only folder) must not stop the app: before #1398 this
+    // returned the error and the process exited before showing a window.
+    if let Err(e) = logging::init() {
+        eprintln!("logging is disabled: {e}");
+    }
 
     // Initialize the settings and i18n first. To show an i18n-ized error dialog when forwarding
     // fails in a single instance, this is done before the single-instance decision (#487 P2).

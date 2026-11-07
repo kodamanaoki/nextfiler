@@ -286,6 +286,7 @@ src/
 │   ├── restart_manager.rs         # Querying the processes that hold a file (Restart Manager, #1348)
 │   ├── power.rs                   # Power operations (sleep / hibernate / shutdown, #1460)
 │   ├── startup_registration.rs    # Automatic start at sign-in (startup registration, #1441)
+│   ├── explorer_verb.rs           # "Open with NextFiler" in the Explorer context menu (HKCU shell verb, #1398)
 │   ├── keyboard_layout.rs         # Determining the installed keyboard layout (#1529)
 │   ├── jump_list.rs               # Registering the taskbar Jump List (#799)
 │   ├── registry.rs                # Shared wrapper for reading the Windows registry
@@ -768,6 +769,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `diff_tool.rs` / `diff_temp.rs`             | Detecting and launching the external diff tool (WinMerge is the default candidate) (#1382), and the temporary storage for remote files fetched to hand to it |
 | `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading, writing and deleting `Zone.Identifier` (Mark of the Web) (#1373; writing marks the copies fetched for opening, #2896) |
 | `restart_manager.rs` / `power.rs` / `startup_registration.rs` | Querying the processes that hold a file (Restart Manager, #1348), power operations (sleep / hibernate / shutdown, #1460), and automatic start at sign-in (`Run` under HKCU, #1441) |
+| `explorer_verb.rs` | "Open with NextFiler" in the Explorer context menu (the shell verb under HKCU, #1398) |
 | `keyboard_layout.rs` / `wic_image.rs`       | Determining the installed keyboard layout (once at first launch, #1529), and the shared image decoding through WIC (full-size preview #795, thumbnails of images in archives #1445) |
 | `image_rotate.rs` / `replace_file.rs`       | Rotating the image file itself (#2016. JPEG is rotated as DCT coefficients with `BitmapTransform`, and dimensions that cannot be rotated losslessly are returned untouched. PNG/BMP use `IWICBitmapFlipRotator`. EXIF is carried over, the embedded thumbnail is removed, and the pixel dimensions are swapped), and the common handling that atomically replaces an existing file with the contents of a temporary file via `ReplaceFileW` (on failure it restores from the backup name. Shared with `zip_edit`) |
 | `jump_list.rs`                              | Registering the taskbar Jump List (#799, `ICustomDestinationList`). The application `jump_list` decides what goes in it |

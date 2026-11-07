@@ -127,7 +127,7 @@ impl DialogState {
     /// Expands only the group that the node at `index` belongs to and collapses the other groups
     /// (#2589).
     ///
-    /// Expanding every group makes 52 rows, which do not fit in the tree (height ~446px).
+    /// Expanding every group makes more rows than fit in the tree (height ~446px).
     /// Collapsing them shows the 14 root rows at once. The group of `index` itself is not
     /// collapsed, so the selected row is never hidden from the tree (collapsing a node that
     /// contains the selection moves the selection to its parent, and `TVN_SELCHANGED` is sent once

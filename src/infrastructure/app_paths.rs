@@ -50,6 +50,15 @@ pub fn virtual_trash_dir() -> PathBuf {
     data_dir().join("virtual-trash")
 }
 
+/// The folder of the log file (`logs`).
+///
+/// **Not relative to the current directory** (#1398): Explorer starts a verb on a drive with
+/// `System32` as the current directory, where `logs` cannot be created, and a relative path there
+/// stopped the app before it opened a window.
+pub fn log_dir() -> PathBuf {
+    data_dir().join("logs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +73,16 @@ mod tests {
         assert_eq!(config_file().parent(), folder_sizes_file().parent());
         assert_eq!(config_file().parent(), operation_log_file().parent());
         assert_eq!(config_file().parent(), Some(data_dir().as_path()));
+    }
+
+    /// The log folder is next to the executable, whatever the current directory is (#1398). A
+    /// relative `logs` resolved against `System32` when Explorer started a drive's verb, and the
+    /// app exited with "access denied" before showing a window.
+    #[test]
+    fn log_dir_is_next_to_the_executable_not_the_current_directory() {
+        assert!(log_dir().is_absolute(), "{}", log_dir().display());
+        assert_eq!(log_dir().parent(), Some(data_dir().as_path()));
+        assert_eq!(log_dir().file_name().unwrap(), "logs");
     }
 
     #[test]
