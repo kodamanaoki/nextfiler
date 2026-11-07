@@ -216,6 +216,11 @@ automatically.
 | `in:` | `&in=` (repeated for each start) | The start folders to search (#1400). Several can be given separated by `;`, and repeating `in:` adds to them. A relative path (`in:src;docs`) is resolved from the current folder, an absolute path (`in:D:\data`) is used as it is, and `D:` is resolved as the root of that drive. When specified, the current folder itself is no longer a start. If a start is below another start, they are merged into one (no duplicates). **Usable only for local starts** (a cloud or Recycle Bin start, or a specification in a URL, is refused with "Search folders (in:) cannot be specified for this location" and the like). The Location column is relative to the current folder for a start below the current folder, and `D\data\…` for a start outside it (the drive letter loses its `:`, because it also becomes the name of the destination folder of a hierarchy-preserving copy) |
 | `exclude:` | `&exclude=` | Exclusion patterns (#1400). The grammar is the same as "Copy / Move excluding patterns" (#1406): separated by `;`, matched with wildcards against one level of name, and a trailing `/` matches folders only (`exclude:node_modules/;*.tmp`). A matching file does not appear in the result, and a matching folder does not appear together with everything below it (the scan does not descend). Repeating adds to it. A value with a separator in the middle such as `a/b` is refused with a toast when the search is confirmed. A folder that contains excluded contents does not appear in the result of `empty:folders`. At a cloud start, to check the exclusion the application walks the items below instead of using the service's search (it cannot be combined with `content:`) |
 
+The dates of `after:` / `before:` / `taken:` are resolved to the instant the day starts in local
+time: 00:00, the earlier one when a DST switch makes 00:00 occur twice, and the switch instant itself
+when a DST switch skips 00:00 (#2994; before that such a day dropped `after:` / `before:` and made
+`taken:` match nothing).
+
 Common rules of the token grammar: it is `key:value` separated by spaces, and a token with an unknown
 key is left as it is in the search term. Even for a known key, if the value cannot be read the
 condition is treated as absent (the token itself is still consumed), and writing the same key twice

@@ -22,9 +22,10 @@
 //! # Periods of `taken:` and the time zone
 //!
 //! The date taken is a point in UTC (`System.Photo.DateTaken`), but a period is resolved in
-//! **local time** (with the same `local_start_of_day` resolution as `after:`; if DST makes 00:00
-//! occur twice, the earliest). A period becomes the half-open interval [00:00 at the start of the
-//! period, 00:00 at the start of the next period).
+//! **local time** (with the same `start_of_day_in` resolution as `after:`; if DST makes 00:00
+//! occur twice, the earliest, and if DST skips 00:00, the switch instant, #2994). A period becomes
+//! the half-open interval [the start of the period's first day, the start of the next period's
+//! first day).
 //!
 //! - A bare `taken:2024-05` = within that period
 //! - `>` = at or after the start of the next period, `>=` = at or after the start of the period
@@ -51,9 +52,9 @@
 //! [`MetadataConditions::write_query`] in one line each. A new key only needs to be added in
 //! this file.
 
-use super::search_query::local_start_of_day;
+use super::search_query::start_of_day_in;
 use crate::domain::item_metadata::{MetadataField, MetadataSortValues};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use std::time::SystemTime;
 
 const KEY_WIDTH: &str = "width";
@@ -273,11 +274,17 @@ impl TakenFilter {
         }
     }
 
-    /// Resolves to a half-open interval [lower, upper) (an end that is `None` is unbounded). If
-    /// 00:00 in local time cannot be resolved (it does not exist), the whole result is `None`.
+    /// Resolves to a half-open interval [lower, upper) in local time (an end that is `None` is
+    /// unbounded). The whole result is `None` only when a boundary date cannot be represented; a
+    /// day whose 00:00 is skipped by DST starts at the switch instant (#2994).
     fn resolve(&self) -> Option<TakenRange> {
-        let start = |p: &TakenPeriod| local_start_of_day(p.start_date()?);
-        let next = |p: &TakenPeriod| local_start_of_day(p.next_start_date()?);
+        self.resolve_in(&Local)
+    }
+
+    /// [`resolve`](Self::resolve) in `tz` (the tests pass a zone with DST).
+    fn resolve_in<Tz: TimeZone>(&self, tz: &Tz) -> Option<TakenRange> {
+        let start = |p: &TakenPeriod| start_of_day_in(tz, p.start_date()?);
+        let next = |p: &TakenPeriod| start_of_day_in(tz, p.next_start_date()?);
         Some(match self {
             Self::Exact(p) => TakenRange::new(Some(start(p)?), Some(next(p)?)),
             Self::Greater(p) => TakenRange::new(Some(next(p)?), None),
@@ -563,6 +570,27 @@ mod tests {
         assert!(CountFilter::Between(800, 1920).matches(800));
         assert!(CountFilter::Between(800, 1920).matches(1920));
         assert!(!CountFilter::Greater(5).matches(5));
+    }
+
+    /// A `taken:` period that starts on a day whose 00:00 is skipped by DST resolves, with the
+    /// lower bound at the switch instant (#2994). Fails if the resolution gives `None` — before
+    /// #2994 that made the condition match nothing.
+    #[test]
+    fn taken_period_starting_on_a_skipped_midnight_resolves() {
+        use crate::domain::virtual_path::search_query::midnight_dst_zone::{MidnightDstZone, utc};
+        use std::time::Duration;
+
+        let range = TakenFilter::parse("2026-09-06")
+            .expect("a day period")
+            .resolve_in(&MidnightDstZone)
+            .expect("resolved despite the skipped midnight");
+        let switch = utc(2026, 9, 6, 3, 30);
+        // The next day starts at 00:00 on the daylight offset (UTC-3).
+        let next_day = utc(2026, 9, 7, 3, 0);
+        assert!(range.contains(switch));
+        assert!(!range.contains(switch - Duration::from_secs(1)));
+        assert!(range.contains(next_day - Duration::from_secs(1)));
+        assert!(!range.contains(next_day));
     }
 
     #[test]
