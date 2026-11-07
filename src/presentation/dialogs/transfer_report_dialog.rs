@@ -108,17 +108,15 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// The button width. It **must be the same value as in
-/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**, so it uses that
-/// [`BUTTON_WIDTH`] as it is.
+/// The widths of [Retry] and [Close] (96 DPI) (#2988); pinned by
+/// `transfer_report_text_fits_every_catalog`.
 ///
-/// When its own value (110) was put here, on a real machine at 144 DPI **the right button stuck
-/// out of the client area by 3px and the two buttons overlapped by 3px** (a measurement; the text
-/// is not cut off, so it is hard to notice by eye). The positions are computed assuming the
-/// helper's 96 while only the drawing is done at 110 — **the moment the width is kept in two places
-/// the breakage is certain**. The sibling dialogs (`file_verify` / `sync_preview` / `connections`)
-/// all use 96; this was the only one that deviated.
-const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
+/// **The position and the drawn width both come from this one table**
+/// ([`DialogHelper::right_aligned_button_xs`]). When its own width (110) was kept next to positions
+/// computed for the helper's 96, on a real machine at 144 DPI the right button stuck out of the
+/// client area by 3px and the two buttons overlapped by 3px — the width must not be kept in two
+/// places.
+const BUTTON_WIDTHS: [i32; 2] = [170, 96];
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
@@ -202,7 +200,8 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_y = s(BUTTON_Y, dpi);
         for (index, (ctrl_id, text)) in [
             (ID_RETRY, crate::fl!("transfer-report-retry")),
@@ -215,7 +214,12 @@ impl DialogState {
                 .class(w!("BUTTON"))
                 .text(text)
                 .style(WS_CHILD | WS_VISIBLE)
-                .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
+                .rect_raw(
+                    btn_xs[index],
+                    btn_y,
+                    s(BUTTON_WIDTHS[index], dpi),
+                    s(BUTTON_H, dpi),
+                )
                 .id(*ctrl_id);
             // From the second button of the band on, they go in the same group so that the arrow
             // keys move to the neighbor.
@@ -503,14 +507,34 @@ mod tests {
         }
     }
 
+    /// Every caption fits the control that shows it, in every catalog (#2988): the two buttons
+    /// ([Retry] was cut off in en) and the three column headers (about 12 px of margin around the
+    /// text).
+    #[test]
+    fn transfer_report_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_line_fits_in_every_catalog,
+        };
+
+        assert_button_fits_in_every_catalog("transfer-report-retry", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTHS[1]);
+        for (key, width) in [
+            ("transfer-report-col-name", COL_WIDTHS[0]),
+            ("transfer-report-col-location", COL_WIDTHS[1]),
+            ("transfer-report-col-reason", COL_WIDTHS[2]),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+    }
+
     /// **The button band does not stick out of the client area and does not overlap its
     /// neighbor.**
     ///
-    /// The position is decided by [`DialogHelper::calc_right_aligned_buttons`] and the drawn width
-    /// by [`BUTTON_W`] — **keeping the width in two places breaks silently the moment the values
-    /// drift**. In fact, when its own 110 was put there, on a real machine at 144 DPI the right
-    /// button went 3px past the client right edge and the two overlapped by 3px. The text is not
-    /// cut off, so **a test that measures the length of the text does not catch it**.
+    /// The position and the drawn width both come from [`BUTTON_WIDTHS`] — **keeping the width in
+    /// two places breaks silently the moment the values drift**. In fact, when its own 110 was put
+    /// there, on a real machine at 144 DPI the right button went 3px past the client right edge and
+    /// the two overlapped by 3px. The text is not cut off, so **a test that measures the length of
+    /// the text does not catch it**.
     ///
     /// Several DPIs are checked to catch the differences that appear only with the rounding after
     /// scaling (this defect was found on a real machine at 144 DPI).
@@ -518,8 +542,7 @@ mod tests {
     fn the_button_row_fits_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
             let client = s(DIALOG_CLIENT_WIDTH, dpi);
-            let width = s(BUTTON_W, dpi);
-            let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
             assert_eq!(xs.len(), 2);
             assert!(
                 xs[0] >= 0,
@@ -527,16 +550,16 @@ mod tests {
                 xs[0]
             );
             assert!(
-                xs[0] + width <= xs[1],
+                xs[0] + s(BUTTON_WIDTHS[0], dpi) <= xs[1],
                 "{dpi} DPI: the buttons overlap (left {}..{}, right {})",
                 xs[0],
-                xs[0] + width,
+                xs[0] + s(BUTTON_WIDTHS[0], dpi),
                 xs[1]
             );
             assert!(
-                xs[1] + width <= client,
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) <= client,
                 "{dpi} DPI: the right button sticks out {} past the client right edge {client}",
-                xs[1] + width - client
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) - client
             );
         }
     }

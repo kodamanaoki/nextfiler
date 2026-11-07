@@ -37,7 +37,7 @@ use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
+use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 
 /// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
@@ -71,8 +71,11 @@ const MARGIN_LEFT: i32 = 20;
 /// The width of the label column. **The longest label is "Secret access key:"**, and neither the
 /// 100 of the WebDAV version nor even 130 was enough: the end was cut off on a real machine (150%
 /// DPI, Japanese) (adjusted by measurement).
-const LABEL_WIDTH: i32 = 165;
-const EDIT_X: i32 = 195;
+const LABEL_WIDTH: i32 = 210;
+const EDIT_X: i32 = MARGIN_LEFT + LABEL_WIDTH + 10; // 240
+/// This window's own client width: the shared one (400) plus the room the wider label column took,
+/// so the edit fields keep their 193 (#2988).
+const DIALOG_WIDTH: i32 = EDIT_X + 193 + 12; // 445
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
 const EDIT_HEIGHT: i32 = 22;
 const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT;
@@ -708,6 +711,36 @@ impl S3ConnectDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988). The secret key
+    /// label wrapped to a second line the row did not have.
+    #[test]
+    fn s3_connect_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog,
+        };
+
+        for key in [
+            "s3-connect-dialog-endpoint",
+            "s3-connect-dialog-port",
+            "s3-connect-dialog-region",
+            "s3-connect-dialog-path",
+            "s3-connect-dialog-access-key",
+            "s3-connect-dialog-secret-key",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL_WIDTH, 20);
+        }
+        assert_label_fits_in_every_catalog("s3-connect-dialog-plain-warning", CHECKBOX_WIDTH, 20);
+        for key in [
+            "s3-connect-dialog-use-tls",
+            "s3-connect-dialog-save-credentials",
+        ] {
+            assert_check_fits_in_every_catalog(key, CHECKBOX_WIDTH);
+        }
+        assert_button_fits_in_every_catalog("s3-connect-dialog-connect", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+    }
 
     #[test]
     fn test_normalize_host_strips_scheme_and_path() {

@@ -24,7 +24,7 @@ use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
+use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 
 // Control IDs
 const ID_SERVER_LABEL: i32 = 101;
@@ -46,10 +46,16 @@ const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 const MARGIN_LEFT: i32 = 20;
 const MARGIN_LEFT_CRED: i32 = 40; // The indent of the credentials labels
 const LABEL_WIDTH: i32 = 100;
-const EDIT_X: i32 = 130;
+/// The width of the credentials labels. The username label of ko needs 112 (#2988); pinned by
+/// `smb_connect_text_fits_every_catalog`.
+const CRED_LABEL_W: i32 = 116;
+const EDIT_X: i32 = MARGIN_LEFT_CRED + CRED_LABEL_W + 8; // 164
+/// This window's own client width: the shared one (400) plus the room the wider label column took,
+/// so the edit fields keep their 258 (#2988).
+const DIALOG_WIDTH: i32 = EDIT_X + 258 + 12; // 434
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X; // 258: edit right edge = button right edge
 const EDIT_HEIGHT: i32 = 22;
-const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 368
+const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 402
 const SERVER_Y: i32 = 20;
 const SHARE_Y: i32 = 55;
 const USE_CREDS_Y: i32 = 90;
@@ -200,7 +206,7 @@ impl DialogState {
         // The credentials fields — disabled in the initial state
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-username"))
-            .rect(MARGIN_LEFT_CRED, USER_Y + 2, 80, 20)
+            .rect(MARGIN_LEFT_CRED, USER_Y + 2, CRED_LABEL_W, 20)
             .id(ID_USER_LABEL)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -213,7 +219,7 @@ impl DialogState {
 
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-password"))
-            .rect(MARGIN_LEFT_CRED, PASS_Y + 2, 80, 20)
+            .rect(MARGIN_LEFT_CRED, PASS_Y + 2, CRED_LABEL_W, 20)
             .id(ID_PASS_LABEL)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -226,7 +232,7 @@ impl DialogState {
 
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-domain"))
-            .rect(MARGIN_LEFT_CRED, DOMAIN_Y + 2, 80, 20)
+            .rect(MARGIN_LEFT_CRED, DOMAIN_Y + 2, CRED_LABEL_W, 20)
             .id(ID_DOMAIN_LABEL)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -558,11 +564,29 @@ impl DialogHandler for DialogState {
                 CHECKBOX_WIDTH,
                 EDIT_HEIGHT,
             ),
-            (ID_USER_LABEL, MARGIN_LEFT_CRED, USER_Y + 2, 80, 20),
+            (
+                ID_USER_LABEL,
+                MARGIN_LEFT_CRED,
+                USER_Y + 2,
+                CRED_LABEL_W,
+                20,
+            ),
             (ID_USER_EDIT, EDIT_X, USER_Y, EDIT_WIDTH, EDIT_HEIGHT),
-            (ID_PASS_LABEL, MARGIN_LEFT_CRED, PASS_Y + 2, 80, 20),
+            (
+                ID_PASS_LABEL,
+                MARGIN_LEFT_CRED,
+                PASS_Y + 2,
+                CRED_LABEL_W,
+                20,
+            ),
             (ID_PASS_EDIT, EDIT_X, PASS_Y, EDIT_WIDTH, EDIT_HEIGHT),
-            (ID_DOMAIN_LABEL, MARGIN_LEFT_CRED, DOMAIN_Y + 2, 80, 20),
+            (
+                ID_DOMAIN_LABEL,
+                MARGIN_LEFT_CRED,
+                DOMAIN_Y + 2,
+                CRED_LABEL_W,
+                20,
+            ),
             (ID_DOMAIN_EDIT, EDIT_X, DOMAIN_Y, EDIT_WIDTH, EDIT_HEIGHT),
             (
                 ID_SAVE_CREDS,
@@ -696,6 +720,35 @@ impl SmbConnectDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988). The username label
+    /// of ko wrapped to a second line the row did not have.
+    #[test]
+    fn smb_connect_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog,
+        };
+
+        for key in ["smb-connect-dialog-server", "smb-connect-dialog-share"] {
+            assert_label_fits_in_every_catalog(key, LABEL_WIDTH, 20);
+        }
+        for key in [
+            "smb-connect-dialog-username",
+            "smb-connect-dialog-password",
+            "smb-connect-dialog-domain",
+        ] {
+            assert_label_fits_in_every_catalog(key, CRED_LABEL_W, 20);
+        }
+        for key in [
+            "smb-connect-dialog-use-credentials",
+            "smb-connect-dialog-save-credentials",
+        ] {
+            assert_check_fits_in_every_catalog(key, CHECKBOX_WIDTH);
+        }
+        assert_button_fits_in_every_catalog("smb-connect-dialog-connect", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+    }
 
     fn profile(username: Option<&str>, domain: Option<&str>) -> ConnectionProfile {
         ConnectionProfile {

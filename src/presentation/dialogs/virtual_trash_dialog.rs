@@ -65,10 +65,10 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
-/// The number of buttons in the right-aligned band (Restore, Delete, Empty all, Close).
-const RIGHT_BUTTONS: i32 = 4;
+/// The widths of the right-aligned band (Restore, Delete, Empty all, Close), at 96 DPI. The captions
+/// of en need 134 / 82 / 98 (#2988); pinned by `virtual_trash_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 4] = [140, 96, 104, 96];
 /// [Open folder] at the left edge. Its text is long, so it is wider than the buttons of the right
 /// band.
 const OPEN_FOLDER_W: i32 = 130;
@@ -215,11 +215,8 @@ impl DialogState {
         // all] is disabled when nothing is set aside. The default button is [Close] — Enter with
         // nothing chosen does nothing (Enter on a restorable selection restores in the `ID_OK`
         // arm).
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(
-            s(DIALOG_CLIENT_WIDTH, dpi),
-            RIGHT_BUTTONS,
-            dpi,
-        );
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let right = [
             (
                 ID_BTN_RESTORE,
@@ -249,7 +246,7 @@ impl DialogState {
                 .rect_raw(
                     btn_xs[i],
                     s(BUTTON_Y, dpi),
-                    s(BUTTON_W, dpi),
+                    s(BUTTON_WIDTHS[i], dpi),
                     s(BUTTON_H, dpi),
                 )
                 .id(ctrl_id);
@@ -267,7 +264,7 @@ impl DialogState {
             .rect_raw(
                 btn_xs[3],
                 s(BUTTON_Y, dpi),
-                s(BUTTON_W, dpi),
+                s(BUTTON_WIDTHS[3], dpi),
                 s(BUTTON_H, dpi),
             )
             .id(ID_BTN_CLOSE)
@@ -574,6 +571,23 @@ pub fn show(
 mod tests {
     use super::*;
 
+    /// The captions of the buttons fit their width in every catalog (#2988). [Restore] and
+    /// [Empty all] were cut off in en.
+    #[test]
+    fn virtual_trash_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_button_fits_in_every_catalog;
+
+        for (key, width) in [
+            ("virtual-trash-button-restore", BUTTON_WIDTHS[0]),
+            ("virtual-trash-button-discard", BUTTON_WIDTHS[1]),
+            ("virtual-trash-button-empty", BUTTON_WIDTHS[2]),
+            ("common-close", BUTTON_WIDTHS[3]),
+            ("virtual-trash-button-open-folder", OPEN_FOLDER_W),
+        ] {
+            assert_button_fits_in_every_catalog(key, width);
+        }
+    }
+
     fn row(status: RowStatus) -> VirtualTrashRow {
         VirtualTrashRow {
             entry: 0,
@@ -623,21 +637,20 @@ mod tests {
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
             let client = s(DIALOG_CLIENT_WIDTH, dpi);
-            let width = s(BUTTON_W, dpi);
-            let xs = DialogHelper::calc_right_aligned_buttons(client, RIGHT_BUTTONS, dpi);
-            assert_eq!(xs.len(), RIGHT_BUTTONS as usize);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
+            assert_eq!(xs.len(), BUTTON_WIDTHS.len());
             assert!(
                 s(MARGIN_H, dpi) + s(OPEN_FOLDER_W, dpi) < xs[0],
                 "{dpi} DPI: [Open folder] overlaps the right band"
             );
-            for pair in xs.windows(2) {
+            for (i, pair) in xs.windows(2).enumerate() {
                 assert!(
-                    pair[0] + width <= pair[1],
+                    pair[0] + s(BUTTON_WIDTHS[i], dpi) <= pair[1],
                     "{dpi} DPI: the buttons overlap each other"
                 );
             }
             assert!(
-                xs[xs.len() - 1] + width <= client,
+                xs[xs.len() - 1] + s(BUTTON_WIDTHS[BUTTON_WIDTHS.len() - 1], dpi) <= client,
                 "{dpi} DPI: a button extends past the right edge of the client area"
             );
         }

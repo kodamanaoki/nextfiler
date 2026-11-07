@@ -38,50 +38,47 @@ fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
 }
 
 /// Height of the label (at 96 DPI). Permanent deletion (#862) adds the "This cannot be undone."
-/// warning, so the sentence is too long for one line and two lines are reserved (a STATIC wraps
-/// by default). The heading (`summary`) of a conditional deletion (#2240) packs the count, the
-/// condition and a note into one sentence, so it is longer still and four lines are reserved.
+/// warning, and the heading (`summary`) of a conditional deletion (#2240) packs the count, the
+/// condition and a note into one sentence, so both take four lines (a STATIC wraps by default).
+///
+/// With a file name in it the plain sentence wraps as well, and the permanent one takes four lines
+/// in de (#2988), so these are the rows for a name of about 30 characters, pinned by
+/// `delete_confirm_text_fits_every_catalog`. A longer name can still lose the end of the sentence.
 fn label_height(permanent: bool, has_summary: bool) -> i32 {
-    if has_summary {
+    if has_summary || permanent {
         LABEL_HEIGHT * 4
-    } else if permanent {
-        LABEL_HEIGHT * 2
     } else {
-        LABEL_HEIGHT
+        LABEL_HEIGHT * 3
     }
 }
 
-/// Top edge of the label. By default it is vertically centered on the icon.
-///
-/// With a heading (`summary`, #2240) it is **aligned to the top edge of the icon**. The label is
-/// taller than the icon, so with center alignment the top edge would go negative and the first
-/// line (the count) would be cut off, while the bottom edge would run into the list box.
-fn calc_label_y(
-    icon_size: i32,
-    permanent: bool,
-    has_summary: bool,
-    scale: &impl Fn(i32) -> i32,
-) -> i32 {
-    if has_summary {
-        return scale(ICON_Y);
-    }
-    scale(ICON_Y) + icon_size / 2 - scale(label_height(permanent, has_summary)) / 2
+/// Whether the label takes the taller form of [`label_height`], which moves what is below it.
+fn is_tall_label(permanent: bool, has_summary: bool) -> bool {
+    permanent || has_summary
+}
+
+/// Top edge of the label: the top edge of the icon. The label is taller than the icon at every DPI,
+/// so with center alignment the top edge could go negative and cut off the first line, while the
+/// bottom edge would run into the list box.
+fn calc_label_y(scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(ICON_Y)
 }
 
 fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(DIALOG_WIDTH) - calc_label_x(icon_size, scale) - scale(LABEL_RIGHT_MARGIN)
 }
 
+/// The lower of the icon's bottom edge and the label's bottom edge.
+fn calc_content_bottom(icon_size: i32, tall_label: bool, scale: &impl Fn(i32) -> i32) -> i32 {
+    let icon_bottom = scale(ICON_Y) + icon_size;
+    let label_bottom = calc_label_y(scale) + scale(label_height(tall_label, false));
+    icon_bottom.max(label_bottom)
+}
+
 /// Top edge of the list box. It goes below the lower of the icon's bottom edge and the label's
 /// bottom edge.
-fn calc_listbox_y(icon_size: i32, has_summary: bool, scale: &impl Fn(i32) -> i32) -> i32 {
-    let icon_bottom = scale(ICON_Y) + icon_size;
-    let label_bottom = if has_summary {
-        calc_label_y(icon_size, false, true, scale) + scale(label_height(false, true))
-    } else {
-        icon_bottom
-    };
-    icon_bottom.max(label_bottom) + scale(ICON_LISTBOX_MARGIN)
+fn calc_listbox_y(icon_size: i32, tall_label: bool, scale: &impl Fn(i32) -> i32) -> i32 {
+    calc_content_bottom(icon_size, tall_label, scale) + scale(ICON_LISTBOX_MARGIN)
 }
 
 /// Whether to show the list box. By default it is shown only for multiple items, but when the
@@ -95,25 +92,25 @@ fn show_listbox(item_count: usize, has_summary: bool) -> bool {
 fn calc_button_area_top(
     icon_size: i32,
     multi: bool,
-    has_summary: bool,
+    tall_label: bool,
     scale: &impl Fn(i32) -> i32,
 ) -> i32 {
     if multi {
-        calc_listbox_y(icon_size, has_summary, scale)
+        calc_listbox_y(icon_size, tall_label, scale)
             + scale(LISTBOX_HEIGHT)
             + scale(LISTBOX_BUTTON_MARGIN)
     } else {
-        scale(ICON_Y) + icon_size + scale(ICON_BUTTON_MARGIN)
+        calc_content_bottom(icon_size, tall_label, scale) + scale(ICON_BUTTON_MARGIN)
     }
 }
 
 fn calc_dialog_height(
     icon_size: i32,
     multi: bool,
-    has_summary: bool,
+    tall_label: bool,
     scale: &impl Fn(i32) -> i32,
 ) -> i32 {
-    calc_button_area_top(icon_size, multi, has_summary, scale)
+    calc_button_area_top(icon_size, multi, tall_label, scale)
         + scale(BUTTON_TOP_MARGIN)
         + scale(BUTTON_HEIGHT)
         + scale(BUTTON_BOTTOM_MARGIN)
@@ -205,7 +202,7 @@ impl DialogState {
         label
             .rect_raw(
                 calc_label_x(icon_size, &scale),
-                calc_label_y(icon_size, permanent, has_summary, &scale),
+                calc_label_y(&scale),
                 calc_label_width(icon_size, &scale),
                 scale(label_height(permanent, has_summary)),
             )
@@ -226,7 +223,7 @@ impl DialogState {
             .style(listbox_style)
             .rect_raw(
                 scale(20),
-                calc_listbox_y(icon_size, has_summary, &scale),
+                calc_listbox_y(icon_size, is_tall_label(permanent, has_summary), &scale),
                 scale(360),
                 scale(LISTBOX_HEIGHT),
             )
@@ -265,7 +262,7 @@ impl DialogState {
             let _ = MoveWindow(
                 listbox,
                 scale(20),
-                calc_listbox_y(icon_size, has_summary, &scale),
+                calc_listbox_y(icon_size, is_tall_label(permanent, has_summary), &scale),
                 scale(360),
                 scale(LISTBOX_HEIGHT),
                 false,
@@ -276,7 +273,7 @@ impl DialogState {
         let button_area_top = calc_button_area_top(
             icon_size,
             show_listbox(items.len(), has_summary),
-            has_summary,
+            is_tall_label(permanent, has_summary),
             &scale,
         );
         let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, dpi);
@@ -396,12 +393,7 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(
                     label,
                     calc_label_x(new_icon_size, &scale),
-                    calc_label_y(
-                        new_icon_size,
-                        self.permanent,
-                        self.summary.is_some(),
-                        &scale,
-                    ),
+                    calc_label_y(&scale),
                     calc_label_width(new_icon_size, &scale),
                     scale(label_height(self.permanent, self.summary.is_some())),
                     true,
@@ -414,7 +406,11 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(
                     listbox,
                     scale(20),
-                    calc_listbox_y(new_icon_size, self.summary.is_some(), &scale),
+                    calc_listbox_y(
+                        new_icon_size,
+                        is_tall_label(self.permanent, self.summary.is_some()),
+                        &scale,
+                    ),
                     scale(360),
                     scale(LISTBOX_HEIGHT),
                     true,
@@ -423,8 +419,12 @@ impl DialogHandler for DialogState {
 
             // Reposition the OK / Cancel buttons
             let multi = show_listbox(self.items.len(), self.summary.is_some());
-            let button_area_top =
-                calc_button_area_top(new_icon_size, multi, self.summary.is_some(), &scale);
+            let button_area_top = calc_button_area_top(
+                new_icon_size,
+                multi,
+                is_tall_label(self.permanent, self.summary.is_some()),
+                &scale,
+            );
             let x_positions =
                 DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, new_dpi);
             let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
@@ -476,7 +476,7 @@ impl DialogHandler for DialogState {
         Some(calc_button_area_top(
             self.icon_size,
             show_listbox(self.items.len(), self.summary.is_some()),
-            self.summary.is_some(),
+            is_tall_label(self.permanent, self.summary.is_some()),
             &scale,
         ))
     }
@@ -546,7 +546,7 @@ impl DeleteConfirmDialog {
         let dialog_height = calc_dialog_height(
             icon_size,
             show_listbox(items.len(), summary.is_some()),
-            summary.is_some(),
+            is_tall_label(permanent, summary.is_some()),
             &scale,
         );
 
@@ -608,9 +608,67 @@ impl DeleteConfirmDialog {
 #[cfg(test)]
 mod tests {
     use super::{
-        ID_LABEL, ID_LISTBOX, LISTBOX_ITEM_CAP, calc_label_y, calc_listbox_y, capped_items,
-        display_items, is_closing_command, label_height,
+        DIALOG_WIDTH, ICON_LABEL_GAP, ICON_X, ID_LABEL, ID_LISTBOX, LABEL_RIGHT_MARGIN,
+        LISTBOX_ITEM_CAP, calc_button_area_top, calc_label_y, calc_listbox_y, capped_items,
+        display_items, is_closing_command, is_tall_label, label_height,
     };
+
+    /// The sentence of every plain and permanent deletion fits the label, in every catalog
+    /// (#2988). The label is three lines high; the width is what is left of the dialog beside the
+    /// icon (32 px at 96 DPI). The "...and N more" row is measured on one line of the list box
+    /// (360 px).
+    ///
+    /// `confirmation-delete-multiple` and `confirmation-delete-permanent-multiple` are select
+    /// expressions in de, which `ftl_message` refuses; the scan measures them in the running app.
+    #[test]
+    fn delete_confirm_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_label_with_samples_fits_in_every_catalog;
+
+        let label_w = DIALOG_WIDTH - ICON_X - 32 - ICON_LABEL_GAP - LABEL_RIGHT_MARGIN;
+        for (key, permanent) in [
+            ("confirmation-delete-single", false),
+            ("confirmation-delete-permanent-single", true),
+        ] {
+            assert_label_with_samples_fits_in_every_catalog(
+                key,
+                &[("name", "a-file-of-thirty-characters.txt")],
+                label_w,
+                label_height(permanent, false),
+            );
+        }
+        assert_label_with_samples_fits_in_every_catalog("confirmation-delete-more", &[], 360, 24);
+    }
+
+    /// The tallest variant (a heading with a list box) still fits the work area of a small screen
+    /// (about 545 logical px of client height at 1366x768 and 125%), so the buttons are not cut
+    /// off (#2988: the label got taller).
+    #[test]
+    fn delete_confirm_fits_small_work_area() {
+        use super::calc_dialog_height;
+        let identity = |v: i32| v;
+        for tall_label in [false, true] {
+            let height = calc_dialog_height(32, true, tall_label, &identity);
+            assert!(height <= 545, "tall_label={tall_label}: {height} px tall");
+        }
+    }
+
+    /// The label of a single-item deletion stays inside the dialog and above the button area, at
+    /// each DPI with the icon size of each (#2988).
+    #[test]
+    fn the_label_of_one_item_stays_above_the_buttons() {
+        for (dpi, icon_size) in [(96, 32), (120, 40), (144, 48), (192, 64)] {
+            let scale = |v: i32| scale_to_dpi(v, dpi);
+            for permanent in [false, true] {
+                let top = calc_label_y(&scale);
+                let bottom = top + scale(label_height(permanent, false));
+                assert!(top >= 0, "dpi={dpi}: top edge {top}");
+                assert!(
+                    bottom <= calc_button_area_top(icon_size, false, permanent, &scale),
+                    "dpi={dpi}: the label runs into the button area"
+                );
+            }
+        }
+    }
 
     /// #2240: Only OK / Cancel close the dialog. The notifications sent by the heading's EDIT
     /// (`EN_VSCROLL` / `EN_SETFOCUS`, whose id is the heading itself) must not close it.
@@ -640,14 +698,15 @@ mod tests {
         for (dpi, icon_size) in [(96, 32), (144, 48), (192, 64)] {
             let scale = |v: i32| scale_to_dpi(v, dpi);
             for (permanent, has_summary) in [(false, false), (true, false), (false, true)] {
-                let top = calc_label_y(icon_size, permanent, has_summary, &scale);
+                let top = calc_label_y(&scale);
                 let bottom = top + scale(label_height(permanent, has_summary));
                 assert!(
                     top >= 0,
                     "dpi={dpi} permanent={permanent} summary={has_summary}: top edge {top}"
                 );
                 assert!(
-                    bottom <= calc_listbox_y(icon_size, has_summary, &scale),
+                    bottom
+                        <= calc_listbox_y(icon_size, is_tall_label(permanent, has_summary), &scale),
                     "dpi={dpi} permanent={permanent} summary={has_summary}: bottom {bottom} overlaps the list"
                 );
             }

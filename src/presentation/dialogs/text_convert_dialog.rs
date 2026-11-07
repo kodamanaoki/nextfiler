@@ -261,7 +261,7 @@ const COL_SAMPLE: i32 = 3;
 const COL_STATUS: i32 = 4;
 
 // Layout (relative to 96 DPI).
-const DIALOG_WIDTH: i32 = 760;
+const DIALOG_WIDTH: i32 = 810;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
 const ROW_H: i32 = 22;
@@ -270,15 +270,17 @@ const LIST_Y: i32 = 12;
 const LIST_H: i32 = 240;
 /// The widths of the columns other than the File column (Encoding, Line endings, Beginning,
 /// Status). The File column gets the rest.
-const FIXED_COLUMN_WIDTHS: [i32; 4] = [130, 64, 220, 170];
-const LABEL_W: i32 = 150;
+const FIXED_COLUMN_WIDTHS: [i32; 4] = [130, 110, 220, 170];
+/// The width of the labels of the source and the target. Wide enough for the longest of every
+/// catalog on one line (#2988); pinned by `text_convert_text_fits_every_catalog`.
+const LABEL_W: i32 = 290;
 const SOURCE_Y: i32 = LIST_Y + LIST_H + 12;
 const SOURCE_COMBO_W: i32 = 200;
 const TARGET_Y: i32 = SOURCE_Y + 32;
 const TARGET_COMBO_W: i32 = 160;
 const EOL_LABEL_X: i32 = MARGIN_X + LABEL_W + TARGET_COMBO_W + 32;
-const EOL_LABEL_W: i32 = 90;
-const EOL_COMBO_W: i32 = 140;
+const EOL_LABEL_W: i32 = 120;
+const EOL_COMBO_W: i32 = 170;
 const BACKUP_Y: i32 = TARGET_Y + 34;
 const SUMMARY_Y: i32 = BACKUP_Y + 30;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 8;
@@ -880,6 +882,61 @@ impl TextConvertDialog {
 mod tests {
     use super::*;
     use crate::application::text_convert::detect;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_check_fits_in_every_catalog, assert_combo_item_fits_in_every_catalog,
+        assert_controls_do_not_overlap, assert_label_fits_in_every_catalog,
+        assert_line_fits_in_every_catalog,
+    };
+
+    /// The captions fit the controls that show them, in every catalog (#2988). The labels of the
+    /// source and the line endings wrapped to a second line that the row did not have, and the
+    /// header of the line-endings column lost its end.
+    #[test]
+    fn text_convert_text_fits_every_catalog() {
+        // A list view header keeps about 12 px of margin around its text.
+        for (key, width) in [
+            ("text-convert-col-encoding", FIXED_COLUMN_WIDTHS[0]),
+            ("text-convert-col-eol", FIXED_COLUMN_WIDTHS[1]),
+            ("text-convert-col-sample", FIXED_COLUMN_WIDTHS[2]),
+            ("text-convert-col-status", FIXED_COLUMN_WIDTHS[3]),
+            // The File column gets the rest (the vertical scroll bar is about 17 px).
+            (
+                "text-convert-col-name",
+                CONTENT_W - FIXED_COLUMN_WIDTHS.iter().sum::<i32>() - 17 - 4,
+            ),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+        for (key, width) in [
+            ("text-convert-source-label", LABEL_W),
+            ("text-convert-target-label", LABEL_W),
+            ("text-convert-eol-label", EOL_LABEL_W),
+        ] {
+            assert_label_fits_in_every_catalog(key, width, ROW_H);
+        }
+        assert_combo_item_fits_in_every_catalog("text-convert-source-detected", SOURCE_COMBO_W);
+        assert_combo_item_fits_in_every_catalog("text-convert-eol-keep", EOL_COMBO_W);
+        assert_check_fits_in_every_catalog("text-convert-keep-backup", CONTENT_W);
+    }
+
+    /// The rows of the controls under the list do not overlap one another and stay inside the
+    /// dialog (#2988: the labels got wider).
+    #[test]
+    fn the_rows_under_the_list_do_not_overlap() {
+        let rects = [
+            (MARGIN_X, SOURCE_Y + 3, LABEL_W, ROW_H),
+            (MARGIN_X + LABEL_W, SOURCE_Y, SOURCE_COMBO_W, ROW_H),
+            (MARGIN_X, TARGET_Y + 3, LABEL_W, ROW_H),
+            (MARGIN_X + LABEL_W, TARGET_Y, TARGET_COMBO_W, ROW_H),
+            (EOL_LABEL_X, TARGET_Y + 3, EOL_LABEL_W, ROW_H),
+            (EOL_LABEL_X + EOL_LABEL_W, TARGET_Y, EOL_COMBO_W, ROW_H),
+            (MARGIN_X, BACKUP_Y, CONTENT_W, ROW_H),
+        ];
+        assert_controls_do_not_overlap(&rects);
+        for (x, _, w, _) in rects {
+            assert!(x + w <= DIALOG_WIDTH - MARGIN_X, "{x}+{w} sticks out");
+        }
+    }
 
     fn row(bytes: &[u8]) -> TextConvertRow {
         TextConvertRow {

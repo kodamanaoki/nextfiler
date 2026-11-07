@@ -87,11 +87,12 @@ const BS_AUTOCHECKBOX: WINDOW_STYLE = WINDOW_STYLE(3);
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
 // Layout constants (at 96 DPI)
-/// Width of this dialog. The common `DIALOG_WIDTH` (400) cannot fit four buttons in a row.
-const DIALOG_WIDTH: i32 = 480;
+/// Width of this dialog. The common `DIALOG_WIDTH` (400) cannot fit four buttons in a row, and
+/// since #2988 the four buttons each have the width their caption needs ([`button_width`]).
+const DIALOG_WIDTH: i32 = 610;
 const MARGIN: i32 = 16;
-/// Height of the heading (2 lines).
-const HEADING_HEIGHT: i32 = 36;
+/// Height of the heading (2 lines). 36 → 40 (#2988): two lines of the dialog font did not fit.
+const HEADING_HEIGHT: i32 = 40;
 /// Bottom edge of the heading to top edge of the first section.
 const HEADING_GAP: i32 = 12;
 /// Gap between sections.
@@ -285,6 +286,23 @@ fn button_ids(multi: bool) -> Vec<i32> {
         // before).
         vec![const_id::ID_OK, ID_KEEP_BOTH, const_id::ID_CANCEL]
     }
+}
+
+/// The width of a button (at 96 DPI) (#2988). Each caption gets what it needs in the longest
+/// catalog; pinned by `overwrite_confirm_text_fits_every_catalog`.
+fn button_width(id: i32) -> i32 {
+    use crate::presentation::constants::id as const_id;
+    match id {
+        const_id::ID_OK => 150,
+        ID_SKIP => 140,
+        ID_KEEP_BOTH => 152,
+        _ => BUTTON_WIDTH,
+    }
+}
+
+/// The widths of the buttons of `ids`, in the same order.
+fn button_widths(ids: &[i32]) -> Vec<i32> {
+    ids.iter().map(|&id| button_width(id)).collect()
 }
 
 /// The label of a button.
@@ -563,8 +581,7 @@ impl DialogState {
             calc_button_area_top(icon_size, show_checkbox, &scale) + scale(BUTTON_TOP_MARGIN);
         let ids = button_ids(show_checkbox);
         let x_positions =
-            DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), ids.len() as i32, dpi);
-        let btn_w = scale(BUTTON_WIDTH);
+            DialogHelper::right_aligned_button_xs(scale(DIALOG_WIDTH), &button_widths(&ids), dpi);
         let btn_h = scale(BUTTON_HEIGHT);
 
         // All the buttons are created here. The common `create_ok_cancel_buttons` is not used —
@@ -584,7 +601,7 @@ impl DialogState {
                 .class(w!("BUTTON"))
                 .text(&button_label(*id))
                 .style(style)
-                .rect_raw(x_positions[i], button_y, btn_w, btn_h)
+                .rect_raw(x_positions[i], button_y, scale(button_width(*id)), btn_h)
                 .id(*id);
             if i == 0 {
                 builder.build()?
@@ -778,17 +795,23 @@ impl DialogHandler for DialogState {
             // Reposition the buttons
             let button_y = calc_button_area_top(new_icon_size, self.show_checkbox, &scale)
                 + scale(BUTTON_TOP_MARGIN);
-            let btn_w = scale(BUTTON_WIDTH);
             let btn_h = scale(BUTTON_HEIGHT);
             let ids = button_ids(self.show_checkbox);
-            let x_positions = DialogHelper::calc_right_aligned_buttons(
+            let x_positions = DialogHelper::right_aligned_button_xs(
                 scale(DIALOG_WIDTH),
-                ids.len() as i32,
+                &button_widths(&ids),
                 new_dpi,
             );
             for (i, id) in ids.iter().enumerate() {
                 if let Ok(btn) = GetDlgItem(Some(window), *id) {
-                    let _ = MoveWindow(btn, x_positions[i], button_y, btn_w, btn_h, true);
+                    let _ = MoveWindow(
+                        btn,
+                        x_positions[i],
+                        button_y,
+                        scale(button_width(*id)),
+                        btn_h,
+                        true,
+                    );
                 }
             }
 
@@ -1265,14 +1288,78 @@ mod tests {
 
     #[test]
     fn every_button_fits_the_dialog_width() {
-        // Four buttons (for a multiple selection) fit right-aligned. If the left edge goes
-        // negative, it is cut off.
-        let scale = |v: i32| v;
-        let xs = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 4, 96);
-        assert!(
-            xs[0] >= scale(MARGIN),
-            "left edge is inside the margin: {xs:?}"
+        // Three buttons (a single item) and four (for a multiple selection) fit right-aligned,
+        // without overlapping, at each DPI. If the left edge goes inside the margin, it is cut
+        // off (#2988: each button has its own width now).
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let scale = |v: i32| scale_to_dpi(v, dpi);
+            for multi in [false, true] {
+                let ids = button_ids(multi);
+                let widths = button_widths(&ids);
+                let xs = DialogHelper::right_aligned_button_xs(scale(DIALOG_WIDTH), &widths, dpi);
+                assert!(
+                    xs[0] >= scale(MARGIN),
+                    "{dpi} DPI multi={multi}: the left edge is inside the margin: {xs:?}"
+                );
+                for i in 0..xs.len() - 1 {
+                    assert!(
+                        xs[i] + scale(widths[i]) <= xs[i + 1],
+                        "{dpi} DPI multi={multi}: buttons {i} and {} overlap",
+                        i + 1
+                    );
+                }
+                assert!(
+                    xs[xs.len() - 1] + scale(widths[widths.len() - 1]) <= scale(DIALOG_WIDTH),
+                    "{dpi} DPI multi={multi}: the last button sticks out"
+                );
+            }
+        }
+    }
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the heading, the
+    /// buttons by id (the same widths the dialog uses), and the check box.
+    #[test]
+    fn overwrite_confirm_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_with_samples_fits_in_every_catalog,
+        };
+
+        // Each line of the heading has to stay on one line, with a name of about 30 characters.
+        assert_label_with_samples_fits_in_every_catalog(
+            "confirmation-overwrite-message",
+            &[("name", "a-file-of-thirty-characters.txt")],
+            heading_width(&|v| v),
+            HEADING_HEIGHT,
         );
+        for (key, id) in [
+            (
+                "confirmation-overwrite-overwrite",
+                crate::presentation::constants::id::ID_OK,
+            ),
+            ("confirmation-overwrite-skip", ID_SKIP),
+            ("confirmation-overwrite-keep-both", ID_KEEP_BOTH),
+            (
+                "common-cancel",
+                crate::presentation::constants::id::ID_CANCEL,
+            ),
+        ] {
+            assert_button_fits_in_every_catalog(key, button_width(id));
+        }
+        assert_check_fits_in_every_catalog(
+            "confirmation-overwrite-apply-to-all",
+            DIALOG_WIDTH - MARGIN * 2,
+        );
+    }
+
+    /// The tallest variant (with the check box) still fits the work area of a small screen (about
+    /// 545 logical px of client height at 1366x768 and 125%), so the buttons are not cut off
+    /// (#2988: the heading got taller).
+    #[test]
+    fn overwrite_confirm_fits_small_work_area() {
+        let identity = |v: i32| v;
+        let height = calc_dialog_height(32, true, &identity);
+        assert!(height <= 545, "{height} px tall");
     }
 
     /// A stand-in for the dialog for verification. Like the real one it is a plain window, not

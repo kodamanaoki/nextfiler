@@ -80,31 +80,40 @@ const ID_ROW_SKIP: i32 = 111;
 const ID_ROW_DEFAULT: i32 = 112;
 
 // Layout (relative to 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 640;
+/// 640 → 800 (#2988): the compare option and the fixed-text columns of the list need the room in
+/// some catalogs; pinned by `sync_preview_text_fits_every_catalog`.
+const DIALOG_CLIENT_WIDTH: i32 = 800;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const PATHS_Y: i32 = 14;
 const ROW_H: i32 = 20;
 const MODE_Y: i32 = PATHS_Y + ROW_H + 10;
-const MODE_LABEL_W: i32 = 76;
-const MODE_RADIO_W: i32 = 260;
+const MODE_LABEL_W: i32 = 100;
+const MODE_RADIO_W: i32 = 300;
+/// The widths of the two compare option check boxes (the second caption is the longest).
+const OPTION_CHECK_W: [i32; 2] = [MODE_RADIO_W, 364];
 const OPTIONS_Y: i32 = MODE_Y + ROW_H + 6;
 const LIST_Y: i32 = OPTIONS_Y + ROW_H + 12;
 const LIST_H: i32 = 280;
 const ROW_OPS_Y: i32 = LIST_Y + LIST_H + 8;
-const ROW_OP_W: i32 = 132;
+const ROW_OP_W: i32 = 148;
 const ROW_OP_H: i32 = 26;
 const ROW_OP_GAP: i32 = 8;
 const SUMMARY_Y: i32 = ROW_OPS_Y + ROW_OP_H + 10;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 6;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 12;
-const BUTTON_W: i32 = 96;
+/// The widths of [Run] and [Cancel] (96 DPI) (#2988).
+const BUTTON_WIDTHS: [i32; 2] = [116, 96];
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
 /// Action / Path / Reason / Size. The relative path is the column most worth reading, so it gets a
 /// wide width.
-const COL_WIDTHS: [i32; 4] = [100, 300, 112, 84];
+///
+/// The Action and Reason columns show the catalog's fixed wording, which needs up to 140 + the
+/// manual mark and 170 px in some catalogs (#2988). The total leaves the scroll bar's 19 px of
+/// [`CONTENT_W`].
+const COL_WIDTHS: [i32; 4] = [190, 295, 180, 84];
 
 fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
     if let Ok(ctrl) = unsafe { GetDlgItem(Some(window), ctrl_id) } {
@@ -378,7 +387,7 @@ impl DialogState {
                 .rect(
                     MARGIN_H + MODE_LABEL_W + MODE_RADIO_W * index as i32,
                     OPTIONS_Y + 2,
-                    MODE_RADIO_W,
+                    OPTION_CHECK_W[index],
                     ROW_H,
                 )
                 .id(*ctrl_id)
@@ -478,7 +487,8 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_y = s(BUTTON_Y, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -486,7 +496,7 @@ impl DialogState {
             .style(WINDOW_STYLE(
                 WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32,
             ))
-            .rect_raw(btn_xs[0], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
+            .rect_raw(btn_xs[0], btn_y, s(BUTTON_WIDTHS[0], dpi), s(BUTTON_H, dpi))
             .id(id::ID_OK)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -494,7 +504,7 @@ impl DialogState {
             .text(&crate::fl!("common-cancel"))
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(btn_xs[1], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
+            .rect_raw(btn_xs[1], btn_y, s(BUTTON_WIDTHS[1], dpi), s(BUTTON_H, dpi))
             .id(id::ID_CANCEL)
             .build()?;
 
@@ -827,6 +837,108 @@ mod tests {
     use crate::application::folder_sync::{ContentVerdict, SyncCopy, SyncDelete};
     use crate::domain::virtual_path::VirtualPath;
     use std::path::PathBuf;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the labels, the mode
+    /// radio buttons and the compare check boxes, the row operation and the run / cancel buttons,
+    /// and the fixed wording of the Action, Reason and Size columns of the list (the headers and
+    /// the cell texts; the Action cell may carry the manual mark). The columns must also leave the
+    /// scroll bar's room, and the button row must stay inside the dialog.
+    #[test]
+    fn sync_preview_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog, assert_line_fits_in_every_catalog,
+        };
+
+        for key in ["sync-preview-mode", "sync-preview-options"] {
+            assert_label_fits_in_every_catalog(key, MODE_LABEL_W, ROW_H);
+        }
+        for key in ["sync-preview-mode-update", "sync-preview-mode-mirror"] {
+            assert_check_fits_in_every_catalog(key, MODE_RADIO_W);
+        }
+        for (key, width) in [
+            ("sync-preview-opt-ignore-date", OPTION_CHECK_W[0]),
+            ("sync-preview-opt-content", OPTION_CHECK_W[1]),
+        ] {
+            assert_check_fits_in_every_catalog(key, width);
+        }
+        for key in [
+            "sync-preview-row-forward",
+            "sync-preview-row-reverse",
+            "sync-preview-row-skip",
+            "sync-preview-row-default",
+        ] {
+            assert_button_fits_in_every_catalog(key, ROW_OP_W);
+        }
+        assert_button_fits_in_every_catalog("sync-preview-execute", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-cancel", BUTTON_WIDTHS[1]);
+
+        // The list: the headers and the catalog's fixed wording. 12 px of margin around the text;
+        // the Action cell may also carry the manual mark (about 16 px).
+        for key in ["sync-preview-col-action", "sync-preview-col-path"] {
+            assert_line_fits_in_every_catalog(
+                key,
+                if key.ends_with("action") {
+                    COL_WIDTHS[0]
+                } else {
+                    COL_WIDTHS[1]
+                },
+                12,
+            );
+        }
+        for key in [
+            "sync-preview-op-copy",
+            "sync-preview-op-overwrite",
+            "sync-preview-op-copy-back",
+            "sync-preview-op-overwrite-back",
+            "sync-preview-op-delete",
+            "sync-preview-op-none",
+        ] {
+            assert_line_fits_in_every_catalog(key, COL_WIDTHS[0], 12 + 16);
+        }
+        assert_line_fits_in_every_catalog("sync-preview-col-reason", COL_WIDTHS[2], 12);
+        for key in [
+            "sync-preview-reason-source-only",
+            "sync-preview-reason-target-only",
+            "sync-preview-reason-content",
+            "sync-preview-reason-size",
+            "sync-preview-reason-source-newer",
+            "sync-preview-reason-target-newer",
+            "sync-preview-reason-same",
+        ] {
+            assert_line_fits_in_every_catalog(key, COL_WIDTHS[2], 12);
+        }
+        assert_line_fits_in_every_catalog("sync-preview-col-size", COL_WIDTHS[3], 12);
+        assert_line_fits_in_every_catalog("sync-preview-folder", COL_WIDTHS[3], 12);
+
+        // The columns leave room for the scroll bar (17 px) and the frame (2 px).
+        let total: i32 = COL_WIDTHS.iter().sum();
+        assert!(
+            total + 19 <= CONTENT_W,
+            "the columns exceed the list: {total}"
+        );
+
+        // The rows of controls stay inside the dialog, and the button row does not overlap.
+        let row_ops = (ROW_OP_W + ROW_OP_GAP) * 4 - ROW_OP_GAP;
+        assert!(row_ops <= CONTENT_W, "the row operations exceed the dialog");
+        let options_end = MODE_LABEL_W + MODE_RADIO_W + OPTION_CHECK_W[1];
+        assert!(
+            options_end <= CONTENT_W,
+            "the compare options exceed the dialog"
+        );
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client = s(DIALOG_CLIENT_WIDTH, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
+            assert!(
+                xs[0] + s(BUTTON_WIDTHS[0], dpi) <= xs[1],
+                "{dpi} DPI: the buttons overlap"
+            );
+            assert!(
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) <= client,
+                "{dpi} DPI: the cancel button sticks out"
+            );
+        }
+    }
 
     fn vpath(path: &str) -> VirtualPath {
         VirtualPath::from_physical(PathBuf::from(path))

@@ -13,13 +13,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PASTE, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST, CallWindowProcW, DefWindowProcW,
-    EN_CHANGE, ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
-    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_MULTILINE, BS_VCENTER, CB_ADDSTRING,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+    CallWindowProcW, DefWindowProcW, EN_CHANGE, ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC,
+    GetDlgItem, GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow,
+    SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -65,9 +65,18 @@ const BUTTON_BOTTOM_MARGIN: i32 = 12;
 // the same height, so the layout constants are shared and **only the vertical position is a
 // function of the row number**.
 const EXTRA_ROW_GAP: i32 = 10;
-const EXTRA_LABEL_W: i32 = 64;
+/// Wide enough for the longest label of every catalog on one line (#2988).
+const EXTRA_LABEL_W: i32 = 76;
 const EXTRA_LABEL_GAP: i32 = 8;
 const EXTRA_CONTROL_H: i32 = 24;
+/// The height of the slot one row takes (#2988). A check box wraps (`BS_MULTILINE`) and the longest
+/// caption of the compress dialog needs two lines in de, so a row has room for two; the other
+/// controls keep [`EXTRA_CONTROL_H`] and sit in the middle of the slot ([`EXTRA_ROW_INSET`]).
+const EXTRA_ROW_H: i32 = 40;
+/// The distance from the top of a row's slot to a control of [`EXTRA_CONTROL_H`].
+const EXTRA_ROW_INSET: i32 = (EXTRA_ROW_H - EXTRA_CONTROL_H) / 2;
+/// The width of the "Assist" button (#2676). The caption of de needs 124 px.
+const ASSIST_BUTTON_W: i32 = 136;
 /// For a COMBOBOX, the height passed to `CreateWindowExW` becomes the height **when the dropdown
 /// is open** (the height of the closed state is decided automatically from the font). Reserve
 /// enough to show all the candidates. An EDIT has no such reinterpretation, so the height of a
@@ -244,11 +253,11 @@ fn extra_row_index(id: i32) -> Option<usize> {
 // BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN
 // DIALOG_HEIGHT = BUTTON_Y + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
 const fn extra_rows_h(rows: usize) -> i32 {
-    rows as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
+    rows as i32 * (EXTRA_ROW_GAP + EXTRA_ROW_H)
 }
 /// The top edge of row `index` (at 96 DPI).
 const fn extra_row_y_96(index: usize) -> i32 {
-    EDIT_Y + EDIT_H + EXTRA_ROW_GAP + index as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
+    EDIT_Y + EDIT_H + EXTRA_ROW_GAP + index as i32 * (EXTRA_ROW_GAP + EXTRA_ROW_H)
 }
 const fn button_area_top_96(rows: usize) -> i32 {
     EDIT_Y + EDIT_H + extra_rows_h(rows) + SEPARATOR_GAP
@@ -372,7 +381,8 @@ impl ExtraShape {
     const fn create_h(&self) -> i32 {
         match self {
             Self::Combo { .. } => EXTRA_COMBO_DROPPED_H,
-            Self::Edit { .. } | Self::Checkbox => EXTRA_CONTROL_H,
+            Self::Edit { .. } => EXTRA_CONTROL_H,
+            Self::Checkbox => EXTRA_ROW_H,
         }
     }
 
@@ -1684,9 +1694,15 @@ impl DialogState {
         } else {
             s(DIALOG_MARGIN_X)
         };
+        // A check box takes the whole slot; the others sit in the middle of it (#2988).
+        let inset = if matches!(shape, ExtraShape::Checkbox) {
+            0
+        } else {
+            s(EXTRA_ROW_INSET)
+        };
         (
             x,
-            s(extra_row_y_96(index)),
+            s(extra_row_y_96(index)) + inset,
             s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - x,
             s(shape.create_h()),
         )
@@ -1698,7 +1714,7 @@ impl DialogState {
         (
             s(DIALOG_MARGIN_X),
             // The label is lowered a little so that its text lines up with the body's text.
-            s(extra_row_y_96(index)) + s(4),
+            s(extra_row_y_96(index)) + s(EXTRA_ROW_INSET) + s(4),
             s(EXTRA_LABEL_W),
             s(EXTRA_CONTROL_H),
         )
@@ -1773,7 +1789,15 @@ impl DialogState {
             ExtraShape::Checkbox => builder
                 .class(windows::core::w!("BUTTON"))
                 .text(&text)
-                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
+                // `BS_MULTILINE` wraps a long caption (de needs two lines), and `BS_VCENTER` keeps
+                // a one-line caption in the middle of the taller slot (#2988).
+                .style(
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)
+                        | WINDOW_STYLE(BS_MULTILINE as u32)
+                        | WINDOW_STYLE(BS_VCENTER as u32),
+                ),
         };
         let control = builder.build()?;
 
@@ -1991,7 +2015,7 @@ impl DialogState {
         (
             s(DIALOG_MARGIN_X),
             s(button_y_96(rows)),
-            s(crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH),
+            s(ASSIST_BUTTON_W),
             s(BUTTON_HEIGHT),
         )
     }
@@ -2929,6 +2953,105 @@ impl FileOperationDialog {
 mod tests {
     use super::*;
 
+    /// Every caption fits the control that shows it, in every catalog (#2988).
+    ///
+    /// The check boxes wrap (`BS_MULTILINE`) in the slot of a row, so a caption fits when it needs
+    /// no more than two lines there; the labels, the combo faces and the Assist button do not wrap,
+    /// so their width is what is measured.
+    #[test]
+    fn file_operation_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_combo_item_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog, assert_wrapping_check_fits_in_every_catalog,
+        };
+
+        let check_w = DIALOG_WIDTH - DIALOG_MARGIN_X * 2;
+        for key in [
+            "op-create-dir-move-selection",
+            "op-create-dir-enter-created",
+            "op-extract-skip-single-root",
+            "op-compress-separate",
+            "op-link-relative",
+            "op-transfer-verify",
+            "op-transfer-verify-move",
+        ] {
+            assert_wrapping_check_fits_in_every_catalog(key, check_w, EXTRA_ROW_H);
+        }
+        for key in [
+            "op-compress-format-label",
+            "op-compress-level-label",
+            "op-split-size-label",
+            "op-compress-password-label",
+            "op-transfer-conflict-label",
+            "op-transfer-as-name-label",
+            "op-link-mode-label",
+            "op-duplicate-count-label",
+        ] {
+            assert_label_fits_in_every_catalog(key, EXTRA_LABEL_W, EXTRA_CONTROL_H);
+        }
+        let combo_w =
+            DIALOG_WIDTH - DIALOG_MARGIN_X - (DIALOG_MARGIN_X + EXTRA_LABEL_W + EXTRA_LABEL_GAP);
+        for key in [
+            "op-link-mode-symbolic",
+            "op-link-mode-hard",
+            "op-transfer-conflict-ask",
+            "op-transfer-conflict-overwrite",
+            "op-transfer-conflict-skip",
+            "op-transfer-conflict-keep-both",
+            "op-transfer-conflict-newer",
+            "op-compress-level-store",
+            "op-compress-level-fastest",
+            "op-compress-level-fast",
+            "op-compress-level-normal",
+        ] {
+            assert_combo_item_fits_in_every_catalog(key, combo_w);
+        }
+        assert_button_fits_in_every_catalog("op-rename-assist-button", ASSIST_BUTTON_W);
+    }
+
+    /// The tallest dialog (compress: format, level, password, separate archives) still fits the
+    /// work area of a small screen (1366x768 at 125%, about 545 logical px of client height), so
+    /// the OK button is not cut off (#2988: the rows got taller).
+    #[test]
+    fn file_operation_dialog_fits_small_work_area() {
+        assert!(
+            dialog_height(4) <= 545,
+            "the compress dialog is {} px tall",
+            dialog_height(4)
+        );
+    }
+
+    /// Rows that alternate between a labeled input and a check box do not overlap, and every
+    /// control stays inside the slot of its row (#2988).
+    #[test]
+    fn the_controls_of_a_row_stay_inside_its_slot() {
+        let edit = ExtraShape::Edit {
+            password: false,
+            numeric: false,
+        };
+        let mut rects = Vec::new();
+        for index in 0..4 {
+            let top = extra_row_y_96(index);
+            if index % 2 == 0 {
+                let (lx, ly, lw, lh) = DialogState::extra_label_rect(index, 96);
+                let (ex, ey, ew, eh) = DialogState::extra_control_rect(index, &edit, 96);
+                for (y, h) in [(ly, lh), (ey, eh)] {
+                    assert!(
+                        y >= top && y + h <= top + EXTRA_ROW_H,
+                        "row {index} leaves its slot"
+                    );
+                }
+                rects.extend([(lx, ly, lw, lh), (ex, ey, ew, eh)]);
+            } else {
+                let (cx, cy, cw, ch) =
+                    DialogState::extra_control_rect(index, &ExtraShape::Checkbox, 96);
+                assert_eq!((cy, ch), (top, EXTRA_ROW_H));
+                rects.push((cx, cy, cw, ch));
+            }
+        }
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&rects);
+    }
+
     /// Typing during cycling, or choosing a candidate by completion, leaves the cycling (without
     /// leaving, confirming would return the place chosen by the cycling and carry the user to a
     /// place other than the visible destination). A rewrite by the cycling itself keeps the mode.
@@ -3182,7 +3305,7 @@ mod tests {
     /// with multiple rows.
     #[test]
     fn the_extra_rows_shift_everything_below_them_by_the_same_amount() {
-        let unit = EXTRA_ROW_GAP + EXTRA_CONTROL_H;
+        let unit = EXTRA_ROW_GAP + EXTRA_ROW_H;
         for rows in 0..=3 {
             let delta = unit * rows as i32;
             assert_eq!(extra_rows_h(rows), delta);
@@ -3200,12 +3323,12 @@ mod tests {
         assert!(extra_row_y_96(0) >= EDIT_Y + EDIT_H);
         for index in 0..ROWS {
             assert!(
-                extra_row_y_96(index) + EXTRA_CONTROL_H <= button_area_top_96(ROWS),
+                extra_row_y_96(index) + EXTRA_ROW_H <= button_area_top_96(ROWS),
                 "row {index} cuts into the button band"
             );
             if index > 0 {
                 assert!(
-                    extra_row_y_96(index) >= extra_row_y_96(index - 1) + EXTRA_CONTROL_H,
+                    extra_row_y_96(index) >= extra_row_y_96(index - 1) + EXTRA_ROW_H,
                     "row {index} overlaps the row before it"
                 );
             }

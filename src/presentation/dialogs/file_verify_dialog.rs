@@ -82,12 +82,14 @@ const LIST_Y: i32 = 14;
 const LIST_H: i32 = 260;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const EXPECTED_Y: i32 = SUMMARY_Y + ROW_H + 12;
-const EXPECTED_LABEL_W: i32 = 112;
+const EXPECTED_LABEL_W: i32 = 128;
 const EXPECTED_EDIT_H: i32 = 24;
 const VERDICT_Y: i32 = EXPECTED_Y + EXPECTED_EDIT_H + 8;
 const BUTTON_AREA_TOP: i32 = VERDICT_Y + ROW_H + 6;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 12;
-const BUTTON_W: i32 = 96;
+/// The widths of [Copy all], [Copy] and [Close] (96 DPI) (#2988); pinned by
+/// `file_verify_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 3] = [140, 108, 96];
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
@@ -113,7 +115,7 @@ const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 /// The total is exactly [`CONTENT_W`]. By measurement (a 150% real machine), what the 64 digits of
 /// SHA-256 need is about 500 in logical width, so after the re-packing it fits without a
 /// horizontal scroll bar.
-const COL_WIDTHS: [i32; 3] = [150, 78, 520];
+const COL_WIDTHS: [i32; 3] = [150, 90, 508];
 
 /// `LVSCW_AUTOSIZE`. Fits the column width to exactly the **content** (the header is not
 /// included). The `windows` crate does not expose the constant, so the real value is held here.
@@ -611,7 +613,8 @@ impl DialogState {
             .id(ID_VERDICT)
             .build()?;
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 3, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_y = s(BUTTON_Y, dpi);
         for (index, (ctrl_id, text)) in [
             (ID_COPY_ALL, crate::fl!("file-verify-copy-all")),
@@ -625,7 +628,12 @@ impl DialogState {
                 .class(w!("BUTTON"))
                 .text(text)
                 .style(WS_CHILD | WS_VISIBLE)
-                .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
+                .rect_raw(
+                    btn_xs[index],
+                    btn_y,
+                    s(BUTTON_WIDTHS[index], dpi),
+                    s(BUTTON_H, dpi),
+                )
                 .id(*ctrl_id);
             // From the 2nd button of the band on, they are put in the same group so that the arrow
             // keys can move to the neighbor.
@@ -911,6 +919,48 @@ mod tests {
     use super::*;
     use crate::application::file_hash::{HashOutcome, HashOutput, HashTarget, hash_stream};
     use std::path::PathBuf;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the three buttons,
+    /// the label of the expected value and the three column headers (about 12 px of margin around
+    /// the text), and the button row stays inside the dialog without overlapping.
+    #[test]
+    fn file_verify_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+            assert_line_fits_in_every_catalog,
+        };
+
+        for (key, width) in [
+            ("file-verify-copy-all", BUTTON_WIDTHS[0]),
+            ("file-verify-copy", BUTTON_WIDTHS[1]),
+            ("common-close", BUTTON_WIDTHS[2]),
+        ] {
+            assert_button_fits_in_every_catalog(key, width);
+        }
+        assert_label_fits_in_every_catalog("file-verify-expected-label", EXPECTED_LABEL_W, ROW_H);
+        for (key, width) in [
+            ("file-verify-col-file", COL_WIDTHS[0]),
+            ("file-verify-col-item", COL_WIDTHS[1]),
+            ("file-verify-col-value", COL_WIDTHS[2]),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client = s(DIALOG_CLIENT_WIDTH, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
+            for i in 0..2 {
+                assert!(
+                    xs[i] + s(BUTTON_WIDTHS[i], dpi) <= xs[i + 1],
+                    "{dpi} DPI: buttons {i} and {} overlap",
+                    i + 1
+                );
+            }
+            assert!(
+                xs[2] + s(BUTTON_WIDTHS[2], dpi) <= client,
+                "{dpi} DPI: sticks out"
+            );
+        }
+    }
 
     fn target(name: &str) -> HashTarget {
         HashTarget {

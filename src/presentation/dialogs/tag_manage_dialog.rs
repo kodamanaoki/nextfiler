@@ -82,28 +82,30 @@ const LIST_Y: i32 = MARGIN;
 const LIST_W: i32 = 260;
 const LIST_H: i32 = 200;
 const FIELD_X: i32 = LIST_X + LIST_W + MARGIN; // 284
-const FIELD_W: i32 = 188;
-const LABEL_H: i32 = 18;
+/// Wide enough for the "Temporary" check box and the three small buttons in every catalog (#2988);
+/// pinned by `tag_manage_text_fits_every_catalog`.
+const FIELD_W: i32 = 340;
+const LABEL_H: i32 = 20;
 const EDIT_H: i32 = 24;
 const NAME_LABEL_Y: i32 = LIST_Y; // 12
-const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2; // 32
-const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 64
-const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 84
+const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2; // 34
+const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 66
+const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 88
 /// A specification that includes the height when the drop-down is open (the COMBOBOX creation
 /// convention).
 const COLOR_COMBO_DROPPED_H: i32 = 200;
-const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 116
+const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 120
 const CHECK_H: i32 = 20;
 const SMALL_BTN_GAP: i32 = 4;
-const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 60
+const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 110
 const SMALL_BTN_H: i32 = 28;
-const SMALL_BTN_Y: i32 = CHECK_Y + CHECK_H + 8; // 144
-const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 484
+const SMALL_BTN_Y: i32 = CHECK_Y + CHECK_H + 8; // 148
+const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 636
 const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 224
 const BTN_W: i32 = 96;
 const BTN_H: i32 = 30;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 236
-const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 376
+const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 528
 const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 278
 
 fn s(v: i32, dpi: u32) -> i32 {
@@ -667,6 +669,28 @@ fn confirm_delete(window: HWND, name: &str, assigned: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+        assert_label_fits_in_every_catalog,
+    };
+
+    /// The captions fit the controls that show them, in every catalog (#2988). The "Temporary"
+    /// check box and the small buttons were cut off in de.
+    #[test]
+    fn tag_manage_text_fits_every_catalog() {
+        assert_check_fits_in_every_catalog("dialog-tags-temporary", FIELD_W);
+        for key in ["dialog-tags-label-name", "dialog-tags-label-color"] {
+            assert_label_fits_in_every_catalog(key, FIELD_W, LABEL_H);
+        }
+        for key in [
+            "dialog-tags-btn-add",
+            "dialog-tags-btn-update",
+            "dialog-tags-btn-delete",
+        ] {
+            assert_button_fits_in_every_catalog(key, SMALL_BTN_W);
+        }
+        assert_button_fits_in_every_catalog("dialog-tags-btn-close", BTN_W);
+    }
 
     /// Creation and the DPI repositioning read the same table. If the counts drift, only the
     /// control that was added is left behind at a DPI change.

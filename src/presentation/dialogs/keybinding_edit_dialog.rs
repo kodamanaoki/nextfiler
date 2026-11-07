@@ -86,21 +86,25 @@ const CB_GETCURSEL: u32 = 0x0147;
 const CBN_SELCHANGE: u32 = 1;
 const BN_CLICKED: u32 = 0;
 
-const DIALOG_WIDTH: i32 = 440;
+/// Derived from the label column and the Clear button, so a wider caption widens the dialog and not
+/// the key field (#2988).
+const DIALOG_WIDTH: i32 = FIELD_X + FIELD_W + 8 + CLEAR_W + MARGIN; // 512
 const MARGIN: i32 = 20;
-const LABEL_W: i32 = 120;
+/// Wide enough for the second-key caption of every catalog on one line (#2988); pinned by
+/// `keybinding_edit_text_fits_every_catalog`.
+const LABEL_W: i32 = 184;
 const FIELD_X: i32 = MARGIN + LABEL_W;
 const FIELD_W: i32 = 200;
-const CLEAR_W: i32 = 72;
+const CLEAR_W: i32 = 80;
 const ROW_H: i32 = 22;
-const LABEL_H: i32 = 18;
+const LABEL_H: i32 = 20;
 const STATUS_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 /// The number of lines of the status display. The replacement warning lists the names of the
 /// target commands, so it can get long (pinned by `the_status_messages_fit_in_every_catalog`).
 const STATUS_LINES: i32 = 4;
 
 const COMMAND_Y: i32 = 12;
-const FIRST_Y: i32 = COMMAND_Y + LABEL_H + 14;
+const FIRST_Y: i32 = COMMAND_Y + LABEL_H + 12;
 const SECOND_Y: i32 = FIRST_Y + ROW_H + 10;
 const SCOPE_Y: i32 = SECOND_Y + ROW_H + 10;
 const STATUS_Y: i32 = SCOPE_Y + ROW_H + 14;
@@ -933,6 +937,34 @@ mod tests {
             ScopeChoice::Both,
         );
         assert!(replaced.is_some(), "F2 can be assigned by replacing");
+    }
+
+    /// The captions of the fields and buttons fit, in every catalog (#2988). The second-key caption
+    /// wrapped to a second line the row did not have. (The status texts are pinned by
+    /// `the_status_messages_fit_in_every_catalog`.)
+    #[test]
+    fn keybinding_edit_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+            assert_label_with_samples_fits_in_every_catalog,
+        };
+
+        for key in [
+            "keybinding-edit-first",
+            "keybinding-edit-second",
+            "keybinding-edit-scope",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL_W, LABEL_H);
+        }
+        assert_label_with_samples_fits_in_every_catalog(
+            "keybinding-edit-command",
+            &[("name", "Create a new folder in the other pane and open it")],
+            STATUS_W,
+            LABEL_H,
+        );
+        assert_button_fits_in_every_catalog("keybinding-edit-clear", CLEAR_W);
+        assert_button_fits_in_every_catalog("common-ok", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
     }
 
     /// The status texts fit in the reserved height, in every catalog, at every common DPI and with

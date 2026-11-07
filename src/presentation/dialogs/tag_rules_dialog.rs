@@ -91,23 +91,26 @@ const MARGIN: i32 = 12;
 const LIST_X: i32 = MARGIN;
 const LIST_Y: i32 = MARGIN;
 const LIST_W: i32 = 300;
-const LIST_H: i32 = 312;
+const LIST_H: i32 = 346;
 const FIELD_X: i32 = LIST_X + LIST_W + MARGIN; // 324
-const FIELD_W: i32 = 240;
-const LABEL_H: i32 = 18;
+/// Wide enough for the small buttons and the labels in every catalog (#2988); pinned by
+/// `tag_rules_text_fits_every_catalog`.
+const FIELD_W: i32 = 340;
+const LABEL_H: i32 = 20;
 const EDIT_H: i32 = 24;
 const TAG_LABEL_Y: i32 = LIST_Y; // 12
-const TAG_COMBO_Y: i32 = TAG_LABEL_Y + LABEL_H + 2; // 32
+const TAG_COMBO_Y: i32 = TAG_LABEL_Y + LABEL_H + 2; // 34
 /// A specification that includes the height when the drop-down is open (the COMBOBOX creation
 /// convention).
 const TAG_COMBO_DROPPED_H: i32 = 200;
-const CONDITION_LABEL_Y: i32 = TAG_COMBO_Y + EDIT_H + 8; // 64
-const CONDITION_EDIT_Y: i32 = CONDITION_LABEL_Y + LABEL_H + 2; // 84
-const UNDER_LABEL_Y: i32 = CONDITION_EDIT_Y + EDIT_H + 8; // 116
-const UNDER_EDIT_Y: i32 = UNDER_LABEL_Y + LABEL_H + 2; // 136
-const CHECK_Y: i32 = UNDER_EDIT_Y + EDIT_H + 8; // 168
+const CONDITION_LABEL_Y: i32 = TAG_COMBO_Y + EDIT_H + 8; // 66
+const CONDITION_EDIT_Y: i32 = CONDITION_LABEL_Y + LABEL_H + 2; // 88
+const UNDER_LABEL_Y: i32 = CONDITION_EDIT_Y + EDIT_H + 8; // 120
+const UNDER_EDIT_Y: i32 = UNDER_LABEL_Y + LABEL_H + 2; // 142
+const CHECK_Y: i32 = UNDER_EDIT_Y + EDIT_H + 8; // 174
 const CHECK_H: i32 = 20;
-/// The guide to the usable tokens. **It takes the height of 5 lines.**
+/// The guide to the usable tokens. **It takes the height of 6 lines** (#2988: de wraps to 6 lines
+/// in `Meiryo UI`; pinned by `tag_rules_text_fits_every_catalog`).
 ///
 /// A `STATIC` wraps with `SS_LEFT` (#967) but has no `SS_ENDELLIPSIS`, so lines that do not fit
 /// **silently disappear** without even an ellipsis (the same trap as #1384). Counting on a real
@@ -118,19 +121,19 @@ const CHECK_H: i32 = 20;
 /// the number of lines, **piling on double the room** is the only form in which the sentence does
 /// not disappear even if the estimate of the character width is wrong (the label side, conversely,
 /// had its text compressed to a length that fits on one line).
-const HINT_Y: i32 = CHECK_Y + CHECK_H + 8; // 196
-const HINT_H: i32 = LABEL_H * 5;
+const HINT_Y: i32 = CHECK_Y + CHECK_H + 8; // 202
+const HINT_H: i32 = LABEL_H * 6;
 const SMALL_BTN_GAP: i32 = 4;
-const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 77
+const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 110
 const SMALL_BTN_H: i32 = 28;
-const SMALL_BTN_Y: i32 = HINT_Y + HINT_H + 8; // 294
-const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 576
-const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 336
+const SMALL_BTN_Y: i32 = HINT_Y + HINT_H + 8; // 330
+const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 676
+const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 370
 const BTN_W: i32 = 96;
 const BTN_H: i32 = 30;
-const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 348
-const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 468
-const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 390
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 382
+const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 568
+const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 424
 
 /// The edit fields on the right do not stick out below the button band. This relationship breaks
 /// silently if even one layout constant is moved, so it is pinned on the constant side.
@@ -659,4 +662,52 @@ fn confirm(window: HWND, text: &str) -> bool {
         )
     };
     result == MESSAGEBOX_RESULT(1) // IDOK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+        assert_controls_do_not_overlap, assert_label_fits_in_every_catalog,
+    };
+
+    /// The captions fit the controls that show them, in every catalog (#2988). The guide below the
+    /// fields lost its last lines in de, and the small buttons were cut off.
+    #[test]
+    fn tag_rules_text_fits_every_catalog() {
+        for key in [
+            "dialog-tag-rules-label-tag",
+            "dialog-tag-rules-label-condition",
+            "dialog-tag-rules-label-under",
+        ] {
+            assert_label_fits_in_every_catalog(key, FIELD_W, LABEL_H);
+        }
+        assert_check_fits_in_every_catalog("dialog-tag-rules-check-enabled", FIELD_W);
+        assert_label_fits_in_every_catalog("dialog-tag-rules-hint", FIELD_W, HINT_H);
+        for key in [
+            "dialog-tag-rules-btn-add",
+            "dialog-tag-rules-btn-update",
+            "dialog-tag-rules-btn-delete",
+        ] {
+            assert_button_fits_in_every_catalog(key, SMALL_BTN_W);
+        }
+        assert_button_fits_in_every_catalog("dialog-tag-rules-btn-close", BTN_W);
+    }
+
+    /// The fields on the right do not overlap one another (#2988: the labels got taller).
+    #[test]
+    fn the_fields_on_the_right_do_not_overlap() {
+        assert_controls_do_not_overlap(&[
+            (FIELD_X, TAG_LABEL_Y, FIELD_W, LABEL_H),
+            (FIELD_X, TAG_COMBO_Y, FIELD_W, EDIT_H),
+            (FIELD_X, CONDITION_LABEL_Y, FIELD_W, LABEL_H),
+            (FIELD_X, CONDITION_EDIT_Y, FIELD_W, EDIT_H),
+            (FIELD_X, UNDER_LABEL_Y, FIELD_W, LABEL_H),
+            (FIELD_X, UNDER_EDIT_Y, FIELD_W, EDIT_H),
+            (FIELD_X, CHECK_Y, FIELD_W, CHECK_H),
+            (FIELD_X, HINT_Y, FIELD_W, HINT_H),
+            (FIELD_X, SMALL_BTN_Y, FIELD_W, SMALL_BTN_H),
+        ]);
+    }
 }

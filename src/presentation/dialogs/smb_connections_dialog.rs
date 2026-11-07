@@ -33,18 +33,21 @@ const ID_BTN_REMOVE: i32 = 104;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 // Layout constants (based on 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 492;
+const DIALOG_CLIENT_WIDTH: i32 = 624;
 const MARGIN_H: i32 = 12; // The left and right margin (= matches MARGIN_RIGHT of dialog_helper)
 const LISTVIEW_X: i32 = MARGIN_H; // 12
 const LISTVIEW_Y: i32 = 12;
-const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 468
+const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 600
 const LISTVIEW_HEIGHT: i32 = 190;
-const LISTVIEW_COL_WIDTHS: [i32; 3] = [160, 160, 120]; // The width of each column (96 DPI)
+const LISTVIEW_COL_WIDTHS: [i32; 3] = [216, 216, 140]; // The width of each column (96 DPI)
 const LISTVIEW_SEPARATOR_GAP: i32 = 12; // The margin between the list view bottom and the separator
 const BUTTON_AREA_TOP_Y: i32 = LISTVIEW_Y + LISTVIEW_HEIGHT + LISTVIEW_SEPARATOR_GAP; // 214
 const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12; // 226  (top padding inside the gray area)
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12; // 268
+/// The widths of the New / Reconnect / Remove / Close buttons (96 DPI). The captions of en need 152
+/// / 136 / 168 (#2988); pinned by `smb_connections_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 4] = [156, 140, 172, 96];
 
 fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
@@ -136,7 +139,8 @@ impl DialogState {
         }
 
         // The buttons (right-aligned: in the order New / Reconnect / Remove / Close)
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_labels = [
             (crate::fl!("smb-connections-dialog-btn-new"), ID_BTN_NEW),
             (
@@ -150,11 +154,12 @@ impl DialogState {
             (crate::fl!("common-close"), ID_BTN_CLOSE),
         ];
         for (index, ((label, ctrl_id), x)) in btn_labels.iter().zip(btn_xs.iter()).enumerate() {
+            let width = s(BUTTON_WIDTHS[index], dpi);
             let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(label)
                 .style(WS_CHILD | WS_VISIBLE)
-                .rect_raw(*x, s(BUTTON_Y, dpi), s(96, dpi), s(BUTTON_H, dpi))
+                .rect_raw(*x, s(BUTTON_Y, dpi), width, s(BUTTON_H, dpi))
                 .id(*ctrl_id);
             // From the second one of the band on, place them in the same group so that arrow keys
             // move to the neighbor (#1697).
@@ -471,17 +476,20 @@ impl DialogHandler for DialogState {
                 }
             }
 
-            let btn_xs =
-                DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
+            let btn_xs = DialogHelper::right_aligned_button_xs(
+                s(DIALOG_CLIENT_WIDTH, dpi),
+                &BUTTON_WIDTHS,
+                dpi,
+            );
             let btn_ids = [ID_BTN_NEW, ID_BTN_RECONNECT, ID_BTN_REMOVE, ID_BTN_CLOSE];
-            for (ctrl_id, x) in btn_ids.iter().zip(btn_xs.iter()) {
+            for (index, (ctrl_id, x)) in btn_ids.iter().zip(btn_xs.iter()).enumerate() {
                 if let Ok(btn) = GetDlgItem(Some(window), *ctrl_id) {
                     let _ = SetWindowPos(
                         btn,
                         None,
                         *x,
                         s(BUTTON_Y, dpi),
-                        s(96, dpi),
+                        s(BUTTON_WIDTHS[index], dpi),
                         s(BUTTON_H, dpi),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
@@ -557,5 +565,118 @@ impl SmbConnectionsDialog {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_button_fits_in_every_catalog, assert_line_fits_in_every_catalog,
+    };
+
+    /// A DPI change lays the buttons out with their own widths as well (#2988). The message cannot
+    /// be sent to the app from outside (`ERROR_MESSAGE_SYNC_ONLY`), so a real window is used here.
+    #[test]
+    fn a_dpi_change_keeps_the_width_of_each_button() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect,
+        };
+
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("a window for the dialog's controls");
+            DialogState::create_controls(window, HFONT::default(), 144).expect("the controls");
+            let mut state = DialogState {
+                h_font: HFONT::default(),
+                owned_font: None,
+                dpi: 144,
+            };
+            state.on_dpi_changed(window, 96, &RECT::default());
+
+            let mut left = None;
+            for (id, width) in [ID_BTN_NEW, ID_BTN_RECONNECT, ID_BTN_REMOVE, ID_BTN_CLOSE]
+                .into_iter()
+                .zip(BUTTON_WIDTHS)
+            {
+                let mut rect = RECT::default();
+                GetWindowRect(GetDlgItem(Some(window), id).unwrap(), &mut rect).unwrap();
+                assert_eq!(rect.right - rect.left, width, "button {id}");
+                if let Some(previous_right) = left {
+                    assert_eq!(rect.left - previous_right, 12, "the gap before button {id}");
+                }
+                left = Some(rect.right);
+            }
+            let _ = DestroyWindow(window);
+            if let Some(font) = state.owned_font {
+                let _ = DeleteObject(font.into());
+            }
+        }
+    }
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the three buttons
+    /// that were cut off in en, and the three column headers (about 12 px of margin around the
+    /// text).
+    #[test]
+    fn smb_connections_text_fits_every_catalog() {
+        for (key, width) in [
+            ("smb-connections-dialog-btn-new", BUTTON_WIDTHS[0]),
+            ("smb-connections-dialog-btn-reconnect", BUTTON_WIDTHS[1]),
+            ("smb-connections-dialog-btn-remove", BUTTON_WIDTHS[2]),
+            ("common-close", BUTTON_WIDTHS[3]),
+        ] {
+            assert_button_fits_in_every_catalog(key, width);
+        }
+        for (key, width) in [
+            ("smb-connections-dialog-col-server", LISTVIEW_COL_WIDTHS[0]),
+            ("smb-connections-dialog-col-share", LISTVIEW_COL_WIDTHS[1]),
+            ("smb-connections-dialog-col-status", LISTVIEW_COL_WIDTHS[2]),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+    }
+
+    /// The button row stays inside the dialog without overlapping, at each DPI, and the column
+    /// widths leave room for the frame and the vertical scroll bar (#2988).
+    #[test]
+    fn the_buttons_and_columns_fit_inside_the_dialog() {
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client = s(DIALOG_CLIENT_WIDTH, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
+            assert!(
+                xs[0] >= s(MARGIN_H, dpi),
+                "{dpi} DPI: the row starts left of the margin"
+            );
+            for i in 0..3 {
+                assert!(
+                    xs[i] + s(BUTTON_WIDTHS[i], dpi) <= xs[i + 1],
+                    "{dpi} DPI: buttons {i} and {} overlap",
+                    i + 1
+                );
+            }
+            assert!(
+                xs[3] + s(BUTTON_WIDTHS[3], dpi) <= client,
+                "{dpi} DPI: the last button sticks out"
+            );
+        }
+        // The frame (2 px) and the vertical scroll bar (17 px).
+        let total: i32 = LISTVIEW_COL_WIDTHS.iter().sum();
+        assert!(
+            total + 2 + 17 <= LISTVIEW_WIDTH,
+            "the columns exceed the list"
+        );
     }
 }

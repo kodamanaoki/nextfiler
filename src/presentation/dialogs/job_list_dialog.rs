@@ -160,12 +160,10 @@ const DETAIL_Y: i32 = COMPLETED_LIST_Y + COMPLETED_LIST_H + 6;
 const DETAIL_H: i32 = 72;
 const BUTTON_AREA_TOP: i32 = DETAIL_Y + DETAIL_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// The button width. It **must be the same value as in
-/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**, so it uses that
-/// [`BUTTON_WIDTH`] as it is.
-///
-/// [`BUTTON_WIDTH`]: crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH
-const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
+/// The widths of [Cancel job] and [Close] (96 DPI). The caption of en needs 146 (#2988); pinned by
+/// `job_list_text_fits_every_catalog`. The positions come from
+/// [`DialogHelper::right_aligned_button_xs`] with these same widths.
+const BUTTON_WIDTHS: [i32; 2] = [150, 96];
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
@@ -203,7 +201,8 @@ const ALL_CONTROL_IDS: [i32; 7] = [
 /// for a window moved to a monitor of another DPI while open (this list is modeless, so it is left
 /// open), so it is hard to notice even by eye.
 fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()] {
-    let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+    let btn_xs =
+        DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
     [
         (
             ID_LISTVIEW,
@@ -244,14 +243,14 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
             ID_BTN_CANCEL_JOB,
             btn_xs[0],
             s(BUTTON_Y, dpi),
-            s(BUTTON_W, dpi),
+            s(BUTTON_WIDTHS[0], dpi),
             s(BUTTON_H, dpi),
         ),
         (
             ID_BTN_CLOSE,
             btn_xs[1],
             s(BUTTON_Y, dpi),
-            s(BUTTON_W, dpi),
+            s(BUTTON_WIDTHS[1], dpi),
             s(BUTTON_H, dpi),
         ),
     ]
@@ -1156,35 +1155,40 @@ mod tests {
 
     /// **The buttons do not stick out of the client area.**
     ///
-    /// The position is decided by [`DialogHelper::calc_right_aligned_buttons`] and the drawn width
-    /// by [`BUTTON_W`] — keeping the width in two places breaks silently the moment the values
-    /// drift. The text is not cut off, so **a test that measures the length of the text does not
-    /// catch it**.
+    /// The position and the drawn width both come from [`BUTTON_WIDTHS`]. The text is not cut off
+    /// by the client edge, so **a test that measures the length of the text does not catch it**.
     #[test]
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
             let client = s(DIALOG_CLIENT_WIDTH, dpi);
-            let width = s(BUTTON_W, dpi);
-            let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
             assert_eq!(xs.len(), 2);
-            for x in &xs {
-                assert!(
-                    *x >= 0,
-                    "{dpi} DPI: the button is outside the client left edge (x={x})"
-                );
-                assert!(
-                    x + width <= client,
-                    "{dpi} DPI: the button sticks out {} past the client right edge {client}",
-                    x + width - client
-                );
-            }
             assert!(
-                xs[0] + width <= xs[1],
+                xs[0] >= 0,
+                "{dpi} DPI: the button is outside the client left edge (x={})",
+                xs[0]
+            );
+            assert!(
+                xs[0] + s(BUTTON_WIDTHS[0], dpi) <= xs[1],
                 "{dpi} DPI: the two buttons overlap ({} and {})",
                 xs[0],
                 xs[1]
             );
+            assert!(
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) <= client,
+                "{dpi} DPI: the button sticks out past the client right edge {client}"
+            );
         }
+    }
+
+    /// The captions of the buttons fit their width in every catalog (#2988). [Cancel job] was cut
+    /// off in en.
+    #[test]
+    fn job_list_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_button_fits_in_every_catalog;
+
+        assert_button_fits_in_every_catalog("job-list-cancel-selected", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTHS[1]);
     }
 
     /// The total width of the columns does not exceed the width of the list. If it does, a

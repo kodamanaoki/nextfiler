@@ -40,7 +40,7 @@ const ID_COMBO: i32 = 103;
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
 // Layout constants (based on 96 DPI).
-const DIALOG_WIDTH: i32 = 460;
+const DIALOG_WIDTH: i32 = 490;
 const MARGIN_X: i32 = 16;
 const HINT_Y: i32 = 16;
 /// Room for three lines is reserved for the description that shows the example and the format
@@ -49,9 +49,11 @@ const HINT_Y: i32 = 16;
 /// is longer than ja and takes 3 lines.
 const HINT_H: i32 = 64;
 const ROW_GAP: i32 = 12;
-/// A width in which the ja label `除外するパターン` fits on one line. At 88px the last character
-/// was cut off (measured: 96px at 96 DPI is needed). en ("Exclude patterns") is about the same.
-const LABEL_W: i32 = 120;
+/// A width in which the label fits on one line in every catalog. At 88px the last character of the
+/// ja label `除外するパターン` was cut off, and `Muster ausschließen` (de) wrapped at 120px (#2988);
+/// pinned by `exclude_pattern_label_fits_every_catalog`. The dialog is wider by the same amount, so
+/// the combo keeps its width.
+const LABEL_W: i32 = 150;
 const LABEL_GAP: i32 = 8;
 /// The apparent height while closed. The font decides the actual height (the COMBOBOX convention).
 const COMBO_CLOSED_H: i32 = 24;
@@ -393,5 +395,18 @@ impl ExcludePatternDialog {
 
         let state = unsafe { Rc::from_raw(state_ptr) };
         state.borrow().result.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+
+    /// The caption of the pattern field stays on one line in every catalog (#2988). It is drawn in
+    /// a box one row high, so a second line is cut off.
+    #[test]
+    fn exclude_pattern_label_fits_every_catalog() {
+        assert_label_fits_in_every_catalog("dialog-exclude-label", LABEL_W, COMBO_CLOSED_H);
     }
 }

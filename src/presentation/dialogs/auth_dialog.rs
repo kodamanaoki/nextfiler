@@ -28,11 +28,11 @@ const ID_CANCEL: i32 = 2;
 const TEXT_MARGIN_X: i32 = 30;
 const TEXT_WIDTH: i32 = 340;
 const MESSAGE_Y: i32 = 20;
-const MESSAGE_H: i32 = 25;
-const DESCRIPTION_Y: i32 = 55;
-const DESCRIPTION_H: i32 = 60; // room for two lines of text + margin
-const CANCEL_BUTTON_Y: i32 = 127; // DESCRIPTION_Y(55) + DESCRIPTION_H(60) + BUTTON_AREA_TOP_MARGIN(12)
-const DIALOG_HEIGHT: i32 = 169; // CANCEL_BUTTON_Y(127) + BUTTON_H(30) + bottom margin(12)
+const MESSAGE_H: i32 = 40; // two lines (de wraps, #2988)
+const DESCRIPTION_Y: i32 = 70;
+const DESCRIPTION_H: i32 = 80; // four lines: de wraps to four (#2988)
+const CANCEL_BUTTON_Y: i32 = 162; // DESCRIPTION_Y(70) + DESCRIPTION_H(80) + BUTTON_AREA_TOP_MARGIN(12)
+const DIALOG_HEIGHT: i32 = 204; // CANCEL_BUTTON_Y(162) + BUTTON_H(30) + bottom margin(12)
 
 struct AuthDialogState {
     window: HWND,
@@ -296,6 +296,33 @@ impl AuthWaitDialog {
 mod tests {
     use super::*;
     use windows::core::PCWSTR;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988). This window cannot
+    /// be opened on a real machine without an account, so the measurement is what guards it. The
+    /// service name is the longest one the dialog is opened for.
+    #[test]
+    fn auth_dialog_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+            assert_label_with_samples_fits_in_every_catalog,
+        };
+
+        assert_label_fits_in_every_catalog("auth-dialog-message", TEXT_WIDTH, MESSAGE_H);
+        assert_label_with_samples_fits_in_every_catalog(
+            "auth-dialog-description",
+            &[("service", "Microsoft OneDrive")],
+            TEXT_WIDTH,
+            DESCRIPTION_H,
+        );
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+
+        // The rows stack without overlapping, and the dialog fits a small work area (545).
+        const {
+            assert!(MESSAGE_Y + MESSAGE_H <= DESCRIPTION_Y);
+            assert!(DESCRIPTION_Y + DESCRIPTION_H <= CANCEL_BUTTON_Y);
+            assert!(DIALOG_HEIGHT <= 545);
+        }
+    }
 
     /// A stand-in for the dialog, for verification. What `IsDialogMessageW` looks at is the style
     /// of the children, not the class, so a plain window that is not a registered class is enough.

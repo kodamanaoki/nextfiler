@@ -43,9 +43,9 @@ pub fn estimated_label_rows(text: &str, width_px: i32) -> i32 {
 /// and read a different language (the same kind of accident as #1663). This reads the catalog file
 /// directly.
 ///
-/// Only a one-line `key = value` is supported. Multi-line values (attributes, select expressions)
-/// are not used, so they are not handled — if the format changes the lookup fails and panics, so a
-/// stale value is never measured silently.
+/// The value may go on in lines indented below `key =`; they are joined by a line break. A select
+/// expression is not supported: it has no one text to measure, so the lookup panics and a stale value
+/// is never measured silently.
 #[cfg(test)]
 pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,12 +54,28 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
         .join("nextfiler.ftl");
     let catalog = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    let prefix = format!("{key} = ");
-    catalog
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"))
-        .to_string()
+    let head = format!("{key} =");
+    let mut lines = catalog.lines().skip_while(|line| {
+        line.strip_prefix(&head)
+            .is_none_or(|rest| !rest.is_empty() && !rest.starts_with(' '))
+    });
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"));
+    let parts: Vec<&str> = std::iter::once(first[head.len()..].trim())
+        .filter(|part| !part.is_empty())
+        .chain(
+            lines
+                .take_while(|line| line.starts_with(' ') && !line.trim_start().starts_with('.'))
+                .map(str::trim),
+        )
+        .collect();
+    let value = parts.join("\n");
+    assert!(
+        !value.is_empty() && !value.contains("->"),
+        "{key} in the {locale} catalog has no one text to measure"
+    );
+    value
 }
 
 #[cfg(test)]
@@ -287,7 +303,8 @@ pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i
 fn fill_placeables(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("{ $") {
+    // The catalogs write a placeable both ways, with and without the spaces.
+    while let Some(start) = rest.find("{ $").into_iter().chain(rest.find("{$")).min() {
         out.push_str(&rest[..start]);
         match rest[start..].find('}') {
             Some(end) => {
@@ -323,7 +340,9 @@ fn for_every_catalog_font(
     for locale in catalog_locales() {
         let mut text = ftl_message(&locale, key);
         for (name, sample) in samples {
-            text = text.replace(&format!("{{ ${name} }}"), sample);
+            text = text
+                .replace(&format!("{{ ${name} }}"), sample)
+                .replace(&format!("{{${name}}}"), sample);
         }
         let text = fill_placeables(&text);
         for dpi in [96, 120, 144, 192] {
@@ -340,6 +359,28 @@ fn for_every_catalog_font(
             }
         }
     }
+}
+
+#[test]
+fn ftl_message_joins_the_lines_of_a_value() {
+    let value = ftl_message("en", "confirmation-overwrite-message");
+    assert_eq!(value.lines().count(), 2, "{value}");
+    assert!(value.contains("{$name}"), "{value}");
+}
+
+/// A select expression has no one text, wherever the catalog starts it: on the line of the key
+/// here, which the lookup used to return as the literal `{ $count ->`.
+#[test]
+#[should_panic(expected = "no one text to measure")]
+fn ftl_message_refuses_a_select_expression() {
+    ftl_message("de", "confirmation-delete-multiple");
+}
+
+#[test]
+fn fill_placeables_fills_both_spellings() {
+    assert_eq!(fill_placeables("a { $n } b {$m} c"), "a 9999 b 9999 c");
+    assert_eq!(fill_placeables("{$m}{ $n }"), "99999999");
+    assert_eq!(fill_placeables("no placeable"), "no placeable");
 }
 
 /// Panics if two of `rects` (`(x, y, width, height)`, at 96 DPI) overlap in both directions (test

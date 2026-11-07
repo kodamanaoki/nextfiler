@@ -25,13 +25,15 @@ use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
 // Layout constants (based on 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 380;
 const MARGIN_LEFT: i32 = 20;
 const MARGIN_RIGHT: i32 = 12; // Right margin of the buttons (same value as dialog_helper)
-const CHK_WIDTH: i32 = 140; // A width in which "Change accessed" fits
+/// A width in which the longest check box / radio text of every catalog fits (#2988); pinned by
+/// `timestamp_text_fits_every_catalog`.
+const CHK_WIDTH: i32 = 200;
 const GAP: i32 = 8;
-const DTP_X: i32 = MARGIN_LEFT + CHK_WIDTH + GAP; // 168
-const DTP_WIDTH: i32 = DIALOG_CLIENT_WIDTH - DTP_X - MARGIN_RIGHT; // 200
+const DTP_X: i32 = MARGIN_LEFT + CHK_WIDTH + GAP; // 228
+const DTP_WIDTH: i32 = 200;
+const DIALOG_CLIENT_WIDTH: i32 = DTP_X + DTP_WIDTH + MARGIN_RIGHT; // 440
 const ROW_HEIGHT: i32 = 25;
 const ROW_SPACING: i32 = 34;
 
@@ -675,7 +677,9 @@ fn win32_system_time_to_system_time(st: SYSTEMTIME) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_check_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+    };
 
     /// The format hint fits in the reserved height **including wrapping**, in every catalog, at
     /// every common DPI and with every font the dialog uses.
@@ -688,6 +692,22 @@ mod tests {
     #[test]
     fn the_hint_fits_the_reserved_height_in_every_catalog() {
         assert_label_fits_in_every_catalog("dialog-timestamp-shift-hint", HINT_WIDTH, HINT_HEIGHT);
+    }
+
+    /// The check boxes and the mode radios fit their width in every catalog (#2988). A radio button
+    /// cannot wrap (`needs_own_label`), so the width is what keeps the end of the text from being
+    /// cut off.
+    #[test]
+    fn timestamp_text_fits_every_catalog() {
+        for key in [
+            "dialog-timestamp-created",
+            "dialog-timestamp-modified",
+            "dialog-timestamp-accessed",
+            "dialog-timestamp-mode-absolute",
+            "dialog-timestamp-mode-relative",
+        ] {
+            assert_check_fits_in_every_catalog(key, CHK_WIDTH);
+        }
     }
 
     /// The initial value of the input field **doubles as a sample of the format**, so the parser

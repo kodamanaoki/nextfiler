@@ -217,8 +217,9 @@ What #2601 found and decided:
   python tools/scan_text_fit.py --dialogs en ja de ko zh-CN
   ```
 
-  The dialogs outside Settings still report cut-off text; #2988 fixes them, and until then only
-  the settings pages are expected to report nothing.
+  It reports nothing outside the accepted classes in its docstring. It does not reach the
+  authentication dialog, the SharePoint site dialog or the finish-action countdown, which need a
+  real account or a power action; the fit tests of those dialogs cover their wording.
 - **Not measured:** Windows set to Korean or Chinese, which needs the development machine's display
   language changed. The measurements above were made on a Japanese Windows, where Han characters
   shared with Japanese may be drawn with the Japanese face.

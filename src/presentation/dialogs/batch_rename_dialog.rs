@@ -293,12 +293,17 @@ const ALL_CONTROL_IDS: &[i32] = &[
 /// #967 widened it further, 600 → 620. It was increased by the amount [`LABEL_W`] was widened, to
 /// keep [`FIELD_W`] at 484 (every row-slot table uses up all of `FIELD_W`, so a narrower width
 /// would require repacking every row).
-const DIALOG_CLIENT_WIDTH: i32 = 620;
+///
+/// #2988 widened it again, 620 → 759, and [`LABEL_W`] 104 → 137: with the 5 catalogs the longest
+/// captions (de / zh-CN) needed 114 px for the labels and up to 586 px for the case row, so
+/// [`FIELD_W`] went 484 → 590 and the row slot tables below were repacked.
+/// `batch_rename_text_fits_every_catalog` pins that every caption fits its slot.
+const DIALOG_CLIENT_WIDTH: i32 = 759;
 const MARGIN_H: i32 = 12;
 /// The width of the left label column.
 ///
 /// It was 84 originally, but that left only 5px of headroom for the English `Replace with:`
-/// (`WIDEST_LABEL_PX` = 79px measured at 96 DPI), and on a real machine (150%, frame 126px /
+/// (79px measured at 96 DPI), and on a real machine (150%, frame 126px /
 /// measured 123px) it wrapped and got cut off (#967). The label's STATIC is by default `SS_LEFT`,
 /// i.e. **it word-wraps**, so when the width is exceeded the end is not cut off; the whole word is
 /// sent to the second line, disappears outside the frame of height 20, and only `Replace` is left.
@@ -307,8 +312,8 @@ const MARGIN_H: i32 = 12;
 /// alone under the same conditions does not wrap, so a difference of a few percent in the
 /// measurement cannot tell which side is safe).
 /// `label_column_has_headroom_for_longest_label` makes a 20% margin an invariant.
-const LABEL_W: i32 = 104;
-const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
+const LABEL_W: i32 = 137;
+const FIELD_X: i32 = MARGIN_H + LABEL_W + 8; // 157
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
 /// The named preset row (#1452). It sits above every stage of the composition — a preset is the
@@ -348,7 +353,7 @@ const LIST_Y: i32 = CHECK_Y + 30;
 /// The combo gets more than half of the width because what goes in it is an arbitrary name given
 /// by the user (the button text is only `Save` / `Delete` and the Japanese `保存` / `削除`, which
 /// leaves room to spare at 100px).
-const PRESET_SLOTS: [(i32, i32); 3] = [(0, 264), (276, 100), (384, 100)];
+const PRESET_SLOTS: [(i32, i32); 3] = [(0, 370), (382, 100), (490, 100)];
 /// The height handed to the preset combo. For a COMBOBOX only, the height of `CreateWindowExW` is
 /// interpreted as **the height when the drop-down is open** (the height while closed is decided
 /// by the font, so [`ROW_H`] has no effect). The value is 20px per row for 8 entries plus the
@@ -359,7 +364,7 @@ const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
 /// The 4 radio buttons of the case conversion (#938 / #1386). The actual drawn widths in Japanese
 /// (including the check glyph, approximate) are 91 for `変更しない`, 105 for `すべて大文字` and
 /// `すべて小文字`, and 119px for `タイトルケース`; the free width is distributed among the columns.
-const CASE_MODE_RADIOS: [(i32, i32); 4] = [(0, 104), (108, 120), (232, 120), (356, 128)];
+const CASE_MODE_RADIOS: [(i32, i32); 4] = [(0, 110), (114, 170), (288, 136), (428, 158)];
 /// The 2 shared check boxes (extension scope / case sensitivity).
 ///
 /// Measured (Segoe UI Variable Text / Yu Gothic UI 14px, including the 21px check glyph):
@@ -367,12 +372,12 @@ const CASE_MODE_RADIOS: [(i32, i32); 4] = [(0, 104), (108, 120), (232, 120), (35
 /// `大文字小文字を区別しない` in the 2nd column at 185px (the English `Ignore case` is 92px).
 /// Originally 190/248 left only 10px of headroom in the 1st column, so some was lent from the
 /// spare 2nd column to give both at least 30px of headroom.
-const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 224), (230, 214)];
+const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 278), (284, 260)];
 /// The rightmost slot of the insert button (#2573). The name row and the replacement row share
 /// it. The width is a value that fits the English `Metadata(&M)...` of the time of #2573 (about
 /// 100px); in #1370, which added the date and folder names, the label was shortened to
 /// `Macros(&M)...` / the Japanese `差し込み(&M)...`.
-const META_BUTTON_SLOT: (i32, i32) = (368, 116);
+const META_BUTTON_SLOT: (i32, i32) = (FIELD_W - 116, 116);
 /// Name row and replacement row: input field / insert button. The field extends to just before
 /// the button (leaving 4px).
 const META_ROW_SLOTS: [(i32, i32); 2] = [(0, META_BUTTON_SLOT.0 - 4), META_BUTTON_SLOT];
@@ -380,15 +385,15 @@ const META_ROW_SLOTS: [(i32, i32); 2] = [(0, META_BUTTON_SLOT.0 - 4), META_BUTTO
 /// field. The label column at the head of the row holds "Counter:", so each item's label is
 /// inside the row.
 const COUNTER_SLOTS: [(i32, i32); 6] = [
-    (0, 60),
-    (64, 64),
-    (136, 60),
-    (200, 64),
-    (272, 60),
-    (336, 64),
+    (0, 96),
+    (100, 64),
+    (168, 96),
+    (268, 64),
+    (336, 96),
+    (436, 64),
 ];
 /// Padding row 1: stage enable check / auto check / fixed digits field.
-const PAD_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (168, 230), (406, 68)];
+const PAD_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (164, 274), (442, 68)];
 /// Padding row 2: 4 target radio buttons / the field for the value of "Nth".
 const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 76), (168, 76), (248, 88), (344, 68)];
 
@@ -396,6 +401,8 @@ const LIST_H: i32 = 200;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_H: i32 = 30;
+/// The widths of the OK (execute) and Cancel buttons (#2988): the execute caption of de needs 132.
+const BUTTON_WIDTHS: [i32; 2] = [136, 96];
 const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
 /// The height. With #1386 all stages are always shown (the per-exclusive-operation selective
 /// display was abolished), so it went from 502 to about 610 logical px (about 641 with the
@@ -403,7 +410,7 @@ const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
 /// etc.) the bottom edge can be cut off, but that is accepted as the price of abolishing the
 /// selective display.
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
-const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
+const LIST_COL_WIDTHS: [i32; 3] = [260, 260, 160];
 /// The part of the ListView width that cannot be used for columns. The frame (1px on each of the
 /// left and right of `WS_BORDER`) and the vertical scroll bar (`SM_CXVSCROLL` = 17px at 96dpi).
 /// Both the column widths and this margin scale at the same rate with DPI, so logical coordinates
@@ -425,7 +432,7 @@ const LIST_CHROME_W: i32 = 2 + 17;
 /// measure again here too (`label_column_has_headroom_for_longest_label` checks the difference
 /// from [`LABEL_W`]).
 #[cfg(test)]
-const WIDEST_LABEL_PX: i32 = 79;
+const WIDEST_LABEL_PX: i32 = 114;
 
 /// The upper limit of the counter start value and step. It prevents the name from becoming
 /// unrealistically long.
@@ -2083,7 +2090,8 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_y = s(BUTTON_Y, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -2091,7 +2099,7 @@ impl DialogState {
             .style(WINDOW_STYLE(
                 WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32,
             ))
-            .rect_raw(btn_xs[0], btn_y, s(96, dpi), s(BUTTON_H, dpi))
+            .rect_raw(btn_xs[0], btn_y, s(BUTTON_WIDTHS[0], dpi), s(BUTTON_H, dpi))
             .id(id::ID_OK)
             .build()?;
         ControlBuilder::new(window, dpi)
@@ -2099,7 +2107,7 @@ impl DialogState {
             .text(&crate::fl!("batch-rename-cancel"))
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(btn_xs[1], btn_y, s(96, dpi), s(BUTTON_H, dpi))
+            .rect_raw(btn_xs[1], btn_y, s(BUTTON_WIDTHS[1], dpi), s(BUTTON_H, dpi))
             .id(id::ID_CANCEL)
             .build()?;
 
@@ -3198,6 +3206,83 @@ mod tests {
         }
     }
 
+    /// Every caption fits the slot it is drawn in, in every catalog (#2988).
+    ///
+    /// The row slots are measured against the longest caption of each catalog with each font the
+    /// dialog can use, so a catalog added later is covered too. Radio buttons and check boxes do
+    /// not wrap here (a radio button cannot, `needs_own_label`), so their width is what keeps the
+    /// end of the text from being cut off.
+    #[test]
+    fn batch_rename_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog, assert_line_fits_in_every_catalog,
+        };
+
+        // The left label column (height 20).
+        for key in [
+            "batch-rename-preset-label",
+            "batch-rename-name-label",
+            "batch-rename-search-label",
+            "batch-rename-replace-label",
+            "batch-rename-mode-label",
+            "batch-rename-counter-label",
+            "batch-rename-pad-label",
+            "batch-rename-pad-target",
+            "batch-rename-case-label",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL_W, 20);
+        }
+        // The labels inside the counter row.
+        for (key, slot) in [
+            ("batch-rename-seq-start", COUNTER_SLOTS[0]),
+            ("batch-rename-seq-step", COUNTER_SLOTS[2]),
+            ("batch-rename-seq-width", COUNTER_SLOTS[4]),
+        ] {
+            assert_label_fits_in_every_catalog(key, slot.1, 20);
+        }
+        for (key, slot) in [
+            ("batch-rename-preset-save", PRESET_SLOTS[1]),
+            ("batch-rename-preset-delete", PRESET_SLOTS[2]),
+            ("batch-rename-insert-metadata-name", META_BUTTON_SLOT),
+            ("batch-rename-insert-metadata", META_BUTTON_SLOT),
+        ] {
+            assert_button_fits_in_every_catalog(key, slot.1);
+        }
+        assert_button_fits_in_every_catalog("batch-rename-execute", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("batch-rename-cancel", BUTTON_WIDTHS[1]);
+        // Radio buttons and check boxes.
+        for (key, slot) in [
+            ("batch-rename-mode-fixed", MODE_RADIOS[0]),
+            ("batch-rename-mode-wildcard", MODE_RADIOS[1]),
+            ("batch-rename-mode-regex", MODE_RADIOS[2]),
+            ("batch-rename-pad-target-all", PAD_ROW2_SLOTS[0]),
+            ("batch-rename-pad-target-first", PAD_ROW2_SLOTS[1]),
+            ("batch-rename-pad-target-last", PAD_ROW2_SLOTS[2]),
+            ("batch-rename-pad-target-nth", PAD_ROW2_SLOTS[3]),
+            ("batch-rename-case-none", CASE_MODE_RADIOS[0]),
+            ("batch-rename-case-upper", CASE_MODE_RADIOS[1]),
+            ("batch-rename-case-lower", CASE_MODE_RADIOS[2]),
+            ("batch-rename-case-title", CASE_MODE_RADIOS[3]),
+            ("batch-rename-pad-enable", PAD_ROW1_SLOTS[0]),
+            ("batch-rename-pad-auto", PAD_ROW1_SLOTS[1]),
+            // The extension check box shows one of two captions (`ext_check_label`).
+            ("batch-rename-include-extension", CHECK_COLUMNS[0]),
+            ("batch-rename-replace-extension", CHECK_COLUMNS[0]),
+            ("batch-rename-ignore-case", CHECK_COLUMNS[1]),
+        ] {
+            assert_check_fits_in_every_catalog(key, slot.1);
+        }
+        // The headers of the preview list keep about 12 px of margin around their text.
+        for (key, width) in [
+            ("batch-rename-col-old", LIST_COL_WIDTHS[0]),
+            ("batch-rename-col-new", LIST_COL_WIDTHS[1]),
+            ("batch-rename-col-status", LIST_COL_WIDTHS[2]),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+    }
+
     /// The left label column has enough headroom over the longest text (#967).
     ///
     /// The label's STATIC is by default `SS_LEFT`, i.e. word-wrapping, so when the width is
@@ -3224,7 +3309,7 @@ mod tests {
     #[test]
     fn widening_the_label_column_keeps_the_field_column_width() {
         assert_eq!(
-            FIELD_W, 484,
+            FIELD_W, 590,
             "if FIELD_W changes, the row slot tables must be repacked"
         );
         assert_eq!(FIELD_X + FIELD_W, DIALOG_CLIENT_WIDTH - MARGIN_H);
