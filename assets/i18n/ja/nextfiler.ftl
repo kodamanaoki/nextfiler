@@ -2336,6 +2336,11 @@ settings-startup-hotkey-invalid-modifier = Ctrl または Alt が必要です（
 settings-startup-hotkey-invalid-reserved = この組み合わせは予約されています（インクリメンタルサーチの修飾キー＋英字・Alt+F4 など）。このままでは登録されません。
 settings-startup-hotkey-invalid-key = このキーは設定に書けません（テンキー・記号キーなど）。このままでは登録されません。
 settings-startup-register-failed = スタートアップの登録を変更できませんでした: {$message}
+dialog-settings-category-explorer-integration = エクスプローラー統合
+settings-explorer-integration-description = エクスプローラーでフォルダー・ドライブ・フォルダーの余白を右クリックしたときのメニューに「NextFiler で開く」を追加します。選ぶとその場所を NextFiler の新しいタブで開きます（起動していなければ起動します）。登録は現在のユーザーだけで、管理者権限は要りません。Windows 11 では「その他のオプションを確認」の中に並びます。NextFiler の実行ファイルを移したときは、ここでもう一度「OK」を押すと新しい場所で登録し直します。
+settings-explorer-integration-enabled = エクスプローラーの右クリックメニューに追加する
+settings-explorer-integration-failed = エクスプローラーの右クリックメニューの登録を変更できませんでした: {$message}
+shell-context-menu-verb = NextFiler で開く
 
 dialog-settings-category-file-operations = ファイル操作
 dialog-settings-category-file-operations-acl = アクセス権

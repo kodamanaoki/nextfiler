@@ -2349,6 +2349,11 @@ settings-startup-hotkey-invalid-modifier = Ctrl or Alt is required (Shift alone 
 settings-startup-hotkey-invalid-reserved = This combination is reserved (incremental search modifier + letter, Alt+F4, ...). This will not be registered.
 settings-startup-hotkey-invalid-key = This key cannot be written to the settings (numpad, symbol keys, ...). This will not be registered.
 settings-startup-register-failed = Could not change the startup registration: {$message}
+dialog-settings-category-explorer-integration = Explorer integration
+settings-explorer-integration-description = Adds "Open with NextFiler" to the menu you get by right-clicking a folder, a drive or the empty area of a folder in File Explorer. Choosing it opens that place in a new NextFiler tab, starting NextFiler if it is not running. It is registered for your user account only and needs no administrator rights. On Windows 11 it is listed under "Show more options". If you move the NextFiler executable, press OK here again to register the new location.
+settings-explorer-integration-enabled = Add to the File Explorer context menu
+settings-explorer-integration-failed = Could not change the File Explorer context menu registration: {$message}
+shell-context-menu-verb = Open with NextFiler
 
 dialog-settings-category-file-operations = File operations
 dialog-settings-category-file-operations-acl = Permissions

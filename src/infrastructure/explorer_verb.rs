@@ -267,7 +267,11 @@ mod tests {
         let (registrar, _cleanup) = test_registrar();
         assert!(!registrar.is_registered());
 
-        assert!(registrar.register(Path::new(EXE), "Open with NextFiler").unwrap());
+        assert!(
+            registrar
+                .register(Path::new(EXE), "Open with NextFiler")
+                .unwrap()
+        );
         assert!(registrar.is_registered());
         for target in &TARGETS {
             let verb = registrar.verb_key(target.class);
