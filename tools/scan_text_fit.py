@@ -3,9 +3,16 @@
     python tools/scan_text_fit.py [--exe target/debug/nextfiler.exe] [--dialogs] [--tsv out.tsv] en ja de ko zh-CN
 
 It launches the app once per locale, selects every page of the settings dialog and measures each
-visible control against the text it holds. With --dialogs it also opens the windows in DIALOGS,
-measures them and closes them with WM_CLOSE, without confirming anything in them. A fixture folder
-under the system temp directory is the only thing selected, and it is removed afterwards.
+visible control against the text it holds. With --dialogs it also opens the windows in DIALOGS and
+NESTED_DIALOGS, measures them and closes them with WM_CLOSE, without confirming anything in them. A
+fixture folder under the system temp directory is the only thing selected, and it is removed
+afterwards.
+
+--dialogs then runs FIXTURE_SCENARIOS: the windows that only appear during an operation, in two
+panes that show folders of that fixture. These do act, on the fixture alone: a file is copied, a
+duplicate scan runs, and an overwrite is answered with Skip. Nothing is copied until a conflict on a
+name only the fixture has proves the other pane shows the fixture, because the address bar cannot
+be read from outside. A cancelled copy may leave an entry in the operation log.
 
 The fit tests in layout_constants.rs see the messages they are told about; this sees what is on
 the screen, so run it when a catalog is added or a panel changes.
@@ -26,10 +33,12 @@ Accepted without failing the run, and printed apart:
   tight                a one-line label a few pixels short (the line height has spare room, so the
                        ink fits; look at a capture if in doubt)
   cell-w               a list cell, usually user data, which the list shortens with an ellipsis
+  any kind             a text holding the path of the fixture: a path has no longest form to size
+                       a control for
 Exit code: 0 when only accepted findings remain, 1 otherwise. A control whose font cannot be read,
 and a window that did not open, count against the run: what was not measured did not pass.
 """
-import argparse, ctypes, ctypes.wintypes as w, os, re, shutil, subprocess, sys, tempfile, time, zipfile
+import argparse, ctypes, ctypes.wintypes as w, hashlib, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 
 u32 = ctypes.windll.user32; g32 = ctypes.windll.gdi32; k32 = ctypes.windll.kernel32
 HWND = ctypes.c_void_p
@@ -83,6 +92,7 @@ TVM_EXPAND, TVM_GETITEMRECT, TVM_GETNEXTITEM, TVM_SELECTITEM, TVM_GETITEMW = 0x1
 TVGN_ROOT, TVGN_NEXT, TVGN_CHILD, TVGN_CARET = 0, 1, 4, 9
 LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETCOLUMNWIDTH, LVM_GETITEMTEXTW = 0x101F, 0x1004, 0x101D, 0x1073
 HDM_GETITEMCOUNT, HDM_GETITEMW = 0x1200, 0x120B
+LVM_SETITEMSTATE = 0x102B
 CB_GETCOUNT, CB_GETLBTEXT, CB_GETLBTEXTLEN = 0x146, 0x148, 0x149
 DT_WORDBREAK, DT_CALCRECT, DT_SINGLELINE, DT_EXPANDTABS, DT_NOPREFIX = 0x10, 0x400, 0x20, 0x40, 0x800
 
@@ -97,7 +107,34 @@ IDM_FILE_TIMESTAMP IDM_EDIT_UNDO_HISTORY IDM_GO_VIRTUAL_TRASH IDM_NET_FTP_CONNEC
 IDM_NET_SEAFILE_CONNECT IDM_NET_SFTP_CONNECT IDM_NET_SMB_CONNECT IDM_NET_WEBDAV_CONNECT IDM_EDIT_COPY_AS IDM_FILE_COMPRESS
 IDM_FILE_SPLIT IDM_FILE_CREATE_LINK IDM_DIR_NEW""".split()
 ARCHIVE_DIALOGS = ["IDM_ARCHIVE_PASSWORD", "IDM_FILE_EXTRACT"]
-IGNORED_WINDOWS = {"NextFilerMainWindow", "PseudoConsoleWindow", "tooltips_class32", "NextFilerInfoTip", "NextFilerToast", "ComboLBox"}
+IGNORED_WINDOWS = {"NextFilerMainWindow", "PseudoConsoleWindow", "tooltips_class32", "NextFilerInfoTip", "NextFilerToast", "ComboLBox", "SysShadow"}
+# Windows behind a button of another window, as ctrl id: name. Each button only opens an empty editor.
+NESTED_DIALOGS = {3005: "keybinding_edit", 1102: "user_command_edit", 2203: "launch_rule_edit_open", 1006: "launch_rule_edit_viewer"}
+CLOUD_MANAGE_ADD = 102
+FILE_NAME = "nf-scan-text-fit-sample.txt"
+SECOND_FILE_NAME = "nf-scan-text-fit-other.txt"
+# Skip exists only with several conflicts; with the box checked it answers for all of them.
+OVERWRITE_SKIP_ALL = (106, 104)
+IDOK = (1,)
+# (name, what the app is started on, commands, steps), with each step (window class, measure it, ctrl
+# ids to click in it). "os-conflict" is the shell's own copy dialog: it proves the destination and
+# belongs to Windows, so it is not measured. The copies that follow it depend on that proof.
+FIXTURE_SCENARIOS = [
+    ("rename", "sample", "IDM_EDIT_RENAME", [("NextFilerFileOperationDialog", True, None)]),
+    ("duplicate", "sample", "IDM_FILE_DUPLICATE", [("NextFilerFileOperationDialog", True, None)]),
+    ("file_verify", "sample", "IDM_TOOLS_FILE_VERIFY", [("NextFilerFileVerifyDialog", True, None)]),
+    ("checksum_verify", "checksum", "IDM_TOOLS_VERIFY_CHECKSUM", [("NextFilerChecksumVerifyDialog", True, None)]),
+    ("similar_sort", "sample", "IDM_TOOLS_SORT_SIMILAR", [("NextFilerSimilarSortDialog", True, None)]),
+    ("folder_compare", "sample", "IDM_COMPARE_MARK", [("NextFilerFolderCompareDialog", True, None)]),
+    ("sync_preview", "sample", "IDM_FOLDER_SYNC", [("NextFilerSyncPreviewDialog", True, None)]),
+    ("duplicate_results", "duplicate", "IDM_TOOLS_FIND_DUPLICATES", [("NextFilerDuplicateOptionsDialog", False, IDOK), ("NextFilerDuplicateDialog", True, None)]),
+    ("duplicate_progress", "big", "IDM_TOOLS_FIND_DUPLICATES", [("NextFilerDuplicateOptionsDialog", False, IDOK), ("NextFilerSingleFileProgressDialog", True, None)]),
+    ("os-conflict", "sample", "IDM_EDIT_COPY", [("#32770", False, None), ("NextFilerMultiFileProgressDialog", True, None)]),
+    ("copy_progress", "big", "IDM_EDIT_COPY", [("NextFilerMultiFileProgressDialog", True, None)]),
+    ("overwrite_report", "archived", "IDM_EDIT_SELECT_ALL IDM_EDIT_COPY", [("NextFilerOverwriteConfirmDialog", True, OVERWRITE_SKIP_ALL), ("NextFilerTransferReportDialog", True, None)]),
+    ("delete", "sample", "IDM_EDIT_DELETE", [("NextFilerDeleteConfirmDialog", True, None)]),
+]
+ACTING_SCENARIOS = {"copy_progress", "overwrite_report"}
 
 
 def class_of(h):
@@ -402,6 +439,172 @@ def scan_command(app, command, name):
     return rows, None
 
 
+def scan_nested(app, ids):
+    """The editors behind the Add buttons of the settings pages and of the cloud connections."""
+    rows, wanted = [], dict(NESTED_DIALOGS)
+    app.post(ids["IDM_SETTINGS_OPEN"])
+    dialog = app.wait_for("NextFilerSettingsDialog", 15); time.sleep(.5)
+    tree = next(h for h in children(dialog) if class_of(h) == "SysTreeView32")
+    for item in tree_items(tree):
+        u32.SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET, ctypes.c_void_p(item)); time.sleep(.2)
+        for button in children(dialog):
+            cid = u32.GetDlgCtrlID(button)
+            if cid in wanted and u32.IsWindowVisible(button):
+                if wanted[cid] == "keybinding_edit":  # its Add acts on the selected command
+                    select_first_row(next(h for h in children(dialog) if class_of(h) == "SysListView32" and u32.IsWindowVisible(h)), app.remote)
+                rows += scan_opened_by(app, button, wanted.pop(cid))
+    u32.PostMessageW(dialog, WM_CLOSE, 0, None); time.sleep(.4)
+    notes = [f"{name}: its button was not found" for name in wanted.values()]
+    before = toplevels(app.pid)
+    app.post(ids["IDM_CLOUD_MANAGE"])
+    manager = wait_for_new(app, before)
+    if manager:
+        button = next(h for h in children(manager[0]) if u32.GetDlgCtrlID(h) == CLOUD_MANAGE_ADD)
+        rows += scan_opened_by(app, button, "cloud_connection_edit")
+    else:
+        notes.append("IDM_CLOUD_MANAGE: no window opened")
+    close_all_since(app, before)
+    return rows, notes
+
+
+def select_first_row(listview, remote):
+    item = bytearray(88)  # LVITEMW on x64: state at 12, stateMask at 16
+    item[12:16] = (3).to_bytes(4, "little"); item[16:20] = (3).to_bytes(4, "little")
+    remote.write(item)
+    u32.SendMessageW(listview, LVM_SETITEMSTATE, 0, ctypes.c_void_p(remote.addr)); time.sleep(.3)
+
+
+def wait_for_new(app, before, timeout=6.0):
+    end = time.time() + timeout
+    while time.time() < end and not app.extra_windows(before):
+        time.sleep(.05)
+    time.sleep(.5)
+    return app.extra_windows(before)
+
+
+def close_all_since(app, before):
+    for _ in range(6):
+        rest = app.extra_windows(before)
+        if not rest:
+            return
+        for t in rest:
+            u32.PostMessageW(t, WM_CLOSE, 0, None)
+        time.sleep(.5)
+
+
+def scan_opened_by(app, button, name):
+    before = toplevels(app.pid)
+    u32.PostMessageW(button, BM_CLICK, 0, None)
+    windows = wait_for_new(app, before)
+    rows = [(class_of(t).replace("NextFiler", "") + "/" + name, *f) for t in windows for f in scan(t, app.remote)]
+    if not windows:
+        rows.append((name, "no-window", 0, 0, 0, name))
+    close_all_since(app, before)
+    return rows
+
+
+def build_fixture(root):
+    """The folders of the two panes, and the argv of each start of FIXTURE_SCENARIOS by name."""
+    left, right, duplicates = (os.path.join(root, d) for d in ("left", "right", "duplicates"))
+    for d in (left, right, duplicates, os.path.join(left, "archive"), os.path.join(left, "samples")):
+        os.makedirs(d)
+    sample = os.path.join(left, FILE_NAME)
+    for d in (left, right):
+        for name in (FILE_NAME, SECOND_FILE_NAME):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(d)
+    for name in ("first.txt", "second.txt"):
+        with open(os.path.join(duplicates, name), "w", encoding="utf-8") as f:
+            f.write("the same content\n")
+    checksum = sample + ".sha256"
+    with open(sample, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    with open(checksum, "w", encoding="utf-8") as f:
+        f.write(f"{digest} *{FILE_NAME}\n")
+    archive = os.path.join(left, "nf-scan-text-fit.zip")
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(FILE_NAME, "from the archive")
+        z.writestr(SECOND_FILE_NAME, "from the archive")
+    # Two of the same size, so that the duplicate scan has to read them.
+    bigs = [os.path.join(left, name) for name in ("big1.bin", "big2.bin")]
+    for big in bigs:  # large enough to keep a progress window up, sparse so that it costs no disk
+        open(big, "wb").close()
+        subprocess.run(["fsutil", "sparse", "setflag", big], stdout=subprocess.DEVNULL, check=True)
+        with open(big, "r+b") as f:
+            f.truncate(3 * 1024 ** 3)
+    return left, right, {
+        "sample": [sample], "checksum": [checksum], "duplicate": [os.path.join(duplicates, "first.txt")],
+        "big": bigs[:1], "archived": [os.path.join(archive, FILE_NAME)],
+    }
+
+
+def two_pane_config(config_text, left, right):
+    """config_text with the two panes on these folders, in place of any saved session."""
+    uri = lambda path: "file:///" + path.replace("\\", "/")
+    text = re.sub(r"^(is_dual_pane|(left|right)_\w+) = (\[[^\]]*\]|[^\r\n]*)\r?\n", "", config_text, flags=re.M)
+    window = (f'is_dual_pane = true\nleft_pane_path = "{uri(left)}"\nleft_tabs = ["{uri(left)}"]\n'
+              f'right_pane_path = "{uri(right)}"\nright_tabs = ["{uri(right)}"]\n')
+    if re.search(r"^\[window\]\r?$", text, re.M):
+        return re.sub(r"^\[window\]\r?\n", lambda m: m.group(0) + window, text, count=1, flags=re.M)
+    return text + "\n[window]\n" + window
+
+
+def run_scenario(exe, ids, name, argv, commands, steps):
+    """The findings, the notes, and whether every window of the steps appeared."""
+    app = App(exe, argv)
+    rows, notes, reached = [], [], True
+    try:
+        if sum(class_of(h) == "NextFilerTabBar" and u32.IsWindowVisible(h) for h in children(app.main)) != 2:
+            return [], [f"{name}: the app did not open two panes"], False
+        before = toplevels(app.pid)
+        for command in commands.split():
+            app.post(ids[command])
+            time.sleep(.3)
+        for cls, measure, click in steps:
+            end = time.time() + 15
+            window = None
+            while time.time() < end and window is None:
+                window = next((t for t in app.extra_windows(before) if class_of(t) == cls), None)
+                time.sleep(.1)
+            if window is None:
+                notes.append(f"{name}: {cls} did not open")
+                reached = False
+                break
+            time.sleep(.6)
+            if measure:
+                rows += [(cls.replace("NextFiler", "") + "/" + name, *f) for f in scan(window, app.remote)]
+            for cid in click or ():
+                button = next((h for h in children(window) if u32.GetDlgCtrlID(h) == cid), None)
+                if button is None:
+                    notes.append(f"{name}: {cls} has no control {cid}")
+                    reached = False
+                    break
+                u32.PostMessageW(button, BM_CLICK, 0, None)
+                time.sleep(.2)
+        close_all_since(app, before)
+    finally:
+        app.close()
+        time.sleep(1)
+    return rows, notes, reached
+
+
+def scan_fixture_scenarios(exe, ids, config, original, locale, root):
+    left, right, argv = build_fixture(root)
+    with open(config, "w", encoding="utf-8", newline="") as f:
+        f.write(two_pane_config(set_language(original, locale), left, right))
+    rows, notes, proven = [], [], False
+    for name, start, commands, steps in FIXTURE_SCENARIOS:
+        if name in ACTING_SCENARIOS and not proven:
+            notes.append(f"{name}: not run, the other pane is not proven to show the fixture")
+            continue
+        found, more, reached = run_scenario(exe, ids, name, argv[start], commands, steps)
+        rows += found
+        notes += more
+        if name == "os-conflict":
+            proven = reached
+    return rows, notes
+
+
 def set_language(config_text, locale):
     line = f'language = "{locale}"'
     if re.search(r"^language = .*$", config_text, re.M):
@@ -448,6 +651,9 @@ def main():
                         found, note = scan_command(app, ids[name], name)
                         rows += found
                         notes += [note] if note else []
+                    found, more = scan_nested(app, ids)
+                    rows += found
+                    notes += more
             finally:
                 app.close()
             if args.dialogs:
@@ -461,9 +667,15 @@ def main():
                 finally:
                     app.close()
                 time.sleep(1)
+                root = tempfile.mkdtemp(prefix="locale-", dir=fixture)
+                found, more = scan_fixture_scenarios(exe, ids, config, original, locale, root)
+                rows += found
+                notes += more
+                shutil.rmtree(root, ignore_errors=True)
             unique = list(dict.fromkeys(rows))
-            accepted = [r for r in unique if r[1] in ("tight", "cell-w")]
-            failing = [r for r in unique if r[1] not in ("tight", "cell-w")]
+            passes = lambda r: r[1] in ("tight", "cell-w") or fixture in r[-1]
+            accepted = [r for r in unique if passes(r)]
+            failing = [r for r in unique if not passes(r)]
             failures += len(failing) + len(notes)
             print(f"== {locale}: {pages} settings pages; {len(failing)} failing, {len(accepted)} accepted")
             for where, kind, cid, needed, available, text in failing:
