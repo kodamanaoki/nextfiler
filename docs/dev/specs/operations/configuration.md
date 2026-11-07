@@ -4220,8 +4220,8 @@ colors to each control), see the [Theme spec](../ui/theme.md).
   (migration regression), and that `registered_folders` is written out as an inline array (and that
   the old array-of-tables format can still be read).
 
-CI runs on `windows-latest`, but these tests do not depend on the Win32 API, so they can be run on
-all platforms.
+These tests do not depend on the Win32 API, but the crate is Windows-only, so they too run on
+Windows only.
 
 ---
 

@@ -236,4 +236,4 @@ cargo clippy --all-targets -- -D warnings
 - **Regression tests (required)**: in `src/infrastructure/config_repository.rs`, put tests that verify that the
   fixed TOML of each old version can be read by the current code. Add one for every breaking change.
 
-CI runs on `windows-latest`.
+Tests run on Windows only.

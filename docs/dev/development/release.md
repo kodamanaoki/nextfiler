@@ -45,11 +45,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ### Step 1: Pre-checks
 
-Before releasing, confirm that all CI on the `main` branch passes.
-
-```
-https://github.com/kodamanaoki/nextfiler/actions
-```
+Before releasing, run the four CI steps ([Developer Guide 3. CI workflow](guide.md#3-ci-workflow)) locally on an up-to-date `main` and confirm that they all pass. There is no CI workflow on GitHub to check (#2992).
 
 ### Step 2: Update the version in `Cargo.toml`
 
@@ -292,7 +288,7 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 ## 7. Release checklist
 
 ```
-[ ] CI on the main branch all passes
+[ ] The four CI steps pass locally on main
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml
 [ ] The CHANGELOG describes the changes in this release

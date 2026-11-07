@@ -296,8 +296,8 @@ let end = body.find("\n}\n").expect("end of the body not found");
 
 `include_str!` passes the bytes as they are, so on a machine whose working tree is CRLF, a pattern that contains an LF such as `"\n}\n"` matches nothing.
 What fails then is the `expect`, not the thing under inspection, which makes a red of the kind
-"you can tell something is broken but not why". Moreover, since CI's checkout is LF,
-**CI stays green and only the development machine turns red** (two tests of #2019 got into main in this form).
+"you can tell something is broken but not why". Moreover, a machine whose checkout is LF stays green,
+so **only the machine with a CRLF checkout turns red** (two tests of #2019 got into main in this form, passing the GitHub CI that existed then).
 The working tree itself is pinned to LF by `.gitattributes` (→ [Developer Guide 2. Git workflow](guide.md#2-git-workflow)), but
 it does not take effect for a checkout made before the declaration or for a new file an editor created with CRLF, so the reading side normalizes as well.
 
@@ -315,9 +315,9 @@ they have, separately from the scan body, tests that fix **detecting the forbidd
 
 ---
 
-## CI constraints on Win32 API tests
+## Windows-only constraint on Win32 API tests
 
-CI runs only on the `windows-latest` runner (see `.github/workflows/`).
+Tests run on Windows only (there is no GitHub CI; they are run locally).
 
 The whole crate is Windows-only and does not even compile on other platforms, so this constraint is intentional.
 

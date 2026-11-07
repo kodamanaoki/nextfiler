@@ -513,7 +513,7 @@ Declarations and entry points that have defaults and are overridden only by the 
 - **Errors**: map everything to `AppError` (`src/domain/error.rs`) and propagate with `?`.
 - **i18n**: put user-visible strings in Fluent (`assets/i18n/*/nextfiler.ftl`).
 - **Module layout**: `module.rs` + a `module/` subdirectory (`mod.rs` is forbidden).
-- **Tests**: `MockFileSystem` for domain/application, `tempfile` for infrastructure. CI is `windows-latest` only.
+- **Tests**: `MockFileSystem` for domain/application, `tempfile` for infrastructure. Tests run on Windows only.
 
 ---
 

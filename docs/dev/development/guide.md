@@ -136,7 +136,7 @@ Resources other than `HANDLE` (such as the context of `CryptCATAdminAcquireConte
 - **Commits**: Accumulate local commits at each break in the work.
 - **Syncing**: Do not `push` per commit; push everything at once when the implementation reaches a good stopping point and you open the PR.
 - **Quality assurance**: Run `cargo check` after every change, and run the four-step CI set before opening a PR (→ [3. CI workflow](#3-ci-workflow)).
-- **Line endings**: The working tree is **pinned to LF** by [`.gitattributes`](../../../.gitattributes) (`* text=auto eol=lf`, #2039). On a machine with `core.autocrlf=true`, without this declaration the working tree is expanded with CRLF on every line, and the scanning tests that read our own sources no longer match patterns that assume LF — the form where **only the development machine turns red** while CI (LF) stays green. A new worktree has LF from checkout time, but **a checkout made before the declaration is not rewritten**, so run the following once on a clean tree to re-expand it (`git checkout -- .` considers the contents identical and does not rewrite them).
+- **Line endings**: The working tree is **pinned to LF** by [`.gitattributes`](../../../.gitattributes) (`* text=auto eol=lf`, #2039). On a machine with `core.autocrlf=true`, without this declaration the working tree is expanded with CRLF on every line, and the scanning tests that read our own sources no longer match patterns that assume LF — the form where **only the machine with a CRLF checkout turns red** while a machine with an LF checkout stays green. A new worktree has LF from checkout time, but **a checkout made before the declaration is not rewritten**, so run the following once on a clean tree to re-expand it (`git checkout -- .` considers the contents identical and does not rewrite them).
 
   ```powershell
   git rm -r --cached -q . ; git checkout HEAD -- .
@@ -239,7 +239,7 @@ Tests run **on Windows only**. Tests that depend on the Win32 API do not even co
 | [Architecture](../architecture.md) | Responsibilities of the four layers, the module inventory, and the flow of asynchronous file operations (the `JobManager` lanes and `WM_APP_DISPATCH`) |
 | [Async message flow](../architecture/async_message_flow.md) | The conventions for carrying `AppMessage` |
 | [Error handling](../architecture/error_handling.md) | The definition of `AppError` and the propagation patterns |
-| [Testing Strategy Guide](testing_strategy.md) | How to choose among test types, and the CI constraints |
+| [Testing Strategy Guide](testing_strategy.md) | How to choose among test types, and the Windows-only constraint |
 | [Archive providers](archive_providers.md) | The list of supported formats and how to add a new one (`ArchiveProvider` / `ArchiveSchemeProvider`) |
 | [File system requirements](filesystem_requirements.md) | How to choose the foundation and the minimum requirements when adding a new file system |
 | [Settings schema migration](config_migration.md) | Versioning and migration of `config.toml` |
