@@ -33,7 +33,7 @@ use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
+use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 
 /// BST_CHECKED: the checked state.
 const BST_CHECKED: isize = 1;
@@ -74,8 +74,13 @@ const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 // Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
-const LABEL_WIDTH: i32 = 100;
-const EDIT_X: i32 = 130;
+/// Wide enough for the longest label of every catalog on one line (#2988); pinned by
+/// `sftp_connect_text_fits_every_catalog`.
+const LABEL_WIDTH: i32 = 140;
+const EDIT_X: i32 = MARGIN_LEFT + LABEL_WIDTH + 10; // 170
+/// This window's own client width: the shared one (400) plus the room the wider label column took,
+/// so the edit fields keep their 258 (#2988).
+const DIALOG_WIDTH: i32 = EDIT_X + 258 + 12; // 440
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
 const EDIT_HEIGHT: i32 = 22;
 const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT;
@@ -826,6 +831,38 @@ impl SftpConnectDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988). The labels of the
+    /// user, the authentication method and the key file did not fit the old column.
+    #[test]
+    fn sftp_connect_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog,
+        };
+
+        for key in [
+            "sftp-connect-dialog-host",
+            "sftp-connect-dialog-port",
+            "sftp-connect-dialog-user",
+            "sftp-connect-dialog-auth-method",
+            "sftp-connect-dialog-password",
+            "sftp-connect-dialog-key-file",
+            "sftp-connect-dialog-passphrase",
+        ] {
+            assert_label_fits_in_every_catalog(key, LABEL_WIDTH, 20);
+        }
+        for key in [
+            "sftp-connect-dialog-auth-password",
+            "sftp-connect-dialog-auth-key",
+            "sftp-connect-dialog-auth-agent",
+        ] {
+            assert_check_fits_in_every_catalog(key, EDIT_WIDTH);
+        }
+        assert_check_fits_in_every_catalog("sftp-connect-dialog-save-credentials", CHECKBOX_WIDTH);
+        assert_button_fits_in_every_catalog("sftp-connect-dialog-connect", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+    }
 
     fn input() -> SftpConnectInput {
         SftpConnectInput {

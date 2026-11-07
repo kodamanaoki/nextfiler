@@ -80,9 +80,9 @@ const DETAIL_H: i32 = 130;
 const SUMMARY_Y: i32 = DETAIL_Y + DETAIL_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// The same value as in [`DialogHelper::calc_right_aligned_buttons`] (see the doc in
-/// `notification_history_dialog`).
-const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
+/// The widths of [Export...] and [Close] (96 DPI). The caption of en needs 134 (#2988); pinned by
+/// `operation_log_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 2] = [140, 96];
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
@@ -209,7 +209,8 @@ impl DialogState {
             .build()?;
 
         // [Export...] and [Close], right-aligned. The default button is the closing one.
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("operation-log-export"))
@@ -217,7 +218,7 @@ impl DialogState {
             .rect_raw(
                 btn_xs[0],
                 s(BUTTON_Y, dpi),
-                s(BUTTON_W, dpi),
+                s(BUTTON_WIDTHS[0], dpi),
                 s(BUTTON_H, dpi),
             )
             .id(ID_BTN_EXPORT)
@@ -229,7 +230,7 @@ impl DialogState {
             .rect_raw(
                 btn_xs[1],
                 s(BUTTON_Y, dpi),
-                s(BUTTON_W, dpi),
+                s(BUTTON_WIDTHS[1], dpi),
                 s(BUTTON_H, dpi),
             )
             .id(ID_BTN_CLOSE)
@@ -555,22 +556,31 @@ pub fn show(parent: HWND, rows: Vec<LogRow>, h_font: HFONT) {
 mod tests {
     use super::*;
 
+    /// The captions of the buttons fit their width in every catalog (#2988). [Export...] was cut
+    /// off in en.
+    #[test]
+    fn operation_log_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_button_fits_in_every_catalog;
+
+        assert_button_fits_in_every_catalog("operation-log-export", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTHS[1]);
+    }
+
     /// The buttons do not stick out of the client area (the same check as
     /// `notification_history_dialog`).
     #[test]
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
             let client = s(DIALOG_CLIENT_WIDTH, dpi);
-            let width = s(BUTTON_W, dpi);
-            let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
             assert_eq!(xs.len(), 2);
             assert!(xs[0] >= 0, "{dpi} DPI: the left button sticks out");
             assert!(
-                xs[0] + width <= xs[1],
+                xs[0] + s(BUTTON_WIDTHS[0], dpi) <= xs[1],
                 "{dpi} DPI: the buttons overlap each other"
             );
             assert!(
-                xs[1] + width <= client,
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) <= client,
                 "{dpi} DPI: the button sticks out past the client right edge {client}"
             );
         }
