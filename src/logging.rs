@@ -1,12 +1,14 @@
 use log::LevelFilter;
 use simplelog::{CombinedLogger, TermLogger, TerminalMode, WriteLogger};
 use std::fs::File;
-use std::path::Path;
 
+/// Starts logging to the terminal and to `logs\nextfiler.log` next to the executable
+/// (`app_paths::log_dir`, #1398 — never relative to the current directory, which is `System32`
+/// when Explorer starts a drive's verb).
 pub fn init() -> Result<(), Box<dyn std::error::Error>> {
-    let log_dir = Path::new("logs");
+    let log_dir = nextfiler::infrastructure::app_paths::log_dir();
     if !log_dir.exists() {
-        std::fs::create_dir(log_dir)?;
+        std::fs::create_dir(&log_dir)?;
     }
 
     let log_file_path = log_dir.join("nextfiler.log");
