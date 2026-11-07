@@ -35,6 +35,7 @@ open the Settings dialog and press "OK").
 | --- | --- |
 | General > Language | The display language (Japanese / English / Simplified Chinese / Korean / German) |
 | General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
+| General > Explorer integration | Add "Open with NextFiler" to the File Explorer context menu |
 | General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
 | View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar |
 | View > File list | Dimming the pane that is not being operated, alternating row background colors, comparing serial numbers as numbers (natural order), automatic column width adjustment, automatically hiding columns when the width is not enough |
@@ -474,6 +475,32 @@ dialog (`startup_folder` can be chosen with "Browse...").
   time", you can resume from there.
 - When you start NextFiler with a folder specified (such as Explorer's "open here"), that place takes
   priority.
+
+### "Open with NextFiler" in File Explorer
+
+You can add an "Open with NextFiler" entry to the File Explorer context menu, so that right-clicking a
+folder, the blank area inside a folder, or a drive opens it in NextFiler.
+
+1. Open *General > Explorer integration* in the Settings dialog.
+2. Check the box and press OK. Unchecking it and pressing OK removes the entry.
+
+- On Windows 11 the entry is not in the short menu. Choose *Show more options*, or hold Shift while
+  right-clicking.
+- It is registered for the current user only. No administrator rights are needed.
+- Uncheck the box **before you delete NextFiler**. There is no installer, so deleting the files does
+  not remove the entry.
+- If you move `nextfiler.exe`, open the dialog and press OK again (with the box checked) to point the entry
+  at the new location.
+- This is not a value in `config.toml`, so Export / Import of settings does not carry it. Check the box
+  again on the other PC.
+
+If NextFiler is already gone and the entry remains, remove it by running these in a command prompt:
+
+```bat
+reg delete "HKCU\Software\Classes\Directory\shell\NextFiler" /f
+reg delete "HKCU\Software\Classes\Directory\Background\shell\NextFiler" /f
+reg delete "HKCU\Software\Classes\Drive\shell\NextFiler" /f
+```
 
 ### How new tabs open and what happens after closing a tab
 

@@ -897,6 +897,11 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   in effect, and exits doing nothing if an existing instance exists (when a path is attached, it is the
   same as without the switch; for details see
   [Configuration 1.32](operations/configuration.md#132-resident-operation-resident)).
+- **Explorer context menu**: "General > Explorer integration" in the Settings dialog adds an "Open
+  with NextFiler" entry to the File Explorer context menu of folders, folder backgrounds and drives.
+  It is registered under HKCU only (no admin rights) and the state is read from the registry, not
+  the config. Details:
+  [Configuration 3.5](operations/configuration.md#35-explorer-integration).
 - **Multiple windows**: the menu bar's "File > New Window" opens a new window with the current
   location as its first tab. Each window has its own tabs, navigation and job progress independently,
   and a settings change is reflected in all windows. The state of the last closed window becomes the

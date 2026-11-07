@@ -3761,7 +3761,7 @@ left and the panel of the selected category on the right. It is started with
 
 ### 3.1 Overall structure
 
-The tree in the left pane consists of 52 categories. The categories are defined at **one place**,
+The tree in the left pane consists of 53 categories. The categories are defined at **one place**,
 `CATEGORIES` in `category.rs`, and the tree structure, panel creation and panel indices are all
 derived from it (#791). Selecting a tree node (`TVN_SELCHANGEDW`) switches to the corresponding
 panel.
@@ -3770,55 +3770,56 @@ panel.
 General (idx=0)
   ├── Language (idx=1)
   ├── Startup (idx=2)
-  └── Backup (idx=3)
-View (idx=4)
-  ├── Layout (idx=5)
-  ├── File list (idx=6)
-  ├── Icons (idx=7)
-  ├── Preview (idx=8)
-  └── Auto Update (idx=9)
-Appearance (idx=10)
-  ├── Theme (idx=11)
-  └── Font (idx=12)
-Filter (idx=13)
-  ├── Always Hidden (idx=14)
-  └── Presets (idx=15)
-Search (idx=16)
-  ├── Incremental search (idx=17)
-  └── Index (idx=18)
-Navigation (idx=19)
-  ├── Cursor (idx=20)
-  ├── Tabs (idx=21)
-  └── Bookmarks (idx=22)
-Network (idx=23)
-  ├── Services (idx=24)
-  ├── Google Drive (idx=25)
-  └── Box (idx=26)
-Marks (idx=27)
-  ├── Presets (idx=28)
-  └── When unmarked (idx=29)
-File operations (idx=30)
-  ├── Verification (idx=31)
-  ├── Permissions (idx=32)
-  ├── Timestamps (idx=33)
-  └── Virtual Trash (idx=34)
-Confirmations (idx=35)
-  ├── Before acting (idx=36)
-  └── Unattended (idx=37)
-Jobs (idx=38)
-  ├── Parallel execution (idx=39)
-  └── Attention (idx=40)
-External apps (idx=41)
-  ├── Open with (idx=42)
-  ├── Editor (idx=43)
-  ├── Viewer (idx=44)
-  ├── Diff tool (idx=45)
-  └── User commands (idx=46)
-Customize (idx=47)
-  ├── Key bindings (idx=48)
-  └── Command bar (idx=49)
-Advanced (idx=50)
-  └── All Settings (idx=51)
+  ├── Explorer integration (idx=3)
+  └── Backup (idx=4)
+View (idx=5)
+  ├── Layout (idx=6)
+  ├── File list (idx=7)
+  ├── Icons (idx=8)
+  ├── Preview (idx=9)
+  └── Auto Update (idx=10)
+Appearance (idx=11)
+  ├── Theme (idx=12)
+  └── Font (idx=13)
+Filter (idx=14)
+  ├── Always Hidden (idx=15)
+  └── Presets (idx=16)
+Search (idx=17)
+  ├── Incremental search (idx=18)
+  └── Index (idx=19)
+Navigation (idx=20)
+  ├── Cursor (idx=21)
+  ├── Tabs (idx=22)
+  └── Bookmarks (idx=23)
+Network (idx=24)
+  ├── Services (idx=25)
+  ├── Google Drive (idx=26)
+  └── Box (idx=27)
+Marks (idx=28)
+  ├── Presets (idx=29)
+  └── When unmarked (idx=30)
+File operations (idx=31)
+  ├── Verification (idx=32)
+  ├── Permissions (idx=33)
+  ├── Timestamps (idx=34)
+  └── Virtual Trash (idx=35)
+Confirmations (idx=36)
+  ├── Before acting (idx=37)
+  └── Unattended (idx=38)
+Jobs (idx=39)
+  ├── Parallel execution (idx=40)
+  └── Attention (idx=41)
+External apps (idx=42)
+  ├── Open with (idx=43)
+  ├── Editor (idx=44)
+  ├── Viewer (idx=45)
+  ├── Diff tool (idx=46)
+  └── User commands (idx=47)
+Customize (idx=48)
+  ├── Key bindings (idx=49)
+  └── Command bar (idx=50)
+Advanced (idx=51)
+  └── All Settings (idx=52)
 ```
 
 > The index is the `lParam` of the tree node (= the panel ID), and matches the order of
@@ -3835,7 +3836,7 @@ An entry has `{ id, i18n_key, parent, make_panel }`, and the common scan in `set
 does the container creation, the tree insertion (parent-child resolved by the `id` reference of
 `parent`) and the construction of the panel `Vec` together. The tree opens only the group of the
 initial selection (the first), and from then on opens only the group of the node chosen with the
-mouse and collapses the others (#2589. Opening them all makes 52 rows and does not fit in the tree.
+mouse and collapses the others (#2589. Opening them all makes 53 rows and does not fit in the tree.
 With the keyboard, ← / → open and close). A parent is defined before itself (because the insertion
 is one pass; `parent_ids_exist_and_precede_children` in `category.rs` guarantees it).
 `make_panel: None` is a parent category for grouping that has no controls, and becomes an
@@ -3892,55 +3893,56 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | General (0) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Language (1) | `panel_language.rs` | A combo box listing the embedded catalogs, each by its own name (`language-self-name`) | `language` |
 | Startup (2) | `panel_startup.rs` | 3 radio buttons (where to open at startup: restore the previous session / open the specified folder / open Home) + a folder edit + "Browse..." button (enabled only while the fixed folder is selected) + a checkbox (start when signing in to Windows) + a checkbox (store in the system tray on close / minimize) + a hotkey control (`msctls_hotkey32`; the global hotkey that brings the window to the front) + a status label | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` / (the registry `Run` value, via `StartupRegistrar`) |
-| Backup (3) | `panel_settings_transfer.rs` | A description label + "Export..." and "Import..." buttons + the location of the settings file (read-only edit) | An operation, not a setting value ([3.4](#34-exporting-and-importing-settings)) |
-| View (4) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Layout (5) | `panel_layout.rs` | 5 checkboxes (show dual pane / tree view / toolbar / status bar / folder bar) | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `window.show_folder_bar` (#1431) |
-| File list (6) | `panel_list.rs` | 5 checkboxes (dim the inactive pane / alternating row color / compare numbers in names as numbers / always fit all columns to their contents / automatically hide columns of lower priority when the width is insufficient) | `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `columns.auto_fit` / `columns.auto_hide` |
-| Icons (7) | `panel_icons.rs` | A description label + a combo box for the acquisition method (normal / simple for network only / always simple) + a timeout edit (`ES_NUMBER`) + a multi-line edit for the extensions to make simple | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| Preview (8) | `panel_preview.rs` | 1 checkbox (continue stepping the preview into the neighboring folder) + 1 numeric input field (the slideshow interval) + a description label + a multi-line edit (one entry per line) for the patterns of files not to load automatically | `preview.advance_across_folders` / `preview.slideshow_interval_secs` / `preview.excludes` |
-| Auto Update (9) | `panel_watch.rs` | A description label + a debounce time edit (`ES_NUMBER`) + an item count threshold edit (`ES_NUMBER`) + a checkbox (close the tab when the folder is gone, `BS_MULTILINE`) + a multi-line edit for excluded paths | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| Appearance (10) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Theme (11) | `panel_theme.rs` | 3 radio buttons (System / Light / Dark) + 2 checkboxes (translucent background / animations) + a description label | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| Font (12) | `panel_font.rs` | A font name edit + a size spin | `theme.font_family` / `theme.font_size` |
-| Filter (13) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Always Hidden (14) | `panel_global_hide.rs` | A description label + a multi-line edit for the names to always hide (one pattern per line) | `filter.hide_patterns` |
-| Presets (15) | `panel_saved_filters.rs` | A list box + a name edit + a condition edit + save / delete / up / down buttons + a description label (Save and Delete are enabled / disabled depending on the content of the name field) | `saved_filters` |
-| Search (16) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Incremental search (17) | `panel_migemo.rs` | A match method checkbox (also match in the middle of a file name) + a description label + a checkbox (use migemo) + a dictionary path edit + a "Browse..." button + a loading state label | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
-| Index (18) | `panel_search.rs` | A checkbox (use Everything) + a resident state label + a description label | `search.everything` |
-| Navigation (19) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Cursor (20) | `panel_navigation.rs` | 6 checkboxes (Up / Down at either end of the list wraps to the other end / Left in the left pane and Right in the right pane move to the parent folder / Backspace at a location with no parent moves to the drive list / double-clicking the blank space of the list moves to the parent folder / when switching drives, return to the previous folder / "Go up" during a quick filter first clears it). Only the drive memory is on by default | `navigation.wrap_cursor` / `navigation.side_arrow_go_up` / `navigation.root_backspace_drives` / `navigation.blank_double_click_go_up` / `navigation.remember_drive_dirs` / `filter.clear_on_go_up` |
-| Tabs (21) | `panel_tab.rs` | 2 radio buttons (where a new tab opens: the current folder / Home) + 1 checkbox (switch to the tab if there is one with the same folder) + 2 radio buttons (the position where a new tab is added: the end / immediately to the right of the active tab) + 5 radio buttons (the tab to activate after closing a tab: right / left / first / last / the tab that was active just before) | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
-| Bookmarks (22) | `panel_bookmark.rs` | A list box + add / delete / up / down buttons | `registered_folders` |
-| Network (23) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Services (24) | `panel_cloud.rs` | 6 checkboxes (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud) | `enabled` of each service |
-| Google Drive (25) | `panel_google_drive.rs` | A client_id edit + a client_secret edit (`ES_PASSWORD`) + 4 export format combos (Documents / Spreadsheets / Slides / Drawings) | `google_drive.client_id` / the client_secret in DPAPI / `google_drive.export_*` |
-| Box (26) | `panel_box.rs` | A client_id edit + a client_secret edit (`ES_PASSWORD`) | `box.client_id` / the client_secret in DPAPI |
-| Marks (27) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Presets (28) | `panel_mark_presets.rs` | A list box + a name edit + a pattern edit + save / delete / up / down buttons + a description label (Save and Delete are enabled / disabled depending on the content of the name field) | `mark_pattern_presets` |
-| When unmarked (29) | `panel_unmarked.rs` | A description label + a combo box for when there is no mark (act on the item under the cursor / mark it / do nothing) + a description label | `confirmations.unmarked_action` |
-| File operations (30) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Verification (31) | `panel_verify.rs` | The checkboxes "Verify copies after they finish (default)" and "Verify moves before deleting the source (default)" + a description label | `file_operations.verify_after_copy` / `file_operations.verify_after_move` |
-| Permissions (32) | `panel_file_operations.rs` | A description label + a combo box for the permissions of the copy / duplicate destination (inherit from the destination folder / keep the permissions of the copy source) + a combo box for the permissions of the move destination (keep the permissions of the move source (same drive only) / re-inherit from the move destination folder / keep the permissions of the move source also across drives) | `file_operations.copy_acl` / `file_operations.move_acl` |
-| Timestamps (33) | `panel_timestamps.rs` | A checkbox "Keep the modified date of folders on copy / move" + a description label + a modified date tolerance edit (`ES_NUMBER`) + a description label | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
-| Virtual Trash (34) | `panel_virtual_trash.rs` | A description label + a retention days edit (`ES_NUMBER`) + a description label + an edit for the upper limit (MB) that can be set aside in one delete (`ES_NUMBER`) + a description label. A blank does not write the key (the default), and `0` days is saved as disabled | `file_operations.virtual_trash_days` / `file_operations.virtual_trash_max_mb` |
-| Confirmations (35) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Before acting (36) | `panel_confirm_before.rs` | A description label + 4 checkboxes per kind of operation (copy / move / delete / permanent delete) + a checkbox for confirming the destination + a description label | `confirmations.before_*` / `confirmations.ask_transfer_destination` |
-| Unattended (37) | `panel_unattended.rs` | A description label + a combo box for unattended mode (Ask / Overwrite / Skip / Keep both / Keep the newer one) + a description label | `file_operations.unattended` |
-| Jobs (38) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Parallel execution (39) | `panel_parallel.rs` | A checkbox "Run operations on unrelated drives at the same time" + a description label | `file_operations.parallel_transfers` |
-| Attention (40) | `panel_attention.rs` | 2 checkboxes, "Flash the taskbar button when the window is not in the foreground" and "Restore the window if it is minimized" + a description label | `file_operations.attention_flash_taskbar` / `file_operations.attention_restore_minimized` |
-| External apps (41) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Open with (42) | `panel_open.rs` | A description label + a list box of dispatch rules + add / edit / delete / up / down buttons (editing one entry is `launch_rule_edit_dialog.rs`) | `open_rules` |
-| Editor (43) | `panel_editor.rs` | A description label + a command edit + a "Browse..." button + a combo box for the behavior with several items selected (one cursor row / open in one launch / open one at a time) + a confirmation count edit (`ES_NUMBER`) | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| Viewer (44) | `panel_viewer.rs` | A list box of dispatch rules + add / edit / delete / up / down buttons (editing one entry is `launch_rule_edit_dialog.rs`) + a fallback command edit + a "Browse..." button | `viewer.rules` / `viewer.command` |
-| Diff tool (45) | `panel_diff.rs` | A description label + a command edit + a "Browse..." button + a hint label + a WinMerge detection result label (detected once when the dialog is created) | `diff.command` (a blank does not write the whole `[diff]`) |
-| User commands (46) | `panel_user_commands.rs` | A list box + add / edit / delete / up / down buttons + a confirmation count edit (`ES_NUMBER`) | `user_commands` / `user_command.confirm_threshold` |
-| Customize (47) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| Key bindings (48) | `panel_keybindings.rs` | A filter edit + a ListView (command / key / default) + a list box of the keys of the selected command + the "Add...", "Remove" and "Reset" buttons + a "Reset all" button + a description label ("Add..." is `keybinding_edit_dialog.rs`. Editing uses the pure model `KeymapDraft`; [keyboard.md § GUI editor](keyboard.md#gui-editor-1409)) | `keybindings` (not written if unchanged) |
-| Command bar (49) | `panel_command_bar.rs` | A search edit + a candidate ListView + the "Add to bar" and "Add to "…" menu" buttons + a ListView of the order (bar → boundary row → "…") + the "Move up", "Move down", "Remove" and "Insert separator" buttons + a "Reset to default" button + a description label (editing uses the pure model `CommandBarDraft`; [§ 1.38](#138-command-bar-command_bar)) | `command_bar` (not written if unchanged) |
-| Advanced (50) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
-| All Settings (51) | `panel_config_list.rs` | A filter edit + a ListView (key / value / state) + a name label of the selected key + a value input field (a combo box for booleans and enumerations, an edit for everything else) + the "Apply", "Reset to default" and "Open panel" buttons + a hint label (kind, range, candidates, default) + a rejection reason label (#2809). The keys are the whitelist of the catalog `config_catalog.rs`. Keys that have a dedicated panel and arrays of tables are read-only, and "Open panel" posts `WM_SETTINGS_OPEN_CATEGORY` to the body to move to the dedicated panel. Edits are accumulated in the pure model `ConfigDraft` (`panel_config_list/draft.rs`) and validated by whether the result of replacing the value can be returned to `AppConfig` (`domain::config::key_value`). Input before [Apply] is committed at OK (`commit_pending`), and if it is not accepted, the reason is shown and the save is stopped | Only the changed ones among the keys without a dedicated panel (not written if unchanged) |
+| Explorer integration (3) | `panel_explorer_integration.rs` | A description label + 1 checkbox (add to the File Explorer context menu) | Not a config value but the **HKCU registry** ([3.5](#35-explorer-integration)) |
+| Backup (4) | `panel_settings_transfer.rs` | A description label + "Export..." and "Import..." buttons + the location of the settings file (read-only edit) | An operation, not a setting value ([3.4](#34-exporting-and-importing-settings)) |
+| View (5) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Layout (6) | `panel_layout.rs` | 5 checkboxes (show dual pane / tree view / toolbar / status bar / folder bar) | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `window.show_folder_bar` (#1431) |
+| File list (7) | `panel_list.rs` | 5 checkboxes (dim the inactive pane / alternating row color / compare numbers in names as numbers / always fit all columns to their contents / automatically hide columns of lower priority when the width is insufficient) | `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `columns.auto_fit` / `columns.auto_hide` |
+| Icons (8) | `panel_icons.rs` | A description label + a combo box for the acquisition method (normal / simple for network only / always simple) + a timeout edit (`ES_NUMBER`) + a multi-line edit for the extensions to make simple | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| Preview (9) | `panel_preview.rs` | 1 checkbox (continue stepping the preview into the neighboring folder) + 1 numeric input field (the slideshow interval) + a description label + a multi-line edit (one entry per line) for the patterns of files not to load automatically | `preview.advance_across_folders` / `preview.slideshow_interval_secs` / `preview.excludes` |
+| Auto Update (10) | `panel_watch.rs` | A description label + a debounce time edit (`ES_NUMBER`) + an item count threshold edit (`ES_NUMBER`) + a checkbox (close the tab when the folder is gone, `BS_MULTILINE`) + a multi-line edit for excluded paths | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| Appearance (11) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Theme (12) | `panel_theme.rs` | 3 radio buttons (System / Light / Dark) + 2 checkboxes (translucent background / animations) + a description label | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| Font (13) | `panel_font.rs` | A font name edit + a size spin | `theme.font_family` / `theme.font_size` |
+| Filter (14) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Always Hidden (15) | `panel_global_hide.rs` | A description label + a multi-line edit for the names to always hide (one pattern per line) | `filter.hide_patterns` |
+| Presets (16) | `panel_saved_filters.rs` | A list box + a name edit + a condition edit + save / delete / up / down buttons + a description label (Save and Delete are enabled / disabled depending on the content of the name field) | `saved_filters` |
+| Search (17) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Incremental search (18) | `panel_migemo.rs` | A match method checkbox (also match in the middle of a file name) + a description label + a checkbox (use migemo) + a dictionary path edit + a "Browse..." button + a loading state label | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
+| Index (19) | `panel_search.rs` | A checkbox (use Everything) + a resident state label + a description label | `search.everything` |
+| Navigation (20) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Cursor (21) | `panel_navigation.rs` | 6 checkboxes (Up / Down at either end of the list wraps to the other end / Left in the left pane and Right in the right pane move to the parent folder / Backspace at a location with no parent moves to the drive list / double-clicking the blank space of the list moves to the parent folder / when switching drives, return to the previous folder / "Go up" during a quick filter first clears it). Only the drive memory is on by default | `navigation.wrap_cursor` / `navigation.side_arrow_go_up` / `navigation.root_backspace_drives` / `navigation.blank_double_click_go_up` / `navigation.remember_drive_dirs` / `filter.clear_on_go_up` |
+| Tabs (22) | `panel_tab.rs` | 2 radio buttons (where a new tab opens: the current folder / Home) + 1 checkbox (switch to the tab if there is one with the same folder) + 2 radio buttons (the position where a new tab is added: the end / immediately to the right of the active tab) + 5 radio buttons (the tab to activate after closing a tab: right / left / first / last / the tab that was active just before) | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` |
+| Bookmarks (23) | `panel_bookmark.rs` | A list box + add / delete / up / down buttons | `registered_folders` |
+| Network (24) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Services (25) | `panel_cloud.rs` | 6 checkboxes (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud) | `enabled` of each service |
+| Google Drive (26) | `panel_google_drive.rs` | A client_id edit + a client_secret edit (`ES_PASSWORD`) + 4 export format combos (Documents / Spreadsheets / Slides / Drawings) | `google_drive.client_id` / the client_secret in DPAPI / `google_drive.export_*` |
+| Box (27) | `panel_box.rs` | A client_id edit + a client_secret edit (`ES_PASSWORD`) | `box.client_id` / the client_secret in DPAPI |
+| Marks (28) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Presets (29) | `panel_mark_presets.rs` | A list box + a name edit + a pattern edit + save / delete / up / down buttons + a description label (Save and Delete are enabled / disabled depending on the content of the name field) | `mark_pattern_presets` |
+| When unmarked (30) | `panel_unmarked.rs` | A description label + a combo box for when there is no mark (act on the item under the cursor / mark it / do nothing) + a description label | `confirmations.unmarked_action` |
+| File operations (31) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Verification (32) | `panel_verify.rs` | The checkboxes "Verify copies after they finish (default)" and "Verify moves before deleting the source (default)" + a description label | `file_operations.verify_after_copy` / `file_operations.verify_after_move` |
+| Permissions (33) | `panel_file_operations.rs` | A description label + a combo box for the permissions of the copy / duplicate destination (inherit from the destination folder / keep the permissions of the copy source) + a combo box for the permissions of the move destination (keep the permissions of the move source (same drive only) / re-inherit from the move destination folder / keep the permissions of the move source also across drives) | `file_operations.copy_acl` / `file_operations.move_acl` |
+| Timestamps (34) | `panel_timestamps.rs` | A checkbox "Keep the modified date of folders on copy / move" + a description label + a modified date tolerance edit (`ES_NUMBER`) + a description label | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
+| Virtual Trash (35) | `panel_virtual_trash.rs` | A description label + a retention days edit (`ES_NUMBER`) + a description label + an edit for the upper limit (MB) that can be set aside in one delete (`ES_NUMBER`) + a description label. A blank does not write the key (the default), and `0` days is saved as disabled | `file_operations.virtual_trash_days` / `file_operations.virtual_trash_max_mb` |
+| Confirmations (36) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Before acting (37) | `panel_confirm_before.rs` | A description label + 4 checkboxes per kind of operation (copy / move / delete / permanent delete) + a checkbox for confirming the destination + a description label | `confirmations.before_*` / `confirmations.ask_transfer_destination` |
+| Unattended (38) | `panel_unattended.rs` | A description label + a combo box for unattended mode (Ask / Overwrite / Skip / Keep both / Keep the newer one) + a description label | `file_operations.unattended` |
+| Jobs (39) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Parallel execution (40) | `panel_parallel.rs` | A checkbox "Run operations on unrelated drives at the same time" + a description label | `file_operations.parallel_transfers` |
+| Attention (41) | `panel_attention.rs` | 2 checkboxes, "Flash the taskbar button when the window is not in the foreground" and "Restore the window if it is minimized" + a description label | `file_operations.attention_flash_taskbar` / `file_operations.attention_restore_minimized` |
+| External apps (42) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Open with (43) | `panel_open.rs` | A description label + a list box of dispatch rules + add / edit / delete / up / down buttons (editing one entry is `launch_rule_edit_dialog.rs`) | `open_rules` |
+| Editor (44) | `panel_editor.rs` | A description label + a command edit + a "Browse..." button + a combo box for the behavior with several items selected (one cursor row / open in one launch / open one at a time) + a confirmation count edit (`ES_NUMBER`) | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| Viewer (45) | `panel_viewer.rs` | A list box of dispatch rules + add / edit / delete / up / down buttons (editing one entry is `launch_rule_edit_dialog.rs`) + a fallback command edit + a "Browse..." button | `viewer.rules` / `viewer.command` |
+| Diff tool (46) | `panel_diff.rs` | A description label + a command edit + a "Browse..." button + a hint label + a WinMerge detection result label (detected once when the dialog is created) | `diff.command` (a blank does not write the whole `[diff]`) |
+| User commands (47) | `panel_user_commands.rs` | A list box + add / edit / delete / up / down buttons + a confirmation count edit (`ES_NUMBER`) | `user_commands` / `user_command.confirm_threshold` |
+| Customize (48) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| Key bindings (49) | `panel_keybindings.rs` | A filter edit + a ListView (command / key / default) + a list box of the keys of the selected command + the "Add...", "Remove" and "Reset" buttons + a "Reset all" button + a description label ("Add..." is `keybinding_edit_dialog.rs`. Editing uses the pure model `KeymapDraft`; [keyboard.md § GUI editor](keyboard.md#gui-editor-1409)) | `keybindings` (not written if unchanged) |
+| Command bar (50) | `panel_command_bar.rs` | A search edit + a candidate ListView + the "Add to bar" and "Add to "…" menu" buttons + a ListView of the order (bar → boundary row → "…") + the "Move up", "Move down", "Remove" and "Insert separator" buttons + a "Reset to default" button + a description label (editing uses the pure model `CommandBarDraft`; [§ 1.38](#138-command-bar-command_bar)) | `command_bar` (not written if unchanged) |
+| Advanced (51) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
+| All Settings (52) | `panel_config_list.rs` | A filter edit + a ListView (key / value / state) + a name label of the selected key + a value input field (a combo box for booleans and enumerations, an edit for everything else) + the "Apply", "Reset to default" and "Open panel" buttons + a hint label (kind, range, candidates, default) + a rejection reason label (#2809). The keys are the whitelist of the catalog `config_catalog.rs`. Keys that have a dedicated panel and arrays of tables are read-only, and "Open panel" posts `WM_SETTINGS_OPEN_CATEGORY` to the body to move to the dedicated panel. Edits are accumulated in the pure model `ConfigDraft` (`panel_config_list/draft.rs`) and validated by whether the result of replacing the value can be returned to `AppConfig` (`domain::config::key_value`). Input before [Apply] is committed at OK (`commit_pending`), and if it is not accepted, the reason is shown and the save is stopped | Only the changed ones among the keys without a dedicated panel (not written if unchanged) |
 
 > Category names are written exactly as the display names shown in the tree (the values of the en
 > catalog).
@@ -4070,6 +4072,49 @@ values from before the import would be written back over it.
 Exporting reads `config.toml` / `tags.toml` / `tab_sets.toml` on disk as they are. Changes made in
 the settings dialog and not yet confirmed with OK are not included (the description text of the
 panel says so).
+
+### 3.5 Explorer integration
+
+The "General › Explorer integration" panel (`panel_explorer_integration.rs`) adds an "Open with
+NextFiler" entry to the File Explorer context menu (#1398). The registration lives in
+`infrastructure/explorer_verb.rs` (`HkcuVerbRegistrar`), which writes the verb under
+`HKCU\Software\Classes` for the three places Explorer shows a folder-like context menu. The label is
+the catalog key `shell-context-menu-verb`; the default value of each `NextFiler` key is the label,
+`Icon` is `"<exe>",0`, and `command` is as follows.
+
+| Key (under `HKCU\Software\Classes`) | `command` default value |
+| --- | --- |
+| `Directory\shell\NextFiler` | `"<exe>" "%1"` |
+| `Directory\Background\shell\NextFiler` | `"<exe>" "%V"` |
+| `Drive\shell\NextFiler` | `"<exe>" "%1"` |
+
+- **The registry is the truth, not the config.** Whether the verb is registered is read from the
+  registry every time, and nothing is stored in `config.toml`. The registry can be changed from
+  outside (by hand, by another copy of NextFiler), so a copy in the config would drift from it. As
+  a consequence the state is **not carried by settings export / import** ([3.4](#34-exporting-and-importing-settings)).
+- **Partial = unregistered.** If only some of the three keys exist, or one of them is incomplete,
+  the panel shows the check box unchecked.
+- **Written only on OK.** While the box is checked, every OK rewrites all three keys; this is also
+  the repair after the exe is moved (the `command` points at the old path until OK is pressed
+  again). When unchecked, the panel removes the verb only if it was registered when the dialog was
+  opened. Unregistering deletes only the three `NextFiler` verb keys; the `shell` keys above them
+  are left alone.
+- **HKCU only.** No UAC prompt and no admin rights are needed, and HKLM is never touched.
+- **Notification only on change.** `SHChangeNotify(SHCNE_ASSOCCHANGED)` is sent only when a write
+  actually changed something, so an OK that changes nothing does not make Explorer refresh.
+- **Label language.** The label is written in the language active at OK, so after changing the
+  language it is updated on the next OK.
+- **The shell does not escape `%1`.** For a drive root the argument arrives as `C:"`;
+  `single_instance::repair_shell_quoted_paths` restores it (#1641).
+- **Windows 11 placement.** The entry is listed under "Show more options" (or Shift+right-click),
+  not in the short default menu. Putting it in the short menu would need `IExplorerCommand` and
+  package identity, which is out of scope.
+- **Uninstall.** There is no installer, so nothing removes the verb when NextFiler is deleted.
+  Users should uncheck the box before deleting NextFiler ([user guide](../../../user/configuration.md)).
+- **Verifying it.** The registration can only be verified from a process outside an MSIX package.
+  A process started from an MSIX-packaged app (such as the Claude desktop app) writes HKCU into a
+  package-private hive that Explorer does not see, and reading it back from inside the same process
+  looks correct.
 
 ---
 
