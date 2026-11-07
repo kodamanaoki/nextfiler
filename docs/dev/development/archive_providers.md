@@ -1204,7 +1204,7 @@ reference of the timestamps the storage format has:
 If you treat the MS-DOS format as UTC, the display side (`item_model`) reconverts it to `DateTime<Local>`, so it looks advanced by
 the time zone offset (#1154). The DST fold convention is also consolidated in `dos_time`, so do not write the same conversion afresh in a new provider.
 
-Given that CI runs in only a single time zone, write regression tests to verify not "what time it is in UTC" but
+Given that tests run only in the time zone of the machine running them, write regression tests to verify not "what time it is in UTC" but
 **"the wall clock of the input == the wall clock after converting back to `DateTime<Local>`"**.
 
 ## Testing strategy
@@ -1213,4 +1213,4 @@ Given that CI runs in only a single time zone, write regression tests to verify 
 - **Integration tests**: `tests/archive_filesystem_test.rs`. They verify the combination of `ArchiveFileSystem` + providers, and nested archives.
 - **Mocks**: `MockArchiveProvider` / `MockFactory` in `src/tests/mocks/archive_mock.rs` are used in domain and application layer tests (such as the scheme resolution tests in `filesystem_router.rs`).
 
-CI runs only on `windows-latest`, so tests of pure archive operations that do not depend on the Win32 API can run on all platforms.
+Tests of pure archive operations do not depend on the Win32 API, but the crate is Windows-only, so they too run on Windows only.

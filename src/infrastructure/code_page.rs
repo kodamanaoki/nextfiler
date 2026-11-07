@@ -191,8 +191,8 @@ mod tests {
     /// byte string as is turns a non-ASCII key into a different key. This pins down that the
     /// conversion to the ACP is undone by [`decode`], that best-fit (the kind that turns `秘` into
     /// `?`) does not silently build a different key, and that NUL is refused because it cannot
-    /// be a C string. The code page is an argument, so the answer is the same on the dev machine
-    /// (ACP 932) and on CI (1252).
+    /// be a C string. The code page is an argument, so the answer is the same whatever the
+    /// machine's ACP is (932, 1252, ...).
     #[test]
     fn encode_round_trips_representable_text_and_refuses_the_rest() {
         assert_eq!(

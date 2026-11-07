@@ -2,7 +2,7 @@
 //!
 //! An **in-process SFTP server** is stood up on loopback with the server side of russh + the
 //! server side of russh-sftp, and [`SftpProvider`] is verified over the real protocol. It runs in
-//! CI (windows-latest) too, without an external server or a container. In addition to the read
+//! the normal `cargo test` too, without an external server or a container. In addition to the read
 //! route (host key TOFU → password authentication → listing → stat → download), the Phase 3
 //! **write** route (mkdir → create_file → open_write → read back → rename → recursive delete, and
 //! a local → SFTP cross copy) is also confirmed end to end on the same server.

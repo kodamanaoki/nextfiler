@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn test_disk_free_total_reads_a_real_local_drive() {
-        // `C:\` always exists on CI (windows-latest) and on the development machine. The values
+        // `C:\` always exists on the development machine. The values
         // themselves depend on the environment, so only "it can be obtained" and the self-evident
         // invariants (total capacity > 0, free <= total capacity) are checked.
         let (free, total) = disk_free_total(std::path::Path::new("C:\\"))

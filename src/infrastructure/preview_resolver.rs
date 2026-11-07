@@ -550,7 +550,7 @@ mod tests {
     }
 
     /// Confirms that a real image (a hand-built BMP) is decoded into a DIB by WIC (it needs Win32
-    /// WIC, so it runs only in the `windows-latest` CI).
+    /// WIC, so it runs only on Windows).
     #[cfg(windows)]
     #[test]
     fn real_bmp_decodes_to_image() {

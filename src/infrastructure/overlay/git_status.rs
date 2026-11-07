@@ -411,7 +411,7 @@ mod tests {
     /// unless they confirm **that the output format is as assumed** (the `-z` separators, the
     /// base of relative paths and how untracked directories are folded can be verified only here).
     ///
-    /// `git` is always present in CI (`windows-latest`) and in the development environment (this
+    /// `git` is always present in the development environment (this
     /// project itself is under git), so if it is missing the test fails instead of skipping —
     /// if it were built to skip, it would stay silently green even after the way `git` is called
     /// was broken.
