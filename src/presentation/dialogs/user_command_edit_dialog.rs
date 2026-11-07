@@ -75,17 +75,22 @@ const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 /// The argument template and the macro legend are lined up, so the standard 400 is too narrow.
-/// The legend was made two columns (#1537), so 600 is a width in which one column holds
+/// The legend was made two columns (#1537), so the width has to hold one column of
 /// "spelling — description" without wrapping.
-const DIALOG_WIDTH: i32 = 600;
+///
+/// Wide enough for the longest label and, in two columns, the longest legend line of every catalog
+/// on one line (#2988); pinned by `user_command_edit_text_fits_every_catalog`. The height could not
+/// grow (the client height is capped, see `the_legend_area_grows_with_the_macro_count`), so the
+/// width absorbs it.
+const DIALOG_WIDTH: i32 = 1020;
 const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
 const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 const EDIT_H: i32 = 22;
-const LABEL_H: i32 = 18;
-const LABEL_EDIT_GAP: i32 = 4;
+const LABEL_H: i32 = 20;
+const LABEL_EDIT_GAP: i32 = 2;
 const FIELD_GAP: i32 = 12;
-const BROWSE_W: i32 = 88;
+const BROWSE_W: i32 = 130;
 /// Only the executable field is narrower, to make room for the "Browse..." button on its right.
 const PROGRAM_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
 
@@ -938,6 +943,56 @@ impl UserCommandEditDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988). The legend lines
+    /// are measured without their `$XX — ` prefix (about 48 px at 96 DPI), which is taken off the
+    /// column width instead.
+    #[test]
+    fn user_command_edit_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_fits_in_every_catalog,
+        };
+
+        for key in [
+            "user-command-edit-label-name",
+            "user-command-edit-label-alias",
+            "user-command-edit-label-program",
+            "user-command-edit-label-steps",
+            "user-command-edit-label-args",
+            "user-command-edit-label-workdir",
+            "user-command-edit-label-patterns",
+            "user-command-edit-label-when",
+            "user-command-edit-label-context-menus",
+        ] {
+            assert_label_fits_in_every_catalog(key, FIELD_W, LABEL_H);
+        }
+        assert_check_fits_in_every_catalog("user-command-edit-label-per-item", FIELD_W);
+        for scope in ContextMenuScope::ALL {
+            assert_check_fits_in_every_catalog(scope.label_key(), FIELD_W - CHECK_INDENT);
+        }
+        assert_button_fits_in_every_catalog("settings-viewer-browse", BROWSE_W);
+        assert_button_fits_in_every_catalog("common-ok", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+
+        assert_label_fits_in_every_catalog(
+            "user-command-edit-macro-legend",
+            FIELD_W,
+            LEGEND_LINE_H,
+        );
+        assert_label_fits_in_every_catalog(
+            "user-command-edit-macro-legend-env",
+            LEGEND_COLUMN_W,
+            LEGEND_LINE_H,
+        );
+        for command_macro in CommandMacro::ALL {
+            assert_label_fits_in_every_catalog(
+                command_macro.description_key(),
+                LEGEND_COLUMN_W - 48,
+                LEGEND_LINE_H,
+            );
+        }
+    }
 
     /// The steps field (#1536) is split on whitespace, makes no empty elements, and is `None` if
     /// empty.

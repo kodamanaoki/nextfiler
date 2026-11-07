@@ -33,7 +33,7 @@ use crate::application::checksum_file::{
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
-    BUTTON_GAP, DialogHelper, MARGIN_RIGHT, WindowCreateParams, scale_to_dpi as s,
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::itemviews::clipboard::set_clipboard_text;
@@ -265,7 +265,9 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 6;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 12;
-const BUTTON_W: i32 = 120;
+/// The widths of [Copy results] and [Close] (96 DPI) (#2988); pinned by
+/// `checksum_verify_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 2] = [190, 96];
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
@@ -361,14 +363,12 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        // "Copy Results" does not fit in the standard width (`BUTTON_WIDTH` = 96), so the buttons
-        // are laid out with [`BUTTON_W`]. `calc_right_aligned_buttons` cannot be used because it
-        // returns positions on the premise of the standard width — passing it would stick out to
-        // the right by the width difference, and [Close] touched the right edge of the window
-        // (confirmed on a 150% real machine).
-        let button_w = s(BUTTON_W, dpi);
-        let close_x = s(DIALOG_CLIENT_WIDTH, dpi) - s(MARGIN_RIGHT, dpi) - button_w;
-        let btn_xs = [close_x - s(BUTTON_GAP, dpi) - button_w, close_x];
+        // "Copy Results" does not fit in the standard width (`BUTTON_WIDTH` = 96), so each button has
+        // its own width in [`BUTTON_WIDTHS`] and `right_aligned_button_xs` places them from the
+        // right edge (a position computed for the standard width stuck out to the right by the
+        // difference, and [Close] touched the right edge of the window on a 150% real machine).
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         let btn_y = s(BUTTON_Y, dpi);
         for (index, (ctrl_id, text)) in [
             (ID_COPY, crate::fl!("checksum-verify-copy")),
@@ -381,7 +381,12 @@ impl DialogState {
                 .class(w!("BUTTON"))
                 .text(text)
                 .style(WS_CHILD | WS_VISIBLE)
-                .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
+                .rect_raw(
+                    btn_xs[index],
+                    btn_y,
+                    s(BUTTON_WIDTHS[index], dpi),
+                    s(BUTTON_H, dpi),
+                )
                 .id(*ctrl_id);
             if index == 0 {
                 builder.build()?
@@ -599,6 +604,29 @@ mod tests {
     use super::*;
     use crate::application::checksum_file::{ChecksumSourceReport, ChecksumVerifyRow};
     use crate::application::file_hash::HashAlgorithm;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the two buttons
+    /// (the copy button was cut off in en), and the button row stays inside the dialog without
+    /// overlapping. (The column widths are fitted to the content at run time.)
+    #[test]
+    fn checksum_verify_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_button_fits_in_every_catalog;
+
+        assert_button_fits_in_every_catalog("checksum-verify-copy", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTHS[1]);
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client = s(DIALOG_CLIENT_WIDTH, dpi);
+            let xs = DialogHelper::right_aligned_button_xs(client, &BUTTON_WIDTHS, dpi);
+            assert!(
+                xs[0] + s(BUTTON_WIDTHS[0], dpi) <= xs[1],
+                "{dpi} DPI: the buttons overlap"
+            );
+            assert!(
+                xs[1] + s(BUTTON_WIDTHS[1], dpi) <= client,
+                "{dpi} DPI: the close button sticks out"
+            );
+        }
+    }
 
     fn row(path: &str, verdict: ChecksumVerdict) -> ChecksumVerifyRow {
         ChecksumVerifyRow {

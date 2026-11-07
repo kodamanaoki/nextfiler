@@ -63,7 +63,10 @@ const ID_CLEAR_SELECTION: i32 = 105;
 const ID_DELETE: i32 = 106;
 
 // Layout (relative to 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 720;
+/// 720 → 840 (#2988): the two buttons on the left of the band need up to 408 + 168 px in some
+/// catalogs, and they must end before the buttons at the right; pinned by
+/// `duplicate_text_fits_every_catalog`.
+const DIALOG_CLIENT_WIDTH: i32 = 840;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const ROW_H: i32 = 20;
@@ -89,7 +92,7 @@ const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 /// Set / Name / Location / Size. The Location (folder) is the column most worth reading —
 /// **lining up files with the same name is the normal state of this screen**, so a row cannot be
 /// identified by its name alone.
-const COL_WIDTHS: [i32; 4] = [60, 200, 316, 112];
+const COL_WIDTHS: [i32; 4] = [76, 230, 390, 112];
 
 fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
     if let Ok(ctrl) = unsafe { GetDlgItem(Some(window), ctrl_id) } {
@@ -772,6 +775,46 @@ impl DuplicateDialog {
 mod tests {
     use super::*;
     use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateGroup};
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the four column
+    /// headers (about 12 px of margin around the text), the buttons at the right, and the two
+    /// buttons at the left, which are fitted to their text at run time but must still end before
+    /// the right ones.
+    #[test]
+    fn duplicate_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_line_fits_in_every_catalog,
+        };
+
+        for (key, width) in [
+            ("duplicate-col-group", COL_WIDTHS[0]),
+            ("duplicate-col-name", COL_WIDTHS[1]),
+            ("duplicate-col-location", COL_WIDTHS[2]),
+            ("duplicate-col-size", COL_WIDTHS[3]),
+        ] {
+            assert_line_fits_in_every_catalog(key, width, 12);
+        }
+        assert_button_fits_in_every_catalog("duplicate-delete", BUTTON_WIDTH);
+        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTH);
+
+        // What the left buttons may take, plus the text slack the run-time fitting adds.
+        let (extras_w, clear_w) = (412, 172);
+        for key in ["duplicate-select-extras", "duplicate-select-non-reference"] {
+            assert_button_fits_in_every_catalog(key, extras_w);
+        }
+        assert_button_fits_in_every_catalog("duplicate-clear-selection", clear_w);
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let right_limit =
+                DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi)[0];
+            let left_end = s(MARGIN_H + extras_w + BUTTON_GAP + clear_w + BUTTON_GAP, dpi);
+            assert!(
+                left_end <= right_limit,
+                "{dpi} DPI: the left buttons run into the right ones"
+            );
+        }
+        let columns: i32 = COL_WIDTHS.iter().sum();
+        assert!(columns <= CONTENT_W, "the columns exceed the list");
+    }
 
     fn candidate(dir: &str, name: &str) -> DuplicateCandidate {
         DuplicateCandidate {

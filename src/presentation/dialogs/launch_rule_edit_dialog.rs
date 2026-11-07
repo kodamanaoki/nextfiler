@@ -61,10 +61,10 @@ const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
 const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 const EDIT_H: i32 = 22;
-const LABEL_H: i32 = 18;
-const LABEL_EDIT_GAP: i32 = 4;
+const LABEL_H: i32 = 20;
+const LABEL_EDIT_GAP: i32 = 2;
 const FIELD_GAP: i32 = 12;
-const BROWSE_W: i32 = 88;
+const BROWSE_W: i32 = 130;
 /// Only the prefix field is narrower, to make room for the "Browse..." button on its right.
 const COMMAND_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
 /// The number of lines visible in the prefix field (#1919).
@@ -553,6 +553,25 @@ impl LaunchRuleEditDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The labels, the Browse button and the OK / Cancel buttons fit, in every catalog (#2988).
+    /// (The hint lines are pinned by `the_hint_fits_the_reserved_height_in_every_catalog`.)
+    #[test]
+    fn launch_rule_edit_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+        };
+
+        for key in [
+            "launch-rule-edit-label-patterns",
+            "launch-rule-edit-label-command",
+        ] {
+            assert_label_fits_in_every_catalog(key, FIELD_W, LABEL_H);
+        }
+        assert_button_fits_in_every_catalog("settings-viewer-browse", BROWSE_W);
+        assert_button_fits_in_every_catalog("common-ok", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+    }
 
     /// The number of logical lines of the hint matches [`HINT_LINES`], and every text comes from
     /// i18n.

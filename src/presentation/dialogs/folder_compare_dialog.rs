@@ -24,7 +24,9 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 // Layout constants (relative to 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 400;
+/// Wide enough for the longest check box caption of every catalog (#2988); pinned by
+/// `folder_compare_text_fits_every_catalog`.
+const DIALOG_CLIENT_WIDTH: i32 = 460;
 const MARGIN_LEFT: i32 = 20;
 const MARGIN_RIGHT: i32 = 12; // Right margin of the buttons (same value as dialog_helper)
 const CONTENT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT;
@@ -370,5 +372,31 @@ impl FolderCompareDialog {
         let state = unsafe { Rc::from_raw(state_ptr) };
         let result = state.borrow().result;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::layout_constants::{
+        assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+    };
+
+    /// Every check box caption fits the row, in every catalog (#2988). The "exists" caption of de
+    /// ran past the old width.
+    #[test]
+    fn folder_compare_text_fits_every_catalog() {
+        for key in [
+            "dialog-compare-missing",
+            "dialog-compare-newer",
+            "dialog-compare-size-differs",
+            "dialog-compare-exists",
+            "dialog-compare-same-name-size",
+            "dialog-compare-content-equal",
+        ] {
+            assert_check_fits_in_every_catalog(key, CONTENT_WIDTH);
+        }
+        assert_button_fits_in_every_catalog("common-ok", BUTTON_WIDTH);
+        assert_button_fits_in_every_catalog("common-cancel", BUTTON_WIDTH);
     }
 }

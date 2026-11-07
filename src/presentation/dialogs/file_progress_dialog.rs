@@ -54,8 +54,10 @@ const RATE_TEXT_ID: i32 = 104;
 /// button band (see the note on the layout constants below).
 const FINISH_LABEL_ID: i32 = 105;
 const FINISH_COMBO_ID: i32 = 106;
-const FINISH_LABEL_W: i32 = 72;
-const FINISH_COMBO_W: i32 = 140;
+/// Wide enough for the longest caption of every catalog on one line (#2988); pinned by
+/// `file_progress_text_fits_every_catalog`.
+const FINISH_LABEL_W: i32 = 130;
+const FINISH_COMBO_W: i32 = 164;
 /// The height including the dropdown of the combo box (at most 4 items).
 const FINISH_COMBO_DROP_H: i32 = 160;
 /// The height of the "When done" row (a height that fits the selection field of the combo box).
@@ -1235,6 +1237,44 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GetWindowTextW, IsWindow, MSG, PM_REMOVE, PeekMessageW, WM_CLOSE,
     };
+
+    /// The "When done" label and the combo box items fit, in every catalog, and the row stays
+    /// inside the window with the label and the combo not overlapping (#2988). Both the single-
+    /// and the multi-file dialog place the row through `finish_action_layout`, so one check
+    /// covers them.
+    #[test]
+    fn file_progress_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_combo_item_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+        };
+
+        assert_label_fits_in_every_catalog(
+            "finish-action-label",
+            FINISH_LABEL_W,
+            FINISH_ROW_H - FINISH_LABEL_DY,
+        );
+        for key in [
+            "finish-action-none",
+            "finish-action-sleep",
+            "finish-action-hibernate",
+            "finish-action-shutdown",
+        ] {
+            assert_combo_item_fits_in_every_catalog(key, FINISH_COMBO_W);
+        }
+        for dpi in [96u32, 120, 144, 150, 192] {
+            for row_y in [SINGLE_FILE_FINISH_Y, MULTI_FILE_FINISH_Y] {
+                let [label, combo] = finish_action_layout(row_y, dpi);
+                assert!(
+                    label.1 + label.3 <= combo.1,
+                    "{dpi} DPI: the label runs into the combo"
+                );
+                assert!(
+                    combo.1 + combo.3 <= scale_to_dpi(DIALOG_WIDTH, dpi),
+                    "{dpi} DPI: the combo sticks out of the window"
+                );
+            }
+        }
+    }
 
     fn progress(name: &str) -> ProgressInfo {
         ProgressInfo {
