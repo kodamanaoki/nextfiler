@@ -575,6 +575,58 @@ mod tests {
         assert_button_fits_in_every_catalog, assert_line_fits_in_every_catalog,
     };
 
+    /// A DPI change lays the buttons out with their own widths as well (#2988). The message cannot
+    /// be sent to the app from outside (`ERROR_MESSAGE_SYNC_ONLY`), so a real window is used here.
+    #[test]
+    fn a_dpi_change_keeps_the_width_of_each_button() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect,
+        };
+
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("a window for the dialog's controls");
+            DialogState::create_controls(window, HFONT::default(), 144).expect("the controls");
+            let mut state = DialogState {
+                h_font: HFONT::default(),
+                owned_font: None,
+                dpi: 144,
+            };
+            state.on_dpi_changed(window, 96, &RECT::default());
+
+            let mut left = None;
+            for (id, width) in [ID_BTN_NEW, ID_BTN_RECONNECT, ID_BTN_REMOVE, ID_BTN_CLOSE]
+                .into_iter()
+                .zip(BUTTON_WIDTHS)
+            {
+                let mut rect = RECT::default();
+                GetWindowRect(GetDlgItem(Some(window), id).unwrap(), &mut rect).unwrap();
+                assert_eq!(rect.right - rect.left, width, "button {id}");
+                if let Some(previous_right) = left {
+                    assert_eq!(rect.left - previous_right, 12, "the gap before button {id}");
+                }
+                left = Some(rect.right);
+            }
+            let _ = DestroyWindow(window);
+            if let Some(font) = state.owned_font {
+                let _ = DeleteObject(font.into());
+            }
+        }
+    }
+
     /// Every caption fits the control that shows it, in every catalog (#2988): the three buttons
     /// that were cut off in en, and the three column headers (about 12 px of margin around the
     /// text).
