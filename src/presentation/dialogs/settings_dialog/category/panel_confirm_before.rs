@@ -50,8 +50,8 @@ pub const ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK: i32 = 2009;
 // The `windows` crate does not export the button style and message constants, so they are defined
 // here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
-// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
-// first line at the top of the rectangle, so every check box of the panel starts at the same place.
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle, so every check box starts at the same place.
 const BS_MULTILINE: u32 = 0x2000;
 const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -80,14 +80,15 @@ fn op_label(op: ConfirmableOp) -> String {
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
 /// The description is two rows' worth.
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
-/// The height and the line pitch of one check box (at 96 dpi). The label is kept to a length that
-/// fits on one row (if it wrapped, the point of lining up four would be lost).
+/// The height and the line pitch of one check box (at 96 dpi). The four operation labels are kept
+/// to a length that fits on one row (if they wrapped, the point of lining up four would be lost);
+/// only the pre-confirmation of the destination below them is two rows high.
 const CHECK_HEIGHT: i32 = LABEL_LINE_H;
 const CHECK_PITCH: i32 = 22;
 const CHECK_FIRST_Y: i32 = 60;
 const CHECK_X: i32 = 16;
 const CHECK_WIDTH: i32 = CONTENT_W;
-/// The note for the check group is four rows' worth (three rows in ja and four in en). It is
+/// The note for the check group is five rows' worth. It is
 /// narrower because the left edge is shifted to the text position of the check boxes. Below the
 /// fifth (the pre-confirmation of the destination).
 const CHECKS_DESC: (i32, i32, i32, i32) = (34, 198, CONTENT_RIGHT - 34, LABEL_LINE_H * 5);
@@ -302,6 +303,7 @@ impl SettingsPanel for ConfirmBeforePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::ConfirmationsConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -347,7 +349,6 @@ mod tests {
             CHECKS_DESC,
         ]);
     }
-    use crate::domain::config::ConfirmationsConfig;
 
     /// For a user who has not touched the settings, the panel has only the two delete boxes
     /// checked.
@@ -441,7 +442,7 @@ mod tests {
         );
     }
 
-    /// All controls fit inside the panel area (446px high at 96 dpi).
+    /// All controls fit inside the panel area (`BUTTON_AREA_TOP` high).
     ///
     /// **A STATIC silently cuts off whatever height is lacking** (#1448 dropped the last word of
     /// en on a real machine). Overflowing is a problem that comes before that, and the control as

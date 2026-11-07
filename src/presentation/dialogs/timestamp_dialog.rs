@@ -45,8 +45,8 @@ const HINT_Y: i32 = MODE1_Y + ROW_HEIGHT + 6; // 77
 const HINT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT; // 348
 /// The number of lines reserved for the hint. **Counting the explicit line breaks is not
 /// enough** — if one line does not fit in [`HINT_WIDTH`] it wraps and adds lines, and if the
-/// reservation falls short the bottom edge is silently cut off outside the frame (#1384). That ja
-/// and en both fit is pinned by `the_hint_fits_the_reserved_height_in_every_catalog`.
+/// reservation falls short the bottom edge is silently cut off outside the frame (#1384). That
+/// every catalog fits is pinned by `the_hint_fits_the_reserved_height_in_every_catalog`.
 const HINT_ROWS: i32 = 4;
 const HINT_HEIGHT: i32 = LABEL_LINE_H * HINT_ROWS; // 80
 

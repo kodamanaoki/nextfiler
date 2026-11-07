@@ -63,8 +63,8 @@ const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 218, 120, 24);
 const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 250, CONTENT_W, 40);
 const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 298, CONTENT_W, 40);
 // A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`, 506).
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 342, CONTENT_W, 156);
+// (`BUTTON_AREA_TOP`).
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 342, CONTENT_W, 136);
 
 const ALL_IDS: [i32; 8] = [
     ID_WATCH_DESC_LABEL,
@@ -381,6 +381,8 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::WatchConfig;
+    use std::time::Duration;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -423,8 +425,6 @@ mod tests {
         ]);
     }
     use crate::application::watch_tuning::{DEFAULT_DEBOUNCE_MS, WatchTuning};
-    use crate::domain::config::WatchConfig;
-    use std::time::Duration;
 
     /// A blank means "left at the default". Writing 0 or any other value would lose the meaning of
     /// "not set".

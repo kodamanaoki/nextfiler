@@ -50,13 +50,13 @@ const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 80);
 const LISTBOX: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 206);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 12; // 318
 const BTN_H: i32 = 30;
-const BTN_W: i32 = 96;
+const BTN_W: i32 = 112;
 const BTN_ARROW_W: i32 = 40;
 const BTN_ADD_X: i32 = 16;
-const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
-const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
-const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
-const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
+const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 136
+const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 256
+const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 376
+const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 424
 /// The count confirmation (#1345) is a separate matter from the order of the registrations, so it
 /// is placed independently below the button band.
 const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 36);
@@ -429,6 +429,46 @@ impl SettingsPanel for UserCommandsPanel {
 mod tests {
     use super::*;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-user-commands-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_label_fits_in_every_catalog(
+            "settings-user-commands-threshold-label",
+            THRESHOLD_LABEL.2,
+            THRESHOLD_LABEL.3,
+        );
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-add", BTN_W);
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-edit", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-delete", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BTN_ARROW_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-down", BTN_ARROW_W);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC,
+            LISTBOX,
+            (BTN_ADD_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_EDIT_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_DELETE_X, BTN_Y, BTN_W, BTN_H),
+            (BTN_UP_X, BTN_Y, BTN_ARROW_W, BTN_H),
+            (BTN_DOWN_X, BTN_Y, BTN_ARROW_W, BTN_H),
+            THRESHOLD_LABEL,
+            THRESHOLD_EDIT,
+        ]);
+    }
+
     fn entry(name: Option<&str>, program: Option<&str>) -> UserCommandConfig {
         UserCommandConfig {
             name: name.map(str::to_string),
@@ -493,19 +533,6 @@ mod tests {
         assert_ne!(
             unnamed, "  —  diff.exe",
             "even when the name field is empty, that fact is shown instead of blank"
-        );
-    }
-
-    /// The description shows its whole text in every catalog and stays above the list (#2984). The
-    /// last line would otherwise be cut off below the frame without any error.
-    #[test]
-    fn the_description_fits_in_every_catalog() {
-        use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
-
-        assert_label_fits_in_every_catalog("settings-user-commands-description", DESC.2, DESC.3);
-        assert!(
-            DESC.1 + DESC.3 <= LISTBOX.1,
-            "the description overlaps the list"
         );
     }
 

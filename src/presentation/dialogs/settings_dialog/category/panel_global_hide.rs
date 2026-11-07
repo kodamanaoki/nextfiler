@@ -27,13 +27,13 @@ pub const ID_GLOBAL_HIDE_DESC_LABEL: i32 = 2700;
 pub const ID_GLOBAL_HIDE_PATTERNS_LABEL: i32 = 2701;
 pub const ID_GLOBAL_HIDE_PATTERNS_EDIT: i32 = 2702;
 
-// The description gets room for **4 lines** (the same judgment as `panel_watch`: decided by the
-// language that takes the most space).
+// The description gets room for **6 lines** (decided by the language that takes the most space,
+// as `the_labels_fit_in_every_catalog` measures).
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 120);
 const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 40);
-// Multi-line input with one pattern per line. The bottom edge 498 stops 8px short of the
-// OK/Cancel area (`BUTTON_AREA_TOP`, 506).
-const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 310);
+// Multi-line input with one pattern per line. The bottom edge stops 8px short of the
+// OK/Cancel area (`BUTTON_AREA_TOP`).
+const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 290);
 
 const ALL_IDS: [i32; 3] = [
     ID_GLOBAL_HIDE_DESC_LABEL,

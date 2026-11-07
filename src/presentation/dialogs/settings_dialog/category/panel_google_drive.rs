@@ -96,7 +96,7 @@ const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, CONTENT_W, 66);
 /// Drawing.
 ///
 /// The bottom edge of the closed combo in the last row (368 + 24) fits short of the OK / Cancel
-/// band (446).
+/// band (`BUTTON_AREA_TOP`).
 const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
 /// The rectangle of a label (x, width, height). y is [`EXPORT_ROW_Y`].
 const EXPORT_LABEL: (i32, i32, i32) = (16, 190, 20);
@@ -518,22 +518,22 @@ mod tests {
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-google-drive-export-document-label",
-            (EXPORT_LABEL.0, 0, EXPORT_LABEL.1, EXPORT_LABEL.2).2,
+            EXPORT_LABEL.1,
             0,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-google-drive-export-spreadsheet-label",
-            (EXPORT_LABEL.0, 0, EXPORT_LABEL.1, EXPORT_LABEL.2).2,
+            EXPORT_LABEL.1,
             0,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-google-drive-export-presentation-label",
-            (EXPORT_LABEL.0, 0, EXPORT_LABEL.1, EXPORT_LABEL.2).2,
+            EXPORT_LABEL.1,
             0,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-google-drive-export-drawing-label",
-            (EXPORT_LABEL.0, 0, EXPORT_LABEL.1, EXPORT_LABEL.2).2,
+            EXPORT_LABEL.1,
             0,
         );
     }

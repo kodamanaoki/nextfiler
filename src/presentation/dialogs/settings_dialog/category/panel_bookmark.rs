@@ -580,6 +580,42 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
 mod tests {
     use super::*;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_button_fits_in_every_catalog("settings-bookmarks-btn-add", BM_BTN_ADD_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-delete",
+            BM_BTN_DELETE_W,
+        );
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BM_BTN_UP_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-down",
+            BM_BTN_DOWN_W,
+        );
+        lc::assert_check_fits_in_every_catalog("settings-bookmarks-cascade", BM_CASCADE_W);
+        lc::assert_line_fits_in_every_catalog("settings-bookmarks-alias", BM_ALIAS_LABEL_W, 0);
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            (BM_LISTBOX_X, BM_LISTBOX_Y, BM_LISTBOX_W, BM_LISTBOX_H),
+            (BM_BTN_ADD_X, BM_BTN_Y, BM_BTN_ADD_W, BM_BTN_H),
+            (BM_BTN_DELETE_X, BM_BTN_Y, BM_BTN_DELETE_W, BM_BTN_H),
+            (BM_BTN_UP_X, BM_BTN_Y, BM_BTN_UP_W, BM_BTN_H),
+            (BM_BTN_DOWN_X, BM_BTN_Y, BM_BTN_DOWN_W, BM_BTN_H),
+            (BM_BTN_ADD_X, BM_CASCADE_Y, BM_CASCADE_W, BM_CASCADE_H),
+            (BM_BTN_ADD_X, BM_ALIAS_Y + 4, BM_ALIAS_LABEL_W, BM_ALIAS_H),
+            (BM_ALIAS_EDIT_X, BM_ALIAS_Y, BM_ALIAS_EDIT_W, BM_ALIAS_H),
+        ]);
+    }
+
     #[test]
     fn list_label_shows_alias_before_the_cascade_mark() {
         let mut folder = RegisteredFolder::new("C:/work".to_string());

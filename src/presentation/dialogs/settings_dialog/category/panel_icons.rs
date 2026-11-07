@@ -72,8 +72,8 @@ const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 194, CONTENT_W, 60);
 const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 258, 120, 24);
 const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 290, CONTENT_W, 40);
 // A multi-line input, one extension per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`, 506).
-const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 332, CONTENT_W, 166);
+// (`BUTTON_AREA_TOP`).
+const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 332, CONTENT_W, 146);
 
 const ALL_IDS: [i32; 7] = [
     ID_ICONS_DESC_LABEL,
@@ -369,6 +369,9 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::IconConfig;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -411,9 +414,6 @@ mod tests {
         ]);
     }
     use crate::application::icon_tuning::{IconTuning, NeverNetwork};
-    use crate::domain::config::IconConfig;
-    use std::sync::Arc;
-    use std::time::Duration;
 
     fn tuning_of(icons: IconConfig) -> IconTuning {
         IconTuning::from_config(

@@ -218,14 +218,21 @@ fn read_edit(hwnd: HWND) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::dialogs::layout_constants::assert_label_fits_in_every_catalog;
     use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
-    /// The description shows its whole text in every catalog (#2984). The last line would otherwise
-    /// be cut off below the frame without any error.
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
     #[test]
-    fn the_description_fits_in_every_catalog() {
-        assert_label_fits_in_every_catalog("settings-box-description", DESC.2, DESC.3);
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog("settings-box-description", DESC.2, DESC.3);
+        lc::assert_line_fits_in_every_catalog("settings-box-client-id-label", CLIENT_ID_LABEL.2, 0);
+        lc::assert_line_fits_in_every_catalog(
+            "settings-box-client-secret-label",
+            CLIENT_SECRET_LABEL.2,
+            0,
+        );
     }
 
     /// The controls run top to bottom without overlapping and stay above the button area, so growing

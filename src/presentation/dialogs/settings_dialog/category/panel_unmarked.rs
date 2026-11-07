@@ -69,8 +69,7 @@ const LABEL: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 /// height is automatic).
 const COMBO: (i32, i32, i32, i32) = (16, 56, CONTENT_W, 200);
-/// The description goes below, leaving the **closed** height of the combo. It takes 5 lines (4 in
-/// ja, 5 in en).
+/// The description goes below, leaving the **closed** height of the combo. It takes 6 lines.
 const DESC: (i32, i32, i32, i32) = (16, 84, CONTENT_W, LABEL_LINE_H * 6);
 
 /// All the ids that font application and re-layout touch.
@@ -212,6 +211,7 @@ impl SettingsPanel for UnmarkedPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::ConfirmationsConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -253,7 +253,6 @@ mod tests {
             DESC,
         ]);
     }
-    use crate::domain::config::ConfirmationsConfig;
 
     /// Reading back a saved spelling returns the index of the same choice. If the order and the
     /// stored values were written separately, a different action would be saved the moment one
@@ -309,7 +308,7 @@ mod tests {
         assert_eq!(unique.len(), choices.len(), "{choices:?}");
     }
 
-    /// All the controls fit inside the panel area (446px high in 96dpi units) and are lined up
+    /// All the controls fit inside the panel area (`BUTTON_AREA_TOP` high) and are lined up
     /// from top to bottom without overlapping. **A STATIC silently cuts off whatever height is
     /// lacking.** The bottom 12px is margin.
     #[test]

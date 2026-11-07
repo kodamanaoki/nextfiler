@@ -73,8 +73,8 @@ fn mode_label(mode: EditorMultiple) -> String {
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 88);
 const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 108, 200, 20);
 const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 132, BROWSE_FIELD_W, 24);
-// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is CONTENT_RIGHT, aligned with the
-// input field).
+// Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
+// CONTENT_RIGHT, aligned with the input field.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 132, BROWSE_W, 24);
 const MULTIPLE_LABEL: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 40);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
@@ -374,6 +374,7 @@ fn read_number(hwnd: HWND) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::EditorConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -423,7 +424,6 @@ mod tests {
             THRESHOLD_EDIT,
         ]);
     }
-    use crate::domain::config::EditorConfig;
 
     /// The round trip between the order of the combo and the config strings. The stored value does
     /// not drift even if a choice is inserted.

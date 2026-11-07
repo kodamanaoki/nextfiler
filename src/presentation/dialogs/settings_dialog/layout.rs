@@ -1,11 +1,11 @@
 // Layout constants (at the 96 DPI baseline)
 pub const DIALOG_CLIENT_WIDTH: i32 = 820;
-pub const DIALOG_CLIENT_HEIGHT: i32 = 560;
+pub const DIALOG_CLIENT_HEIGHT: i32 = 540;
 pub const LEFT_PANE_WIDTH: i32 = 220;
 pub const BUTTON_H: i32 = 30;
 pub const BUTTON_MARGIN: i32 = 12;
-pub const BUTTON_AREA_TOP: i32 = DIALOG_CLIENT_HEIGHT - BUTTON_H - BUTTON_MARGIN * 2; // 506
-pub const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_MARGIN; // 518
+pub const BUTTON_AREA_TOP: i32 = DIALOG_CLIENT_HEIGHT - BUTTON_H - BUTTON_MARGIN * 2; // 486
+pub const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_MARGIN; // 498
 
 /// The width of the panel area to the right of the tree.
 pub const PANEL_W: i32 = DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH; // 600

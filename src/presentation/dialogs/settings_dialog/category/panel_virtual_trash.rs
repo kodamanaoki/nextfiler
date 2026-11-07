@@ -44,13 +44,13 @@ pub const ID_VTRASH_MAX_DESC: i32 = 3506;
 // The line pitch is 20px at 96dpi. **Do not decide by looking only at ja** — even for the same
 // text en overflows first (a shape stepped on twice in #1448), so the label heights are checked
 // against the text of every catalog, measured with the real fonts. It stops short of the
-// OK/Cancel area (`BUTTON_AREA_TOP`, 506).
+// OK/Cancel area (`BUTTON_AREA_TOP`).
 //
-// Page description: about 270 en characters = about 5 lines. The frame is 100px (5 lines).
+// Page description: 5 lines (100px).
 const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
 const DAYS_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
 const DAYS_EDIT: (i32, i32, i32, i32) = (16, 142, 120, 24);
-// Days description: about 290 en characters = about 5 lines. The frame is 100px (5 lines).
+// Days description: 5 lines (100px).
 const DAYS_DESC: (i32, i32, i32, i32) = (16, 172, CONTENT_W, 100);
 const MAX_LABEL: (i32, i32, i32, i32) = (16, 280, CONTENT_W, 20);
 const MAX_EDIT: (i32, i32, i32, i32) = (16, 302, 120, 24);
@@ -268,6 +268,40 @@ mod tests {
     use crate::domain::config::FileOperationsConfig;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-virtual-trash-description",
+            DESC.2,
+            DESC.3,
+        );
+        lc::assert_line_fits_in_every_catalog("settings-virtual-trash-days-label", DAYS_LABEL.2, 0);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-virtual-trash-days-description",
+            DAYS_DESC.2,
+            DAYS_DESC.3,
+        );
+        lc::assert_line_fits_in_every_catalog("settings-virtual-trash-max-label", MAX_LABEL.2, 0);
+        lc::assert_label_fits_in_every_catalog(
+            "settings-virtual-trash-max-description",
+            MAX_DESC.2,
+            MAX_DESC.3,
+        );
+    }
+
+    /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
+    /// the next one.
+    #[test]
+    fn the_controls_do_not_overlap() {
+        crate::presentation::dialogs::layout_constants::assert_controls_do_not_overlap(&[
+            DESC, DAYS_LABEL, DAYS_EDIT, DAYS_DESC, MAX_LABEL, MAX_EDIT, MAX_DESC,
+        ]);
+    }
 
     fn with_days(days: Option<u32>) -> Config {
         Config {

@@ -17,8 +17,9 @@
 //! that touch the same `[file_operations]`**, both write back with clone-modify-write (the
 //! convention of [`SettingsPanel::write_to_config`]) — never stepping on a key they do not own.
 //!
-//! It was not fit into a single page because the panel area's height was not enough. Against 446px
-//! at 96dpi, the two ACL combos plus the description already use 394px, and the tolerance row
+//! It was not fit into a single page because the panel area's height was not enough. Against the
+//! panel area (`BUTTON_AREA_TOP` at 96dpi), the two ACL combos plus the description already use
+//! 394px, and the tolerance row
 //! (label + numeric input + description) does not fit. This is the same reason and the same shape
 //! as #1448 splitting "Confirmations" into two pages.
 
@@ -280,6 +281,7 @@ impl SettingsPanel for FileOperationsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::FileOperationsConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -336,7 +338,6 @@ mod tests {
             (MOVE_COMBO.0, MOVE_COMBO.1, MOVE_COMBO.2, 24),
         ]);
     }
-    use crate::domain::config::FileOperationsConfig;
 
     /// The combo's order and the config string round-trip one to one. If the order and the saved
     /// value were written separately, the moment one choice is inserted a different setting would

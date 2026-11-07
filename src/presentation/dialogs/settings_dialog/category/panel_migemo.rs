@@ -66,8 +66,8 @@ const DESC: (i32, i32, i32, i32) = (16, 12 + 32, CONTENT_W, 88);
 const ENABLED: (i32, i32, i32, i32) = (16, 106 + 32, CONTENT_W, 20);
 const PATH_LABEL: (i32, i32, i32, i32) = (16, 134 + 32, 200, 20);
 const PATH_EDIT: (i32, i32, i32, i32) = (16, 158 + 32, BROWSE_FIELD_W, 24);
-// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is CONTENT_RIGHT, aligned with the
-// description).
+// Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
+// CONTENT_RIGHT, aligned with the description.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 158 + 32, BROWSE_W, 24);
 // The status can contain an error reason (the OS message + the specified path), so 3 lines are
 // reserved.
@@ -398,7 +398,16 @@ mod tests {
             STATUS.2,
             STATUS.3,
         );
-        lc::assert_label_fits_in_every_catalog("settings-migemo-status-failed", STATUS.2, STATUS.3);
+        lc::assert_label_fits_in_every_catalog("settings-migemo-status-ready", STATUS.2, STATUS.3);
+        lc::assert_label_with_samples_fits_in_every_catalog(
+            "settings-migemo-status-failed",
+            &[(
+                "reason",
+                r"The system cannot find the path specified. (os error 3): C:\migemo\dict",
+            )],
+            STATUS.2,
+            STATUS.3,
+        );
     }
 
     /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on

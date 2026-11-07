@@ -207,6 +207,15 @@ pub(crate) fn assert_label_with_samples_fits_in_every_catalog(
             measured.face,
             measured.height,
         );
+        // A word that cannot be broken is not wrapped: it runs past the right edge and is cut off.
+        let available_width = scale_to_dpi(width, dpi);
+        assert!(
+            measured.width <= available_width,
+            "{key} in {locale} at {dpi} DPI with {} needs {} px of width but has {available_width} \
+             px: {text}",
+            measured.face,
+            measured.width,
+        );
     });
 }
 
@@ -269,8 +278,11 @@ pub(crate) fn assert_line_fits_in_every_catalog(key: &str, width: i32, chrome: i
 
 /// Replaces each Fluent placeable such as `{ $default }` with four digits (test only).
 ///
-/// The raw `{ $name }` is longer than the number the dialog fills in, so measuring it as it is would
-/// ask for room that is never used. Four digits is as wide as the numbers these messages carry.
+/// This assumes the placeable carries a number: the raw `{ $name }` is longer than the number the
+/// dialog fills in, so measuring it as it is would ask for room that is never used, and four digits
+/// is as wide as the numbers these messages carry. A placeable that carries a string (a path, a
+/// name, a version) must be given a realistic value through the `samples` of
+/// [`assert_label_with_samples_fits_in_every_catalog`] instead.
 #[cfg(test)]
 fn fill_placeables(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

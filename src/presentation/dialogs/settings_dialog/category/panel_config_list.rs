@@ -68,7 +68,8 @@ const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u32 = 1;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 600×506
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is `PANEL_W` wide and
+/// `BUTTON_AREA_TOP` high
 /// (`settings_dialog/layout.rs`).
 ///
 /// For editing the value, an EDIT and a COMBOBOX are overlaid at the same position, and only one
@@ -649,6 +650,7 @@ impl SettingsPanel for ConfigListPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// No two controls overlap. The combo is left out: it sits on the edit on purpose, and only
     /// one of them is shown at a time.
@@ -691,37 +693,36 @@ mod tests {
             "settings-config-list-btn-open",
             layout_of(ID_CL_BTN_OPEN).2,
         );
-        lc::assert_line_fits_in_every_catalog("settings-config-list-col-key", COLUMN_WIDTHS[0], 0);
+        lc::assert_line_fits_in_every_catalog("settings-config-list-col-key", COLUMN_WIDTHS[0], 12);
         lc::assert_line_fits_in_every_catalog(
             "settings-config-list-col-value",
             COLUMN_WIDTHS[1],
-            0,
+            12,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-config-list-col-state",
             COLUMN_WIDTHS[2],
-            0,
+            12,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-config-list-state-default",
             COLUMN_WIDTHS[2],
-            0,
+            12,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-config-list-state-set",
             COLUMN_WIDTHS[2],
-            0,
+            12,
         );
         lc::assert_line_fits_in_every_catalog(
             "settings-config-list-state-edited",
             COLUMN_WIDTHS[2],
-            0,
+            12,
         );
     }
     use crate::presentation::dialogs::settings_dialog::layout::{BUTTON_AREA_TOP, PANEL_W};
-    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// The placement does not stick out of the panel's frame (600×506).
+    /// The placement does not stick out of the panel's frame (`PANEL_W` × `BUTTON_AREA_TOP`).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {

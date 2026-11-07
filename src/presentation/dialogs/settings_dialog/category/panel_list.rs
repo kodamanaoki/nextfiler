@@ -51,8 +51,8 @@ const ROWS: [(i32, i32, i32, i32); 5] = [
 ];
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
-// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
-// first line at the top of the rectangle, so every check box of the panel starts at the same place.
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle, so every check box starts at the same place.
 const BS_MULTILINE: u32 = 0x2000;
 const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -299,6 +299,7 @@ fn write_alternating_rows(config: &mut Config, checked: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -339,7 +340,6 @@ mod tests {
         ]);
     }
     use crate::domain::config::{ColumnsConfig, PaneConfig, ThemeConfig};
-    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
     /// the panel (#1505).

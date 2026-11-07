@@ -78,9 +78,8 @@ const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8;
 /// The fallback heading is 1 line.
 const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 20);
 const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, BROWSE_FIELD_W, 24);
-// Right next to the input field. 16 + BROWSE_FIELD_W + 8 = BROWSE_X (the right edge is
-// CONTENT_RIGHT, aligned with the
-// input field).
+// Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
+// CONTENT_RIGHT, aligned with the input field.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, EDIT.1, BROWSE_W, 24);
 
 /// (id, x, width). Shared by creation and re-layout.
@@ -434,6 +433,7 @@ impl SettingsPanel for ViewerPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::ViewerConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -449,26 +449,11 @@ mod tests {
         );
         lc::assert_label_fits_in_every_catalog("settings-viewer-command-label", LABEL.2, LABEL.3);
         lc::assert_button_fits_in_every_catalog("settings-viewer-browse", BROWSE.2);
-        lc::assert_button_fits_in_every_catalog(
-            "settings-user-commands-btn-add",
-            (BTN_ADD_X, BTN_Y, BTN_W, BTN_H).2,
-        );
-        lc::assert_button_fits_in_every_catalog(
-            "settings-user-commands-btn-edit",
-            (BTN_EDIT_X, BTN_Y, BTN_W, BTN_H).2,
-        );
-        lc::assert_button_fits_in_every_catalog(
-            "dialog-registered-folders-btn-delete",
-            (BTN_DELETE_X, BTN_Y, BTN_W, BTN_H).2,
-        );
-        lc::assert_button_fits_in_every_catalog(
-            "dialog-registered-folders-btn-up",
-            (BTN_UP_X, BTN_Y, BTN_ARROW_W, BTN_H).2,
-        );
-        lc::assert_button_fits_in_every_catalog(
-            "dialog-registered-folders-btn-down",
-            (BTN_DOWN_X, BTN_Y, BTN_ARROW_W, BTN_H).2,
-        );
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-add", BTN_W);
+        lc::assert_button_fits_in_every_catalog("settings-user-commands-btn-edit", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-delete", BTN_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BTN_ARROW_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-down", BTN_ARROW_W);
     }
 
     /// No two controls of the panel overlap, so a row moved down for a taller text cannot sit on
@@ -489,7 +474,6 @@ mod tests {
             BROWSE,
         ]);
     }
-    use crate::domain::config::ViewerConfig;
 
     fn rule(patterns: Option<&str>, command: Option<&str>) -> LaunchRuleConfig {
         LaunchRuleConfig {

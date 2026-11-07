@@ -119,8 +119,8 @@ const STARTUP_IDS: [i32; 11] = [
 ];
 
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
-// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
-// first line at the top of the rectangle.
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle.
 const BS_MULTILINE: u32 = 0x2000;
 const BS_TOP: u32 = 0x0400;
 const BST_CHECKED: usize = 1;
@@ -614,6 +614,10 @@ fn read_edit(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+    use crate::presentation::keyboard::binding::Chord;
+    use std::rc::Rc;
+    use windows::Win32::UI::WindowsAndMessaging::BN_CLICKED;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -678,12 +682,8 @@ mod tests {
         ]);
     }
     use crate::domain::config::{ResidentConfig, WindowConfig};
-    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
-    use crate::presentation::keyboard::binding::Chord;
     use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
     use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_E, VK_F9, VK_F12};
-    use windows::Win32::UI::WindowsAndMessaging::BN_CLICKED;
 
     fn config_with(startup_location: Option<&str>, startup_folder: Option<&str>) -> Config {
         Config {

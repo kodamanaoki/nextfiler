@@ -43,8 +43,8 @@ const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 91, 120, 24);
 // **bulkiest language** (`the_labels_fit_in_every_catalog` measures every catalog).
 const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 131, CONTENT_W, LABEL_LINE_H * 5);
 // A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`, 506).
-const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 235, CONTENT_W, 263);
+// (`BUTTON_AREA_TOP`).
+const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 235, CONTENT_W, 243);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`PreviewPanel::controls_in_row_order`] as an **array of the same length**, so growing only
@@ -361,6 +361,7 @@ fn read_number(hwnd: HWND) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::PreviewConfig;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -396,7 +397,6 @@ mod tests {
             ROW_EXCLUDES_EDIT,
         ]);
     }
-    use crate::domain::config::PreviewConfig;
 
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
     /// the panel.

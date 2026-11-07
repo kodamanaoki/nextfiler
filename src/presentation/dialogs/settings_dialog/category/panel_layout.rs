@@ -217,6 +217,22 @@ mod tests {
     use super::*;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
+    /// Every fixed message of this panel fits its control in every catalog, at every common DPI
+    /// and with every font the dialog uses (#2601). The text is measured, not estimated.
+    #[test]
+    fn the_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants as lc;
+
+        lc::assert_check_fits_in_every_catalog("settings-display-dual-pane", ROW_DUAL_PANE.2);
+        lc::assert_check_fits_in_every_catalog("settings-display-tree-view", ROW_TREE_VIEW.2);
+        lc::assert_check_fits_in_every_catalog("settings-display-toolbar", ROW_TOOLBAR.2);
+        lc::assert_check_fits_in_every_catalog("settings-display-status-bar", ROW_STATUS_BAR.2);
+        lc::assert_check_fits_in_every_catalog(
+            "settings-bookmark-show-folder-bar",
+            ROW_FOLDER_BAR.2,
+        );
+    }
+
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
     /// the panel (#1505).
     ///

@@ -18,7 +18,7 @@
 //!
 //! It was not merged with the "Timestamps" page because the two existing pages (Permissions 394px,
 //! Timestamps 438px) no longer have the height to add this one setting row (the panel area is
-//! 446px at 96dpi).
+//! `BUTTON_AREA_TOP` high).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -46,8 +46,8 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi-based. The description is expected to take around 8 lines in en (see the calibration note
-// "about 63 en characters per line" in `panel_timestamps.rs`).
+// 96dpi-based. The description height is checked against every catalog by
+// `the_labels_fit_in_every_catalog`.
 const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
 const DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 200);
 

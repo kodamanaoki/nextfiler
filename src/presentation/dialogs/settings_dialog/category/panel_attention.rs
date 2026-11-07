@@ -39,8 +39,8 @@ pub const ID_ATTENTION_DESC: i32 = 3402;
 // The `windows` crate does not expose the button style and message constants, so they are
 // defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
-// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps the
-// first line at the top of the rectangle, so every check box of the panel starts at the same place.
+// A check box that may wrap: `BS_MULTILINE` lets the text take a second line, and `BS_TOP` keeps
+// the first line at the top of the rectangle, so every check box starts at the same place.
 const BS_MULTILINE: u32 = 0x2000;
 const BS_TOP: u32 = 0x0400;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -48,7 +48,7 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi-based (the panel area is 446px).
+// 96dpi-based (the panel area ends at `BUTTON_AREA_TOP`).
 // The first check box is two rows high: its text wraps in German.
 const FLASH_CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 44);
 const RESTORE_CHECK: (i32, i32, i32, i32) = (16, 62, CONTENT_W, 20);

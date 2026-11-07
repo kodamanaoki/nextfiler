@@ -127,7 +127,7 @@ pub struct CategorySpec {
 /// - **Directly under the root are only groups that have no panel**, and the depth is fixed to two
 ///   levels, "group › leaf" (bound by `the_tree_is_groups_then_leaves`).
 /// - Groups are divided by meaning, and one leaf = one topic. The granularity is aligned by topic,
-///   not by the number of items — the panel area is only 446px at 96 dpi, and an item with a long
+///   not by the number of items — the panel area is short, and an item with a long
 ///   description uses up a whole leaf with one or two of them.
 /// - The order follows the convention of Windows option dialogs (first "General", then "View"), and
 ///   then the order of the menu bar (Directory → Network → Edit → Tools → Settings). Topics that
@@ -609,8 +609,8 @@ fn has_children(id: &str) -> bool {
 /// root).
 ///
 /// The tree "expands only the selected group" (#2589). Opening everything makes 14 groups and 38
-/// leaves, 52 rows, which do not fit in a tree of height ~446px. Every time the selection changes,
-/// this function looks up the root, and the other roots are collapsed. An `index` out of range is
+/// leaves, 52 rows, which do not fit in a tree of the panel height. Every time the selection
+/// changes, this function looks up the root, and the other roots are collapsed. An `index` out of range is
 /// returned as is.
 pub fn root_of(index: usize) -> usize {
     let mut current = index;

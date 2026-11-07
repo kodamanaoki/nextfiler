@@ -39,8 +39,8 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi-based. The description is expected to take around 8 lines in en (see the calibration note
-// "about 63 en characters per line" in `panel_timestamps.rs`).
+// 96dpi-based. The description height is checked against every catalog by
+// `the_labels_fit_in_every_catalog`.
 const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
 const MOVE_CHECK: (i32, i32, i32, i32) = (16, 36, CONTENT_W, 20);
 const DESC: (i32, i32, i32, i32) = (34, 62, CONTENT_RIGHT - 34, 220);

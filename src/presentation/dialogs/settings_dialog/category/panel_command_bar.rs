@@ -69,7 +69,8 @@ const BN_CLICKED: u32 = 0;
 /// Put no icon on the row (separator, boundary). A special value of `LVITEMW::iImage`.
 const I_IMAGENONE: i32 = -2;
 
-/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 600×506
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is `PANEL_W` wide and
+/// `BUTTON_AREA_TOP` high
 /// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_FILTER_LABEL, 16, 13, 60, 18),
@@ -710,8 +711,8 @@ mod tests {
     }
     use crate::presentation::dialogs::settings_dialog::layout::{BUTTON_AREA_TOP, PANEL_W};
 
-    /// The placement does not stick out of the panel's frame (600×506), and the controls do not
-    /// overlap each other.
+    /// The placement does not stick out of the panel's frame (`PANEL_W` × `BUTTON_AREA_TOP`), and
+    /// the controls do not overlap each other.
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {

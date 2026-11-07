@@ -39,9 +39,8 @@ const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
 const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
 const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
 const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 24);
-// The description gets room for **4 lines**. The height is decided by the language that takes the
-// most space (the same estimate as the watch panel of #1375) — Japanese fits in 2 lines, but
-// English has more characters per line and so more lines.
+// The description gets room for **5 lines**. The height is decided by the language that takes the
+// most space, and `the_labels_fit_in_every_catalog` measures every catalog.
 const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 100);
 
 const THEME_IDS: [i32; 7] = [
@@ -278,6 +277,8 @@ impl SettingsPanel for ThemePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::ThemeConfig;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -320,8 +321,6 @@ mod tests {
             EFFECTS_DESC,
         ]);
     }
-    use crate::domain::config::ThemeConfig;
-    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// #1681: The controls in the panel take part in the Tab cycle, and the theme radios are
     /// closed within their group for the arrow keys (the same shape as `panel_tab`).

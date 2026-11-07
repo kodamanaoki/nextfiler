@@ -63,7 +63,7 @@ const FIELD_X: i32 = MARGIN + LABEL_W; // 100
 const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 148
 const NAME_W: i32 = 200;
 const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 180
-const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 404
+const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 484
 const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 216
 const BTN_H: i32 = 30;
 const BTN_SAVE_X: i32 = MARGIN;
@@ -481,16 +481,17 @@ mod tests {
     fn the_labels_fit_in_every_catalog() {
         use crate::presentation::dialogs::layout_constants as lc;
 
-        lc::assert_label_fits_in_every_catalog(
-            "settings-mark-presets-hint",
-            (MARGIN, HINT_Y, CONTENT_W, HINT_H).2,
-            (MARGIN, HINT_Y, CONTENT_W, HINT_H).3,
+        lc::assert_line_fits_in_every_catalog("settings-mark-presets-name-label", LABEL_W, 0);
+        lc::assert_line_fits_in_every_catalog("settings-mark-presets-pattern-label", LABEL_W, 0);
+        lc::assert_button_fits_in_every_catalog("settings-mark-presets-btn-save", BTN_SAVE_W);
+        lc::assert_button_fits_in_every_catalog(
+            "dialog-registered-folders-btn-delete",
+            BTN_DELETE_W,
         );
-        lc::assert_label_fits_in_every_catalog(
-            "settings-mark-presets-syntax",
-            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).2,
-            (MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H).3,
-        );
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-up", BTN_UP_W);
+        lc::assert_button_fits_in_every_catalog("dialog-registered-folders-btn-down", BTN_DOWN_W);
+        lc::assert_label_fits_in_every_catalog("settings-mark-presets-hint", CONTENT_W, HINT_H);
+        lc::assert_label_fits_in_every_catalog("settings-mark-presets-syntax", CONTENT_W, SYNTAX_H);
     }
 
     /// **The list that was built is really in a form that sends `LBN_SELCHANGE` (#1946).**

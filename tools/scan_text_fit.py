@@ -4,8 +4,8 @@
 
 It launches the app once per locale, selects every page of the settings dialog and measures each
 visible control against the text it holds. With --dialogs it also opens the windows in DIALOGS,
-measures them and closes them with WM_CLOSE, without confirming anything. A fixture folder under
-the system temp directory is the only thing selected.
+measures them and closes them with WM_CLOSE, without confirming anything in them. A fixture folder
+under the system temp directory is the only thing selected, and it is removed afterwards.
 
 The fit tests in layout_constants.rs see the messages they are told about; this sees what is on
 the screen, so run it when a catalog is added or a panel changes.
@@ -26,9 +26,10 @@ Accepted without failing the run, and printed apart:
   tight                a one-line label a few pixels short (the line height has spare room, so the
                        ink fits; look at a capture if in doubt)
   cell-w               a list cell, usually user data, which the list shortens with an ellipsis
-Exit code: 0 when only accepted findings remain, 1 otherwise.
+Exit code: 0 when only accepted findings remain, 1 otherwise. A control whose font cannot be read,
+and a window that did not open, count against the run: what was not measured did not pass.
 """
-import argparse, ctypes, ctypes.wintypes as w, os, re, subprocess, sys, tempfile, time, zipfile
+import argparse, ctypes, ctypes.wintypes as w, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 
 u32 = ctypes.windll.user32; g32 = ctypes.windll.gdi32; k32 = ctypes.windll.kernel32
 HWND = ctypes.c_void_p
@@ -185,7 +186,7 @@ def check_control(h, remote, dpi):
     style = u32.GetWindowLongPtrW(h, -16) & 0xFFFFFFFF
     font = FONTS.of(h)
     if font is None:
-        return []
+        return [("no-font", cid, 0, 0, class_of(h))]
     px = lambda v: v * dpi // 96
     out = []
     if cls == "STATIC":
@@ -294,7 +295,11 @@ class App:
         self.p = subprocess.Popen([exe, *argv], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = self.p.pid
-        self.main = self.wait_for("NextFilerMainWindow", 40)
+        try:
+            self.main = self.wait_for("NextFilerMainWindow", 40)
+        except TimeoutError:
+            self.p.kill()
+            raise
         self.remote = Remote(self.pid)
         time.sleep(2.5)
 
@@ -323,13 +328,8 @@ class App:
         try:
             self.p.wait(5)
         except subprocess.TimeoutExpired:
-            for t in toplevels(self.pid):
-                if class_of(t) == "#32770":
-                    u32.PostMessageW(t, WM_COMMAND, 6, None)  # IDYES to the exit confirmation
-            try:
-                self.p.wait(3)
-            except subprocess.TimeoutExpired:
-                self.p.kill()
+            self.p.kill()  # a message box is holding the app; nothing here is worth answering it for
+            self.p.wait(3)
 
 
 def tree_items(tree):
@@ -464,7 +464,7 @@ def main():
             unique = list(dict.fromkeys(rows))
             accepted = [r for r in unique if r[1] in ("tight", "cell-w")]
             failing = [r for r in unique if r[1] not in ("tight", "cell-w")]
-            failures += len(failing)
+            failures += len(failing) + len(notes)
             print(f"== {locale}: {pages} settings pages; {len(failing)} failing, {len(accepted)} accepted")
             for where, kind, cid, needed, available, text in failing:
                 print(f"  {where[:40]:40} {kind:9} id={cid:<5} {needed:>4}>{available:<4} {text[:60]!r}")
@@ -474,6 +474,7 @@ def main():
     finally:
         with open(config, "w", encoding="utf-8", newline="") as f:
             f.write(original)
+        shutil.rmtree(fixture, ignore_errors=True)
     if args.tsv:
         with open(args.tsv, "w", encoding="utf-8") as f:
             f.write("locale\twhere\tkind\tid\tneeded\tavailable\ttext\n")

@@ -564,6 +564,8 @@ impl SettingsPanel for TabPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). The text is measured, not estimated.
@@ -641,8 +643,6 @@ mod tests {
             ROW_CLOSE_FOCUS_RECENT,
         ]);
     }
-    use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
-    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// #1681 / #1992 / #1994: **The three radio groups are closed against each other.**
     ///

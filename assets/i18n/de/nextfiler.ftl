@@ -25,7 +25,7 @@
 # selection = Auswahl; to select = auswählen (never "markieren": a mark is not the selection)
 # job = Auftrag
 # Job List = Auftragsliste
-# attention = Aufmerksamkeitshinweis
+# attention = Hinweise
 # Recycle Bin = Papierkorb
 # Virtual Trash = Virtueller Papierkorb
 # trash (of a cloud service) = Papierkorb

@@ -57,11 +57,10 @@ const BST_UNCHECKED: usize = 0;
 
 // The line pitch is 20px at 96dpi. **No description for the whole page is placed** — both of the
 // two settings have their own description label, and stacking an overview above would leave no
-// room for the tolerance's description in the 446px frame.
+// room for the tolerance's description in the panel area.
 //
-// The description of the folder modification time (#1486) gets room for **7 lines**. A width of
-// 442 is about 27 full-width characters, and the ja text measured 5 lines while en is longer than
-// that (the same estimate as when it sat in the Permissions panel).
+// The description of the folder modification time (#1486) is 7 lines high; the height is checked
+// against every catalog by `the_labels_fit_in_every_catalog`.
 const DIR_TIMES: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
 const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 140);
 // The tolerance (#1485). The description is 10 lines high. **Do not decide by looking only at ja**
@@ -69,7 +68,7 @@ const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 140);
 // `the_labels_fit_in_every_catalog` measures every catalog with the real fonts.
 // Details such as "0 means exact" and "3600 means daylight saving time" are left to the docs, and
 // this text is not made longer.
-// It stops short of the OK/Cancel area (446).
+// It stops short of the OK/Cancel area (`BUTTON_AREA_TOP`).
 const TOLERANCE_LABEL: (i32, i32, i32, i32) = (16, 186, CONTENT_W, 20);
 const TOLERANCE_EDIT: (i32, i32, i32, i32) = (16, 208, 120, 24);
 const TOLERANCE_DESC: (i32, i32, i32, i32) = (16, 238, CONTENT_W, 200);

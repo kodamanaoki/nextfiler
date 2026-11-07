@@ -201,7 +201,7 @@ What #2601 found and decided:
 
 - **Text was cut off in every language, not only German.** The running settings dialog cut off 54
   controls across the five catalogs, Japanese included. The main window's menu bar, tabs and column
-  headers fit. The fix makes the settings dialog 820 × 560 with a tree of 220 (96 DPI), and each
+  headers fit. The fix makes the settings dialog 820 × 540 with a tree of 220 (96 DPI), and each
   panel reserves what its longest catalog needs. A language with shorter text sees blank space
   instead of a cut-off line.
 - **A fixed message is measured, not estimated.** `assert_label_fits_in_every_catalog` and its
