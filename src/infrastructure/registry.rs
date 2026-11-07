@@ -12,17 +12,18 @@
 //! string straight to the screen or to CLSID resolution. Each `read_*` returns `None` without
 //! reading if the type does not match the expected one.
 //!
-//! Writing is limited to **the app's own values under HKCU** (startup registration, #1441). It does
-//! not write to `HKLM` or to another app's keys. [`RegKey::open`] for reading remains `KEY_READ`
-//! only as before, and where writing is needed, [`RegKey::open_for_write`] (creates the key if
-//! missing) or [`RegKey::open_existing_for_write`] (does not create it; for uses that only delete a
-//! value) is used separately.
+//! Writing is limited to **the app's own values and keys under HKCU** (startup registration, #1441;
+//! the Explorer context-menu verb, #1398). It does not write to `HKLM` or to another app's keys.
+//! [`RegKey::open`] for reading remains `KEY_READ` only as before, and where writing is needed,
+//! [`RegKey::open_for_write`] (creates the key if missing) or [`RegKey::open_existing_for_write`]
+//! (does not create it; for uses that only delete a value) is used separately. [`delete_tree`]
+//! removes a key the app created, with its subkeys.
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -242,6 +243,105 @@ pub fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     out
 }
 
+/// Deletes `root\subkey` together with all of its subkeys and values (`RegDeleteTreeW`).
+///
+/// **A missing key is a success** (the goal is "make it absent", the same as
+/// [`RegKey::delete_value`]). Only the app's own keys under HKCU are passed here; an empty
+/// `subkey` is refused, because `RegDeleteTreeW` would then empty `root` itself.
+pub fn delete_tree(root: HKEY, subkey: &str) -> Result<(), WIN32_ERROR> {
+    if subkey.is_empty() {
+        return Err(windows::Win32::Foundation::ERROR_INVALID_PARAMETER);
+    }
+    let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe { RegDeleteTreeW(root, PCWSTR(w.as_ptr())) };
+    if result.is_ok() || result == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(result)
+    }
+}
+
+/// Test-only keys under `HKCU\Software\NextFiler\Tests`, shared by every test that writes to the
+/// registry (startup registration, the Explorer verb).
+///
+/// Each test gets its own leaf, so tests running in parallel (in this process or in `cargo test`
+/// of another worktree) never touch each other's values. The shared parents are removed by
+/// whichever guard empties them last, so nothing is left on the development machine (#2698).
+#[cfg(test)]
+pub(crate) mod test_keys {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows::Win32::Foundation::ERROR_KEY_DELETED;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+    use windows::core::PCWSTR;
+
+    use super::{RegKey, delete_tree};
+
+    /// The root of the test-only subkeys. Guards delete up to here (`Software\NextFiler` is kept).
+    pub(crate) const TEST_ROOT: &str = r"Software\NextFiler\Tests";
+
+    /// A subkey name under [`TEST_ROOT`]`\<area>` that does not collide even when run in parallel.
+    pub(crate) fn unique_subkey(area: &str) -> String {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!(r"{TEST_ROOT}\{area}\{}-{}", std::process::id(), n)
+    }
+
+    /// **Creates the leaf** of a test-only subkey. A shared parent can be deleted by another
+    /// test's guard at the moment it becomes empty, so if that happens while the leaf is being
+    /// created, `RegCreateKeyExW` fails with `ERROR_KEY_DELETED` (#2698). It retries only for that
+    /// code; other codes fail at once (retrying without telling them apart would swallow real
+    /// failures). Once the leaf exists its parents cannot be deleted, so later writes below it do
+    /// not run into this race.
+    pub(crate) fn create_subkey(subkey: &str) {
+        const MAX_ATTEMPTS: u32 = 100;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match RegKey::open_for_write(HKEY_CURRENT_USER, subkey) {
+                Ok(_) => return,
+                Err(e) if e == ERROR_KEY_DELETED => {
+                    eprintln!("create_subkey: ERROR_KEY_DELETED, retrying (attempt {attempt})");
+                }
+                Err(e) => panic!("failed to create test subkey {subkey}: {e:?}"),
+            }
+        }
+        panic!("failed to create test subkey {subkey}: ERROR_KEY_DELETED {MAX_ATTEMPTS} times");
+    }
+
+    /// An RAII guard that removes a test's subkey, whether the test passed or failed, and then the
+    /// parents that became empty up to [`TEST_ROOT`]. **It refuses a subkey outside
+    /// [`TEST_ROOT`]**, so a guard can never be pointed at a real key.
+    pub(crate) struct Cleanup(String);
+
+    impl Cleanup {
+        pub(crate) fn new(subkey: &str) -> Self {
+            assert!(
+                subkey.starts_with(&format!(r"{TEST_ROOT}\")),
+                "a test key must live under {TEST_ROOT}: {subkey}"
+            );
+            Self(subkey.to_string())
+        }
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = delete_tree(HKEY_CURRENT_USER, &self.0);
+            // `RegDeleteKeyW` fails on a parent that still has another test's leaf, so the side
+            // that deletes last cleans up the parents that became empty.
+            let mut subkey = self.0.as_str();
+            while let Some((parent, _)) = subkey.rsplit_once('\\') {
+                if !parent.starts_with(TEST_ROOT) {
+                    break;
+                }
+                let w: Vec<u16> = parent.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+                }
+                subkey = parent;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +435,31 @@ mod tests {
             "directly under HKCR is non-empty"
         );
         assert!(enum_subkeys(HKEY_CLASSES_ROOT, "NoSuchKey\\NextFiler\\Test").is_empty());
+    }
+
+    /// `delete_tree` removes a key with its subkeys and values, and a missing key is a success.
+    /// Without the first, unregistering a verb would fail on its `command` subkey; without the
+    /// second, unregistering what was never registered would report an error.
+    #[test]
+    fn delete_tree_removes_children_and_accepts_a_missing_key() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        let subkey = test_keys::unique_subkey("DeleteTree");
+        let _cleanup = test_keys::Cleanup::new(&subkey);
+        test_keys::create_subkey(&subkey);
+        let child = format!(r"{subkey}\a\b");
+        RegKey::open_for_write(HKEY_CURRENT_USER, &child)
+            .expect("the child can be created")
+            .set_string("", "value")
+            .expect("the value can be written");
+
+        delete_tree(HKEY_CURRENT_USER, &subkey).expect("a key with children can be deleted");
+        assert!(RegKey::open(HKEY_CURRENT_USER, &subkey).is_none());
+
+        delete_tree(HKEY_CURRENT_USER, &subkey).expect("deleting a missing key succeeds");
+        assert!(
+            delete_tree(HKEY_CURRENT_USER, "").is_err(),
+            "an empty subkey would empty the root itself"
+        );
     }
 }

@@ -1124,6 +1124,31 @@ mod tests {
         );
     }
 
+    /// The command line the Explorer verb registers (#1398), with the shell's unescaped
+    /// substitution applied, reaches the clicked folder. Ties the registered form to this side:
+    /// quoting the parameter makes a drive root arrive as `C:"`, which only the restoration above
+    /// turns back into `C:\`.
+    #[test]
+    fn shell_written_command_lines_reach_the_folder() {
+        use crate::infrastructure::explorer_verb::command_line;
+
+        for (argument, clicked) in [
+            ("%1", r"C:\Program Files\NextFiler"),
+            ("%1", r"C:\"),
+            ("%V", r"D:\my data\"),
+            ("%1", r"\\server\share\"),
+        ] {
+            // The shell substitutes the path as it is, without escaping anything.
+            let line = command_line(r"C:\Apps\next filer\nextfiler.exe", argument)
+                .replace(argument, clicked);
+            assert_eq!(
+                paths_from_command_line(&line),
+                vec![PathBuf::from(clicked)],
+                "{line}"
+            );
+        }
+    }
+
     /// Splits a raw command line with the real `CommandLineToArgvW` and returns the result of
     /// passing through **the restoration only**.
     ///
