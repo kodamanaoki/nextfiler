@@ -671,8 +671,8 @@ mod tests {
     }
 
     /// Confirms that `IShellItemImageFactory::GetImage` returns a valid `HBITMAP` for a real image
-    /// file (a tempfile BMP) (#534 Phase 2). It needs the Win32 shell API, so it runs only in the
-    /// `windows-latest` CI.
+    /// file (a tempfile BMP) (#534 Phase 2). It needs the Win32 shell API, so it runs only on
+    /// Windows.
     #[test]
     fn get_image_returns_valid_hbitmap_for_real_image() {
         // COM initialization equivalent to a worker thread (in production the Concurrent lane of

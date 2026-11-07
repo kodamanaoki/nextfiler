@@ -53,7 +53,8 @@ Before you send a Pull Request, check the following.
   direction between layers, handling of paths, error handling, i18n, asynchronous processing, and so
   on).
 - The four checks listed under "CI workflow" in the same guide (`cargo fmt` / `cargo check` /
-  `cargo clippy --all-targets -- -D warnings` / `cargo test`) all pass.
+  `cargo clippy --all-targets -- -D warnings` / `cargo test`) all pass. No CI runs on a Pull
+  Request, so its checks list stays empty; the maintainer runs the same checks locally.
 - When you add text shown on screen, you have added it to every catalog
   (`assets/i18n/*/nextfiler.ftl`).
 - When you change behavior, you have also fixed the related documents (the

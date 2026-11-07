@@ -1184,7 +1184,7 @@ mod live_shell_tests {
     /// (#1571).
     ///
     /// The base is **not the Recycle Bin** because if it is empty the test goes green without
-    /// verifying a single item (CI is `windows-latest`, so it is always empty). With a temporary
+    /// verifying a single item (a fresh machine's is empty). With a temporary
     /// folder we can decide the contents ourselves. The values of the Recycle Bin itself are
     /// confirmed by in-app verification.
     #[test]
@@ -1321,7 +1321,7 @@ mod live_shell_tests {
     /// (measured).
     ///
     /// The reason the base is a temporary folder is the same as in the test above (the Recycle Bin
-    /// is always empty in CI).
+    /// may be empty).
     #[test]
     fn listing_carries_the_creation_time_from_the_property_store() {
         let _com = ComScope::new();

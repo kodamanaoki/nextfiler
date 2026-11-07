@@ -75,11 +75,15 @@ After review, merge the version-update PR into the `main` branch.
 
 ### Step 5: Create and push the tag
 
-With the `main` branch at the commit to be released, create a tag with the `v` prefix and push it.
+With the `main` branch at the commit to be released, run the four CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and neither GitHub nor the release workflow runs the tests, so this is the only check of the commit that is actually released.
 
 ```bash
 git checkout main
 git pull
+cargo fmt -- --check
+cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
 git tag v0.2.0
 git push origin v0.2.0
 ```
@@ -218,9 +222,15 @@ Create a PR and, after review, merge it into `main`.
 
 ### Step 5: Push the tag
 
+As in a normal release, run the four CI steps on the commit you tag.
+
 ```bash
 git checkout main
 git pull
+cargo fmt -- --check
+cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
 git tag v0.2.1
 git push origin v0.2.1
 ```
@@ -288,7 +298,7 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 ## 7. Release checklist
 
 ```
-[ ] The four CI steps pass locally on main
+[ ] The four CI steps pass locally on the main commit that is tagged
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml
 [ ] The CHANGELOG describes the changes in this release
