@@ -777,9 +777,10 @@ mod tests {
 
     /// The MS-DOS date and time of ZIP are interpreted as local time (#1154).
     ///
-    /// CI runs in a single time zone only, so this verifies not "what time it is in UTC" but that,
-    /// when converted back to the same `DateTime<Local>` as the display side uses, it becomes **the
-    /// same wall clock as the input**.
+    /// Tests run only in the time zone of the machine running them
+    /// (docs/dev/development/testing_strategy.md, "Time zone and code page"), so this verifies
+    /// not "what time it is in UTC" but that, when converted back to the same `DateTime<Local>`
+    /// as the display side uses, it becomes **the same wall clock as the input**.
     #[test]
     fn list_reads_dos_timestamp_as_local_wall_clock() {
         use std::io::Write;
@@ -1500,7 +1501,7 @@ mod tests {
     // The key in the material is `秘密`. In CP932 it is `94 E9 96 A7`, in UTF-8 it is
     // `E7 A7 98 E5 AF 86`. The provider's archive code page is fixed to 932, so the candidates are
     // [CP932, (this machine's ACP), UTF-8] — folded if the ACP is 932, and since there is no
-    // character that 932 lacks, on any CI machine 932 comes first and UTF-8 last.
+    // character that 932 lacks, on any machine 932 comes first and UTF-8 last.
 
     const HIMITSU: &str = "秘密";
     const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";

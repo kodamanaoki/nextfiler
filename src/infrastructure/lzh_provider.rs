@@ -913,9 +913,10 @@ mod tests {
     /// Here we rewrite only the first entry's time fields, and verify with a temporary file whose
     /// level 0 header checksum has been recomputed.
     ///
-    /// CI runs in only a single time zone, so instead of "what time in UTC", we verify that when
-    /// converted back to the same `DateTime<Local>` as the display side, it gives **the same wall
-    /// clock as the input**.
+    /// Tests run only in the time zone of the machine running them
+    /// (docs/dev/development/testing_strategy.md, "Time zone and code page"), so instead of
+    /// "what time in UTC", we verify that when converted back to the same `DateTime<Local>` as
+    /// the display side, it gives **the same wall clock as the input**.
     #[test]
     fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
         // 2026-07-30 18:45:00 in MS-DOS format (the seconds field is in 2-second units, so 0)

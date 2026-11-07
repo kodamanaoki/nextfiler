@@ -315,6 +315,39 @@ they have, separately from the scan body, tests that fix **detecting the forbidd
 
 ---
 
+## Time zone and code page
+
+Tests run on one machine only: the development machine, in JST (UTC+9, no DST) with ANSI code page 932.
+Until #2992 a CI runner in UTC with ACP 1252 ran them as well; it caught one test that hard-coded a JST
+wall clock (#1171). **A second environment cannot be had locally**: chrono's `Local` on Windows reads
+`GetTimeZoneInformationForYear` and ignores the `TZ` variable, libunrar and the OS property handlers use
+Win32 as well, so another zone needs the system-wide `tzutil /s` (it changes the clock of the user and of
+every parallel session), and another ACP needs a reboot. What keeps a test independent of the zone and
+the code page is therefore how it is written. Use one of these four forms:
+
+| Form | When | Example |
+| --- | --- | --- |
+| **Round trip through `Local`** | A local wall clock goes in and the display side turns it back into local time | Build the input in local time and compare the wall clock after `DateTime<Local>::from(..)` (`zip_utils::test_zip_datetime_conversion`, the `dos_time` / cab / lzh / zip provider tests) |
+| **Assert the absolute instant** | The source is an absolute instant (a fixture, an epoch value, a UTC field) | Compare in UTC, never as a local wall clock (`rar_provider::list_entries_restores_the_stored_instant_from_local_dos_time`) |
+| **Inject the time zone** | The code branches on DST (a skipped or repeated hour) | Make the function generic over `Tz: TimeZone`, keep a `Local` entry point for production, and pass a test zone with DST (`dos_time::resolve_in_time_zone`, `timestamp_shift::TimestampShift::apply_at`, `search_query::start_of_day_in` with `midnight_dst_zone`) |
+| **Pass the code page** | The result depends on the ANSI code page | Take the code page as an argument and test several values instead of calling `GetACP` (`code_page::encode`, `TextEncoding::from_ansi_codepage`, `zip_utils::password_candidates`) |
+
+Rules that follow from it:
+
+- **Never hard-code a wall clock derived from an absolute instant** (#1171). `1985-01-01 09:00:00` from a
+  fixture stored as 00:00 UTC is right only in JST; nothing on this machine would turn it red.
+- **JST has no DST, so a DST branch reached through `Local` is never executed.** Code that resolves a wall
+  clock (00:00 of a date, a shifted time) needs the injected form, or the branch stays untested (#2994:
+  `after:` / `before:` silently dropped on a day whose midnight DST skips). Make the test zone's gap open
+  off the hour you resolve — Windows records Chile's switch at 23:59:59.999, and a gap that starts at
+  exactly 00:00 cannot tell "00:00 on the old offset" from the real switch instant.
+- **A test that branches on the machine's ACP exercises one branch here** (the 932 one). Keep such a test
+  for the end-to-end route, and pin the conversion itself with the code page passed as an argument, so
+  every code page is covered regardless of the machine (the rar and zip key tests that read `GetACP` sit
+  on top of `code_page::encode` / `zip_utils::password_bytes`, which are tested with explicit code pages).
+
+---
+
 ## Windows-only constraint on Win32 API tests
 
 Tests run on Windows only (there is no GitHub CI; they are run locally).

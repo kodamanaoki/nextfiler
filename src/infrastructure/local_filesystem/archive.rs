@@ -5827,7 +5827,7 @@ mod tests {
     //
     // The key of the material is `秘密` (CP932 `94 E9 96 A7` / UTF-8 `E7 A7 98 E5 AF 86`). The
     // archive code page for extraction is passed as 932, so the candidates are [CP932, (this
-    // machine's ACP), UTF-8] — 932 being first and UTF-8 last is the same on any CI machine (the
+    // machine's ACP), UTF-8] — 932 being first and UTF-8 last is the same on any machine (the
     // same premise as the tests of the browsing side's `zip_provider`).
 
     const HIMITSU: &str = "秘密";
@@ -7033,7 +7033,7 @@ mod tests {
     /// non-ASCII key would give "Incorrect password" in other tools.
     ///
     /// The `§` of the key exists in every one of 932 / 1252 / 1250 / 1251 / 936 / 949 / 950, and
-    /// its byte string differs from UTF-8 (`C2 A7`), so regardless of the CI machine's ACP we can
+    /// its byte string differs from UTF-8 (`C2 A7`), so regardless of the machine's ACP we can
     /// even confirm that "it cannot be opened with UTF-8" (only when the ACP is 65001 do the two
     /// coincide, and that check is trivially skipped).
     #[test]

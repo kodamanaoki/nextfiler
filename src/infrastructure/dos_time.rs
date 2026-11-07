@@ -102,8 +102,8 @@ pub fn system_time_to_dos_local(t: SystemTime) -> Option<(u16, u16)> {
 
 /// Resolves a wall clock to a point in time in the given time zone.
 ///
-/// The DST fold convention is implemented here. CI runs in a single time zone only, so the tests
-/// pass a test time zone that has DST in place of `Local`.
+/// The DST fold convention is implemented here. Tests run only in the development machine's time
+/// zone (JST, no DST), so the tests pass a test time zone that has DST in place of `Local`.
 fn resolve_in_time_zone<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> Option<SystemTime> {
     let mut shift_minutes = 0i64;
     loop {
@@ -132,8 +132,9 @@ mod tests {
         DateTime::<Local>::from(t)
     }
 
-    /// CI runs in a single time zone only, so this verifies "the input wall clock == the local
-    /// wall clock" rather than "what hour it is in UTC".
+    /// Tests run only in the time zone of the machine running them
+    /// (docs/dev/development/testing_strategy.md, "Time zone and code page"), so this verifies
+    /// "the input wall clock == the local wall clock" rather than "what hour it is in UTC".
     #[test]
     fn dos_local_keeps_the_wall_clock_in_local_time() {
         let naive = NaiveDate::from_ymd_opt(2026, 7, 30)
@@ -256,8 +257,8 @@ mod tests {
 
     // --- DST fold convention ---
     //
-    // `Local` has no DST depending on the time zone of CI (and the dev machine), so the fold
-    // convention is verified with the test time zone below.
+    // `Local` on the development machine (JST) has no DST, so the fold convention is verified
+    // with the test time zone below.
 
     /// A test time zone with standard time UTC+0 that moves ahead by `gap_minutes` in summer time.
     ///

@@ -198,9 +198,10 @@ mod tests {
 
     /// The MS-DOS date and time of ZIP are interpreted as local time (#1154).
     ///
-    /// CI runs in a single time zone only, so this verifies not "what time it is in UTC" but
-    /// "the wall clock of the input == the wall clock of the same `DateTime<Local>` that the
-    /// display side uses".
+    /// Tests run only in the time zone of the machine running them
+    /// (docs/dev/development/testing_strategy.md, "Time zone and code page"), so this verifies
+    /// not "what time it is in UTC" but "the wall clock of the input == the wall clock of the
+    /// same `DateTime<Local>` that the display side uses".
     #[test]
     fn test_zip_datetime_conversion() {
         // 2024-01-01 12:00:00
