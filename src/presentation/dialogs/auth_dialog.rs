@@ -317,9 +317,11 @@ mod tests {
         assert_button_fits_in_every_catalog("common-cancel", 96);
 
         // The rows stack without overlapping, and the dialog fits a small work area (545).
-        assert!(MESSAGE_Y + MESSAGE_H <= DESCRIPTION_Y);
-        assert!(DESCRIPTION_Y + DESCRIPTION_H <= CANCEL_BUTTON_Y);
-        assert!(DIALOG_HEIGHT <= 545);
+        const {
+            assert!(MESSAGE_Y + MESSAGE_H <= DESCRIPTION_Y);
+            assert!(DESCRIPTION_Y + DESCRIPTION_H <= CANCEL_BUTTON_Y);
+            assert!(DIALOG_HEIGHT <= 545);
+        }
     }
 
     /// A stand-in for the dialog, for verification. What `IsDialogMessageW` looks at is the style
