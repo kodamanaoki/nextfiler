@@ -204,7 +204,7 @@ cargo clippy --all-targets -- -D warnings  # Lint (including test code, treating
 cargo test          # Run tests
 ```
 
-The same four steps are also run on `windows-latest` in GitHub Actions ([`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml)); note that `fmt` on the CI side does not format but only checks, with `cargo fmt -- --check`. Passing them locally before you push reduces failures on the PR.
+There is no CI workflow on GitHub (#2992): nothing runs these steps on push or on a PR, so running them locally before you push is the only quality gate. The only GitHub Actions workflow is the tag-triggered release build (→ [Release procedure](release.md)).
 
 ---
 
@@ -228,7 +228,7 @@ The same four steps are also run on `windows-latest` in GitHub Actions ([`.githu
 | `tests/window_state_test.rs`                   | Tests for window state                    |
 | `src/tests/modal_pump.rs`                      | A helper that runs the post → dispatch of a modal dialog without a window (#1942) |
 
-CI runs **on `windows-latest` only**. Tests that depend on the Win32 API do not even compile on other platforms, so this constraint is intentional. For how to choose a test type, how to use `MockFileSystem` and the details of the CI constraint, see the [Testing Strategy Guide](testing_strategy.md).
+Tests run **on Windows only**. Tests that depend on the Win32 API do not even compile on other platforms, so this constraint is intentional. For how to choose a test type, how to use `MockFileSystem` and the details of the Windows-only constraint, see the [Testing Strategy Guide](testing_strategy.md).
 
 ---
 
