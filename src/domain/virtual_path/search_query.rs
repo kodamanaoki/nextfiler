@@ -1079,9 +1079,7 @@ pub(super) fn start_of_day_in<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Option<
 /// - Forward: 2026-09-06 04:00 UTC (local 00:00 → 01:00). **00:00 to 01:00 does not exist.**
 #[cfg(test)]
 pub(super) mod midnight_dst_zone {
-    use chrono::{
-        FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
-    };
+    use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
     use std::time::SystemTime;
 
     #[derive(Clone, Copy, Debug)]
@@ -1172,7 +1170,11 @@ mod tests {
     fn start_of_day_on_a_skipped_midnight_is_the_switch_instant() {
         let start = start_of_day_in(&MidnightDstZone, date("2026-09-06")).expect("resolved");
         assert_eq!(start, utc(2026, 9, 6, 4));
-        assert_eq!(wall(start), (date("2026-09-06"), 1), "the clock reads 01:00");
+        assert_eq!(
+            wall(start),
+            (date("2026-09-06"), 1),
+            "the clock reads 01:00"
+        );
         assert_eq!(
             wall(start - Duration::from_secs(1)).0,
             date("2026-09-05"),
@@ -1184,11 +1186,12 @@ mod tests {
     #[test]
     fn start_of_day_on_a_repeated_midnight_is_the_earliest() {
         let start = start_of_day_in(&MidnightDstZone, date("2026-04-05")).expect("resolved");
-        assert_eq!(start, utc(2026, 4, 5, 3), "00:00 on the daylight offset (UTC-3)");
         assert_eq!(
-            wall(start - Duration::from_secs(1)).0,
-            date("2026-04-04")
+            start,
+            utc(2026, 4, 5, 3),
+            "00:00 on the daylight offset (UTC-3)"
         );
+        assert_eq!(wall(start - Duration::from_secs(1)).0, date("2026-04-04"));
     }
 
     /// `after:` / `before:` on a day whose 00:00 is skipped still filter, with the boundary at the
