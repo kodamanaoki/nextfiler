@@ -43,9 +43,9 @@ pub fn estimated_label_rows(text: &str, width_px: i32) -> i32 {
 /// and read a different language (the same kind of accident as #1663). This reads the catalog file
 /// directly.
 ///
-/// A `key = value` on one line and a value indented below `key =` are supported, the second with its
-/// lines joined by a line break. A select expression is not: it has no one text to measure, so the
-/// lookup panics and a stale value is never measured silently.
+/// The value may go on in lines indented below `key =`; they are joined by a line break. A select
+/// expression is not supported: it has no one text to measure, so the lookup panics and a stale value
+/// is never measured silently.
 #[cfg(test)]
 pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,21 +54,23 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
         .join("nextfiler.ftl");
     let catalog = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    let prefix = format!("{key} = ");
-    if let Some(value) = catalog.lines().find_map(|line| line.strip_prefix(&prefix)) {
-        return value.to_string();
-    }
-    let block = format!("{key} =");
-    let mut lines = catalog.lines().skip_while(|line| line.trim_end() != block);
-    assert!(
-        lines.next().is_some(),
-        "{key} is not in the {locale} catalog"
-    );
-    let value: Vec<&str> = lines
-        .take_while(|line| line.starts_with(' '))
-        .map(str::trim)
+    let head = format!("{key} =");
+    let mut lines = catalog.lines().skip_while(|line| {
+        line.strip_prefix(&head)
+            .is_none_or(|rest| !rest.is_empty() && !rest.starts_with(' '))
+    });
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"));
+    let parts: Vec<&str> = std::iter::once(first[head.len()..].trim())
+        .filter(|part| !part.is_empty())
+        .chain(
+            lines
+                .take_while(|line| line.starts_with(' ') && !line.trim_start().starts_with('.'))
+                .map(str::trim),
+        )
         .collect();
-    let value = value.join("\n");
+    let value = parts.join("\n");
     assert!(
         !value.is_empty() && !value.contains("->"),
         "{key} in the {locale} catalog has no one text to measure"
@@ -357,6 +359,21 @@ fn for_every_catalog_font(
             }
         }
     }
+}
+
+#[test]
+fn ftl_message_joins_the_lines_of_a_value() {
+    let value = ftl_message("en", "confirmation-overwrite-message");
+    assert_eq!(value.lines().count(), 2, "{value}");
+    assert!(value.contains("{$name}"), "{value}");
+}
+
+/// A select expression has no one text, wherever the catalog starts it: on the line of the key
+/// here, which the lookup used to return as the literal `{ $count ->`.
+#[test]
+#[should_panic(expected = "no one text to measure")]
+fn ftl_message_refuses_a_select_expression() {
+    ftl_message("de", "confirmation-delete-multiple");
 }
 
 #[test]

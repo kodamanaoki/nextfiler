@@ -38,9 +38,8 @@ fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
 }
 
 /// Height of the label (at 96 DPI). Permanent deletion (#862) adds the "This cannot be undone."
-/// warning, so the sentence is too long for one line and two lines are reserved (a STATIC wraps
-/// by default). The heading (`summary`) of a conditional deletion (#2240) packs the count, the
-/// condition and a note into one sentence, so it is longer still and four lines are reserved.
+/// warning, and the heading (`summary`) of a conditional deletion (#2240) packs the count, the
+/// condition and a note into one sentence, so both take four lines (a STATIC wraps by default).
 ///
 /// With a file name in it the plain sentence wraps as well, and the permanent one takes four lines
 /// in de (#2988), so these are the rows for a name of about 30 characters, pinned by
@@ -58,23 +57,11 @@ fn is_tall_label(permanent: bool, has_summary: bool) -> bool {
     permanent || has_summary
 }
 
-/// Top edge of the label. A label no taller than the icon is vertically centered on it.
-///
-/// With a heading (`summary`, #2240), or whenever the label is taller than the icon (#2988), it is
-/// **aligned to the top edge of the icon**. With center alignment the top edge would go negative
-/// and the first line (the count) would be cut off, while the bottom edge would run into the list
-/// box.
-fn calc_label_y(
-    icon_size: i32,
-    permanent: bool,
-    has_summary: bool,
-    scale: &impl Fn(i32) -> i32,
-) -> i32 {
-    let height = scale(label_height(permanent, has_summary));
-    if has_summary || height > icon_size {
-        return scale(ICON_Y);
-    }
-    scale(ICON_Y) + icon_size / 2 - height / 2
+/// Top edge of the label: the top edge of the icon. The label is taller than the icon at every DPI,
+/// so with center alignment the top edge could go negative and cut off the first line, while the
+/// bottom edge would run into the list box.
+fn calc_label_y(scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(ICON_Y)
 }
 
 fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -84,8 +71,7 @@ fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
 /// The lower of the icon's bottom edge and the label's bottom edge.
 fn calc_content_bottom(icon_size: i32, tall_label: bool, scale: &impl Fn(i32) -> i32) -> i32 {
     let icon_bottom = scale(ICON_Y) + icon_size;
-    let label_bottom =
-        calc_label_y(icon_size, tall_label, false, scale) + scale(label_height(tall_label, false));
+    let label_bottom = calc_label_y(scale) + scale(label_height(tall_label, false));
     icon_bottom.max(label_bottom)
 }
 
@@ -216,7 +202,7 @@ impl DialogState {
         label
             .rect_raw(
                 calc_label_x(icon_size, &scale),
-                calc_label_y(icon_size, permanent, has_summary, &scale),
+                calc_label_y(&scale),
                 calc_label_width(icon_size, &scale),
                 scale(label_height(permanent, has_summary)),
             )
@@ -407,12 +393,7 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(
                     label,
                     calc_label_x(new_icon_size, &scale),
-                    calc_label_y(
-                        new_icon_size,
-                        self.permanent,
-                        self.summary.is_some(),
-                        &scale,
-                    ),
+                    calc_label_y(&scale),
                     calc_label_width(new_icon_size, &scale),
                     scale(label_height(self.permanent, self.summary.is_some())),
                     true,
@@ -637,10 +618,8 @@ mod tests {
     /// icon (32 px at 96 DPI). The "...and N more" row is measured on one line of the list box
     /// (360 px).
     ///
-    /// Two limits of the helper: a placeable spelled `{$name}` (no spaces) is measured as the
-    /// literal, not as a name of 40 characters, and the multi-line (select) values of
-    /// `confirmation-delete-multiple` / `confirmation-delete-permanent-multiple` in de cannot be
-    /// read by `ftl_message`, so those two keys are left out.
+    /// `confirmation-delete-multiple` and `confirmation-delete-permanent-multiple` are select
+    /// expressions in de, which `ftl_message` refuses; the scan measures them in the running app.
     #[test]
     fn delete_confirm_text_fits_every_catalog() {
         use crate::presentation::dialogs::layout_constants::assert_label_with_samples_fits_in_every_catalog;
@@ -680,7 +659,7 @@ mod tests {
         for (dpi, icon_size) in [(96, 32), (120, 40), (144, 48), (192, 64)] {
             let scale = |v: i32| scale_to_dpi(v, dpi);
             for permanent in [false, true] {
-                let top = calc_label_y(icon_size, permanent, false, &scale);
+                let top = calc_label_y(&scale);
                 let bottom = top + scale(label_height(permanent, false));
                 assert!(top >= 0, "dpi={dpi}: top edge {top}");
                 assert!(
@@ -719,7 +698,7 @@ mod tests {
         for (dpi, icon_size) in [(96, 32), (144, 48), (192, 64)] {
             let scale = |v: i32| scale_to_dpi(v, dpi);
             for (permanent, has_summary) in [(false, false), (true, false), (false, true)] {
-                let top = calc_label_y(icon_size, permanent, has_summary, &scale);
+                let top = calc_label_y(&scale);
                 let bottom = top + scale(label_height(permanent, has_summary));
                 assert!(
                     top >= 0,

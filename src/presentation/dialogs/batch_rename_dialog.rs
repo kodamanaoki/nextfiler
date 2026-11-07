@@ -294,16 +294,16 @@ const ALL_CONTROL_IDS: &[i32] = &[
 /// keep [`FIELD_W`] at 484 (every row-slot table uses up all of `FIELD_W`, so a narrower width
 /// would require repacking every row).
 ///
-/// #2988 widened it again, 620 → 738, and [`LABEL_W`] 104 → 116: with the 5 catalogs the longest
+/// #2988 widened it again, 620 → 759, and [`LABEL_W`] 104 → 137: with the 5 catalogs the longest
 /// captions (de / zh-CN) needed 114 px for the labels and up to 586 px for the case row, so
 /// [`FIELD_W`] went 484 → 590 and the row slot tables below were repacked.
 /// `batch_rename_text_fits_every_catalog` pins that every caption fits its slot.
-const DIALOG_CLIENT_WIDTH: i32 = 738;
+const DIALOG_CLIENT_WIDTH: i32 = 759;
 const MARGIN_H: i32 = 12;
 /// The width of the left label column.
 ///
 /// It was 84 originally, but that left only 5px of headroom for the English `Replace with:`
-/// (`WIDEST_LABEL_PX` = 79px measured at 96 DPI), and on a real machine (150%, frame 126px /
+/// (79px measured at 96 DPI), and on a real machine (150%, frame 126px /
 /// measured 123px) it wrapped and got cut off (#967). The label's STATIC is by default `SS_LEFT`,
 /// i.e. **it word-wraps**, so when the width is exceeded the end is not cut off; the whole word is
 /// sent to the second line, disappears outside the frame of height 20, and only `Replace` is left.
@@ -312,8 +312,8 @@ const MARGIN_H: i32 = 12;
 /// alone under the same conditions does not wrap, so a difference of a few percent in the
 /// measurement cannot tell which side is safe).
 /// `label_column_has_headroom_for_longest_label` makes a 20% margin an invariant.
-const LABEL_W: i32 = 116;
-const FIELD_X: i32 = MARGIN_H + LABEL_W + 8; // 136
+const LABEL_W: i32 = 137;
+const FIELD_X: i32 = MARGIN_H + LABEL_W + 8; // 157
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
 /// The named preset row (#1452). It sits above every stage of the composition — a preset is the
@@ -353,7 +353,7 @@ const LIST_Y: i32 = CHECK_Y + 30;
 /// The combo gets more than half of the width because what goes in it is an arbitrary name given
 /// by the user (the button text is only `Save` / `Delete` and the Japanese `保存` / `削除`, which
 /// leaves room to spare at 100px).
-const PRESET_SLOTS: [(i32, i32); 3] = [(0, 264), (276, 100), (384, 100)];
+const PRESET_SLOTS: [(i32, i32); 3] = [(0, 370), (382, 100), (490, 100)];
 /// The height handed to the preset combo. For a COMBOBOX only, the height of `CreateWindowExW` is
 /// interpreted as **the height when the drop-down is open** (the height while closed is decided
 /// by the font, so [`ROW_H`] has no effect). The value is 20px per row for 8 entries plus the
@@ -432,7 +432,7 @@ const LIST_CHROME_W: i32 = 2 + 17;
 /// measure again here too (`label_column_has_headroom_for_longest_label` checks the difference
 /// from [`LABEL_W`]).
 #[cfg(test)]
-const WIDEST_LABEL_PX: i32 = 79;
+const WIDEST_LABEL_PX: i32 = 114;
 
 /// The upper limit of the counter start value and step. It prevents the name from becoming
 /// unrealistically long.

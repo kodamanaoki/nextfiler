@@ -1316,11 +1316,8 @@ mod tests {
         }
     }
 
-    /// Every caption fits the control that shows it, in every catalog (#2988): the buttons by id
-    /// (the same widths the dialog uses), and the check box.
-    ///
-    /// **Not covered:** the heading (`confirmation-overwrite-message`) is a multi-line value, which
-    /// the helper cannot read, so its 2-line height ([`HEADING_HEIGHT`]) is not measured here.
+    /// Every caption fits the control that shows it, in every catalog (#2988): the heading, the
+    /// buttons by id (the same widths the dialog uses), and the check box.
     #[test]
     fn overwrite_confirm_text_fits_every_catalog() {
         use crate::presentation::dialogs::layout_constants::{

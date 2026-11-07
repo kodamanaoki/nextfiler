@@ -10,9 +10,10 @@ afterwards.
 
 --dialogs then runs FIXTURE_SCENARIOS: the windows that only appear during an operation, in two
 panes that show folders of that fixture. These do act, on the fixture alone: a file is copied, a
-duplicate scan runs, and an overwrite is answered with Skip. Nothing is copied until a conflict on a
-name only the fixture has proves the other pane shows the fixture, because the address bar cannot
-be read from outside. A cancelled copy may leave an entry in the operation log.
+duplicate scan runs, and an overwrite is answered with Skip. The address bar cannot be read from
+outside, so before anything is copied the session the app saves on exit has to name both folders.
+Confirmations for deleting are forced on, and a delete dialog is only ever cancelled. A cancelled
+copy may leave an entry in the operation log.
 
 The fit tests in layout_constants.rs see the messages they are told about; this sees what is on
 the screen, so run it when a catalog is added or a panel changes.
@@ -117,8 +118,8 @@ SECOND_FILE_NAME = "nf-scan-text-fit-other.txt"
 OVERWRITE_SKIP_ALL = (106, 104)
 IDOK = (1,)
 # (name, what the app is started on, commands, steps), with each step (window class, measure it, ctrl
-# ids to click in it). "os-conflict" is the shell's own copy dialog: it proves the destination and
-# belongs to Windows, so it is not measured. The copies that follow it depend on that proof.
+# ids to click in it). "os-conflict" is the shell's own copy dialog, which belongs to Windows, so
+# it is not measured.
 FIXTURE_SCENARIOS = [
     ("rename", "sample", "IDM_EDIT_RENAME", [("NextFilerFileOperationDialog", True, None)]),
     ("duplicate", "sample", "IDM_FILE_DUPLICATE", [("NextFilerFileOperationDialog", True, None)]),
@@ -133,8 +134,11 @@ FIXTURE_SCENARIOS = [
     ("copy_progress", "big", "IDM_EDIT_COPY", [("NextFilerMultiFileProgressDialog", True, None)]),
     ("overwrite_report", "archived", "IDM_EDIT_SELECT_ALL IDM_EDIT_COPY", [("NextFilerOverwriteConfirmDialog", True, OVERWRITE_SKIP_ALL), ("NextFilerTransferReportDialog", True, None)]),
     ("delete", "sample", "IDM_EDIT_DELETE", [("NextFilerDeleteConfirmDialog", True, None)]),
+    ("delete_permanent", "sample", "IDM_EDIT_DELETE_PERMANENT", [("NextFilerDeleteConfirmDialog", True, None)]),
+    ("delete_many", "sample", "IDM_EDIT_SELECT_ALL IDM_EDIT_DELETE", [("NextFilerDeleteConfirmDialog", True, None)]),
+    ("delete_permanent_many", "sample", "IDM_EDIT_SELECT_ALL IDM_EDIT_DELETE_PERMANENT", [("NextFilerDeleteConfirmDialog", True, None)]),
 ]
-ACTING_SCENARIOS = {"copy_progress", "overwrite_report"}
+ACTING_SCENARIOS = {"os-conflict", "copy_progress", "overwrite_report"}
 
 
 def class_of(h):
@@ -539,9 +543,10 @@ def build_fixture(root):
 
 
 def two_pane_config(config_text, left, right):
-    """config_text with the two panes on these folders, in place of any saved session."""
+    """config_text with the two panes on these folders, in place of any saved session, and the
+    delete confirmations at their default, on."""
     uri = lambda path: "file:///" + path.replace("\\", "/")
-    text = re.sub(r"^(is_dual_pane|(left|right)_\w+) = (\[[^\]]*\]|[^\r\n]*)\r?\n", "", config_text, flags=re.M)
+    text = re.sub(r"^(is_dual_pane|(left|right)_\w+|before_delete|before_permanent_delete) = (\[[^\]]*\]|[^\r\n]*)\r?\n", "", config_text, flags=re.M)
     window = (f'is_dual_pane = true\nleft_pane_path = "{uri(left)}"\nleft_tabs = ["{uri(left)}"]\n'
               f'right_pane_path = "{uri(right)}"\nright_tabs = ["{uri(right)}"]\n')
     if re.search(r"^\[window\]\r?$", text, re.M):
@@ -588,20 +593,36 @@ def run_scenario(exe, ids, name, argv, commands, steps):
     return rows, notes, reached
 
 
+def panes_show_fixture(exe, config, left, right):
+    """Whether the app really opened the two folders, as told by the session it saves on exit."""
+    App(exe).close()
+    time.sleep(1)
+    with open(config, encoding="utf-8", newline="") as f:
+        saved = f.read()
+    tabs = lambda side: re.findall(r"^" + side + r"_tabs = (\[[^\]]*\])", saved, re.M)
+    expected = lambda path: os.path.basename(os.path.dirname(path)) + "/" + os.path.basename(path)
+    return any(expected(left) in t for t in tabs("left")) and any(expected(right) in t for t in tabs("right"))
+
+
 def scan_fixture_scenarios(exe, ids, config, original, locale, root):
     left, right, argv = build_fixture(root)
+    profile = two_pane_config(set_language(original, locale), left, right)
     with open(config, "w", encoding="utf-8", newline="") as f:
-        f.write(two_pane_config(set_language(original, locale), left, right))
-    rows, notes, proven = [], [], False
+        f.write(profile)
+    proven = panes_show_fixture(exe, config, left, right)
+    with open(config, "w", encoding="utf-8", newline="") as f:
+        f.write(profile)
+    rows, notes = [], []
     for name, start, commands, steps in FIXTURE_SCENARIOS:
         if name in ACTING_SCENARIOS and not proven:
             notes.append(f"{name}: not run, the other pane is not proven to show the fixture")
             continue
-        found, more, reached = run_scenario(exe, ids, name, argv[start], commands, steps)
+        found, more, _ = run_scenario(exe, ids, name, argv[start], commands, steps)
         rows += found
         notes += more
-        if name == "os-conflict":
-            proven = reached
+        if not os.path.exists(argv["sample"][0]):
+            notes.append(f"{name}: the fixture lost its sample file")
+            break
     return rows, notes
 
 
@@ -667,11 +688,11 @@ def main():
                 finally:
                     app.close()
                 time.sleep(1)
-                root = tempfile.mkdtemp(prefix="locale-", dir=fixture)
-                found, more = scan_fixture_scenarios(exe, ids, config, original, locale, root)
+                folder = tempfile.mkdtemp(prefix="locale-", dir=fixture)
+                found, more = scan_fixture_scenarios(exe, ids, config, original, locale, folder)
                 rows += found
                 notes += more
-                shutil.rmtree(root, ignore_errors=True)
+                shutil.rmtree(folder, ignore_errors=True)
             unique = list(dict.fromkeys(rows))
             passes = lambda r: r[1] in ("tight", "cell-w") or fixture in r[-1]
             accepted = [r for r in unique if passes(r)]

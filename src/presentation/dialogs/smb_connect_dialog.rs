@@ -55,7 +55,7 @@ const EDIT_X: i32 = MARGIN_LEFT_CRED + CRED_LABEL_W + 8; // 164
 const DIALOG_WIDTH: i32 = EDIT_X + 258 + 12; // 434
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X; // 258: edit right edge = button right edge
 const EDIT_HEIGHT: i32 = 22;
-const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 368
+const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 402
 const SERVER_Y: i32 = 20;
 const SHARE_Y: i32 = 55;
 const USE_CREDS_Y: i32 = 90;

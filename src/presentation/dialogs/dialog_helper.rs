@@ -655,6 +655,7 @@ mod tests {
         CreateWindowExW, DestroyWindow, GWL_STYLE, GetDlgItem, GetNextDlgTabItem,
         GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP, WS_TABSTOP,
     };
+    use windows::core::w;
 
     #[test]
     fn right_aligned_button_xs_keeps_margins_and_gaps() {
@@ -688,7 +689,6 @@ mod tests {
             );
         }
     }
-    use windows::core::w;
 
     /// Fits the result of the centering into the work area (#1537). On a real machine with the
     /// primary monitor at 150%, the top edge of the user-command edit dialog, centered on the

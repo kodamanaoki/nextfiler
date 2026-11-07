@@ -531,9 +531,10 @@ mod tests {
     /// neighbor.**
     ///
     /// The position and the drawn width both come from [`BUTTON_WIDTHS`] — **keeping the width in
-    /// two places breaks silently the moment the values drift**. In fact, when its own 110 was put there, on a real machine at 144 DPI the right
-    /// button went 3px past the client right edge and the two overlapped by 3px. The text is not
-    /// cut off, so **a test that measures the length of the text does not catch it**.
+    /// two places breaks silently the moment the values drift**. In fact, when its own 110 was put
+    /// there, on a real machine at 144 DPI the right button went 3px past the client right edge and
+    /// the two overlapped by 3px. The text is not cut off, so **a test that measures the length of
+    /// the text does not catch it**.
     ///
     /// Several DPIs are checked to catch the differences that appear only with the rounding after
     /// scaling (this defect was found on a real machine at 144 DPI).

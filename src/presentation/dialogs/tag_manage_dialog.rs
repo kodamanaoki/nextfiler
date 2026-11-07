@@ -88,18 +88,18 @@ const FIELD_W: i32 = 340;
 const LABEL_H: i32 = 20;
 const EDIT_H: i32 = 24;
 const NAME_LABEL_Y: i32 = LIST_Y; // 12
-const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2; // 32
-const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 64
-const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 84
+const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2; // 34
+const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 66
+const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 88
 /// A specification that includes the height when the drop-down is open (the COMBOBOX creation
 /// convention).
 const COLOR_COMBO_DROPPED_H: i32 = 200;
-const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 116
+const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 120
 const CHECK_H: i32 = 20;
 const SMALL_BTN_GAP: i32 = 4;
 const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 110
 const SMALL_BTN_H: i32 = 28;
-const SMALL_BTN_Y: i32 = CHECK_Y + CHECK_H + 8; // 144
+const SMALL_BTN_Y: i32 = CHECK_Y + CHECK_H + 8; // 148
 const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 636
 const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 224
 const BTN_W: i32 = 96;
