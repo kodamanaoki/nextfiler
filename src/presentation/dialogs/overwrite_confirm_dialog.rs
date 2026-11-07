@@ -1325,8 +1325,16 @@ mod tests {
     fn overwrite_confirm_text_fits_every_catalog() {
         use crate::presentation::dialogs::layout_constants::{
             assert_button_fits_in_every_catalog, assert_check_fits_in_every_catalog,
+            assert_label_with_samples_fits_in_every_catalog,
         };
 
+        // Each line of the heading has to stay on one line, with a name of about 30 characters.
+        assert_label_with_samples_fits_in_every_catalog(
+            "confirmation-overwrite-message",
+            &[("name", "a-file-of-thirty-characters.txt")],
+            heading_width(&|v| v),
+            HEADING_HEIGHT,
+        );
         for (key, id) in [
             (
                 "confirmation-overwrite-overwrite",

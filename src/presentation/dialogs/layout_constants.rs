@@ -43,9 +43,9 @@ pub fn estimated_label_rows(text: &str, width_px: i32) -> i32 {
 /// and read a different language (the same kind of accident as #1663). This reads the catalog file
 /// directly.
 ///
-/// Only a one-line `key = value` is supported. Multi-line values (attributes, select expressions)
-/// are not used, so they are not handled — if the format changes the lookup fails and panics, so a
-/// stale value is never measured silently.
+/// A `key = value` on one line and a value indented below `key =` are supported, the second with its
+/// lines joined by a line break. A select expression is not: it has no one text to measure, so the
+/// lookup panics and a stale value is never measured silently.
 #[cfg(test)]
 pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -55,11 +55,25 @@ pub(crate) fn ftl_message(locale: &str, key: &str) -> String {
     let catalog = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let prefix = format!("{key} = ");
-    catalog
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap_or_else(|| panic!("{key} is not in the {locale} catalog"))
-        .to_string()
+    if let Some(value) = catalog.lines().find_map(|line| line.strip_prefix(&prefix)) {
+        return value.to_string();
+    }
+    let block = format!("{key} =");
+    let mut lines = catalog.lines().skip_while(|line| line.trim_end() != block);
+    assert!(
+        lines.next().is_some(),
+        "{key} is not in the {locale} catalog"
+    );
+    let value: Vec<&str> = lines
+        .take_while(|line| line.starts_with(' '))
+        .map(str::trim)
+        .collect();
+    let value = value.join("\n");
+    assert!(
+        !value.is_empty() && !value.contains("->"),
+        "{key} in the {locale} catalog has no one text to measure"
+    );
+    value
 }
 
 #[cfg(test)]

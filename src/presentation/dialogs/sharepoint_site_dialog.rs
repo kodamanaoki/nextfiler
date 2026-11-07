@@ -355,6 +355,22 @@ impl SharepointSiteDialog {
 mod tests {
     use super::*;
 
+    /// Every caption fits the control that shows it, in every catalog (#2988). This window cannot
+    /// be opened on a real machine without a SharePoint account, so the measurement is what guards
+    /// it.
+    #[test]
+    fn sharepoint_site_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+        };
+
+        for key in ["sharepoint-site-url-label", "sharepoint-site-name-label"] {
+            assert_label_fits_in_every_catalog(key, LABEL_WIDTH, 20);
+        }
+        assert_button_fits_in_every_catalog("common-ok", 96);
+        assert_button_fits_in_every_catalog("common-cancel", 96);
+    }
+
     /// The measured maximum width of the wording placed in the label column (96 DPI, Segoe UI
     /// Variable Text 14px, `GetTextExtentPoint32W`). English `Name (optional):` and Japanese
     /// `表示名（任意）:` are both the longest at 101px (`Site URL:` is 54px, `サイト URL:` is

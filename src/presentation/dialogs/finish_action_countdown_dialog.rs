@@ -81,12 +81,13 @@ const DIALOG_CLIENT_WIDTH: i32 = 440;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const MESSAGE_Y: i32 = 16;
-/// The body is 3 lines tall (1 line for the operation name and the seconds + 2 lines for the
-/// reason it is stopped and how to cancel).
-const MESSAGE_H: i32 = 60;
+/// The body is 4 lines tall: its two sentences each wrap once in de (#2988).
+const MESSAGE_H: i32 = 80;
 const BUTTON_AREA_TOP: i32 = MESSAGE_Y + MESSAGE_H + 14;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
+/// The widths of [Run now] and [Cancel] (96 DPI) (#2988); pinned by
+/// `finish_action_countdown_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 2] = [132, 96];
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
@@ -95,7 +96,8 @@ const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 const ALL_CONTROL_IDS: [i32; 3] = [ID_MESSAGE, ID_BTN_EXECUTE_NOW, ID_BTN_CANCEL];
 
 fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()] {
-    let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+    let btn_xs =
+        DialogHelper::right_aligned_button_xs(s(DIALOG_CLIENT_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
     [
         (
             ID_MESSAGE,
@@ -108,14 +110,14 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
             ID_BTN_EXECUTE_NOW,
             btn_xs[0],
             s(BUTTON_Y, dpi),
-            s(BUTTON_W, dpi),
+            s(BUTTON_WIDTHS[0], dpi),
             s(BUTTON_H, dpi),
         ),
         (
             ID_BTN_CANCEL,
             btn_xs[1],
             s(BUTTON_Y, dpi),
-            s(BUTTON_W, dpi),
+            s(BUTTON_WIDTHS[1], dpi),
             s(BUTTON_H, dpi),
         ),
     ]
@@ -576,6 +578,26 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caption fits the control that shows it, in every catalog (#2988): the two buttons and
+    /// the body with the longest action of de.
+    #[test]
+    fn finish_action_countdown_text_fits_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::{
+            assert_button_fits_in_every_catalog, assert_label_with_samples_fits_in_every_catalog,
+        };
+
+        assert_button_fits_in_every_catalog("finish-action-execute-now", BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-cancel", BUTTON_WIDTHS[1]);
+        for key in ["finish-action-countdown", "finish-action-countdown-paused"] {
+            assert_label_with_samples_fits_in_every_catalog(
+                key,
+                &[("action", "Energiesparmodus")],
+                DIALOG_CLIENT_WIDTH - MARGIN_H * 2,
+                MESSAGE_H,
+            );
+        }
+    }
 
     #[test]
     fn every_control_is_both_fonted_and_relaid_out() {
