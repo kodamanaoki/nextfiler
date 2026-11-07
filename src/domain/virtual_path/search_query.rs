@@ -28,7 +28,7 @@ use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
 use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::name_matcher::{self, NameMatcher};
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Local, LocalResult, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -505,11 +505,18 @@ impl SearchQuery {
     /// lowercasing the content term and resolving the dates to absolute times are not repeated for
     /// every item.
     pub fn matcher(&self) -> SearchMatcher<'_> {
+        self.matcher_in(&Local)
+    }
+
+    /// [`matcher`](Self::matcher) with the dates resolved in `tz` (the tests pass a zone with DST,
+    /// #2994). The metadata conditions stay on `Local`; `taken:` has its own seam
+    /// (`TakenCondition::resolve_in`).
+    fn matcher_in<Tz: TimeZone>(&self, tz: &Tz) -> SearchMatcher<'_> {
         SearchMatcher {
             query: self,
             name: NameMatcher::parse(&self.term),
-            modified_since: self.modified_since.and_then(local_start_of_day),
-            modified_before: self.modified_before.and_then(local_start_of_day),
+            modified_since: self.modified_since.and_then(|d| start_of_day_in(tz, d)),
+            modified_before: self.modified_before.and_then(|d| start_of_day_in(tz, d)),
             content_lower: self.content.to_lowercase(),
             metadata: (!self.metadata.is_empty()).then(|| self.metadata.matcher()),
         }
@@ -1033,21 +1040,182 @@ pub fn format_date(date: NaiveDate) -> String {
     date.format(DATE_FORMAT).to_string()
 }
 
-/// Resolves a date to the absolute time of 00:00 of that day in local time.
-/// For a date on which 00:00 does not exist because of a DST switch, the earliest time of that day
-/// is used.
-pub(super) fn local_start_of_day(date: NaiveDate) -> Option<SystemTime> {
-    let naive = date.and_hms_opt(0, 0, 0)?;
-    let local = Local.from_local_datetime(&naive).earliest()?;
-    Some(SystemTime::from(local))
+/// Resolves a date to the absolute time at which that day starts in `tz` (#2994). Production
+/// passes `Local`; `None` only for a date chrono cannot represent.
+///
+/// - 00:00 exists once → that instant.
+/// - 00:00 occurs twice (a DST switch turns the clock back over midnight) → the earlier one.
+/// - 00:00 is skipped (a DST switch jumps from 23:59:59 to 01:00, as in Chile, Cuba or Lebanon) →
+///   the switch instant itself, which is 00:00 on the offset in force just before it. It is the
+///   first instant whose local date is `date`, so the boundary stays inside the requested day.
+///
+/// Before #2994 a skipped midnight gave `None`, which the callers read as "no condition"
+/// (`after:` / `before:` let every item through) or "unresolvable period" (`taken:` matched
+/// nothing). The development machine (JST) has no DST, so the zone is a parameter and the tests
+/// pass one that skips midnight.
+pub(super) fn start_of_day_in<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Option<SystemTime> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    match tz.from_local_datetime(&midnight) {
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Some(SystemTime::from(dt)),
+        LocalResult::None => {
+            // The offset a day earlier is the one the clock had when it reached this midnight
+            // (no zone switches twice within a day).
+            let day_before = midnight.checked_sub_signed(TimeDelta::days(1))?;
+            let before = tz.from_local_datetime(&day_before).earliest()?;
+            let offset = TimeDelta::seconds(i64::from(before.offset().fix().local_minus_utc()));
+            let switch_utc = midnight.checked_sub_signed(offset)?;
+            Some(SystemTime::from(tz.from_utc_datetime(&switch_utc)))
+        }
+    }
+}
+
+/// A time zone for verification whose DST switches happen at midnight (#2994).
+///
+/// The development machine (JST) has no DST, so `Local` never passes through these branches; the
+/// date conditions take the zone as a type parameter and the tests plug this one in. It imitates
+/// Chile (standard UTC-4, DST UTC-3) and has only the switches of 2026:
+///
+/// - Back: 2026-04-05 04:00 UTC (local 01:00 → 00:00). **00:00 to 01:00 occurs twice.**
+/// - Forward: 2026-09-06 04:00 UTC (local 00:00 → 01:00). **00:00 to 01:00 does not exist.**
+#[cfg(test)]
+pub(super) mod midnight_dst_zone {
+    use chrono::{
+        FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+    };
+    use std::time::SystemTime;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct MidnightDstZone;
+
+    fn standard() -> FixedOffset {
+        FixedOffset::east_opt(-4 * 3600).expect("standard offset")
+    }
+
+    fn daylight() -> FixedOffset {
+        FixedOffset::east_opt(-3 * 3600).expect("daylight offset")
+    }
+
+    fn naive(y: i32, mo: u32, d: u32, h: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|date| date.and_hms_opt(h, 0, 0))
+            .expect("boundary")
+    }
+
+    /// An instant given in UTC.
+    pub fn utc(y: i32, mo: u32, d: u32, h: u32) -> SystemTime {
+        SystemTime::from(Utc.from_utc_datetime(&naive(y, mo, d, h)))
+    }
+
+    /// The local wall clock of an instant in this zone, as `(date, hour)`.
+    pub fn wall(t: SystemTime) -> (NaiveDate, u32) {
+        let dt = chrono::DateTime::<Utc>::from(t).with_timezone(&MidnightDstZone);
+        (dt.date_naive(), dt.hour())
+    }
+
+    impl TimeZone for MidnightDstZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &FixedOffset) -> Self {
+            MidnightDstZone
+        }
+
+        fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+            // The date-only API is not used.
+            MappedLocalTime::Single(standard())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &NaiveDateTime,
+        ) -> MappedLocalTime<FixedOffset> {
+            if *local < naive(2026, 4, 5, 0) {
+                MappedLocalTime::Single(daylight())
+            } else if *local < naive(2026, 4, 5, 1) {
+                MappedLocalTime::Ambiguous(daylight(), standard())
+            } else if *local < naive(2026, 9, 6, 0) {
+                MappedLocalTime::Single(standard())
+            } else if *local < naive(2026, 9, 6, 1) {
+                MappedLocalTime::None
+            } else {
+                MappedLocalTime::Single(daylight())
+            }
+        }
+
+        fn offset_from_utc_date(&self, _utc: &NaiveDate) -> FixedOffset {
+            standard()
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            if *utc >= naive(2026, 4, 5, 4) && *utc < naive(2026, 9, 6, 4) {
+                standard()
+            } else {
+                daylight()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::midnight_dst_zone::{MidnightDstZone, utc, wall};
     use super::*;
     use crate::domain::file_system::FileType;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    // ===== Start of day under DST (#2994) =====
+
+    /// A day whose 00:00 is skipped starts at the switch instant — the first instant whose local
+    /// date is that day. Fails if the resolution returns `None` (the pre-#2994 behaviour) or lands
+    /// on another instant.
+    #[test]
+    fn start_of_day_on_a_skipped_midnight_is_the_switch_instant() {
+        let start = start_of_day_in(&MidnightDstZone, date("2026-09-06")).expect("resolved");
+        assert_eq!(start, utc(2026, 9, 6, 4));
+        assert_eq!(wall(start), (date("2026-09-06"), 1), "the clock reads 01:00");
+        assert_eq!(
+            wall(start - Duration::from_secs(1)).0,
+            date("2026-09-05"),
+            "one second earlier is still the previous day"
+        );
+    }
+
+    /// A day whose 00:00 occurs twice starts at the earlier one.
+    #[test]
+    fn start_of_day_on_a_repeated_midnight_is_the_earliest() {
+        let start = start_of_day_in(&MidnightDstZone, date("2026-04-05")).expect("resolved");
+        assert_eq!(start, utc(2026, 4, 5, 3), "00:00 on the daylight offset (UTC-3)");
+        assert_eq!(
+            wall(start - Duration::from_secs(1)).0,
+            date("2026-04-04")
+        );
+    }
+
+    /// `after:` / `before:` on a day whose 00:00 is skipped still filter, with the boundary at the
+    /// switch instant. Fails if the condition is dropped (every item passes).
+    #[test]
+    fn after_and_before_still_filter_on_a_skipped_midnight() {
+        let switch = utc(2026, 9, 6, 4);
+        let just_before = switch - Duration::from_secs(1);
+        let a_week_earlier = utc(2026, 8, 30, 12);
+
+        let q = SearchQuery {
+            modified_since: Some(date("2026-09-06")),
+            ..Default::default()
+        };
+        let m = q.matcher_in(&MidnightDstZone);
+        assert!(m.matches(&modified(file("a.txt"), switch)));
+        assert!(!m.matches(&modified(file("b.txt"), just_before)));
+        assert!(!m.matches(&modified(file("c.txt"), a_week_earlier)));
+
+        let q = SearchQuery {
+            modified_before: Some(date("2026-09-06")),
+            ..Default::default()
+        };
+        let m = q.matcher_in(&MidnightDstZone);
+        assert!(m.matches(&modified(file("a.txt"), just_before)));
+        assert!(!m.matches(&modified(file("b.txt"), switch)));
+    }
 
     fn file(name: &str) -> FileItem {
         FileItem::new(
@@ -1389,7 +1557,7 @@ mod tests {
     #[test]
     fn matcher_modified_since_includes_the_boundary_day() {
         let since = date("2026-01-01");
-        let start = local_start_of_day(since).expect("local midnight");
+        let start = start_of_day_in(&Local, since).expect("local midnight");
         let q = SearchQuery {
             modified_since: Some(since),
             ..Default::default()
@@ -1417,7 +1585,7 @@ mod tests {
     #[test]
     fn before_excludes_that_day_and_unknown_mtime() {
         let before = date("2026-01-02");
-        let day_start = local_start_of_day(before).expect("local midnight");
+        let day_start = start_of_day_in(&Local, before).expect("local midnight");
         let q = SearchQuery {
             modified_before: Some(before),
             ..Default::default()
@@ -1443,11 +1611,11 @@ mod tests {
             ..Default::default()
         };
         let m = q.matcher();
-        let jan_15 = local_start_of_day(date("2026-01-15")).expect("local midnight");
+        let jan_15 = start_of_day_in(&Local, date("2026-01-15")).expect("local midnight");
         assert!(m.matches(&modified(file("in_range.txt"), jan_15)));
-        let before_range = local_start_of_day(date("2025-12-31")).expect("local midnight");
+        let before_range = start_of_day_in(&Local, date("2025-12-31")).expect("local midnight");
         assert!(!m.matches(&modified(file("too_old.txt"), before_range)));
-        let after_range = local_start_of_day(date("2026-02-01")).expect("local midnight");
+        let after_range = start_of_day_in(&Local, date("2026-02-01")).expect("local midnight");
         assert!(!m.matches(&modified(file("too_new.txt"), after_range)));
     }
 
