@@ -7194,7 +7194,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Details**:
   - A toast notification is shown at every add / release.
   - At the time of this operation only the in-memory list changes, and it is written to the settings file
-    at application exit (and when the OK of the settings dialog is confirmed). This differs from the
+    at application exit (and when the settings dialog saves with OK or Apply). This differs from the
     immediate saving of Pinned.
   - A path of the Shell namespace ("This PC", etc.) is out of scope and nothing happens.
   - An item of the same name that targets the **folder selected in the list** is also in the context menu
@@ -7245,7 +7245,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Details**:
   - Each window has its own tabs, navigation, job progress, toasts, folder watching and Undo
     independently.
-  - The OK of the settings dialog and the loading of settings are reflected to all windows.
+  - OK or Apply in the settings dialog and the loading of settings are reflected to all windows.
   - The history, bookmarks, Pinned, tags, the sign-in state of the cloud and the connections are shared by
     all windows.
   - Closing one window is done by the exit confirmation of `Escape`, the ×, and `Alt+F4`, and closing the

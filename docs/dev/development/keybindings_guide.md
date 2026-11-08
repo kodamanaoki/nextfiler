@@ -359,7 +359,7 @@ The user can override the default bindings with `[keybindings]` in `config.toml`
 "Shift+F8" = "win-merge"  # The alias of [[user_commands]] (#1344)
 ```
 
-- At startup and on OK in the settings dialog (`SettingsChanged`),
+- At startup and on OK or Apply in the settings dialog (`SettingsChanged`),
   [`binding::reload_from_config`](../../../src/presentation/keyboard/binding.rs) (`init_from_config` is
   its alias) lays config over the default table with `merge::build_effective`, and swaps the effective values (the binding table, the
   named slots of user commands, gestures, double-click, and the incremental search modifiers) as one `Runtime` into
@@ -370,7 +370,7 @@ The user can override the default bindings with `[keybindings]` in `config.toml`
   (since #1530, **every command** is a target).
 - An invalid command name, an unparsable chord, or a binding to a reserved key is skipped with a `log::warn!`,
   and falls back to the default (startup is not prevented).
-- There is no hot reload by file watching, and what was rewritten by hand is reflected by OK in the settings dialog or by restarting.
+- There is no hot reload by file watching, and what was rewritten by hand is reflected by OK or Apply in the settings dialog or by restarting.
 - **GUI editor (#1409)**: "Customize › Key bindings" in the settings dialog (`panel_keybindings.rs`, with adding done in
   `keybinding_edit_dialog.rs`) is the editing UI. The editing state is held by the Win32-independent `KeymapDraft`
   (`keyboard/binding/keymap_draft.rs`), and the difference from the default table is written back to `[keybindings]`
@@ -399,7 +399,7 @@ A value that could not be looked up by a built-in command name is resolved as th
 `command_registry::user_entries::find_by_alias`.
 
 **You must not bake the registration order index (`USER_CMD_FIRST + index`) into a binding value.**
-The effective table is rebuilt every time OK is pressed in the settings dialog, and registrations can be reordered, so the same index
+The effective table is rebuilt every time OK or Apply is pressed in the settings dialog, and registrations can be reordered, so the same index
 can point to a different registration and a key silently launches a different command. So `merge::build_effective` piles the named
 aliases into `Effective::user_aliases` and binds their **slot** as an
 id in the `menu::USER_ALIAS_CMD_FIRST` band. The flow at the time of a keypress is as follows.

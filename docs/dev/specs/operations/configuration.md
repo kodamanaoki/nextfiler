@@ -1086,7 +1086,7 @@ dict_path = 'C:\tools\migemo\migemo-dict'
   180ms (debug build), and it takes longer still on a network drive. Waiting on the UI thread would
   freeze the first key input (the same type as #1198). Until loading finishes it works with ASCII
   matching (the method in the settings).
-- Pressing OK in the settings dialog while pointing at the same dictionary does not reload it.
+- Pressing OK or Apply in the settings dialog while pointing at the same dictionary does not reload it.
   However, **if the previous attempt failed it is reloaded** (a user who has put the dictionary back
   must be able to retry without changing the path).
 - For an input with too many candidates (a single consonant spreads its readings over the whole row,
