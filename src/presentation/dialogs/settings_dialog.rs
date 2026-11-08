@@ -34,8 +34,9 @@ pub mod panel;
 
 use category::{CATEGORIES, PanelDeps};
 use layout::{
-    BUTTON_AREA_TOP, BUTTON_Y, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH, ID_PANEL_BASE,
-    ID_SETTINGS_TREE, LEFT_PANE_WIDTH, scale_to_dpi as s,
+    BUTTON_AREA_TOP, BUTTON_ROW_WIDTH, BUTTON_Y, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH,
+    ID_PANEL_BASE, ID_SETTINGS_TREE, PANEL_H, PANEL_W, PANEL_X, PANEL_Y, TREE_RECT,
+    scale_to_dpi as s,
 };
 use panel::{EmptyPanel, SettingsPanel, WM_SETTINGS_OPEN_CATEGORY};
 
@@ -90,6 +91,17 @@ impl DialogState {
             );
             HTREEITEM(result.0)
         }
+    }
+
+    /// The scaled position and size of every panel container (#3004). Creation and the DPI change
+    /// both take it from here, so the two cannot place the panels differently.
+    fn panel_rect(dpi: u32) -> (i32, i32, i32, i32) {
+        (
+            s(PANEL_X, dpi),
+            s(PANEL_Y, dpi),
+            s(PANEL_W, dpi),
+            s(PANEL_H, dpi),
+        )
     }
 
     /// Creates one container for a category panel.
@@ -189,15 +201,13 @@ impl DialogState {
         let hwnd_tree = ControlBuilder::new(window, dpi)
             .class(WC_TREEVIEWW)
             .style(tree_style_val)
-            .rect(0, 0, LEFT_PANE_WIDTH, BUTTON_AREA_TOP)
+            .rect(TREE_RECT.0, TREE_RECT.1, TREE_RECT.2, TREE_RECT.3)
             .id(ID_SETTINGS_TREE)
             .build()?;
 
         DialogHelper::apply_font_to_controls(window, &[ID_SETTINGS_TREE], h_font);
 
-        let right_x = s(LEFT_PANE_WIDTH, dpi);
-        let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
-        let right_h = s(BUTTON_AREA_TOP, dpi);
+        let (right_x, right_y, right_w, right_h) = Self::panel_rect(dpi);
 
         // From here on, just scanning the category definitions (`CATEGORIES` in category.rs)
         // produces the containers, tree nodes and panels. The index (= the tree node's lParam =
@@ -210,7 +220,7 @@ impl DialogState {
                 window,
                 dpi,
                 ID_PANEL_BASE + i as i32,
-                (right_x, 0, right_w, right_h),
+                (right_x, right_y, right_w, right_h),
                 i == 0,
             )?);
         }
@@ -274,7 +284,7 @@ impl DialogState {
             });
         }
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(BUTTON_ROW_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
             btn_xs[0],
@@ -555,24 +565,22 @@ impl DialogHandler for DialogState {
             let _ = SetWindowPos(
                 self.hwnd_tree,
                 None,
-                0,
-                0,
-                s(LEFT_PANE_WIDTH, dpi),
-                s(BUTTON_AREA_TOP, dpi),
+                s(TREE_RECT.0, dpi),
+                s(TREE_RECT.1, dpi),
+                s(TREE_RECT.2, dpi),
+                s(TREE_RECT.3, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
 
-        let right_x = s(LEFT_PANE_WIDTH, dpi);
-        let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
-        let right_h = s(BUTTON_AREA_TOP, dpi);
+        let (right_x, right_y, right_w, right_h) = Self::panel_rect(dpi);
         for p in &self.panels {
             unsafe {
                 let _ = SetWindowPos(
                     p.container(),
                     None,
                     right_x,
-                    0,
+                    right_y,
                     right_w,
                     right_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
@@ -581,7 +589,7 @@ impl DialogHandler for DialogState {
             p.reposition(dpi);
         }
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(BUTTON_ROW_WIDTH, dpi), 2, dpi);
         unsafe {
             for (btn_id, x) in [
                 (const_id::ID_OK, btn_xs[0]),

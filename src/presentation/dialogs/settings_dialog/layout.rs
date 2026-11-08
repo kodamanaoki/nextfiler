@@ -1,20 +1,64 @@
 // Layout constants (at the 96 DPI baseline)
-pub const DIALOG_CLIENT_WIDTH: i32 = 820;
+//
+// The frame (#3004): the tree, the panel content and the OK / Cancel row all keep
+// [`OUTER_MARGIN`] from the edges of the client area, and the content keeps [`BUTTON_MARGIN`] from
+// the button band. The height cannot grow (#2601: about 545 is what fits a 1366×768 work area at
+// 125%), so a wider margin comes out of the panels' own room, which is why every panel is bounded
+// by [`CONTENT_BOTTOM`].
+
+/// The margin between the client edges and the tree, the panel content and the button row.
+pub const OUTER_MARGIN: i32 = 20;
+
 pub const DIALOG_CLIENT_HEIGHT: i32 = 540;
 pub const LEFT_PANE_WIDTH: i32 = 220;
 pub const BUTTON_H: i32 = 30;
-pub const BUTTON_MARGIN: i32 = 12;
-pub const BUTTON_AREA_TOP: i32 = DIALOG_CLIENT_HEIGHT - BUTTON_H - BUTTON_MARGIN * 2; // 486
-pub const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_MARGIN; // 498
+/// The space above and below the buttons inside the band, and between the content and the band.
+pub const BUTTON_MARGIN: i32 = 16;
+pub const BUTTON_AREA_TOP: i32 = DIALOG_CLIENT_HEIGHT - BUTTON_H - BUTTON_MARGIN * 2; // 478
+pub const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_MARGIN; // 494
 
-/// The width of the panel area to the right of the tree.
-pub const PANEL_W: i32 = DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH; // 600
+/// The tree: [`OUTER_MARGIN`] from the left and top, ending where the panel content ends.
+pub const TREE_RECT: (i32, i32, i32, i32) = (
+    OUTER_MARGIN,
+    OUTER_MARGIN,
+    LEFT_PANE_WIDTH,
+    BUTTON_AREA_TOP - BUTTON_MARGIN - OUTER_MARGIN,
+); // (20, 20, 220, 442)
+/// The gap between the tree and the panel content.
+pub const TREE_GAP: i32 = 20;
+
+/// The width of a panel container. Panels lay out their controls in this coordinate system.
+pub const PANEL_W: i32 = 600;
 /// The left edge of a panel's content.
 pub const CONTENT_X: i32 = 16;
+/// The top of a panel's first row. Every panel starts here, so the content of every page starts
+/// at the same [`OUTER_MARGIN`] from the top of the dialog.
+pub const PANEL_TOP: i32 = 12;
 /// The width of a row that spans a panel. It leaves the same margin on both sides.
 pub const CONTENT_W: i32 = PANEL_W - CONTENT_X * 2; // 568
 /// The right edge of a panel's content.
 pub const CONTENT_RIGHT: i32 = CONTENT_X + CONTENT_W; // 584
+
+/// Where a panel container sits in the dialog. It is placed so that its content
+/// ([`CONTENT_X`], [`PANEL_TOP`]) lands [`TREE_GAP`] right of the tree and [`OUTER_MARGIN`] below
+/// the top.
+pub const PANEL_X: i32 = OUTER_MARGIN + LEFT_PANE_WIDTH + TREE_GAP - CONTENT_X; // 244
+pub const PANEL_Y: i32 = OUTER_MARGIN - PANEL_TOP; // 8
+/// The height of a panel container: down to the button band.
+pub const PANEL_H: i32 = BUTTON_AREA_TOP - PANEL_Y; // 470
+/// The lowest a control in a panel may reach (in panel coordinates): [`BUTTON_MARGIN`] above the
+/// button band, level with the bottom of the tree.
+pub const CONTENT_BOTTOM: i32 = PANEL_H - BUTTON_MARGIN; // 454
+
+/// The client width: the panel content ends [`OUTER_MARGIN`] from the right edge.
+pub const DIALOG_CLIENT_WIDTH: i32 = PANEL_X + CONTENT_RIGHT + OUTER_MARGIN; // 848
+
+/// The width handed to `DialogHelper::right_aligned_button_xs`. The helper keeps its own
+/// `MARGIN_RIGHT` from the width it is given, so this width is shortened by the rest of
+/// [`OUTER_MARGIN`].
+pub const BUTTON_ROW_WIDTH: i32 =
+    DIALOG_CLIENT_WIDTH - (OUTER_MARGIN - crate::presentation::dialogs::dialog_helper::MARGIN_RIGHT);
+
 /// The width of a "Browse..." button at the right end of a row. German needs the most.
 pub const BROWSE_W: i32 = 128;
 /// The left edge of that button.
@@ -29,3 +73,49 @@ pub const ID_SETTINGS_TREE: i32 = 100;
 pub const ID_PANEL_BASE: i32 = 200;
 
 pub use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::dialogs::dialog_helper::{BUTTON_GAP, BUTTON_WIDTH, DialogHelper};
+
+    /// The tree, the panel content and the OK / Cancel row keep one outer margin, and the content
+    /// and the tree end at the same distance above the button band (#3004).
+    #[test]
+    fn the_settings_frame_keeps_one_outer_margin() {
+        let (tree_x, tree_y, tree_w, tree_h) = TREE_RECT;
+        assert_eq!(tree_x, OUTER_MARGIN, "tree left");
+        assert_eq!(tree_y, OUTER_MARGIN, "tree top");
+        assert_eq!(PANEL_X + CONTENT_X - (tree_x + tree_w), TREE_GAP, "tree to content");
+        assert_eq!(PANEL_Y + PANEL_TOP, OUTER_MARGIN, "content top");
+        assert_eq!(
+            DIALOG_CLIENT_WIDTH - (PANEL_X + CONTENT_RIGHT),
+            OUTER_MARGIN,
+            "content right"
+        );
+        assert!(PANEL_X + PANEL_W <= DIALOG_CLIENT_WIDTH, "container inside the client");
+        assert_eq!(
+            tree_y + tree_h,
+            PANEL_Y + CONTENT_BOTTOM,
+            "the tree and the content end level"
+        );
+        assert_eq!(
+            BUTTON_AREA_TOP - (PANEL_Y + CONTENT_BOTTOM),
+            BUTTON_MARGIN,
+            "content to band"
+        );
+        assert_eq!(
+            DIALOG_CLIENT_HEIGHT - (BUTTON_Y + BUTTON_H),
+            BUTTON_MARGIN,
+            "button bottom"
+        );
+
+        let xs = DialogHelper::calc_right_aligned_buttons(BUTTON_ROW_WIDTH, 2, 96);
+        assert_eq!(
+            DIALOG_CLIENT_WIDTH - (xs[1] + BUTTON_WIDTH),
+            OUTER_MARGIN,
+            "button right"
+        );
+        assert_eq!(xs[1] - (xs[0] + BUTTON_WIDTH), BUTTON_GAP, "button gap");
+    }
+}
