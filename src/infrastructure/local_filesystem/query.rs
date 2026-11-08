@@ -6,7 +6,7 @@ use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::win32_path;
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
@@ -231,9 +231,8 @@ fn finish_failed_listing(
         return finish_no_match_listing(error, path, try_exists(path), batch, sink);
     }
     // An empty removable / optical drive is "no disk", not an I/O failure (#3000)
-    if win32_error_codes::win32_code(error) == Some(ERROR_NOT_READY.0)
-        && let Some(root) = drive_root(path)
-        && let Some(e) = not_ready_error(ERROR_NOT_READY.0, drive_type_of_root(&root), path)
+    if let Some(code) = win32_error_codes::win32_code(error)
+        && let Some(e) = not_ready_error(code, path, drive_type_of_root)
     {
         return Err(e);
     }
@@ -246,43 +245,42 @@ const DRIVE_REMOVABLE: u32 = 2;
 /// `GetDriveTypeW` value of an optical drive.
 const DRIVE_CDROM: u32 = 5;
 
-/// The drive root of `path` (e.g. `D:\`), or `None` for a UNC path or a path without a drive.
-fn drive_root(path: &Path) -> Option<PathBuf> {
-    match path.components().next()? {
-        std::path::Component::Prefix(p)
-            if matches!(
-                p.kind(),
-                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-            ) =>
-        {
-            let mut root = PathBuf::from(p.as_os_str());
-            root.push(r"\");
-            Some(root)
+/// The drive root of `path` in its plain form (`D:\`, also for `\\?\D:\...`), or `None` for a
+/// UNC path or a path without a drive letter.
+fn drive_root(path: &Path) -> Option<String> {
+    let std::path::Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+            Some(format!("{}:\\", char::from(letter).to_ascii_uppercase()))
         }
         _ => None,
     }
 }
 
 /// `GetDriveTypeW` of a drive root. It does not touch the media.
-fn drive_type_of_root(root: &Path) -> u32 {
-    let wide: Vec<u16> = root
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) }
+fn drive_type_of_root(root: &str) -> u32 {
+    unsafe { GetDriveTypeW(&windows::core::HSTRING::from(root)) }
 }
 
 /// Maps `ERROR_NOT_READY` on a removable / optical drive to [`AppError::NoMediaInDrive`] (#3000).
 ///
-/// A disconnected mapped NAS also returns `ERROR_NOT_READY`, so only `DRIVE_REMOVABLE` and
-/// `DRIVE_CDROM` count; everything else stays an I/O error (`None`).
-fn not_ready_error(code: u32, drive_type: u32, path: &Path) -> Option<AppError> {
-    if code != ERROR_NOT_READY.0 || !matches!(drive_type, DRIVE_REMOVABLE | DRIVE_CDROM) {
+/// The whole decision is here, so the caller only supplies the Win32 code and the way to read the
+/// drive type (asked only for `ERROR_NOT_READY` on a drive-letter path). A disconnected mapped NAS
+/// also returns `ERROR_NOT_READY`, so only `DRIVE_REMOVABLE` and `DRIVE_CDROM` count; everything
+/// else stays an I/O error (`None`).
+fn not_ready_error(
+    code: u32,
+    path: &Path,
+    drive_type: impl FnOnce(&str) -> u32,
+) -> Option<AppError> {
+    if code != ERROR_NOT_READY.0 {
         return None;
     }
     let root = drive_root(path)?;
-    Some(AppError::NoMediaInDrive(root.display().to_string()))
+    matches!(drive_type(&root), DRIVE_REMOVABLE | DRIVE_CDROM)
+        .then(|| AppError::NoMediaInDrive(root))
 }
 
 /// Closes out a listing that ended in "no match", with the answer `presence` of the path
@@ -368,9 +366,9 @@ pub fn list_directory(
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
-        // The first access to the media runs under `SEM_FAILCRITICALERRORS`, so a card reader
-        // with no card fails with `ERROR_NOT_READY` instead of raising the OS "insert a disk"
-        // dialog (#3000).
+        // Every access to the media runs under `SEM_FAILCRITICALERRORS`, so a card reader with no
+        // card fails with `ERROR_NOT_READY` instead of raising the OS "insert a disk" dialog
+        // (#3000).
         let first =
             crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
                 FindFirstFileW(PCWSTR(pattern_wide.as_ptr()), &mut find_data)
@@ -451,7 +449,13 @@ pub fn list_directory(
                 }
             }
 
-            if FindNextFileW(handle, &mut find_data).is_err() {
+            // Under the same error mode as the first access: a card pulled out mid-listing must
+            // not raise the OS dialog either.
+            let next =
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                    FindNextFileW(handle, &mut find_data)
+                });
+            if next.is_err() {
                 break;
             }
         }
@@ -947,29 +951,41 @@ mod tests {
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::core::HRESULT;
 
-    /// `ERROR_NOT_READY` on a removable / optical drive is "no disk", carrying the drive root.
-    /// Fails when: the mapping is missing or the payload is the full path instead of the root.
+    /// `ERROR_NOT_READY` on a removable / optical drive is "no disk", carrying the plain drive
+    /// root (also for a verbatim path).
+    /// Fails when: the mapping is missing, or the payload is the full path or keeps `\\?\`.
     #[test]
     fn not_ready_on_removable_or_optical_maps_to_no_media() {
-        let cd = not_ready_error(21, DRIVE_CDROM, Path::new(r"D:\"));
-        assert!(
-            matches!(cd, Some(AppError::NoMediaInDrive(ref r)) if r == r"D:\"),
-            "{cd:?}"
-        );
-        let rem = not_ready_error(21, DRIVE_REMOVABLE, Path::new(r"E:\sub"));
-        assert!(
-            matches!(rem, Some(AppError::NoMediaInDrive(ref r)) if r == r"E:\"),
-            "{rem:?}"
-        );
+        for (drive_type, path, root) in [
+            (DRIVE_CDROM, r"D:\", r"D:\"),
+            (DRIVE_REMOVABLE, r"E:\sub", r"E:\"),
+            (DRIVE_CDROM, r"\\?\d:\dir", r"D:\"),
+        ] {
+            let mut asked = None;
+            let e = not_ready_error(21, Path::new(path), |r| {
+                asked = Some(r.to_string());
+                drive_type
+            });
+            assert!(
+                matches!(e, Some(AppError::NoMediaInDrive(ref r)) if r == root),
+                "{path}: {e:?}"
+            );
+            assert_eq!(asked.as_deref(), Some(root), "{path}: drive type asked of");
+        }
     }
 
-    /// A disconnected NAS (remote / fixed) or another error code stays an I/O error.
-    /// Fails when: a disconnected NAS would be called "no disk".
+    /// A disconnected NAS (remote / fixed), another error code, or a path without a drive letter
+    /// stays an I/O error, and the drive type is asked only for `ERROR_NOT_READY` on a drive.
+    /// Fails when: a disconnected NAS would be called "no disk", or `GetDriveTypeW` runs for
+    /// every failed listing.
     #[test]
     fn not_ready_on_fixed_or_remote_stays_io() {
-        assert!(not_ready_error(21, 3, Path::new(r"C:\")).is_none());
-        assert!(not_ready_error(21, 4, Path::new(r"Z:\share")).is_none());
-        assert!(not_ready_error(5, DRIVE_CDROM, Path::new(r"D:\")).is_none());
+        assert!(not_ready_error(21, Path::new(r"C:\"), |_| 3).is_none());
+        assert!(not_ready_error(21, Path::new(r"Z:\share"), |_| 4).is_none());
+        let unasked = |_: &str| -> u32 { panic!("drive type must not be asked") };
+        assert!(not_ready_error(5, Path::new(r"D:\"), unasked).is_none());
+        assert!(not_ready_error(21, Path::new(r"\\server\share\dir"), unasked).is_none());
+        assert!(not_ready_error(21, Path::new(r"relative\dir"), unasked).is_none());
     }
 
     /// Hard links are the same entity and so get the same identifier; a different file gets a
