@@ -1929,6 +1929,7 @@ unc-path-missing-share = 공유 이름을 포함하십시오(예: \\server\share
 unc-connect-failed = SMB 연결에 실패했습니다: { $message }
 dialog-settings-title = 설정
 settings-apply = 적용
+settings-apply-failed = 설정을 저장하지 못했습니다: {$message}
 dialog-settings-category-general = 일반
 dialog-settings-category-language = 언어
 dialog-settings-category-view = 보기

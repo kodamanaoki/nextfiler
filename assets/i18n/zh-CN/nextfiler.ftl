@@ -1894,6 +1894,7 @@ unc-path-missing-share = 请包含共享名称（例如 \\server\share）
 unc-connect-failed = SMB 连接失败：{ $message }
 dialog-settings-title = 设置
 settings-apply = 应用
+settings-apply-failed = 无法保存设置: {$message}
 dialog-settings-category-general = 常规
 dialog-settings-category-language = 语言
 dialog-settings-category-view = 视图

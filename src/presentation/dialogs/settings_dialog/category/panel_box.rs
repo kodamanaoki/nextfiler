@@ -162,7 +162,7 @@ impl SettingsPanel for BoxPanel {
         read_edit(self.client_secret) != *self.saved_secret.borrow()
     }
 
-    fn after_save(&self) {
+    fn after_save(&self, _saved: &Config) {
         // client_secret is saved to the DPAPI store (it is not written to the toml).
         let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);

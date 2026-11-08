@@ -63,7 +63,11 @@ pub trait SettingsPanel {
     /// A panel also persists here the state that is not in the config (secrets, the registry) and
     /// makes the saved values its new baseline. It is called after every successful save (OK and
     /// Apply), so the dialog may stay open afterwards and the panel keeps being used.
-    fn after_save(&self) {}
+    ///
+    /// `saved` is the config just written to the file: what every panel's write produced on top
+    /// of the freshly loaded config. A panel that writes only what differs from its baseline
+    /// moves the baseline to what it saved here.
+    fn after_save(&self, _saved: &AppConfig) {}
 
     /// Returns `true` when state outside the config (what [`write_to_config`](Self::write_to_config)
     /// cannot show) differs from the panel's baseline: the value when the panel was opened, or the

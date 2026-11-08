@@ -66,7 +66,10 @@ const CHANGE_POLL_MS: u32 = 250;
 struct ChangeTracker {
     /// The config the panels write on top of: the one loaded when the dialog opened, or the one
     /// saved by the last Apply. It is held, not reloaded, so that a save made elsewhere while the
-    /// dialog is open is not taken for an edit.
+    /// dialog is open is not taken for an edit. The one exception is the bookmarks: that panel
+    /// writes its edits on top of the live list, so a bookmark registered from another window
+    /// while the dialog is open enables Apply — and Apply then writes that live list, which is
+    /// what OK would write too.
     base: AppConfig,
     baseline: serde_json::Value,
 }
@@ -98,8 +101,8 @@ impl ChangeTracker {
 enum SaveError {
     /// The panel at this index refused its unconfirmed input; it shows the reason itself.
     Refused(usize),
-    /// Writing the file failed (logged).
-    Failed,
+    /// Writing the file failed (logged); the reason, for Apply to show.
+    Failed(String),
 }
 
 /// The one path that saves the settings, shared by OK and Apply (#3003). Returns the saved config.
@@ -123,10 +126,10 @@ fn save_panels(
     }
     if let Err(e) = store.save(&config) {
         log::error!("Failed to save config: {}", e);
-        return Err(SaveError::Failed);
+        return Err(SaveError::Failed(e.to_string()));
     }
     for p in panels {
-        p.after_save();
+        p.after_save(&config);
     }
     Ok(config)
 }
@@ -488,17 +491,29 @@ impl DialogState {
                 });
             }
             Err(SaveError::Refused(index)) => self.open_category(*index),
-            Err(SaveError::Failed) => {}
+            Err(SaveError::Failed(_)) => {}
         }
         result
     }
 
     /// Apply (#3003): saves and applies without closing. What was applied becomes the new
     /// baseline, so a later Cancel discards only what changed after it.
+    ///
+    /// A failed write is shown here: the dialog stays open with Apply still enabled, and without a
+    /// message pressing it would look like doing nothing (OK closes, as it always has, with the
+    /// failure only in the log).
     fn apply(&mut self, window: HWND) {
-        if let Ok(saved) = self.save() {
-            self.changes = Some(ChangeTracker::new(saved, &self.panels));
-            self.refresh_apply(window);
+        match self.save() {
+            Ok(saved) => {
+                self.changes = Some(ChangeTracker::new(saved, &self.panels));
+                self.refresh_apply(window);
+            }
+            Err(SaveError::Failed(message)) => DialogHelper::show_error_message(
+                window,
+                &crate::fl!("dialog-settings-title"),
+                &crate::fl!("settings-apply-failed", message = message),
+            ),
+            Err(SaveError::Refused(_)) => {}
         }
     }
 
@@ -1008,7 +1023,7 @@ mod tests {
         fn commit_pending(&self) -> bool {
             !self.0.refuse.get()
         }
-        fn after_save(&self) {
+        fn after_save(&self, _saved: &AppConfig) {
             self.0.saves.set(self.0.saves.get() + 1);
             self.0.outside.set(false);
         }
@@ -1027,6 +1042,68 @@ mod tests {
         });
         let panels: Vec<Box<dyn SettingsPanel>> = vec![Box::new(FakePanel(fake.clone()))];
         (fake, panels)
+    }
+
+    /// A panel that writes only what differs from its own baseline and moves that baseline on
+    /// save — the shape of the language, key binding, command bar and config list panels.
+    struct DiffPanel {
+        value: std::cell::RefCell<String>,
+        baseline: std::cell::RefCell<String>,
+    }
+
+    impl SettingsPanel for DiffPanel {
+        fn container(&self) -> HWND {
+            HWND::default()
+        }
+        fn write_to_config(&self, config: &mut AppConfig) {
+            if *self.value.borrow() != *self.baseline.borrow() {
+                config.language = Some(self.value.borrow().clone());
+            }
+        }
+        fn after_save(&self, _saved: &AppConfig) {
+            *self.baseline.borrow_mut() = self.value.borrow().clone();
+        }
+    }
+
+    /// Apply, then back to the value the dialog opened with, then OK: the file ends with the
+    /// opened value, not the applied one. A panel that writes only differences from the value it
+    /// opened with would write nothing on the way back, and the applied value would stay.
+    #[test]
+    fn returning_to_the_opened_value_after_apply_is_saved() {
+        let store = MemoryStore::default();
+        let panel = Rc::new(DiffPanel {
+            value: std::cell::RefCell::new("ja".into()),
+            baseline: std::cell::RefCell::new("ja".into()),
+        });
+        struct Shared(Rc<DiffPanel>);
+        impl SettingsPanel for Shared {
+            fn container(&self) -> HWND {
+                HWND::default()
+            }
+            fn write_to_config(&self, config: &mut AppConfig) {
+                self.0.write_to_config(config);
+            }
+            fn after_save(&self, saved: &AppConfig) {
+                self.0.after_save(saved);
+            }
+        }
+        let panels: Vec<Box<dyn SettingsPanel>> = vec![Box::new(Shared(panel.clone()))];
+        let tracker = ChangeTracker::new(store.load(), &panels);
+
+        *panel.value.borrow_mut() = "de".into();
+        assert!(tracker.has_unapplied_changes(&panels));
+        let saved = save_panels(&panels, &store).expect("Apply fails");
+        assert_eq!(store.load().language.as_deref(), Some("de"));
+        let tracker = ChangeTracker::new(saved, &panels);
+        assert!(!tracker.has_unapplied_changes(&panels), "after Apply");
+
+        *panel.value.borrow_mut() = "ja".into();
+        assert!(
+            tracker.has_unapplied_changes(&panels),
+            "back to the opened value"
+        );
+        save_panels(&panels, &store).expect("OK fails");
+        assert_eq!(store.load().language.as_deref(), Some("ja"));
     }
 
     /// A config store in memory that counts its saves.

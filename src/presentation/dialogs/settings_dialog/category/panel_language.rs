@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
@@ -24,8 +26,10 @@ pub struct LanguagePanel {
     combo: HWND,
     /// The tag of each combo row, in row order.
     tags: Vec<String>,
-    /// The row selected when the panel opened.
-    initial_row: usize,
+    /// The row to compare the selection with: the one selected when the panel opened, or after a
+    /// save the one that was saved. Returning to the language of the running app after a save
+    /// therefore writes it explicitly.
+    initial_row: Cell<usize>,
 }
 
 /// The row of the language the application is showing.
@@ -113,7 +117,7 @@ pub fn create(
         container: parent,
         combo,
         tags,
-        initial_row,
+        initial_row: Cell::new(initial_row),
     }))
 }
 
@@ -125,8 +129,18 @@ impl SettingsPanel for LanguagePanel {
     fn write_to_config(&self, config: &mut Config) {
         let selected_row =
             unsafe { SendMessageW(self.combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
-        if let Some(tag) = language_to_save(&self.tags, self.initial_row, selected_row) {
+        if let Some(tag) = language_to_save(&self.tags, self.initial_row.get(), selected_row) {
             config.language = Some(tag.to_string());
+        }
+    }
+
+    /// The saved language is the one to compare with from now on (Apply keeps the dialog open,
+    /// #3003): going back to the language of the running app writes it explicitly.
+    fn after_save(&self, _saved: &Config) {
+        let selected_row =
+            unsafe { SendMessageW(self.combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+        if let Ok(row) = usize::try_from(selected_row) {
+            self.initial_row.set(row);
         }
     }
 
@@ -240,6 +254,42 @@ mod tests {
             panel.write_to_config(&mut config);
             assert_eq!(config.language.as_deref(), Some(language.tag.as_str()));
         }
+    }
+
+    /// After Apply the saved language is the baseline, so selecting the language the dialog opened
+    /// with writes it instead of leaving the applied one in the file.
+    #[test]
+    fn returning_to_the_opened_language_after_apply_writes_it() {
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("the Language panel should be created");
+        let combo = host.control(ID_LANG_COMBO);
+        let languages = crate::infrastructure::i18n::available_languages();
+        assert!(languages.len() >= 2, "{languages:?}");
+        let select = |row: usize| unsafe {
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(row)), Some(LPARAM(0)));
+        };
+        let initial =
+            unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+        let initial = usize::try_from(initial).unwrap();
+        let other = if initial == 0 { 1 } else { 0 };
+
+        select(other);
+        let mut written = Config::default();
+        panel.write_to_config(&mut written);
+        assert_eq!(
+            written.language.as_deref(),
+            Some(languages[other].tag.as_str())
+        );
+        panel.after_save(&written);
+
+        select(initial);
+        let mut reverted = Config::default();
+        panel.write_to_config(&mut reverted);
+        assert_eq!(
+            reverted.language.as_deref(),
+            Some(languages[initial].tag.as_str())
+        );
     }
 
     fn tags() -> Vec<String> {

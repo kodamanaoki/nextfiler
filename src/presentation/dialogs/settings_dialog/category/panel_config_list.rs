@@ -2,12 +2,12 @@
 //! about:config and edits, one at a time, the keys that have no dedicated panel.
 //!
 //! The keys shown in the list are [`config_catalog::CATALOG`]. Edits accumulate in a
-//! [`ConfigDraft`], and on OK **only the changed keys** are written back (if nothing was changed,
-//! the config is not touched).
+//! [`ConfigDraft`], and on OK or Apply **only the changed keys** are written back (if nothing was
+//! changed, the config is not touched).
 //!
 //! **Keys that have a dedicated panel, and arrays of tables, are read-only.** A dedicated panel
-//! writes back its own value from the time it was opened when OK is pressed, so anything written
-//! from the list would be erased. The value is shown, the edit field, [Set] and [Reset to
+//! writes back its own value from the time it was opened when OK or Apply is pressed, so anything
+//! written from the list would be erased. The value is shown, the edit field, [Set] and [Reset to
 //! default] are disabled, and when there is a dedicated panel only [Open panel] is enabled. The
 //! request to the dialog itself just posts [`WM_SETTINGS_OPEN_CATEGORY`]; receiving it and
 //! switching the selection is the dialog's job.
@@ -581,6 +581,15 @@ impl SettingsPanel for ConfigListPanel {
         accepted
     }
 
+    /// The saved config becomes the draft's base, and the rows show the saved state (Apply keeps
+    /// the dialog open, #3003). The selected key stays selected.
+    fn after_save(&self, saved: &Config) {
+        let keep = self.selected_spec().map(|spec| spec.key);
+        self.draft.borrow_mut().rebase(saved.clone());
+        // `populate` selects the row again and refills the editor, which clears `pending`.
+        self.populate(keep);
+    }
+
     fn reposition(&self, dpi: u32) {
         for &(ctrl_id, x, y, width, height) in LAYOUT {
             if let Some(ctrl) = self.control(ctrl_id) {
@@ -787,6 +796,43 @@ mod tests {
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(timeout_of(&config), Some(1500));
+    }
+
+    /// After `after_save` the selected row shows the saved value, and nothing is unsaved.
+    #[test]
+    fn after_save_shows_the_saved_state() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        type_into_value(&panel, "1500");
+        assert!(panel.commit_pending());
+        let mut saved = Config::default();
+        panel.write_to_config(&mut saved);
+        panel.after_save(&saved);
+
+        assert!(!panel.has_unsaved_changes());
+        assert_eq!(panel.selected_spec().map(|spec| spec.key), Some(TIMEOUT));
+        use windows::Win32::UI::Controls::LVM_GETITEMTEXTW;
+        let row = panel.selected_row().unwrap();
+        let mut cell = [0u16; 64];
+        let mut item = LVITEMW {
+            iSubItem: 1,
+            pszText: PWSTR(cell.as_mut_ptr()),
+            cchTextMax: cell.len() as i32,
+            ..Default::default()
+        };
+        let length = unsafe {
+            SendMessageW(
+                panel.list,
+                LVM_GETITEMTEXTW,
+                Some(WPARAM(row)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            )
+            .0
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&cell[..usize::try_from(length).unwrap()]),
+            "1500"
+        );
     }
 
     #[test]

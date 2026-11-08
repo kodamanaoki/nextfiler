@@ -399,6 +399,12 @@ impl CommandBarDraft {
             != (self.initial.0.clone(), self.initial.1.clone())
     }
 
+    /// Makes the current order (in the tidied form `is_dirty` compares) the baseline, after it
+    /// was saved (Apply keeps the dialog open, #3003). Reverting afterwards is a change again.
+    pub fn mark_saved(&mut self) {
+        self.initial = (normalized(&self.primary), normalized(&self.overflow));
+    }
+
     /// The `[command_bar]` to write back. `None` (remove the section) if it is the same as the
     /// default once the separators are tidied.
     pub fn to_config(&self) -> Option<CommandBarConfig> {
@@ -485,6 +491,20 @@ mod tests {
         draft.reset_to_default();
         assert!(draft.is_dirty());
         assert_eq!(draft.to_config(), None);
+    }
+
+    /// After a save the saved order is the baseline: reverting to the opened order is a change
+    /// again (Apply keeps the dialog open, #3003).
+    #[test]
+    fn a_saved_draft_is_dirty_again_when_reverted() {
+        let mut draft = CommandBarDraft::from_config(&AppConfig::default());
+        let last = draft.primary().len();
+        draft.add(Column::Primary, None, DraftItem::User("wm".into()));
+        assert!(draft.is_dirty());
+        draft.mark_saved();
+        assert!(!draft.is_dirty());
+        draft.remove(Column::Primary, last);
+        assert!(draft.is_dirty());
     }
 
     /// Re-reading the written settings returns the same order (after tidying the separators). It

@@ -513,7 +513,7 @@ impl SettingsPanel for StartupPanel {
         Self::is_checked(self.register_check) != self.registered.get()
     }
 
-    fn after_save(&self) {
+    fn after_save(&self, _saved: &Config) {
         // The startup registration. **Whenever it is checked**, it is rewritten with the path of
         // the current exe — `is_registered` looks only at whether a value exists, so after the exe
         // was moved (portable operation, a change of the build location) the old path remains
@@ -1308,7 +1308,7 @@ mod tests {
         .expect("cannot create the startup panel");
 
         // Save while unregistered -> not called.
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert!(registrar.calls.borrow().is_empty());
 
         // Check and write -> called once with true.
@@ -1320,10 +1320,10 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(*registrar.calls.borrow(), vec![true]);
         // OK once more -> it is checked, so it writes **again** (an old path is not left).
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(*registrar.calls.borrow(), vec![true, true]);
 
         // Open while registered and write without clearing the check -> rewrite with the current
@@ -1338,7 +1338,7 @@ mod tests {
             boxed(&registrar2),
         )
         .expect("cannot create the startup panel");
-        panel2.after_save();
+        panel2.after_save(&Config::default());
         assert_eq!(*registrar2.calls.borrow(), vec![true]);
         unsafe {
             SendMessageW(
@@ -1348,7 +1348,7 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        panel2.after_save();
+        panel2.after_save(&Config::default());
         assert_eq!(*registrar2.calls.borrow(), vec![true, false]);
         assert!(!registrar2.is_registered());
     }
@@ -1403,7 +1403,7 @@ mod tests {
         assert!(!panel.has_unsaved_changes());
         set_check(BST_CHECKED);
         assert!(panel.has_unsaved_changes());
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(*registrar.calls.borrow(), vec![true]);
         assert!(!panel.has_unsaved_changes());
         set_check(BST_UNCHECKED);

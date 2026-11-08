@@ -329,7 +329,7 @@ impl SettingsPanel for BookmarkPanel {
         })
     }
 
-    fn after_save(&self) {
+    fn after_save(&self, _saved: &Config) {
         let edits = std::mem::take(&mut *self.edits.borrow_mut());
         if edits.is_empty() {
             return;
@@ -842,12 +842,12 @@ mod tests {
         edit_everything(&host, panel.as_ref());
         let mut config = Config::default();
         panel.write_to_config(&mut config);
-        panel.after_save();
+        panel.after_save(&Config::default());
 
         assert_eq!(shared.get(), edited_list());
         let applied = shared.generation();
         assert!(applied > generation);
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(shared.generation(), applied);
     }
 
@@ -903,7 +903,7 @@ mod tests {
         let generation = shared.generation();
         let mut config = Config::default();
         panel.write_to_config(&mut config);
-        panel.after_save();
+        panel.after_save(&Config::default());
 
         assert_eq!(config.registered_folders, Some(shared.to_vec()));
         assert_eq!(shared.get().len(), 4);
@@ -923,7 +923,7 @@ mod tests {
         shared.add("C:/from-another-window".to_string());
         let mut config = Config::default();
         panel.write_to_config(&mut config);
-        panel.after_save();
+        panel.after_save(&Config::default());
 
         let mut expected = edited_list();
         expected.push(RegisteredFolder::new("C:/from-another-window".to_string()));

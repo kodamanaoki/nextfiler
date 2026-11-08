@@ -147,7 +147,7 @@ impl SettingsPanel for ExplorerIntegrationPanel {
         Self::is_checked(self.check) != self.registered.get()
     }
 
-    fn after_save(&self) {
+    fn after_save(&self, _saved: &Config) {
         // **Whenever it is checked**, the registration is rewritten with the path of the current
         // exe (so a moved exe is picked up by pressing OK again). **Whenever it is cleared**,
         // whatever is left is removed: a partial registration (one target failed to be written or
@@ -344,13 +344,13 @@ mod tests {
         let registrar = RecordingRegistrar::new(false);
         let panel = create_with(host.container(), HFONT::default(), 96, boxed(&registrar))
             .expect("cannot create the Explorer integration panel");
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(*registrar.calls.borrow(), vec![(false, label.clone())]);
 
         // Checked -> written on each OK, with the localized label.
         set_check(&host, true);
-        panel.after_save();
-        panel.after_save();
+        panel.after_save(&Config::default());
+        panel.after_save(&Config::default());
         assert_eq!(
             *registrar.calls.borrow(),
             vec![
@@ -366,7 +366,7 @@ mod tests {
         let panel2 = create_with(host2.container(), HFONT::default(), 96, boxed(&registrar2))
             .expect("cannot create the Explorer integration panel");
         set_check(&host2, false);
-        panel2.after_save();
+        panel2.after_save(&Config::default());
         assert_eq!(registrar2.calls.borrow().len(), 1);
         assert!(!registrar2.calls.borrow()[0].0);
         assert!(!registrar2.is_registered());
@@ -397,7 +397,7 @@ mod tests {
         assert!(!panel.has_unsaved_changes());
         set_check(&host, true);
         assert!(panel.has_unsaved_changes());
-        panel.after_save();
+        panel.after_save(&Config::default());
         assert_eq!(registrar.calls.borrow().len(), 1);
         assert!(registrar.calls.borrow()[0].0);
         assert!(!panel.has_unsaved_changes());

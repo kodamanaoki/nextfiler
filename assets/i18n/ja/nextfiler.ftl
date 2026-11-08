@@ -2078,6 +2078,7 @@ unc-connect-failed = SMB接続に失敗しました: { $message }
 # 設定ダイアログ
 dialog-settings-title = 設定
 settings-apply = 適用
+settings-apply-failed = 設定を保存できませんでした: {$message}
 dialog-settings-category-general = 全般
 dialog-settings-category-language = 言語
 dialog-settings-category-view = 表示

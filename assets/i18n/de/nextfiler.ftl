@@ -2048,6 +2048,7 @@ unc-path-missing-share = Bitte geben Sie einen Freigabenamen an (z. B. \\server\
 unc-connect-failed = SMB-Verbindung fehlgeschlagen: { $message }
 dialog-settings-title = Einstellungen
 settings-apply = Übernehmen
+settings-apply-failed = Die Einstellungen konnten nicht gespeichert werden: {$message}
 dialog-settings-category-general = Allgemein
 dialog-settings-category-language = Sprache
 dialog-settings-category-view = Ansicht
