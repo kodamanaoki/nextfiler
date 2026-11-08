@@ -294,12 +294,12 @@ impl MainWindowInitializer {
         //    color is applied on the spot.
         //    Hiding the section (#2999) leaves it out the same way, while badges, columns and
         //    menus keep working.
-        let tags_enabled = config.tags_enabled() && visible(TAG_ROOT_PATH);
+        let tags_shown = config.tags_enabled() && visible(TAG_ROOT_PATH);
         // The color table is an `Arc` handle, so even when cloned there is only one real
         // entity. It is taken out before the children are built so that it does not overlap the
         // mutable borrow of `state`.
         let tag_state = state.ui.tags.clone();
-        let tag_children: Vec<RootSpec> = if tags_enabled {
+        let tag_children: Vec<RootSpec> = if tags_shown {
             crate::infrastructure::tag_aggregate_filesystem::build_tag_children(
                 &state.services.cloud_fs.tag_manager(),
             )
@@ -320,7 +320,7 @@ impl MainWindowInitializer {
         } else {
             Vec::new()
         };
-        let tag_idx = if tags_enabled {
+        let tag_idx = if tags_shown {
             let idx = specs.len();
             specs.push(RootSpec {
                 item: FileItem::new(
@@ -1109,8 +1109,14 @@ mod tests {
 
     /// A hidden section gets no node at all, and the sections that are not hidden stay (#2999).
     ///
-    /// **Fails when**: `build_tree_roots` ignores `window.hidden_tree_sections` for any of the
-    /// listed sections, or hides more than what is listed.
+    /// **Fails when**: `build_tree_roots` ignores `window.hidden_tree_sections` for Tags, Devices or
+    /// Cloud (a service is enabled, so the Cloud section would otherwise appear), or hides more
+    /// than what is listed.
+    ///
+    /// **Not detected here**: WSL and Synced folders. Their children come from the machine (the
+    /// registry, other apps' settings) and there is no seam to stub them, so on a machine without
+    /// them the section is absent whether or not it is hidden. The assertion still holds on a
+    /// machine that has them.
     #[test]
     fn build_tree_roots_omits_hidden_sections() {
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
@@ -1133,6 +1139,11 @@ mod tests {
         let repo = config_file.shared();
         let mut config = repo.load();
         config.window.hidden_tree_sections = Some(hidden.iter().map(|s| s.to_string()).collect());
+        // Enable a service so that the Cloud section is present unless it is hidden.
+        config.dropbox = Some(crate::domain::config::DropboxConfig {
+            client_id: None,
+            enabled: Some(true),
+        });
         repo.save(&config).expect("failed to save config");
 
         let mut state = create_test_state();
@@ -1144,6 +1155,20 @@ mod tests {
         MainWindowInitializer::rebuild_tree_roots(&mut state);
 
         let roots = root_paths(&state);
+        let dropbox_root = crate::application::navigator::cloud_services()
+            .iter()
+            .find(|svc| (svc.enabled)(&config))
+            .map(|svc| (svc.root_vpath)())
+            .expect("the enabled Dropbox service");
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .item_map
+                .values()
+                .any(|v| *v == dropbox_root),
+            "the service under a hidden Cloud section must not be built"
+        );
         for root in hidden {
             assert!(
                 !roots.iter().any(|r| r == root),

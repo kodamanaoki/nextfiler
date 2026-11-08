@@ -406,7 +406,9 @@ mod tests {
     /// fit inside the panel (#2999).
     #[test]
     fn the_tree_section_rows_do_not_overlap_anything() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::{
+            BUTTON_AREA_TOP, CONTENT_RIGHT,
+        };
 
         let count = crate::application::navigator::section_specs().len();
         let mut rects: Vec<(i32, i32, i32, i32)> = ROWS.to_vec();
@@ -417,6 +419,10 @@ mod tests {
             assert!(
                 ra.1 + ra.3 <= BUTTON_AREA_TOP,
                 "rect {a} exceeds the panel height"
+            );
+            assert!(
+                ra.0 + ra.2 <= CONTENT_RIGHT,
+                "rect {a} {ra:?} exceeds the panel's right edge"
             );
             for (b, rb) in rects.iter().enumerate().skip(a + 1) {
                 let apart = ra.0 + ra.2 <= rb.0

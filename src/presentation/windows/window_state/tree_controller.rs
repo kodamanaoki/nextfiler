@@ -502,6 +502,30 @@ impl TreeController {
         state.ui.tree_view_state.hidden_sections != Self::hidden_section_roots(config)
     }
 
+    /// Whether the cloud service roots on the tree disagree with what `config` would build
+    /// (#639 / #779): a service root is expected exactly when the service is enabled **and the
+    /// Cloud section is not hidden** (#2999).
+    ///
+    /// Without the second half, hiding Cloud with a service enabled would make every settings
+    /// save (a theme or font change alone) see "enabled but absent" and rebuild the tree,
+    /// collapsing it each time — the regression #639 removed.
+    pub fn cloud_roots_changed(
+        state: &WindowState,
+        config: &crate::domain::config::AppConfig,
+    ) -> bool {
+        let cloud_shown = !config
+            .window
+            .is_tree_section_hidden(crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH);
+        let item_map = &state.ui.tree_view_state.item_map;
+        crate::application::navigator::cloud_services()
+            .iter()
+            .any(|svc| {
+                let root = (svc.root_vpath)();
+                let present = item_map.values().any(|v| *v == root);
+                present != (cloud_shown && (svc.enabled)(config))
+            })
+    }
+
     /// The `collapsed_tree_sections` to save (#659 / #2999): what the tree shows now, plus the
     /// saved entries of the sections that are hidden.
     ///
@@ -6194,6 +6218,35 @@ mod tests {
             &state,
             &crate::domain::config::AppConfig::default()
         ));
+    }
+
+    /// With Cloud hidden, an enabled service whose root is absent is the expected state, not a
+    /// change; with Cloud shown it is a change (#2999 / #639).
+    ///
+    /// **Fails when**: the comparison ignores the hidden Cloud section — then every settings save
+    /// (even a theme change) rebuilds and collapses the tree while Cloud is hidden.
+    #[test]
+    fn cloud_roots_changed_respects_a_hidden_cloud_section() {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        install_view(&mut state, vec![]);
+        let mut config = config_hiding(&[CLOUD_ROOT_PATH]);
+        config.dropbox = Some(crate::domain::config::DropboxConfig {
+            client_id: None,
+            enabled: Some(true),
+        });
+
+        assert!(
+            !TreeController::cloud_roots_changed(&state, &config),
+            "hidden Cloud: no service root is expected"
+        );
+
+        config.window.hidden_tree_sections = None;
+        assert!(
+            TreeController::cloud_roots_changed(&state, &config),
+            "shown Cloud: the enabled Dropbox root is missing"
+        );
     }
 
     /// Saving keeps the collapsed entry of a hidden section, and drops the entries of sections
