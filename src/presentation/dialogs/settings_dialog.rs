@@ -488,6 +488,11 @@ impl DialogHandler for DialogState {
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
             } else {
+                // Panels that mirror shared in-memory state apply their edits now, before the
+                // broadcast, so the other windows read the saved state (#3002).
+                for p in &self.panels {
+                    p.after_save();
+                }
                 // To all windows (#798). Applying the theme, the pane layout and the sort is each
                 // window's own job, so sending to the one parent window would leave the other
                 // windows on the old settings until a restart.

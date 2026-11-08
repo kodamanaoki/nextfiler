@@ -2106,9 +2106,9 @@ pub unsafe fn handle(
         // not enough, because the extension of Mica and the bottom margin of toasts must follow.
         state.ui.layout_state.show_toolbar = config.window.show_toolbar;
         state.ui.layout_state.show_folder_bar = config.window.show_folder_bar;
-        // The bookmarks panel (settings dialog) rewrites the shared manager directly. With this
-        // notification that reaches all windows on OK, the folder bar (#1431) is checked against
-        // the generation and rebuilt.
+        // The bookmarks panel (settings dialog) edits a private draft and applies it to the shared
+        // manager in `after_save`, right before this notification reaches all windows on OK
+        // (#3002). The folder bar (#1431) is then checked against the generation and rebuilt.
         FolderBarController::sync(state);
         state.ui.layout_state.show_status_bar = config.window.show_status_bar;
         LayoutController::apply_bar_visibility(state, hwnd);

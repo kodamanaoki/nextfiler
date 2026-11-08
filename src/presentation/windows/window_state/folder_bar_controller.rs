@@ -9,8 +9,8 @@
 //! ([`RegisteredFolderManager::generation`]), and this side checks the generation and re-lays the
 //! bar only when they disagree. The check is cheap, so overlapping calls do no harm. The triggers
 //! are `AppMessage::RegisteredFoldersChanged` (the side that made the change broadcasts it to all
-//! windows) and `WM_ACTIVATE` (changes in memory remain even if the settings dialog is canceled, so
-//! this picks up that miss).
+//! windows), `SettingsChanged` (the settings dialog applies its bookmarks on OK, #3002) and
+//! `WM_ACTIVATE` (a safety net for a route that changes the list without broadcasting).
 //!
 //! # Checking the destination
 //!

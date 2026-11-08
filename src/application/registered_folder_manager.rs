@@ -65,6 +65,18 @@ pub enum BookmarkEdit {
     },
     /// Removes the bookmark at that path, if there is one.
     Remove { path: String },
+    /// Swaps the bookmark at that path with the one before it in the current list (#3002).
+    /// Skipped when it is gone or already first.
+    MoveUp { path: String },
+    /// Swaps the bookmark at that path with the one after it in the current list (#3002).
+    /// Skipped when it is gone or already last.
+    MoveDown { path: String },
+    /// Sets the "Expand as cascading menu" flag (#1359) of the bookmark at that path (#3002).
+    SetCascade { path: String, cascade: bool },
+    /// Sets the alias (#1461) of the bookmark at that path (#3002), by the rules of
+    /// [`RegisteredFolderManager::set_alias`]. Skipped when the alias is rejected against the
+    /// current list (another row took that name meanwhile).
+    SetAlias { path: String, alias: Option<String> },
 }
 
 pub struct RegisteredFolderManager {
@@ -257,6 +269,27 @@ impl RegisteredFolderManager {
         // Compared as a whole afterwards: an Add removed again is no change, while a Remove
         // followed by an Add of the same path is one (the row loses its `cascade` and `alias`).
         let before = folders.clone();
+        apply_edits_to(&mut folders, edits);
+        let changed = *folders != before;
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// The list [`Self::apply_edits`] would make of the current one, without changing anything
+    /// (#3002). The settings dialog writes this into the config before the save, and applies the
+    /// same edits only once the save succeeded.
+    pub fn preview_edits(&self, edits: &[BookmarkEdit]) -> Vec<RegisteredFolder> {
+        let mut folders = self.get();
+        apply_edits_to(&mut folders, edits);
+        folders
+    }
+}
+
+/// The body of [`RegisteredFolderManager::apply_edits`], on a plain list (#3002).
+fn apply_edits_to(folders: &mut Vec<RegisteredFolder>, edits: &[BookmarkEdit]) {
+    {
         let mut rows: HashMap<String, Option<String>> = HashMap::new();
         let resolve = |rows: &HashMap<String, Option<String>>, path: &String| {
             rows.get(path)
@@ -300,15 +333,59 @@ impl RegisteredFolderManager {
                     }
                     rows.insert(path.clone(), None);
                 }
+                BookmarkEdit::MoveUp { path } => {
+                    if let Some(i) = current_index(folders, &rows, path)
+                        && i > 0
+                    {
+                        folders.swap(i - 1, i);
+                    }
+                }
+                BookmarkEdit::MoveDown { path } => {
+                    if let Some(i) = current_index(folders, &rows, path)
+                        && i + 1 < folders.len()
+                    {
+                        folders.swap(i, i + 1);
+                    }
+                }
+                BookmarkEdit::SetCascade { path, cascade } => {
+                    if let Some(i) = current_index(folders, &rows, path) {
+                        folders[i].cascade = *cascade;
+                    }
+                }
+                BookmarkEdit::SetAlias { path, alias } => {
+                    if let Some(i) = current_index(folders, &rows, path) {
+                        let alias = normalized_alias(alias.clone());
+                        match check_alias(folders, i, alias.as_deref()) {
+                            Ok(()) => folders[i].alias = alias,
+                            Err(rejection) => log::warn!(
+                                "Skipping the alias {:?} of bookmark {}: {:?}",
+                                alias,
+                                path,
+                                rejection
+                            ),
+                        }
+                    }
+                }
             }
         }
-        let changed = *folders != before;
-        if changed {
-            self.bump();
-        }
-        changed
     }
+}
 
+/// Where the row the dialog calls `path` is in the current list (`rows`: see
+/// [`RegisteredFolderManager::apply_edits`]). `None` when the dialog's row is not there.
+fn current_index(
+    folders: &[RegisteredFolder],
+    rows: &HashMap<String, Option<String>>,
+    path: &String,
+) -> Option<usize> {
+    let current = rows
+        .get(path)
+        .cloned()
+        .unwrap_or_else(|| Some(path.clone()))?;
+    folders.iter().position(|f| f.path == current)
+}
+
+impl RegisteredFolderManager {
     /// Moves the element at the given index one place earlier. Does nothing at position 0.
     pub fn move_up(&self, index: usize) {
         if index == 0 {
@@ -397,6 +474,64 @@ mod tests {
         }]));
         assert_eq!(paths(&m), ["A", "B", "C"]);
         assert_eq!(m.get()[2].label.as_deref(), Some("c"));
+    }
+
+    /// The settings panel's edits (#3002) find their row by path in the current list: a move,
+    /// a cascade and an alias land on the row the dialog meant even though another window added a
+    /// row in front of it meanwhile, and that row survives.
+    #[test]
+    fn apply_edits_moves_and_flags_rows_by_path() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        // The dialog opens here, then another window registers X.
+        m.add("X".into());
+        let edits = [
+            BookmarkEdit::MoveUp { path: "B".into() },
+            BookmarkEdit::SetCascade {
+                path: "A".into(),
+                cascade: true,
+            },
+            BookmarkEdit::SetAlias {
+                path: "B".into(),
+                alias: Some(" b ".into()),
+            },
+            BookmarkEdit::MoveDown { path: "A".into() },
+        ];
+        let preview = m.preview_edits(&edits);
+        let generation = m.generation();
+        assert_eq!(m.generation(), generation, "a preview changes nothing");
+        assert!(m.apply_edits(&edits));
+        assert_eq!(m.get(), preview, "the preview is what applying makes");
+        assert_eq!(paths(&m), ["B", "X", "A"]);
+        assert!(m.get()[2].cascade);
+        assert_eq!(m.get()[0].alias.as_deref(), Some("b"));
+    }
+
+    /// An alias another row took meanwhile is skipped rather than made a duplicate (#3002), and an
+    /// edit of a row removed elsewhere does nothing.
+    #[test]
+    fn apply_edits_skips_a_taken_alias_and_a_gone_row() {
+        let m = RegisteredFolderManager::new();
+        m.add("A".into());
+        m.add("B".into());
+        m.set_alias(1, Some("w".into())).unwrap();
+        m.remove("A");
+        m.add("C".into());
+        let changed = m.apply_edits(&[
+            BookmarkEdit::SetAlias {
+                path: "C".into(),
+                alias: Some("W".into()),
+            },
+            BookmarkEdit::MoveUp { path: "A".into() },
+            BookmarkEdit::SetCascade {
+                path: "A".into(),
+                cascade: true,
+            },
+        ]);
+        assert!(!changed);
+        assert_eq!(paths(&m), ["B", "C"]);
+        assert_eq!(m.get()[1].alias, None);
     }
 
     /// A bookmark removed elsewhere while the dialog was open is not brought back (#2947).
