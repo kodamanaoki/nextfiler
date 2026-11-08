@@ -1284,6 +1284,7 @@ error-filesystem-retired = {$endpoint} has been disconnected or removed. Reconne
 error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
 error-credentials-not-configured-dropbox = No Dropbox App key (client_id) is registered. Set the App key of an app you created in the Dropbox App Console as dropbox.client_id under "Advanced › All Settings" in the Settings dialog (or as [dropbox] client_id in config.toml), then restart NextFiler.
 error-device-not-connected = The device {$name} is not connected. Connect it with a USB cable and choose "File transfer" on the device.
+error-no-media-in-drive = There is no disk in drive {$name}. Insert a disk and try again.
 error-device-busy = The device {$name} is busy with another transfer and cannot be read right now. Try again after the transfer finishes.
 error-device-unresponsive = The device {$name} is not responding. If another app has it open, close that app and try again. If it still cannot be opened, unlock the device and reconnect the USB cable.
 error-connection-not-registered = You are not connected to {$endpoint} yet (the connection or its credentials may not be saved). Connect to it from the Network menu.

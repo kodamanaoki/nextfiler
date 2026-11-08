@@ -218,6 +218,11 @@ pub enum AppError {
     /// Once connected, a retry succeeds, so it is a toast (`Recoverable`).
     #[error("Device not connected: {0}")]
     DeviceNotConnected(String),
+    /// A local listing failed with `ERROR_NOT_READY` on a removable or optical drive (#3000).
+    /// `0` is the drive root as displayed (e.g. `D:\`). Inserting a disk makes the same
+    /// operation work, so it is a toast (`Recoverable`) rather than a modal.
+    #[error("No media in drive: {0}")]
+    NoMediaInDrive(String),
     /// The `wpd://` device is connected but cannot be opened (#2760). It is occupied
     /// (`ERROR_BUSY`) or not responding (`ERROR_DEVICE_UNREACHABLE`, `E_WPD_DEVICE_IS_HUNG`,
     /// `ERROR_SEM_TIMEOUT`). `0` is the device name. A screen lock does not cause this (the open
@@ -1272,6 +1277,7 @@ impl AppError {
             AppError::ConnectionNotRegistered(_) => "error-connection-not-registered",
             AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
             AppError::DeviceNotConnected(_) => "error-device-not-connected",
+            AppError::NoMediaInDrive(_) => "error-no-media-in-drive",
             AppError::DeviceUnresponsive(_) => "error-device-unresponsive",
             AppError::DeviceBusy(_) => "error-device-busy",
             AppError::Unauthorized => "error-unauthorized",
@@ -1465,6 +1471,7 @@ impl AppError {
                 ("count", count.to_string().into()),
             ],
             AppError::DeviceNotConnected(name) => vec![("name", name.clone().into())],
+            AppError::NoMediaInDrive(name) => vec![("name", name.clone().into())],
             AppError::DeviceUnresponsive(name) => vec![("name", name.clone().into())],
             AppError::DeviceBusy(name) => vec![("name", name.clone().into())],
             // It has the dedicated key `error-unauthorized`, so there are no arguments to
@@ -1677,6 +1684,8 @@ impl AppError {
             | AppError::NetworkUnreachable { .. }
             // A device works on retry once the cable is reconnected (#1401).
             | AppError::DeviceNotConnected(_)
+            // An empty drive works on retry once a disk is inserted (#3000).
+            | AppError::NoMediaInDrive(_)
             // A device that is occupied or not responding also works on retry after unlocking it
             // or closing other apps (#2760).
             | AppError::DeviceUnresponsive(_)
@@ -2524,6 +2533,14 @@ mod tests {
             let line = ftl_line(ftl, "error-device-not-connected");
             assert!(line.contains("{$name}"), "{locale}: {line}");
         }
+    }
+
+    /// An empty removable/optical drive is a toast (`Recoverable`) with its own key (#3000).
+    #[test]
+    fn no_media_in_drive_is_recoverable() {
+        let err = AppError::NoMediaInDrive(r"D:\".into());
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        assert_eq!(err.message_key(), "error-no-media-in-drive");
     }
 
     /// A device that is occupied or not responding gets wording separate from "not connected",

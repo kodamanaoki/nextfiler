@@ -6,15 +6,16 @@ use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::win32_path;
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesW,
-    GetLogicalDrives, GetLongPathNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW,
+    GetFileAttributesW, GetLogicalDrives, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
+    WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -229,8 +230,59 @@ fn finish_failed_listing(
         // folder" (#1719).
         return finish_no_match_listing(error, path, try_exists(path), batch, sink);
     }
+    // An empty removable / optical drive is "no disk", not an I/O failure (#3000)
+    if win32_error_codes::win32_code(error) == Some(ERROR_NOT_READY.0)
+        && let Some(root) = drive_root(path)
+        && let Some(e) = not_ready_error(ERROR_NOT_READY.0, drive_type_of_root(&root), path)
+    {
+        return Err(e);
+    }
     // Other errors (access denied and the like) are returned as errors
     Err(to_io_error(error))
+}
+
+/// `GetDriveTypeW` value of a removable drive.
+const DRIVE_REMOVABLE: u32 = 2;
+/// `GetDriveTypeW` value of an optical drive.
+const DRIVE_CDROM: u32 = 5;
+
+/// The drive root of `path` (e.g. `D:\`), or `None` for a UNC path or a path without a drive.
+fn drive_root(path: &Path) -> Option<PathBuf> {
+    match path.components().next()? {
+        std::path::Component::Prefix(p)
+            if matches!(
+                p.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            ) =>
+        {
+            let mut root = PathBuf::from(p.as_os_str());
+            root.push(r"\");
+            Some(root)
+        }
+        _ => None,
+    }
+}
+
+/// `GetDriveTypeW` of a drive root. It does not touch the media.
+fn drive_type_of_root(root: &Path) -> u32 {
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) }
+}
+
+/// Maps `ERROR_NOT_READY` on a removable / optical drive to [`AppError::NoMediaInDrive`] (#3000).
+///
+/// A disconnected mapped NAS also returns `ERROR_NOT_READY`, so only `DRIVE_REMOVABLE` and
+/// `DRIVE_CDROM` count; everything else stays an I/O error (`None`).
+fn not_ready_error(code: u32, drive_type: u32, path: &Path) -> Option<AppError> {
+    if code != ERROR_NOT_READY.0 || !matches!(drive_type, DRIVE_REMOVABLE | DRIVE_CDROM) {
+        return None;
+    }
+    let root = drive_root(path)?;
+    Some(AppError::NoMediaInDrive(root.display().to_string()))
 }
 
 /// Closes out a listing that ended in "no match", with the answer `presence` of the path
@@ -316,7 +368,14 @@ pub fn list_directory(
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
-        let handle = match FindFirstFileW(PCWSTR(pattern_wide.as_ptr()), &mut find_data) {
+        // The first access to the media runs under `SEM_FAILCRITICALERRORS`, so a card reader
+        // with no card fails with `ERROR_NOT_READY` instead of raising the OS "insert a disk"
+        // dialog (#3000).
+        let first =
+            crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                FindFirstFileW(PCWSTR(pattern_wide.as_ptr()), &mut find_data)
+            });
+        let handle = match first {
             Ok(h) => h,
             Err(e) => return finish_failed_listing(&e, &path, batch, sink),
         };
@@ -887,6 +946,31 @@ mod tests {
     use crate::domain::file_system::VecSink;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::core::HRESULT;
+
+    /// `ERROR_NOT_READY` on a removable / optical drive is "no disk", carrying the drive root.
+    /// Fails when: the mapping is missing or the payload is the full path instead of the root.
+    #[test]
+    fn not_ready_on_removable_or_optical_maps_to_no_media() {
+        let cd = not_ready_error(21, DRIVE_CDROM, Path::new(r"D:\"));
+        assert!(
+            matches!(cd, Some(AppError::NoMediaInDrive(ref r)) if r == r"D:\"),
+            "{cd:?}"
+        );
+        let rem = not_ready_error(21, DRIVE_REMOVABLE, Path::new(r"E:\sub"));
+        assert!(
+            matches!(rem, Some(AppError::NoMediaInDrive(ref r)) if r == r"E:\"),
+            "{rem:?}"
+        );
+    }
+
+    /// A disconnected NAS (remote / fixed) or another error code stays an I/O error.
+    /// Fails when: a disconnected NAS would be called "no disk".
+    #[test]
+    fn not_ready_on_fixed_or_remote_stays_io() {
+        assert!(not_ready_error(21, 3, Path::new(r"C:\")).is_none());
+        assert!(not_ready_error(21, 4, Path::new(r"Z:\share")).is_none());
+        assert!(not_ready_error(5, DRIVE_CDROM, Path::new(r"D:\")).is_none());
+    }
 
     /// Hard links are the same entity and so get the same identifier; a different file gets a
     /// different identifier.

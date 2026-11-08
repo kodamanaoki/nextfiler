@@ -1274,6 +1274,7 @@ error-filesystem-retired = {$endpoint} 연결이 끊어졌거나 제거되었습
 error-credentials-not-configured = {$service} 자격 증명(client_id / client_secret)이 등록되지 않았습니다. 설정 대화 상자의 "{$service}"에서 등록하십시오.
 error-credentials-not-configured-dropbox = Dropbox 앱 키(client_id)가 등록되지 않았습니다. Dropbox App Console에서 만든 앱의 앱 키를 설정 대화 상자의 "고급 › 모든 설정"에서 dropbox.client_id로(또는 config.toml의 [dropbox] client_id로) 지정한 다음 NextFiler를 다시 시작하십시오.
 error-device-not-connected = 장치 {$name}이(가) 연결되어 있지 않습니다. USB 케이블로 연결하고 장치에서 "파일 전송"을 선택하십시오.
+error-no-media-in-drive = 드라이브 {$name}에 디스크가 없습니다. 디스크를 넣고 다시 시도하십시오.
 error-device-busy = 장치 {$name}에서 다른 전송이 진행 중이어서 지금은 읽을 수 없습니다. 전송이 끝난 후 다시 시도하십시오.
 error-device-unresponsive = 장치 {$name}이(가) 응답하지 않습니다. 다른 앱에서 열고 있다면 해당 앱을 닫고 다시 시도하십시오. 그래도 열 수 없으면 장치의 잠금을 해제하고 USB 케이블을 다시 연결하십시오.
 error-connection-not-registered = {$endpoint}에 아직 연결되어 있지 않습니다(연결 또는 자격 증명이 저장되지 않았을 수 있습니다). 네트워크 메뉴에서 연결하십시오.
