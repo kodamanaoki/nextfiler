@@ -97,10 +97,12 @@ mod tests {
             OUTER_MARGIN,
             "content right"
         );
-        assert!(
-            PANEL_X + PANEL_W <= DIALOG_CLIENT_WIDTH,
-            "container inside the client"
-        );
+        const {
+            assert!(
+                PANEL_X + PANEL_W <= DIALOG_CLIENT_WIDTH,
+                "container inside the client"
+            )
+        };
         assert_eq!(
             tree_y + tree_h,
             PANEL_Y + CONTENT_BOTTOM,
