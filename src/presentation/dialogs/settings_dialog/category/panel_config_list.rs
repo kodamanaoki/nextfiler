@@ -119,6 +119,10 @@ pub struct ConfigListPanel {
     /// (see [`commit_pending`](SettingsPanel::commit_pending); if it is not accepted, nothing is
     /// saved).
     pending: Cell<bool>,
+    /// What the editor showed when it was last filled (`input_text` right after `fill_editor`).
+    /// Typed input that is back to it is not an unsaved change (#3003): `pending` only records
+    /// that a notification came.
+    filled: RefCell<Option<String>>,
 }
 
 /// Creates the controls of the All Settings panel.
@@ -235,6 +239,7 @@ fn build(
         shown: RefCell::new(Vec::new()),
         repopulating: Cell::new(false),
         pending: Cell::new(false),
+        filled: RefCell::new(None),
     };
     panel.populate(None);
     Ok(panel)
@@ -409,6 +414,7 @@ impl ConfigListPanel {
                 self.set_enabled(ctrl_id, false);
             }
             self.set_text(ID_CL_EDIT, "");
+            *self.filled.borrow_mut() = None;
             return;
         };
 
@@ -453,6 +459,7 @@ impl ConfigListPanel {
         self.set_enabled(ID_CL_BTN_APPLY, !read_only);
         self.set_enabled(ID_CL_BTN_RESET, !read_only && has_value);
         self.set_enabled(ID_CL_BTN_OPEN, spec.owner.is_some());
+        *self.filled.borrow_mut() = self.input_text(spec);
     }
 
     /// If `combo` is shown, the EDIT is hidden (and vice versa).
@@ -620,7 +627,13 @@ impl SettingsPanel for ConfigListPanel {
 
     /// The value field holds input that has not been confirmed with [Set] yet.
     fn has_unsaved_changes(&self) -> bool {
+        // Compared with what the editor was filled with, not just "a notification came": typing
+        // a value and then typing the shown one back (or choosing the shown candidate again) is
+        // no change.
         self.pending.get()
+            && self
+                .selected_spec()
+                .is_some_and(|spec| self.input_text(spec) != *self.filled.borrow())
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -844,6 +857,45 @@ mod tests {
         assert!(panel.has_unsaved_changes());
         panel.refresh_editor();
         assert!(!panel.has_unsaved_changes());
+    }
+
+    /// Input that is back to what the editor showed is no unsaved change (#3003): Apply must turn
+    /// off when an edit is undone by hand, in the value field and in the candidate combo alike.
+    #[test]
+    fn input_typed_back_to_the_shown_value_is_no_change() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        let shown = ConfigListPanel::text_of(panel.edit);
+        type_into_value(&panel, "1500");
+        assert!(panel.has_unsaved_changes());
+        type_into_value(&panel, &shown);
+        assert!(!panel.has_unsaved_changes(), "typed back to {shown:?}");
+
+        let key = panel
+            .shown
+            .borrow()
+            .iter()
+            .find(|spec| candidates(spec).is_some_and(|o| o.len() >= 2) && !is_read_only(spec))
+            .map(|spec| spec.key)
+            .expect("no editable key with candidates");
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, key);
+        let choose = |index: usize| unsafe {
+            SendMessageW(
+                panel.combo,
+                CB_SETCURSEL,
+                Some(WPARAM(index)),
+                Some(LPARAM(0)),
+            );
+            panel.on_command(panel.container, ID_CL_COMBO, CBN_SELCHANGE);
+        };
+        let original =
+            usize::try_from(unsafe { SendMessageW(panel.combo, CB_GETCURSEL, None, None).0 })
+                .unwrap_or(0);
+        choose(if original == 0 { 1 } else { 0 });
+        assert!(panel.has_unsaved_changes(), "{key}: another candidate");
+        choose(original);
+        assert!(!panel.has_unsaved_changes(), "{key}: back to the shown one");
     }
 
     /// When a row is selected again, the previous row's unapplied input is not carried over. It is
