@@ -37,7 +37,9 @@ use crate::domain::config::{
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into a band of 100 per panel (the 2300s are in use).
@@ -59,23 +61,23 @@ pub const ID_RADIO_NEW_TAB_POSITION_ADJACENT: i32 = 2412;
 // look only at this table** (the same style as `panel_layout.rs` / `panel_startup.rs`; if the
 // coordinates were written in both, whoever added a row would fix only one of them and the panel
 // would break on a DPI change).
-const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 20);
-const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 40, CONTENT_W, 24);
-const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 68, CONTENT_W, 24);
-const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 24);
+const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
+const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (CONTENT_X, 36, CONTENT_W, 24);
+const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (CONTENT_X, 64, CONTENT_W, 24);
+const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (CONTENT_X, 96, CONTENT_W, 24);
 // The group for the insertion position (#1994). Put between the group of new tabs and the group of
 // "after closing a tab".
-const ROW_NEW_TAB_POSITION_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
-const ROW_NEW_TAB_POSITION_END: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 24);
-const ROW_NEW_TAB_POSITION_ADJACENT: (i32, i32, i32, i32) = (16, 192, CONTENT_W, 24);
+const ROW_NEW_TAB_POSITION_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 136, CONTENT_W, 20);
+const ROW_NEW_TAB_POSITION_END: (i32, i32, i32, i32) = (CONTENT_X, 160, CONTENT_W, 24);
+const ROW_NEW_TAB_POSITION_ADJACENT: (i32, i32, i32, i32) = (CONTENT_X, 188, CONTENT_W, 24);
 // The separation of the groups is handled by the label row of "after closing a tab" (the same
 // style as `panel_layout.rs`).
-const ROW_CLOSE_FOCUS_LABEL: (i32, i32, i32, i32) = (16, 232, CONTENT_W, 20);
-const ROW_CLOSE_FOCUS_RIGHT: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 24);
-const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (16, 284, CONTENT_W, 24);
-const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (16, 312, CONTENT_W, 24);
-const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (16, 340, CONTENT_W, 24);
-const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (16, 368, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 228, CONTENT_W, 20);
+const ROW_CLOSE_FOCUS_RIGHT: (i32, i32, i32, i32) = (CONTENT_X, 252, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (CONTENT_X, 280, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (CONTENT_X, 308, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (CONTENT_X, 336, CONTENT_W, 24);
+const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (CONTENT_X, 364, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`TabPanel::controls_in_row_order`] as an **array of the same length**, so adding to only one of
@@ -564,7 +566,7 @@ impl SettingsPanel for TabPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+    use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// Every fixed message of this panel fits its control in every catalog, at every common DPI
@@ -736,8 +738,8 @@ mod tests {
             bottom = row.1 + row.3;
         }
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} exceeds the top edge {BUTTON_AREA_TOP} of the button area"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} exceeds the top edge {CONTENT_BOTTOM} of the button area"
         );
     }
 

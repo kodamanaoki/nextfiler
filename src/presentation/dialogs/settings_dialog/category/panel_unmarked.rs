@@ -26,7 +26,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 3600s are Layout).
@@ -59,18 +61,18 @@ fn unmarked_label(action: UnmarkedAction) -> String {
 
 // The height of a label that wraps is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
 // 96dpi). **If too little is taken, the overflowing lines are silently cut off below the frame**,
-// so `the_labels_fit_in_every_catalog` measures every catalog. The content stops 12px above the
-// bottom of the panel area (`layout::BUTTON_AREA_TOP`). `every_control_fits_inside_the_panel` pins
-// it.
+// so `the_labels_fit_in_every_catalog` measures every catalog. The content stops at the
+// bottom of the content frame (`layout::CONTENT_BOTTOM`).
+// `every_control_fits_inside_the_panel` pins it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
 /// The heading takes 2 lines.
-const LABEL: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
+const LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 /// height is automatic).
-const COMBO: (i32, i32, i32, i32) = (16, 56, CONTENT_W, 200);
+const COMBO: (i32, i32, i32, i32) = (CONTENT_X, 56, CONTENT_W, 200);
 /// The description goes below, leaving the **closed** height of the combo. It takes 6 lines.
-const DESC: (i32, i32, i32, i32) = (16, 84, CONTENT_W, LABEL_LINE_H * 6);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 84, CONTENT_W, LABEL_LINE_H * 6);
 
 /// All the ids that font application and re-layout touch.
 const UNMARKED_IDS: [i32; 3] = [ID_UNMARKED_LABEL, ID_UNMARKED_COMBO, ID_UNMARKED_DESC];
@@ -308,14 +310,15 @@ mod tests {
         assert_eq!(unique.len(), choices.len(), "{choices:?}");
     }
 
-    /// All the controls fit inside the panel area (`BUTTON_AREA_TOP` high) and are lined up
-    /// from top to bottom without overlapping. **A STATIC silently cuts off whatever height is
-    /// lacking.** The bottom 12px is margin.
+    /// All the controls fit inside the panel area (`PANEL_H` high, controls end at
+    /// `CONTENT_BOTTOM`) and are lined up from top to bottom without overlapping. **A STATIC
+    /// silently cuts off whatever height is lacking.** The margin at the bottom is inside
+    /// `CONTENT_BOTTOM`.
     #[test]
     fn every_control_fits_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
-        let bottom = BUTTON_AREA_TOP - 12;
+        let bottom = CONTENT_BOTTOM;
         // The combo's rectangle height includes the dropdown part, so look at the closed height
         // (≈ 24px).
         let combo_closed = (COMBO.0, COMBO.1, COMBO.2, 24);

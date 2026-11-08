@@ -20,7 +20,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::infrastructure::explorer_verb::{ExplorerVerbRegistrar, HkcuVerbRegistrar};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The control ids are divided into a band of 100 per panel (the 3800s were free).
@@ -30,8 +32,8 @@ pub const ID_EXPLORER_CHECK: i32 = 3801;
 // The rectangles of the rows (at 96 dpi, `(x, y, width, height)`). **`create_with` and
 // `reposition` look only at this table.** The heights were chosen by running
 // `the_labels_fit_in_every_catalog` (the text is measured in every catalog, not estimated).
-const ROW_DESC: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 150);
-const ROW_CHECK: (i32, i32, i32, i32) = (16, 174, CONTENT_W, 24);
+const ROW_DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 150);
+const ROW_CHECK: (i32, i32, i32, i32) = (CONTENT_X, 170, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order.
 const ROWS: [(i32, i32, i32, i32); 2] = [ROW_DESC, ROW_CHECK];
@@ -211,7 +213,7 @@ mod tests {
     /// panel. The count is matched against `EXPLORER_IDS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert_eq!(
             ROWS.len(),
@@ -230,8 +232,8 @@ mod tests {
             previous_bottom = previous_bottom.max(y + height);
         }
         assert!(
-            previous_bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
+            previous_bottom <= CONTENT_BOTTOM,
+            "the bottom edge {previous_bottom} exceeds the panel height {CONTENT_BOTTOM}"
         );
     }
 

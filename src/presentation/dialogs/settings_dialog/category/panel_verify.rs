@@ -22,7 +22,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+    CONTENT_RIGHT, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -41,8 +41,8 @@ const BST_UNCHECKED: usize = 0;
 
 // 96dpi-based. The description height is checked against every catalog by
 // `the_labels_fit_in_every_catalog`.
-const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
-const MOVE_CHECK: (i32, i32, i32, i32) = (16, 36, CONTENT_W, 20);
+const CHECK: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
+const MOVE_CHECK: (i32, i32, i32, i32) = (CONTENT_X, 36, CONTENT_W, 20);
 const DESC: (i32, i32, i32, i32) = (34, 62, CONTENT_RIGHT - 34, 220);
 
 const ALL_IDS: [i32; 3] = [ID_VERIFY_CHECK, ID_VERIFY_DESC, ID_VERIFY_MOVE_CHECK];

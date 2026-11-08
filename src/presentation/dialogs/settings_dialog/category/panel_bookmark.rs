@@ -23,7 +23,9 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_BM_LISTBOX: i32 = 700;
@@ -52,14 +54,14 @@ const BST_UNCHECKED: usize = 0;
 /// cascading menu (#1359).
 const CASCADE_MARK: &str = " ▸";
 
-const BM_LISTBOX_X: i32 = 16;
-const BM_LISTBOX_Y: i32 = 16;
+const BM_LISTBOX_X: i32 = CONTENT_X;
+const BM_LISTBOX_Y: i32 = 12;
 // `layout::CONTENT_W` (568)
 const BM_LISTBOX_W: i32 = CONTENT_W;
 const BM_LISTBOX_H: i32 = 250;
-const BM_BTN_Y: i32 = BM_LISTBOX_Y + BM_LISTBOX_H + 12; // 278
+const BM_BTN_Y: i32 = BM_LISTBOX_Y + BM_LISTBOX_H + 12; // 274
 const BM_BTN_H: i32 = 30;
-const BM_BTN_ADD_X: i32 = 16;
+const BM_BTN_ADD_X: i32 = CONTENT_X;
 const BM_BTN_ADD_W: i32 = 96;
 const BM_BTN_DELETE_X: i32 = BM_BTN_ADD_X + BM_BTN_ADD_W + 8; // 120
 const BM_BTN_DELETE_W: i32 = 96;

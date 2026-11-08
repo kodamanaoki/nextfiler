@@ -15,7 +15,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_X, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // The 400s were taken over from the "View" panel along with the id values (the vacant numbers are
@@ -30,11 +30,11 @@ pub const ID_CHECK_FOLDER_BAR: i32 = 3600;
 // The row rectangles (96dpi-based, `(x, y, width, height)`). **`create` and `reposition` look only
 // at this table** (if the coordinates were written in both, whoever adds a row would fix only one
 // of them and the panel would break on a DPI change; #1505).
-const ROW_DUAL_PANE: (i32, i32, i32, i32) = (16, 16, 300, 24);
-const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 48, 300, 24);
-const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
-const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
-const ROW_FOLDER_BAR: (i32, i32, i32, i32) = (16, 144, 300, 24);
+const ROW_DUAL_PANE: (i32, i32, i32, i32) = (CONTENT_X, 12, 300, 24);
+const ROW_TREE_VIEW: (i32, i32, i32, i32) = (CONTENT_X, 44, 300, 24);
+const ROW_TOOLBAR: (i32, i32, i32, i32) = (CONTENT_X, 76, 300, 24);
+const ROW_STATUS_BAR: (i32, i32, i32, i32) = (CONTENT_X, 108, 300, 24);
+const ROW_FOLDER_BAR: (i32, i32, i32, i32) = (CONTENT_X, 140, 300, 24);
 
 /// The row rectangles in creation order. `reposition` pairs them with
 /// [`LayoutPanel::controls_in_row_order`] as an **array of the same length**, so growing only one
@@ -242,7 +242,7 @@ mod tests {
     /// added but forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert_eq!(
             ROWS.len(),
@@ -262,8 +262,8 @@ mod tests {
             previous_bottom = y + height;
         }
         assert!(
-            previous_bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
+            previous_bottom <= CONTENT_BOTTOM,
+            "the bottom edge {previous_bottom} exceeds the panel height {CONTENT_BOTTOM}"
         );
     }
 

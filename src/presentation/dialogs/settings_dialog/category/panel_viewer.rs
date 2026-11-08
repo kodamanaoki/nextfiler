@@ -39,7 +39,7 @@ use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
 use crate::presentation::dialogs::settings_dialog::layout::{
-    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -63,9 +63,9 @@ pub const ID_VIEWER_BTN_RULE_DOWN: i32 = 1010;
 // The height of a label that wraps is taken as an integer multiple of `LABEL_LINE_H` (20px at
 // 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
 // the number of lines is pinned by `the_labels_fit_in_every_catalog`.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 4);
-const RULES_LABEL: (i32, i32, i32, i32) = (16, 96, CONTENT_W, LABEL_LINE_H * 3);
-const LISTBOX: (i32, i32, i32, i32) = (16, 160, CONTENT_W, 170);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, LABEL_LINE_H * 4);
+const RULES_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 96, CONTENT_W, LABEL_LINE_H * 3);
+const LISTBOX: (i32, i32, i32, i32) = (CONTENT_X, 160, CONTENT_W, 170);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8;
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 112;
@@ -76,8 +76,8 @@ const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8;
 const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8;
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8;
 /// The fallback heading is 1 line.
-const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 20);
-const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, BROWSE_FIELD_W, 24);
+const LABEL: (i32, i32, i32, i32) = (CONTENT_X, BTN_Y + BTN_H + 12, CONTENT_W, 20);
+const EDIT: (i32, i32, i32, i32) = (CONTENT_X, LABEL.1 + 24, BROWSE_FIELD_W, 24);
 // Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
 // CONTENT_RIGHT, aligned with the input field.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, EDIT.1, BROWSE_W, 24);

@@ -23,7 +23,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 3200s are the preview).
@@ -36,15 +38,15 @@ pub const ID_EDIT_PREVIEW_EXCLUDES: i32 = 3204;
 // The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
 // `reposition` look only at this table** (this avoids the breakage on a DPI change that coordinates
 // written twice caused in the old "View" panel, #1505).
-const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
-const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 47, CONTENT_W, 40);
-const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 91, 120, 24);
+const ROW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 24);
+const ROW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 43, CONTENT_W, 40);
+const ROW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 87, 120, 24);
 // A description that wraps. Its height is an integer multiple of `LABEL_LINE_H`, decided by the
 // **bulkiest language** (`the_labels_fit_in_every_catalog` measures every catalog).
-const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (16, 131, CONTENT_W, LABEL_LINE_H * 5);
-// A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`).
-const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 235, CONTENT_W, 243);
+const ROW_EXCLUDES_DESC: (i32, i32, i32, i32) = (CONTENT_X, 127, CONTENT_W, LABEL_LINE_H * 5);
+// A multi-line input, one pattern per line. It ends at the bottom of the content frame
+// (`CONTENT_BOTTOM`).
+const ROW_EXCLUDES_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 231, CONTENT_W, 223);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`PreviewPanel::controls_in_row_order`] as an **array of the same length**, so growing only
@@ -406,7 +408,7 @@ mod tests {
     /// fails when a control is added and forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert_eq!(
             ROWS.len(),
@@ -425,8 +427,8 @@ mod tests {
             previous_bottom = y + height;
         }
         assert!(
-            previous_bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
+            previous_bottom <= CONTENT_BOTTOM,
+            "the bottom edge {previous_bottom} exceeds the panel height {CONTENT_BOTTOM}"
         );
     }
 

@@ -29,7 +29,9 @@ use crate::infrastructure::auth::dpapi_secret_store::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_GD_DESC_LABEL: i32 = 800;
@@ -77,11 +79,11 @@ const CB_GETCURSEL: u32 = 0x0147;
 
 // The rectangles of the credential rows (at 96 DPI, `(x, y, width, height)`). **`create` and
 // `reposition` both look at these constants**, so one of them cannot be fixed without the other.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 56);
-const CLIENT_ID_LABEL: (i32, i32, i32, i32) = (16, 80, 200, 20);
-const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (16, 104, CONTENT_W, 24);
-const SECRET_LABEL: (i32, i32, i32, i32) = (16, 140, 200, 20);
-const SECRET_EDIT: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 24);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 56);
+const CLIENT_ID_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 80, 200, 20);
+const CLIENT_ID_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 104, CONTENT_W, 24);
+const SECRET_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 140, 200, 20);
+const SECRET_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 164, CONTENT_W, 24);
 
 /// The description label of the export formats (based on 96 DPI). It starts below the credential
 /// input fields.
@@ -91,15 +93,15 @@ const SECRET_EDIT: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 24);
 /// choosing**, that CSV / TSV become only the first sheet — silently vanishes. The leftover height
 /// is just blank and harmless (the same idea as the general cloud description taking 56px for 2
 /// lines).
-const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, CONTENT_W, 66);
+const EXPORT_DESC: (i32, i32, i32, i32) = (CONTENT_X, 200, CONTENT_W, 66);
 /// The y coordinate of one format row (based on 96 DPI). Document / Spreadsheet / Slides /
 /// Drawing.
 ///
 /// The bottom edge of the closed combo in the last row (368 + 24) fits short of the OK / Cancel
-/// band (`BUTTON_AREA_TOP`).
+/// band (`CONTENT_BOTTOM`).
 const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
 /// The rectangle of a label (x, width, height). y is [`EXPORT_ROW_Y`].
-const EXPORT_LABEL: (i32, i32, i32) = (16, 190, 20);
+const EXPORT_LABEL: (i32, i32, i32) = (CONTENT_X, 190, 20);
 /// The rectangle of a combo (x, width, height). **The height includes the dropdown part** (the
 /// `CBS_DROPDOWNLIST` convention; the closed height is automatic). y is raised 2px from
 /// [`EXPORT_ROW_Y`] (to align with the glyphs of the label).

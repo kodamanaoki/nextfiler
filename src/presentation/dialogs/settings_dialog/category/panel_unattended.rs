@@ -8,7 +8,7 @@
 //! **"Confirmations" is a group**, and under it the side that **adds** confirmations
 //! ([`panel_confirm_before`](super::panel_confirm_before), #1484) and the side that **removes**
 //! them (this one) sit next to each other. It was not fit into a single panel because the height
-//! was not enough (the panel area is `BUTTON_AREA_TOP` high, and the unattended mode alone uses
+//! was not enough (the panel area is `PANEL_H` high, controls end at `CONTENT_BOTTOM`, and the unattended mode alone uses
 //! 378px);
 //! putting them **under the same branch** keeps #1448's point that "if the settings that add and
 //! the settings that remove confirmations are in different places, the user finds only one of
@@ -35,7 +35,9 @@ use crate::domain::job_ui::UnattendedPolicy;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band per panel (the 1600s are file operations, the 1800s the
@@ -71,21 +73,21 @@ fn choice_label(choice: Option<UnattendedPolicy>) -> String {
 // The line pitch is 20px at 96dpi. The heights below are the smallest multiples of it that hold
 // every catalog: `the_labels_fit_in_every_catalog` measures the text with the real fonts at every
 // common DPI, so a longer text fails there instead of being cut off on a real machine.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 100);
 // **Room for 2 lines.** The en text (`Unattended mode (what to do when an item has the same name)`)
 // is the longest in this panel, and in the measurement (144DPI / Yu Gothic UI) it fit in exactly 1
 // line in width but with **0px of slack**. If a few characters are added to the text, or on a
 // setup where the UI font is one size larger, it becomes 2 lines, and STATIC silently clips the
 // overflowing line.
-const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 40);
+const UNATTENDED_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 120, CONTENT_W, 40);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, CONTENT_W, 200);
+const UNATTENDED_COMBO: (i32, i32, i32, i32) = (CONTENT_X, 164, CONTENT_W, 200);
 // The description sits below the combo, leaving room for its **closed** height. It gets room for
 // **9 lines** — the en text measured 8 lines (144DPI / Yu Gothic UI), and with room for 7 lines
 // (=140) the last word was cut off. ja is 6 lines, so **you cannot notice it by looking only at
 // Japanese**. STATIC does not draw the leftover height, but it silently cuts lines that do not fit.
-const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, CONTENT_W, 180);
+const UNATTENDED_DESC: (i32, i32, i32, i32) = (CONTENT_X, 198, CONTENT_W, 180);
 
 const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_DESC_LABEL,

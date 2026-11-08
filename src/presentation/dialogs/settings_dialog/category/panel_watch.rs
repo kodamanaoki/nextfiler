@@ -30,7 +30,9 @@ use crate::domain::config::{
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1300s are settings export/import).
@@ -51,20 +53,20 @@ pub const ID_WATCH_CLOSE_TAB_CHECK: i32 = 1407;
 // error as the migemo panel stepped on in #867). The wording has been shortened too, but the
 // height is decided by the **bulkiest language** — English has more characters per line, so its
 // line count tends to grow.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 100);
-const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 120, CONTENT_W, 20);
-const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 142, 120, 24);
-const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 174, CONTENT_W, 40);
-const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 218, 120, 24);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 100);
+const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 120, CONTENT_W, 20);
+const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 142, 120, 24);
+const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 174, CONTENT_W, 40);
+const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 218, 120, 24);
 // **Takes 2 lines** (with `BS_MULTILINE`). The text is flowed into a width narrower by the check
 // box's box, so it does not fit in a single line. If it were cut at one line, the 2nd line would
 // silently vanish (the same estimate error as stepped on in #1384). The height is decided by the
 // **bulkiest language**, and `the_labels_fit_in_every_catalog` measures every catalog.
-const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 250, CONTENT_W, 40);
-const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 298, CONTENT_W, 40);
-// A multi-line input, one pattern per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`).
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 342, CONTENT_W, 136);
+const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (CONTENT_X, 250, CONTENT_W, 40);
+const EXCLUDES_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 298, CONTENT_W, 40);
+// A multi-line input, one pattern per line. It ends at the bottom of the content frame
+// (`CONTENT_BOTTOM`).
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 342, CONTENT_W, 112);
 
 const ALL_IDS: [i32; 8] = [
     ID_WATCH_DESC_LABEL,
@@ -483,7 +485,7 @@ mod tests {
     /// #867 / migemo).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         let rows = [
             ("description", DESC),
@@ -509,8 +511,8 @@ mod tests {
 
         let bottom = EXCLUDES_EDIT.1 + EXCLUDES_EDIT.3;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} sticks out into the OK/Cancel area ({BUTTON_AREA_TOP})"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} sticks out into the OK/Cancel area ({CONTENT_BOTTOM})"
         );
     }
 }

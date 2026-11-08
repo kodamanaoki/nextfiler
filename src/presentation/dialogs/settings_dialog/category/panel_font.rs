@@ -11,7 +11,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_X, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_FONT_FAMILY_LABEL: i32 = 600;
@@ -47,10 +47,10 @@ pub struct FontPanel {
 
 // The rectangles of the controls (96 DPI, `(x, y, width, height)`). `create` and `reposition` both
 // look at these constants.
-const FAMILY_LABEL: (i32, i32, i32, i32) = (16, 16, 100, 20);
-const FAMILY_EDIT: (i32, i32, i32, i32) = (16, 40, 240, 24);
-const SIZE_LABEL: (i32, i32, i32, i32) = (16, 76, 100, 20);
-const SIZE_EDIT: (i32, i32, i32, i32) = (16, 100, 60, 24);
+const FAMILY_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, 100, 20);
+const FAMILY_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 36, 240, 24);
+const SIZE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 72, 100, 20);
+const SIZE_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 96, 60, 24);
 
 /// Creates the controls of the Font panel.
 pub fn create(

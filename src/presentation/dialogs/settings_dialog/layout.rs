@@ -56,8 +56,8 @@ pub const DIALOG_CLIENT_WIDTH: i32 = PANEL_X + CONTENT_RIGHT + OUTER_MARGIN; // 
 /// The width handed to `DialogHelper::right_aligned_button_xs`. The helper keeps its own
 /// `MARGIN_RIGHT` from the width it is given, so this width is shortened by the rest of
 /// [`OUTER_MARGIN`].
-pub const BUTTON_ROW_WIDTH: i32 =
-    DIALOG_CLIENT_WIDTH - (OUTER_MARGIN - crate::presentation::dialogs::dialog_helper::MARGIN_RIGHT);
+pub const BUTTON_ROW_WIDTH: i32 = DIALOG_CLIENT_WIDTH
+    - (OUTER_MARGIN - crate::presentation::dialogs::dialog_helper::MARGIN_RIGHT);
 
 /// The width of a "Browse..." button at the right end of a row. German needs the most.
 pub const BROWSE_W: i32 = 128;
@@ -86,14 +86,21 @@ mod tests {
         let (tree_x, tree_y, tree_w, tree_h) = TREE_RECT;
         assert_eq!(tree_x, OUTER_MARGIN, "tree left");
         assert_eq!(tree_y, OUTER_MARGIN, "tree top");
-        assert_eq!(PANEL_X + CONTENT_X - (tree_x + tree_w), TREE_GAP, "tree to content");
+        assert_eq!(
+            PANEL_X + CONTENT_X - (tree_x + tree_w),
+            TREE_GAP,
+            "tree to content"
+        );
         assert_eq!(PANEL_Y + PANEL_TOP, OUTER_MARGIN, "content top");
         assert_eq!(
             DIALOG_CLIENT_WIDTH - (PANEL_X + CONTENT_RIGHT),
             OUTER_MARGIN,
             "content right"
         );
-        assert!(PANEL_X + PANEL_W <= DIALOG_CLIENT_WIDTH, "container inside the client");
+        assert!(
+            PANEL_X + PANEL_W <= DIALOG_CLIENT_WIDTH,
+            "container inside the client"
+        );
         assert_eq!(
             tree_y + tree_h,
             PANEL_Y + CONTENT_BOTTOM,

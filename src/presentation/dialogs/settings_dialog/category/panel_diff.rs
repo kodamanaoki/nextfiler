@@ -25,7 +25,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
 use crate::presentation::dialogs::settings_dialog::layout::{
-    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -39,14 +39,14 @@ pub const ID_DIFF_HINT_LABEL: i32 = 2904;
 pub const ID_DIFF_DETECTED_LABEL: i32 = 2905;
 
 // The line pitch is 20px at 96dpi.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 80);
-const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 100, 300, 20);
-const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 124, BROWSE_FIELD_W, 24);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 80);
+const COMMAND_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 100, 300, 20);
+const COMMAND_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 124, BROWSE_FIELD_W, 24);
 // Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
 // CONTENT_RIGHT, aligned with the input field.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 124, BROWSE_W, 24);
-const HINT_LABEL: (i32, i32, i32, i32) = (16, 156, CONTENT_W, 20);
-const DETECTED_LABEL: (i32, i32, i32, i32) = (16, 178, CONTENT_W, 40);
+const HINT_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 156, CONTENT_W, 20);
+const DETECTED_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 178, CONTENT_W, 40);
 
 const ALL_IDS: [i32; 6] = [
     ID_DIFF_DESC_LABEL,

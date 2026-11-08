@@ -18,7 +18,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+    CONTENT_RIGHT, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -36,7 +36,7 @@ const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
 // 96dpi-based.
-const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const CHECK: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
 // Two rows: the "Everything is not running" message wraps in some catalogs.
 const STATUS: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 40);
 const DESC: (i32, i32, i32, i32) = (34, 80, CONTENT_RIGHT - 34, 200);

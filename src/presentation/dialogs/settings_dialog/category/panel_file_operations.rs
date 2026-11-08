@@ -18,7 +18,7 @@
 //! convention of [`SettingsPanel::write_to_config`]) — never stepping on a key they do not own.
 //!
 //! It was not fit into a single page because the panel area's height was not enough. Against the
-//! panel area (`BUTTON_AREA_TOP` at 96dpi), the two ACL combos plus the description already use
+//! panel area (`CONTENT_BOTTOM` at 96dpi), the two ACL combos plus the description already use
 //! 394px, and the tolerance row
 //! (label + numeric input + description) does not fit. This is the same reason and the same shape
 //! as #1448 splitting "Confirmations" into two pages.
@@ -33,7 +33,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel (the 1500s are icons).
@@ -78,13 +80,13 @@ fn move_label(choice: MoveAclChoice) -> String {
 // The line pitch is 20px at 96dpi. The heights below are the smallest multiples of it that hold
 // every catalog: `the_labels_fit_in_every_catalog` measures the text with the real fonts at every
 // common DPI, so a longer text fails there instead of being cut off on a real machine.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 160);
-const COPY_LABEL: (i32, i32, i32, i32) = (16, 180, CONTENT_W, 20);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 160);
+const COPY_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 180, CONTENT_W, 20);
 // The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const COPY_COMBO: (i32, i32, i32, i32) = (16, 202, CONTENT_W, 200);
-const MOVE_LABEL: (i32, i32, i32, i32) = (16, 234, CONTENT_W, 20);
-const MOVE_COMBO: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 200);
+const COPY_COMBO: (i32, i32, i32, i32) = (CONTENT_X, 202, CONTENT_W, 200);
+const MOVE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 234, CONTENT_W, 20);
+const MOVE_COMBO: (i32, i32, i32, i32) = (CONTENT_X, 256, CONTENT_W, 200);
 
 const ALL_IDS: [i32; 5] = [
     ID_FILEOPS_DESC_LABEL,

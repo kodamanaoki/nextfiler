@@ -18,7 +18,9 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into a band of one hundred per panel. Up to the 2600s is used, so this is
@@ -29,11 +31,11 @@ pub const ID_GLOBAL_HIDE_PATTERNS_EDIT: i32 = 2702;
 
 // The description gets room for **6 lines** (decided by the language that takes the most space,
 // as `the_labels_fit_in_every_catalog` measures).
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 120);
-const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 40);
-// Multi-line input with one pattern per line. The bottom edge stops 8px short of the
-// OK/Cancel area (`BUTTON_AREA_TOP`).
-const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 188, CONTENT_W, 290);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 120);
+const PATTERNS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 140, CONTENT_W, 40);
+// Multi-line input with one pattern per line. The bottom edge is at the bottom of the
+// content frame (`CONTENT_BOTTOM`).
+const PATTERNS_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 188, CONTENT_W, 266);
 
 const ALL_IDS: [i32; 3] = [
     ID_GLOBAL_HIDE_DESC_LABEL,
@@ -221,7 +223,7 @@ mod tests {
     /// #867 / migemo).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         let rows = [
             ("description", DESC),
@@ -242,8 +244,8 @@ mod tests {
 
         let bottom = PATTERNS_EDIT.1 + PATTERNS_EDIT.3;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} sticks into the OK/Cancel area ({BUTTON_AREA_TOP})"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} sticks into the OK/Cancel area ({CONTENT_BOTTOM})"
         );
     }
 }

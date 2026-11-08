@@ -35,7 +35,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+    CONTENT_RIGHT, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -61,17 +61,17 @@ const BST_UNCHECKED: usize = 0;
 //
 // The description of the folder modification time (#1486) is 7 lines high; the height is checked
 // against every catalog by `the_labels_fit_in_every_catalog`.
-const DIR_TIMES: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const DIR_TIMES: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
 const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 140);
 // The tolerance (#1485). The description is 10 lines high. **Do not decide by looking only at ja**
 // — even for the same text en overflows first (a shape stepped on twice in #1448), so
 // `the_labels_fit_in_every_catalog` measures every catalog with the real fonts.
 // Details such as "0 means exact" and "3600 means daylight saving time" are left to the docs, and
 // this text is not made longer.
-// It stops short of the OK/Cancel area (`BUTTON_AREA_TOP`).
-const TOLERANCE_LABEL: (i32, i32, i32, i32) = (16, 186, CONTENT_W, 20);
-const TOLERANCE_EDIT: (i32, i32, i32, i32) = (16, 208, 120, 24);
-const TOLERANCE_DESC: (i32, i32, i32, i32) = (16, 238, CONTENT_W, 200);
+// It stops short of the OK/Cancel area (`CONTENT_BOTTOM`).
+const TOLERANCE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 186, CONTENT_W, 20);
+const TOLERANCE_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 208, 120, 24);
+const TOLERANCE_DESC: (i32, i32, i32, i32) = (CONTENT_X, 238, CONTENT_W, 200);
 
 const ALL_IDS: [i32; 5] = [
     ID_TIMESTAMPS_DIR_TIMES_CHECK,
