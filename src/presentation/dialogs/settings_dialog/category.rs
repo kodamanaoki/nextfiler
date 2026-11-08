@@ -670,11 +670,6 @@ mod tests {
             unsafe {
                 let _ = GetWindowRect(control, &mut rc);
             }
-            // A window with no area draws nothing (the font size's up-down control is created at
-            // 0×0 and never aligned to its buddy), so it has no place in the frame.
-            if rc.right == rc.left || rc.bottom == rc.top {
-                continue;
-            }
             let mut points = [
                 POINT {
                     x: rc.left,
