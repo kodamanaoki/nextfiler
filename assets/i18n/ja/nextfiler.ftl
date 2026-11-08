@@ -2078,6 +2078,8 @@ unc-connect-failed = SMB接続に失敗しました: { $message }
 
 # 設定ダイアログ
 dialog-settings-title = 設定
+settings-apply = 適用
+settings-apply-failed = 設定を保存できませんでした: {$message}
 dialog-settings-category-general = 全般
 dialog-settings-category-language = 言語
 dialog-settings-category-view = 表示
@@ -2197,7 +2199,7 @@ settings-config-list-filter = 絞り込み:
 settings-config-list-col-key = キー
 settings-config-list-col-value = 値
 settings-config-list-col-state = 状態
-settings-config-list-btn-apply = 適用
+settings-config-list-btn-apply = 値を設定
 settings-config-list-btn-reset = 既定に戻す
 settings-config-list-btn-open = パネルを開く
 settings-config-list-state-default = 既定

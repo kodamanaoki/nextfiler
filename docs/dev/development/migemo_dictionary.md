@@ -84,8 +84,8 @@ For the detailed setting items, see [Settings specification 1.10](../specs/opera
 
 | Situation | How to trigger a reload |
 | --- | --- |
-| It was placed at a different path | Change the path in the settings dialog and press OK |
-| The previous load had **failed** (you fixed a forgotten placement or a wrong path) | Press OK in the settings dialog (the path need not be changed) |
+| It was placed at a different path | Change the path in the settings dialog and press OK or Apply |
+| The previous load had **failed** (you fixed a forgotten placement or a wrong path) | Press OK or Apply in the settings dialog (the path need not be changed) |
 | Only the **contents** of the dictionary at the same path were replaced | Restart the app |
 
 Only the third is not reflected by OK because it avoids rereading several MB every time OK is pressed while still pointing at the same path

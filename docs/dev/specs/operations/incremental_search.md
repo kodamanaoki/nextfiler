@@ -268,7 +268,7 @@ match_mode = "substring"  # substring match (the default is "prefix" = prefix ma
 - **Values**: `"prefix"` (prefix match, the default) or `"substring"` (substring match). Case does not
   matter. Unset means prefix match. A value that cannot be interpreted is returned to prefix match with a
   warning log (only that item falls to the default; the whole settings are not dragged along).
-- **Applying**: it is re-read at startup and at OK in the settings dialog (re-applying the settings). It
+- **Applying**: it is re-read at startup and at OK or Apply in the settings dialog (re-applying the settings). It
   can also be switched from the "Match anywhere in the file name (substring match)" check box in "Search ›
   Incremental search" of the settings dialog (#2295). Unchecking it does not write the `match_mode` key
   itself (it returns to the default = prefix match). During a search it can be switched temporarily with

@@ -25,8 +25,13 @@ pub trait SettingsPanel {
     /// The HWND of the container panel. Used to switch show/hide when the tree selection changes.
     fn container(&self) -> HWND;
 
-    /// Writes the values of the controls to `config` when OK is pressed (including saving through
-    /// DPAPI). A parent or grouping panel that has no values does nothing.
+    /// Writes the values of the controls to `config`. A parent or grouping panel that has no
+    /// values does nothing.
+    ///
+    /// **It must have no side effects**: no DPAPI, no registry, no message boxes, and no rewriting
+    /// of controls or drafts. It only reads the controls (and drafts) and writes into `config`,
+    /// because the dialog also calls it on a scratch config to detect unapplied changes, so it may
+    /// be called any number of times. Side effects belong in [`after_save`](Self::after_save).
     ///
     /// **A panel that touches the same config section as another panel does clone-modify-write.**
     /// Example: `let mut gd = config.google_drive.clone().unwrap_or_default(); gd.client_id = …;`.
@@ -54,7 +59,24 @@ pub trait SettingsPanel {
     /// A panel that mirrors shared in-memory state (the bookmarks) edits a private draft and
     /// applies its edits to the shared state here, then makes the saved values its new baseline.
     /// It is not called on Cancel, nor when the save fails. The default does nothing.
-    fn after_save(&self) {}
+    ///
+    /// A panel also persists here the state that is not in the config (secrets, the registry) and
+    /// makes the saved values its new baseline. It is called after every successful save (OK and
+    /// Apply), so the dialog may stay open afterwards and the panel keeps being used.
+    ///
+    /// `saved` is the config just written to the file: what every panel's write produced on top
+    /// of the freshly loaded config. A panel that writes only what differs from its baseline
+    /// moves the baseline to what it saved here.
+    fn after_save(&self, _saved: &AppConfig) {}
+
+    /// Returns `true` when state outside the config (what [`write_to_config`](Self::write_to_config)
+    /// cannot show) differs from the panel's baseline: the value when the panel was opened, or the
+    /// one saved by the last [`after_save`](Self::after_save). The default is `false`.
+    ///
+    /// Like `write_to_config`, it must be side-effect free.
+    fn has_unsaved_changes(&self) -> bool {
+        false
+    }
 
     /// Repositions the controls inside the panel when the DPI changes.
     fn reposition(&self, _dpi: u32) {}
@@ -162,16 +184,18 @@ pub mod test_support {
     /// `IsDialogMessageW` looks at is not the class but the styles of the children, so this is
     /// enough.
     ///
-    /// The button row is built too because **the outside of the panel can be where an arrow key
-    /// goes** (#1697). If only the inside of the container were built, even a group that extends
-    /// past the container would go unnoticed, since there would be "nowhere to go". It calls the
-    /// same `create_ok_cancel_buttons` as the real dialog.
+    /// The button row (OK, Cancel, Apply) is built too because **the outside of the panel can be
+    /// where an arrow key goes** (#1697). If only the inside of the container were built, even a
+    /// group that extends past the container would go unnoticed, since there would be "nowhere to
+    /// go". It calls the same `create_ok_cancel_buttons` and `create_apply_button` as the real
+    /// dialog.
     pub struct PanelHost {
         host: HWND,
         start: HWND,
         container: HWND,
         ok: HWND,
         cancel: HWND,
+        apply: HWND,
     }
 
     impl PanelHost {
@@ -226,6 +250,14 @@ pub mod test_support {
             // shape being measured from the real one.
             DialogHelper::create_ok_cancel_buttons(host, 0, 470, 120, 470, HFONT::default(), 96)
                 .expect("cannot create OK / Cancel");
+            let apply = super::super::DialogState::create_apply_button(
+                host,
+                240,
+                470,
+                HFONT::default(),
+                96,
+            )
+            .expect("cannot create Apply");
             let button = |ctrl_id: i32| {
                 unsafe { GetDlgItem(Some(host), ctrl_id) }.expect("button not found")
             };
@@ -236,6 +268,7 @@ pub mod test_support {
                 container,
                 ok: button(id::ID_OK),
                 cancel: button(id::ID_CANCEL),
+                apply,
             }
         }
 
@@ -256,6 +289,11 @@ pub mod test_support {
 
         pub fn cancel(&self) -> HWND {
             self.cancel
+        }
+
+        /// Apply (#3003). Created disabled, as in the real dialog.
+        pub fn apply(&self) -> HWND {
+            self.apply
         }
 
         /// Looks up a control on the container by id.

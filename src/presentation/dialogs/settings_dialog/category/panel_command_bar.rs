@@ -572,6 +572,10 @@ impl SettingsPanel for CommandBarPanel {
         }
     }
 
+    fn after_save(&self, _saved: &Config) {
+        self.draft.borrow_mut().mark_saved();
+    }
+
     fn reposition(&self, dpi: u32) {
         for &(ctrl_id, x, y, width, height) in LAYOUT {
             unsafe {

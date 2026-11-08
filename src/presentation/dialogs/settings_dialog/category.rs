@@ -984,6 +984,89 @@ mod tests {
         assert_eq!(manager.get(), before);
     }
 
+    /// An untouched panel reports no change (#3003): what it writes is the same every time, and it
+    /// has nothing unsaved outside the config. A panel that failed either would leave Apply
+    /// enabled from the moment the dialog opens.
+    #[test]
+    fn untouched_panels_report_no_change() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use crate::presentation::windows::window_state::MigemoState;
+
+        let config = AppConfig::default();
+        let manager = Arc::new(RegisteredFolderManager::new());
+        manager.add("C:/a".to_string());
+        let migemo = MigemoState::default();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager: &manager,
+            migemo: &migemo,
+        };
+
+        let written = |panel: &dyn SettingsPanel| {
+            let mut out = config.clone();
+            panel.write_to_config(&mut out);
+            serde_json::to_value(&out).expect("the config does not serialize")
+        };
+        for category in CATEGORIES {
+            let Some(make_panel) = category.make_panel else {
+                continue;
+            };
+            let host = PanelHost::visible();
+            let panel = make_panel(host.container(), HFONT::default(), 96, &deps)
+                .unwrap_or_else(|e| panic!("cannot create the panel of '{}': {e}", category.id));
+            assert_eq!(
+                written(panel.as_ref()),
+                written(panel.as_ref()),
+                "the panel of '{}' writes something different each time",
+                category.id
+            );
+            assert!(
+                !panel.has_unsaved_changes(),
+                "the panel of '{}' has an unsaved change before any edit",
+                category.id
+            );
+        }
+    }
+
+    /// No control inside a panel uses an id of the button row (#3003). A panel's `WM_COMMAND`
+    /// reaches the dialog with the control's own id, so a shared id would press OK, Cancel or
+    /// Apply.
+    #[test]
+    fn no_panel_control_uses_the_button_row_ids() {
+        use crate::presentation::constants::id;
+        use crate::presentation::dialogs::settings_dialog::layout::ID_SETTINGS_APPLY;
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use crate::presentation::windows::window_state::MigemoState;
+        use windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID;
+
+        let config = AppConfig::default();
+        let manager = Arc::new(RegisteredFolderManager::new());
+        let migemo = MigemoState::default();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager: &manager,
+            migemo: &migemo,
+        };
+        let reserved = [id::ID_OK, id::ID_CANCEL, ID_SETTINGS_APPLY];
+
+        for category in CATEGORIES {
+            let Some(make_panel) = category.make_panel else {
+                continue;
+            };
+            let host = PanelHost::visible();
+            make_panel(host.container(), HFONT::default(), 96, &deps)
+                .unwrap_or_else(|e| panic!("cannot create the panel of '{}': {e}", category.id));
+            for control in host.controls() {
+                let ctrl_id = unsafe { GetDlgCtrlID(control) };
+                assert!(
+                    !reserved.contains(&ctrl_id),
+                    "a control of '{}' uses the button row id {ctrl_id}",
+                    category.id
+                );
+            }
+        }
+    }
+
     /// A category that has no panel (`EmptyPanel`) always has children.
     ///
     /// A `make_panel: None` without children becomes a "dead-end node that shows nothing when

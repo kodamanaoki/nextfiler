@@ -2091,6 +2091,8 @@ unc-connect-failed = SMB connection failed: { $message }
 
 # Settings Dialog
 dialog-settings-title = Settings
+settings-apply = Apply
+settings-apply-failed = Could not save the settings: {$message}
 dialog-settings-category-general = General
 dialog-settings-category-language = Language
 dialog-settings-category-view = View
@@ -2210,7 +2212,7 @@ settings-config-list-filter = Filter:
 settings-config-list-col-key = Key
 settings-config-list-col-value = Value
 settings-config-list-col-state = State
-settings-config-list-btn-apply = Apply
+settings-config-list-btn-apply = Set
 settings-config-list-btn-reset = Reset to default
 settings-config-list-btn-open = Open panel
 settings-config-list-state-default = Default

@@ -253,6 +253,12 @@ impl KeymapDraft {
         !same_multiset(&self.bindings, &self.initial)
     }
 
+    /// Makes the current bindings the baseline `is_dirty` compares with, after they were saved
+    /// (Apply keeps the dialog open, #3003). Reverting afterwards is a change again.
+    pub fn mark_saved(&mut self) {
+        self.initial = self.bindings.clone();
+    }
+
     /// Builds `[keybindings]` from the difference from the default. `None` if there is no
     /// difference (the section is not written at all).
     pub fn to_entries(&self) -> Option<BTreeMap<String, KeybindingEntry>> {
@@ -870,6 +876,23 @@ mod tests {
         assert!(d.is_dirty());
         d.reset_all();
         assert!(!d.is_dirty());
+    }
+
+    /// After a save the saved bindings are the baseline: reverting to the opened ones is a change
+    /// again (Apply keeps the dialog open, #3003).
+    #[test]
+    fn a_saved_draft_is_dirty_again_when_reverted() {
+        let mut d = KeymapDraft::from_config(&AppConfig::default());
+        d.assign(
+            one(Chord::plain(KEY_J)),
+            ScopeChoice::Both,
+            builtin(menu::IDM_DIR_NEW),
+        )
+        .unwrap();
+        d.mark_saved();
+        assert!(!d.is_dirty());
+        d.reset_all();
+        assert!(d.is_dirty());
     }
 
     /// Fails if reset_all keeps the hand-written overrides (does not return to the defaults).

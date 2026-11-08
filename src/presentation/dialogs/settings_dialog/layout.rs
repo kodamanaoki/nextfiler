@@ -1,11 +1,11 @@
 // Layout constants (at the 96 DPI baseline)
 //
 // The frame (#3004): the tree and the panel content keep [`OUTER_MARGIN`] from the left, top and
-// right edges of the client area, and the OK / Cancel row keeps it from the right edge. Vertically
-// the button band uses the smaller [`BUTTON_MARGIN`] — above and below the buttons, and between the
-// content and the band — because the height cannot grow (#2601: about 545 is what fits a 1366×768
-// work area at 125%): every pixel of margin comes out of the panels' own room, which is why every
-// panel is bounded by [`CONTENT_BOTTOM`].
+// right edges of the client area, and the OK / Cancel / Apply row keeps it from the right edge.
+// Vertically the button band uses the smaller [`BUTTON_MARGIN`] — above and below the buttons,
+// and between the content and the band — because the height cannot grow (#2601: about 545 is
+// what fits a 1366×768 work area at 125%): every pixel of margin comes out of the panels' own
+// room, which is why every panel is bounded by [`CONTENT_BOTTOM`].
 
 /// The margin between the client edges and the tree, the panel content and the button row.
 pub const OUTER_MARGIN: i32 = 20;
@@ -69,6 +69,23 @@ pub const BROWSE_FIELD_W: i32 = BROWSE_X - 8 - CONTENT_X; // 432
 
 pub const ID_SETTINGS_TREE: i32 = 100;
 
+/// The Apply button (#3003). It sits in the button row with `ID_OK` (1) and `ID_CANCEL` (2), below
+/// the panels' range (100 and up): a panel's `WM_COMMAND` is forwarded to the dialog with its own
+/// id, so an id shared with a panel control would press Apply
+/// (`no_panel_control_uses_the_button_row_ids` in `category.rs`).
+pub const ID_SETTINGS_APPLY: i32 = 3;
+
+/// The width of Apply. German "Übernehmen" needs 101 px in Meiryo UI at 96 DPI, more than the
+/// common `BUTTON_WIDTH` (96) of OK / Cancel.
+pub const APPLY_BUTTON_W: i32 = 112;
+
+/// The widths of the row's buttons, from the left: OK, Cancel, Apply.
+pub const BUTTON_WIDTHS: [i32; 3] = [
+    crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH,
+    crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH,
+    APPLY_BUTTON_W,
+];
+
 /// The base of the category panel container IDs. `ID_PANEL_BASE + index` (index is the position in
 /// [`CATEGORIES`](super::category::CATEGORIES)) is the ID of each container.
 pub const ID_PANEL_BASE: i32 = 200;
@@ -120,12 +137,30 @@ mod tests {
             "button bottom"
         );
 
-        let xs = DialogHelper::calc_right_aligned_buttons(BUTTON_ROW_WIDTH, 2, 96);
+        let xs = DialogHelper::right_aligned_button_xs(BUTTON_ROW_WIDTH, &BUTTON_WIDTHS, 96);
+        assert_eq!(xs.len(), 3, "OK, Cancel and Apply");
         assert_eq!(
-            DIALOG_CLIENT_WIDTH - (xs[1] + BUTTON_WIDTH),
+            DIALOG_CLIENT_WIDTH - (xs[2] + APPLY_BUTTON_W),
             OUTER_MARGIN,
             "button right"
         );
         assert_eq!(xs[1] - (xs[0] + BUTTON_WIDTH), BUTTON_GAP, "button gap");
+        assert_eq!(xs[2] - (xs[1] + BUTTON_WIDTH), BUTTON_GAP, "button gap");
+        assert!(
+            xs[0] >= PANEL_X + CONTENT_X,
+            "the row starts right of the tree"
+        );
+    }
+
+    /// The labels of the button row fit its buttons in every catalog (#3003).
+    #[test]
+    fn the_button_row_labels_fit_in_every_catalog() {
+        use crate::presentation::dialogs::layout_constants::assert_button_fits_in_every_catalog;
+        for (key, width) in ["common-ok", "common-cancel", "settings-apply"]
+            .into_iter()
+            .zip(BUTTON_WIDTHS)
+        {
+            assert_button_fits_in_every_catalog(key, width);
+        }
     }
 }

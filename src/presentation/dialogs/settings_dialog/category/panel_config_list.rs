@@ -2,12 +2,12 @@
 //! about:config and edits, one at a time, the keys that have no dedicated panel.
 //!
 //! The keys shown in the list are [`config_catalog::CATALOG`]. Edits accumulate in a
-//! [`ConfigDraft`], and on OK **only the changed keys** are written back (if nothing was changed,
-//! the config is not touched).
+//! [`ConfigDraft`], and on OK or Apply **only the changed keys** are written back (if nothing was
+//! changed, the config is not touched).
 //!
 //! **Keys that have a dedicated panel, and arrays of tables, are read-only.** A dedicated panel
-//! writes back its own value from the time it was opened when OK is pressed, so anything written
-//! from the list would be erased. The value is shown, the edit field, [Apply] and [Reset to
+//! writes back its own value from the time it was opened when OK or Apply is pressed, so anything
+//! written from the list would be erased. The value is shown, the edit field, [Set] and [Reset to
 //! default] are disabled, and when there is a dedicated panel only [Open panel] is enabled. The
 //! request to the dialog itself just posts [`WM_SETTINGS_OPEN_CATEGORY`]; receiving it and
 //! switching the selection is the dialog's job.
@@ -112,13 +112,17 @@ pub struct ConfigListPanel {
     /// The list is being rebuilt or a row is being updated. The `LVN_ITEMCHANGED` it causes is
     /// ignored.
     repopulating: Cell<bool>,
-    /// The user changed the value field but has not pressed [Apply] yet.
+    /// The user changed the value field but has not pressed [Set] yet.
     ///
     /// Pressing Enter in the value field runs the dialog's default button (OK). So that input made
-    /// before pressing [Apply] is not silently discarded there, this is committed before OK's save
+    /// before pressing [Set] is not silently discarded there, this is committed before OK's save
     /// (see [`commit_pending`](SettingsPanel::commit_pending); if it is not accepted, nothing is
     /// saved).
     pending: Cell<bool>,
+    /// What the editor showed when it was last filled (`input_text` right after `fill_editor`).
+    /// Typed input that is back to it is not an unsaved change (#3003): `pending` only records
+    /// that a notification came.
+    filled: RefCell<Option<String>>,
 }
 
 /// Creates the controls of the All Settings panel.
@@ -235,6 +239,7 @@ fn build(
         shown: RefCell::new(Vec::new()),
         repopulating: Cell::new(false),
         pending: Cell::new(false),
+        filled: RefCell::new(None),
     };
     panel.populate(None);
     Ok(panel)
@@ -386,7 +391,7 @@ impl ConfigListPanel {
     }
 
     /// Updates the edit field, the buttons and the hint to match the selected key. Because the
-    /// value field is refilled, input that has not been applied with [Apply] is discarded (when a
+    /// value field is refilled, input that has not been applied with [Set] is discarded (when a
     /// row is selected again, the previous row's input is not carried over).
     fn refresh_editor(&self) {
         self.fill_editor();
@@ -409,6 +414,7 @@ impl ConfigListPanel {
                 self.set_enabled(ctrl_id, false);
             }
             self.set_text(ID_CL_EDIT, "");
+            *self.filled.borrow_mut() = None;
             return;
         };
 
@@ -453,6 +459,7 @@ impl ConfigListPanel {
         self.set_enabled(ID_CL_BTN_APPLY, !read_only);
         self.set_enabled(ID_CL_BTN_RESET, !read_only && has_value);
         self.set_enabled(ID_CL_BTN_OPEN, spec.owner.is_some());
+        *self.filled.borrow_mut() = self.input_text(spec);
     }
 
     /// If `combo` is shown, the EDIT is hidden (and vice versa).
@@ -561,7 +568,7 @@ impl SettingsPanel for ConfigListPanel {
         self.draft.borrow().write(config);
     }
 
-    /// Commits input that has not been applied with [Apply] through the same route as [Apply]. If
+    /// Commits input that has not been applied with [Set] through the same route as [Set]. If
     /// it is not accepted, the reason is shown in the message field and this returns `false` (OK
     /// neither saves nor closes).
     fn commit_pending(&self) -> bool {
@@ -579,6 +586,15 @@ impl SettingsPanel for ConfigListPanel {
         let accepted = result.is_ok();
         self.finish(spec, result);
         accepted
+    }
+
+    /// The saved config becomes the draft's base, and the rows show the saved state (Apply keeps
+    /// the dialog open, #3003). The selected key stays selected.
+    fn after_save(&self, saved: &Config) {
+        let keep = self.selected_spec().map(|spec| spec.key);
+        self.draft.borrow_mut().rebase(saved.clone());
+        // `populate` selects the row again and refills the editor, which clears `pending`.
+        self.populate(keep);
     }
 
     fn reposition(&self, dpi: u32) {
@@ -607,6 +623,17 @@ impl SettingsPanel for ConfigListPanel {
                 );
             }
         }
+    }
+
+    /// The value field holds input that has not been confirmed with [Set] yet.
+    fn has_unsaved_changes(&self) -> bool {
+        // Compared with what the editor was filled with, not just "a notification came": typing
+        // a value and then typing the shown one back (or choosing the shown candidate again) is
+        // no change.
+        self.pending.get()
+            && self
+                .selected_spec()
+                .is_some_and(|spec| self.input_text(spec) != *self.filled.borrow())
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -770,7 +797,7 @@ mod tests {
         panel.on_command(panel.container, ID_CL_EDIT, EN_CHANGE);
     }
 
-    /// Even if the value is typed into the field and OK is pressed without [Apply] (Enter in the
+    /// Even if the value is typed into the field and OK is pressed without [Set] (Enter in the
     /// value field is the default button, OK), the input is written rather than discarded.
     #[test]
     fn an_unapplied_input_is_written_on_ok() {
@@ -782,6 +809,93 @@ mod tests {
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(timeout_of(&config), Some(1500));
+    }
+
+    /// After `after_save` the selected row shows the saved value, and nothing is unsaved.
+    #[test]
+    fn after_save_shows_the_saved_state() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        type_into_value(&panel, "1500");
+        assert!(panel.commit_pending());
+        let mut saved = Config::default();
+        panel.write_to_config(&mut saved);
+        panel.after_save(&saved);
+
+        assert!(!panel.has_unsaved_changes());
+        assert_eq!(panel.selected_spec().map(|spec| spec.key), Some(TIMEOUT));
+        use windows::Win32::UI::Controls::LVM_GETITEMTEXTW;
+        let row = panel.selected_row().unwrap();
+        let mut cell = [0u16; 64];
+        let mut item = LVITEMW {
+            iSubItem: 1,
+            pszText: PWSTR(cell.as_mut_ptr()),
+            cchTextMax: cell.len() as i32,
+            ..Default::default()
+        };
+        let length = unsafe {
+            SendMessageW(
+                panel.list,
+                LVM_GETITEMTEXTW,
+                Some(WPARAM(row)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            )
+            .0
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&cell[..usize::try_from(length).unwrap()]),
+            "1500"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_input_is_an_unsaved_change() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        assert!(!panel.has_unsaved_changes());
+        type_into_value(&panel, "1500");
+        assert!(panel.has_unsaved_changes());
+        panel.refresh_editor();
+        assert!(!panel.has_unsaved_changes());
+    }
+
+    /// Input that is back to what the editor showed is no unsaved change (#3003): Apply must turn
+    /// off when an edit is undone by hand, in the value field and in the candidate combo alike.
+    #[test]
+    fn input_typed_back_to_the_shown_value_is_no_change() {
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, TIMEOUT);
+        let shown = ConfigListPanel::text_of(panel.edit);
+        type_into_value(&panel, "1500");
+        assert!(panel.has_unsaved_changes());
+        type_into_value(&panel, &shown);
+        assert!(!panel.has_unsaved_changes(), "typed back to {shown:?}");
+
+        let key = panel
+            .shown
+            .borrow()
+            .iter()
+            .find(|spec| candidates(spec).is_some_and(|o| o.len() >= 2) && !is_read_only(spec))
+            .map(|spec| spec.key)
+            .expect("no editable key with candidates");
+        let host = PanelHost::visible();
+        let panel = panel_with_selected(&host, key);
+        let choose = |index: usize| unsafe {
+            SendMessageW(
+                panel.combo,
+                CB_SETCURSEL,
+                Some(WPARAM(index)),
+                Some(LPARAM(0)),
+            );
+            panel.on_command(panel.container, ID_CL_COMBO, CBN_SELCHANGE);
+        };
+        let original =
+            usize::try_from(unsafe { SendMessageW(panel.combo, CB_GETCURSEL, None, None).0 })
+                .unwrap_or(0);
+        choose(if original == 0 { 1 } else { 0 });
+        assert!(panel.has_unsaved_changes(), "{key}: another candidate");
+        choose(original);
+        assert!(!panel.has_unsaved_changes(), "{key}: back to the shown one");
     }
 
     /// When a row is selected again, the previous row's unapplied input is not carried over. It is
@@ -801,7 +915,7 @@ mod tests {
     }
 
     /// Unapplied input that is not accepted stops OK. The reason appears in the message field just
-    /// as with [Apply], and the input stays in the field (if it were only written to the log and
+    /// as with [Set], and the input stays in the field (if it were only written to the log and
     /// the dialog closed, the input would vanish while looking as if it had been saved).
     #[test]
     fn a_rejected_unapplied_input_stops_ok_and_shows_why() {

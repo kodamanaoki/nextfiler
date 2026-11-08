@@ -11,6 +11,8 @@
 //! (the same shape as #1344). The 4 combos differ only in kind and are built the same way, so the
 //! single [`format_combo`] / [`selected_format`] is run with a type argument.
 
+use std::cell::RefCell;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -116,6 +118,9 @@ pub struct GoogleDrivePanel {
     container: HWND,
     client_id: HWND,
     client_secret: HWND,
+    /// The secret in the DPAPI store as of opening, or as of the last `after_save` (the baseline
+    /// of `has_unsaved_changes`), normalized as `read_edit` returns it.
+    saved_secret: RefCell<Option<String>>,
     export_document: HWND,
     export_spreadsheet: HWND,
     export_presentation: HWND,
@@ -320,10 +325,12 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
+    let saved_secret = RefCell::new(read_edit(client_secret));
     Ok(Box::new(GoogleDrivePanel {
         container: parent,
         client_id,
         client_secret,
+        saved_secret,
         export_document,
         export_spreadsheet,
         export_presentation,
@@ -338,8 +345,6 @@ impl SettingsPanel for GoogleDrivePanel {
 
     fn write_to_config(&self, config: &mut Config) {
         let client_id = read_edit(self.client_id);
-        let client_secret = read_edit(self.client_secret);
-
         let mut gd = config.google_drive.clone().unwrap_or_default();
         gd.client_id = client_id;
         gd.client_secret = None; // no secret is left in the toml
@@ -367,15 +372,23 @@ impl SettingsPanel for GoogleDrivePanel {
                 .to_string(),
         );
         config.google_drive = Some(gd);
+    }
 
-        // client_secret is saved to the DPAPI store (not written to the toml).
+    fn has_unsaved_changes(&self) -> bool {
+        read_edit(self.client_secret) != *self.saved_secret.borrow()
+    }
+
+    fn after_save(&self, _saved: &Config) {
+        // client_secret is saved to the DPAPI store (it is not written to the toml).
+        let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
         let result = match &client_secret {
             Some(secret) => store.save(secret),
             None => store.clear(),
         };
-        if let Err(e) = result {
-            log::error!("Failed to persist Google Drive client_secret: {e}");
+        match result {
+            Ok(()) => *self.saved_secret.borrow_mut() = client_secret,
+            Err(e) => log::error!("Failed to persist Google Drive client_secret: {e}"),
         }
     }
 
@@ -633,5 +646,33 @@ mod tests {
         check::<SpreadsheetFormat>();
         check::<PresentationFormat>();
         check::<DrawingFormat>();
+    }
+
+    /// Typing into the secret field is an unsaved change, and restoring the text clears it. The
+    /// real DPAPI store is only read (at creation); `after_save` is never called here.
+    #[test]
+    fn typing_a_secret_is_an_unsaved_change() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+        use windows::core::HSTRING;
+
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, &Config::default()).unwrap();
+        let secret_edit = host.control(ID_GD_CLIENT_SECRET_EDIT);
+        let original = unsafe {
+            let len = GetWindowTextLengthW(secret_edit);
+            let mut buf = vec![0u16; (len + 1) as usize];
+            GetWindowTextW(secret_edit, &mut buf);
+            String::from_utf16_lossy(&buf[..len as usize])
+        };
+        assert!(!panel.has_unsaved_changes());
+        unsafe {
+            let _ = SetWindowTextW(secret_edit, &HSTRING::from(format!("{original}-typed")));
+        }
+        assert!(panel.has_unsaved_changes());
+        unsafe {
+            let _ = SetWindowTextW(secret_edit, &HSTRING::from(original.as_str()));
+        }
+        assert!(!panel.has_unsaved_changes());
     }
 }

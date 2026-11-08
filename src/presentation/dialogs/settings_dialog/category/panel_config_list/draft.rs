@@ -1,12 +1,13 @@
 //! The state under edit of the "All Settings" panel (pure logic that does not touch Win32).
 //!
-//! Edits are accumulated in [`ConfigDraft`], and when OK is pressed [`ConfigDraft::write`] writes
+//! Edits are accumulated in [`ConfigDraft`], and when OK or Apply is pressed [`ConfigDraft::write`]
+//! writes
 //! **only the changed keys** to `config`. Keys that were not changed are not touched — touching
 //! them could let the list overwrite hand-written values or the results of other panels.
 //!
 //! Keys that have a dedicated panel and arrays of tables are read-only ([`is_read_only`]). A
-//! dedicated panel writes back its own value from the time it was opened when OK is pressed, so
-//! anything written from the list would vanish. The list writes only keys that have no dedicated
+//! dedicated panel writes back its own value from the time it was opened when OK or Apply is
+//! pressed, so anything written from the list would vanish. The list writes only keys that have no dedicated
 //! panel, so it does not depend on the order in which the panels are scanned.
 
 use std::collections::BTreeMap;
@@ -241,6 +242,13 @@ impl ConfigDraft {
         }
     }
 
+    /// Takes the config that was just saved as the new base and drops the edits (they are in the
+    /// file now). A value put back to the one from before the save is an edit again (Apply keeps
+    /// the dialog open, #3003).
+    pub fn rebase(&mut self, saved: AppConfig) {
+        *self = Self::new(saved);
+    }
+
     /// The rows narrowed by a partial match on the key (case-insensitive). The order is that of
     /// [`CATALOG`].
     pub fn rows(&self, filter: &str) -> Vec<&'static ConfigKeySpec> {
@@ -319,7 +327,7 @@ impl ConfigDraft {
         // Even if the same value as the default is put into an unset key, it is not made an
         // explicit value. If it were written, only that key would stop following a future change
         // of the default. The combo opens with the default selected when unset, so merely pressing
-        // [Apply] without changing anything causes this.
+        // [Set] without changing anything causes this.
         if let (Some(effective), Some(wanted)) =
             (spec.effective, value.as_ref().and_then(canonical))
             && self.current_value(spec).is_none()
@@ -392,7 +400,7 @@ mod tests {
 
     /// Applying the same value as the default to an unset key does not write it as an explicit
     /// value (it would stop following a change of the default). The combo opens with the default
-    /// selected when unset, so this happens if [Apply] is pressed as it is.
+    /// selected when unset, so this happens if [Set] is pressed as it is.
     #[test]
     fn applying_the_default_to_an_unset_key_writes_nothing() {
         const KEY: &str = "keyboard_layout";
@@ -406,6 +414,36 @@ mod tests {
         let mut config = AppConfig::default();
         draft.write(&mut config);
         assert_eq!(get(&to_value(&config).unwrap(), KEY), None);
+    }
+
+    /// After a save the saved config is the base: the saved value is no longer an edit, and
+    /// putting the old value back is one (Apply keeps the dialog open, #3003).
+    #[test]
+    fn rebasing_makes_the_old_value_an_edit() {
+        let base = key_value::set(&AppConfig::default(), TIMEOUT, int(1000)).unwrap();
+        let mut draft = ConfigDraft::new(base.clone());
+        draft.apply(TIMEOUT, int(2000)).unwrap();
+        let mut saved = base.clone();
+        draft.write(&mut saved);
+        assert_eq!(get(&to_value(&saved).unwrap(), TIMEOUT), int(2000).as_ref());
+
+        draft.rebase(saved.clone());
+        assert_eq!(draft.state(spec(TIMEOUT)), State::Set);
+        let mut untouched = AppConfig::default();
+        draft.write(&mut untouched);
+        assert_eq!(
+            to_value(&untouched).unwrap(),
+            to_value(&AppConfig::default()).unwrap()
+        );
+
+        draft.apply(TIMEOUT, int(1000)).unwrap();
+        assert_eq!(draft.state(spec(TIMEOUT)), State::Edited);
+        let mut reverted = saved;
+        draft.write(&mut reverted);
+        assert_eq!(
+            get(&to_value(&reverted).unwrap(), TIMEOUT),
+            int(1000).as_ref()
+        );
     }
 
     #[test]
