@@ -58,13 +58,17 @@ pub const ID_LABEL_TREE_SECTIONS: i32 = 3601;
 /// `ID_CHECK_TREE_SECTION_BASE + i`.
 pub const ID_CHECK_TREE_SECTION_BASE: i32 = 3602;
 
-const ROW_TREE_SECTIONS_LABEL: (i32, i32, i32, i32) = (16, 184, 420, 20);
+const ROW_TREE_SECTIONS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 180, 420, 20);
 
 /// The rectangle of the i-th section check box (two columns, filled left then right per row).
 /// **`create` and `reposition` both read this** (see the comment above `ROWS`).
 const fn section_row(i: usize) -> (i32, i32, i32, i32) {
-    let x = if i.is_multiple_of(2) { 32 } else { 232 };
-    (x, 208 + 32 * (i / 2) as i32, 190, 24)
+    let x = if i.is_multiple_of(2) {
+        CONTENT_X + 16
+    } else {
+        CONTENT_X + 216
+    };
+    (x, 204 + 32 * (i / 2) as i32, 190, 24)
 }
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -407,7 +411,7 @@ mod tests {
     #[test]
     fn the_tree_section_rows_do_not_overlap_anything() {
         use crate::presentation::dialogs::settings_dialog::layout::{
-            BUTTON_AREA_TOP, CONTENT_RIGHT,
+            CONTENT_BOTTOM, CONTENT_RIGHT,
         };
 
         let count = crate::application::navigator::section_specs().len();
@@ -417,7 +421,7 @@ mod tests {
         for (a, ra) in rects.iter().enumerate() {
             assert!(ra.2 > 0 && ra.3 > 0, "rect {a}: the size is 0");
             assert!(
-                ra.1 + ra.3 <= BUTTON_AREA_TOP,
+                ra.1 + ra.3 <= CONTENT_BOTTOM,
                 "rect {a} exceeds the panel height"
             );
             assert!(
