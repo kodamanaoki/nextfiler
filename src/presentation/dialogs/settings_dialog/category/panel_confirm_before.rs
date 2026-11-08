@@ -446,7 +446,7 @@ mod tests {
     ///
     /// **A STATIC silently cuts off whatever height is lacking** (#1448 dropped the last word of
     /// en on a real machine). Overflowing is a problem that comes before that, and the control as
-    /// X
+    /// a whole goes off the screen. The margin above the button band is part of `CONTENT_BOTTOM`.
     #[test]
     fn every_control_fits_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
