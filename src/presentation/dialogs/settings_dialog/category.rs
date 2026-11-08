@@ -640,6 +640,9 @@ mod tests {
 
     /// The visible controls of every panel, as (class, left, top, right, bottom) in panel
     /// coordinates at `dpi`, created by the panel's own factory on a real container.
+    ///
+    /// It sees the panel as created with the default config: a row that a panel shows only in
+    /// some state, or moves in `reposition`, is outside what it measures.
     fn panel_control_rects(
         make_panel: MakePanel,
         dpi: u32,

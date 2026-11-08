@@ -1,10 +1,11 @@
 // Layout constants (at the 96 DPI baseline)
 //
-// The frame (#3004): the tree, the panel content and the OK / Cancel row all keep
-// [`OUTER_MARGIN`] from the edges of the client area, and the content keeps [`BUTTON_MARGIN`] from
-// the button band. The height cannot grow (#2601: about 545 is what fits a 1366×768 work area at
-// 125%), so a wider margin comes out of the panels' own room, which is why every panel is bounded
-// by [`CONTENT_BOTTOM`].
+// The frame (#3004): the tree and the panel content keep [`OUTER_MARGIN`] from the left, top and
+// right edges of the client area, and the OK / Cancel row keeps it from the right edge. Vertically
+// the button band uses the smaller [`BUTTON_MARGIN`] — above and below the buttons, and between the
+// content and the band — because the height cannot grow (#2601: about 545 is what fits a 1366×768
+// work area at 125%): every pixel of margin comes out of the panels' own room, which is why every
+// panel is bounded by [`CONTENT_BOTTOM`].
 
 /// The margin between the client edges and the tree, the panel content and the button row.
 pub const OUTER_MARGIN: i32 = 20;
@@ -53,7 +54,7 @@ pub const CONTENT_BOTTOM: i32 = PANEL_H - BUTTON_MARGIN; // 454
 /// The client width: the panel content ends [`OUTER_MARGIN`] from the right edge.
 pub const DIALOG_CLIENT_WIDTH: i32 = PANEL_X + CONTENT_RIGHT + OUTER_MARGIN; // 848
 
-/// The width handed to `DialogHelper::right_aligned_button_xs`. The helper keeps its own
+/// The width handed to `DialogHelper::calc_right_aligned_buttons`. The helper keeps its own
 /// `MARGIN_RIGHT` from the width it is given, so this width is shortened by the rest of
 /// [`OUTER_MARGIN`].
 pub const BUTTON_ROW_WIDTH: i32 = DIALOG_CLIENT_WIDTH

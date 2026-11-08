@@ -8,8 +8,8 @@
 //! **"Confirmations" is a group**, and under it the side that **adds** confirmations
 //! ([`panel_confirm_before`](super::panel_confirm_before), #1484) and the side that **removes**
 //! them (this one) sit next to each other. It was not fit into a single panel because the height
-//! was not enough (the panel area is `PANEL_H` high, controls end at `CONTENT_BOTTOM`, and the unattended mode alone uses
-//! 378px);
+//! was not enough (the panel area is `PANEL_H` high, controls end at `CONTENT_BOTTOM`, and the
+//! unattended mode alone uses 378px);
 //! putting them **under the same branch** keeps #1448's point that "if the settings that add and
 //! the settings that remove confirmations are in different places, the user finds only one of
 //! them".

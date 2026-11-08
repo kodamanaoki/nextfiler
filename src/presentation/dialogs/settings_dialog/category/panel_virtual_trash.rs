@@ -46,7 +46,7 @@ pub const ID_VTRASH_MAX_DESC: i32 = 3506;
 // The line pitch is 20px at 96dpi. **Do not decide by looking only at ja** — even for the same
 // text en overflows first (a shape stepped on twice in #1448), so the label heights are checked
 // against the text of every catalog, measured with the real fonts. It stops short of the
-// OK/Cancel area (`CONTENT_BOTTOM`).
+// bottom of the content frame (`CONTENT_BOTTOM`).
 //
 // Page description: 5 lines (100px).
 const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 100);
@@ -57,7 +57,8 @@ const DAYS_DESC: (i32, i32, i32, i32) = (CONTENT_X, 172, CONTENT_W, 100);
 const MAX_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 280, CONTENT_W, 20);
 const MAX_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 302, 120, 24);
 // Limit description: about 200 en characters = about 4 lines. The frame is 100px (5 lines) and the
-// bottom edge is 432. **Do not lengthen the text of any description** — only 14px is left below.
+// bottom edge is 432. **Do not lengthen the text of any description** — only 22px is left below
+// (`CONTENT_BOTTOM` is 454).
 const MAX_DESC: (i32, i32, i32, i32) = (CONTENT_X, 332, CONTENT_W, 100);
 
 const ALL_IDS: [i32; 7] = [

@@ -97,8 +97,8 @@ const EXPORT_DESC: (i32, i32, i32, i32) = (CONTENT_X, 200, CONTENT_W, 66);
 /// The y coordinate of one format row (based on 96 DPI). Document / Spreadsheet / Slides /
 /// Drawing.
 ///
-/// The bottom edge of the closed combo in the last row (368 + 24) fits short of the OK / Cancel
-/// band (`CONTENT_BOTTOM`).
+/// The bottom edge of the closed combo in the last row (368 + 24) fits short of the bottom of the
+/// content frame (`CONTENT_BOTTOM`).
 const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
 /// The rectangle of a label (x, width, height). y is [`EXPORT_ROW_Y`].
 const EXPORT_LABEL: (i32, i32, i32) = (CONTENT_X, 190, 20);

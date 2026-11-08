@@ -597,7 +597,7 @@ mod tests {
         let bottom = SYNTAX_Y + SYNTAX_H;
         assert!(
             bottom <= CONTENT_BOTTOM,
-            "the panel's bottom edge {bottom} cuts into the OK / Cancel band {CONTENT_BOTTOM}"
+            "the panel's bottom edge {bottom} cuts past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
         assert_eq!(
             CONTENT_W,

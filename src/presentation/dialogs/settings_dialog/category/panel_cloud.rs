@@ -155,7 +155,7 @@ fn make_check(
         .class(w!("BUTTON"))
         .text(label)
         .style(check_style)
-        .rect(16, y, CHECK_W, 24)
+        .rect(CONTENT_X, y, CHECK_W, 24)
         .id(id)
         .build()?;
     unsafe {
@@ -240,7 +240,7 @@ impl SettingsPanel for CloudPanel {
             ID_CHECK_PCLOUD,
         ];
         for (id, y) in ids.iter().zip(ROW_Y.iter()) {
-            place(*id, 16, *y, CHECK_W, 24);
+            place(*id, CONTENT_X, *y, CHECK_W, 24);
         }
     }
 

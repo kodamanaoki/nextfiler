@@ -245,7 +245,7 @@ mod tests {
         let bottom = PATTERNS_EDIT.1 + PATTERNS_EDIT.3;
         assert!(
             bottom <= CONTENT_BOTTOM,
-            "the bottom edge {bottom} sticks into the OK/Cancel area ({CONTENT_BOTTOM})"
+            "the bottom edge {bottom} sticks past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 }

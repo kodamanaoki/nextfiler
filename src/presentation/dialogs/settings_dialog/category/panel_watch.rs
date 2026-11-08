@@ -512,7 +512,7 @@ mod tests {
         let bottom = EXCLUDES_EDIT.1 + EXCLUDES_EDIT.3;
         assert!(
             bottom <= CONTENT_BOTTOM,
-            "the bottom edge {bottom} sticks out into the OK/Cancel area ({CONTENT_BOTTOM})"
+            "the bottom edge {bottom} sticks out past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 }

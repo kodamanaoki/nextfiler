@@ -68,7 +68,7 @@ const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 140);
 // `the_labels_fit_in_every_catalog` measures every catalog with the real fonts.
 // Details such as "0 means exact" and "3600 means daylight saving time" are left to the docs, and
 // this text is not made longer.
-// It stops short of the OK/Cancel area (`CONTENT_BOTTOM`).
+// It stops short of the bottom of the content frame (`CONTENT_BOTTOM`).
 const TOLERANCE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 186, CONTENT_W, 20);
 const TOLERANCE_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 208, 120, 24);
 const TOLERANCE_DESC: (i32, i32, i32, i32) = (CONTENT_X, 238, CONTENT_W, 200);

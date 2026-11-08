@@ -582,7 +582,7 @@ mod tests {
         );
         assert!(
             THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3 <= CONTENT_BOTTOM,
-            "the input field sticks out into the button area: {} > {CONTENT_BOTTOM}",
+            "the input field sticks out past the bottom of the content frame: {} > {CONTENT_BOTTOM}",
             THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3
         );
     }

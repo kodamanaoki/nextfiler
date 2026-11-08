@@ -739,7 +739,7 @@ mod tests {
         }
         assert!(
             bottom <= CONTENT_BOTTOM,
-            "the bottom edge {bottom} exceeds the top edge {CONTENT_BOTTOM} of the button area"
+            "the bottom edge {bottom} exceeds the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 
