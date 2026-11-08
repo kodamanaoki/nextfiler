@@ -63,7 +63,7 @@ const ROW_TREE_SECTIONS_LABEL: (i32, i32, i32, i32) = (16, 184, 420, 20);
 /// The rectangle of the i-th section check box (two columns, filled left then right per row).
 /// **`create` and `reposition` both read this** (see the comment above `ROWS`).
 const fn section_row(i: usize) -> (i32, i32, i32, i32) {
-    let x = if i % 2 == 0 { 32 } else { 232 };
+    let x = if i.is_multiple_of(2) { 32 } else { 232 };
     (x, 208 + 32 * (i / 2) as i32, 190, 24)
 }
 
