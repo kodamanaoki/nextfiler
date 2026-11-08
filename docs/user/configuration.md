@@ -2151,6 +2151,14 @@ The app rewrites the following items at every startup and exit. You do not need 
 - Together with the navigation history and input history above, the cursor position for each folder,
   the last folder for each drive, and the input history for exclude-and-copy / move (all in `[history]`)
 
+Unlike the items above, the following one is a setting you choose:
+
+- `hidden_tree_sections` of `[window]` lists the top-level sections of the folder tree that are
+  hidden (`"home://"`, `"pinned://"`, `"tag://"`, `"drives://"`, `"cloud://"`, `"sync://"`,
+  `"wsl://"`, `"devices://"`). It is set in Settings › View › Layout ("Sections shown in the folder
+  tree"). Hiding a section only removes it from the folder tree; its folders still open from the
+  address bar, bookmarks and history. Network and Recycle Bin cannot be hidden.
+
 ## What happens when the configuration file is broken
 
 In either of the following cases, NextFiler **starts with every setting at its default** and shows a

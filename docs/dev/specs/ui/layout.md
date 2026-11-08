@@ -271,6 +271,8 @@ temporarily replaces the whole part.
   left to [treeview.md](treeview.md).
 - It is shown by default (the default of `window.show_tree_view` is `true`). It can be toggled with `3` and the View menu,
   and can also be switched from "View › Layout" of the settings dialog.
+- The top-level sections hidden from the folder tree are saved to `window.hidden_tree_sections`
+  (#2999; set in "View › Layout").
 - The collapsed state of the section headings is saved to `window.collapsed_tree_sections`
   (**the collapsed side** is saved, so a section not in the list becomes expanded at the next startup).
 - The folder nodes that were open are written out at exit to `window.expanded_tree_nodes` and reopened at the next startup
