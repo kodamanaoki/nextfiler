@@ -349,6 +349,27 @@ Latin letters only.
 You can always check the latest version on the
 [Releases page](https://github.com/kodamanaoki/nextfiler/releases).
 
+## The app closed unexpectedly
+
+NextFiler writes a log to `logs\nextfiler.log` in the folder that contains `nextfiler.exe`. New
+lines are added at the end, each with the date and time.
+
+- **If the app closes because of an internal error** (a panic), the log gets an `[ERROR]` line
+  that starts with `panic in thread`. The line contains the error message and where in the
+  source code it happened. Attach that line when you report the problem. The call
+  stack that follows it lists function names only in a build made from the source code; in a
+  downloaded release most of its entries are unnamed.
+- **The same line also appears for an internal error the app survived**, such as one that ended
+  a single copy job while the window stayed open. Such a line does not mean the app closed.
+- **If the `logs` folder cannot be created or written** (for example, because the folder that
+  contains `nextfiler.exe` is read-only), the app still starts, but without a log. The reason
+  (`logging is disabled: ...`) is not shown in a window; it is sent to the debugger output, which
+  a tool such as DebugView can show.
+
+NextFiler does not open a console window, so the log file is the place to look. Only when
+`nextfiler.exe` is started by a program that connects its standard output and standard error to
+the app (as `cargo run` does) do the log lines and the error report also appear there.
+
 ## It is still not solved
 
 Report it with the "Bug report" template in
@@ -360,6 +381,8 @@ following.
 - The kind of location that was open when the problem occurred (local, inside an archive, cloud,
   network, device)
 - What you did and what happened
+- If the app closed by itself, the matching part of `logs\nextfiler.log`
+  ([The app closed unexpectedly](#the-app-closed-unexpectedly))
 
 Do not post security problems in a public Issue; report them by the method in
 [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md).
