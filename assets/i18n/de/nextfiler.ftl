@@ -2083,6 +2083,7 @@ settings-language-label = Sprache
 language-self-name = Deutsch
 settings-display-dual-pane = Zweibereichsansicht
 settings-display-tree-view = Baumansicht
+settings-display-tree-sections = Im Ordnerbaum angezeigte Bereiche
 settings-display-toolbar = Symbolleiste anzeigen
 settings-display-status-bar = Statusleiste anzeigen
 settings-display-dim-inactive-pane = Inaktiven Bereich abdunkeln

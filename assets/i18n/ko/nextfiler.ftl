@@ -1964,6 +1964,7 @@ settings-language-label = 언어
 language-self-name = 한국어
 settings-display-dual-pane = 2분할 창
 settings-display-tree-view = 트리 보기
+settings-display-tree-sections = 폴더 트리에 표시할 항목
 settings-display-toolbar = 도구 모음 표시
 settings-display-status-bar = 상태 표시줄 표시
 settings-display-dim-inactive-pane = 비활성 창을 어둡게 표시

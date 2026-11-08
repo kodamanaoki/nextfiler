@@ -2128,6 +2128,7 @@ settings-language-label = Language
 language-self-name = English
 settings-display-dual-pane = Dual Pane
 settings-display-tree-view = Tree View
+settings-display-tree-sections = Sections shown in the folder tree
 settings-display-toolbar = Show the toolbar
 settings-display-status-bar = Show the status bar
 settings-display-dim-inactive-pane = Dim the inactive pane

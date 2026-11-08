@@ -4184,6 +4184,15 @@ pub struct WindowConfig {
     /// the field) is `None` through `serde(default)` = everything expanded.
     #[serde(default)]
     pub collapsed_tree_sections: Option<Vec<String>>,
+    /// The pseudo root paths (the `root_path` of `scheme_registry::section_specs()`, e.g.
+    /// `"wsl://"`, `"devices://"`) of the top-level tree sections that are **hidden** (#2999).
+    /// `None` / empty = every section is shown.
+    ///
+    /// Hiding affects only the folder tree: paths inside a hidden section still open from the
+    /// omnibar, argv, bookmarks and history. Unknown entries are kept and ignored, so a section
+    /// removed or added later needs no migration.
+    #[serde(default)]
+    pub hidden_tree_sections: Option<Vec<String>>,
     /// The list of physical path strings (in the form `C:\Users\foo`) of the folder nodes
     /// **expanded** in the tree (#1456). They are reopened after a restart.
     ///
@@ -4397,6 +4406,7 @@ impl Default for WindowConfig {
             preview_window_topmost: true,
             preview_window_bounds: None,
             collapsed_tree_sections: None,
+            hidden_tree_sections: None,
             expanded_tree_nodes: None,
             new_tab_location: None,
             new_tab_find_existing: None,
@@ -4405,6 +4415,16 @@ impl Default for WindowConfig {
             startup_folder: None,
             close_tab_focus: None,
         }
+    }
+}
+
+impl WindowConfig {
+    /// Whether the top-level tree section whose pseudo root path is `root_path` is hidden
+    /// (#2999). Exact string match against `hidden_tree_sections`; `None` hides nothing.
+    pub fn is_tree_section_hidden(&self, root_path: &str) -> bool {
+        self.hidden_tree_sections
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|s| s == root_path))
     }
 }
 
@@ -5282,6 +5302,53 @@ show_tree_view = true
 
         let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
         assert_eq!(loaded.window.collapsed_tree_sections, None);
+    }
+
+    /// The list of hidden sections is kept across a TOML roundtrip (#2999).
+    #[test]
+    fn test_hidden_tree_sections_roundtrip() {
+        let config = AppConfig {
+            window: WindowConfig {
+                hidden_tree_sections: Some(vec!["wsl://".to_string(), "devices://".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let loaded = roundtrip(config);
+
+        assert_eq!(
+            loaded.window.hidden_tree_sections,
+            Some(vec!["wsl://".to_string(), "devices://".to_string()])
+        );
+    }
+
+    /// An old config without the key hides nothing (#2999).
+    #[test]
+    fn test_hidden_tree_sections_absent_in_old_config() {
+        let toml_str =
+            toml::to_string(&AppConfig::default()).expect("failed to serialize AppConfig");
+        assert!(
+            !toml_str.contains("hidden_tree_sections"),
+            "None is assumed not to be written to TOML: {toml_str}"
+        );
+
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("failed to deserialize AppConfig");
+        assert_eq!(loaded.window.hidden_tree_sections, None);
+        assert!(!loaded.window.is_tree_section_hidden("wsl://"));
+    }
+
+    /// The match is exact on the root path string (#2999).
+    #[test]
+    fn test_is_tree_section_hidden_matches_exact_root() {
+        let window = WindowConfig {
+            hidden_tree_sections: Some(vec!["wsl://".to_string()]),
+            ..Default::default()
+        };
+
+        assert!(window.is_tree_section_hidden("wsl://"));
+        assert!(!window.is_tree_section_hidden("devices://"));
+        assert!(!window.is_tree_section_hidden("wsl:"));
     }
 
     /// The list of expanded nodes is kept **order included** across a TOML roundtrip (#1456).

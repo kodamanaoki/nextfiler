@@ -37,7 +37,7 @@ open the Settings dialog and press "OK").
 | General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
 | General > Explorer integration | Add "Open with NextFiler" to the File Explorer context menu |
 | General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
-| View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar |
+| View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar, the sections shown in the folder tree |
 | View > File list | Dimming the pane that is not being operated, alternating row background colors, comparing serial numbers as numbers (natural order), automatic column width adjustment, automatically hiding columns when the width is not enough |
 | View > Icons | How icons are obtained, switching when it takes a long time, the extensions to use simple icons for |
 | View > Preview | Whether preview advancing continues into the adjacent folder, the slideshow interval, patterns of files not loaded automatically (on the network, whole drives, extensions, and so on) |
@@ -418,6 +418,22 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
   change nothing, `config.toml` is not touched.
 
 What the feature does and how to call it: [Feature guide](features.md#command-bar).
+
+### Sections shown in the folder tree
+
+Each top-level section of the folder tree (Home, Pinned, Tags, Drives, Cloud Drives, Synced
+folders, WSL, Devices) can be hidden one by one in *View > Layout* of the Settings dialog
+("Sections shown in the folder tree"). The change applies when you press OK, without a restart.
+
+```toml
+[window]
+hidden_tree_sections = ["wsl://", "devices://"]
+```
+
+- Hiding a section only removes it from the folder tree. Its folders still open from the address
+  bar, bookmarks, history and the command line, and the tree does not bring the section back.
+- A hidden section is not looked up either (for example the WSL distributions are not read).
+- Network and Recycle Bin cannot be hidden.
 
 ### Open state of the folder tree
 

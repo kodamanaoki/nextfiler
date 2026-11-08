@@ -185,6 +185,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
         })
         .owner("startup"),
     text("window.startup_folder").owner("startup"),
+    literal("window.hidden_tree_sections").owner("layout"),
     // ── [theme] ──
     choice("theme.mode", &["system", "light", "dark"]).owner("theme"),
     text("theme.font_family").owner("font"),
@@ -831,6 +832,7 @@ mod tests {
                 preview_window_topmost,
                 preview_window_bounds,
                 collapsed_tree_sections,
+                hidden_tree_sections,
                 expanded_tree_nodes,
                 new_tab_location,
                 new_tab_find_existing,
@@ -1101,7 +1103,8 @@ mod tests {
             | "filter.hide_patterns"
             | "icons.simple_extensions"
             | "preview.excludes"
-            | "watch.excludes" => r#"["a", "b"]"#,
+            | "watch.excludes"
+            | "window.hidden_tree_sections" => r#"["a", "b"]"#,
             other => panic!("no Literal sample for '{other}' (add it to the test's table)"),
         }
     }

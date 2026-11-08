@@ -314,6 +314,15 @@ If only the children that are "directly under the parent and visible at the time
 - The custom-icon image list (the self-created one used by `custom_icon_from_svg()` / `add_custom_icon()`) is destroyed with `ImageList_Destroy` on teardown. The system-shared image list is not destroyed.
 - Bookkeeping such as the node→`VirtualPath` mapping is kept by the driving side (`tree_controller`) keyed by the stable handle. Before replacing children, `clear_tree_subtree_state()` cleans up the registrations of the descendants and the in-flight jobs, so that a stale "resolved" flag is not carried over to a new node.
 
+## Hidden sections (#2999)
+
+The top-level sections can be hidden one by one with `window.hidden_tree_sections` (the pseudo root
+paths of `scheme_registry::section_specs()`; set in "View › Layout"). A hidden section gets no heading
+and no node, and its enumeration is skipped (except Devices, whose PnP enumeration
+stays as the origin of the plug/unplug diff that tabs follow, #2758). Network and Recycle Bin are shell nodes and cannot be
+hidden. Hiding affects only the tree: navigating into a path of a hidden section does not re-create
+the node, because `sync_tree_to_current` skips ancestors that have no node.
+
 ## Persisting the expansion state (#1456)
 
 The folder nodes that were open in the tree are written to the config's `window.expanded_tree_nodes`

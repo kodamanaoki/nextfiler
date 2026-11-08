@@ -1921,18 +1921,20 @@ pub unsafe fn handle(
         // service (the descriptor's `root_vpath`) is in item_map (i.e. the current display state)
         // against the enabled/disabled state in the settings (the descriptor's `enabled`) (#779,
         // which eliminates the 5 per-variant any() calls).
+        //
+        // The sections hidden from the tree (#2999) are compared with the set the current model
+        // was built with — not with what the tree shows, because WSL / Cloud / Synced folders /
+        // Tags can also be absent for reasons of their own (0 items, disabled).
         {
-            let item_map = &state.ui.tree_view_state.item_map;
-            let changed = crate::application::navigator::cloud_services()
-                .iter()
-                .any(|svc| {
-                    let root = (svc.root_vpath)();
-                    let present = item_map.values().any(|v| *v == root);
-                    present != (svc.enabled)(&config)
-                });
+            let changed = TreeController::cloud_roots_changed(state, &config)
+                || TreeController::hidden_sections_changed(state, &config);
             if changed {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
+                // The rebuild drops the current location's highlight, and a section that appears
+                // again may hold the current location, so realign (it skips an ancestor that is
+                // still absent).
+                TreeController::sync_tree_with_current_path(state, hwnd);
             }
         }
 
