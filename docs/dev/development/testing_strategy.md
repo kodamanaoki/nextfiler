@@ -318,8 +318,8 @@ they have, separately from the scan body, tests that fix **detecting the forbidd
 ## Time zone and code page
 
 Tests run on one machine only: the development machine, in JST (UTC+9, no DST) with ANSI code page 932.
-Until #2992 a CI runner in UTC with ACP 1252 ran them as well; it caught one test that hard-coded a JST
-wall clock (#1171). **A second environment cannot be had locally**: chrono's `Local` on Windows reads
+A CI runner in UTC with ACP 1252 also ran them until #2992 (though nothing read its result after #1209);
+it caught one test that hard-coded a JST wall clock (#1171). **A second environment cannot be had locally**: chrono's `Local` on Windows reads
 `GetTimeZoneInformationForYear` and ignores the `TZ` variable, libunrar and the OS property handlers use
 Win32 as well, so another zone needs the system-wide `tzutil /s` (it changes the clock of the user and of
 every parallel session), and another ACP needs a reboot. What keeps a test independent of the zone and
@@ -338,9 +338,11 @@ Rules that follow from it:
   fixture stored as 00:00 UTC is right only in JST; nothing on this machine would turn it red.
 - **JST has no DST, so a DST branch reached through `Local` is never executed.** Code that resolves a wall
   clock (00:00 of a date, a shifted time) needs the injected form, or the branch stays untested (#2994:
-  `after:` / `before:` silently dropped on a day whose midnight DST skips). Make the test zone's gap open
-  off the hour you resolve — Windows records Chile's switch at 23:59:59.999, and a gap that starts at
-  exactly 00:00 cannot tell "00:00 on the old offset" from the real switch instant.
+  `after:` / `before:` silently dropped on a day whose midnight DST skips). **When the code computes
+  where a period starts** (as `start_of_day_in` does), make the test zone's gap open off that hour —
+  Windows records Chile's switch at 23:59:59.999, and a gap that starts at exactly 00:00 cannot tell
+  "00:00 on the old offset" from the real switch instant. Code that only shifts a nonexistent wall
+  clock forward (`dos_time`, `timestamp_shift`) is fine with a gap on the hour.
 - **A test that branches on the machine's ACP exercises one branch here** (the 932 one). Keep such a test
   for the end-to-end route, and pin the conversion itself with the code page passed as an argument, so
   every code page is covered regardless of the machine (the rar and zip key tests that read `GetACP` sit
