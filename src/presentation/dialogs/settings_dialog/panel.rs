@@ -180,16 +180,18 @@ pub mod test_support {
     /// `IsDialogMessageW` looks at is not the class but the styles of the children, so this is
     /// enough.
     ///
-    /// The button row is built too because **the outside of the panel can be where an arrow key
-    /// goes** (#1697). If only the inside of the container were built, even a group that extends
-    /// past the container would go unnoticed, since there would be "nowhere to go". It calls the
-    /// same `create_ok_cancel_buttons` as the real dialog.
+    /// The button row (OK, Cancel, Apply) is built too because **the outside of the panel can be
+    /// where an arrow key goes** (#1697). If only the inside of the container were built, even a
+    /// group that extends past the container would go unnoticed, since there would be "nowhere to
+    /// go". It calls the same `create_ok_cancel_buttons` and `create_apply_button` as the real
+    /// dialog.
     pub struct PanelHost {
         host: HWND,
         start: HWND,
         container: HWND,
         ok: HWND,
         cancel: HWND,
+        apply: HWND,
     }
 
     impl PanelHost {
@@ -244,6 +246,14 @@ pub mod test_support {
             // shape being measured from the real one.
             DialogHelper::create_ok_cancel_buttons(host, 0, 470, 120, 470, HFONT::default(), 96)
                 .expect("cannot create OK / Cancel");
+            let apply = super::super::DialogState::create_apply_button(
+                host,
+                240,
+                470,
+                HFONT::default(),
+                96,
+            )
+            .expect("cannot create Apply");
             let button = |ctrl_id: i32| {
                 unsafe { GetDlgItem(Some(host), ctrl_id) }.expect("button not found")
             };
@@ -254,6 +264,7 @@ pub mod test_support {
                 container,
                 ok: button(id::ID_OK),
                 cancel: button(id::ID_CANCEL),
+                apply,
             }
         }
 
@@ -274,6 +285,11 @@ pub mod test_support {
 
         pub fn cancel(&self) -> HWND {
             self.cancel
+        }
+
+        /// Apply (#3003). Created disabled, as in the real dialog.
+        pub fn apply(&self) -> HWND {
+            self.apply
         }
 
         /// Looks up a control on the container by id.

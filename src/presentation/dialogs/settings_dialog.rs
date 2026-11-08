@@ -3,7 +3,9 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, GetObjectW, HFONT, InvalidateRect, LOGFONTW,
+};
 use windows::Win32::UI::Controls::{
     HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     LVN_ITEMCHANGED, NM_TREEVIEW_ACTION, NMHDR, NMTREEVIEWW, TVC_BYMOUSE, TVE_COLLAPSE, TVE_EXPAND,
@@ -12,20 +14,23 @@ use windows::Win32::UI::Controls::{
     TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, KillTimer, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetPropW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WM_TIMER,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::domain::config::ConfigStore;
+use crate::domain::config::{AppConfig, ConfigStore};
 use crate::presentation::constants::id as const_id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::dialog_helper::{
+    BUTTON_HEIGHT, DialogHelper, WindowCreateParams,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 pub mod category;
@@ -34,11 +39,121 @@ pub mod panel;
 
 use category::{CATEGORIES, PanelDeps};
 use layout::{
-    BUTTON_AREA_TOP, BUTTON_ROW_WIDTH, BUTTON_Y, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH,
-    ID_PANEL_BASE, ID_SETTINGS_TREE, PANEL_H, PANEL_W, PANEL_X, PANEL_Y, TREE_RECT,
-    scale_to_dpi as s,
+    APPLY_BUTTON_W, BUTTON_AREA_TOP, BUTTON_ROW_WIDTH, BUTTON_WIDTHS, BUTTON_Y,
+    DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH, ID_PANEL_BASE, ID_SETTINGS_APPLY, ID_SETTINGS_TREE,
+    PANEL_H, PANEL_W, PANEL_X, PANEL_Y, TREE_RECT, scale_to_dpi as s,
 };
 use panel::{EmptyPanel, SettingsPanel, WM_SETTINGS_OPEN_CATEGORY};
+
+/// The timer that re-evaluates whether Apply can be pressed (#3003).
+const ID_TIMER_CHANGES: usize = 1;
+/// Its period. Short enough that Apply follows the typing, long enough that reading every panel
+/// (a few hundred `SendMessageW` and one serialization of the config) costs nothing noticeable.
+const CHANGE_POLL_MS: u32 = 250;
+
+/// Decides whether Apply can be pressed (#3003): whether the panels now write something other than
+/// what they wrote when the dialog opened or at the last save.
+///
+/// It compares what the panels **write**, not the notifications of their controls: a notification
+/// also arrives when a panel refills a field by itself, and an edit undone by hand must disable
+/// Apply again. The baseline is what the untouched panels write on top of the loaded config, not
+/// the loaded config itself — several panels write a default explicitly (`Some(default)` where the
+/// file has nothing), which is not a change. That is also why
+/// [`SettingsPanel::write_to_config`] must be side-effect free: it runs on every tick.
+///
+/// State outside the config (secrets, registrations, a typed but uncommitted value) comes from
+/// [`SettingsPanel::has_unsaved_changes`].
+struct ChangeTracker {
+    /// The config the panels write on top of: the one loaded when the dialog opened, or the one
+    /// saved by the last Apply. It is held, not reloaded, so that a save made elsewhere while the
+    /// dialog is open is not taken for an edit.
+    base: AppConfig,
+    baseline: serde_json::Value,
+}
+
+impl ChangeTracker {
+    fn new(base: AppConfig, panels: &[Box<dyn SettingsPanel>]) -> Self {
+        let baseline = Self::written(&base, panels);
+        Self { base, baseline }
+    }
+
+    /// What the panels write on top of `base`, in a form compared as values (`serde_json::Value`
+    /// compares maps by key, so the iteration order of a `HashMap` in the config does not matter).
+    fn written(base: &AppConfig, panels: &[Box<dyn SettingsPanel>]) -> serde_json::Value {
+        let mut config = base.clone();
+        for p in panels {
+            p.write_to_config(&mut config);
+        }
+        serde_json::to_value(&config).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn has_unapplied_changes(&self, panels: &[Box<dyn SettingsPanel>]) -> bool {
+        panels.iter().any(|p| p.has_unsaved_changes())
+            || Self::written(&self.base, panels) != self.baseline
+    }
+}
+
+/// Why [`save_panels`] did not save.
+#[derive(Debug, PartialEq, Eq)]
+enum SaveError {
+    /// The panel at this index refused its unconfirmed input; it shows the reason itself.
+    Refused(usize),
+    /// Writing the file failed (logged).
+    Failed,
+}
+
+/// The one path that saves the settings, shared by OK and Apply (#3003). Returns the saved config.
+///
+/// If a panel refuses its unconfirmed input, nothing is saved (`SettingsPanel::commit_pending`).
+/// Each panel then writes the values of its own controls to a freshly loaded config. Every panel
+/// that touches the same config section does clone-modify-write, so the result does not depend on
+/// the scan order (index order) (see the doc of `category::CATEGORIES`). Only after the file is
+/// written do the panels persist what is not in it and apply their shared in-memory state
+/// (`SettingsPanel::after_save`, #3002), so that the windows notified next read the saved state.
+fn save_panels(
+    panels: &[Box<dyn SettingsPanel>],
+    store: &dyn ConfigStore,
+) -> Result<AppConfig, SaveError> {
+    if let Some(index) = panels.iter().position(|p| !p.commit_pending()) {
+        return Err(SaveError::Refused(index));
+    }
+    let mut config = store.load();
+    for p in panels {
+        p.write_to_config(&mut config);
+    }
+    if let Err(e) = store.save(&config) {
+        log::error!("Failed to save config: {}", e);
+        return Err(SaveError::Failed);
+    }
+    for p in panels {
+        p.after_save();
+    }
+    Ok(config)
+}
+
+/// A copy of `font` that the dialog owns (#3003).
+///
+/// The font the main window passes is deleted and recreated by that window when the settings
+/// change (`LayoutController::apply_theme_all`). With Apply the dialog is still open at that
+/// moment, and its controls would be left pointing at a deleted font.
+fn copy_font(font: HFONT) -> Option<HFONT> {
+    if font.is_invalid() {
+        return None;
+    }
+    let mut logfont = LOGFONTW::default();
+    let read = unsafe {
+        GetObjectW(
+            font.into(),
+            std::mem::size_of::<LOGFONTW>() as i32,
+            Some(&mut logfont as *mut LOGFONTW as *mut std::ffi::c_void),
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    let copy = unsafe { CreateFontIndirectW(&logfont) };
+    (!copy.is_invalid()).then_some(copy)
+}
 
 struct DialogState {
     hwnd_tree: HWND,
@@ -60,6 +175,10 @@ struct DialogState {
     /// The loading state of the migemo dictionary (#864). `MigemoState` is shared through an `Arc`,
     /// so a clone of it still points at the same slot the main window holds.
     migemo: crate::presentation::windows::window_state::MigemoState,
+    /// Whether Apply can be pressed (#3003). `None` until the panels exist.
+    changes: Option<ChangeTracker>,
+    /// The state Apply was last given, so that it is enabled or disabled only when it changes.
+    apply_enabled: bool,
 }
 
 impl DialogState {
@@ -169,8 +288,33 @@ impl DialogState {
         }
     }
 
+    /// Creates the Apply button (#3003), disabled: nothing has changed yet when the dialog opens.
+    ///
+    /// **This is the only place that creates it** (the keyboard tests build it through here too,
+    /// in `PanelHost`). It is created after OK / Cancel and joins their arrow-key group, so the Tab
+    /// order is tree → panel → OK → Cancel → Apply, as in a property sheet.
+    pub(super) fn create_apply_button(
+        window: HWND,
+        x: i32,
+        y: i32,
+        h_font: HFONT,
+        dpi: u32,
+    ) -> anyhow::Result<HWND> {
+        let button = ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("settings-apply"))
+            .group_member(GroupMember::Button)
+            .style(WS_CHILD | WS_VISIBLE | WS_DISABLED)
+            .rect_raw(x, y, s(APPLY_BUTTON_W, dpi), s(BUTTON_HEIGHT, dpi))
+            .id(ID_SETTINGS_APPLY)
+            .build()?;
+        DialogHelper::apply_font_to_controls(window, &[ID_SETTINGS_APPLY], h_font);
+        Ok(button)
+    }
+
     /// Creates the tree and each category panel.
-    /// Returns: (the HWND of the tree, the tree nodes in index order, the panels in index order).
+    /// Returns: (the HWND of the tree, the tree nodes in index order, the panels in index order,
+    /// the config the panels were filled from).
     #[allow(clippy::type_complexity)]
     fn create_controls(
         window: HWND,
@@ -179,7 +323,7 @@ impl DialogState {
         config_store: &Arc<dyn ConfigStore>,
         registered_folder_manager: &Arc<RegisteredFolderManager>,
         migemo: &crate::presentation::windows::window_state::MigemoState,
-    ) -> anyhow::Result<(HWND, Vec<HTREEITEM>, Vec<Box<dyn SettingsPanel>>)> {
+    ) -> anyhow::Result<(HWND, Vec<HTREEITEM>, Vec<Box<dyn SettingsPanel>>, AppConfig)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -284,7 +428,8 @@ impl DialogState {
             });
         }
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(BUTTON_ROW_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(BUTTON_ROW_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
             btn_xs[0],
@@ -294,8 +439,9 @@ impl DialogState {
             h_font,
             dpi,
         )?;
+        Self::create_apply_button(window, btn_xs[2], s(BUTTON_Y, dpi), h_font, dpi)?;
 
-        Ok((hwnd_tree, tree_items, panels))
+        Ok((hwnd_tree, tree_items, panels, config))
     }
 
     /// Moves to the category at `index` at the request of a panel
@@ -325,6 +471,60 @@ impl DialogState {
         self.switch_panel(index);
         unsafe {
             let _ = SetFocus(Some(self.hwnd_tree));
+        }
+    }
+
+    /// Saves through [`save_panels`] and tells every window. A refusal opens the panel that
+    /// refused.
+    fn save(&mut self) -> Result<AppConfig, SaveError> {
+        let result = save_panels(&self.panels, self.config_store.as_ref());
+        match &result {
+            Ok(_) => {
+                // To all windows (#798). Applying the theme, the pane layout and the sort is each
+                // window's own job, so sending to the one parent window would leave the other
+                // windows on the old settings until a restart.
+                crate::presentation::windows::window_registry::broadcast(|| {
+                    crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged
+                });
+            }
+            Err(SaveError::Refused(index)) => self.open_category(*index),
+            Err(SaveError::Failed) => {}
+        }
+        result
+    }
+
+    /// Apply (#3003): saves and applies without closing. What was applied becomes the new
+    /// baseline, so a later Cancel discards only what changed after it.
+    fn apply(&mut self, window: HWND) {
+        if let Ok(saved) = self.save() {
+            self.changes = Some(ChangeTracker::new(saved, &self.panels));
+            self.refresh_apply(window);
+        }
+    }
+
+    /// Enables Apply exactly when there is an unapplied change (#3003).
+    fn refresh_apply(&mut self, window: HWND) {
+        let Some(changes) = &self.changes else {
+            return;
+        };
+        let enable = changes.has_unapplied_changes(&self.panels);
+        if enable == self.apply_enabled {
+            return;
+        }
+        self.apply_enabled = enable;
+        let Ok(apply) = (unsafe { GetDlgItem(Some(window), ID_SETTINGS_APPLY) }) else {
+            return;
+        };
+        unsafe {
+            // Disabling the focused button would leave the keyboard nowhere to go (it was pressed,
+            // so it holds the focus), so the focus moves to OK first.
+            if !enable
+                && GetFocus() == apply
+                && let Ok(ok) = GetDlgItem(Some(window), const_id::ID_OK)
+            {
+                let _ = SetFocus(Some(ok));
+            }
+            let _ = EnableWindow(apply, enable);
         }
     }
 
@@ -396,10 +596,14 @@ impl DialogHandler for DialogState {
             &self.registered_folder_manager.clone(),
             &self.migemo.clone(),
         ) {
-            Ok((hwnd_tree, tree_items, panels)) => {
+            Ok((hwnd_tree, tree_items, panels, config)) => {
                 self.hwnd_tree = hwnd_tree;
                 self.tree_items = tree_items;
+                self.changes = Some(ChangeTracker::new(config, &panels));
                 self.panels = panels;
+                unsafe {
+                    SetTimer(Some(window), ID_TIMER_CHANGES, CHANGE_POLL_MS, None);
+                }
 
                 // Panels that have buttons (adding, deleting and reordering bookmarks, the
                 // "Browse..." of the viewer) are subclassed so that the WM_COMMAND inside the panel
@@ -444,6 +648,12 @@ impl DialogHandler for DialogState {
             self.open_category(wparam.0);
             return Some(LRESULT(0));
         }
+        // While a panel runs a modal loop of its own (a picker, an editor), the state is borrowed
+        // and the tick falls to the default handling; the next one after it closes catches up.
+        if message == WM_TIMER && wparam.0 == ID_TIMER_CHANGES {
+            self.refresh_apply(window);
+            return Some(LRESULT(0));
+        }
         if message == WM_NOTIFY {
             let nmhdr = lparam.0 as *const NMHDR;
             if nmhdr.is_null() {
@@ -478,41 +688,15 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == const_id::ID_OK {
-            // If a panel refuses its unconfirmed input, nothing is saved and that panel is shown.
-            // The panel gives the reason itself (`SettingsPanel::commit_pending`).
-            if let Some(index) = self.panels.iter().position(|p| !p.commit_pending()) {
-                self.open_category(index);
-                return LRESULT(0);
+            // A refusal keeps the dialog open on the panel that refused; a failed write closes it
+            // as before (the failure is logged).
+            if !matches!(self.save(), Err(SaveError::Refused(_))) {
+                DialogHelper::restore_parent_and_close(window);
             }
-
-            let mut config = self.config_store.load();
-
-            // Each panel writes the values of its own controls to the config (and to DPAPI).
-            // Every panel that touches the same config section does clone-modify-write, so the
-            // result does not depend on the scan order (index order) (see the doc of
-            // `category::CATEGORIES`).
-            for p in &self.panels {
-                p.write_to_config(&mut config);
-            }
-
-            if let Err(e) = self.config_store.save(&config) {
-                log::error!("Failed to save config: {}", e);
-            } else {
-                // Panels that mirror shared in-memory state apply their edits now, before the
-                // broadcast, so the other windows read the saved state (#3002).
-                for p in &self.panels {
-                    p.after_save();
-                }
-                // To all windows (#798). Applying the theme, the pane layout and the sort is each
-                // window's own job, so sending to the one parent window would leave the other
-                // windows on the old settings until a restart.
-                crate::presentation::windows::window_registry::broadcast(|| {
-                    crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged
-                });
-            }
-
-            DialogHelper::restore_parent_and_close(window);
+        } else if id == ID_SETTINGS_APPLY {
+            self.apply(window);
         } else if id == const_id::ID_CANCEL {
+            // Discards only what changed after the last Apply: what was applied is saved.
             DialogHelper::restore_parent_and_close(window);
         } else {
             // Delegate the panel-specific commands, such as the buttons of the bookmarks panel.
@@ -539,7 +723,12 @@ impl DialogHandler for DialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[ID_SETTINGS_TREE, const_id::ID_OK, const_id::ID_CANCEL],
+                &[
+                    ID_SETTINGS_TREE,
+                    const_id::ID_OK,
+                    const_id::ID_CANCEL,
+                    ID_SETTINGS_APPLY,
+                ],
                 new_font,
             );
             for p in &self.panels {
@@ -589,20 +778,22 @@ impl DialogHandler for DialogState {
             p.reposition(dpi);
         }
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(BUTTON_ROW_WIDTH, dpi), 2, dpi);
+        let btn_xs =
+            DialogHelper::right_aligned_button_xs(s(BUTTON_ROW_WIDTH, dpi), &BUTTON_WIDTHS, dpi);
         unsafe {
-            for (btn_id, x) in [
-                (const_id::ID_OK, btn_xs[0]),
-                (const_id::ID_CANCEL, btn_xs[1]),
-            ] {
+            for ((btn_id, x), width) in [const_id::ID_OK, const_id::ID_CANCEL, ID_SETTINGS_APPLY]
+                .into_iter()
+                .zip(btn_xs)
+                .zip(BUTTON_WIDTHS)
+            {
                 if let Ok(ctrl) = GetDlgItem(Some(window), btn_id) {
                     let _ = SetWindowPos(
                         ctrl,
                         None,
                         x,
                         s(BUTTON_Y, dpi),
-                        s(96, dpi),
-                        s(30, dpi),
+                        s(width, dpi),
+                        s(BUTTON_HEIGHT, dpi),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
@@ -613,7 +804,10 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+    fn on_destroy(&mut self, window: HWND) -> LRESULT {
+        unsafe {
+            let _ = KillTimer(Some(window), ID_TIMER_CHANGES);
+        }
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -652,17 +846,23 @@ impl SettingsDialog {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
+        // The dialog draws with a font of its own (`copy_font`). If the handle cannot be copied, a
+        // dialog font is made for the DPI; only if that fails too is the passed handle used.
+        let owned_font = copy_font(h_font).or_else(|| DialogHelper::create_dialog_font(dpi));
+
         let state = Rc::new(RefCell::new(DialogState {
             hwnd_tree: HWND(null_mut()),
             tree_items: Vec::new(),
             panels: Vec::new(),
             current_panel: 0,
-            h_font,
-            owned_font: None,
+            h_font: owned_font.unwrap_or(h_font),
+            owned_font,
             dpi,
             config_store: self.config_store.clone(),
             registered_folder_manager: self.registered_folder_manager.clone(),
             migemo: self.migemo.clone(),
+            changes: None,
+            apply_enabled: false,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -780,6 +980,202 @@ mod tests {
 
         DialogState::expand_only_root_of(tree, &items, index_of("customize"));
         assert_eq!(expanded_roots(), ["customize"], "a group opens only itself");
+    }
+
+    /// A panel for the Apply tests (#3003). It writes one config value, can write a default
+    /// explicitly, can report state outside the config, can refuse, and counts its `after_save`.
+    #[derive(Default)]
+    struct Fake {
+        toolbar: std::cell::Cell<bool>,
+        explicit_default: bool,
+        outside: std::cell::Cell<bool>,
+        refuse: std::cell::Cell<bool>,
+        saves: std::cell::Cell<u32>,
+    }
+
+    struct FakePanel(Rc<Fake>);
+
+    impl SettingsPanel for FakePanel {
+        fn container(&self) -> HWND {
+            HWND::default()
+        }
+        fn write_to_config(&self, config: &mut AppConfig) {
+            config.window.show_toolbar = self.0.toolbar.get();
+            if self.0.explicit_default {
+                config.google_drive.get_or_insert_with(Default::default);
+            }
+        }
+        fn commit_pending(&self) -> bool {
+            !self.0.refuse.get()
+        }
+        fn after_save(&self) {
+            self.0.saves.set(self.0.saves.get() + 1);
+            self.0.outside.set(false);
+        }
+        fn has_unsaved_changes(&self) -> bool {
+            self.0.outside.get()
+        }
+    }
+
+    /// One fake panel, returned with the handle the test drives it by. Its value starts as the
+    /// default config's, so an untouched panel writes nothing new.
+    fn fake_panels(explicit_default: bool) -> (Rc<Fake>, Vec<Box<dyn SettingsPanel>>) {
+        let fake = Rc::new(Fake {
+            toolbar: std::cell::Cell::new(AppConfig::default().window.show_toolbar),
+            explicit_default,
+            ..Default::default()
+        });
+        let panels: Vec<Box<dyn SettingsPanel>> = vec![Box::new(FakePanel(fake.clone()))];
+        (fake, panels)
+    }
+
+    /// A config store in memory that counts its saves.
+    #[derive(Default)]
+    struct MemoryStore(std::sync::Mutex<(AppConfig, u32)>);
+
+    impl ConfigStore for MemoryStore {
+        fn load(&self) -> AppConfig {
+            self.0.lock().unwrap().0.clone()
+        }
+        fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            let mut slot = self.0.lock().unwrap();
+            *slot = (config.clone(), slot.1 + 1);
+            Ok(())
+        }
+    }
+
+    impl MemoryStore {
+        fn saves(&self) -> u32 {
+            self.0.lock().unwrap().1
+        }
+        fn toolbar(&self) -> bool {
+            self.0.lock().unwrap().0.window.show_toolbar
+        }
+    }
+
+    /// The comparison serializes the whole config. If that failed, both sides would be `Null` and
+    /// Apply would never be enabled, silently.
+    #[test]
+    fn the_config_serializes_for_the_change_comparison() {
+        assert_ne!(
+            ChangeTracker::written(&AppConfig::default(), &[]),
+            serde_json::Value::Null
+        );
+    }
+
+    /// Apply is enabled by an edit and disabled again when the edit is undone by hand (#3003).
+    #[test]
+    fn apply_follows_an_edit_and_its_undo() {
+        let (fake, panels) = fake_panels(false);
+        let tracker = ChangeTracker::new(AppConfig::default(), &panels);
+        assert!(!tracker.has_unapplied_changes(&panels), "untouched");
+
+        let original = fake.toolbar.get();
+        fake.toolbar.set(!original);
+        assert!(tracker.has_unapplied_changes(&panels), "edited");
+        fake.toolbar.set(original);
+        assert!(!tracker.has_unapplied_changes(&panels), "undone");
+    }
+
+    /// A panel that writes a default the file did not have (`Some(default)` for `None`) has not
+    /// changed anything: the baseline is what the untouched panels write, not the loaded file.
+    #[test]
+    fn writing_a_default_explicitly_is_not_a_change() {
+        let (_fake, panels) = fake_panels(true);
+        assert!(AppConfig::default().google_drive.is_none());
+        let tracker = ChangeTracker::new(AppConfig::default(), &panels);
+        assert!(!tracker.has_unapplied_changes(&panels));
+    }
+
+    /// State that the config does not show (a secret, a registration) enables Apply too.
+    #[test]
+    fn state_outside_the_config_enables_apply() {
+        let (fake, panels) = fake_panels(false);
+        let tracker = ChangeTracker::new(AppConfig::default(), &panels);
+        fake.outside.set(true);
+        assert!(tracker.has_unapplied_changes(&panels));
+    }
+
+    /// Apply saves through the same path as OK and makes the saved values the baseline, so Apply
+    /// is disabled after it, and a later Cancel (nothing more is saved) keeps the applied value.
+    #[test]
+    fn applying_saves_and_moves_the_baseline() {
+        let store = MemoryStore::default();
+        let (fake, panels) = fake_panels(false);
+        let applied = !fake.toolbar.get();
+        fake.toolbar.set(applied);
+        fake.outside.set(true);
+
+        let saved = save_panels(&panels, &store).expect("the save fails");
+        assert_eq!(store.saves(), 1);
+        assert_eq!(store.toolbar(), applied);
+        assert_eq!(fake.saves.get(), 1, "after_save runs once");
+
+        let tracker = ChangeTracker::new(saved, &panels);
+        assert!(!tracker.has_unapplied_changes(&panels), "after Apply");
+
+        // An edit after Apply, then Cancel: nothing more is saved, the applied value stays.
+        fake.toolbar.set(!applied);
+        assert!(tracker.has_unapplied_changes(&panels), "edited after Apply");
+        assert_eq!(store.saves(), 1);
+        assert_eq!(store.toolbar(), applied);
+    }
+
+    /// A panel that refuses its unconfirmed input stops the save before anything is written.
+    #[test]
+    fn a_refusal_saves_nothing() {
+        let store = MemoryStore::default();
+        let (fake, panels) = fake_panels(false);
+        fake.refuse.set(true);
+        assert_eq!(
+            save_panels(&panels, &store).err(),
+            Some(SaveError::Refused(0))
+        );
+        assert_eq!(store.saves(), 0);
+        assert_eq!(fake.saves.get(), 0);
+    }
+
+    /// The dialog's font survives the main window deleting the one it passed (#3003): with Apply
+    /// the dialog is still open when `apply_theme_all` deletes and recreates that font.
+    #[test]
+    fn the_dialog_font_outlives_the_passed_one() {
+        let passed = DialogHelper::create_dialog_font(96).expect("cannot create a font");
+        let copy = copy_font(passed).expect("cannot copy the font");
+        assert_ne!(copy, passed);
+        unsafe {
+            let _ = DeleteObject(passed.into());
+        }
+        let mut logfont = LOGFONTW::default();
+        let read = unsafe {
+            GetObjectW(
+                copy.into(),
+                std::mem::size_of::<LOGFONTW>() as i32,
+                Some(&mut logfont as *mut LOGFONTW as *mut std::ffi::c_void),
+            )
+        };
+        assert_ne!(read, 0, "the copy was deleted with the passed font");
+        unsafe {
+            let _ = DeleteObject(copy.into());
+        }
+        assert_eq!(copy_font(HFONT::default()), None);
+    }
+
+    /// Apply joins the arrow-key group of OK / Cancel once it is enabled, and is skipped while it
+    /// is disabled (#3003).
+    #[test]
+    fn apply_joins_the_button_row_group_when_enabled() {
+        let host = PanelHost::visible();
+        assert_eq!(
+            host.next_group_item(host.cancel()),
+            host.ok(),
+            "a disabled Apply is skipped"
+        );
+        unsafe {
+            let _ = EnableWindow(host.apply(), true);
+        }
+        assert_eq!(host.next_group_item(host.cancel()), host.apply());
+        assert_eq!(host.next_group_item(host.apply()), host.ok());
+        assert_eq!(host.next_tab_item(host.cancel()), host.apply(), "Tab");
     }
 
     /// The id for looking up a control inside the panel (an arbitrary value unrelated to the real

@@ -2047,6 +2047,7 @@ unc-path-missing-share-title = Ungültiger Pfad
 unc-path-missing-share = Bitte geben Sie einen Freigabenamen an (z. B. \\server\share)
 unc-connect-failed = SMB-Verbindung fehlgeschlagen: { $message }
 dialog-settings-title = Einstellungen
+settings-apply = Übernehmen
 dialog-settings-category-general = Allgemein
 dialog-settings-category-language = Sprache
 dialog-settings-category-view = Ansicht
