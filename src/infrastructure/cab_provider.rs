@@ -492,9 +492,10 @@ mod tests {
 
     /// The MS-DOS date-time of a CAB is interpreted as local time (#1154).
     ///
-    /// CI runs in a single time zone only, so this verifies not "what hour it is in UTC" but that,
-    /// when turned back into `DateTime<Local>` like the display side does, it gives **the same
-    /// wall clock as the input**.
+    /// Tests run only in the time zone of the machine running them
+    /// (docs/dev/development/testing_strategy.md, "Time zone and code page"), so this verifies
+    /// not "what hour it is in UTC" but that, when turned back into `DateTime<Local>` like the
+    /// display side does, it gives **the same wall clock as the input**.
     #[test]
     fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
         use std::io::Write;

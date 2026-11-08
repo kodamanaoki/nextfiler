@@ -524,10 +524,11 @@ mod tests {
         // becomes 2021-05-05T22:08:09Z at JST-equivalent. The local-time offset depends on the
         // machine, so the expected value is built by a local → UTC conversion so that the UTC match
         // of the measured value does not depend on the development machine (JST)). What returns the
-        // values is the OS's property handler, and whether it exists depends on the machine (the
-        // Windows Server of CI may not have media handlers installed). Only the formats that are
-        // registered are verified strictly, and for an unregistered format it is verified that
-        // "nothing is returned" — in neither environment does the test pass vacuously.
+        // values is the OS's property handler, and whether it exists depends on the machine (a
+        // Windows Server installation may not have media handlers installed). Only the formats
+        // that are registered are verified strictly, and for an unregistered format it is
+        // verified that "nothing is returned" — in neither environment does the test pass
+        // vacuously.
         if handler_registered(".jpg") {
             let m = read_item_metadata(&jpg).expect("jpg metadata");
             assert_eq!((m.width, m.height), (Some(16), Some(8)));

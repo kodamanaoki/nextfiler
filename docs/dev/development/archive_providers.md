@@ -1206,6 +1206,10 @@ the time zone offset (#1154). The DST fold convention is also consolidated in `d
 
 Given that tests run only in the time zone of the machine running them, write regression tests to verify not "what time it is in UTC" but
 **"the wall clock of the input == the wall clock after converting back to `DateTime<Local>`"**.
+RAR is the exception: libunrar hands back a bit string already converted to the local time of the running machine, so
+its test asserts the stored absolute instant in UTC instead (#1171).
+The other forms (asserting an absolute instant, injecting a time zone with DST, passing the code page) and why a
+second time zone cannot be tested locally are in [Testing strategy: Time zone and code page](testing_strategy.md#time-zone-and-code-page).
 
 ## Testing strategy
 
