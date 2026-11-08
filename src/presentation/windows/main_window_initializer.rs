@@ -88,6 +88,19 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
 
+        // The sections the user hid from the tree (#2999). A hidden section gets neither its
+        // heading nor its children, and **its enumeration is skipped too** (WSL distributions,
+        // synced folders, tags, pins, drives, cloud services) — hiding WSL exists precisely so
+        // that its registry walk and its nodes stop. The only exception is Devices: the PnP
+        // enumeration is kept as the origin of the plug/unplug diff (see the Devices block).
+        //
+        // Nothing else has to know: every later writer of a section (`refresh_drives_section`,
+        // `refresh_devices_section`, `add_pin_to_tree`, ...) looks the heading up and returns when
+        // it is absent, and `sync_tree_to_current` skips an ancestor that has no node, so opening
+        // a path inside a hidden section neither fails nor re-creates the node.
+        let visible = |root_path: &str| !config.window.is_tree_section_hidden(root_path);
+        state.ui.tree_view_state.hidden_sections = TreeController::hidden_section_roots(&config);
+
         // Adds an SVG as a custom icon (with an in-view cache; it does not grow on rebuild). Shared
         // by the Pinned section heading (114) and the cloud section heading / services
         // (113/107-112). The shell overlay (#898) is not attached to a custom (SVG) icon.
@@ -136,19 +149,21 @@ impl MainWindowInitializer {
         //    (via `header_icon` = the single source of `section_header_icon`).
         //    It has no children (`build_home_children` is always empty), so no expand toggle
         //    appears.
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-home"),
-                std::path::PathBuf::from(HOME_ROOT_PATH),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from(HOME_ROOT_PATH)),
-            icon: header_icon(HOME_ROOT_PATH),
-            resolved: true,
-        });
+        if visible(HOME_ROOT_PATH) {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-home"),
+                    std::path::PathBuf::from(HOME_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(HOME_ROOT_PATH)),
+                icon: header_icon(HOME_ROOT_PATH),
+                resolved: true,
+            });
+        }
 
         // 1.5) Pinned — a section header (pinned:// pseudo file system, #657). Placed right under
         //    Home. The header is always shown even with 0 pins (treated as a main section, like
@@ -159,7 +174,10 @@ impl MainWindowInitializer {
         //    the display name / icon accesses the real path, so it is wrapped in
         //    FAILCRITICALERRORS so that the UI thread does not block on a pin of a disconnected
         //    drive or unready media (the same guard as the drives:// enumeration, #657 review).
-        let pinned_children: Vec<RootSpec> =
+        let pinned_visible = visible(PINNED_ROOT_PATH);
+        let pinned_children: Vec<RootSpec> = if !pinned_visible {
+            Vec::new()
+        } else {
             crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
                 state
                     .services
@@ -224,21 +242,27 @@ impl MainWindowInitializer {
                         }
                     })
                     .collect()
+            })
+        };
+        let pinned_idx = if pinned_visible {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-pinned"),
+                    std::path::PathBuf::from(PINNED_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(PINNED_ROOT_PATH)),
+                icon: header_icon(PINNED_ROOT_PATH),
+                resolved: true,
             });
-        let pinned_idx = specs.len();
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-section-pinned"),
-                std::path::PathBuf::from(PINNED_ROOT_PATH),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from(PINNED_ROOT_PATH)),
-            icon: header_icon(PINNED_ROOT_PATH),
-            resolved: true,
-        });
+            Some(idx)
+        } else {
+            None
+        };
 
         // 1.6) Tags — a section header (tag:// pseudo file system, #1318). Placed right after
         //    Pinned (the same order as the display order of the scheme registry: "organizing axes
@@ -268,7 +292,9 @@ impl MainWindowInitializer {
         //    `refresh_tag_section`). When this comes from `rebuild_tree_roots` on a settings
         //    change or a drive being plugged or unplugged, the color table already exists, so the
         //    color is applied on the spot.
-        let tags_enabled = config.tags_enabled();
+        //    Hiding the section (#2999) leaves it out the same way, while badges, columns and
+        //    menus keep working.
+        let tags_enabled = config.tags_enabled() && visible(TAG_ROOT_PATH);
         // The color table is an `Arc` handle, so even when cloned there is only one real
         // entity. It is taken out before the children are built so that it does not overlap the
         // mutable borrow of `state`.
@@ -316,20 +342,25 @@ impl MainWindowInitializer {
 
         // 2) Drives — a section header (drives:// pseudo file system). It replaces the old "PC"
         //    node, and the icon reuses the system icon of the PC shell folder.
-        let drives_idx = specs.len();
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-section-drives"),
-                std::path::PathBuf::from(DRIVES_ROOT_PATH),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from(DRIVES_ROOT_PATH)),
-            icon: header_icon(DRIVES_ROOT_PATH),
-            resolved: true,
-        });
+        let drives_idx = if visible(DRIVES_ROOT_PATH) {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-drives"),
+                    std::path::PathBuf::from(DRIVES_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(DRIVES_ROOT_PATH)),
+                icon: header_icon(DRIVES_ROOT_PATH),
+                resolved: true,
+            });
+            Some(idx)
+        } else {
+            None
+        };
 
         // The children of the cloud section. Only services enabled in settings are shown (#639).
         // The authentication state does not matter: an enabled service is shown even when not
@@ -360,9 +391,11 @@ impl MainWindowInitializer {
 
         // The cloud service definitions (label / root path / SVG / enabled check) are drawn from
         // the single source shared with the synthetic listing of cloud:// (cloud_services).
+        // A hidden cloud section (#2999) takes the same "no children = no section" path.
+        let cloud_visible = visible(CLOUD_ROOT_PATH);
         let cloud_children: Vec<RootSpec> = crate::application::navigator::cloud_services()
             .iter()
-            .filter(|svc| (svc.enabled)(&config))
+            .filter(|svc| cloud_visible && (svc.enabled)(&config))
             .map(|svc| RootSpec {
                 item: FileItem::new(
                     (svc.label)(),
@@ -405,15 +438,20 @@ impl MainWindowInitializer {
         //    section itself is not shown. The children's icons follow the same rule as the
         //    real-path children of Pinned (the initial value is resolve_icon, and with
         //    resolved=false role resolution overwrites it with the shell icon).
-        let synced_children: Vec<RootSpec> = synced_folders()
-            .into_iter()
-            .map(|f| RootSpec {
-                item: FileItem::new(f.name, f.path.clone(), FileType::Directory, 0, None, 0),
-                icon: dir_icon(&f.path),
-                vpath: VirtualPath::Physical(f.path),
-                resolved: false,
-            })
-            .collect();
+        //    A hidden section (#2999) skips the detection itself (it reads other apps' settings).
+        let synced_children: Vec<RootSpec> = if visible(SYNCED_ROOT_PATH) {
+            synced_folders()
+                .into_iter()
+                .map(|f| RootSpec {
+                    item: FileItem::new(f.name, f.path.clone(), FileType::Directory, 0, None, 0),
+                    icon: dir_icon(&f.path),
+                    vpath: VirtualPath::Physical(f.path),
+                    resolved: false,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let synced_idx = if synced_children.is_empty() {
             None
         } else {
@@ -441,20 +479,32 @@ impl MainWindowInitializer {
         //    nodes get resolved=true plus a generic folder icon. If the shell API were thrown at
         //    the real UNC path, role resolution would trigger a 9P mount and every distribution,
         //    including docker-desktop, would be started at launch.
-        let wsl_children: Vec<RootSpec> = wsl_distributions()
-            .into_iter()
-            .map(|d| RootSpec {
-                item: FileItem::new(d.name, d.unc_path.clone(), FileType::Directory, 0, None, 0),
-                vpath: VirtualPath::Physical(d.unc_path),
-                icon: IconRef::plain(
-                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
-                        &FileType::Directory,
-                        "",
+        //    A hidden section (#2999) skips the registry walk too.
+        let wsl_children: Vec<RootSpec> = if visible(WSL_ROOT_PATH) {
+            wsl_distributions()
+                .into_iter()
+                .map(|d| RootSpec {
+                    item: FileItem::new(
+                        d.name,
+                        d.unc_path.clone(),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
                     ),
-                ),
-                resolved: true,
-            })
-            .collect();
+                    vpath: VirtualPath::Physical(d.unc_path),
+                    icon: IconRef::plain(
+                        crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                            &FileType::Directory,
+                            "",
+                        ),
+                    ),
+                    resolved: true,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let wsl_idx = if wsl_children.is_empty() {
             None
         } else {
@@ -482,9 +532,17 @@ impl MainWindowInitializer {
         //    enumeration only reads the OS PnP list and does not communicate with the devices.
         //    The children get resolved=true plus a stock icon (`wpd://` has no real path even if
         //    sent to role resolution).
+        //
+        //    **A hidden section (#2999) still enumerates.** The enumeration is also the origin of
+        //    the plug/unplug diff that the tabs follow (#2758), and a tab can still have a device
+        //    open from the address bar or the history. Starting the diff from an empty list would
+        //    make the first notification treat every connected device as newly arrived (a spurious
+        //    re-read of those tabs) and lose the name shift of a device that was already there.
         let devices = connected_devices();
+        let devices_visible = visible(DEVICES_ROOT_PATH);
         let device_children: Vec<RootSpec> = devices
             .iter()
+            .filter(|_| devices_visible)
             .map(|d| RootSpec {
                 item: TreeController::device_root_item(&d.name),
                 vpath: TreeController::device_root_vpath(&d.name),
@@ -495,20 +553,25 @@ impl MainWindowInitializer {
         // Make it the origin of the plug/unplug diff (#2758). It is set again every time the tree
         // is rebuilt, so the reference for matching does not disagree with the tree's children.
         crate::presentation::windows::window_state::WpdDeviceController::remember(state, devices);
-        let devices_idx = specs.len();
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-section-devices"),
-                std::path::PathBuf::from(DEVICES_ROOT_PATH),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from(DEVICES_ROOT_PATH)),
-            icon: header_icon(DEVICES_ROOT_PATH),
-            resolved: true,
-        });
+        let devices_idx = if devices_visible {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-devices"),
+                    std::path::PathBuf::from(DEVICES_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(DEVICES_ROOT_PATH)),
+                icon: header_icon(DEVICES_ROOT_PATH),
+                resolved: true,
+            });
+            Some(idx)
+        } else {
+            None
+        };
 
         // 5) Network / 6) Recycle Bin — placed at the end as standalone shell nodes.
         let shell_tail_roots: [(&str, String); 2] = [
@@ -565,7 +628,8 @@ impl MainWindowInitializer {
         }
 
         // Add the drives, already expanded, directly under the Drives section.
-        if let Some(&drives_node) = root_handles.get(drives_idx)
+        if let Some(idx) = drives_idx
+            && let Some(&drives_node) = root_handles.get(idx)
             && let Ok(drives) = state.services.file_system.list_drives()
         {
             let drive_items: Vec<FileItem> = drives
@@ -604,7 +668,9 @@ impl MainWindowInitializer {
         // (set_children_ordered). Each pin node can be expanded and navigated like an ordinary
         // folder, and for the targets of role resolution (those with resolved=false) the icon is
         // resolved asynchronously.
-        if let Some(&pinned_node) = root_handles.get(pinned_idx) {
+        if let Some(idx) = pinned_idx
+            && let Some(&pinned_node) = root_handles.get(idx)
+        {
             let items: Vec<FileItem> = pinned_children.iter().map(|s| s.item.clone()).collect();
             let handles = tv.set_children_ordered(pinned_node, items);
             for (node, spec) in handles.iter().zip(pinned_children.iter()) {
@@ -680,7 +746,9 @@ impl MainWindowInitializer {
         // Add the connected WPD devices, already expanded, directly under the Devices section
         // (#1401). The order (by PnP ID) is decided on the connected_devices() side, so they are
         // not sorted by name.
-        if let Some(&devices_node) = root_handles.get(devices_idx) {
+        if let Some(idx) = devices_idx
+            && let Some(&devices_node) = root_handles.get(idx)
+        {
             let items: Vec<FileItem> = device_children.iter().map(|s| s.item.clone()).collect();
             let handles = tv.set_children_ordered(devices_node, items);
             for (node, spec) in handles.iter().zip(device_children.iter()) {
@@ -1027,5 +1095,132 @@ mod tests {
         MainWindowInitializer::seed_pending_tree_expansions(&mut state);
 
         assert!(state.ui.tree_view_state.pending_expansions.is_empty());
+    }
+
+    /// The root paths registered for the tree's root nodes.
+    fn root_paths(state: &WindowState) -> Vec<String> {
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.root_nodes()
+            .into_iter()
+            .filter_map(|node| state.ui.tree_view_state.item_map.get(&node))
+            .map(|vpath| vpath.to_path_buf().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A hidden section gets no node at all, and the sections that are not hidden stay (#2999).
+    ///
+    /// **Fails when**: `build_tree_roots` ignores `window.hidden_tree_sections` for any of the
+    /// listed sections, or hides more than what is listed.
+    #[test]
+    fn build_tree_roots_omits_hidden_sections() {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+        use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
+        use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+        let hidden = [
+            WSL_ROOT_PATH,
+            DEVICES_ROOT_PATH,
+            SYNCED_ROOT_PATH,
+            TAG_ROOT_PATH,
+            CLOUD_ROOT_PATH,
+        ];
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut config = repo.load();
+        config.window.hidden_tree_sections = Some(hidden.iter().map(|s| s.to_string()).collect());
+        repo.save(&config).expect("failed to save config");
+
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo);
+        state.ui.tree_view_state.view = Some(Box::new(
+            crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
+        ));
+
+        MainWindowInitializer::rebuild_tree_roots(&mut state);
+
+        let roots = root_paths(&state);
+        for root in hidden {
+            assert!(
+                !roots.iter().any(|r| r == root),
+                "{root} is hidden and must have no node: {roots:?}"
+            );
+            assert!(
+                !state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .values()
+                    .any(|v| v.to_path_buf().to_string_lossy() == root),
+                "{root} must not be registered anywhere in item_map"
+            );
+        }
+        for root in [HOME_ROOT_PATH, PINNED_ROOT_PATH, DRIVES_ROOT_PATH] {
+            assert!(
+                roots.iter().any(|r| r == root),
+                "{root} is not hidden and must stay: {roots:?}"
+            );
+        }
+        assert_eq!(
+            state.ui.tree_view_state.hidden_sections,
+            vec![
+                TAG_ROOT_PATH,
+                CLOUD_ROOT_PATH,
+                SYNCED_ROOT_PATH,
+                WSL_ROOT_PATH,
+                DEVICES_ROOT_PATH
+            ],
+            "the applied set is recorded in section_specs() order"
+        );
+    }
+
+    /// Hiding the always-present sections (Home, Pinned, Drives) removes them too, and the shell
+    /// nodes (Network, Recycle Bin) remain (#2999).
+    ///
+    /// **Fails when**: one of the sections that used to be pushed unconditionally is still pushed.
+    #[test]
+    fn build_tree_roots_can_hide_the_always_present_sections() {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut config = repo.load();
+        config.window.hidden_tree_sections = Some(
+            crate::application::navigator::section_specs()
+                .iter()
+                .map(|s| s.root_path.to_string())
+                .collect(),
+        );
+        repo.save(&config).expect("failed to save config");
+
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo);
+        state.ui.tree_view_state.view = Some(Box::new(
+            crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
+        ));
+
+        MainWindowInitializer::rebuild_tree_roots(&mut state);
+
+        let roots = root_paths(&state);
+        for root in [
+            HOME_ROOT_PATH,
+            PINNED_ROOT_PATH,
+            DRIVES_ROOT_PATH,
+            DEVICES_ROOT_PATH,
+        ] {
+            assert!(!roots.iter().any(|r| r == root), "{root}: {roots:?}");
+        }
+        assert_eq!(
+            roots.len(),
+            2,
+            "only Network and Recycle Bin remain: {roots:?}"
+        );
     }
 }

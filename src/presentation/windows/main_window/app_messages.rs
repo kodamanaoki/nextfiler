@@ -1930,9 +1930,18 @@ pub unsafe fn handle(
                     let present = item_map.values().any(|v| *v == root);
                     present != (svc.enabled)(&config)
                 });
-            if changed {
+            // The sections hidden from the tree (#2999) are compared with the set the current
+            // model was built with — not with what the tree shows, because WSL / Cloud / Synced
+            // folders / Tags can also be absent for reasons of their own (0 items, disabled).
+            let hidden_changed = TreeController::hidden_sections_changed(state, &config);
+            if changed || hidden_changed {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
+            }
+            // The rebuild drops the current location's highlight. A section that appears again
+            // may hold the current location, so realign (it skips a still-hidden ancestor).
+            if hidden_changed {
+                TreeController::sync_tree_with_current_path(state, hwnd);
             }
         }
 

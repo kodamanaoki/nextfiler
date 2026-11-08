@@ -733,8 +733,12 @@ impl LayoutController {
             // erase the saved state. While the other fields are taken from `layout_state`, which is
             // always alive, only this depends on the liveness of an external component.
             if state.ui.tree_view_state.view.is_some() {
+                // The hidden sections (#2999) keep their saved entry (they have no node to read).
                 config.window.collapsed_tree_sections =
-                    Some(TreeController::collect_collapsed_sections(state));
+                    Some(TreeController::collapsed_sections_to_save(
+                        state,
+                        config.window.collapsed_tree_sections.as_deref(),
+                    ));
                 config.window.expanded_tree_nodes =
                     Some(TreeController::collect_expanded_nodes(state));
             }

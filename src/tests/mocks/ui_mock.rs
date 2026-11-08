@@ -1603,7 +1603,16 @@ impl TreeViewOperation for MockTreeView {
     }
     fn invalidate(&self) {}
     fn set_visible(&self, _: bool) {}
-    fn set_model(&self, _: Box<dyn ItemModel>) {}
+    /// Replaces the roots, as the real view does. The only production caller
+    /// (`build_tree_roots`) passes a fresh root-only `TreeItemModel`, whose visible rows are
+    /// exactly its roots in input order, so they are read back through `item_at` (#2999: the
+    /// test of hidden sections reads the roots the rebuild produced).
+    fn set_model(&self, model: Box<dyn ItemModel>) {
+        let roots: Vec<FileItem> = (0..model.count())
+            .filter_map(|i| model.item_at(i).cloned())
+            .collect();
+        *self.model.borrow_mut() = crate::application::tree_item_model::TreeItemModel::new(roots);
+    }
     fn root_nodes(&self) -> Vec<usize> {
         self.model.borrow().root_nodes()
     }

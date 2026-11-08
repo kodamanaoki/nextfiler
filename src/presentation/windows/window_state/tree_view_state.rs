@@ -29,6 +29,11 @@ pub struct TreeViewState {
     /// would be read as broken). Reads and writes go through `is_locked` / `set_locked` /
     /// `toggle_lock` of `TreeController`.
     pub locked: bool,
+    /// The section roots (`section_specs()` order) that the current tree model was built with
+    /// hidden (#2999). `build_tree_roots` sets it; a settings change rebuilds the tree only when
+    /// the config's set differs from this one, and saving keeps the collapsed state of these
+    /// sections, which have no node to read it from.
+    pub hidden_sections: Vec<&'static str>,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
     /// The navigation target (canonical URL, #1306) that the record "the loaded ancestors were

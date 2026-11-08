@@ -318,7 +318,8 @@ If only the children that are "directly under the parent and visible at the time
 
 The top-level sections can be hidden one by one with `window.hidden_tree_sections` (the pseudo root
 paths of `scheme_registry::section_specs()`; set in "View › Layout"). A hidden section gets no heading
-and no node, and its enumeration is skipped. Network and Recycle Bin are shell nodes and cannot be
+and no node, and its enumeration is skipped (except Devices, whose PnP enumeration
+stays as the origin of the plug/unplug diff that tabs follow, #2758). Network and Recycle Bin are shell nodes and cannot be
 hidden. Hiding affects only the tree: navigating into a path of a hidden section does not re-create
 the node, because `sync_tree_to_current` skips ancestors that have no node.
 

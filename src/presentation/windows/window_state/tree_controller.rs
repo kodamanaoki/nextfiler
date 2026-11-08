@@ -481,6 +481,47 @@ impl TreeController {
             .collect()
     }
 
+    /// The section roots that `config` hides from the tree (#2999), in `section_specs()` order.
+    ///
+    /// Entries that name no section (a typo, a section removed later) are dropped here, so they
+    /// neither trigger a rebuild nor survive into the collapsed state. The config itself keeps
+    /// them.
+    pub fn hidden_section_roots(config: &crate::domain::config::AppConfig) -> Vec<&'static str> {
+        crate::application::navigator::section_specs()
+            .into_iter()
+            .map(|spec| spec.root_path)
+            .filter(|root| config.window.is_tree_section_hidden(root))
+            .collect()
+    }
+
+    /// Whether the tree has to be rebuilt to follow the hidden sections of `config` (#2999).
+    pub fn hidden_sections_changed(
+        state: &WindowState,
+        config: &crate::domain::config::AppConfig,
+    ) -> bool {
+        state.ui.tree_view_state.hidden_sections != Self::hidden_section_roots(config)
+    }
+
+    /// The `collapsed_tree_sections` to save (#659 / #2999): what the tree shows now, plus the
+    /// saved entries of the sections that are hidden.
+    ///
+    /// A hidden section has no node, so [`collect_collapsed_sections`](Self::collect_collapsed_sections)
+    /// cannot see it. Without this, merely saving while a section is hidden would forget that it
+    /// was collapsed, and showing it again would bring it back expanded.
+    pub fn collapsed_sections_to_save(
+        state: &WindowState,
+        previous: Option<&[String]>,
+    ) -> Vec<String> {
+        let mut collapsed = Self::collect_collapsed_sections(state);
+        let hidden = &state.ui.tree_view_state.hidden_sections;
+        for root in previous.unwrap_or(&[]) {
+            if hidden.contains(&root.as_str()) && !collapsed.contains(root) {
+                collapsed.push(root.clone());
+            }
+        }
+        collapsed
+    }
+
     /// The upper limit of expanded nodes saved to config (#1456).
     ///
     /// It grows without bound as deep hierarchies are opened one after another. Restoring runs a
@@ -6096,6 +6137,130 @@ mod tests {
         let (state, _fs) = create_test_state();
         assert!(state.ui.tree_view_state.view.is_none());
         assert!(TreeController::collect_collapsed_sections(&state).is_empty());
+    }
+
+    // ---- hidden sections (#2999) --------------------------------------------
+
+    fn config_hiding(roots: &[&str]) -> crate::domain::config::AppConfig {
+        let mut config = crate::domain::config::AppConfig::default();
+        config.window.hidden_tree_sections = Some(roots.iter().map(|s| s.to_string()).collect());
+        config
+    }
+
+    /// The hidden set keeps only real sections, in `section_specs()` order, whatever the order
+    /// and the noise in the config.
+    ///
+    /// **Fails when**: an unknown entry (a typo) counts as a hidden section — it would make every
+    /// save rebuild the tree — or the order follows the config, so the same set written in another
+    /// order would look like a change.
+    #[test]
+    fn hidden_section_roots_keeps_only_sections_in_registry_order() {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+        let config = config_hiding(&[DEVICES_ROOT_PATH, "nosuch://", WSL_ROOT_PATH]);
+
+        assert_eq!(
+            TreeController::hidden_section_roots(&config),
+            vec![WSL_ROOT_PATH, DEVICES_ROOT_PATH]
+        );
+    }
+
+    /// A settings change asks for a rebuild only when the hidden set differs from the one the
+    /// tree was built with (#2999).
+    ///
+    /// **Fails when**: the comparison misses a change (the tree keeps showing a section the user
+    /// just hid) or reports one when nothing changed (every save collapses the tree).
+    #[test]
+    fn hidden_sections_changed_compares_with_the_applied_set() {
+        use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        assert!(!TreeController::hidden_sections_changed(
+            &state,
+            &crate::domain::config::AppConfig::default()
+        ));
+        assert!(TreeController::hidden_sections_changed(
+            &state,
+            &config_hiding(&[WSL_ROOT_PATH])
+        ));
+
+        state.ui.tree_view_state.hidden_sections = vec![WSL_ROOT_PATH];
+        assert!(!TreeController::hidden_sections_changed(
+            &state,
+            &config_hiding(&[WSL_ROOT_PATH, "nosuch://"])
+        ));
+        assert!(TreeController::hidden_sections_changed(
+            &state,
+            &crate::domain::config::AppConfig::default()
+        ));
+    }
+
+    /// Saving keeps the collapsed entry of a hidden section, and drops the entries of sections
+    /// that are shown (their state is read from the tree) (#2999).
+    ///
+    /// **Fails when**: a hidden section loses its collapsed state on save (showing it again brings
+    /// it back expanded), or a stale entry of a shown section survives and overrides the tree.
+    #[test]
+    fn collapsed_state_of_hidden_section_survives_save() {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(&mut state, vec![section_root(DRIVES_ROOT_PATH)]);
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(roots[0]);
+        }
+        state.ui.tree_view_state.hidden_sections = vec![WSL_ROOT_PATH];
+        let previous = vec![
+            WSL_ROOT_PATH.to_string(),
+            DRIVES_ROOT_PATH.to_string(),
+            CLOUD_ROOT_PATH.to_string(),
+        ];
+
+        let saved = TreeController::collapsed_sections_to_save(&state, Some(&previous));
+
+        assert_eq!(saved, vec![WSL_ROOT_PATH.to_string()]);
+    }
+
+    /// Opening a path inside a hidden section neither creates its nodes nor starts a load
+    /// (#2999).
+    ///
+    /// **Fails when**: following the current location re-creates the hidden heading or one of
+    /// its children, or starts loading children under an unrelated node.
+    #[test]
+    fn sync_into_hidden_section_creates_no_node() {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        install_view(&mut state, vec![section_root(DRIVES_ROOT_PATH)]);
+        let before = state.ui.tree_view_state.item_map.len();
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home",
+            "wpd://Phone/DCIM",
+            "sync://",
+        ] {
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::from_string(path));
+
+            TreeController::sync_tree_with_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            assert_eq!(tv.root_nodes().len(), 1, "{path}: no root is added");
+            assert_eq!(
+                state.ui.tree_view_state.item_map.len(),
+                before,
+                "{path}: no node is registered"
+            );
+            assert!(
+                state.ui.tree_view_state.in_flight_expansions.is_empty(),
+                "{path}: no child load is started"
+            );
+        }
     }
 
     /// Whether in-place renaming in the tree (#1050) is allowed. Only nodes of real directories
