@@ -275,54 +275,63 @@ mod tests {
         use windows::Win32::Graphics::Gdi::MapWindowPoints;
         use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetWindowRect};
 
-        let host = PanelHost::visible();
-        let panel = create(host.container(), HFONT::default(), 96, &Config::default()).unwrap();
-        let rect_of = |id: i32| {
-            let control = unsafe { GetDlgItem(Some(host.container()), id) }.unwrap();
-            let mut rc = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(control, &mut rc);
-            }
-            let mut points = [
-                POINT {
-                    x: rc.left,
-                    y: rc.top,
-                },
-                POINT {
-                    x: rc.right,
-                    y: rc.bottom,
-                },
-            ];
-            unsafe {
-                MapWindowPoints(None, Some(host.container()), &mut points);
-            }
-            (
-                points[0].x,
-                points[0].y,
-                points[1].x - points[0].x,
-                points[1].y - points[0].y,
-            )
-        };
         let scaled =
             |r: (i32, i32, i32, i32), dpi| (s(r.0, dpi), s(r.1, dpi), s(r.2, dpi), s(r.3, dpi));
 
-        for dpi in [96, 144] {
-            if dpi != 96 {
+        // Created at each DPI (the `create` path), and created at 96 then moved to 144 (the
+        // `reposition` path of a DPI change).
+        for (created_at, dpi) in [(96, 96), (144, 144), (96, 144)] {
+            let host = PanelHost::visible();
+            let panel = create(
+                host.container(),
+                HFONT::default(),
+                created_at,
+                &Config::default(),
+            )
+            .unwrap();
+            if dpi != created_at {
                 panel.reposition(dpi);
             }
+            let rect_of = |id: i32| {
+                let control = unsafe { GetDlgItem(Some(host.container()), id) }.unwrap();
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(control, &mut rc);
+                }
+                let mut points = [
+                    POINT {
+                        x: rc.left,
+                        y: rc.top,
+                    },
+                    POINT {
+                        x: rc.right,
+                        y: rc.bottom,
+                    },
+                ];
+                unsafe {
+                    MapWindowPoints(None, Some(host.container()), &mut points);
+                }
+                (
+                    points[0].x,
+                    points[0].y,
+                    points[1].x - points[0].x,
+                    points[1].y - points[0].y,
+                )
+            };
+            let case = format!("created at {created_at} dpi, shown at {dpi} dpi");
             let edit = rect_of(ID_FONT_SIZE_EDIT);
             let spin = rect_of(ID_FONT_SIZE_SPIN);
-            assert_eq!(edit, scaled(SIZE_EDIT, dpi), "edit at {dpi} dpi");
-            assert_eq!(spin, scaled(SIZE_SPIN, dpi), "spin at {dpi} dpi");
+            assert_eq!(edit, scaled(SIZE_EDIT, dpi), "edit {case}");
+            assert_eq!(spin, scaled(SIZE_SPIN, dpi), "spin {case}");
             assert_eq!(
                 spin.0,
                 edit.0 + edit.2,
-                "spin starts where the edit ends at {dpi} dpi"
+                "spin starts where the edit ends {case}"
             );
             assert_eq!(
                 (spin.1, spin.3),
                 (edit.1, edit.3),
-                "spin as tall as the edit at {dpi} dpi"
+                "spin as tall as the edit {case}"
             );
         }
     }
