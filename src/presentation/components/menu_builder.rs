@@ -289,15 +289,15 @@ impl MenuBuilder {
         self
     }
 
-    /// Adds a checkable item (such as the column visibility toggle of #836). If `checked` is
-    /// true, a check mark is put at the front. If `enabled` is false, it is shown gray and cannot
-    /// be selected (for showing a required item in the state "checked but cannot be removed").
     /// The item model as built so far, for tests of callers that assemble a menu (#3001).
     #[cfg(test)]
     pub(crate) fn items(&self) -> &[PopupItem] {
         &self.items
     }
 
+    /// Adds a checkable item (such as the column visibility toggle of #836). If `checked` is
+    /// true, a check mark is put at the front. If `enabled` is false, it is shown gray and cannot
+    /// be selected (for showing a required item in the state "checked but cannot be removed").
     pub fn add_check_item(mut self, id: usize, text: &str, checked: bool, enabled: bool) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
         let mut flags = MF_STRING.0;
