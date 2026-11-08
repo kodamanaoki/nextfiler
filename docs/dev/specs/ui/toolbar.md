@@ -217,6 +217,8 @@ Pressing "…" sends `AppMessage::ShowCommandOverflow { x, y }` (the screen coor
 
 The parent side (`StatusUiController::show_command_overflow`) assembles, inside `popup_host::with_state` (#1725), the self-drawn popup (#853) of `MenuBuilder::with_style` from the sequence of `overflow_items()`, and resends the chosen command as `WM_COMMAND` to the main window with `popup_host::forward_as_command` (separator rows use `add_separator`). The rows of user-defined commands are resolved to aliases in the effective table at the time of opening and carried over, and on selection are posted with `RunUserCommandAlias`. With this it merges into the same dispatch as the menu bar and the command palette. For the division of opening, closing and borrowing sections, see [popup_menu.md §1.1](popup_menu.md#11-only-popup_host-opens-it-1725).
 
+Each command row carries **the same glyph as its bar button** (`commands::glyph_for(id)`, §3 "Glyphs and display names": the registry glyph or custom icon, the terminal for a user-defined command, the provisional lightning for a built-in without one) (#3001). Enabled rows use `add_icon_item` and disabled rows `add_disabled_icon_item`, so a disabled row keeps its picture in the disabled color, as the bar's disabled button does. The icon style is given with `with_icon_style(MenuIconStyle::from_tokens(..))` like the right-click menus: the self-drawn popup always draws the glyph (including high contrast), and only the standard-menu fallback drops the bitmap in high contrast (#1110).
+
 ---
 
 ## 9. Drawing
