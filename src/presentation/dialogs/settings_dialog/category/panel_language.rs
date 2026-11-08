@@ -7,7 +7,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_X, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_LANG_LABEL: i32 = 301;
@@ -56,8 +56,8 @@ fn language_to_save(tags: &[String], initial_row: usize, selected_row: isize) ->
 
 // The rectangles of the controls (96 DPI, `(x, y, width, height)`). `create` and `reposition` both
 // look at these constants.
-const LANG_LABEL: (i32, i32, i32, i32) = (16, 16, 80, 20);
-const LANG_COMBO: (i32, i32, i32, i32) = (16, 40, 200, 200);
+const LANG_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, 80, 20);
+const LANG_COMBO: (i32, i32, i32, i32) = (CONTENT_X, 36, 200, 200);
 
 /// Creates the controls of the Language panel.
 pub fn create(

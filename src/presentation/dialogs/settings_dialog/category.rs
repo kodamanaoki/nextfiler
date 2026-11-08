@@ -638,6 +638,145 @@ pub fn root_of(index: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// The visible controls of every panel, as (class, left, top, right, bottom) in panel
+    /// coordinates at `dpi`, created by the panel's own factory on a real container.
+    ///
+    /// It sees the panel as created with the default config: a row that a panel shows only in
+    /// some state, or moves in `reposition`, is outside what it measures.
+    fn panel_control_rects(
+        make_panel: MakePanel,
+        dpi: u32,
+        deps: &PanelDeps,
+    ) -> Vec<(String, i32, i32, i32, i32)> {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClassNameW, GetWindowLongW, GetWindowRect, WS_VISIBLE,
+        };
+
+        let host = PanelHost::visible();
+        make_panel(host.container(), HFONT::default(), dpi, deps)
+            .unwrap_or_else(|e| panic!("cannot create a panel: {e}"));
+        let mut out = Vec::new();
+        for control in host.controls() {
+            // The host window itself is never shown, so `IsWindowVisible` is false for every
+            // child; the control's own style says whether the panel shows it.
+            let style = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32;
+            if style & WS_VISIBLE.0 == 0 {
+                continue;
+            }
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(control, &mut rc);
+            }
+            // A window with no area draws nothing (the font size's up-down control is created at
+            // 0×0 and never aligned to its buddy), so it has no place in the frame.
+            if rc.right == rc.left || rc.bottom == rc.top {
+                continue;
+            }
+            let mut points = [
+                POINT {
+                    x: rc.left,
+                    y: rc.top,
+                },
+                POINT {
+                    x: rc.right,
+                    y: rc.bottom,
+                },
+            ];
+            unsafe {
+                MapWindowPoints(None, Some(host.container()), &mut points);
+            }
+            let mut class = [0u16; 64];
+            let len = unsafe { GetClassNameW(control, &mut class) };
+            out.push((
+                String::from_utf16_lossy(&class[..len as usize]),
+                points[0].x,
+                points[0].y,
+                points[1].x,
+                points[1].y,
+            ));
+        }
+        out
+    }
+
+    /// Every panel starts at the same top-left and stays inside the content frame (#3004).
+    ///
+    /// The frame of the dialog gives the content one outer margin only if every panel starts its
+    /// first row at [`PANEL_TOP`] and its controls at [`CONTENT_X`] — before #3004 the tops were
+    /// 10, 12 and 16 depending on the panel. It goes through `CATEGORIES`, so a panel added later
+    /// is held to the same frame. The bottom is [`CONTENT_BOTTOM`], [`BUTTON_MARGIN`] above the
+    /// button band; measured at 96 and 144 DPI so that a rounding of the scaled rows cannot push the
+    /// last one into the band.
+    ///
+    /// [`PANEL_TOP`]: crate::presentation::dialogs::settings_dialog::layout::PANEL_TOP
+    /// [`CONTENT_X`]: crate::presentation::dialogs::settings_dialog::layout::CONTENT_X
+    /// [`CONTENT_BOTTOM`]: crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM
+    /// [`BUTTON_MARGIN`]: crate::presentation::dialogs::settings_dialog::layout::BUTTON_MARGIN
+    #[test]
+    fn every_panel_sits_inside_the_content_frame() {
+        use crate::presentation::dialogs::settings_dialog::layout::{
+            CONTENT_BOTTOM, CONTENT_RIGHT, CONTENT_X, PANEL_TOP, scale_to_dpi as s,
+        };
+        use crate::presentation::windows::window_state::MigemoState;
+
+        let config = AppConfig::default();
+        let manager = Arc::new(RegisteredFolderManager::new());
+        let migemo = MigemoState::default();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager: &manager,
+            migemo: &migemo,
+        };
+
+        let mut wrong = Vec::new();
+        for dpi in [96, 144] {
+            for category in CATEGORIES {
+                let Some(make_panel) = category.make_panel else {
+                    continue;
+                };
+                let rects = panel_control_rects(make_panel, dpi, &deps);
+                let left = rects.iter().map(|r| r.1).min().unwrap_or_default();
+                let top = rects.iter().map(|r| r.2).min().unwrap_or_default();
+                let right = rects.iter().map(|r| r.3).max().unwrap_or_default();
+                let lowest = rects.iter().max_by_key(|r| r.4);
+                let id = category.id;
+                if left != s(CONTENT_X, dpi) {
+                    wrong.push(format!(
+                        "{dpi} dpi '{id}': left {left} != {}",
+                        s(CONTENT_X, dpi)
+                    ));
+                }
+                if top != s(PANEL_TOP, dpi) {
+                    wrong.push(format!(
+                        "{dpi} dpi '{id}': top {top} != {}",
+                        s(PANEL_TOP, dpi)
+                    ));
+                }
+                if right > s(CONTENT_RIGHT, dpi) {
+                    wrong.push(format!(
+                        "{dpi} dpi '{id}': right {right} > {}",
+                        s(CONTENT_RIGHT, dpi)
+                    ));
+                }
+                if let Some((class, .., bottom)) = lowest
+                    && *bottom > s(CONTENT_BOTTOM, dpi)
+                {
+                    wrong.push(format!(
+                        "{dpi} dpi '{id}': bottom {bottom} ({class}) > {}",
+                        s(CONTENT_BOTTOM, dpi)
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "panels outside the content frame:\n{}",
+            wrong.join("\n")
+        );
+    }
+
     /// Every tree label fits on one line in the left pane, in every catalog, at every common DPI
     /// and with every font the dialog uses (#2601). A tree item does not wrap: the end of a long
     /// label is simply cut off.

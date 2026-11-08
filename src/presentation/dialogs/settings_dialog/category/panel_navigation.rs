@@ -35,7 +35,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (in use up to the 3000s).
@@ -48,13 +50,13 @@ pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 3105;
 
 // The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
 // `reposition` look only at this table** (the same convention as `panel_layout.rs`).
-const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 24);
+const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 24);
 // The four rows that wrap in German are two lines high.
-const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, CONTENT_W, 44);
-const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 44);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 152, CONTENT_W, 44);
-const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 204, CONTENT_W, 44);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 256, CONTENT_W, 24);
+const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (CONTENT_X, 44, CONTENT_W, 44);
+const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (CONTENT_X, 96, CONTENT_W, 44);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (CONTENT_X, 148, CONTENT_W, 44);
+const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (CONTENT_X, 200, CONTENT_W, 44);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (CONTENT_X, 252, CONTENT_W, 24);
 
 /// The rectangles of the rows in creation order. `reposition` pairs them with
 /// [`NavigationPanel::controls_in_row_order`] as an **array of the same length**, so growing only
@@ -359,7 +361,7 @@ mod tests {
     /// is added and forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert_eq!(ROWS.len(), NAVIGATION_IDS.len());
         let mut previous_bottom = 0;
@@ -373,8 +375,8 @@ mod tests {
             previous_bottom = y + height;
         }
         assert!(
-            previous_bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
+            previous_bottom <= CONTENT_BOTTOM,
+            "the bottom edge {previous_bottom} exceeds the panel height {CONTENT_BOTTOM}"
         );
     }
 

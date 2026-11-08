@@ -42,7 +42,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::windows::window_state::{MigemoState, MigemoStatus};
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -58,20 +58,20 @@ pub const ID_MIGEMO_MATCH_SUBSTRING_CHECK: i32 = 1206;
 // Heights are decided by the **language whose text is bulkiest**. The line pitch is 20px in 96dpi
 // units (30px measured at 144dpi, #867). The match-mode check box is placed at the top of the
 // panel, and everything after it, in the original migemo order, is shifted down by +32 together.
-const MATCH: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const MATCH: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
 // The description takes 4 lines in English (3 in Japanese), so 4 lines + margin are reserved. When
 // it was cut at 56, in the English locale the 4th line went outside the frame and the 3rd line
 // overlapped the check box.
-const DESC: (i32, i32, i32, i32) = (16, 12 + 32, CONTENT_W, 88);
-const ENABLED: (i32, i32, i32, i32) = (16, 106 + 32, CONTENT_W, 20);
-const PATH_LABEL: (i32, i32, i32, i32) = (16, 134 + 32, 200, 20);
-const PATH_EDIT: (i32, i32, i32, i32) = (16, 158 + 32, BROWSE_FIELD_W, 24);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12 + 32, CONTENT_W, 88);
+const ENABLED: (i32, i32, i32, i32) = (CONTENT_X, 106 + 32, CONTENT_W, 20);
+const PATH_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 134 + 32, 200, 20);
+const PATH_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 158 + 32, BROWSE_FIELD_W, 24);
 // Right next to the input field: 16 + BROWSE_FIELD_W + 8 = BROWSE_X. The right edge is
 // CONTENT_RIGHT, aligned with the description.
 const BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 158 + 32, BROWSE_W, 24);
 // The status can contain an error reason (the OS message + the specified path), so 3 lines are
 // reserved.
-const STATUS: (i32, i32, i32, i32) = (16, 190 + 32, CONTENT_W, 60);
+const STATUS: (i32, i32, i32, i32) = (CONTENT_X, 190 + 32, CONTENT_W, 60);
 
 const ALL_IDS: [i32; 7] = [
     ID_MIGEMO_MATCH_SUBSTRING_CHECK,
@@ -508,7 +508,7 @@ mod tests {
     /// not overlap the others" can be pinned here.
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         // Listed in creation order (= top to bottom).
         let rows = [
@@ -544,8 +544,8 @@ mod tests {
 
         let bottom = STATUS.1 + STATUS.3;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} sticks out into the OK/Cancel area ({BUTTON_AREA_TOP})"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} sticks out past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 

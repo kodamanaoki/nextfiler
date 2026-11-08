@@ -46,7 +46,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::dialog_theme;
 use crate::presentation::glyph_icon::{self, glyph};
 
-use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
+use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_X, scale_to_dpi as s};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are unique across the whole dialog (#855). Up to the 3700s is in use.
@@ -70,24 +70,24 @@ const BN_CLICKED: u32 = 0;
 const I_IMAGENONE: i32 = -2;
 
 /// The 96 DPI-based layout of (id, x, y, w, h). The panel area is `PANEL_W` wide and
-/// `BUTTON_AREA_TOP` high
+/// `PANEL_H` high, controls end at `CONTENT_BOTTOM`
 /// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
-    (ID_CB_FILTER_LABEL, 16, 13, 60, 18),
-    (ID_CB_FILTER, 80, 10, 152, 24),
-    (ID_CB_CANDIDATES, 16, 62, 216, 292),
-    (ID_CB_BTN_ADD_PRIMARY, 16, 360, 216, 28),
-    (ID_CB_BTN_ADD_OVERFLOW, 16, 394, 216, 28),
+    (ID_CB_FILTER_LABEL, CONTENT_X, 15, 60, 18),
+    (ID_CB_FILTER, 80, 12, 152, 24),
+    (ID_CB_CANDIDATES, CONTENT_X, 64, 216, 278),
+    (ID_CB_BTN_ADD_PRIMARY, CONTENT_X, 348, 216, 28),
+    (ID_CB_BTN_ADD_OVERFLOW, CONTENT_X, 382, 216, 28),
     // 2 lines: the German heading needs both (`the_labels_fit_in_every_catalog`).
-    (ID_CB_LAYOUT_LABEL, 248, 13, 336, 40),
-    (ID_CB_LAYOUT, 248, 62, 336, 292),
-    (ID_CB_BTN_UP, 248, 360, 164, 28),
-    (ID_CB_BTN_DOWN, 420, 360, 164, 28),
-    (ID_CB_BTN_REMOVE, 248, 394, 164, 28),
-    (ID_CB_BTN_SEPARATOR, 420, 394, 164, 28),
-    (ID_CB_BTN_RESET, 16, 432, 216, 28),
+    (ID_CB_LAYOUT_LABEL, 248, 15, 336, 40),
+    (ID_CB_LAYOUT, 248, 64, 336, 278),
+    (ID_CB_BTN_UP, 248, 348, 164, 28),
+    (ID_CB_BTN_DOWN, 420, 348, 164, 28),
+    (ID_CB_BTN_REMOVE, 248, 382, 164, 28),
+    (ID_CB_BTN_SEPARATOR, 420, 382, 164, 28),
+    (ID_CB_BTN_RESET, CONTENT_X, 420, 216, 28),
     // 2 lines: en and de need both (`the_labels_fit_in_every_catalog`).
-    (ID_CB_NOTE, 240, 426, 344, 40),
+    (ID_CB_NOTE, 240, 414, 344, 40),
 ];
 
 /// The amount subtracted from the list's width to get the column width (the vertical scroll bar
@@ -709,16 +709,16 @@ mod tests {
             layout_of(ID_CB_NOTE).3,
         );
     }
-    use crate::presentation::dialogs::settings_dialog::layout::{BUTTON_AREA_TOP, PANEL_W};
+    use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_BOTTOM, PANEL_W};
 
-    /// The placement does not stick out of the panel's frame (`PANEL_W` × `BUTTON_AREA_TOP`), and
+    /// The placement does not stick out of the panel's frame (`PANEL_W` × `CONTENT_BOTTOM`), and
     /// the controls do not overlap each other.
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
             assert!(x + width <= PANEL_W - 8, "id={id} sticks out to the right");
             assert!(
-                y + height <= BUTTON_AREA_TOP,
+                y + height <= CONTENT_BOTTOM,
                 "id={id} sticks out at the bottom"
             );
         }

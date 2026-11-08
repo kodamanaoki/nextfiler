@@ -31,7 +31,9 @@ use crate::presentation::dialogs::control_builder::{
 };
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_MP_LISTBOX: i32 = 2300;
@@ -51,8 +53,8 @@ const SS_LEFT: u32 = 0x0000;
 
 // Layout (based on 96 DPI). The usable width of the panel is
 // `layout::CONTENT_W` (568).
-const MARGIN: i32 = 16;
-const LIST_Y: i32 = 16;
+const MARGIN: i32 = CONTENT_X;
+const LIST_Y: i32 = 12;
 /// The height of the list. **Reserve the height the two descriptions need first, and give the
 /// remainder to this** (#1384). The descriptions wrap, so if it falls short, **the overflowing
 /// lines are silently cut off below the frame** — the list scrolls even when it is a row short.
@@ -60,11 +62,11 @@ const LIST_H: i32 = 120;
 const ROW_H: i32 = 24;
 const LABEL_W: i32 = 84;
 const FIELD_X: i32 = MARGIN + LABEL_W; // 100
-const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 148
+const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 144
 const NAME_W: i32 = 200;
-const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 180
+const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 176
 const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 484
-const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 216
+const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 212
 const BTN_H: i32 = 30;
 const BTN_SAVE_X: i32 = MARGIN;
 const BTN_SAVE_W: i32 = 96;
@@ -586,23 +588,21 @@ mod tests {
     /// The layout fits inside the panel.
     ///
     /// The description is at the very bottom, and if it cuts into the button band
-    /// (`BUTTON_AREA_TOP`), on a real machine **only the end of the description is silently cut
+    /// (`CONTENT_BOTTOM`), on a real machine **only the end of the description is silently cut
     /// off** (the same way of breaking as #1384, unnoticed without looking at it).
     #[test]
     fn the_panel_fits_above_the_button_row() {
-        use crate::presentation::dialogs::settings_dialog::layout::{
-            BUTTON_AREA_TOP, DIALOG_CLIENT_WIDTH, LEFT_PANE_WIDTH,
-        };
+        use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_BOTTOM, PANEL_W};
 
         let bottom = SYNTAX_Y + SYNTAX_H;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the panel's bottom edge {bottom} cuts into the OK / Cancel band {BUTTON_AREA_TOP}"
+            bottom <= CONTENT_BOTTOM,
+            "the panel's bottom edge {bottom} cuts past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
         assert_eq!(
             CONTENT_W,
-            DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH - MARGIN * 2,
-            "the usable width is determined by the left pane and the margins"
+            PANEL_W - MARGIN * 2,
+            "the usable width is determined by the panel width and the margins"
         );
         for (id, x, _, width, _) in RECTS {
             assert!(

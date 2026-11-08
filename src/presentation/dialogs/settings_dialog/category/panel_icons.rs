@@ -24,7 +24,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are split into one band of 100 per panel (the 1400s are Auto Update).
@@ -63,17 +65,17 @@ fn mode_label(mode: IconMode) -> String {
 // The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867). The heights are the
 // smallest multiples of it that hold every catalog (`the_labels_fit_in_every_catalog` measures
 // them), so a longer text is caught by the test instead of being cut off on a real machine.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 120);
-const MODE_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 120);
+const MODE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 140, CONTENT_W, 20);
 // The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
 // height is automatic).
-const MODE_COMBO: (i32, i32, i32, i32) = (16, 162, 300, 200);
-const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 194, CONTENT_W, 60);
-const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 258, 120, 24);
-const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 290, CONTENT_W, 40);
-// A multi-line input, one extension per line. It stops 8px short of the OK/Cancel area
-// (`BUTTON_AREA_TOP`).
-const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 332, CONTENT_W, 146);
+const MODE_COMBO: (i32, i32, i32, i32) = (CONTENT_X, 162, 300, 200);
+const TIMEOUT_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 194, CONTENT_W, 60);
+const TIMEOUT_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 258, 120, 24);
+const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 290, CONTENT_W, 40);
+// A multi-line input, one extension per line. It ends at the bottom of the content frame
+// (`CONTENT_BOTTOM`).
+const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 332, CONTENT_W, 122);
 
 const ALL_IDS: [i32; 7] = [
     ID_ICONS_DESC_LABEL,
@@ -515,7 +517,7 @@ mod tests {
     /// height (1 row).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         const COMBO_CLOSED_HEIGHT: i32 = 24;
         let rows = [
@@ -549,8 +551,8 @@ mod tests {
 
         let bottom = EXTENSIONS_EDIT.1 + EXTENSIONS_EDIT.3;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} sticks out into the OK/Cancel area ({BUTTON_AREA_TOP})"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} sticks out past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 }

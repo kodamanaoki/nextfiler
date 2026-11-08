@@ -45,7 +45,7 @@ use crate::presentation::keyboard::global_hotkey::{
 };
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, scale_to_dpi as s,
+    BROWSE_FIELD_W, BROWSE_W, BROWSE_X, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -68,22 +68,22 @@ pub const ID_STARTUP_HOTKEY_STATUS: i32 = 1710;
 // look only at this table** (the same style as `panel_layout.rs` / `panel_theme.rs`; if the
 // coordinates were written in both, whoever added a row would fix only one of them and the panel
 // would break on a DPI change).
-const ROW_LABEL: (i32, i32, i32, i32) = (16, 16, CONTENT_W, 20);
-const ROW_RESTORE: (i32, i32, i32, i32) = (16, 40, CONTENT_W, 24);
-const ROW_FOLDER: (i32, i32, i32, i32) = (16, 68, CONTENT_W, 24);
-const ROW_HOME: (i32, i32, i32, i32) = (16, 96, CONTENT_W, 24);
+const ROW_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
+const ROW_RESTORE: (i32, i32, i32, i32) = (CONTENT_X, 36, CONTENT_W, 24);
+const ROW_FOLDER: (i32, i32, i32, i32) = (CONTENT_X, 64, CONTENT_W, 24);
+const ROW_HOME: (i32, i32, i32, i32) = (CONTENT_X, 92, CONTENT_W, 24);
 // The input field of the fixed folder is indented one level so that it is clear which radio it
 // belongs to. The right edge (CONTENT_RIGHT) is aligned with the input field of the viewer panel.
-const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, BROWSE_FIELD_W - 20, 24);
-const ROW_BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 128, BROWSE_W, 24);
-// The five rows of resident operation (#1441). They continue below `ROW_BROWSE` (y=128, h=24).
-const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
+const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 124, BROWSE_FIELD_W - 20, 24);
+const ROW_BROWSE: (i32, i32, i32, i32) = (BROWSE_X, 124, BROWSE_W, 24);
+// The five rows of resident operation (#1441). They continue below `ROW_BROWSE` (y=124, h=24).
+const ROW_REGISTER: (i32, i32, i32, i32) = (CONTENT_X, 164, CONTENT_W, 24);
 // The tray check box is two rows high (its German text wraps), and the status line below the
 // hotkey field is four rows high (the longest message needs four in German).
-const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 44);
-const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 252, CONTENT_W, 20);
-const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 276, 200, 24);
-const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 306, CONTENT_W - 20, 80);
+const ROW_TRAY: (i32, i32, i32, i32) = (CONTENT_X, 192, CONTENT_W, 44);
+const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 248, CONTENT_W, 20);
+const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 272, 200, 24);
+const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 302, CONTENT_W - 20, 80);
 
 /// The rectangles of the rows in creation order. `reposition` pairs it with
 /// [`StartupPanel::controls_in_row_order`] as an **array of the same length**, so adding to only
@@ -761,7 +761,7 @@ mod tests {
     /// and forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert_eq!(
             ROWS.len(),
@@ -783,8 +783,8 @@ mod tests {
             previous_bottom = previous_bottom.max(y + height);
         }
         assert!(
-            previous_bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
+            previous_bottom <= CONTENT_BOTTOM,
+            "the bottom edge {previous_bottom} exceeds the panel height {CONTENT_BOTTOM}"
         );
     }
 

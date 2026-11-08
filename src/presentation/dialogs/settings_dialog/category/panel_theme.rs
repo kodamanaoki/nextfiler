@@ -7,7 +7,9 @@ use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 pub const ID_RADIO_THEME_SYSTEM: i32 = 500;
@@ -32,16 +34,16 @@ const EFFECT_OFF: &str = "off";
 
 // The line pitch is 96dpi-based. The radios stay at 44/72/100 as before, and the render effects
 // are added below them.
-const MODE_LABEL: (i32, i32, i32, i32) = (16, 16, 120, 20);
-const MODE_SYSTEM: (i32, i32, i32, i32) = (16, 44, 160, 24);
-const MODE_LIGHT: (i32, i32, i32, i32) = (16, 72, 160, 24);
-const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
-const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, CONTENT_W, 20);
-const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, CONTENT_W, 24);
-const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, CONTENT_W, 24);
+const MODE_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 12, 120, 20);
+const MODE_SYSTEM: (i32, i32, i32, i32) = (CONTENT_X, 40, 160, 24);
+const MODE_LIGHT: (i32, i32, i32, i32) = (CONTENT_X, 68, 160, 24);
+const MODE_DARK: (i32, i32, i32, i32) = (CONTENT_X, 96, 160, 24);
+const EFFECTS_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 136, CONTENT_W, 20);
+const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (CONTENT_X, 164, CONTENT_W, 24);
+const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (CONTENT_X, 192, CONTENT_W, 24);
 // The description gets room for **5 lines**. The height is decided by the language that takes the
 // most space, and `the_labels_fit_in_every_catalog` measures every catalog.
-const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 100);
+const EFFECTS_DESC: (i32, i32, i32, i32) = (CONTENT_X, 224, CONTENT_W, 100);
 
 const THEME_IDS: [i32; 7] = [
     ID_RADIO_THEME_SYSTEM,
@@ -410,7 +412,7 @@ mod tests {
     /// #867 / #1375).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         let rows = [
             ("theme label", MODE_LABEL),
@@ -436,8 +438,8 @@ mod tests {
 
         let bottom = EFFECTS_DESC.1 + EFFECTS_DESC.3;
         assert!(
-            bottom <= BUTTON_AREA_TOP,
-            "the bottom edge {bottom} sticks into the OK/Cancel area ({BUTTON_AREA_TOP})"
+            bottom <= CONTENT_BOTTOM,
+            "the bottom edge {bottom} sticks past the bottom of the content frame ({CONTENT_BOTTOM})"
         );
     }
 }

@@ -34,7 +34,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+    CONTENT_RIGHT, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -74,12 +74,12 @@ fn op_label(op: ConfirmableOp) -> String {
 // so `the_labels_fit_in_every_catalog` measures every catalog (#1448 looked only at ja and dropped
 // the last word of en).
 //
-// The contents stop 12px above the bottom of the panel area (`layout::BUTTON_AREA_TOP`).
+// The contents stop at the bottom of the content frame (`layout::CONTENT_BOTTOM`).
 // `every_control_fits_inside_the_panel` binds it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
 /// The description is two rows' worth.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, LABEL_LINE_H * 2);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, LABEL_LINE_H * 2);
 /// The height and the line pitch of one check box (at 96 dpi). The four operation labels are kept
 /// to a length that fits on one row (if they wrapped, the point of lining up four would be lost);
 /// only the pre-confirmation of the destination below them is two rows high.
@@ -442,16 +442,16 @@ mod tests {
         );
     }
 
-    /// All controls fit inside the panel area (`BUTTON_AREA_TOP` high).
+    /// All controls fit inside the panel area (`PANEL_H` high, controls end at `CONTENT_BOTTOM`).
     ///
     /// **A STATIC silently cuts off whatever height is lacking** (#1448 dropped the last word of
     /// en on a real machine). Overflowing is a problem that comes before that, and the control as
-    /// a whole goes off the screen. The 12px at the bottom is a margin.
+    /// a whole goes off the screen. The margin above the button band is part of `CONTENT_BOTTOM`.
     #[test]
     fn every_control_fits_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
-        let bottom = BUTTON_AREA_TOP - 12;
+        let bottom = CONTENT_BOTTOM;
         // The "last check box" is the pre-confirmation of the destination (#1403) — the fifth added
         // right below the four of `ConfirmableOp`, and it actually becomes the bottom check row of
         // the panel.

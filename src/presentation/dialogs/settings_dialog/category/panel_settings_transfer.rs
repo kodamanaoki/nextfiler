@@ -34,7 +34,9 @@ use windows::core::w;
 use crate::infrastructure::app_paths;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 use crate::presentation::dialogs::settings_transfer;
 
@@ -48,11 +50,11 @@ pub const ID_ST_LOCATION_EDIT: i32 = 1304;
 // The height is decided by **the language whose text takes the most space**. The line pitch is
 // 20px at 96dpi (the same as #867 / #864). The description takes 5 lines in Japanese, so room for
 // 5 lines plus a margin is reserved.
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 140);
-const BTN_EXPORT: (i32, i32, i32, i32) = (16, 160, 140, 30);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 140);
+const BTN_EXPORT: (i32, i32, i32, i32) = (CONTENT_X, 160, 140, 30);
 const BTN_IMPORT: (i32, i32, i32, i32) = (164, 160, 140, 30);
-const LOCATION_LABEL: (i32, i32, i32, i32) = (16, 204, CONTENT_W, 20);
-const LOCATION_EDIT: (i32, i32, i32, i32) = (16, 228, CONTENT_W, 24);
+const LOCATION_LABEL: (i32, i32, i32, i32) = (CONTENT_X, 204, CONTENT_W, 20);
+const LOCATION_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 228, CONTENT_W, 24);
 
 const ALL_IDS: [i32; 5] = [
     ID_ST_DESC_LABEL,

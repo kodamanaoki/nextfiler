@@ -18,7 +18,7 @@
 //!
 //! It was not merged with the "Timestamps" page because the two existing pages (Permissions 394px,
 //! Timestamps 438px) no longer have the height to add this one setting row (the panel area is
-//! `BUTTON_AREA_TOP` high).
+//! `PANEL_H` high, controls end at `CONTENT_BOTTOM`).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -30,7 +30,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::{
-    CONTENT_RIGHT, CONTENT_W, scale_to_dpi as s,
+    CONTENT_RIGHT, CONTENT_W, CONTENT_X, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -48,7 +48,7 @@ const BST_UNCHECKED: usize = 0;
 
 // 96dpi-based. The description height is checked against every catalog by
 // `the_labels_fit_in_every_catalog`.
-const CHECK: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 20);
+const CHECK: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 20);
 const DESC: (i32, i32, i32, i32) = (34, 34, CONTENT_RIGHT - 34, 200);
 
 const ALL_IDS: [i32; 2] = [ID_PARALLEL_CHECK, ID_PARALLEL_DESC];

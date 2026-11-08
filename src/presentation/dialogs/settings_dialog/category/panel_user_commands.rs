@@ -30,7 +30,9 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialog;
 
-use crate::presentation::dialogs::settings_dialog::layout::{CONTENT_W, scale_to_dpi as s};
+use crate::presentation::dialogs::settings_dialog::layout::{
+    CONTENT_W, CONTENT_X, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // Control ids are made unique across the whole dialog (#855). The 1000s are in use by the viewer.
@@ -46,8 +48,8 @@ pub const ID_UC_THRESHOLD_EDIT: i32 = 1108;
 
 /// 4 lines: en and de take 3, and de takes the fourth when the menu font is `Meiryo UI`
 /// (`the_description_fits_in_every_catalog`).
-const DESC: (i32, i32, i32, i32) = (16, 12, CONTENT_W, 80);
-const LISTBOX: (i32, i32, i32, i32) = (16, 100, CONTENT_W, 206);
+const DESC: (i32, i32, i32, i32) = (CONTENT_X, 12, CONTENT_W, 80);
+const LISTBOX: (i32, i32, i32, i32) = (CONTENT_X, 100, CONTENT_W, 206);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 12; // 318
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 112;
@@ -59,8 +61,8 @@ const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 376
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 424
 /// The count confirmation (#1345) is a separate matter from the order of the registrations, so it
 /// is placed independently below the button band.
-const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, CONTENT_W, 36);
-const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, THRESHOLD_LABEL.1 + 40, 120, 24);
+const THRESHOLD_LABEL: (i32, i32, i32, i32) = (CONTENT_X, BTN_Y + BTN_H + 12, CONTENT_W, 36);
+const THRESHOLD_EDIT: (i32, i32, i32, i32) = (CONTENT_X, THRESHOLD_LABEL.1 + 40, 120, 24);
 
 /// (id, x, width). Shared by creation and re-layout.
 const BUTTONS: &[(i32, i32, i32)] = &[
@@ -568,7 +570,7 @@ mod tests {
     /// by eye at 96 DPI alone.
     #[test]
     fn the_threshold_field_sits_below_the_buttons_and_inside_the_panel() {
-        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+        use crate::presentation::dialogs::settings_dialog::layout::CONTENT_BOTTOM;
 
         assert!(
             THRESHOLD_LABEL.1 >= BTN_Y + BTN_H,
@@ -579,8 +581,8 @@ mod tests {
             "the input field overlaps the heading"
         );
         assert!(
-            THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3 <= BUTTON_AREA_TOP,
-            "the input field sticks out into the button area: {} > {BUTTON_AREA_TOP}",
+            THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3 <= CONTENT_BOTTOM,
+            "the input field sticks out past the bottom of the content frame: {} > {CONTENT_BOTTOM}",
             THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3
         );
     }

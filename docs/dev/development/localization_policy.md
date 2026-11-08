@@ -203,7 +203,8 @@ What #2601 found and decided:
   controls across the five catalogs, Japanese included. The main window's menu bar, tabs and column
   headers fit. The fix makes the settings dialog 820 × 540 with a tree of 220 (96 DPI), and each
   panel reserves what its longest catalog needs. A language with shorter text sees blank space
-  instead of a cut-off line.
+  instead of a cut-off line. (#3004 later widened it to 848 for an outer margin; the panel content
+  keeps the same 568 width, so what #2601 measured still holds.)
 - **A fixed message is measured, not estimated.** `assert_label_fits_in_every_catalog` and its
   siblings in `src/presentation/dialogs/layout_constants.rs` measure the message with `DrawTextW`
   in every catalog, at four DPIs, with the fonts the dialog can use. They replace the row estimate
