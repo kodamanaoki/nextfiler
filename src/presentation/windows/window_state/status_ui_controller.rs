@@ -989,7 +989,7 @@ impl StatusUiController {
     ///
     /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn show_command_overflow(window: HWND, x: i32, y: i32) {
-        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::toolbar::commands;
 
         unsafe {
@@ -1013,24 +1013,19 @@ impl StatusUiController {
                             commands::OverflowItem::Separator => None,
                         })
                         .collect();
-                    let mut menu = MenuBuilder::new_popup().ok()?.with_style(
-                        crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
-                            &state.ui.theme_state.theme,
-                        ),
-                    );
-                    for item in items {
-                        menu = match item {
-                            commands::OverflowItem::Separator => menu.add_separator(),
-                            commands::OverflowItem::Command { id, enabled } => {
-                                let text = commands::display_name(id);
-                                if enabled {
-                                    menu.add_item(id, &text)
-                                } else {
-                                    menu.add_disabled_item(id, &text)
-                                }
-                            }
-                        };
-                    }
+                    let theme = &state.ui.theme_state.theme;
+                    let menu = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(MenuIconStyle::from_tokens(
+                            theme.colors(),
+                            theme.scale(16),
+                        ))
+                        .with_style(
+                            crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                                theme,
+                            ),
+                        );
+                    let menu = append_overflow_items(menu, &items);
                     Some(PopupRequest::new(menu, window, (x, y)).with_data(aliases))
                 },
                 |_state, cmd, aliases| {
@@ -1051,6 +1046,33 @@ impl StatusUiController {
             );
         }
     }
+}
+
+/// Adds the rows of the command bar's "…" (#677) to `menu`.
+///
+/// Each command row carries the glyph its bar button would draw (`commands::glyph_for`, #3001):
+/// the "…" holds the commands that did not get a button, so the picture is what ties a row to the
+/// bar. A disabled row keeps its glyph in the disabled color, as the bar's disabled button does.
+fn append_overflow_items(
+    mut menu: crate::presentation::components::menu_builder::MenuBuilder,
+    items: &[crate::presentation::components::toolbar::commands::OverflowItem],
+) -> crate::presentation::components::menu_builder::MenuBuilder {
+    use crate::presentation::components::toolbar::commands::{self, OverflowItem};
+    for item in items {
+        menu = match *item {
+            OverflowItem::Separator => menu.add_separator(),
+            OverflowItem::Command { id, enabled } => {
+                let text = commands::display_name(id);
+                let glyph = commands::glyph_for(id);
+                if enabled {
+                    menu.add_icon_item(id, &text, glyph)
+                } else {
+                    menu.add_disabled_icon_item(id, &text, glyph)
+                }
+            }
+        };
+    }
+    menu
 }
 
 #[cfg(test)]
@@ -2840,5 +2862,76 @@ mod tests {
         // check on every keystroke).
         super::super::KeyPrefixController::cancel(&state);
         assert_eq!(super::take_last_part0_write(), None);
+    }
+
+    /// #3001: every command row of the "…" carries the glyph of its bar button, enabled or
+    /// disabled, and the separators stay where they were. Fails if the overflow falls back to
+    /// text-only rows (the miss #677 left behind), or picks a picture other than the bar's.
+    #[test]
+    fn overflow_rows_carry_the_bar_glyph() {
+        use crate::presentation::command_registry;
+        use crate::presentation::components::menu;
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::popup_menu::PopupItemKind;
+        use crate::presentation::components::toolbar::commands::OverflowItem;
+        use crate::presentation::glyph_icon::{self, glyph};
+
+        // A custom icon (#2607) goes through the same `u16` as a font glyph; include one so the
+        // row is pinned to the bar's picture even where the font has nothing.
+        let custom = command_registry::COMMANDS
+            .iter()
+            .find(|c| c.glyph.is_some_and(glyph_icon::is_custom))
+            .expect("a command with a custom icon exists");
+        let items = [
+            OverflowItem::Command {
+                id: menu::IDM_FILE_PROPERTIES,
+                enabled: true,
+            },
+            OverflowItem::Separator,
+            OverflowItem::Command {
+                id: custom.id,
+                enabled: false,
+            },
+            OverflowItem::Command {
+                id: menu::USER_ALIAS_CMD_FIRST,
+                enabled: true,
+            },
+        ];
+        let expected = [
+            Some((menu::IDM_FILE_PROPERTIES, glyph::PROPERTIES, true)),
+            None,
+            Some((custom.id, custom.glyph.unwrap(), false)),
+            Some((menu::USER_ALIAS_CMD_FIRST, glyph::TERMINAL, true)),
+        ];
+
+        let builder = append_overflow_items(
+            MenuBuilder::new_popup().expect("the HMENU can be allocated"),
+            &items,
+        );
+        let model = builder.items();
+        assert_eq!(model.len(), expected.len(), "row count");
+        for (index, (row, want)) in model.iter().zip(expected).enumerate() {
+            match want {
+                None => assert!(
+                    matches!(row.kind, PopupItemKind::Separator),
+                    "row {index}: separator"
+                ),
+                Some((id, want_glyph, enabled)) => {
+                    assert!(
+                        matches!(row.kind, PopupItemKind::Command { id: got } if got == id),
+                        "row {index}: id"
+                    );
+                    assert_eq!(row.glyph, Some(want_glyph), "row {index}: glyph");
+                    assert_eq!(row.enabled, enabled, "row {index}: availability");
+                }
+            }
+        }
+
+        let h_menu = builder.h_menu;
+        drop(builder);
+        // SAFETY: Destroy the HMENU created above, since it is not referenced afterwards.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+        }
     }
 }

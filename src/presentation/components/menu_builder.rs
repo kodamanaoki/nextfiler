@@ -61,6 +61,10 @@ pub fn numbered_label(index: usize, name: &str) -> String {
 pub struct MenuIconStyle {
     /// The color of the glyph.
     pub color: COLORREF,
+    /// The color of the glyph on a disabled item (`MenuBuilder::add_disabled_icon_item`, #3001).
+    /// The standard menu does not dim a 32bpp bitmap of a grayed item, so the dimming is baked in
+    /// here, matching the gray text.
+    pub disabled_color: COLORREF,
     /// The canvas dimension after DPI scaling (a standard menu icon is 16px at 96dpi).
     pub size_px: i32,
 }
@@ -73,6 +77,7 @@ impl MenuIconStyle {
         }
         Some(Self {
             color: tokens.text_primary,
+            disabled_color: tokens.text_disabled,
             size_px,
         })
     }
@@ -225,20 +230,44 @@ impl MenuBuilder {
     /// When [`with_icon_style`](Self::with_icon_style) is `None` (unset, high contrast), or when
     /// bitmap creation fails, it falls back to the same look as a plain
     /// [`add_item`](Self::add_item) (the behavior is unchanged).
-    pub fn add_icon_item(mut self, id: usize, text: &str, glyph: u16) -> Self {
+    pub fn add_icon_item(self, id: usize, text: &str, glyph: u16) -> Self {
+        self.append_icon_item(id, text, glyph, true)
+    }
+
+    /// The disabled counterpart of [`add_icon_item`](Self::add_icon_item) (#3001): shown gray and
+    /// not selectable, with the glyph in the disabled color. For a list whose rows keep their
+    /// picture whether or not they can run right now (the command bar's "…", which mirrors the
+    /// bar's buttons). High contrast falls back exactly as `add_icon_item` does.
+    pub fn add_disabled_icon_item(self, id: usize, text: &str, glyph: u16) -> Self {
+        self.append_icon_item(id, text, glyph, false)
+    }
+
+    fn append_icon_item(mut self, id: usize, text: &str, glyph: u16, enabled: bool) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
+        let mut flags = MF_STRING.0;
+        if !enabled {
+            flags |= MF_GRAYED.0 | MF_DISABLED.0;
+        }
         // Adding the item itself does not depend on whether there is an icon (if this were put
         // into the branch below, the item would vanish in high contrast, #1110).
         unsafe {
             let _ = AppendMenuW(
                 self.h_menu,
-                MENU_ITEM_FLAGS(MF_STRING.0),
+                MENU_ITEM_FLAGS(flags),
                 id,
                 PCWSTR(wide_str.as_ptr()),
             );
         }
         if let Some(style) = self.icon_style
-            && let Some(hbmp) = glyph_icon::render_menu_bitmap(glyph, style.size_px, style.color)
+            && let Some(hbmp) = glyph_icon::render_menu_bitmap(
+                glyph,
+                style.size_px,
+                if enabled {
+                    style.color
+                } else {
+                    style.disabled_color
+                },
+            )
         {
             unsafe {
                 let mii = MENUITEMINFOW {
@@ -256,13 +285,19 @@ impl MenuBuilder {
         // can switch the color per item state, so there is no need to drop the icon even in high
         // contrast (what dropped it was the constraint of the standard menu, which can place only
         // one color, #1110).
-        self.push(text, Some(glyph), true, false, id);
+        self.push(text, Some(glyph), enabled, false, id);
         self
     }
 
     /// Adds a checkable item (such as the column visibility toggle of #836). If `checked` is
     /// true, a check mark is put at the front. If `enabled` is false, it is shown gray and cannot
     /// be selected (for showing a required item in the state "checked but cannot be removed").
+    /// The item model as built so far, for tests of callers that assemble a menu (#3001).
+    #[cfg(test)]
+    pub(crate) fn items(&self) -> &[PopupItem] {
+        &self.items
+    }
+
     pub fn add_check_item(mut self, id: usize, text: &str, checked: bool, enabled: bool) -> Self {
         let wide_str = windows::core::HSTRING::from(text);
         let mut flags = MF_STRING.0;
@@ -541,6 +576,10 @@ mod tests {
             let style =
                 MenuIconStyle::from_tokens(&tokens, 16).expect("an icon is attached in light/dark");
             assert_eq!(style.color, tokens.text_primary, "is_dark={is_dark}");
+            assert_eq!(
+                style.disabled_color, tokens.text_disabled,
+                "is_dark={is_dark}: a disabled icon matches the gray text (#3001)"
+            );
             assert_eq!(style.size_px, 16, "is_dark={is_dark}");
         }
     }
@@ -653,6 +692,7 @@ mod tests {
             .add_check_item(3, "サイズ", true, true)
             .add_check_item(4, "名前", true, false)
             .add_disabled_item(5, "貼り付け")
+            .add_disabled_icon_item(6, "移動", crate::presentation::glyph_icon::glyph::MOVE)
             .add_separator()
             .add_submenu(sub, "パスのコピー");
         let h_menu = builder.h_menu;
@@ -661,7 +701,7 @@ mod tests {
         let count = unsafe { GetMenuItemCount(Some(h_menu)) };
         assert_eq!(count as usize, builder.items.len(), "item count");
 
-        let expected_ids = [1usize, 2, 3, 4, 5, 0, 0];
+        let expected_ids = [1usize, 2, 3, 4, 5, 6, 0, 0];
         for (index, item) in builder.items.iter().enumerate() {
             // SAFETY: Reads a position within the range counted above.
             let (ftype, fstate, id) = unsafe { read_item_at(h_menu, index as u32) };
@@ -701,7 +741,7 @@ mod tests {
         // The submenu has moved into the model together with its content (it is destroyed along
         // with the HMENU by the parent's Drop, so if it is mixed up here, only the custom popup
         // ends up with an empty submenu).
-        match &builder.items[6].kind {
+        match &builder.items[7].kind {
             PopupItemKind::Submenu(children) => {
                 assert_eq!(children.len(), 1);
                 assert_eq!(children[0].label, "フルパス");
@@ -780,6 +820,60 @@ mod tests {
         // SAFETY: Destroy the HMENU created above, since it is not referenced afterwards.
         unsafe {
             let _ = DestroyMenu(h_menu);
+        }
+    }
+
+    #[test]
+    fn disabled_icon_item_is_grayed_and_keeps_its_glyph() {
+        // #3001: a disabled row of the command bar's "…" keeps its picture, as the bar's
+        // disabled button does. Pins on a real HMENU that the row is grayed, that the bitmap is
+        // attached only when an icon style is given (high contrast falls back, #1110) without the
+        // row itself vanishing, and that the model keeps the glyph for the custom popup either way.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyMenu, GetMenuItemCount, MFS_DISABLED,
+        };
+        const ID: usize = 4343;
+        let glyph = crate::presentation::glyph_icon::glyph::MOVE;
+
+        for (label, style) in [
+            ("hc", None),
+            (
+                "light",
+                MenuIconStyle::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), 16),
+            ),
+            (
+                "dark",
+                MenuIconStyle::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT), 16),
+            ),
+        ] {
+            let builder = MenuBuilder::new_popup()
+                .expect("the HMENU can be allocated")
+                .with_icon_style(style)
+                .add_disabled_icon_item(ID, "移動", glyph);
+            let h_menu = builder.h_menu;
+            // SAFETY: builder is alive, so h_menu and (if attached) the bitmap are valid.
+            let (hbmp, text) = unsafe { read_item(h_menu, ID as u32) };
+            // SAFETY: h_menu is a live HMENU and holds one item.
+            let (_, fstate, _) = unsafe { read_item_at(h_menu, 0) };
+            // SAFETY: h_menu is a live HMENU.
+            let count = unsafe { GetMenuItemCount(Some(h_menu)) };
+
+            assert_eq!(count, 1, "{label}: item count");
+            assert_eq!(text, "移動", "{label}: text");
+            assert!(fstate & MFS_DISABLED.0 != 0, "{label}: the row is grayed");
+            assert_eq!(
+                hbmp.is_invalid(),
+                style.is_none(),
+                "{label}: a bitmap is attached exactly when there is an icon style"
+            );
+            assert_eq!(builder.items[0].glyph, Some(glyph), "{label}: model glyph");
+            assert!(!builder.items[0].enabled, "{label}: model availability");
+
+            drop(builder);
+            // SAFETY: Destroy the HMENU created above, since it is not referenced afterwards.
+            unsafe {
+                let _ = DestroyMenu(h_menu);
+            }
         }
     }
 
