@@ -811,6 +811,45 @@ mod tests {
         }
     }
 
+    /// No panel touches the shared bookmarks before the dialog saves (#3002): the pending-input
+    /// confirmation and `write_to_config` leave the main window's manager as it was.
+    #[test]
+    fn no_panel_mutates_the_shared_bookmarks_before_save() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use crate::presentation::windows::window_state::MigemoState;
+
+        let config = AppConfig::default();
+        let manager = Arc::new(RegisteredFolderManager::new());
+        manager.add("C:/a".to_string());
+        manager.add("C:/b".to_string());
+        let (before, generation) = (manager.get(), manager.generation());
+        let migemo = MigemoState::default();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager: &manager,
+            migemo: &migemo,
+        };
+
+        for category in CATEGORIES {
+            let Some(make_panel) = category.make_panel else {
+                continue;
+            };
+            let host = PanelHost::visible();
+            let panel = make_panel(host.container(), HFONT::default(), 96, &deps)
+                .unwrap_or_else(|e| panic!("cannot create the panel of '{}': {e}", category.id));
+            let mut written = config.clone();
+            panel.commit_pending();
+            panel.write_to_config(&mut written);
+            assert_eq!(
+                manager.generation(),
+                generation,
+                "the panel of '{}' changed the shared bookmarks before the save",
+                category.id
+            );
+        }
+        assert_eq!(manager.get(), before);
+    }
+
     /// A category that has no panel (`EmptyPanel`) always has children.
     ///
     /// A `make_panel: None` without children becomes a "dead-end node that shows nothing when

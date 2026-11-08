@@ -49,6 +49,13 @@ pub trait SettingsPanel {
         true
     }
 
+    /// Called by the dialog right after the config was saved successfully (#3002).
+    ///
+    /// A panel that mirrors shared in-memory state (the bookmarks) edits a private draft and
+    /// applies its edits to the shared state here, then makes the saved values its new baseline.
+    /// It is not called on Cancel, nor when the save fails. The default does nothing.
+    fn after_save(&self) {}
+
     /// Repositions the controls inside the panel when the DPI changes.
     fn reposition(&self, _dpi: u32) {}
 

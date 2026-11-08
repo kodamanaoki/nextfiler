@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -87,9 +87,11 @@ const ALL_IDS: [i32; 8] = [
 
 /// The panel of the Bookmarks category.
 ///
-/// Unlike the other panels, the source that holds the values is the `RegisteredFolderManager`,
-/// not `config`. Add / delete / reorder update the manager immediately, and on OK it is written
-/// out as `config.registered_folders = manager.to_vec()`.
+/// Unlike the other panels, the source that holds the values is a `RegisteredFolderManager`, not
+/// `config`. The panel edits a private **draft** copy of the shared manager, so Cancel leaves the
+/// shared list untouched (#3002). On OK, `write_to_config` writes the list into the config, and
+/// only after the save succeeded does `after_save` apply the draft to the shared manager and make
+/// it the new `baseline`.
 pub struct BookmarkPanel {
     container: HWND,
     listbox: HWND,
@@ -105,7 +107,13 @@ pub struct BookmarkPanel {
     /// `dialogs/handler.rs` and does not reach the panel, but this keeps, regardless of that
     /// route, the rule that "a write-back is not regarded as a keystroke".
     writing_alias: Cell<bool>,
-    manager: Arc<RegisteredFolderManager>,
+    /// The private copy every handler edits. The shared manager is never touched by an edit.
+    draft: RegisteredFolderManager,
+    /// The draft as of the open (or of the last successful save). Tells whether the user edited
+    /// anything.
+    baseline: RefCell<Vec<RegisteredFolder>>,
+    /// The main window's manager. Read in `write_to_config`, written only in `after_save`.
+    shared: Arc<RegisteredFolderManager>,
 }
 
 /// Creates the controls of the Bookmarks panel.
@@ -113,8 +121,12 @@ pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
-    manager: Arc<RegisteredFolderManager>,
+    shared: Arc<RegisteredFolderManager>,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
+    let draft = RegisteredFolderManager::new();
+    draft.load_state(&shared.get());
+    let baseline = draft.to_vec();
+
     let listbox = ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("LISTBOX"))
         .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
@@ -125,7 +137,7 @@ pub fn create(
         .id(ID_BM_LISTBOX)
         .build()?;
 
-    populate(listbox, &manager);
+    populate(listbox, &draft);
 
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
@@ -185,7 +197,9 @@ pub fn create(
         alias_edit,
         alias_row: Cell::new(None),
         writing_alias: Cell::new(false),
-        manager,
+        draft,
+        baseline: RefCell::new(baseline),
+        shared,
     };
     panel.sync_selection();
     Ok(Box::new(panel))
@@ -195,8 +209,8 @@ impl BookmarkPanel {
     /// Aligns the check box and the alias field with the selected row. After a selection, add,
     /// delete or move up / down, always funnel the call through here (#1359 / #1461).
     fn sync_selection(&self) {
-        sync_cascade_check(self.listbox, self.cascade_check, &self.manager);
-        let row = selected_index(self.listbox).filter(|&i| i < self.manager.get().len());
+        sync_cascade_check(self.listbox, self.cascade_check, &self.draft);
+        let row = selected_index(self.listbox).filter(|&i| i < self.draft.get().len());
         self.alias_row.set(row);
         self.show_stored_alias();
         unsafe {
@@ -212,7 +226,7 @@ impl BookmarkPanel {
         let stored = self
             .alias_row
             .get()
-            .and_then(|i| self.manager.get().get(i).and_then(|f| f.alias.clone()))
+            .and_then(|i| self.draft.get().get(i).and_then(|f| f.alias.clone()))
             .unwrap_or_default();
         if read_edit(self.alias_edit) != stored {
             self.writing_alias.set(true);
@@ -234,7 +248,7 @@ impl BookmarkPanel {
             return;
         };
         if let Err(rejection) = self
-            .manager
+            .draft
             .check_alias(row, Some(read_edit(self.alias_edit)))
         {
             show_alias_balloon(self.alias_edit, rejection);
@@ -252,12 +266,12 @@ impl BookmarkPanel {
         let Some(row) = self.alias_row.get() else {
             return;
         };
-        let before = self.manager.get().get(row).map(list_label);
+        let before = self.draft.get().get(row).map(list_label);
         if self
-            .manager
+            .draft
             .set_alias(row, Some(read_edit(self.alias_edit)))
             .is_ok()
-            && let Some(after) = self.manager.get().get(row).map(list_label)
+            && let Some(after) = self.draft.get().get(row).map(list_label)
             && before.as_ref() != Some(&after)
         {
             replace_row(self.listbox, row, &after);
@@ -275,7 +289,22 @@ impl SettingsPanel for BookmarkPanel {
         // When OK is pressed with Enter, the focus does not leave the field, so the spelling typed
         // there is saved here.
         self.commit_alias();
-        config.registered_folders = Some(self.manager.to_vec());
+        // An untouched panel writes the live list, so a bookmark registered from another window
+        // while the dialog is open is not overwritten by the open-time copy.
+        let edited = self.draft.to_vec();
+        config.registered_folders = Some(if edited != *self.baseline.borrow() {
+            edited
+        } else {
+            self.shared.to_vec()
+        });
+    }
+
+    fn after_save(&self) {
+        let edited = self.draft.to_vec();
+        if edited != *self.baseline.borrow() {
+            self.shared.load_state(&edited);
+            *self.baseline.borrow_mut() = edited;
+        }
     }
 
     fn reposition(&self, dpi: u32) {
@@ -348,7 +377,7 @@ impl SettingsPanel for BookmarkPanel {
     }
 
     fn on_command(&self, window: HWND, id: i32, code: u32) -> bool {
-        let (listbox, check, manager) = (self.listbox, self.cascade_check, &self.manager);
+        let (listbox, check, manager) = (self.listbox, self.cascade_check, &self.draft);
         match id {
             ID_BM_LISTBOX => {
                 if code == LBN_SELCHANGE {
@@ -625,5 +654,134 @@ mod tests {
         folder.label = Some("Work".to_string());
         folder.cascade = true;
         assert_eq!(list_label(&folder), format!("Work  /w{CASCADE_MARK}"));
+    }
+
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// A shared manager with three bookmarks, the first with an alias.
+    fn seeded_shared() -> Arc<RegisteredFolderManager> {
+        let shared = Arc::new(RegisteredFolderManager::new());
+        shared.add("C:/a".to_string());
+        shared.add("C:/b".to_string());
+        shared.add("C:/c".to_string());
+        shared.set_alias(0, Some("a".to_string())).unwrap();
+        shared
+    }
+
+    fn select(host: &PanelHost, panel: &dyn SettingsPanel, row: usize) {
+        unsafe {
+            SendMessageW(
+                host.control(ID_BM_LISTBOX),
+                LB_SETCURSEL,
+                Some(WPARAM(row)),
+                None,
+            );
+        }
+        assert!(panel.on_command(host.container(), ID_BM_LISTBOX, LBN_SELCHANGE));
+    }
+
+    /// Drives every kind of edit except Add (which opens a folder picker): alias, cascade, move up,
+    /// move down and delete. Starting from `seeded_shared`, it ends as `edited_list`.
+    fn edit_everything(host: &PanelHost, panel: &dyn SettingsPanel) {
+        let click = |id: i32| assert!(panel.on_command(host.container(), id, BN_CLICKED));
+
+        select(host, panel, 0);
+        unsafe {
+            let _ = SetWindowTextW(host.control(ID_BM_ALIAS_EDIT), &HSTRING::from("alpha"));
+        }
+        assert!(panel.on_command(host.container(), ID_BM_ALIAS_EDIT, EN_KILLFOCUS));
+
+        select(host, panel, 1);
+        unsafe {
+            SendMessageW(
+                host.control(ID_BM_CASCADE),
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED)),
+                None,
+            );
+        }
+        click(ID_BM_CASCADE);
+
+        select(host, panel, 1);
+        click(ID_BM_BTN_UP); // [b, a, c]
+        select(host, panel, 0);
+        click(ID_BM_BTN_DOWN); // [a, b, c]
+        select(host, panel, 2);
+        click(ID_BM_BTN_DELETE); // [a, b]
+    }
+
+    fn edited_list() -> Vec<RegisteredFolder> {
+        let mut a = RegisteredFolder::new("C:/a".to_string());
+        a.alias = Some("alpha".to_string());
+        let mut b = RegisteredFolder::new("C:/b".to_string());
+        b.cascade = true;
+        vec![a, b]
+    }
+
+    #[test]
+    fn cancel_leaves_the_shared_manager_untouched() {
+        let shared = seeded_shared();
+        let (before, generation) = (shared.get(), shared.generation());
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        edit_everything(&host, panel.as_ref());
+        drop(panel); // Cancel: nothing calls `after_save`
+
+        assert_eq!(shared.get(), before);
+        assert_eq!(shared.generation(), generation);
+    }
+
+    #[test]
+    fn write_to_config_alone_does_not_touch_the_shared_manager() {
+        let shared = seeded_shared();
+        let (before, generation) = (shared.get(), shared.generation());
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        edit_everything(&host, panel.as_ref());
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+
+        assert_eq!(config.registered_folders, Some(edited_list()));
+        assert_eq!(shared.get(), before);
+        assert_eq!(shared.generation(), generation);
+    }
+
+    #[test]
+    fn after_save_applies_the_edits_once() {
+        let shared = seeded_shared();
+        let generation = shared.generation();
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        edit_everything(&host, panel.as_ref());
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        panel.after_save();
+
+        assert_eq!(shared.get(), edited_list());
+        let applied = shared.generation();
+        assert!(applied > generation);
+        panel.after_save();
+        assert_eq!(shared.generation(), applied);
+    }
+
+    #[test]
+    fn an_untouched_panel_writes_the_live_list() {
+        let shared = seeded_shared();
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        // Another window registers a bookmark while the dialog is open.
+        shared.add("C:/from-another-window".to_string());
+        let generation = shared.generation();
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        panel.after_save();
+
+        assert_eq!(config.registered_folders, Some(shared.to_vec()));
+        assert_eq!(shared.get().len(), 4);
+        assert_eq!(shared.generation(), generation);
     }
 }
