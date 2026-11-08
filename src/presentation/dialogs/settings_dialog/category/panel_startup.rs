@@ -17,6 +17,8 @@
 //! an old path from before the exe was moved is not left as it is), and the value is removed only
 //! when the check is cleared.
 
+use std::cell::Cell;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -141,9 +143,9 @@ pub struct StartupPanel {
     hotkey: HWND,
     hotkey_status: HWND,
     registrar: Box<dyn StartupRegistrar>,
-    /// The registration state at the time it was opened. Used to decide "cleared" (registered →
-    /// unchecked).
-    registered_at_open: bool,
+    /// The registration state as of opening, or as of the last successful `after_save`. Used to
+    /// decide "cleared" (registered → unchecked) and as the baseline of `has_unsaved_changes`.
+    registered: Cell<bool>,
 }
 
 /// Creates the controls of the Startup panel (through [`RunKeyRegistrar`], which reads and writes
@@ -399,7 +401,7 @@ pub fn create_with(
         hotkey,
         hotkey_status,
         registrar,
-        registered_at_open,
+        registered: Cell::new(registered_at_open),
     }))
 }
 
@@ -505,23 +507,35 @@ impl SettingsPanel for StartupPanel {
         resident.hotkey = from_hotkey_control(word)
             .filter(|&chord| validate_global_hotkey(chord).is_ok())
             .map(format_chord);
+    }
 
+    fn has_unsaved_changes(&self) -> bool {
+        Self::is_checked(self.register_check) != self.registered.get()
+    }
+
+    fn after_save(&self) {
         // The startup registration. **Whenever it is checked**, it is rewritten with the path of
         // the current exe — `is_registered` looks only at whether a value exists, so after the exe
         // was moved (portable operation, a change of the build location) the old path remains
         // unless it is rewritten, and nothing happens at sign-in while the panel keeps showing
         // "registered". The write is a single value of this app under HKCU and is cheap. When it is
-        // cleared, the value is removed only if it was registered when the panel was opened (if
+        // cleared, the value is removed only if it was registered as of the last open / save (if
         // there was none to begin with, it is not touched).
         let checked = Self::is_checked(self.register_check);
-        let write = checked || self.registered_at_open;
-        if write && let Err(e) = self.registrar.set_registered(checked) {
-            log::error!("Failed to change the startup registration: {e}");
-            DialogHelper::show_error_message(
-                self.container,
-                &crate::fl!("dialog-settings-title"),
-                &crate::fl!("settings-startup-register-failed", message = e),
-            );
+        let write = checked || self.registered.get();
+        if !write {
+            return;
+        }
+        match self.registrar.set_registered(checked) {
+            Ok(()) => self.registered.set(checked),
+            Err(e) => {
+                log::error!("Failed to change the startup registration: {e}");
+                DialogHelper::show_error_message(
+                    self.container,
+                    &crate::fl!("dialog-settings-title"),
+                    &crate::fl!("settings-startup-register-failed", message = e),
+                );
+            }
         }
     }
 
@@ -1293,9 +1307,8 @@ mod tests {
         )
         .expect("cannot create the startup panel");
 
-        // Write while unregistered -> not called.
-        let mut config = Config::default();
-        panel.write_to_config(&mut config);
+        // Save while unregistered -> not called.
+        panel.after_save();
         assert!(registrar.calls.borrow().is_empty());
 
         // Check and write -> called once with true.
@@ -1307,10 +1320,10 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        panel.write_to_config(&mut config);
+        panel.after_save();
         assert_eq!(*registrar.calls.borrow(), vec![true]);
         // OK once more -> it is checked, so it writes **again** (an old path is not left).
-        panel.write_to_config(&mut config);
+        panel.after_save();
         assert_eq!(*registrar.calls.borrow(), vec![true, true]);
 
         // Open while registered and write without clearing the check -> rewrite with the current
@@ -1325,8 +1338,7 @@ mod tests {
             boxed(&registrar2),
         )
         .expect("cannot create the startup panel");
-        let mut config2 = Config::default();
-        panel2.write_to_config(&mut config2);
+        panel2.after_save();
         assert_eq!(*registrar2.calls.borrow(), vec![true]);
         unsafe {
             SendMessageW(
@@ -1336,9 +1348,66 @@ mod tests {
                 Some(LPARAM(0)),
             );
         }
-        panel2.write_to_config(&mut config2);
+        panel2.after_save();
         assert_eq!(*registrar2.calls.borrow(), vec![true, false]);
         assert!(!registrar2.is_registered());
+    }
+
+    /// `write_to_config` runs on a timer to detect changes, so it must not touch the registry.
+    #[test]
+    fn write_to_config_does_not_touch_the_registration() {
+        let host = PanelHost::visible();
+        let registrar = RecordingRegistrar::new(false);
+        let panel = create_with(
+            host.container(),
+            HFONT::default(),
+            96,
+            &Config::default(),
+            boxed(&registrar),
+        )
+        .expect("cannot create the startup panel");
+        unsafe {
+            SendMessageW(
+                host.control(ID_STARTUP_REGISTER_CHECK),
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED)),
+                Some(LPARAM(0)),
+            );
+        }
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        panel.write_to_config(&mut config);
+        assert!(registrar.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn after_save_registers_and_rebaselines() {
+        let host = PanelHost::visible();
+        let registrar = RecordingRegistrar::new(false);
+        let panel = create_with(
+            host.container(),
+            HFONT::default(),
+            96,
+            &Config::default(),
+            boxed(&registrar),
+        )
+        .expect("cannot create the startup panel");
+        let set_check = |state: usize| unsafe {
+            SendMessageW(
+                host.control(ID_STARTUP_REGISTER_CHECK),
+                BM_SETCHECK,
+                Some(WPARAM(state)),
+                Some(LPARAM(0)),
+            );
+        };
+        assert!(!panel.has_unsaved_changes());
+        set_check(BST_CHECKED);
+        assert!(panel.has_unsaved_changes());
+        panel.after_save();
+        assert_eq!(*registrar.calls.borrow(), vec![true]);
+        assert!(!panel.has_unsaved_changes());
+        set_check(BST_UNCHECKED);
+        assert!(panel.has_unsaved_changes());
     }
 
     /// `hotkey_status_text` is a pure function and decides the text from the word alone.

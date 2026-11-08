@@ -2,11 +2,14 @@
 //! NextFiler" to File Explorer's context menu for folders, drives and the empty area of a folder.
 //!
 //! The state is **the registration under HKCU itself** (through [`ExplorerVerbRegistrar`]), never
-//! the config: the panel reads it once when opened and writes it only on OK. Like the startup
-//! registration, **whenever the box is checked** the registration is rewritten with the path of
+//! the config: the panel reads it once when opened and writes it only after a successful save
+//! (`after_save`). Like the startup registration, **whenever the box is checked** the
+//! registration is rewritten with the path of
 //! the current exe (a stale path from before the exe was moved is not left as it is), and
 //! **whenever the box is cleared** whatever is left of it is removed — including a partial
 //! registration, which reads as unregistered and so opens unchecked.
+
+use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -54,6 +57,9 @@ pub struct ExplorerIntegrationPanel {
     description: HWND,
     check: HWND,
     registrar: Box<dyn ExplorerVerbRegistrar>,
+    /// The registration state as of opening, or as of the last successful `after_save` (the
+    /// baseline of `has_unsaved_changes`).
+    registered: Cell<bool>,
 }
 
 /// Creates the controls of the panel (through [`HkcuVerbRegistrar`], which reads and writes the
@@ -112,6 +118,7 @@ pub fn create_with(
         description,
         check,
         registrar,
+        registered: Cell::new(registered_at_open),
     }))
 }
 
@@ -133,25 +140,35 @@ impl SettingsPanel for ExplorerIntegrationPanel {
         self.container
     }
 
-    fn write_to_config(&self, _config: &mut Config) {
-        // The config is not touched: the state is the HKCU registration. **Whenever it is
-        // checked**, it is rewritten with the path of the current exe (so a moved exe is picked up
-        // by pressing OK again). **Whenever it is cleared**, whatever is left is removed: a partial
-        // registration (one target failed to be written or removed) reads as unregistered and
-        // opens unchecked, so gating the removal on "registered when opened" would leave its
-        // entries in Explorer with no way to remove them (PR #2991 review). Unregistering what is
-        // absent only reads, creates no key and sends no notification.
+    // The config is not touched: the state is the HKCU registration, which `after_save` writes.
+    fn write_to_config(&self, _config: &mut Config) {}
+
+    fn has_unsaved_changes(&self) -> bool {
+        Self::is_checked(self.check) != self.registered.get()
+    }
+
+    fn after_save(&self) {
+        // **Whenever it is checked**, the registration is rewritten with the path of the current
+        // exe (so a moved exe is picked up by pressing OK again). **Whenever it is cleared**,
+        // whatever is left is removed: a partial registration (one target failed to be written or
+        // removed) reads as unregistered and opens unchecked, so gating the removal on
+        // "registered when opened" would leave its entries in Explorer with no way to remove them
+        // (PR #2991 review). Unregistering what is absent only reads, creates no key and sends no
+        // notification.
         let checked = Self::is_checked(self.check);
-        if let Err(e) = self
+        match self
             .registrar
             .set_registered(checked, &crate::fl!("shell-context-menu-verb"))
         {
-            log::error!("Failed to change the File Explorer context menu registration: {e}");
-            DialogHelper::show_error_message(
-                self.container,
-                &crate::fl!("dialog-settings-title"),
-                &crate::fl!("settings-explorer-integration-failed", message = e),
-            );
+            Ok(()) => self.registered.set(checked),
+            Err(e) => {
+                log::error!("Failed to change the File Explorer context menu registration: {e}");
+                DialogHelper::show_error_message(
+                    self.container,
+                    &crate::fl!("dialog-settings-title"),
+                    &crate::fl!("settings-explorer-integration-failed", message = e),
+                );
+            }
         }
     }
 
@@ -327,14 +344,13 @@ mod tests {
         let registrar = RecordingRegistrar::new(false);
         let panel = create_with(host.container(), HFONT::default(), 96, boxed(&registrar))
             .expect("cannot create the Explorer integration panel");
-        let mut config = Config::default();
-        panel.write_to_config(&mut config);
+        panel.after_save();
         assert_eq!(*registrar.calls.borrow(), vec![(false, label.clone())]);
 
         // Checked -> written on each OK, with the localized label.
         set_check(&host, true);
-        panel.write_to_config(&mut config);
-        panel.write_to_config(&mut config);
+        panel.after_save();
+        panel.after_save();
         assert_eq!(
             *registrar.calls.borrow(),
             vec![
@@ -350,10 +366,43 @@ mod tests {
         let panel2 = create_with(host2.container(), HFONT::default(), 96, boxed(&registrar2))
             .expect("cannot create the Explorer integration panel");
         set_check(&host2, false);
-        panel2.write_to_config(&mut config);
+        panel2.after_save();
         assert_eq!(registrar2.calls.borrow().len(), 1);
         assert!(!registrar2.calls.borrow()[0].0);
         assert!(!registrar2.is_registered());
+    }
+
+    /// `write_to_config` runs on a timer to detect changes, so it must not touch the registry.
+    #[test]
+    fn write_to_config_does_not_touch_the_registration() {
+        crate::tests::i18n::init_i18n();
+        let host = PanelHost::visible();
+        let registrar = RecordingRegistrar::new(false);
+        let panel = create_with(host.container(), HFONT::default(), 96, boxed(&registrar))
+            .expect("cannot create the Explorer integration panel");
+        set_check(&host, true);
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        panel.write_to_config(&mut config);
+        assert!(registrar.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn after_save_registers_and_rebaselines() {
+        crate::tests::i18n::init_i18n();
+        let host = PanelHost::visible();
+        let registrar = RecordingRegistrar::new(false);
+        let panel = create_with(host.container(), HFONT::default(), 96, boxed(&registrar))
+            .expect("cannot create the Explorer integration panel");
+        assert!(!panel.has_unsaved_changes());
+        set_check(&host, true);
+        assert!(panel.has_unsaved_changes());
+        panel.after_save();
+        assert_eq!(registrar.calls.borrow().len(), 1);
+        assert!(registrar.calls.borrow()[0].0);
+        assert!(!panel.has_unsaved_changes());
+        set_check(&host, false);
+        assert!(panel.has_unsaved_changes());
     }
 
     /// The description quotes the menu label as it is registered, in every catalog. Fails when one

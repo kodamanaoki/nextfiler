@@ -304,12 +304,29 @@ impl SettingsPanel for BookmarkPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // When OK is pressed with Enter, the focus does not leave the field, so the spelling typed
-        // there is saved here.
-        self.commit_alias();
         // The edits on top of the live list: a bookmark registered from another window while the
         // dialog is open survives, and an untouched panel writes the live list as it is.
         config.registered_folders = Some(self.shared.preview_edits(&self.edits.borrow()));
+    }
+
+    /// When OK / Apply is pressed with Enter, the focus does not leave the alias field, so the
+    /// spelling typed there is saved here, before `write_to_config` reads the edits.
+    fn commit_pending(&self) -> bool {
+        self.commit_alias();
+        true
+    }
+
+    /// The alias field holds a spelling that is not yet committed to the draft.
+    fn has_unsaved_changes(&self) -> bool {
+        self.alias_row.get().is_some_and(|row| {
+            let stored = self
+                .draft
+                .get()
+                .get(row)
+                .and_then(|f| f.alias.clone())
+                .unwrap_or_default();
+            read_edit(self.alias_edit) != stored
+        })
     }
 
     fn after_save(&self) {
@@ -832,6 +849,47 @@ mod tests {
         assert!(applied > generation);
         panel.after_save();
         assert_eq!(shared.generation(), applied);
+    }
+
+    fn type_alias(host: &PanelHost, text: &str) {
+        unsafe {
+            let _ = SetWindowTextW(host.control(ID_BM_ALIAS_EDIT), &HSTRING::from(text));
+        }
+    }
+
+    #[test]
+    fn write_to_config_leaves_the_alias_field_alone() {
+        let shared = seeded_shared();
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        select(&host, panel.as_ref(), 1);
+        assert!(!panel.has_unsaved_changes());
+        type_alias(&host, "typed");
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+        panel.write_to_config(&mut config);
+
+        assert_eq!(read_edit(host.control(ID_BM_ALIAS_EDIT)), "typed");
+        assert_eq!(config.registered_folders, Some(shared.to_vec()));
+        assert!(panel.has_unsaved_changes());
+    }
+
+    #[test]
+    fn commit_pending_commits_the_typed_alias() {
+        let shared = seeded_shared();
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, shared.clone()).unwrap();
+
+        select(&host, panel.as_ref(), 1);
+        type_alias(&host, "typed");
+        assert!(panel.commit_pending());
+        let mut config = Config::default();
+        panel.write_to_config(&mut config);
+
+        let folders = config.registered_folders.unwrap();
+        assert_eq!(folders[1].alias.as_deref(), Some("typed"));
+        assert!(!panel.has_unsaved_changes());
     }
 
     #[test]
