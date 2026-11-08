@@ -66,13 +66,36 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
 /// Records every panic in the log before the default report goes to stderr (#2998).
 ///
 /// Under the GUI subsystem stderr is usually connected to nothing, so without this a panic that
-/// ends the app leaves no trace. Call it after [`init`]; if logging is disabled the record is
-/// dropped and only the default report remains.
+/// ends the app leaves no trace. Panics that are caught and survived (`catch_unwind` around a job,
+/// a preview handler, a rename) are recorded the same way.
+///
+/// The record does **not** go through the `log` facade: simplelog formats a record while holding
+/// its logger's mutex, so a panic raised inside a log argument's `Display` would make the hook
+/// lock that mutex again on the same thread (a hang instead of a crash), and once the mutex is
+/// poisoned every later panic would panic inside the hook (an abort). The hook opens the log file
+/// itself and also sends the report to the debugger output, which needs no file at all.
 pub fn install_panic_hook() {
     install_panic_hook_with(|report| {
-        log::error!("{report}");
-        log::logger().flush();
+        use std::io::Write;
+        use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+        use windows::core::HSTRING;
+
+        let path = nextfiler::infrastructure::app_paths::log_dir().join("nextfiler.log");
+        if let Ok(mut file) = File::options().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{} [ERROR] {report}", timestamp());
+        }
+        // SAFETY: a valid NUL-terminated wide string that lives during the call.
+        unsafe { OutputDebugStringW(&HSTRING::from(format!("nextfiler: {report}\n"))) };
     });
+}
+
+/// The local time in the format the log lines use (`init`'s `set_time_format_custom`).
+fn timestamp() -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    now.format(time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ))
+    .unwrap_or_default()
 }
 
 /// [`install_panic_hook`] with the destination of the report given by the caller (for the test).
@@ -117,17 +140,22 @@ mod tests {
     /// before still runs (the stderr report is not lost).
     ///
     /// Fails if the hook is not installed, drops one of the three, or does not chain. The panic
-    /// hook is process-global; this bin test binary has no other test, so nothing races with it.
+    /// hook is process-global, so the sink keeps only the probe thread's reports: a panic in
+    /// another test of this binary running at the same time does not change the count.
     #[test]
     fn panic_hook_reports_message_and_location_then_chains_previous_hook() {
         let chained = Arc::new(AtomicBool::new(false));
         let chained_in_hook = Arc::clone(&chained);
-        std::panic::set_hook(Box::new(move |_| chained_in_hook.store(true, Ordering::SeqCst)));
+        std::panic::set_hook(Box::new(move |_| {
+            chained_in_hook.store(true, Ordering::SeqCst)
+        }));
 
         let reports = Arc::new(Mutex::new(Vec::<String>::new()));
         let reports_in_sink = Arc::clone(&reports);
         install_panic_hook_with(move |report| {
-            reports_in_sink.lock().unwrap().push(report.to_string())
+            if std::thread::current().name() == Some("panic-probe-2998") {
+                reports_in_sink.lock().unwrap().push(report.to_string())
+            }
         });
 
         let result = std::thread::Builder::new()
@@ -144,7 +172,13 @@ mod tests {
         let report = &reports[0];
         assert!(report.contains("boom 2998"), "message missing: {report}");
         assert!(report.contains("logging.rs:"), "location missing: {report}");
-        assert!(report.contains("'panic-probe-2998'"), "thread missing: {report}");
-        assert!(chained.load(Ordering::SeqCst), "the previous hook was not called");
+        assert!(
+            report.contains("'panic-probe-2998'"),
+            "thread missing: {report}"
+        );
+        assert!(
+            chained.load(Ordering::SeqCst),
+            "the previous hook was not called"
+        );
     }
 }

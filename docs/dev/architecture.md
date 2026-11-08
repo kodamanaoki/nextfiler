@@ -466,7 +466,7 @@ src/
 ├── bin/                            # gen_app_icon / gen_third_party_licenses (generator tools)
 ├── main.rs                         # Entry point
 ├── lib.rs                          # Library crate root
-├── logging.rs                      # Log configuration and initialization
+├── logging.rs                      # Log configuration and initialization, the panic hook (#2998)
 ├── application.rs / domain.rs / infrastructure.rs / presentation.rs / tests.rs / utils.rs # Module definitions of each layer
 ```
 

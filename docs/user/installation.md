@@ -72,6 +72,7 @@ The app creates all of these in the same folder as the executable.
 | `tab_sets.toml` | Saved tab sets |
 | `folder_sizes.toml` | The folder size cache |
 | `operation_log.jsonl` | The operation log. The full paths of the files you operated on remain in **plain text** |
+| `logs\nextfiler.log` | The app's diagnostic log, including any internal error (see [Troubleshooting](troubleshooting.md#the-app-closed-unexpectedly)). New lines are added at the end; it is not trimmed |
 | `virtual-trash\` | The folder where Virtual Trash sets items aside. It holds the contents of deleted items, so it can take up a lot of space |
 
 As a sample for writing settings by hand, the zip includes `config.toml.example`. It lists the main

@@ -355,16 +355,20 @@ NextFiler writes a log to `logs\nextfiler.log` in the folder that contains `next
 lines are added at the end, each with the date and time.
 
 - **If the app closes because of an internal error** (a panic), the log gets an `[ERROR]` line
-  that starts with `panic in thread`. The line contains the error message, the source location,
-  and the call stack that follows it. Attach that part when you report the problem.
+  that starts with `panic in thread`. The line contains the error message and where in the
+  source code it happened. Attach that line when you report the problem. The call
+  stack that follows it lists function names only in a build made from the source code; in a
+  downloaded release most of its entries are unnamed.
+- **The same line also appears for an internal error the app survived**, such as one that ended
+  a single copy job while the window stayed open. Such a line does not mean the app closed.
 - **If the `logs` folder cannot be created or written** (for example, because the folder that
   contains `nextfiler.exe` is read-only), the app still starts, but without a log. The reason
   (`logging is disabled: ...`) is not shown in a window; it is sent to the debugger output, which
   a tool such as DebugView can show.
 
-NextFiler does not open a console window, so the log file is the place to look. A program that
-starts `nextfiler.exe` and passes its own output on to it (as `cargo run` does) also receives the
-log lines and the error report.
+NextFiler does not open a console window, so the log file is the place to look. Only when
+`nextfiler.exe` is started by a program that connects its standard output and standard error to
+the app (as `cargo run` does) do the log lines and the error report also appear there.
 
 ## It is still not solved
 
