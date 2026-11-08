@@ -1,3 +1,11 @@
+// A GUI-subsystem binary, in every profile (#2998): a console-subsystem exe gets an empty console
+// window from Windows whenever it is started outside a terminal (Explorer, a shortcut, the context
+// menu, a second-instance forward). Log lines and panics still reach a parent that hands over its
+// standard handles (`cargo run`, the `run-nextfiler` driver); otherwise they are in
+// `logs\nextfiler.log` (`logging::install_panic_hook`). `tests/gui_subsystem_test.rs` reads the
+// built exe.
+#![windows_subsystem = "windows"]
+
 use nextfiler::application::auth_service::AuthService;
 use nextfiler::application::auth_services::AuthServices;
 use nextfiler::application::history_manager::HistoryManager;
@@ -52,13 +60,27 @@ fn show_forward_error() {
     }
 }
 
+/// Reports that the log could not be opened (#2998). There is no log to write it to, and under the
+/// GUI subsystem stderr reaches a terminal only when the app was started from one, so the line
+/// also goes to the debugger output (`OutputDebugStringW`, readable with a debugger or DebugView).
+fn report_logging_disabled(reason: &str) {
+    use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+    use windows::core::HSTRING;
+    let line = format!("logging is disabled: {reason}");
+    eprintln!("{line}");
+    // SAFETY: a valid NUL-terminated wide string that lives during the call.
+    unsafe { OutputDebugStringW(&HSTRING::from(format!("nextfiler: {line}\n"))) };
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A log that cannot be opened (a read-only folder) must not stop the app: before #1398 this
     // returned the error and the process exited before showing a window.
     if let Err(e) = logging::init() {
-        eprintln!("logging is disabled: {e}");
+        report_logging_disabled(&e.to_string());
     }
+    // After `init`, so that a panic is written to the log file (#2998).
+    logging::install_panic_hook();
 
     // Initialize the settings and i18n first. To show an i18n-ized error dialog when forwarding
     // fails in a single instance, this is done before the single-instance decision (#487 P2).
