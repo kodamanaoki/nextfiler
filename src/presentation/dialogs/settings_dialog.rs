@@ -709,7 +709,11 @@ impl DialogHandler for DialogState {
                 DialogHelper::restore_parent_and_close(window);
             }
         } else if id == ID_SETTINGS_APPLY {
-            self.apply(window);
+            // Only while it is enabled: a `BM_CLICK` or `WM_COMMAND` sent to a disabled button
+            // still arrives here, and would save with nothing to apply.
+            if self.apply_enabled {
+                self.apply(window);
+            }
         } else if id == const_id::ID_CANCEL {
             // Discards only what changed after the last Apply: what was applied is saved.
             DialogHelper::restore_parent_and_close(window);
