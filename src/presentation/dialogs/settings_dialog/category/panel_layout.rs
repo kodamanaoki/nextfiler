@@ -5,6 +5,8 @@
 //! toolbar, status bar), it adds the folder bar (#1431) that was in the Bookmarks panel. All are
 //! keys of the `[window]` section, and the config keys are unchanged. They write the same values
 //! as the View menu's toggles.
+//!
+//! It also holds the visibility of each folder-tree section (#2999, `window.hidden_tree_sections`).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -50,6 +52,21 @@ const ROWS: [(i32, i32, i32, i32); 5] = [
     ROW_FOLDER_BAR,
 ];
 
+/// The heading of the folder-tree section check boxes (#2999).
+pub const ID_LABEL_TREE_SECTIONS: i32 = 3601;
+/// The first id of the section check boxes. The i-th entry of `section_specs()` has
+/// `ID_CHECK_TREE_SECTION_BASE + i`.
+pub const ID_CHECK_TREE_SECTION_BASE: i32 = 3602;
+
+const ROW_TREE_SECTIONS_LABEL: (i32, i32, i32, i32) = (16, 184, 420, 20);
+
+/// The rectangle of the i-th section check box (two columns, filled left then right per row).
+/// **`create` and `reposition` both read this** (see the comment above `ROWS`).
+const fn section_row(i: usize) -> (i32, i32, i32, i32) {
+    let x = if i % 2 == 0 { 32 } else { 232 };
+    (x, 208 + 32 * (i / 2) as i32, 190, 24)
+}
+
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -75,6 +92,12 @@ pub struct LayoutPanel {
     toolbar: HWND,
     status_bar: HWND,
     folder_bar: HWND,
+    tree_sections_label: HWND,
+    /// `(root_path, check box)` in `section_specs()` order. Checked = shown.
+    tree_sections: Vec<(&'static str, HWND)>,
+    /// Entries of the original `hidden_tree_sections` that are not a section root of this build.
+    /// Kept so that a hand-written or future entry is not erased on OK.
+    unknown_hidden: Vec<String>,
 }
 
 /// Creates the controls of the Layout panel.
@@ -137,7 +160,41 @@ pub fn create(
         config.window.show_folder_bar,
     )?;
 
+    let tree_sections_label = ControlBuilder::new(parent, dpi)
+        .class(w!("STATIC"))
+        .text(&crate::fl!("settings-display-tree-sections"))
+        .style(WS_CHILD | WS_VISIBLE)
+        .rect(
+            ROW_TREE_SECTIONS_LABEL.0,
+            ROW_TREE_SECTIONS_LABEL.1,
+            ROW_TREE_SECTIONS_LABEL.2,
+            ROW_TREE_SECTIONS_LABEL.3,
+        )
+        .id(ID_LABEL_TREE_SECTIONS)
+        .build()?;
+
+    let specs = crate::application::navigator::section_specs();
+    let mut tree_sections = Vec::with_capacity(specs.len());
+    for (i, spec) in specs.iter().enumerate() {
+        let hwnd = make(
+            (spec.display_name)(),
+            section_row(i),
+            ID_CHECK_TREE_SECTION_BASE + i as i32,
+            !config.window.is_tree_section_hidden(spec.root_path),
+        )?;
+        tree_sections.push((spec.root_path, hwnd));
+    }
+    let unknown_hidden = config
+        .window
+        .hidden_tree_sections
+        .iter()
+        .flatten()
+        .filter(|entry| !specs.iter().any(|spec| spec.root_path == entry.as_str()))
+        .cloned()
+        .collect();
+
     DialogHelper::apply_font_to_controls(parent, &LAYOUT_IDS, h_font);
+    DialogHelper::apply_font_to_controls(parent, &tree_section_ids(tree_sections.len()), h_font);
 
     Ok(Box::new(LayoutPanel {
         container: parent,
@@ -146,7 +203,17 @@ pub fn create(
         toolbar,
         status_bar,
         folder_bar,
+        tree_sections_label,
+        tree_sections,
+        unknown_hidden,
     }))
+}
+
+/// The ids of the section heading and check boxes (the font targets besides `LAYOUT_IDS`).
+fn tree_section_ids(count: usize) -> Vec<i32> {
+    std::iter::once(ID_LABEL_TREE_SECTIONS)
+        .chain((0..count).map(|i| ID_CHECK_TREE_SECTION_BASE + i as i32))
+        .collect()
 }
 
 impl LayoutPanel {
@@ -185,6 +252,21 @@ impl SettingsPanel for LayoutPanel {
         // saves the config on the spot, so writing unconditionally here does not revert the
         // window's current display state to an old value.
         config.window.show_folder_bar = Self::is_checked(self.folder_bar);
+
+        // Unchecked = hidden. Unknown entries come first and are kept as they were. An empty list
+        // is written as `None` so that the default config stays without the key in the TOML.
+        let mut hidden = self.unknown_hidden.clone();
+        hidden.extend(
+            self.tree_sections
+                .iter()
+                .filter(|(_, hwnd)| !Self::is_checked(*hwnd))
+                .map(|(root, _)| root.to_string()),
+        );
+        config.window.hidden_tree_sections = if hidden.is_empty() {
+            None
+        } else {
+            Some(hidden)
+        };
     }
 
     fn reposition(&self, dpi: u32) {
@@ -204,11 +286,38 @@ impl SettingsPanel for LayoutPanel {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            let r = ROW_TREE_SECTIONS_LABEL;
+            let _ = SetWindowPos(
+                self.tree_sections_label,
+                None,
+                s(r.0, dpi),
+                s(r.1, dpi),
+                s(r.2, dpi),
+                s(r.3, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            for (i, (_, hwnd)) in self.tree_sections.iter().enumerate() {
+                let r = section_row(i);
+                let _ = SetWindowPos(
+                    *hwnd,
+                    None,
+                    s(r.0, dpi),
+                    s(r.1, dpi),
+                    s(r.2, dpi),
+                    s(r.3, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &LAYOUT_IDS, font);
+        DialogHelper::apply_font_to_controls(
+            self.container,
+            &tree_section_ids(self.tree_sections.len()),
+            font,
+        );
     }
 }
 
@@ -231,6 +340,32 @@ mod tests {
             "settings-bookmark-show-folder-bar",
             ROW_FOLDER_BAR.2,
         );
+
+        lc::assert_label_fits_in_every_catalog(
+            "settings-display-tree-sections",
+            ROW_TREE_SECTIONS_LABEL.2,
+            ROW_TREE_SECTIONS_LABEL.3,
+        );
+        // The display names of `section_specs()`, in order. The count is asserted so that a new
+        // section forces this list (and the column width) to be looked at.
+        const SECTION_KEYS: [&str; 8] = [
+            "tree-home",
+            "tree-section-pinned",
+            "tree-section-tags",
+            "tree-section-drives",
+            "tree-section-cloud",
+            "tree-section-synced",
+            "tree-section-wsl",
+            "tree-section-devices",
+        ];
+        assert_eq!(
+            crate::application::navigator::section_specs().len(),
+            SECTION_KEYS.len(),
+            "a section was added or removed: update SECTION_KEYS"
+        );
+        for (i, key) in SECTION_KEYS.iter().enumerate() {
+            lc::assert_check_fits_in_every_catalog(key, section_row(i).2);
+        }
     }
 
     /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
@@ -267,6 +402,81 @@ mod tests {
         );
     }
 
+    /// The section heading and the 8 section rows sit below the five rows, overlap nothing, and
+    /// fit inside the panel (#2999).
+    #[test]
+    fn the_tree_section_rows_do_not_overlap_anything() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+        let count = crate::application::navigator::section_specs().len();
+        let mut rects: Vec<(i32, i32, i32, i32)> = ROWS.to_vec();
+        rects.push(ROW_TREE_SECTIONS_LABEL);
+        rects.extend((0..count).map(section_row));
+        for (a, ra) in rects.iter().enumerate() {
+            assert!(ra.2 > 0 && ra.3 > 0, "rect {a}: the size is 0");
+            assert!(
+                ra.1 + ra.3 <= BUTTON_AREA_TOP,
+                "rect {a} exceeds the panel height"
+            );
+            for (b, rb) in rects.iter().enumerate().skip(a + 1) {
+                let apart = ra.0 + ra.2 <= rb.0
+                    || rb.0 + rb.2 <= ra.0
+                    || ra.1 + ra.3 <= rb.1
+                    || rb.1 + rb.3 <= ra.1;
+                assert!(apart, "rect {a} {ra:?} overlaps rect {b} {rb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unchecking_a_section_writes_it_hidden_and_keeps_unknown_entries() {
+        let host = PanelHost::visible();
+        let mut config = Config::default();
+        config.window.hidden_tree_sections = Some(vec!["nosuch://".to_string()]);
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("cannot create the layout panel");
+
+        let specs = crate::application::navigator::section_specs();
+        let wsl = specs
+            .iter()
+            .position(|s| s.root_path == "wsl://")
+            .expect("no wsl section");
+        let hwnd = host.control(ID_CHECK_TREE_SECTION_BASE + wsl as i32);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                BM_SETCHECK,
+                Some(WPARAM(BST_UNCHECKED)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        let mut written = Config::default();
+        panel.write_to_config(&mut written);
+        assert_eq!(
+            written.window.hidden_tree_sections,
+            Some(vec!["nosuch://".to_string(), "wsl://".to_string()])
+        );
+    }
+
+    #[test]
+    fn default_config_writes_no_hidden_sections() {
+        let host = PanelHost::visible();
+        let panel = create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("cannot create the layout panel");
+
+        let mut written = Config::default();
+        panel.write_to_config(&mut written);
+        for spec in crate::application::navigator::section_specs() {
+            assert!(
+                !written.window.is_tree_section_hidden(spec.root_path),
+                "{} is hidden by default",
+                spec.root_path
+            );
+        }
+        assert_eq!(written.window.hidden_tree_sections, None);
+    }
+
     /// The controls in the panel take part in the Tab cycle, and each check box closes its own
     /// group (#1681).
     ///
@@ -294,13 +504,23 @@ mod tests {
         // One control per group. **A STATIC also becomes a member of a group**
         // (`GetNextDlgGroupItem` does not look at `WS_TABSTOP`), so unless it is closed, the arrow
         // keys land on the neighbor (#1697).
-        for id in LAYOUT_IDS {
+        // The section heading and check boxes (#2999) follow the same rule.
+        let section_ids = tree_section_ids(crate::application::navigator::section_specs().len());
+        for id in LAYOUT_IDS.into_iter().chain(section_ids.iter().copied()) {
             let hwnd = host.control(id);
             assert_eq!(
                 host.next_group_item(hwnd),
                 hwnd,
                 "the group of the check box id={id} extends to the neighbor"
             );
+        }
+        // Tab goes from the folder bar to the first section check box (the STATIC heading is
+        // skipped), then through the sections in order.
+        let mut current = host.control(ID_CHECK_FOLDER_BAR);
+        for &id in &section_ids[1..] {
+            let next = host.next_tab_item(current);
+            assert_eq!(next, host.control(id), "Tab does not reach id={id}");
+            current = next;
         }
     }
 

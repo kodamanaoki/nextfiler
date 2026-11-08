@@ -2115,6 +2115,7 @@ settings-language-label = 言語
 language-self-name = 日本語
 settings-display-dual-pane = デュアルペイン表示
 settings-display-tree-view = ツリービュー表示
+settings-display-tree-sections = フォルダーツリーに表示する項目
 settings-display-toolbar = ツールバーを表示する
 settings-display-status-bar = ステータスバーを表示する
 settings-display-dim-inactive-pane = 非アクティブペインを減光する

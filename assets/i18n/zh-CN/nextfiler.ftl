@@ -1929,6 +1929,7 @@ settings-language-label = 语言
 language-self-name = 简体中文
 settings-display-dual-pane = 双窗格
 settings-display-tree-view = 树视图
+settings-display-tree-sections = 在文件夹树中显示的项目
 settings-display-toolbar = 显示工具栏
 settings-display-status-bar = 显示状态栏
 settings-display-dim-inactive-pane = 淡化非活动窗格
