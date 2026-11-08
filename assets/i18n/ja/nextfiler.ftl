@@ -1282,6 +1282,7 @@ error-filesystem-retired = {$endpoint} は切断または削除されました�
 error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。
 error-credentials-not-configured-dropbox = Dropbox の App key（client_id）が登録されていません。Dropbox App Console で作ったアプリの App key を、設定ダイアログの「詳細設定 › 設定一覧」の dropbox.client_id（または config.toml の [dropbox] client_id）に設定し、NextFiler を再起動してください。
 error-device-not-connected = デバイス {$name} が接続されていません。USB ケーブルでつなぎ、端末側で「ファイル転送」を選んでください。
+error-no-media-in-drive = ドライブ {$name} にディスクがありません。ディスクを挿入してください。
 error-device-busy = デバイス {$name} は別の転送の途中のため、今は読み取れません。転送が終わってから、もう一度試してください。
 error-device-unresponsive = デバイス {$name} が応答しません。他のアプリで端末を開いていれば閉じてから、もう一度試してください。それでも開けないときは、端末のロックを解除して USB ケーブルを抜き差ししてください。
 error-connection-not-registered = {$endpoint} にはまだ接続していません（接続先や資格情報が保存されていない場合を含みます）。［ネットワーク］メニューから接続してください。

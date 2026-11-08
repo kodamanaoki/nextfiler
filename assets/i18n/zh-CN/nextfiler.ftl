@@ -1239,6 +1239,7 @@ error-filesystem-retired = {$endpoint} 已断开连接或已被移除。请重�
 error-credentials-not-configured = 尚未登记 {$service} 的凭据（client_id / client_secret）。请在设置对话框的“{$service}”下登记。
 error-credentials-not-configured-dropbox = 尚未登记 Dropbox 应用密钥（client_id）。请将你在 Dropbox App Console 中创建的应用的应用密钥，设置为设置对话框“高级 › 所有设置”下的 dropbox.client_id（或 config.toml 中的 [dropbox] client_id），然后重新启动 NextFiler。
 error-device-not-connected = 设备 {$name} 未连接。请使用 USB 数据线连接，并在设备上选择“文件传输”。
+error-no-media-in-drive = 驱动器 {$name} 中没有磁盘。请插入磁盘后重试。
 error-device-busy = 设备 {$name} 正忙于另一项传输，目前无法读取。请在传输结束后重试。
 error-device-unresponsive = 设备 {$name} 没有响应。如果其他应用已将其打开，请关闭该应用后重试。如果仍无法打开，请解锁设备并重新连接 USB 数据线。
 error-connection-not-registered = 尚未连接到 {$endpoint}（可能未保存连接或其凭据）。请从“网络”菜单进行连接。
