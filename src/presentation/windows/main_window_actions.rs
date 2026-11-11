@@ -59,6 +59,10 @@ fn copy_path_submenu(
                 None => builder,
             },
             MenuNode::Separator => builder.add_separator(),
+            // The layout is flat (`the_copy_path_submenu_is_built_from_the_declared_layout`
+            // rejects a nested submenu), and it is also shown inside the menu bar, which allows
+            // only one level (#3016).
+            MenuNode::Submenu { .. } => builder,
         };
     }
     Some(builder)
@@ -2628,6 +2632,9 @@ mod tests {
                     // SAFETY: same as above.
                     let actual = unsafe { GetMenuItemID(h_menu, index as i32) };
                     assert_eq!(actual as usize, *id, "position {index}: command id");
+                }
+                menu::MenuNode::Submenu { title_key, .. } => {
+                    panic!("position {index}: the Copy Path submenu nests {title_key}")
                 }
             }
         }

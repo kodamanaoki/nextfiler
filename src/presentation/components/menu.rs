@@ -39,7 +39,7 @@
 //! above and the tests prevent this from happening again.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::SetMenu;
+use windows::Win32::UI::WindowsAndMessaging::{HMENU, SetMenu};
 
 /// The first value assigned to `IDM_*` (#1158). From there it grows by 1 in declaration order.
 ///
@@ -1531,6 +1531,19 @@ pub enum MenuNode {
     Item(usize),
     /// A separator line.
     Separator,
+    /// A submenu (#3016). `title_key` is the i18n key of its heading (`menu-*`, ending in an
+    /// access key like the items), and `items` its contents.
+    ///
+    /// The menu bar allows **one level only** (`menubar_submenus_are_one_level_and_non_empty`):
+    /// a submenu inside a submenu makes an item two hovers away, which defeats the purpose of
+    /// grouping a long menu to make it easier to scan. The check / enabled state of the items
+    /// inside needs no extra wiring — `WM_INITMENUPOPUP` arrives for the submenu too, and the
+    /// `MF_BYCOMMAND` lookups of `apply_menu_enable` / `apply_menu_check` and of the sign-in swap
+    /// search nested submenus (`menu_state_reaches_items_inside_submenus`).
+    Submenu {
+        title_key: &'static str,
+        items: &'static [MenuNode],
+    },
 }
 
 /// The items lined up in the "Copy Path" submenu of the context menu (#863 / #1413), in the very
@@ -1875,32 +1888,68 @@ const MENUBAR: &[MenuSection] = &[
 ];
 
 pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
+    let menubar = build_menubar()?;
+    unsafe {
+        SetMenu(window, Some(menubar))?;
+    }
+    Ok(())
+}
+
+/// Builds the menu bar `HMENU` from [`MENUBAR`] (#876). Separated from [`create_menu`] so that
+/// tests can read the real `HMENU` without a window (#3016).
+fn build_menubar() -> Result<HMENU, windows::core::Error> {
+    use crate::infrastructure::i18n::tr;
+    use crate::presentation::components::menu_builder::MenuBuilder;
+
+    let mut builder = MenuBuilder::new_menubar()?;
+    for section in MENUBAR {
+        let popup = build_popup(section.items)?;
+        builder = builder.add_submenu(popup, &tr(section.title_key));
+    }
+    Ok(builder.build())
+}
+
+/// Builds one popup of the menu bar from `items`, recursing into [`MenuNode::Submenu`] (#3016).
+fn build_popup(
+    items: &[MenuNode],
+) -> Result<crate::presentation::components::menu_builder::MenuBuilder, windows::core::Error> {
     use crate::infrastructure::i18n::tr;
     use crate::presentation::command_registry;
     use crate::presentation::components::menu_builder::MenuBuilder;
-    unsafe {
-        let mut builder = MenuBuilder::new_menubar()?;
-        for section in MENUBAR {
-            let mut popup = MenuBuilder::new_popup()?;
-            for node in section.items {
-                popup = match node {
-                    MenuNode::Item(id) => {
-                        // A command listed on the menu always has a menu_key (guaranteed on the
-                        // registry side).
-                        let label = command_registry::by_id(*id)
-                            .and_then(|c| c.menu_key)
-                            .map(tr)
-                            .unwrap_or_default();
-                        popup.add_item(*id, &label)
-                    }
-                    MenuNode::Separator => popup.add_separator(),
-                };
+
+    let mut popup = MenuBuilder::new_popup()?;
+    for node in items {
+        popup = match node {
+            MenuNode::Item(id) => {
+                // A command listed on the menu always has a menu_key (guaranteed on the registry
+                // side).
+                let label = command_registry::by_id(*id)
+                    .and_then(|c| c.menu_key)
+                    .map(tr)
+                    .unwrap_or_default();
+                popup.add_item(*id, &label)
             }
-            builder = builder.add_submenu(popup, &tr(section.title_key));
-        }
-        SetMenu(window, Some(builder.build()))?;
+            MenuNode::Separator => popup.add_separator(),
+            MenuNode::Submenu { title_key, items } => {
+                popup.add_submenu(build_popup(items)?, &tr(title_key))
+            }
+        };
     }
-    Ok(())
+    Ok(popup)
+}
+
+#[cfg(test)]
+/// Every command id listed in `items`, including those inside submenus, in layout order (#3016).
+fn item_ids(items: &[MenuNode]) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for node in items {
+        match node {
+            MenuNode::Item(id) => ids.push(*id),
+            MenuNode::Separator => {}
+            MenuNode::Submenu { items, .. } => ids.extend(item_ids(items)),
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -1972,14 +2021,9 @@ mod tests {
     fn checkable_commands_are_listed_in_the_menubar() {
         use crate::presentation::command_registry::COMMANDS;
 
-        let listed: Vec<usize> = MENUBAR
-            .iter()
-            .flat_map(|s| s.items.iter())
-            .filter_map(|n| match n {
-                MenuNode::Item(id) => Some(*id),
-                MenuNode::Separator => None,
-            })
-            .collect();
+        // Including the items inside submenus (#3016) — `CheckMenuItem` by command reaches them
+        // (`menu_state_reaches_items_inside_submenus`).
+        let listed: Vec<usize> = MENUBAR.iter().flat_map(|s| item_ids(s.items)).collect();
         // The sort commands (#1480) are called from the keys and the palette and are not placed
         // directly in the menu bar (they appear, with checks, in the popup (`sort_menu`) that
         // `IDM_VIEW_SORT_MENU` of the View menu opens), so they are excluded from this check.
@@ -2426,9 +2470,13 @@ mod tests {
                 .map(|section| (section.title_key, label_of(section.title_key)))
                 .collect();
             measured += collect_duplicates(locale, "menu bar", &titles, &mut violations);
-            for section in MENUBAR {
-                let items: Vec<(&str, &String)> = section
-                    .items
+            // Each (sub)menu is one level of its own (#3016): a submenu heading competes with the
+            // items of its parent, and the items inside it only with each other.
+            fn level<'a>(
+                items: &'static [MenuNode],
+                label_of: &dyn Fn(&'static str) -> &'a String,
+            ) -> Vec<(&'static str, &'a String)> {
+                items
                     .iter()
                     .filter_map(|node| match node {
                         MenuNode::Item(id) => {
@@ -2438,9 +2486,29 @@ mod tests {
                             Some((key, label_of(key)))
                         }
                         MenuNode::Separator => None,
+                        MenuNode::Submenu { title_key, .. } => {
+                            Some((*title_key, label_of(title_key)))
+                        }
                     })
-                    .collect();
+                    .collect()
+            }
+            fn submenus(items: &'static [MenuNode]) -> Vec<(&'static str, &'static [MenuNode])> {
+                items
+                    .iter()
+                    .filter_map(|node| match node {
+                        MenuNode::Submenu { title_key, items } => Some((*title_key, *items)),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            for section in MENUBAR {
+                let items = level(section.items, &label_of);
                 measured += collect_duplicates(locale, section.title_key, &items, &mut violations);
+                for (title_key, sub_items) in submenus(section.items) {
+                    let items = level(sub_items, &label_of);
+                    let menu = format!("{} > {title_key}", section.title_key);
+                    measured += collect_duplicates(locale, &menu, &items, &mut violations);
+                }
             }
             // The "Copy Path" submenu of the context menu (#1413). The 5 format variants of the
             // full path have this as their only menu listing, so duplicates cannot be measured by
@@ -2454,7 +2522,7 @@ mod tests {
                             .unwrap_or_else(|| panic!("id {id} has no menu_key"));
                         Some((key, label_of(key)))
                     }
-                    MenuNode::Separator => None,
+                    MenuNode::Separator | MenuNode::Submenu { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -2524,6 +2592,210 @@ mod tests {
             "access keys are duplicated within the same menu:\n{}",
             violations.join("\n")
         );
+    }
+
+    /// The most entries (items and submenu headings, separators excluded) one menu or submenu of
+    /// the menu bar may hold (#3016).
+    ///
+    /// At 1366x768 with 150% scaling the work area below the menu bar is about 450 DIP, and a menu
+    /// row is about 20 DIP, so a menu longer than this runs off the screen and has to scroll.
+    const MENU_ENTRY_LIMIT: usize = 20;
+
+    fn entry_count(items: &[MenuNode]) -> usize {
+        items
+            .iter()
+            .filter(|node| !matches!(node, MenuNode::Separator))
+            .count()
+    }
+
+    /// No command is listed twice in the menu bar, counting the items inside submenus (#3016).
+    ///
+    /// The state is applied by command (`MF_BYCOMMAND`), which stops at the first match, so the
+    /// second listing of an id would keep a stale check / enabled state forever.
+    #[test]
+    fn menubar_lists_each_command_once() {
+        let mut seen: HashMap<usize, &str> = HashMap::new();
+        for section in MENUBAR {
+            for id in item_ids(section.items) {
+                if let Some(previous) = seen.insert(id, section.title_key) {
+                    panic!(
+                        "command id {id} is listed twice in the menu bar ({previous} and {})",
+                        section.title_key
+                    );
+                }
+            }
+        }
+        assert!(seen.len() > 100, "only {} items were seen", seen.len());
+    }
+
+    /// Every menu and submenu of the menu bar stays within [`MENU_ENTRY_LIMIT`] (#3016).
+    ///
+    /// The Edit / View / Tools menus had grown to 35 / 32 / 29 entries and ran off smaller
+    /// screens. A new item goes into a fitting submenu instead of lengthening the top level.
+    #[test]
+    fn menubar_menus_stay_within_entry_limit() {
+        let mut over = Vec::new();
+        for section in MENUBAR {
+            let count = entry_count(section.items);
+            if count > MENU_ENTRY_LIMIT {
+                over.push(format!("{}: {count}", section.title_key));
+            }
+            for node in section.items {
+                if let MenuNode::Submenu { title_key, items } = node {
+                    let count = entry_count(items);
+                    if count > MENU_ENTRY_LIMIT {
+                        over.push(format!("{} > {title_key}: {count}", section.title_key));
+                    }
+                }
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "menus over the limit of {MENU_ENTRY_LIMIT} entries (move items into a submenu):\n{}",
+            over.join("\n")
+        );
+    }
+
+    /// Submenus of the menu bar are one level deep and hold at least 2 items (#3016).
+    ///
+    /// A nested submenu puts an item two hovers away; a submenu of one item is a detour with
+    /// nothing to group. A separator at either end or twice in a row is also rejected, as it draws
+    /// an empty band.
+    #[test]
+    fn menubar_submenus_are_one_level_and_non_empty() {
+        fn separators_are_between_items(items: &[MenuNode]) -> bool {
+            let separator = |node: &MenuNode| matches!(node, MenuNode::Separator);
+            !items.first().is_some_and(separator)
+                && !items.last().is_some_and(separator)
+                && !items
+                    .windows(2)
+                    .any(|pair| separator(&pair[0]) && separator(&pair[1]))
+        }
+        for section in MENUBAR {
+            assert!(
+                separators_are_between_items(section.items),
+                "{} has a separator at an end or twice in a row",
+                section.title_key
+            );
+            for node in section.items {
+                let MenuNode::Submenu { title_key, items } = node else {
+                    continue;
+                };
+                assert!(
+                    !items
+                        .iter()
+                        .any(|node| matches!(node, MenuNode::Submenu { .. })),
+                    "{} > {title_key} nests another submenu",
+                    section.title_key
+                );
+                assert!(
+                    entry_count(items) >= 2,
+                    "{} > {title_key} holds fewer than 2 items",
+                    section.title_key
+                );
+                assert!(
+                    separators_are_between_items(items),
+                    "{} > {title_key} has a separator at an end or twice in a row",
+                    section.title_key
+                );
+            }
+        }
+    }
+
+    /// The built menu bar `HMENU` contains every command [`MENUBAR`] lists, including those inside
+    /// submenus (#3016).
+    ///
+    /// Reads the real `HMENU` from [`build_menubar`]: a construction that skipped a
+    /// [`MenuNode::Submenu`] (or built it empty) would leave its commands listed in the table but
+    /// absent from the screen, while every table-only check stays green.
+    #[test]
+    fn menubar_hmenu_contains_every_listed_command() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetMenuState, MF_BYCOMMAND};
+
+        let hmenu = build_menubar().expect("build the menu bar");
+        let ids: Vec<usize> = MENUBAR.iter().flat_map(|s| item_ids(s.items)).collect();
+        let missing: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&id| unsafe { GetMenuState(hmenu, id as u32, MF_BYCOMMAND) } == u32::MAX)
+            .collect();
+        unsafe {
+            let _ = DestroyMenu(hmenu);
+        }
+        assert!(ids.len() > 100, "only {} items were listed", ids.len());
+        assert!(
+            missing.is_empty(),
+            "listed in MENUBAR but absent from the built HMENU: {missing:?}"
+        );
+    }
+
+    /// The by-command state APIs used on `WM_INITMENUPOPUP` reach an item inside a submenu when
+    /// called on the parent popup (#3016).
+    ///
+    /// `apply_menu_enable` / `apply_menu_check` and the network sign-in swap are all called with
+    /// the `hmenu` of the popup being opened. The menu bar now nests submenus, so this pins the
+    /// documented Win32 behavior they rely on: `MF_BYCOMMAND` searches nested submenus. Were it
+    /// not so, the check and graying of the items moved into submenus would silently stop.
+    #[test]
+    fn menu_state_reaches_items_inside_submenus() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CheckMenuItem, DestroyMenu, EnableMenuItem, GetMenuState, GetSubMenu, MENU_ITEM_FLAGS,
+            MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_STRING, ModifyMenuW,
+        };
+
+        static NESTED: &[MenuNode] =
+            &[MenuNode::Item(IDM_COPY_PATH), MenuNode::Item(IDM_COPY_NAME)];
+        static LAYOUT: &[MenuNode] = &[
+            MenuNode::Item(IDM_EDIT_UNDO),
+            MenuNode::Submenu {
+                title_key: "menu-copy-path-submenu",
+                items: NESTED,
+            },
+        ];
+        let parent = build_popup(LAYOUT).expect("build the popup").build();
+        let nested = unsafe { GetSubMenu(parent, 1) };
+        assert!(!nested.is_invalid(), "the submenu was not built as a popup");
+
+        let by_command = |hmenu, id: usize| unsafe { GetMenuState(hmenu, id as u32, MF_BYCOMMAND) };
+        assert_ne!(
+            by_command(parent, IDM_COPY_NAME),
+            u32::MAX,
+            "lookup from the parent"
+        );
+
+        unsafe {
+            CheckMenuItem(parent, IDM_COPY_PATH as u32, MF_BYCOMMAND.0 | MF_CHECKED.0);
+            let _ = EnableMenuItem(
+                parent,
+                IDM_COPY_NAME as u32,
+                MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | MF_GRAYED.0),
+            );
+        }
+        assert_ne!(by_command(nested, IDM_COPY_PATH) & MF_CHECKED.0, 0, "check");
+        assert_ne!(
+            by_command(nested, IDM_COPY_NAME) & MF_GRAYED.0,
+            0,
+            "graying"
+        );
+
+        // The sign-in swap replaces an item by command with a different id.
+        let text: Vec<u16> = "swapped".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ModifyMenuW(
+                parent,
+                IDM_COPY_PATH as u32,
+                MF_BYCOMMAND | MF_STRING,
+                IDM_COPY_PARENT_PATH,
+                windows::core::PCWSTR(text.as_ptr()),
+            )
+            .expect("modify by command through the parent");
+        }
+        assert_ne!(by_command(nested, IDM_COPY_PARENT_PATH), u32::MAX, "swap");
+        assert_eq!(by_command(nested, IDM_COPY_PATH), u32::MAX, "swapped out");
+
+        unsafe {
+            let _ = DestroyMenu(parent);
+        }
     }
 
     /// A guardian that the list is not empty (the macro expansion is not broken). The 2 tests above
