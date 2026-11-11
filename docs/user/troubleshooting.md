@@ -279,8 +279,8 @@ again with "Incorrect password. Enter the password for … again." If you cancel
 if you open it again, you are asked again.
 
 **When the list appears but the preview stops at "… is password protected. Enter the password from
-View › "Enter Archive Password" to read it"** (a ZIP / 7z / RAR with only the contents encrypted),
-open the inside of the archive and choose "Enter Archive Password..." from the *View* menu or the
+View › Archive › "Enter Archive Password" to read it"** (a ZIP / 7z / RAR with only the contents encrypted),
+open the inside of the archive and choose "Enter Archive Password..." from *View > Archive* or the
 right-click menu, and store the password. When you store it, the preview is read again on the spot.
 You can also store it by selecting one archive in an ordinary folder and running it (in that case, or
 when the preview is collapsed, only "Password for … stored for this session" appears and the screen

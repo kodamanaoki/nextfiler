@@ -48,7 +48,7 @@ handed into the body instead of a preview.
 
 | Entry | Effect |
 | --- | --- |
-| `toggle-info-pane` / View menu "Details Pane" (no default key) | Opens the pane on Details, or closes it if it is already open on Details |
+| `toggle-info-pane` / View > Preview and Details menu "Details Pane" (no default key) | Opens the pane on Details, or closes it if it is already open on Details |
 | `F3` (`toggle-preview`) | Opens the pane on Preview, or closes it if it is already open on Preview |
 | Click on the tab band | Switches tabs while open (`InfoPaneAction::SelectTab`) |
 | `switch-side-pane-tab` (#2611, no default key) | Swaps the tab while open; does nothing while closed |

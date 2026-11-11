@@ -146,7 +146,7 @@ Resources other than `HANDLE` (such as the context of `CryptCATAdminAcquireConte
 
 Write commit messages, PRs (titles, bodies, review comments and replies) and Issues (titles, bodies, comments) **in English** (#2597; for the scope and background, see [English Migration Policy](english_policy.md) §1 and §3.4).
 
-- Terms follow the [glossary](../glossary.md), and on-screen wording is quoted as the English catalog shows it (*View > Folder Bar*; policy §4.4). Japanese may be written as is only when the Japanese itself is the subject — values of the ja catalog, Japanese test data, quotations from logs.
+- Terms follow the [glossary](../glossary.md), and on-screen wording is quoted as the English catalog shows it (*View > Layout > Folder Bar*; policy §4.4). Japanese may be written as is only when the Japanese itself is the subject — values of the ja catalog, Japanese test data, quotations from logs.
 - Japanese commits, PRs and Issues from before #2597 are not rewritten (policy §3.2). Referencing them as `#1234` is fine, but write what was decided or what happened in English in the body so that the reader does not need to open the referenced item.
 
 ### 2.2 Commit messages

@@ -300,7 +300,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   garbled you can choose another one with the right-click "Reopen with Encoding" (the command
   `preview-encoding`). See the [preview pane specification](ui/preview_pane.md#71-encoding).
 - **Details tab (Info Pane, #1507)**: switched with the [Details | Preview] tabs at the top of the
-  preview pane (the View menu's "Details Pane" and the command `toggle-info-pane`; there is no
+  preview pane ("View > Preview and Details > Details Pane" and the command `toggle-info-pane`; there is no
   default key). Besides the name, kind, location, size, created time, modified time and attributes of
   the cursor row, for a local file it reads asynchronously and lists the date taken, image size,
   title, artist, album and page count, **only those that have a value**. With 2 or more marks it
@@ -309,8 +309,8 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   assignment (it does not appear on a tag that only a rule hands out), and "+" opens the quick
   tagging popup for tags. No preview is generated while the Details tab is showing. See the
   [details pane specification](ui/info_pane.md).
-- **Floating preview (#1443)**: the side pane can be shown in a separate floating window (the View
-  menu's "Show Preview in Separate Window" and the command `toggle-preview-window`; there is no
+- **Floating preview (#1443)**: the side pane can be shown in a separate floating window ("View >
+  Preview and Details > Show Preview in Separate Window" and the command `toggle-preview-window`; there is no
   default key). The same contents are moved to the separate window, which is always on top by default
   and is displayed without being activated, so the focus stays in the list. Its position, size and
   whether it is a separate window are saved in `[window]`. See the
@@ -420,19 +420,19 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   artist, album and so on) can also be the criterion (#2570). The commands are `group-*`
   (`group-none` and others) and `group-menu`. For details see [ListView group display](ui/listview.md#group-display-880).
 - **Visual aids**: alternating row colors in the details view (opt-in, the setting
-  `theme.alternating_rows`, #1430), dimming of the inactive pane (opt-in, the setting `[panes]`, #1429), stepwise icon size changes (View menu and `Ctrl`+wheel; saved per folder, #883), and
+  `theme.alternating_rows`, #1430), dimming of the inactive pane (opt-in, the setting `[panes]`, #1429), stepwise icon size changes ("View > Icon Size" and `Ctrl`+wheel; saved per folder, #883), and
   rectangular (rubber-band) selection by mouse drag (list / grid, #838).
 - **Manually turning off drawing effects**: Mica / Acrylic (backdrop) and animations can be turned off
   by hand with the settings `theme.backdrop` / `theme.animations` (#1421;
   [Configuration 1.15](operations/configuration.md#115-manual-control-of-rendering-effects-themebackdrop--themeanimations)).
 - **Toggling the toolbar / status bar**: they can be shown and hidden with "Toolbar" and "Status Bar"
-  in the View menu (the commands `toggle-toolbar` / `toggle-status-bar`), and the state is saved
+  in "View > Layout" (the commands `toggle-toolbar` / `toggle-status-bar`), and the state is saved
   (#1505).
 - **Folder bar**: lines up the bookmarks permanently on the third row of the header band, one button
   per bookmark; click to move, middle-click for a new tab, right-click to open in a new tab / the
   other pane, and dropping files copies / moves them to that folder. The tail that does not fit goes
-  to the "»" list. It is hidden by default and can be shown or hidden with "Folder Bar" in the View
-  menu (the command `toggle-folder-bar`) or "View › Layout" in the settings dialog, and the state is
+  to the "»" list. It is hidden by default and can be shown or hidden with "Folder Bar" in "View >
+  Layout" (the command `toggle-folder-bar`) or "View › Layout" in the settings dialog, and the state is
   saved (#1431; [specification](ui/folder_bar.md)).
 - **Persisting the expansion state of the tree**: expanded folder nodes are opened again after a
   restart (local paths only, #1456).
@@ -610,7 +610,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   descend into junctions or symbolic links, and a result with an unreadable branch is annotated with
   "partly unreadable". A cloud placeholder such as OneDrive is not a link, so it is counted down to the
   inside (#1481).
-  - "Tools > Calculate Usage on Disk" adds the **size occupied on disk** to the same calculation and
+  - "Tools > Folder Analysis > Calculate Usage on Disk" adds the **size occupied on disk** to the same calculation and
     shows it side by side as "Folder size <logical> (<occupied> on disk)" (#1481). It reflects the real
     consumption of NTFS compression, sparse files, WOF compression and online-only files, and counts a
     hard link only once. Because it opens files one at a time, it is slower than the normal calculation,
@@ -805,7 +805,7 @@ Detailed specification: [Undo / Redo](../architecture/undo_redo.md)
     resynchronized on our own (`refresh_drive_views`).
 - **Map / disconnect a network drive** is possible (#1378; equivalent to `net use`). Assigning a share
   to a drive letter makes it visible under the same letter from other applications too. The entry
-  points are the commands `map-network-drive` / `disconnect-network-drive` (Tools menu) and the
+  points are the commands `map-network-drive` / `disconnect-network-drive` ("Tools > Drives") and the
   right-click (disconnect) in the drive bar and in the tree's "Drives" section. It is separate from the
   connection management of #1329 (the in-app saved connections for opening `smb://` and UNC), and they
   do not touch each other's saved contents.

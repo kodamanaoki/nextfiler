@@ -447,7 +447,7 @@ pass and the whole restore would break.
 
 A feature that separates the tree's selection from the pane's navigation. It is used when you do not want merely selecting in the tree to change the current folder (for example, working in the other pane while looking at a deep hierarchy).
 
-- **Entry point**: the command `toggle-tree-lock` (directly under Folder Tree in the View menu, the tree margin menu, and the command palette). **No default key is assigned** (#1379). It is enabled only while the tree is shown, and is checked in the margin menu.
+- **Entry point**: the command `toggle-tree-lock` (directly under Folder Tree in the View > Layout menu, the tree margin menu, and the command palette). **No default key is assigned** (#1379). It is enabled only while the tree is shown, and is checked in the margin menu.
 - **Display**: while locked, the status bar shows "Tree locked", and a toast is shown when switching.
 - **Session only**: it is not saved to the config. **Hiding the tree releases the lock.** While the tree is hidden, executing `toggle-tree-lock` does nothing (the same for execution from a key binding. In `steps` the sequence is stopped).
 - **Released when the target vanishes**: when the locked selected node vanishes upon rebuilding the tree model (when the cloud enable / disable or the icon retrieval setting is changed in the settings), or upon reflecting the watching or re-fetching the parent after a file operation (an FS without watching such as a cloud), the lock is released and the tree is realigned to the current location. If the node remains after the re-fetch, it is reselected while keeping the lock. The rebuilt tree has loaded only shallow levels, so it does not reselect by path.

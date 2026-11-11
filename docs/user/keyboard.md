@@ -169,7 +169,7 @@ extension. Every operation can be undone with `Ctrl+Z`.
 
 ### Details pane
 
-With the *Details* tab at the top of the Preview Pane, or *View > Details Pane*, you can keep showing
+With the *Details* tab at the top of the Preview Pane, or *View > Preview and Details > Details Pane*, you can keep showing
 at the side the name, location, size, dates and times and attributes of the selected item, the date
 taken of a photo or the artist of a piece of music, and the tags attached. There is no default key
 (you can assign the command `toggle-info-pane` in `[keybindings]`). Click a tag to move to the list
@@ -192,7 +192,7 @@ shown.
 
 ### Showing the preview in a separate window
 
-The side pane can also be shown in a floating separate window (*View > Show Preview in Separate
+The side pane can also be shown in a floating separate window (*View > Preview and Details > Show Preview in Separate
 Window*, the command `toggle-preview-window`; there is no default key). The Preview / Details tabs,
 moving to the next file, the slideshow, search and image operations are the same contents as the
 right dock, moved to the separate window as they are. The separate window is always on top by default

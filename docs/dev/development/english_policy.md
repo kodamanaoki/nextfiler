@@ -160,7 +160,7 @@ its file name; a test that reads it is part of the translation.
 
 - **US English**: *color*, *canceled*, *behavior*.
 - **UI labels are quoted exactly as the English catalog shows them**, without the access-key
-  suffix: write *View > Folder Bar*, not *View > Folder Bar(&6)*. When a label in the catalog and
+  suffix: write *View > Layout > Folder Bar*, not *View > Layout > Folder Bar(&6)*. When a label in the catalog and
   a document disagree, the catalog wins; fix the document, or fix the catalog and the glossary
   together.
 - **Glossary terms only.** Use the English term from the glossary for every concept it lists, and

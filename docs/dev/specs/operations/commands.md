@@ -558,7 +558,7 @@ the commands that choose the target of a batch operation are called "mark".
 | Expand Tree to Current Folder (`tree-reveal-current`) | Tree margin menu / Palette | Opens the tree down to the current folder (#1752) |
 | Collapse All Tree Nodes (`tree-collapse-all`) | Tree margin menu / Palette | Collapses all the nodes of the tree (#1752) |
 | Collapse Tree Except Current Folder (`tree-collapse-others`) | Tree margin menu / Palette | Collapses the tree leaving only the branch that leads to the current location (#1468) |
-| Lock / unlock the tree selection (`toggle-tree-lock`) | View menu / Tree margin menu / Palette (no default key) | While locked, moving the selection in the tree does not move the pane, and `Enter` moves to the selected node. Lasts for the session only (#1898. For details, see "Selection lock" in treeview.md) |
+| Lock / unlock the tree selection (`toggle-tree-lock`) | View > Layout menu / Tree margin menu / Palette (no default key) | While locked, moving the selection in the tree does not move the pane, and `Enter` moves to the selected node. Lasts for the session only (#1898. For details, see "Selection lock" in treeview.md) |
 | Filter Tree (`tree-filter`) | `/` (while the tree has focus) / Tree margin menu / Palette | Narrows the nodes of the tree by the typed word (#1447. For details, see [Instant filter](#instant-filter)) |
 | [Toggle the toolbar](#toggle-toolbar) | Menu / Palette | Toggles the display of the toolbar (command bar) on and off |
 | [Toggle the status bar](#toggle-status-bar) | Menu / Palette | Toggles the display of the status bar on and off |
@@ -2009,7 +2009,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 #### Restore
 
 - **Behavior**: When the Recycle Bin is open, returns the selected items to their original places.
-- **Trigger**: The file list context menu while the Recycle Bin is open, *Edit > Restore* in the menu
+- **Trigger**: The file list context menu while the Recycle Bin is open, *Edit > Recycle Bin > Restore* in the menu
   bar, the command palette.
 - **Details**: It is left to the shell's restore function (`ShellActionFileSystem::restore_items`), so
   the handling when the original place has been lost is the same as Explorer. After restoring, the
@@ -2038,7 +2038,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 #### Restore All
 
 - **Behavior**: Returns all items in the Recycle Bin to their original places.
-- **Trigger**: *Edit > Restore All* in the menu bar while the Recycle Bin is open, the blank-area (no
+- **Trigger**: *Edit > Recycle Bin > Restore All* in the menu bar while the Recycle Bin is open, the blank-area (no
   selection) context menu of the file list, the command palette.
 - **Details**:
   - The target is **the shell's enumeration result**, not the items visible in the list view. If the
@@ -2057,7 +2057,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 #### Empty Recycle Bin
 
 - **Behavior**: Permanently deletes all items in the Recycle Bin.
-- **Trigger**: *Edit > Empty Recycle Bin* in the menu bar, the blank-area (no selection) context menu of
+- **Trigger**: *Edit > Recycle Bin > Empty Recycle Bin* in the menu bar, the blank-area (no selection) context menu of
   the file list while the Recycle Bin is open, the command palette.
 - **Details**:
   - The confirmation dialog, progress display and completion sound are left to the shell
@@ -2621,7 +2621,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     by a success toast). The "Zone" column of the details view ([listview.md](../ui/listview.md))
     looks at the same stream, so after completion, the value of the target items becomes empty on
     re-enumeration.
-  - **Triggers**: the "Tools" menu bar, the right-click menu of the selected items (only for local
+  - **Triggers**: "Tools > Modify Files > Unblock" in the menu bar, the right-click menu of the selected items (only for local
     items that are not in the Recycle Bin), and the command palette (`unblock`). It has no default key
     binding. There is no tree version of the command.
 
@@ -3113,7 +3113,7 @@ differs in the following points.
 #### Split File
 
 - **Behavior**: Splits the selected file into numbered files of the specified size (#868).
-- **Trigger**: "Tools > Split File..." in the menu bar, and the command palette (`split` / `divide`).
+- **Trigger**: "Tools > Modify Files > Split File..." in the menu bar, and the command palette (`split` / `divide`).
   **It has no default key binding** (it can be assigned as `split` in `[keybindings]`).
 - **Details**:
   - A dialog is shown that has an input field for the base name of the parts and a **dropdown for the
@@ -3151,7 +3151,7 @@ differs in the following points.
 
 - **Behavior**: Restores the numbered parts made by [Split File](#split-file) into a single file
   (#868).
-- **Trigger**: "Tools > Join Files..." in the menu bar, and the command palette (`join` / `merge` /
+- **Trigger**: "Tools > Modify Files > Join Files..." in the menu bar, and the command palette (`join` / `merge` /
   `concat`). **It has no default key binding** (it can be assigned as `join` in `[keybindings]`).
 - **Details**:
   - An input dialog for the output file name is shown. The initial value is the name obtained by
@@ -3462,7 +3462,7 @@ differs in the following points.
 - **Behavior**: Verifies the MD5 / SHA-1 / SHA-256 and the digital signature (Authenticode) of the
   selected files and shows them in a list, and judges a match by pasting the hash published by the
   distributor.
-- **Trigger**: "Tools > Verify Files..." in the menu bar and the command palette. It has no default key
+- **Trigger**: "Tools > Verification > Verify Files..." in the menu bar and the command palette. It has no default key
   binding.
 - **Details**:
   - The target is the selected **files**. Folders and `..` are dropped (letting a folder through would
@@ -3533,7 +3533,7 @@ differs in the following points.
 - **Behavior**: Computes the hashes of the selected files and writes them to the current folder as a
   checksum file (`.sha256` / `.sha1` / `.md5` / `.sfv`) (#1391). It is intended for creating the
   checksums to accompany a distributable.
-- **Trigger**: "Tools > Create Checksum File..." in the menu bar and the command palette
+- **Trigger**: "Tools > Verification > Create Checksum File..." in the menu bar and the command palette
   (`create-checksum`, aliases `sfv` `crc-create`). It has no default key binding.
 - **Details**:
   - The target is the selected **files**, and folders and `..` are dropped (the same as
@@ -3622,7 +3622,7 @@ differs in the following points.
 - **Behavior**: Reads the selected checksum file (`.sha256` / `.sha1` / `.md5` / `.sfv`, and also a name
   with no extension such as `SHA256SUMS`), computes the hashes of all the files written in it, and checks
   them together (#1391).
-- **Trigger**: "Tools > Verify with Checksum File..." in the menu bar and the command palette
+- **Trigger**: "Tools > Verification > Verify with Checksum File..." in the menu bar and the command palette
   (`verify-checksum`, aliases `sfv-check` `crc-check`). It has no default key binding. The behavior when
   a checksum file is opened with Enter (opening it with the associated application) is not changed.
 - **Details**:
@@ -3692,7 +3692,7 @@ differs in the following points.
 - **Behavior**: Rewrites the character encoding and the line endings of the selected text files together
   into another form (#1369). It is intended for uses such as unifying Shift_JIS files into UTF-8 and
   unifying sources in which LF and CRLF are mixed.
-- **Trigger**: "Tools > Convert Text Encoding / Line Endings..." in the menu bar and the command palette
+- **Trigger**: "Tools > Modify Files > Convert Text Encoding / Line Endings..." in the menu bar and the command palette
   (`convert-text`, aliases `chgtxt` `encoding`). It has no default key binding.
 - **Target**: The selected files (folders are not targets). **Only a real folder (a writable place)**; in a
   place that cannot be rewritten, such as the cloud, an archive or search results, it is refused with the
@@ -3733,7 +3733,7 @@ differs in the following points.
   (counterclockwise) or right (clockwise) and writes them back to the file (#2016). Rotation inside the
   preview (`preview-rotate-left` / `preview-rotate-right`, #1488) is a different thing that changes only
   the display.
-- **Trigger**: "Tools > Rotate Image File Left / Rotate Image File Right" in the menu bar, the context
+- **Trigger**: "Tools > Modify Files > Rotate Image File Left / Rotate Image File Right" in the menu bar, the context
   menu of an item (shown only when rotatable images are selected and the current folder is local), and the
   command palette (`rotate-image-left` / `rotate-image-right`, aliases `rotate-file-left` /
   `rotate-file-right`). It has no default key binding.
@@ -3868,7 +3868,7 @@ local side is passed as it is.
 - **Behavior**: Finds the total size of the selected items. For a folder, the contents are scanned
   recursively, and for a file, the size the list holds is added as it is (it answers "how many bytes do
   the selected things come to together").
-- **Trigger**: "Tools > Calculate Folder Size" in the menu bar and the command palette. It has no default
+- **Trigger**: "Tools > Folder Analysis > Calculate Folder Size" in the menu bar and the command palette. It has no default
   key binding.
 - **Details**:
   - The result appears in 2 places. The **status bar** shows the total of all targets, and the **Size
@@ -3938,7 +3938,7 @@ local side is passed as it is.
   of the sizes occupied on disk** in addition to the total of the logical sizes, and shows them side by
   side in the status bar in the form "Folder size <logical> (<occupied> on disk)" (#1481). It corresponds
   to the distinction between `I` (the occupied total) and `Shift+I` (the plain total) of AFxW.
-- **Trigger**: "Tools > Calculate Usage on Disk" in the menu bar and the command palette. It has no
+- **Trigger**: "Tools > Folder Analysis > Calculate Usage on Disk" in the menu bar and the command palette. It has no
   default key binding.
 - **Details**:
   - **It is a separate command because it is heavy.** For the occupied size, a handle is opened for each
@@ -3971,7 +3971,7 @@ local side is passed as it is.
 
 - **Behavior**: Counts the current list (the selected items, if there is a selection) **by extension**,
   and shows the count, the total size and the proportion of the size in a read-only dialog.
-- **Trigger**: "Tools > File Type Summary..." in the menu bar and the command palette. It has no default
+- **Trigger**: "Tools > Folder Analysis > File Type Summary..." in the menu bar and the command palette. It has no default
   key binding.
 - **Details**:
   - **It only folds the already-enumerated items and does no I/O at all.** The amount scanned is the
@@ -4024,7 +4024,7 @@ local side is passed as it is.
 - **Behavior**: Writes the current list (only the checked items, if there are any) out to a CSV / TSV
   file. It is intended for taking a list out to Excel and the like, as in inventory, auditing and delivery
   lists (#1366).
-- **Trigger**: "Tools > Export File List..." in the menu bar and the command palette (`export-list`). It
+- **Trigger**: "Tools > Folder Analysis > Export File List..." in the menu bar and the command palette (`export-list`). It
   has no default key binding.
 - **Details**:
   - **The target is the check set, or all displayed rows if there is none** (the visible rows after the
@@ -4081,7 +4081,7 @@ local side is passed as it is.
 
 - **Behavior**: Recursively scans underneath the specified folders and lists the files whose **contents
   are identical** as groups. A file chosen from the result can be handed to the normal delete.
-- **Trigger**: "Tools > Find Duplicate Files..." in the menu bar and the command palette. It has no
+- **Trigger**: "Tools > Folder Analysis > Find Duplicate Files..." in the menu bar and the command palette. It has no
   default key binding.
 - **Details**:
   - Before the scan, an **options dialog** is shown, asking how to search and how to narrow down (#1466).
@@ -4514,7 +4514,7 @@ local side is passed as it is.
 #### Copy Full Path
 
 - **Behavior**: Copies the full path of the selected items to the clipboard **as a string**.
-- **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
+- **Trigger**: The "Copy Path" submenu of the context menu, "Edit > Copy Path > Copy Full Path" in the menu bar, and the
   command palette. **It has no default key binding** (it used to be `V`, but yielded it to [Open in
   Viewer](#open-in-viewer)).
   `copy_path` can be assigned to any key in `[keybindings]` of `config.toml`.
@@ -4542,7 +4542,7 @@ local side is passed as it is.
 #### Copy Folder Path
 
 - **Behavior**: Copies the path of the folder the selected items belong to, to the clipboard as a string.
-- **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
+- **Trigger**: The "Copy Path" submenu of the context menu, "Edit > Copy Path > Copy Folder Path" in the menu bar, and the
   command palette. **It has no default key binding** (it can be assigned as `copy-parent-path` in
   `[keybindings]`. Before #1530, the command name was not listed in the catalog and could not be
   assigned).
@@ -4562,10 +4562,10 @@ local side is passed as it is.
   | `copy-path-extended` | `\\?\C:\dir\a.txt` / `\\?\UNC\server\share\a.txt` |
   | `copy-path-short` | `C:\PROGRA~1\a.txt` (8.3 short form) |
 
-- **Trigger**: The "Copy Path" submenu of the context menu and the command palette. **It is not put in the
-  "Edit" menu of the menu bar** (because 5 more items for the format variants would stretch the band
-  vertically). It has no default key binding, and can be assigned to the command names in the table
-  above in `[keybindings]`.
+- **Trigger**: The "Copy Path" submenu of the context menu, "Edit > Copy Path" in the menu bar (#3016; the
+  same sequence as the context menu's submenu, so the 5 format variants sit one level down and do not
+  stretch the Edit menu), and the command palette. It has no default key binding, and can be assigned
+  to the command names in the table above in `[keybindings]`.
 - **Details**:
   - **The target is only the full path of the selected items.** Copy Name and Copy Folder Path have no
     format variants (a name is not a path, and there is little use for changing the format of a folder
@@ -4596,7 +4596,7 @@ local side is passed as it is.
 - **Behavior**: Copies **only the folders** underneath to the clipboard as multiple lines of relative
   paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into the [Bulk
   Creation](#bulk-creation) field of New Folder to replicate the folder structure in another place.
-- **Trigger**: The "Copy Path" submenu of the context menu and the command palette (`copy-dir-tree`). It
+- **Trigger**: The "Copy Path" submenu of the context menu, "Edit > Copy Path" in the menu bar (#3016), and the command palette (`copy-dir-tree`). It
   has no default key binding.
 - **Target and base**:
   - If **folders are selected** in the list, they are the targets, and each row starts from the selected
@@ -5243,7 +5243,7 @@ local side is passed as it is.
 #### Select All
 
 - **Behavior**: Selects all the items displayed in the current list.
-- **Trigger**: `Ctrl+A` (#2587; list only, and nothing happens in the tree), "Edit > Select All" in the
+- **Trigger**: `Ctrl+A` (#2587; list only, and nothing happens in the tree), "Edit > Select and Mark > Select All" in the
   menu bar, "…" of the command bar, and the command palette.
 - **Details**: Unlike [Mark All / Clear All](#mark-all--clear-all) (`Home`), it **does not toggle.** Even if executed
   when everything is already selected, it is not cleared.
@@ -5251,7 +5251,7 @@ local side is passed as it is.
 #### Mark by Pattern
 
 - **Behavior**: Marks the items that match a pattern together.
-- **Trigger**: `G`, "Edit > Mark by Pattern..." in the menu bar, and the command palette.
+- **Trigger**: `G`, "Edit > Select and Mark > Mark by Pattern..." in the menu bar, and the command palette.
 - **Details**:
   - The input field of the address bar row (Omnibar) opens in mark mode, and a pattern is entered and
     confirmed with `Enter`. The pattern used last is restored into the input field, which is entered with
@@ -5357,7 +5357,7 @@ local side is passed as it is.
 #### Mark by Preset
 
 - **Behavior**: Chooses a registered pattern by name and marks on the spot.
-- **Trigger**: "Edit > Mark by Preset..." in the menu bar and the command palette. **It has no default key
+- **Trigger**: "Edit > Select and Mark > Mark by Preset..." in the menu bar and the command palette. **It has no default key
   binding** (it can be assigned as `mark-pattern-preset` in `[keybindings]`).
 - **Details**:
   - A popup lining up `name — pattern` appears. Choosing one goes through **exactly the same route** as the
@@ -5380,7 +5380,7 @@ local side is passed as it is.
 #### Toggle Last Pattern Mark
 
 - **Behavior**: With the pattern confirmed last, toggles the marks of the matching rows **as a set**.
-- **Trigger**: The "Edit" menu of the menu bar and the command palette. **It has no default key
+- **Trigger**: "Edit > Select and Mark" of the menu bar and the command palette. **It has no default key
   binding** (it can be assigned as `mark-pattern-toggle` in `[keybindings]`. Before #1525 it was
   `End`).
 - **Details**:
@@ -5402,14 +5402,14 @@ local side is passed as it is.
 #### Invert Marks
 
 - **Behavior**: Inverts the marks of all items except `..` (the parent directory), each individually.
-- **Trigger**: `Shift+Home`, "Edit > Invert Marks" in the menu bar, and the command palette.
+- **Trigger**: `Shift+Home`, "Edit > Select and Mark > Invert Marks" in the menu bar, and the command palette.
 - **Details**: It is the counterpart command of [Mark All / Clear All](#mark-all--clear-all) (`Home`).
 
 #### Restore Marks
 
 - **Behavior**: Marks again the items that were marked before the last file operation was executed (#1394.
   Equivalent to Total Commander's `cm_RestoreSelection`).
-- **Trigger**: "Edit > Restore Marks" in the menu bar and the command palette (`mark-restore` /
+- **Trigger**: "Edit > Select and Mark > Restore Marks" in the menu bar and the command palette (`mark-restore` /
   `restore-selection` / `reselect`). **It has no default key binding** (it can be assigned as
   `mark-restore` in `[keybindings]`).
 - **Details**:
@@ -5446,7 +5446,7 @@ local side is passed as it is.
 - **Behavior**: Of the displayed rows, adds marks from the cursor row to the end (excluding `..`). Existing
   marks are kept. Only displayed rows are the target, and rows hidden by the instant filter are not marked.
   After execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
-- **Trigger**: "Edit > Mark from Cursor to End" in the menu bar and the command palette (`mark-to-end` /
+- **Trigger**: "Edit > Select and Mark > Mark from Cursor to End" in the menu bar and the command palette (`mark-to-end` /
   `mark-below`). **It has no default key binding** (it can be assigned as `mark-to-end` in
   `[keybindings]`).
 
@@ -5455,7 +5455,7 @@ local side is passed as it is.
 - **Behavior**: In the opposite direction to [Mark from Cursor to End](#mark-from-cursor-to-end), adds marks
   from the head to the cursor row among the displayed rows (excluding `..`). Existing marks are kept. After
   execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
-- **Trigger**: "Edit > Mark from Start to Cursor" in the menu bar and the command palette (`mark-to-start`
+- **Trigger**: "Edit > Select and Mark > Mark from Start to Cursor" in the menu bar and the command palette (`mark-to-start`
   / `mark-above`). **It has no default key binding** (it can be assigned as `mark-to-start` in
   `[keybindings]`).
 
@@ -5464,7 +5464,7 @@ local side is passed as it is.
 - **Behavior**: Adds marks from the last mark position (below) to the cursor row (excluding `..`). After
   execution it updates the origin to the cursor row, so pressing the same command repeatedly extends the
   marks (the same kind as the command equivalent to PPx's range mark).
-- **Trigger**: "Edit > Mark Range from Last Mark" in the menu bar and the command palette
+- **Trigger**: "Edit > Select and Mark > Mark Range from Last Mark" in the menu bar and the command palette
   (`mark-range-from-last` / `mark-range`). **It has no default key binding** (it can be assigned as
   `mark-range-from-last` in `[keybindings]`).
 - **Details**:
@@ -5490,7 +5490,7 @@ local side is passed as it is.
   correctly on Google Drive / Box too), so it does not depend on the kind or on the file system that has an
   entity. Items without an extension (such as `README` and `LICENSE`, neither having an extension) are also
   marked in the same way.
-- **Trigger**: "Edit > Mark Same Extension" in the menu bar and the command palette
+- **Trigger**: "Edit > Select and Mark > Mark Same Extension" in the menu bar and the command palette
   (`mark-same-extension` / `similar` / `same-ext`). **It has no default key binding** (it can be
   assigned as `mark-same-extension` in `[keybindings]`).
 - **Details**:
@@ -5512,7 +5512,7 @@ local side is passed as it is.
   `a.png` and a folder `a`. The extraction of the base name treats the name only as a string and does not
   read `/` `\` as separators (unlike `Path::file_stem`, it is not torn off midway by a separator spelled
   the same as one inside a name).
-- **Trigger**: "Edit > Mark Same Base Name" in the menu bar and the command palette
+- **Trigger**: "Edit > Select and Mark > Mark Same Base Name" in the menu bar and the command palette
   (`mark-same-basename` / `similar-base` / `same-base`). **It has no default key binding** (it can be
   assigned as `mark-same-basename` in `[keybindings]`).
 - **Details**:
@@ -5528,7 +5528,7 @@ local side is passed as it is.
 - **Behavior**: Copies the **names** of the marks (the checked displayed rows) of the active pane as marks
   onto the displayed rows of the same names in the opposite pane (excluding `..`. Equivalent to Directory
   Opus's Select SOURCETODEST, #1459 M3). Existing marks are kept (additive).
-- **Trigger**: "Edit > Copy Marks to Other Pane" in the menu bar and the command palette
+- **Trigger**: "Edit > Select and Mark > Copy Marks to Other Pane" in the menu bar and the command palette
   (`mark-copy-to-other` / `sourcetodest` / `mark-to-other`). **It has no default key binding.**
 - **Details**:
   - The matching key is the **name** (between panes the entities the paths point to differ, and on Google
@@ -5556,7 +5556,7 @@ local side is passed as it is.
 - **Behavior**: The opposite direction of [Copy Marks to Other Pane](#copy-marks-to-other-pane) (equivalent to
   Directory Opus's Select DESTTOSOURCE, #1459 M3). Copies the marks of the opposite pane to the active
   pane.
-- **Trigger**: "Edit > Copy Marks from Other Pane" in the menu bar and the command palette
+- **Trigger**: "Edit > Select and Mark > Copy Marks from Other Pane" in the menu bar and the command palette
   (`mark-copy-from-other` / `desttosource` / `mark-from-other`). **It has no default key binding.**
 - **Details**: The matching key, the refusal conditions and the toasts are the same as [Copy Marks to Other
   Pane](#copy-marks-to-other-pane) (only the direction is reversed).
@@ -5565,7 +5565,7 @@ local side is passed as it is.
 
 - **Behavior**: Matches the list of the active pane against the opposite pane and marks, in one go,
   the items that meet the condition.
-- **Trigger**: "Edit > Mark by Folder Comparison..." in the menu bar and the command palette.
+- **Trigger**: "Edit > Select and Mark > Mark by Folder Comparison..." in the menu bar and the command palette.
   **It has no default key binding** (it can be assigned as `compare-mark` in `[keybindings]`.
   Before #1525 it was `W`).
 - **Details**:
@@ -5652,7 +5652,7 @@ local side is passed as it is.
 #### Toggle Toolbar
 
 - **Behavior**: Toggles the toolbar (command bar) on and off.
-- **Trigger**: "Toolbar" in the *View* menu, the command palette, and the settings dialog "View > Layout".
+- **Trigger**: "View > Layout > Toolbar" in the menu bar, the command palette, and the settings dialog "View > Layout".
   It has no default key (it can be assigned as `toggle-toolbar` in `[keybindings]`).
 - **Details**:
   - What is hidden is **only the lower row** of the header band; the address bar row (breadcrumbs / path
@@ -5667,7 +5667,7 @@ local side is passed as it is.
 #### Toggle Folder Bar
 
 - **Behavior**: Toggles the folder bar (the permanent bar of bookmarks) on and off (#1431).
-- **Trigger**: "Folder Bar" in the *View* menu, the command palette (`toggle-folder-bar`; aliases
+- **Trigger**: "View > Layout > Folder Bar" in the menu bar, the command palette (`toggle-folder-bar`; aliases
   `folder-bar` / `bookmark-bar`), and "Show folder bar" in the settings dialog "View > Layout". It has no
   default key (it can be assigned as `toggle-folder-bar` in `[keybindings]`).
 - **Details**:
@@ -5685,7 +5685,7 @@ local side is passed as it is.
 #### Toggle Status Bar
 
 - **Behavior**: Toggles the status bar on and off.
-- **Trigger**: "Status Bar" in the *View* menu, the command palette, and the settings dialog "View >
+- **Trigger**: "View > Layout > Status Bar" in the menu bar, the command palette, and the settings dialog "View >
   Layout". It has no default key (it can be assigned as `toggle-status-bar` in `[keybindings]`).
 - **Details**:
   - The cloud connection status icon at the right end is a section of the status bar, so it is hidden
@@ -5725,7 +5725,7 @@ local side is passed as it is.
 
 - **Behavior**: Switches the size of the icons / thumbnails in the grid view among three levels: Medium
   (96px) / Large (144px) / Extra Large (192px).
-- **Trigger**: "Medium Icons", "Large Icons" and "Extra Large Icons" in the *View* menu, or
+- **Trigger**: "Medium Icons", "Large Icons" and "Extra Large Icons" in "View > Icon Size" of the menu bar, or
   `Ctrl+Mouse wheel` over the file list.
 - **Details**:
   - Choosing from the menu switches to the grid view even while the details view is shown (choosing a size
@@ -6132,7 +6132,7 @@ local side is passed as it is.
     **header is plain text and only the contents are encrypted** (`rar a -p` / `zip -e` / `-mhe=off` of
     7z) passes the listing and so never reaches the latter, and since rar is outside the scope of
     extraction, the former does not exist either. The preview guides with ""{$name}" is password
-    protected. Enter the password from View › "Enter Archive Password" to read it", and this command
+    protected. Enter the password from View › Archive › "Enter Archive Password" to read it", and this command
     becomes the only entry point. For ZIP / 7z too, it works as the entry point when one wants to read
     only the preview without extracting.
   - **How the target archive is decided** is the same two ways as "Pick Archive File Name Encoding", but
@@ -6163,7 +6163,7 @@ local side is passed as it is.
   - **It deposits without checking whether the key works** (the same discipline as the enumeration side;
     the means of trying a key is "reading once more" itself). If it is wrong, for a listing the next
     failure asks again with "Incorrect password", and for the preview it shows "The stored password for
-    "{$name}" is incorrect. Enter it again from View › "Enter Archive Password"" — in both cases it
+    "{$name}" is incorrect. Enter it again from View › Archive › "Enter Archive Password"" — in both cases it
     can be overwritten with this command. **A RAR4 archive with only its contents encrypted has no
     verification value**, so a wrong key looks, in the preview, like the generic "Couldn't generate a
     preview" (it cannot be told apart from a broken archive; what can be overwritten is the same).
@@ -6331,7 +6331,7 @@ local side is passed as it is.
 #### Split / Unify Panes
 
 - **Behavior**: Switches the display between 1 pane ⇄ 2 panes.
-- **Trigger**: The `1` (single-pane view) / `2` (dual-pane view) keys, "View > Single Pane / Dual Pane" in
+- **Trigger**: The `1` (single-pane view) / `2` (dual-pane view) keys, "View > Layout > Single Pane / Dual Pane" in
   the menu bar, the command palette (`single-pane` / `dual-pane`), and "View > Layout" in the settings
   dialog. In the single-pane state, **dragging a tab to the right edge of the list and releasing it** also
   makes it 2 panes (#1497; if the left pane has 2 or more tabs, that tab is moved to the right pane, and
@@ -6900,7 +6900,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 
 - **Behavior**: Recursively scans under the current folder and lists the substantially empty folders as
   search results.
-- **Trigger**: "Tools > Find Empty Folders" in the menu bar, and the command palette. It has no default
+- **Trigger**: "Tools > Folder Analysis > Find Empty Folders" in the menu bar, and the command palette. It has no default
   key binding.
 - **Details**:
   - The condition is fixed, so it does not enter the Omnibar and navigates directly to
