@@ -60,6 +60,13 @@ has received a correction from a user — that is the evidence that §3.3 works 
 on the project reads. Russian is the first language whose plurals need more than `one` / `other`
 (§4.3).
 
+The second wave was filed ahead of that condition: Spanish (#3018), Brazilian Portuguese (#3019)
+and French (#3020) were filed before any first-wave language had a correction from a user. The
+first wave showed that a whole catalog is translated and checked in a short time (#2958, #2959,
+#2960), so waiting for a correction cost more readers than it saved work. Whether §3.3 works is
+still to be seen after these languages ship, as it is for the first wave. Traditional Chinese and
+Russian keep the condition.
+
 ### 2.4 Not now
 
 - **Right-to-left languages** (Arabic, Hebrew, Persian). Mirroring a Win32 window
