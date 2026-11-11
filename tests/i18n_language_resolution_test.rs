@@ -24,6 +24,12 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("de-DE", "de"),
         ("de-AT", "de"),
         ("de-CH", "de"),
+        // Spanish as Windows reports it, in every region incl. Latin America (#3018).
+        ("es", "es"),
+        ("es-ES", "es"),
+        ("es-MX", "es"),
+        ("es-419", "es"),
+        ("es-US", "es"),
         // The forms Windows reports for Korean all reach the real catalog (#2959).
         ("ko", "ko"),
         ("ko-KR", "ko"),

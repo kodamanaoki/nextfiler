@@ -1218,8 +1218,9 @@ selected = { $n ->
     ///
     /// In the English letters `M` is both the month and the minute, and the message about an
     /// unreadable shift sends the reader to this very sample. A catalog with the sample left in
-    /// English passes every parity check. German is exempt from the time samples only: `H:M:S` and
-    /// `HHMM` are its own letters too (`Stunde`, `Minute`, `Sekunde`).
+    /// English passes every parity check. German and Spanish are exempt from the time samples
+    /// only: `H:M:S` and `HHMM` are their own letters too (`Stunde`, `Minute`, `Sekunde`; `hora`,
+    /// `minuto`, `segundo`; #3018).
     #[test]
     fn date_samples_are_translated_outside_english() {
         const DATE_SAMPLES: [&str; 2] = ["Y:M:D", "Y-M-D"];
@@ -1235,7 +1236,11 @@ selected = { $n ->
         }
 
         for locale in comparison_locales() {
-            let time_samples: &[&str] = if locale == "de" { &[] } else { &TIME_SAMPLES };
+            let time_samples: &[&str] = if locale == "de" || locale == "es" {
+                &[]
+            } else {
+                &TIME_SAMPLES
+            };
             let left: Vec<String> = message_texts(&locale)
                 .into_iter()
                 .filter(|(_, text)| {
@@ -1409,6 +1414,91 @@ selected = { $n ->
         };
         assert_eq!(resolve(1), "1 Element entsperrt");
         assert_eq!(resolve(2), "2 Elemente entsperrt");
+    }
+
+    /// The messages of the `es` catalog that read the same as English on purpose: names, and words
+    /// Spanish spells like English (`General`, `Error`, `Color`, ...).
+    const ES_SAME_AS_ENGLISH: &[&str] = &[
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "batch-rename-insert-metadata",
+        "batch-rename-insert-metadata-name",
+        "cloud-connection-edit-label-url",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-settings-category-box",
+        "dialog-settings-category-editor",
+        "dialog-settings-category-general",
+        "dialog-settings-category-google-drive",
+        "dialog-settings-category-navigation",
+        "dialog-tags-label-color",
+        "error-title-default",
+        "error-title-with-op",
+        "file-size-dir",
+        "file-type-group-audio",
+        "ftp-connect-dialog-host",
+        "group-size-empty",
+        "ipc-forward-failed-title",
+        "notification-kind-error",
+        "op-compress-level-normal",
+        "operation-log-origin-forward",
+        "settings-bookmarks-alias",
+        "settings-bookmarks-alias-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-editor-command-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "sftp-connect-dialog-host",
+        "split-size-note-cd",
+        "status-box-connected",
+        "status-dropbox-connected",
+        "status-gd-connected",
+        "status-m365-connected",
+        "status-odp-connected",
+        "status-pcloud-connected",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-onedrive-business",
+        "tree-onedrive-personal",
+        "tree-pcloud",
+        "tree-section-wsl",
+        "tree-sharepoint",
+        "webdav-connect-dialog-host",
+        "zone-internet",
+    ];
+
+    /// No value of the `es` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#3018).
+    #[test]
+    fn es_catalog_copies_no_english_value_and_has_no_kana() {
+        assert_translated("es", ES_SAME_AS_ENGLISH);
+        assert_no_kana("es");
+    }
+
+    /// A count is resolved with the plural rules of Spanish: one takes `[one]`, the others
+    /// `*[other]`. The count is a number (policy §4.3).
+    #[test]
+    fn spanish_counts_select_the_singular_for_one() {
+        let loader = build_loader_from(&Localizations, &tags(&["es"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("es"));
+        let resolve = |count: i64| {
+            let args: std::collections::HashMap<&str, i64> = [("count", count)].into();
+            loader.get_args("status-items", args)
+        };
+        assert_eq!(resolve(1), "1 elemento");
+        assert_eq!(resolve(2), "2 elementos");
     }
 
     /// No value of the `ko` catalog is a whole copy of the English one, and none holds Han or
@@ -1827,7 +1917,8 @@ selected = { $n ->
         best_catalog(&tags(requested), &tags(available)).map(ToString::to_string)
     }
 
-    const FIRST_WAVE: &[&str] = &["de", "en", "ja", "ko", "zh-CN"];
+    // Every catalog shipped so far, not only the first wave.
+    const FIRST_WAVE: &[&str] = &["de", "en", "es", "ja", "ko", "zh-CN"];
 
     /// Windows reports Simplified Chinese with or without the script, and these all read it.
     #[test]
@@ -1870,6 +1961,8 @@ selected = { $n ->
             ("en-GB", "en"),
             ("de-AT", "de"),
             ("ko-KR", "ko"),
+            ("es-MX", "es"),
+            ("es-ES", "es"),
         ] {
             assert_eq!(
                 reached(&[tag], FIRST_WAVE).as_deref(),

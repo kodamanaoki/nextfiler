@@ -167,7 +167,8 @@ What was decided and done:
 - **Parity does not see an English copy.** A value copied from English passes the key-parity
   tests, so a shared helper fails on a value that is wholly the English one, beyond a listed set
   of names. It is used by `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958) and
-  `de_catalog_copies_no_english_value_and_has_no_kana` (#2960), which also fail on kana, and by
+  `de_catalog_copies_no_english_value_and_has_no_kana` (#2960) and
+  `es_catalog_copies_no_english_value_and_has_no_kana` (#3018), which also fail on kana, and by
   `ko_catalog_copies_no_english_value_and_has_no_han_or_kana` (#2959), which also fails on Han
   and kana except for the one message that shows a Japanese sample on purpose. A value translated
   only in part is not detected. A later language adds its own check when it needs one.
@@ -215,7 +216,7 @@ What #2601 found and decided:
   control, so run it when a catalog is added:
 
   ```powershell
-  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN
+  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN es
   ```
 
   It reports nothing outside the accepted classes in its docstring. It does not reach the
