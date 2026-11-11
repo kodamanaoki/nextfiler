@@ -78,7 +78,7 @@
 # network drive = unidad de red
 # properties = propiedades
 # settings = configuración
-# default = predeterminado
+# default = predeterminado ("por defecto" in a column or button too narrow for it)
 # item = elemento
 # new folder = nueva carpeta
 #
@@ -181,7 +181,7 @@ menu-tags-manage = Administrar etiquetas(&M)...
 menu-tags-rules = Reglas de etiquetado automático(&R)...
 menu-tags-sweep = Limpiar asignaciones ausentes(&W)...
 menu-tags-empty = Sin etiquetas
-tags-menu-truncated = { $count } más no se muestran
+tags-menu-truncated = Ocultos: { $count }
 toast-tags-disabled = Las etiquetas de archivo están desactivadas (Configuración > Vista > Etiquetas de archivo)
 toast-tags-recycle-bin = Los elementos de la Papelera de reciclaje no se pueden etiquetar
 toast-tags-no-target = Nada que etiquetar
@@ -274,7 +274,7 @@ toast-create-dirs-invalid = Nombre de carpeta no válido: {$item}
 toast-create-dirs-empty = No hay nombre de carpeta que crear
 toast-create-dirs-move-needs-single = Mover la selección solo está disponible al crear una sola carpeta
 toast-path-copied = Copiado al portapapeles ({$count})
-toast-path-copied-short-fallback = Copiado al portapapeles ({$count}). {$fallback} no se pudieron convertir al formato 8.3 y se copiaron tal cual
+toast-path-copied-short-fallback = Copiado al portapapeles ({$count}). Rutas copiadas tal cual porque no se pudieron convertir al formato 8.3: {$fallback}
 toast-dir-tree-copied = Se copió la estructura de carpetas ({$count})
 toast-dir-tree-copied-partial = Se copió la estructura de carpetas ({$count}). Carpetas ilegibles no incluidas: {$unreadable}
 toast-dir-tree-empty = No hay carpetas que copiar
@@ -384,10 +384,10 @@ toast-command-sequence-failed = Detenido: falló { $step }
 toast-command-sequence-cancelled = Detenido: se canceló { $step }
 toast-command-sequence-after-dialog = Detenido tras el cuadro de diálogo de { $step }
 toast-command-sequence-disabled = { $step } no está disponible ahora
-user-commands-truncated = { $count } más no se muestran
+user-commands-truncated = Ocultos: { $count }
 user-command-input-title = Entrada para { $name }
-open-with-truncated = { $count } más no se muestran
-mark-preset-truncated = { $count } más no se muestran
+open-with-truncated = Ocultos: { $count }
+mark-preset-truncated = Ocultos: { $count }
 filter-preset-today = Modificados hoy
 filter-preset-this-week = Modificados esta semana (desde el lunes)
 filter-preset-this-month = Modificados este mes
@@ -704,11 +704,11 @@ toast-name-pattern-unterminated-regex = Cierre la expresión regular con m/…/
 toast-name-pattern-empty-regex = La expresión regular está vacía
 toast-name-pattern-invalid-regex = Expresión regular no válida: {$reason}
 breadcrumb-flyout-empty = No hay subcarpetas
-breadcrumb-flyout-truncated = { $count } más no se muestran
+breadcrumb-flyout-truncated = Ocultos: { $count }
 cascade-dest-here = Esta carpeta
 cascade-dest-loading = Cargando…
 cascade-dest-error = No se pudieron leer las subcarpetas
-nav-history-truncated = { $count } más no se muestran
+nav-history-truncated = Ocultos: { $count }
 clipboard-history-items = { $others ->
     [0] {$name}
    *[other] {$name} y {$others} más
@@ -1617,7 +1617,7 @@ error-detail-connect-timeout = Se agotó el tiempo de conexión con {$host}. Com
 error-detail-server-timeout = El servidor no respondió a tiempo
 error-detail-host-not-resolved = No se pudo resolver el nombre del host: {$host}. Compruebe la configuración de esta conexión
 error-detail-tls-failed = Falló la conexión segura. Es posible que el certificado del servidor no sea de confianza ({$detail})
-error-detail-private-key-load-failed = No se pudo cargar la clave privada. Compruebe el archivo y su frase de contraseña: {$message}
+error-detail-private-key-load-failed = No se pudo cargar la clave privada. Compruebe el archivo y su frase clave: {$message}
 error-detail-ssh-agent-unavailable = No hay ningún agente SSH disponible. Inicie Pageant u otro agente SSH ({$detail})
 error-detail-ssh-agent-list-failed = No se pudieron leer las claves del agente SSH: {$message}
 error-detail-ssh-agent-empty = El agente SSH no contiene ninguna clave. Agregue una con ssh-add
@@ -1829,7 +1829,10 @@ batch-rename-cancel = Cancelar
 progress-remaining-jobs = {" "}({$count} en cola)
 progress-operation-verifying = { $operation } (verificando)
 progress-operation-apply-viewprops = Aplicando configuración de vista...
-apply-viewprops-progress = Procesando {$count} carpetas...
+apply-viewprops-progress = { $count ->
+    [one] Procesando {$count} carpeta...
+   *[other] Procesando {$count} carpetas...
+}
 unblock-progress-collecting = Recopilando destinos... ({$count})
 menu-view-apply-viewprops = Aplicar configuración de vista a todas las subcarpetas(&S)
 confirm-apply-viewprops-title = Aplicar configuración de vista a las subcarpetas
@@ -2173,7 +2176,7 @@ settings-config-list-col-state = Estado
 settings-config-list-btn-apply = Establecer
 settings-config-list-btn-reset = Restablecer
 settings-config-list-btn-open = Abrir panel
-settings-config-list-state-default = Original
+settings-config-list-state-default = Predet.
 settings-config-list-state-set = Definido
 settings-config-list-state-edited = Editado
 settings-config-list-default = (predeterminado: { $value })
@@ -2269,7 +2272,7 @@ user-command-macro-other-marked = Todos los elementos marcados del otro panel
 user-command-macro-input = Texto escrito al ejecutar
 user-command-macro-app-dir = Carpeta de NextFiler
 user-command-edit-macro-legend-env = %NAME% — Variable de entorno
-dialog-settings-category-watch = Actualizar vista
+dialog-settings-category-watch = Actualización
 settings-watch-description = La carpeta que está viendo se supervisa, de modo que los archivos creados, eliminados o renombrados por otros programas aparecen por sí solos. Los campos en blanco conservan los valores predeterminados. Para detener las actualizaciones un rato, use Pausar actualización automática en el menú Ver (no se guarda).
 settings-watch-debounce-label = Agrupar cambios durante (ms; vacío = predeterminado, { $min }-{ $max })
 settings-watch-max-items-label = Detener la actualización automática en carpetas con al menos esta cantidad de elementos (en blanco o 0 para no limitar)
@@ -2298,7 +2301,7 @@ settings-tab-close-focus-first = La primera pestaña
 settings-tab-close-focus-last = La última pestaña
 settings-tab-close-focus-recent = La pestaña activa más recientemente
 settings-tab-remember-drive-dirs = Al cambiar de unidad, volver a la última carpeta abierta en esa unidad
-dialog-settings-category-startup = Inicio
+dialog-settings-category-startup = Arranque
 settings-startup-label = Dónde abrir al iniciar
 settings-startup-restore = Restaurar la sesión anterior
 settings-startup-folder = Abrir una carpeta fija
@@ -2727,9 +2730,9 @@ toast-image-rotated-reencoded = { $count ->
 toast-image-rotate-skipped-format = Archivos omitidos por formato no compatible: {$count}
 confirm-image-reencode-title = Girar imágenes
 confirm-image-reencode-message = { $count ->
-    [one] No se puede girar sin pérdida { $count } imagen JPEG por sus dimensiones.
-   *[other] No se pueden girar sin pérdida { $count } imágenes JPEG por sus dimensiones.
-}{"\u000A"}¿Desea recodificarlas y girarlas? La calidad disminuye ligeramente y no se puede deshacer.
+    [one] No se puede girar sin pérdida { $count } imagen JPEG por sus dimensiones.{"\u000A"}¿Desea recodificarla y girarla? La calidad disminuye ligeramente y no se puede deshacer.
+   *[other] No se pueden girar sin pérdida { $count } imágenes JPEG por sus dimensiones.{"\u000A"}¿Desea recodificarlas y girarlas? La calidad disminuye ligeramente y no se puede deshacer.
+}
 toast-text-convert-nothing = Ningún archivo necesita conversión
 toast-text-convert-backup-kept = Error de escritura; se conservó {$name}{ $others ->
     [0] {""}
@@ -2768,14 +2771,14 @@ duplicate-col-group = Grupo
 duplicate-col-name = Nombre
 duplicate-col-location = Ubicación
 duplicate-col-size = Tamaño
-duplicate-summary = Conjuntos: {$groups} / archivos duplicados: {$files} (conservar uno por conjunto libera {$size})
-duplicate-summary-reference = Conjuntos: {$groups} / archivos coincidentes: {$files} (eliminar las copias y conservar los archivos de referencia libera {$size})
+duplicate-summary = Grupos: {$groups} / archivos duplicados: {$files} (conservar uno por grupo libera {$size})
+duplicate-summary-reference = Grupos: {$groups} / archivos coincidentes: {$files} (eliminar las copias y conservar los archivos de referencia libera {$size})
 duplicate-summary-unreadable-files = {" "}/ archivos que no se pudieron leer: {$count}
 duplicate-summary-unreadable-dirs = {" "}/ carpetas que no se pudieron leer y no se examinaron: {$count}
 duplicate-summary-skipped-links = {" "}(vínculos excluidos: {$count})
 duplicate-selection-none = Seleccione los archivos que desea eliminar
 duplicate-selection = Seleccionados: {$count} ({$size})
-duplicate-select-extras = Seleccionar todo salvo el 1.º de cada conjunto(&F)
+duplicate-select-extras = Seleccionar todo salvo el primero de cada grupo(&F)
 duplicate-select-non-reference = Seleccionar todos menos los de referencia(&R)
 duplicate-clear-selection = Borrar selección(&N)
 duplicate-delete = Eliminar(&D)

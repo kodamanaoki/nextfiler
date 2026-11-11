@@ -1912,13 +1912,13 @@ selected = { $n ->
             .collect()
     }
 
-    /// The catalog `requested` reaches among the first wave's languages.
+    /// The catalog `requested` reaches among `available`.
     fn reached(requested: &[&str], available: &[&str]) -> Option<String> {
         best_catalog(&tags(requested), &tags(available)).map(ToString::to_string)
     }
 
-    // Every catalog shipped so far, not only the first wave.
-    const FIRST_WAVE: &[&str] = &["de", "en", "es", "ja", "ko", "zh-CN"];
+    /// The catalogs shipped so far.
+    const SHIPPED: &[&str] = &["de", "en", "es", "ja", "ko", "zh-CN"];
 
     /// Windows reports Simplified Chinese with or without the script, and these all read it.
     #[test]
@@ -1931,11 +1931,7 @@ selected = { $n ->
             "zh-SG",
             "zh-Hans-SG",
         ] {
-            assert_eq!(
-                reached(&[tag], FIRST_WAVE).as_deref(),
-                Some("zh-CN"),
-                "{tag}"
-            );
+            assert_eq!(reached(&[tag], SHIPPED).as_deref(), Some("zh-CN"), "{tag}");
         }
     }
 
@@ -1944,7 +1940,7 @@ selected = { $n ->
     #[test]
     fn traditional_chinese_does_not_fall_into_simplified() {
         for tag in ["zh-TW", "zh-Hant", "zh-Hant-TW", "zh-HK", "zh-Hant-HK"] {
-            assert_eq!(reached(&[tag], FIRST_WAVE), None, "{tag}");
+            assert_eq!(reached(&[tag], SHIPPED), None, "{tag}");
             assert_eq!(
                 reached(&[tag], &["en", "zh-CN", "zh-TW"]).as_deref(),
                 Some("zh-TW"),
@@ -1964,25 +1960,18 @@ selected = { $n ->
             ("es-MX", "es"),
             ("es-ES", "es"),
         ] {
-            assert_eq!(
-                reached(&[tag], FIRST_WAVE).as_deref(),
-                Some(catalog),
-                "{tag}"
-            );
+            assert_eq!(reached(&[tag], SHIPPED).as_deref(), Some(catalog), "{tag}");
         }
-        assert_eq!(reached(&["fr-FR"], FIRST_WAVE), None);
+        assert_eq!(reached(&["fr-FR"], SHIPPED), None);
     }
 
     #[test]
     fn the_first_request_with_a_catalog_wins() {
         assert_eq!(
-            reached(&["fr-FR", "ja-JP", "en-US"], FIRST_WAVE).as_deref(),
+            reached(&["fr-FR", "ja-JP", "en-US"], SHIPPED).as_deref(),
             Some("ja")
         );
-        assert_eq!(
-            reached(&["en-US", "ja-JP"], FIRST_WAVE).as_deref(),
-            Some("en")
-        );
+        assert_eq!(reached(&["en-US", "ja-JP"], SHIPPED).as_deref(), Some("en"));
     }
 
     /// A message missing from the chosen language is resolved in English, not in the next language
