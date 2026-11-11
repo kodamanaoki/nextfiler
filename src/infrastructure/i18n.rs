@@ -1324,6 +1324,8 @@ selected = { $n ->
         "label-col-status",
         "label-col-tags",
         "label-col-zone",
+        "menu-filter-submenu",
+        "menu-layout-submenu",
         "menu-tags-submenu",
         "notification-kind-info",
         "op-compress-format-label",

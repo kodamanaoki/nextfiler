@@ -1551,18 +1551,21 @@ pub enum MenuNode {
 ///
 /// Most of the right-click menu cannot have a static layout because its contents change with the
 /// selection and the location, but **this submenu alone has no conditional branch and always has
-/// the same 9 items**, so it can be held as a constant in the same form as [`MENUBAR`]. It has two
-/// readers, `main_window_actions::copy_path_submenu` (the construction) and
-/// `submenu_access_keys_are_unique` (the duplicate check of the access keys), and **both derive
-/// from the same one sequence** — with a copied-out form, adding an item would update only one of
-/// them, and a state of "it shows on the menu but the keystroke is dead" would arise silently.
+/// the same 9 items**, so it can be held as a constant in the same form as [`MENUBAR`]. It has three
+/// readers, `main_window_actions::copy_path_submenu` (the construction of the context menu), the
+/// "Copy Path" submenu of the Edit menu of the menu bar (#3016), and
+/// `menubar_access_keys_are_unique_within_each_menu` (the duplicate check of the access keys), and
+/// **all derive from the same one sequence** — with a copied-out form, adding an item would update
+/// only some of them, and a state of "it shows on the menu but the keystroke is dead" would arise
+/// silently.
 pub const COPY_PATH_SUBMENU: &[MenuNode] = &[
     MenuNode::Item(IDM_COPY_PATH),
     MenuNode::Item(IDM_COPY_NAME),
     MenuNode::Item(IDM_COPY_PARENT_PATH),
     MenuNode::Separator,
-    // The 5 kinds that differ only in spelling (#1413). They are not put in the "Edit" of the menu
-    // bar, so they are listed only here and in the command palette / `[keybindings]`.
+    // The 5 kinds that differ only in spelling (#1413). They are listed here, so in both the
+    // context menu and the "Edit" of the menu bar (#3016), and in the command palette /
+    // `[keybindings]`.
     MenuNode::Item(IDM_COPY_PATH_QUOTED),
     MenuNode::Item(IDM_COPY_PATH_FORWARD_SLASH),
     MenuNode::Item(IDM_COPY_PATH_DOUBLE_BACKSLASH),
@@ -1658,12 +1661,6 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_RENAME),
             MenuNode::Item(IDM_BATCH_RENAME),
             MenuNode::Separator,
-            // Recycle Bin (#1326). Restore and restore all are enabled only while the Recycle Bin
-            // is open, and are lined up dimmed otherwise (`apply_menu_enable`).
-            MenuNode::Item(IDM_EDIT_RESTORE),
-            MenuNode::Item(IDM_EDIT_RESTORE_ALL),
-            MenuNode::Item(IDM_EDIT_EMPTY_RECYCLE_BIN),
-            MenuNode::Separator,
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),
             MenuNode::Item(IDM_CLIPBOARD_PASTE),
@@ -1671,25 +1668,49 @@ const MENUBAR: &[MenuSection] = &[
             // in the destination, so it is lined up right below.
             MenuNode::Item(IDM_PASTE_INTO_FOLDER),
             MenuNode::Item(IDM_CLIPBOARD_PASTE_HISTORY),
+            // The path copy family (#3016). The same sequence as the context menu's "Copy Path"
+            // (`COPY_PATH_SUBMENU`, single source), so the 5 spelling variants and the directory
+            // tree are reachable here too instead of the 3 flat items.
+            MenuNode::Submenu {
+                title_key: "menu-copy-path-submenu",
+                items: COPY_PATH_SUBMENU,
+            },
             MenuNode::Separator,
-            MenuNode::Item(IDM_COPY_PATH),
-            MenuNode::Item(IDM_COPY_NAME),
-            MenuNode::Item(IDM_COPY_PARENT_PATH),
-            MenuNode::Separator,
-            MenuNode::Item(IDM_EDIT_SELECT_ALL),
-            MenuNode::Item(IDM_MARK_PATTERN),
-            MenuNode::Item(IDM_MARK_PATTERN_PRESET),
-            MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
-            MenuNode::Item(IDM_MARK_INVERT),
-            MenuNode::Item(IDM_MARK_RESTORE),
-            MenuNode::Item(IDM_MARK_TO_END),
-            MenuNode::Item(IDM_MARK_TO_START),
-            MenuNode::Item(IDM_MARK_RANGE_FROM_LAST),
-            MenuNode::Item(IDM_MARK_SAME_EXTENSION),
-            MenuNode::Item(IDM_MARK_SAME_BASENAME),
-            MenuNode::Item(IDM_MARK_COPY_TO_OTHER),
-            MenuNode::Item(IDM_MARK_COPY_FROM_OTHER),
-            MenuNode::Item(IDM_COMPARE_MARK),
+            // Selection and marking (#3016). All of them act on which rows are selected / marked
+            // and nothing else, so they form one group instead of 16 flat entries.
+            MenuNode::Submenu {
+                title_key: "menu-mark-submenu",
+                items: &[
+                    MenuNode::Item(IDM_EDIT_SELECT_ALL),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_MARK_PATTERN),
+                    MenuNode::Item(IDM_MARK_PATTERN_PRESET),
+                    MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
+                    MenuNode::Item(IDM_MARK_INVERT),
+                    MenuNode::Item(IDM_MARK_RESTORE),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_MARK_TO_END),
+                    MenuNode::Item(IDM_MARK_TO_START),
+                    MenuNode::Item(IDM_MARK_RANGE_FROM_LAST),
+                    MenuNode::Item(IDM_MARK_SAME_EXTENSION),
+                    MenuNode::Item(IDM_MARK_SAME_BASENAME),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_MARK_COPY_TO_OTHER),
+                    MenuNode::Item(IDM_MARK_COPY_FROM_OTHER),
+                    MenuNode::Item(IDM_COMPARE_MARK),
+                ],
+            },
+            // Recycle Bin (#1326 / #3016). Restore and restore all are enabled only while the
+            // Recycle Bin is open, and are lined up dimmed otherwise (`apply_menu_enable`). The 3
+            // items are about the Recycle Bin alone, so they are grouped.
+            MenuNode::Submenu {
+                title_key: "menu-recycle-bin-submenu",
+                items: &[
+                    MenuNode::Item(IDM_EDIT_RESTORE),
+                    MenuNode::Item(IDM_EDIT_RESTORE_ALL),
+                    MenuNode::Item(IDM_EDIT_EMPTY_RECYCLE_BIN),
+                ],
+            },
             MenuNode::Separator,
             MenuNode::Item(IDM_FOLDER_SYNC),
         ],
@@ -1705,33 +1726,60 @@ const MENUBAR: &[MenuSection] = &[
             // Continuous path sync (#1432). Placed next to auto update (a mode switch of the whole
             // window).
             MenuNode::Item(IDM_VIEW_NAV_SYNC),
-            // Pane split (#1496). Until then only the `1` / `2` keys and the checkbox of the
-            // settings dialog were execution routes, and it appeared nowhere in the menu or the
-            // palette. Placed at the head of the same "window parts" band as the tree / toolbar /
-            // status bar, in the same order as the table in §1 of the [UI spec](layout.md). The 2
-            // items are exclusive radios (`checked`).
-            MenuNode::Item(IDM_VIEW_SINGLE_PANE),
-            MenuNode::Item(IDM_VIEW_DUAL_PANE),
-            MenuNode::Item(IDM_VIEW_TREE),
-            // Lock of the tree selection (#1898). It is about the tree, so it is placed right below
-            // [Folder Tree]. The check state is applied only to the menu bar by `WM_INITMENUPOPUP`
+            MenuNode::Separator,
+            // Window parts (#3016). Pane split (#1496), the tree and its lock (#1898), and the
+            // toolbar / folder bar / status bar (#1505) are all "show / put away a window part", so
+            // they form one group. The pane split items are exclusive radios (`checked`); the tree
+            // lock's check state is applied only to the menu bar by `WM_INITMENUPOPUP`
             // (`checkable_commands_are_listed_in_the_menubar`), so the margin menu alone is not
             // enough. It is also an entry point when the tree is filled with rows and has no
             // margin.
-            MenuNode::Item(IDM_TREE_LOCK),
-            // Display of screen parts (#1505). Like the tree, they are "show / put away a window
-            // part", so they are placed next to it, and these 3 form one group (from the next band
-            // on it is about display modes).
-            MenuNode::Item(IDM_VIEW_TOOLBAR),
-            MenuNode::Item(IDM_VIEW_FOLDER_BAR),
-            MenuNode::Item(IDM_VIEW_STATUS_BAR),
-            MenuNode::Item(IDM_VIEW_GRID),
-            // Icon size tiers (#883). `MenuNode` has no submenu, so they are laid flat right after
-            // the grid toggle, from small to large.
-            MenuNode::Item(IDM_VIEW_ICON_SIZE_MEDIUM),
-            MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
-            MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
+            MenuNode::Submenu {
+                title_key: "menu-layout-submenu",
+                items: &[
+                    MenuNode::Item(IDM_VIEW_SINGLE_PANE),
+                    MenuNode::Item(IDM_VIEW_DUAL_PANE),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_VIEW_TREE),
+                    MenuNode::Item(IDM_TREE_LOCK),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_VIEW_TOOLBAR),
+                    MenuNode::Item(IDM_VIEW_FOLDER_BAR),
+                    MenuNode::Item(IDM_VIEW_STATUS_BAR),
+                ],
+            },
+            // Preview and details (#3016). The preview, the info pane and the preview window are
+            // views of the same selected item, and the encoding choice (#1361) and loading the rest
+            // of the body (#2002) are operations on the preview, so they sit together. The encoding
+            // candidates themselves go in a popup that opens when chosen (the same treatment as
+            // #867); lining up the 8 candidates directly would stretch the menu with items that are
+            // not used regularly. When there is no target for load-the-rest (no text is shown / it
+            // was not cut off), the controller answers with a toast, so it may be permanently
+            // listed here as well.
+            MenuNode::Submenu {
+                title_key: "menu-preview-submenu",
+                items: &[
+                    MenuNode::Item(IDM_VIEW_PREVIEW),
+                    MenuNode::Item(IDM_VIEW_INFO_PANE),
+                    MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW),
+                    MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW_TOPMOST),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_PREVIEW_ENCODING),
+                    MenuNode::Item(IDM_PREVIEW_LOAD_FULL),
+                ],
+            },
             MenuNode::Separator,
+            MenuNode::Item(IDM_VIEW_GRID),
+            // Icon size tiers (#883 / #3016). A submenu of its own, from small to large, right
+            // after the grid toggle.
+            MenuNode::Submenu {
+                title_key: "menu-icon-size-submenu",
+                items: &[
+                    MenuNode::Item(IDM_VIEW_ICON_SIZE_MEDIUM),
+                    MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
+                    MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
+                ],
+            },
             // Sort key and direction (#1480). Laying the 7 candidates flat would stretch the menu,
             // so, as with the character encoding choice (#1361), they go in a popup that opens
             // when chosen.
@@ -1746,38 +1794,29 @@ const MENUBAR: &[MenuSection] = &[
             // display of hidden files.
             MenuNode::Item(IDM_VIEW_FLATTEN_SUBFOLDERS),
             MenuNode::Item(IDM_VIEW_SUSPEND_GLOBAL_HIDE),
-            // Instant filter presets (#1356). Placed in the same "which rows to show" band as
-            // hidden files and always-hidden. The candidates are a built-in fixed table, and
-            // choosing one adds a token to the input box.
-            MenuNode::Item(IDM_FILTER_PRESET),
-            // Holding the matching word of the instant filter (#1347). Placed next to the presets.
-            MenuNode::Item(IDM_FILTER_HOLD),
-            // Whether the held filter also applies to operations (#2229). Placed right after the
-            // hold itself.
-            MenuNode::Item(IDM_FILTER_HOLD_SCOPE),
-            MenuNode::Item(IDM_VIEW_PREVIEW),
-            MenuNode::Item(IDM_VIEW_INFO_PANE),
-            MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW),
-            MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW_TOPMOST),
-            // Character encoding choice (#1361). `MenuNode` has no submenu, so the candidates are
-            // not laid flat but go in a popup that opens when chosen (the same treatment as #867).
-            // Lining up the 8 candidates directly in the View menu would stretch the menu to nearly
-            // double with items that are not used regularly.
-            MenuNode::Item(IDM_PREVIEW_ENCODING),
-            // Load the rest of the body (#2002). The right-click of the preview is the main entry
-            // point, but "operations on the preview" are lined up here, so it is listed in the
-            // same band too. When there is no target (no text is shown / it was not cut off), the
-            // controller answers with a toast, so it may be permanently listed here as well.
-            MenuNode::Item(IDM_PREVIEW_LOAD_FULL),
-            // File name encoding of an archive (#1502). It is the same "choose the character
-            // encoding again" operation, so it is placed next to the preview side. When there is no
-            // target (the selected archive / the archive currently open), the controller side
-            // answers with a toast, so it may be permanently listed here.
-            MenuNode::Item(IDM_ARCHIVE_ENCODING),
-            // Password of an archive (#2177). It is the same "specify how to read an archive"
-            // operation, so it is next to the character encoding. When there is no target, the
-            // controller side answers with a toast, so it may be permanently listed.
-            MenuNode::Item(IDM_ARCHIVE_PASSWORD),
+            // The instant filter (#3016). Presets (#1356: a built-in fixed table, and choosing one
+            // adds a token to the input box), holding the matching word (#1347), and whether the
+            // held filter also applies to operations (#2229) are all about the one filter, so they
+            // are grouped.
+            MenuNode::Submenu {
+                title_key: "menu-filter-submenu",
+                items: &[
+                    MenuNode::Item(IDM_FILTER_PRESET),
+                    MenuNode::Item(IDM_FILTER_HOLD),
+                    MenuNode::Item(IDM_FILTER_HOLD_SCOPE),
+                ],
+            },
+            // How to read an archive (#3016). The file name encoding (#1502) and the password
+            // (#2177) are both "specify how to read an archive". When there is no target (the
+            // selected archive / the archive currently open), the controller side answers with a
+            // toast, so they may be permanently listed here.
+            MenuNode::Submenu {
+                title_key: "menu-archive-submenu",
+                items: &[
+                    MenuNode::Item(IDM_ARCHIVE_ENCODING),
+                    MenuNode::Item(IDM_ARCHIVE_PASSWORD),
+                ],
+            },
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
             // Discard the individual settings and return to the default (#1492). The reverse of the
@@ -1788,64 +1827,79 @@ const MENUBAR: &[MenuSection] = &[
     MenuSection {
         title_key: "menu-tools",
         items: &[
-            MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
-            MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
-            // Disk usage (#1481). Placed next to the logical size calculation — the version that
-            // also obtains the allocation in the same scan.
-            MenuNode::Item(IDM_TOOLS_FOLDER_SIZE_ON_DISK),
-            // File type summary (#1467). Placed next to the folder size — both answer "the amount
-            // of the place you are in", differing only in whether what is beneath is counted.
-            MenuNode::Item(IDM_TOOLS_FILE_TYPE_SUMMARY),
-            // Export of the file list (#1366). It targets the same "current list (or the checked
-            // items)" as the summary, so it is placed next to it.
-            MenuNode::Item(IDM_TOOLS_EXPORT_LIST),
-            MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
-            MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
-            // Checksum files (#1391). The same "verification of distributed files" band as file
-            // verification.
-            MenuNode::Item(IDM_TOOLS_CREATE_CHECKSUM),
-            MenuNode::Item(IDM_TOOLS_VERIFY_CHECKSUM),
-            // Conversion of character encoding and line endings (#1369). A tool that rewrites the
-            // contents of the selected files, placed in the same "launch a dialog that targets the
-            // selected files" band as the checksums.
-            MenuNode::Item(IDM_TOOLS_CONVERT_TEXT),
-            // Image rotation (#2016). The same "tool that rewrites the contents of the selected
-            // files" as the character encoding conversion.
-            MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_LEFT),
-            MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_RIGHT),
+            // Analysis of the place you are in (#3016). The folder size (logical, and with the
+            // allocation in the same scan #1481), the file type summary (#1467) and the export of
+            // the list (#1366) answer "what is in here", so they are grouped with the empty folder
+            // and duplicate searches.
+            MenuNode::Submenu {
+                title_key: "menu-analysis-submenu",
+                items: &[
+                    MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
+                    MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
+                    MenuNode::Item(IDM_TOOLS_FOLDER_SIZE_ON_DISK),
+                    MenuNode::Item(IDM_TOOLS_FILE_TYPE_SUMMARY),
+                    MenuNode::Item(IDM_TOOLS_EXPORT_LIST),
+                    MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
+                ],
+            },
+            // Verification of distributed files (#3016). File verification and the checksum files
+            // (#1391) are the same band.
+            MenuNode::Submenu {
+                title_key: "menu-verify-submenu",
+                items: &[
+                    MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
+                    MenuNode::Item(IDM_TOOLS_CREATE_CHECKSUM),
+                    MenuNode::Item(IDM_TOOLS_VERIFY_CHECKSUM),
+                ],
+            },
+            // Tools that rewrite the selected files (#3016): conversion of character encoding and
+            // line endings (#1369), image rotation (#2016), split and join (#868) and unblock
+            // (#1373). Split, join and unblock have no default key binding, so this is the only
+            // permanent entry point (the others are the command palette and an arbitrary binding in
+            // `[keybindings]`). The less frequent an operation, the less the keys are remembered,
+            // so it is put where it can be found from the menu.
+            MenuNode::Submenu {
+                title_key: "menu-modify-files-submenu",
+                items: &[
+                    MenuNode::Item(IDM_TOOLS_CONVERT_TEXT),
+                    MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_LEFT),
+                    MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_RIGHT),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_FILE_SPLIT),
+                    MenuNode::Item(IDM_FILE_JOIN),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_FILE_UNBLOCK),
+                ],
+            },
             // Sorting into folders with similar names (#1368). Placed in the band of launching a
             // dialog that targets the selected items.
             MenuNode::Item(IDM_TOOLS_SORT_SIMILAR),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
+            MenuNode::Separator,
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // The administrator version and Explorer (#1360). Placed right after the normal
             // version, to make the sequence "the same place, opened a different way".
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL_ADMIN),
             MenuNode::Item(IDM_TOOLS_OPEN_IN_EXPLORER),
             MenuNode::Separator,
-            // Safe removal of a drive (#1495). Its nature differs from the terminal group (a device
-            // operation), so a separator is put in between.
-            MenuNode::Item(IDM_EJECT_DRIVE),
-            // Mounting a folder to a drive letter and unmounting it (#1414). The same "drive
-            // assignment" operation, so they are lined up right after the removal.
-            MenuNode::Item(IDM_MOUNT_AS_DRIVE),
-            MenuNode::Item(IDM_UNMOUNT_DRIVE),
-            // Assigning and disconnecting a network drive (#1378). A drive assignment through the
-            // OS network connection (`net use`), a different thing from the connection management
-            // of #1329 (saved connections inside the app). The same "drive letter operation", so
-            // they are lined up right after the mount.
-            MenuNode::Item(IDM_MAP_NETWORK_DRIVE),
-            MenuNode::Item(IDM_DISCONNECT_NETWORK_DRIVE),
-            MenuNode::Separator,
-            // Split and join (#868). They have no default key binding, so this is the only
-            // permanent entry point (the others are the command palette and an arbitrary binding in
-            // `[keybindings]`). The less frequent an operation, the less the keys are remembered,
-            // so it is put where it can be found from the menu.
-            MenuNode::Item(IDM_FILE_SPLIT),
-            MenuNode::Item(IDM_FILE_JOIN),
-            // Unblock (#1373). Like split and join it has no default key binding, so the menu is
-            // the only permanent entry point (the others are the palette and `[keybindings]`).
-            MenuNode::Item(IDM_FILE_UNBLOCK),
+            // Drive operations (#3016). Safe removal (#1495), mounting a folder to a drive letter
+            // and unmounting it (#1414), and assigning / disconnecting a network drive (#1378) are
+            // all "drive letter operations". The network drive is an OS network connection
+            // (`net use`), a different thing from the connection management of #1329 (saved
+            // connections inside the app). Their nature differs from the terminal group (a device
+            // operation), hence the separators inside.
+            MenuNode::Submenu {
+                title_key: "menu-drives-submenu",
+                items: &[
+                    MenuNode::Item(IDM_EJECT_DRIVE),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_MOUNT_AS_DRIVE),
+                    MenuNode::Item(IDM_UNMOUNT_DRIVE),
+                    MenuNode::Separator,
+                    MenuNode::Item(IDM_MAP_NETWORK_DRIVE),
+                    MenuNode::Item(IDM_DISCONNECT_NETWORK_DRIVE),
+                ],
+            },
             MenuNode::Separator,
             // Launcher of registered external tools (#867). The individual registrations are not
             // lined up here but go in a popup that opens when chosen — the menu bar is built only
@@ -2411,13 +2465,15 @@ mod tests {
     /// Network menu (managing SMB shares / Microsoft 365 sign-in / managing connection targets),
     /// and `Y` to 2 items in the Edit menu (Redo / folder sync).
     ///
-    /// What it looks at is [`MENUBAR`], [`COPY_PATH_SUBMENU`], and the margin menu of the tree
-    /// (`TREE_BLANK_MENU_COMMANDS`, #1752 / #1468). The rest of the right-click menus are assembled
+    /// What it looks at is [`MENUBAR`] (every menu and every submenu of it as a level of its own,
+    /// #3016), [`COPY_PATH_SUBMENU`] as the context menu shows it, the margin menu of the tree
+    /// (`TREE_BLANK_MENU_COMMANDS`, #1752 / #1468), and the right-click menu of a tab
+    /// (`TAB_MENU_ITEMS`, #1734). The rest of the right-click menus are assembled
     /// at run time according to the selection and the location, so the combination lined up is not
     /// statically decided ("Copy Path" and the margin of the tree have no conditional branch and
-    /// always the same sequence, so they can be measured, #1413). The 3 items of the tree margin
-    /// appear nowhere in the menu bar, so if they are not measured here nobody measures them. The
-    /// network sign-out items do not appear here either, but
+    /// always the same sequence, so they can be measured, #1413). The items of the tree margin and
+    /// of the tab menu appear nowhere in the menu bar, so if they are not measured here nobody
+    /// measures them. The network sign-out items do not appear here either, but
     /// `login_and_logout_share_their_access_key` (`i18n`) guarantees they are the same letter as
     /// the sign-in, so the swapped appearance is also covered by this check.
     #[test]
@@ -2510,9 +2566,9 @@ mod tests {
                     measured += collect_duplicates(locale, &menu, &items, &mut violations);
                 }
             }
-            // The "Copy Path" submenu of the context menu (#1413). The 5 format variants of the
-            // full path have this as their only menu listing, so duplicates cannot be measured by
-            // looking at the menu bar alone.
+            // The "Copy Path" submenu of the context menu (#1413). The menu bar measures the same
+            // sequence under the Edit menu (#3016); the context menu is a separate construction
+            // that shows it as a menu of its own, so it is measured as well.
             let submenu: Vec<(&str, &String)> = COPY_PATH_SUBMENU
                 .iter()
                 .filter_map(|node| match node {
@@ -2580,11 +2636,14 @@ mod tests {
             );
             measured += collect_duplicates(locale, "tab (context)", &tab_menu, &mut violations);
         }
-        // Vacuity guard. Per locale it measures menu bar 8 + items 74 + submenu 8 + tree margin 3
-        // + tab 13 (#1437 added 1, "Rename Tab". The "Tab Color" submenu is not in
-        // `TAB_MENU_ITEMS`, so it is not measured here).
+        // Vacuity guard. Per locale it measures menu bar 8 + the menus and submenus of the menu
+        // bar 146 (each one level, #3016: 5 + 6 + 16 + 44 + 37 + 33 + 3 + 2 for File / Directory /
+        // Network / Edit / View / Tools / Settings / Help, the submenu headings counted in their
+        // parent) + the context "Copy Path" submenu 9 + tree margin 5 + tab 13 (#1437 added 1,
+        // "Rename Tab". The "Tab Color" submenu is not in `TAB_MENU_ITEMS`, so it is not measured
+        // here) = 181, times the 5 catalogs = 905.
         assert!(
-            measured >= 192,
+            measured >= 905,
             "measured only {measured} access keys (the layout or the reading of the catalog is broken)"
         );
         assert!(
