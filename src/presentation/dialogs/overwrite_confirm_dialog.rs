@@ -295,7 +295,7 @@ fn button_width(id: i32) -> i32 {
     match id {
         const_id::ID_OK => 150,
         ID_SKIP => 140,
-        ID_KEEP_BOTH => 152,
+        ID_KEEP_BOTH => 160,
         _ => BUTTON_WIDTH,
     }
 }
