@@ -36,7 +36,7 @@ pub fn name_part(original: &str, part: NamePart) -> &str {
 }
 
 /// Removes the suffix added by duplication or collision avoidance (` - コピー` / ` - Copy` /
-/// ` - 副本` / ` - 복사본` / ` - Kopie` / ` (2)` / `~1`). `None` if nothing changes.
+/// ` - 副本` / ` - 복사본` / ` - Kopie` / ` - copia` / ` (2)` / `~1`). `None` if nothing changes.
 ///
 /// Stacked suffixes (`a - コピー - コピー (2)`) are removed repeatedly until none is left. The
 /// numbers of ` (N)` and `~N` are limited to 1 to 3 digits — removing even a year such as
@@ -129,7 +129,14 @@ fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
 
 /// Removes exactly one suffix. `None` if none can be removed.
 fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
-    const COPY_MARKERS: [&str; 5] = [" - コピー", " - Copy", " - 副本", " - 복사본", " - Kopie"];
+    const COPY_MARKERS: [&str; 6] = [
+        " - コピー",
+        " - Copy",
+        " - 副本",
+        " - 복사본",
+        " - Kopie",
+        " - copia",
+    ];
     if let Some(rest) = strip_numbered(stem, " (", ")") {
         return Some(rest);
     }
@@ -183,6 +190,8 @@ mod tests {
             // What German Windows names a duplicate.
             ("report - Kopie.txt", "report.txt"),
             ("report - Kopie (2).txt", "report.txt"),
+            ("report - copia.txt", "report.txt"),
+            ("report - copia (2).txt", "report.txt"),
             ("report (3).txt", "report.txt"),
             ("report~1.txt", "report.txt"),
             ("report - コピー - コピー.txt", "report.txt"),

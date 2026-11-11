@@ -66,7 +66,7 @@ const BUTTON_BOTTOM_MARGIN: i32 = 12;
 // function of the row number**.
 const EXTRA_ROW_GAP: i32 = 10;
 /// Wide enough for the longest label of every catalog on one line (#2988).
-const EXTRA_LABEL_W: i32 = 76;
+const EXTRA_LABEL_W: i32 = 84;
 const EXTRA_LABEL_GAP: i32 = 8;
 const EXTRA_CONTROL_H: i32 = 24;
 /// The height of the slot one row takes (#2988). A check box wraps (`BS_MULTILINE`) and the longest

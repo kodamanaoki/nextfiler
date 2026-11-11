@@ -318,6 +318,7 @@ mod tests {
             ("zh-CN", "共"),
             ("ko", "총"),
             ("de", "insgesamt"),
+            ("es", "en total"),
         ] {
             let text = ftl_message(locale, "undo-history-more");
             assert!(text.contains(total), "{locale}: {text}");

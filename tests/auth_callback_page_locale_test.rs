@@ -38,6 +38,7 @@ fn cases() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
+    &'static str,
 )> {
     vec![
         (
@@ -47,6 +48,7 @@ fn cases() -> Vec<(
             "身份验证完成",
             "Authentifizierung abgeschlossen",
             "인증 완료",
+            "Autenticación completada",
         ),
         (
             CallbackOutcome::Denied,
@@ -55,6 +57,7 @@ fn cases() -> Vec<(
             "身份验证已取消",
             "Authentifizierung abgebrochen",
             "인증이 취소됨",
+            "Autenticación cancelada",
         ),
         (
             CallbackOutcome::Failed("boom".to_string()),
@@ -63,13 +66,14 @@ fn cases() -> Vec<(
             "无法完成身份验证",
             "Die Authentifizierung konnte nicht abgeschlossen werden",
             "인증을 완료할 수 없음",
+            "No se pudo completar la autenticación",
         ),
     ]
 }
 
 #[test]
 fn every_page_is_rendered_in_the_current_locale() {
-    for (outcome, en_title, ja_title, zh_title, de_title, ko_title) in cases() {
+    for (outcome, en_title, ja_title, zh_title, de_title, ko_title, es_title) in cases() {
         // --- en ---
         i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
@@ -165,6 +169,23 @@ fn every_page_is_rendered_in_the_current_locale() {
             "{outcome:?}: the lang attribute is not ko"
         );
 
+        // --- es ---
+        i18n::change_language(Some("es".to_string())).expect("switching to es should succeed");
+        let es = response_for(&outcome);
+
+        assert!(
+            es.contains(es_title),
+            "{outcome:?}: the es wording was not drawn from the catalog:\n{es}"
+        );
+        assert!(
+            es.contains("Puede cerrar esta pestaña manualmente."),
+            "{outcome:?}: the es hint was not drawn from the catalog:\n{es}"
+        );
+        assert!(
+            es.contains("lang=\"es\""),
+            "{outcome:?}: the lang attribute is not es"
+        );
+
         // `<title>` and the heading come from the same key. Translated separately, forgetting to
         // translate only one of them splits the locale within a single page (the cause of the
         // filing).
@@ -174,6 +195,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("zh-CN", &zh),
             ("de", &de),
             ("ko", &ko),
+            ("es", &es),
         ] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
@@ -195,6 +217,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("zh-CN", &zh),
             ("de", &de),
             ("ko", &ko),
+            ("es", &es),
         ] {
             assert!(
                 page.contains(APP_NAME),
@@ -214,6 +237,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("zh-CN", &zh),
             ("de", &de),
             ("ko", &ko),
+            ("es", &es),
         ] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
                 panic!("{outcome:?} / {locale}: the headers and the body are not separated")

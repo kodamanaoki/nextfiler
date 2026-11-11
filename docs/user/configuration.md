@@ -33,7 +33,7 @@ open the Settings dialog and press "OK").
 
 | Category | What you can change |
 | --- | --- |
-| General > Language | The display language (Japanese / English / Simplified Chinese / Korean / German) |
+| General > Language | The display language (Japanese / English / Simplified Chinese / Korean / German / Spanish) |
 | General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
 | General > Explorer integration | Add "Open with NextFiler" to the File Explorer context menu |
 | General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
