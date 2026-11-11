@@ -215,7 +215,7 @@ held_scopes_operations = true
 While you are holding a filter (`/`) with `Shift+Enter`, its matching term also applies to copy /
 move and to folder sizes. **The default is off**, in which case copy / move carries everything you
 selected regardless of the contents of the held filter. You can also switch it from "Apply Held Filter
-to Operations" in the View menu (the command `toggle-held-filter-scope`).
+to Operations" in the View > Filter menu (the command `toggle-held-filter-scope`).
 
 When it is on and you select a folder and copy / move it, files under it that do not match the term
 are not carried (files you selected directly at the top level are always carried). A folder with no

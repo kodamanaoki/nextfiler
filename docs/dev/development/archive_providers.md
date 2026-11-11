@@ -263,7 +263,7 @@ can be used as is for the listing and the preview too. The key is not written to
 > - A navigation that tried to open `archive://` and failed with "a key is required"
 >   (the merge point of `DirectoryListingController::handle_list_dir_complete`)
 > - The explicit command "Enter Archive Password" (`IDM_ARCHIVE_PASSWORD` →
->   `ArchivePasswordController::open_entry`, #2177). From the View menu / command palette / the right-click menu inside an archive, it deposits a key for **the archive you are in now**
+>   `ArchivePasswordController::open_entry`, #2177). From the View > Archive menu / command palette / the right-click menu inside an archive, it deposits a key for **the archive you are in now**
 >   (for multi-level nesting, the innermost shell; the identity of `identity_of`) or for **the one selected archive** in a physical
 >   folder. It is for the forms that neither extraction nor navigation reaches — an `-p` rar where only the contents
 >   are encrypted, so the listing passes and it does not fall on the failure side of the merge point that opens `archive://`, and there is no extraction job either —

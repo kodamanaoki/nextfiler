@@ -27,7 +27,7 @@ It is **hidden** by default (`window.show_folder_bar = false`). There are 3 entr
 
 | Entry point | Content |
 | --- | --- |
-| View menu "Folder Bar(&6)" | `IDM_VIEW_FOLDER_BAR`. With a check mark. The letter keys of the View menu are used up, so the free digit `6` is made the mnemonic |
+| View > Layout menu "Folder Bar(&6)" | `IDM_VIEW_FOLDER_BAR`. With a check mark. The letter keys of the View menu were used up when it was added, so the free digit `6` is made the mnemonic |
 | Command palette | `toggle-folder-bar` (aliases `folder-bar` / `bookmark-bar`). No default key is assigned (it can be assigned in `[keybindings]`. [Command specification](../operations/commands.md)) |
 | Settings dialog "View › Layout" panel | The "Show folder bar" checkbox (`ID_CHECK_FOLDER_BAR`, `panel_layout.rs`) |
 

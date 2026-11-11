@@ -23,7 +23,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | --- | --- | --- | --- | --- |
 | ペイン | pane | `cmd-view-dual-pane` | | *Single pane* / *dual pane* view. |
 | 詳細ペイン | details pane | `menu-view-info-pane` | | |
-| プレビュー | preview | `dialog-settings-category-preview` | | The pane is *Preview Pane* in the View menu. |
+| プレビュー | preview | `dialog-settings-category-preview` | | The pane is *Preview Pane* in the View > Preview and Details menu. |
 | タブ | tab | `dialog-settings-category-tab` | | |
 | ツリー | tree | `cmd-view-tree` | | |
 | ファイル一覧 | file list | `acc-name-file-list` | | The list of items in a pane. |

@@ -54,8 +54,8 @@ WindowState
 
 | Item | Value |
 | --- | --- |
-| Toggle | `F3` (`toggle-preview`), View menu "Preview Pane". `F3` works regardless of focus |
-| Details tab | `toggle-info-pane` / View menu "Details Pane" (no default key) |
+| Toggle | `F3` (`toggle-preview`), View > Preview and Details menu "Preview Pane". `F3` works regardless of focus |
+| Details tab | `toggle-info-pane` / View > Preview and Details menu "Details Pane" (no default key) |
 | Switch tab only | Click on the tab band, `switch-side-pane-tab` (#2611, no default key, disabled while closed) |
 | Saved state | `window.preview_visible` (default `false`), `window.preview_width` (96-DPI logical px), `window.side_pane_tab` (`"preview"` / `"details"`, default `"preview"`) |
 | Width | Default 320, minimum 220 (`PREVIEW_MIN_WIDTH_PX`), maximum 70% of the client width; re-clamped on every layout (`main_window_layout.rs::preview_pane_width`) |
@@ -182,7 +182,7 @@ a crash or an empty pane:
 | `TooLarge` | `preview-meta-too-large` |
 | `DecodeFailed` | `preview-meta-failed` (read / decode / spill errors, handler creation failure, a panicked job) |
 | `HandlerUnresponsive` | `preview-meta-handler-unresponsive` (§6) |
-| `ArchivePasswordRequired` / `ArchivePasswordIncorrect` | `preview-meta-archive-password-*`, pointing to View › "Enter Archive Password" (#2177) |
+| `ArchivePasswordRequired` / `ArchivePasswordIncorrect` | `preview-meta-archive-password-*`, pointing to View › Archive › "Enter Archive Password" (#2177) |
 
 ## 5. Generation and stale results
 
@@ -257,8 +257,8 @@ Detection (`decode_text_from`): BOM → valid UTF-8 → otherwise the **system A
 EUC-KR/UHC, Big5, Windows-874, Windows-1250 to 1258). The result appears in the Encoding row of the
 details strip.
 
-A manual choice (`preview-encoding`, the right-click "Reopen with Encoding" or the same item of the
-View menu, #1361) offers Auto-detect
+A manual choice (`preview-encoding`, the right-click "Reopen with Encoding" or the same item of
+View > Preview and Details, #1361) offers Auto-detect
 plus `TextEncoding::MENU_CANDIDATES`: UTF-8, UTF-16LE, UTF-16BE, Shift_JIS, EUC-JP, ISO-2022-JP,
 GBK, EUC-KR, Big5, Windows-1251, Windows-1252. Re-decoding uses the raw bytes kept in
 `preview_text_source`, so **no file read happens**. The choice is valid only while that file is
@@ -270,7 +270,7 @@ The body is a read-only `EDIT` (`text_body.rs`), so selection, `Ctrl+C`, scrolli
 `PageDown` / `Home` / `End` are Win32's own. `Ctrl+A` is sent explicitly (`NFPV_SELECT_ALL`),
 because a read-only EDIT does not implement it. A truncated body ends with `preview-truncated`
 (more can be loaded) or `preview-truncated-full` (the 8 MiB limit was reached). "Load the Whole
-Text" is reached from the right-click, the same item of the View menu, and the command
+Text" is reached from the right-click, the same item of View > Preview and Details, and the command
 `preview-load-full`.
 
 The EDIT sends `WM_CTLCOLORSTATIC` (not `WM_CTLCOLOREDIT`) because it is read-only, so the host

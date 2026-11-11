@@ -167,7 +167,7 @@ in this order, and a later stage sees the result of the earlier one:
 3. **Pad** - zero-pads the numbers in names so that they have the same number of digits.
 4. **Case** - unchanged, UPPERCASE, lowercase or Title Case.
 
-**How to call it.** *Edit > Batch Rename...*, or `batch-rename` in the command palette (aliases
+**How to call it.** *File > Batch Rename...*, or `batch-rename` in the command palette (aliases
 `bulk-rename` and `bulk`). It has no key of its own, but `R` (and `F2`) with several items selected
 opens the same dialog. From the menu or the palette it opens even for a single item.
 
@@ -205,10 +205,10 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 
 **How to call it.**
 
-- *Edit > Mark by Folder Comparison...*, or `compare-mark` in the palette (aliases `diff` and
+- *Edit > Select and Mark > Mark by Folder Comparison...*, or `compare-mark` in the palette (aliases `diff` and
   `compare-folders`). It has no default key, and a key you assign to it works only while the list
   has the focus.
-- *Edit > Synchronize Folders...*, or `sync-folders` in the palette (alias `mirror`). It has no
+- *Tools > Synchronize Folders...*, or `sync-folders` in the palette (alias `mirror`). It has no
   default key.
 
 **Good to know.**
@@ -246,7 +246,7 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 **What it does.** Searches below the chosen folders for files whose **contents are identical**,
 and lists them in sets. You pick the files to delete from the result.
 
-**How to call it.** *Tools > Find Duplicate Files...*, or `find-duplicates` in the palette (aliases
+**How to call it.** *Tools > Folder Analysis > Find Duplicate Files...*, or `find-duplicates` in the palette (aliases
 `duplicates`, `dupes`, `dedupe` and `identical`). It has no default key. An options dialog opens
 first; cancel it and nothing is scanned.
 
@@ -281,7 +281,7 @@ first; cancel it and nothing is scanned.
 puts the numbered parts back together into one file. It is meant for fitting a big file onto a
 small medium or an e-mail limit.
 
-**How to call it.** *Tools > Split File...* (`split`, alias `divide`) and *Tools > Join Files...*
+**How to call it.** *Tools > Modify Files > Split File...* (`split`, alias `divide`) and *Tools > Modify Files > Join Files...*
 (`join`, aliases `merge` and `concat`). They have no default key, and a key you assign to them
 works only while the list has the focus.
 
@@ -319,10 +319,10 @@ works only while the list has the focus.
 
 **How to call it.**
 
-- *Tools > Verify Files...* - `verify-file` (aliases include `hash`, `checksum`, `sha256` and
+- *Tools > Verification > Verify Files...* - `verify-file` (aliases include `hash`, `checksum`, `sha256` and
   `md5`).
-- *Tools > Create Checksum File...* - `create-checksum` (aliases `sfv` and `crc-create`).
-- *Tools > Verify with Checksum File...* - `verify-checksum` (aliases `sfv-check` and
+- *Tools > Verification > Create Checksum File...* - `create-checksum` (aliases `sfv` and `crc-create`).
+- *Tools > Verification > Verify with Checksum File...* - `verify-checksum` (aliases `sfv-check` and
   `crc-check`).
 
 None of them has a default key.
@@ -366,13 +366,13 @@ marked items, or the item under the cursor when nothing is marked.
 
 | Tool | How to call it | What it does |
 | :--- | :--- | :--- |
-| Find empty folders | *Tools > Find Empty Folders*, `find-empty-folders` (aliases `empty`, `cleanup`) | Scans below the current folder and lists the folders that are substantially empty as search results, which you can select and delete as usual. It is meant for local folders; elsewhere it may end with an error |
-| Folder size | *Tools > Calculate Folder Size*, `folder-size` (aliases `du`, `calc-size`) | Adds up the size of the selection, including everything inside folders. The total appears in the status bar and each item's size appears in the Size column until the next refresh. No progress dialog opens, and moving to another place stops the calculation. Junctions and links are not entered |
-| Size on disk | *Tools > Calculate Usage on Disk*, `folder-size-on-disk` (alias `disk-usage`) | Like folder size, but also shows the space the files really occupy on disk (affected by compression and similar), counting a hard link once. Slower, and for local folders only |
-| File type summary | *Tools > File Type Summary...*, `file-type-summary` (aliases `types`, `extensions`, `breakdown`) | Counts the visible items by extension and shows the count, total size and share of each in a read-only dialog. A check box limits it to the marked items. Folders are shown as one row without a size |
-| Export file list | *Tools > Export File List...*, `export-list` (aliases `csv`, `tsv`) | Writes the list (or the marked items) to a CSV or TSV file. You choose the columns and whether to include the contents of subfolders. A UTF-8 BOM is added by default so that Excel reads it correctly |
-| Convert text | *Tools > Convert Text Encoding / Line Endings...*, `convert-text` (aliases `chgtxt`, `encoding`) | Detects the character encoding and line endings of the selected text files, and rewrites them as UTF-8, UTF-8 with BOM, Shift_JIS or UTF-16LE, with CRLF, LF or unchanged line endings. The original is kept as a `.bak` file by default. A file that cannot be converted without loss is skipped. Local folders only; it cannot be undone, so use the `.bak` to go back |
-| Rotate image files | *Tools > Rotate Image File Left* and *Rotate Image File Right*, `rotate-image-left` and `rotate-image-right`; also in the right-click menu of images | Turns the pixels of JPEG, PNG and BMP files by 90 degrees and saves them. JPEG is rotated without quality loss where possible, and you are asked before any file would have to be re-encoded. Local folders only. A lossless rotation can be undone. This is different from the display-only rotation in the preview |
+| Find empty folders | *Tools > Folder Analysis > Find Empty Folders*, `find-empty-folders` (aliases `empty`, `cleanup`) | Scans below the current folder and lists the folders that are substantially empty as search results, which you can select and delete as usual. It is meant for local folders; elsewhere it may end with an error |
+| Folder size | *Tools > Folder Analysis > Calculate Folder Size*, `folder-size` (aliases `du`, `calc-size`) | Adds up the size of the selection, including everything inside folders. The total appears in the status bar and each item's size appears in the Size column until the next refresh. No progress dialog opens, and moving to another place stops the calculation. Junctions and links are not entered |
+| Size on disk | *Tools > Folder Analysis > Calculate Usage on Disk*, `folder-size-on-disk` (alias `disk-usage`) | Like folder size, but also shows the space the files really occupy on disk (affected by compression and similar), counting a hard link once. Slower, and for local folders only |
+| File type summary | *Tools > Folder Analysis > File Type Summary...*, `file-type-summary` (aliases `types`, `extensions`, `breakdown`) | Counts the visible items by extension and shows the count, total size and share of each in a read-only dialog. A check box limits it to the marked items. Folders are shown as one row without a size |
+| Export file list | *Tools > Folder Analysis > Export File List...*, `export-list` (aliases `csv`, `tsv`) | Writes the list (or the marked items) to a CSV or TSV file. You choose the columns and whether to include the contents of subfolders. A UTF-8 BOM is added by default so that Excel reads it correctly |
+| Convert text | *Tools > Modify Files > Convert Text Encoding / Line Endings...*, `convert-text` (aliases `chgtxt`, `encoding`) | Detects the character encoding and line endings of the selected text files, and rewrites them as UTF-8, UTF-8 with BOM, Shift_JIS or UTF-16LE, with CRLF, LF or unchanged line endings. The original is kept as a `.bak` file by default. A file that cannot be converted without loss is skipped. Local folders only; it cannot be undone, so use the `.bak` to go back |
+| Rotate image files | *Tools > Modify Files > Rotate Image File Left* and *Rotate Image File Right*, `rotate-image-left` and `rotate-image-right`; also in the right-click menu of images | Turns the pixels of JPEG, PNG and BMP files by 90 degrees and saves them. JPEG is rotated without quality loss where possible, and you are asked before any file would have to be re-encoded. Local folders only. A lossless rotation can be undone. This is different from the display-only rotation in the preview |
 | Sort into similar folders | *Tools > Sort into Similar Folders...*, `sort-similar` (aliases `similarcopy`, `auto-sort`) | Matches the selected items to folders with similar names (in the current folder and in the other pane), shows where each would go, and copies or moves them after you confirm. You can remove rows from the preview. Works from the list only. It runs as one transfer, so it is one Undo step |
 | Compare with diff tool | *Tools > Compare with Diff Tool*, `compare-files` (alias `external-diff`) | Hands two files, or two folders, to an external diff tool such as WinMerge. Two marked items in the active pane are used, or else the cursor item of each pane. Files in the cloud or in archives are fetched to a temporary read-only copy first. See [Diff tool](configuration.md#diff-tool) for the tool setting |
 | Create multiple files | *File > Create Multiple Files...* (also at the end of the *New* submenu of the list's right-click menu), `bulk-create` (aliases `new-files`, `bulk-new`) | Creates numbered files in the current folder from a prefix, suffix, start number, digit count (1 to 1000 files) and a template or an empty file. The preview shows every name, and you can only proceed when none collides. Local folders only. One Undo step |
@@ -380,7 +380,7 @@ marked items, or the item under the cursor when nothing is marked.
 | Create link | *File > Create Link*, `create-link` (aliases `symlink`, `hardlink`, `junction`, `mklink`); also in the right-click menu | Creates a symbolic link, a hard link or a junction to the selected item in a folder you enter (the other pane's folder is suggested), with the same name. Symbolic links need Developer Mode or an administrator, and a hard link must stay on the same volume. Local folders only. One Undo step |
 | Create shortcut | *File > Create Shortcut*, `create-shortcut` (aliases `shortcut`, `lnk`); also in the right-click menu | Creates a Windows shortcut (`.lnk`) to each selected item in the current folder, named like `report.txt - Shortcut.lnk`. Local folders only. It can be undone |
 | Lift folder contents | Right-click a folder in the list and choose *Lift Folder Contents*, or `lift-contents` (aliases `lift`, `unnest`) | Moves everything directly inside the selected folders up into the current folder and deletes the folders that became empty. It always asks for confirmation. A folder that still has something left in it is kept. List selection only, and it can be undone |
-| Unblock | *Tools > Unblock*, `unblock` (aliases `zone`, `motw`); also in the right-click menu of local items | Removes the "downloaded from the Internet" mark (Mark of the Web) from the selected items, folders included, in one go. It asks for confirmation only when a folder is selected. Local files only, and it cannot be undone |
+| Unblock | *Tools > Modify Files > Unblock*, `unblock` (aliases `zone`, `motw`); also in the right-click menu of local items | Removes the "downloaded from the Internet" mark (Mark of the Web) from the selected items, folders included, in one go. It asks for confirmation only when a folder is selected. Local files only, and it cannot be undone |
 
 ## Tags
 
@@ -629,7 +629,7 @@ menu item or palette command; gestures are controlled by the `[mouse_gestures]` 
 **What it does.** The row of buttons at the top of the window. Common commands sit directly on it,
 and the rest are in the "..." menu at the right end. You choose which commands go where.
 
-**How to call it.** Click a button. The bar is shown or hidden with *View > Toolbar* (palette name
+**How to call it.** Click a button. The bar is shown or hidden with *View > Layout > Toolbar* (palette name
 `toggle-toolbar`). Which commands appear is set in the `[command_bar]` section, or under
 *Customize > Command bar* in the Settings dialog.
 

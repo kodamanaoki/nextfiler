@@ -291,10 +291,24 @@ menu-edit-move = 移動(&M)
 menu-edit-delete = 削除(&D)
 menu-edit-delete-permanent = 完全に削除(&E)
 menu-edit-rename = 名前変更(&R)
-menu-batch-rename = 一括リネーム(&B)...
+menu-batch-rename = 一括リネーム(&A)...
 menu-clipboard-copy = クリップボードにコピー(&K)
 menu-clipboard-cut = クリップボードに切り取り(&T)
 menu-copy-path-submenu = パスのコピー(&P)
+# メニューバーのサブメニュー見出し（#3016）。以後アクセスキーは自分のメニュー・サブメニューの中で
+# 一意なら足りる。このカタログで「表示メニュー／ツールメニューで空いている」と書いた注記は、
+# 項目がサブメニューへ移る前、そのキーを選んだ時点の状態を記録したもの。
+menu-mark-submenu = 選択とマーク(&S)
+menu-recycle-bin-submenu = ごみ箱(&N)
+menu-layout-submenu = レイアウト(&L)
+menu-preview-submenu = プレビューと詳細(&P)
+menu-icon-size-submenu = アイコンサイズ(&Z)
+menu-filter-submenu = フィルター(&F)
+menu-archive-submenu = 書庫(&C)
+menu-analysis-submenu = フォルダーの分析(&F)
+menu-verify-submenu = 検証(&V)
+menu-modify-files-submenu = ファイルの加工(&M)
+menu-drives-submenu = ドライブ(&D)
 menu-copy-path = フルパスのコピー(&P)
 menu-copy-name = 名前のコピー(&N)
 menu-copy-parent-path = フォルダーパスのコピー(&F)
@@ -777,8 +791,8 @@ preview-meta-unsupported = この形式はプレビューに対応していま�
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした
 preview-meta-handler-unresponsive = この形式のプレビューを担うプログラムが応答しないため、表示を打ち切りました
-preview-meta-archive-password-required = 「{$name}」はパスワードで保護されています。表示メニューの「書庫のパスワードを入力」で鍵を預けると読めます
-preview-meta-archive-password-incorrect = 「{$name}」の預かっているパスワードが違います。表示メニューの「書庫のパスワードを入力」で入れ直してください
+preview-meta-archive-password-required = 「{$name}」はパスワードで保護されています。表示メニュー › 書庫の「書庫のパスワードを入力」で鍵を預けると読めます
+preview-meta-archive-password-incorrect = 「{$name}」の預かっているパスワードが違います。表示メニュー › 書庫の「書庫のパスワードを入力」で入れ直してください
 # プレビュー本文内検索（#1362）
 preview-find-placeholder = 本文内を検索
 preview-find-no-matches = 見つかりません

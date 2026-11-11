@@ -13,7 +13,7 @@ The substance of a command is an `IDM_*` of [`menu`](../../../../src/presentatio
 
 ### 1.1 Show / hide (#1505)
 
-The band can be hidden from "Toolbar" in the "View" menu, from the command palette (`toggle-toolbar`), and from
+The band can be hidden from "Toolbar" in the "View > Layout" menu, from the command palette (`toggle-toolbar`), and from
 "View › Layout" in the settings dialog. The state is held by `LayoutState::show_toolbar`, and persisted to `window.show_toolbar`
 (default `true`). No default key is assigned (it can be assigned in `[keybindings]`).
 

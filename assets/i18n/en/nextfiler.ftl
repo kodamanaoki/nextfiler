@@ -290,10 +290,24 @@ menu-edit-move = Move(&M)
 menu-edit-delete = Delete(&D)
 menu-edit-delete-permanent = Delete Permanently(&E)
 menu-edit-rename = Rename(&R)
-menu-batch-rename = Batch Rename(&B)...
+menu-batch-rename = Batch Rename(&A)...
 menu-clipboard-copy = Copy to Clipboard(&K)
 menu-clipboard-cut = Cut to Clipboard(&T)
 menu-copy-path-submenu = Copy Path(&P)
+# Submenu headings of the menu bar (#3016). Since then an access key only has to be unique within
+# its own menu or submenu; the notes in this catalog that call a letter "free in the View / Tools
+# menu" record the state when that key was chosen, before the items moved into submenus.
+menu-mark-submenu = Select and Mark(&S)
+menu-recycle-bin-submenu = Recycle Bin(&N)
+menu-layout-submenu = Layout(&L)
+menu-preview-submenu = Preview and Details(&P)
+menu-icon-size-submenu = Icon Size(&Z)
+menu-filter-submenu = Filter(&F)
+menu-archive-submenu = Archive(&C)
+menu-analysis-submenu = Folder Analysis(&F)
+menu-verify-submenu = Verification(&V)
+menu-modify-files-submenu = Modify Files(&M)
+menu-drives-submenu = Drives(&D)
 menu-copy-path = Copy Full Path(&P)
 menu-copy-name = Copy Name(&N)
 menu-copy-parent-path = Copy Folder Path(&F)
@@ -778,8 +792,8 @@ preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview
 preview-meta-handler-unresponsive = The program that previews this file type stopped responding, so the preview was abandoned
-preview-meta-archive-password-required = "{$name}" is password protected. Enter the password from View › "Enter Archive Password" to read it
-preview-meta-archive-password-incorrect = The stored password for "{$name}" is incorrect. Enter it again from View › "Enter Archive Password"
+preview-meta-archive-password-required = "{$name}" is password protected. Enter the password from View › Archive › "Enter Archive Password" to read it
+preview-meta-archive-password-incorrect = The stored password for "{$name}" is incorrect. Enter it again from View › Archive › "Enter Archive Password"
 # Find in the preview text (#1362)
 preview-find-placeholder = Find in text
 preview-find-no-matches = No matches

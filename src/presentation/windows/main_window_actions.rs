@@ -59,6 +59,10 @@ fn copy_path_submenu(
                 None => builder,
             },
             MenuNode::Separator => builder.add_separator(),
+            // The layout is flat (`the_copy_path_submenu_is_built_from_the_declared_layout`
+            // rejects a nested submenu), and it is also shown inside the menu bar, which allows
+            // only one level (#3016).
+            MenuNode::Submenu { .. } => builder,
         };
     }
     Some(builder)
@@ -2585,11 +2589,12 @@ mod tests {
     ///
     /// # Why read a real `HMENU`
     ///
-    /// The 5 format variants of the full path are **not placed in the menu bar**, so the existing
-    /// check that looks at `MENUBAR` never covers them. Even if the command definition, the
-    /// registry registration and the dispatch are all in place, forgetting to list one in this
-    /// function leaves a "can be run from the palette but does not appear in the menu" state
-    /// green (the same way of breaking as `IDM_HELP_ABOUT` in #1183).
+    /// The Edit menu of the menu bar also lists these items (#3016), but through
+    /// [`menu::COPY_PATH_SUBMENU`] directly, so the checks that look at `MENUBAR` never cover
+    /// *this* function, a separate builder that assembles the context menu. Even if the command
+    /// definition, the registry registration and the dispatch are all in place, forgetting to list
+    /// one in this function leaves a "can be run from the palette but does not appear in the
+    /// context menu" state green (the same way of breaking as `IDM_HELP_ABOUT` in #1183).
     ///
     /// The context menu on a real machine is self-drawn, and throwing `WM_CONTEXTMENU` from
     /// outside does not open it (measured 2026-08-28: no popup window appears at all). There is
@@ -2629,6 +2634,9 @@ mod tests {
                     let actual = unsafe { GetMenuItemID(h_menu, index as i32) };
                     assert_eq!(actual as usize, *id, "position {index}: command id");
                 }
+                menu::MenuNode::Submenu { title_key, .. } => {
+                    panic!("position {index}: the Copy Path submenu nests {title_key}")
+                }
             }
         }
 
@@ -2645,7 +2653,7 @@ mod tests {
                 menu::COPY_PATH_SUBMENU
                     .iter()
                     .any(|n| matches!(n, menu::MenuNode::Item(i) if *i == id)),
-                "id {id} is not in the \"Copy Path\" submenu (its only place in a menu)"
+                "id {id} is not in the \"Copy Path\" submenu (the layout this builder must follow)"
             );
         }
     }

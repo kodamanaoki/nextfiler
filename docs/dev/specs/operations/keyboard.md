@@ -57,7 +57,7 @@ nothing** (`Ctrl+R` does not run the rename).
 [Mark by folder comparison](commands.md#mark-by-folder-comparison) used to be assigned to **End** / **W**, but they have **no
 default key** (#1525). The former only has a meaning right after confirming a pattern with **G**,
 and the latter only works in dual-pane display, so we judged that they were not frequent enough to
-justify occupying a bare alphanumeric key. Besides running them from the Edit menu and the command
+justify occupying a bare alphanumeric key. Besides running them from "Edit > Select and Mark" and the command
 palette (`:`), you can assign `mark-pattern-toggle` / `compare-mark` to any key in `[keybindings]`
 of `config.toml`.
 
@@ -170,7 +170,7 @@ from the command palette (`:`) and the right-click menu, you can assign `copy-pa
 any key in `[keybindings]` of `config.toml`.
 
 **Note**: [Split / Join files](commands.md#split-file) is used rarely, so it **has no default key**. Besides
-running it from the menu bar's "Tools" and the command palette (`:`), you can assign `split` / `join`
+running it from "Tools > Modify Files" in the menu bar and the command palette (`:`), you can assign `split` / `join`
 to any key in `[keybindings]` of `config.toml`.
 
 **Note**: The [quick assignment](commands.md#tag-items-pick-with-number-keys) (`tag-items`) and [clear all](commands.md#remove-all-tags)
@@ -251,14 +251,13 @@ of the next set-aside. For details see [the deletion section of commands.md](com
 [the settings](configuration.md#118-copy--move-behavior-file_operations).
 
 **Note**: Copying a folder path has no default key binding, and is run from the "Copy Path"
-submenu of the right-click menu, the Edit menu and the command palette. How a virtual path such as a
+submenu of the right-click menu, "Edit > Copy Path" in the menu bar and the command palette. How a virtual path such as a
 cloud or archive one is represented differs by file system (implementation:
 [`clipboard/path_text.rs`](../../../../src/presentation/itemviews/clipboard/path_text.rs)).
 
 **Note**: The [5 other forms](commands.md#copy-with-a-specified-path-format) of the full path (quoted / forward slashes / double
 backslashes / `\\?\` long path form / 8.3 short form) also have no default key. The entry points are
-the right-click menu's "Copy Path" submenu and the command palette, and **they are not placed in the
-Edit menu**. In `[keybindings]` they can be assigned as `copy-path-quoted` /
+the "Copy Path" submenu of the right-click menu, "Edit > Copy Path" in the menu bar (#3016) and the command palette. In `[keybindings]` they can be assigned as `copy-path-quoted` /
 `copy-path-forward-slash` / `copy-path-double-backslash` / `copy-path-extended` /
 `copy-path-short`.
 

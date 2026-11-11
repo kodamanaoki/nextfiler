@@ -8,20 +8,20 @@ The specification of the window configuration, layout and design of NextFiler.
 
 | Element | Default | Switching | Persistence |
 | --- | --- | --- | --- |
-| Pane | 1 pane | `1` / `2` (split into left and right) / View menu "Single Pane" "Dual Pane" / palette `single-pane` `dual-pane` | `window.is_dual_pane` (default `false`), settings dialog "View › Layout" |
+| Pane | 1 pane | `1` / `2` (split into left and right) / View > Layout menu "Single Pane" "Dual Pane" / palette `single-pane` `dual-pane` | `window.is_dual_pane` (default `false`), settings dialog "View › Layout" |
 | Tab | 1 per pane | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs` (local paths only) |
-| Tree view | **Shown** | `3` / View menu "Folder Tree" | `window.show_tree_view` (default `true`), `window.tree_splitter_pos`, settings dialog "View › Layout" |
-| Preview pane ([Details \| Preview] tabs) | Hidden | `F3` (preview tab) / View menu "Preview Pane" "Details Pane" / palette `toggle-info-pane` (details tab) | `window.preview_visible` (default `false`), `window.preview_width`, `window.side_pane_tab` (default `"preview"`) |
-| Toolbar (command bar) | **Shown** | View menu "Toolbar" / palette `toggle-toolbar` | `window.show_toolbar` (default `true`), settings dialog "View › Layout" |
-| Folder bar (permanent bookmark bar) | Hidden | View menu "Folder Bar" / palette `toggle-folder-bar` | `window.show_folder_bar` (default `false`), settings dialog "View › Layout" ([Folder bar](folder_bar.md)) |
-| Status bar | **Shown** | View menu "Status Bar" / palette `toggle-status-bar` | `window.show_status_bar` (default `true`), settings dialog "View › Layout" |
+| Tree view | **Shown** | `3` / View > Layout menu "Folder Tree" | `window.show_tree_view` (default `true`), `window.tree_splitter_pos`, settings dialog "View › Layout" |
+| Preview pane ([Details \| Preview] tabs) | Hidden | `F3` (preview tab) / View > Preview and Details menu "Preview Pane" "Details Pane" / palette `toggle-info-pane` (details tab) | `window.preview_visible` (default `false`), `window.preview_width`, `window.side_pane_tab` (default `"preview"`) |
+| Toolbar (command bar) | **Shown** | View > Layout menu "Toolbar" / palette `toggle-toolbar` | `window.show_toolbar` (default `true`), settings dialog "View › Layout" |
+| Folder bar (permanent bookmark bar) | Hidden | View > Layout menu "Folder Bar" / palette `toggle-folder-bar` | `window.show_folder_bar` (default `false`), settings dialog "View › Layout" ([Folder bar](folder_bar.md)) |
+| Status bar | **Shown** | View > Layout menu "Status Bar" / palette `toggle-status-bar` | `window.show_status_bar` (default `true`), settings dialog "View › Layout" |
 
 - The pane split, the display of the tree, and the display of the toolbar / status bar can also be switched from the "View › Layout"
   category of the settings dialog (`settings_dialog/category/panel_layout.rs`).
 - No default keys are assigned to the toolbar / status bar (#1505). By writing
   `toggle-toolbar` / `toggle-status-bar` in `[keybindings]` they can be assigned to any key. The folder bar (#1431) also has
   no default key, and can be assigned in the same way with `toggle-folder-bar`.
-- The pane split can be switched **also from the View menu and the command palette** (#1496). In the View menu,
+- The pane split can be switched **also from the View > Layout menu and the command palette** (#1496). In the View > Layout menu,
   "Single Pane / Dual Pane" are lined up as exclusive radios, and only the current state is checked.
   Until then, `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` had no `menu_key` and
   `in_palette` was also false, so although the commands themselves were in `command_registry`, they appeared nowhere in the menu bar,
@@ -127,11 +127,41 @@ The structure has the `MENUBAR` table of `components/menu.rs` as its single sour
 the section's `title_key` (`menu-*`), and the wording of each menu item from the `menu_key` of
 `command_registry`.
 
+**Submenus (#3016).** A `MENUBAR` section lists `MenuNode::Item` / `Separator` / `Submenu`, so a menu can group related
+commands one level down. Submenus are **one level only** (a submenu does not contain another submenu), each is non-empty,
+and **every menu and submenu fits a 1366x768 screen at 150%**: 622 px between the menu bar (bottom at 74 px) and the
+taskbar (72 px). The height is modeled from the real menu at 144 DPI — 35 px per item, 11 px per separator and a 6 px
+frame, solved from three measured menus (`popup_height_model_matches_the_measured_menus`) — because a row count alone
+misjudges it (Edit and View both had 20 rows, and only Edit, with more items, ran off). `menubar_submenus_are_one_level_and_non_empty`
+and `menubar_menus_fit_a_small_screen` pin these.
+
+To get there, two kinds of commands also left the Edit menu, which had mixed the undo history, operations on the files,
+the clipboard, the selection and the Recycle Bin: **Copy / Move / Delete / Delete Permanently / Rename / Batch Rename went
+to the File menu** (operations on the selected files; File held only 5 items, and Batch Rename's access key became `A`
+there, as Create Multiple Files keeps `B`), and **Synchronize Folders went to Tools**, next to Compare with Diff Tool.
+Edit now holds the undo history, the clipboard (with Copy Path) and the Select and Mark / Recycle Bin submenus. The
+submenus are:
+
+| Menu | Submenus |
+| --- | --- |
+| Edit | Copy Path (the same `COPY_PATH_SUBMENU` sequence as the list's context menu, so the 5 spelling variants and Copy Folder Structure (Relative) are reachable here too) / Select and Mark (Select All and the mark commands) / Recycle Bin (Restore / Restore All / Empty Recycle Bin) |
+| View | Layout (pane split, tree and tree lock, toolbar / folder bar / status bar) / Preview and Details / Icon Size / Filter / Archive |
+| Tools | Folder Analysis / Verification / Modify Files / Drives |
+
+File / Directory / Network / Settings / Help have no submenu. Check and enabled state needs **no extra wiring** for items inside a
+submenu: `WM_INITMENUPOPUP` also arrives for a submenu when it opens, and the `MF_BYCOMMAND` lookups used by `apply_menu_enable` /
+`apply_menu_check` search nested submenus (`menu_state_reaches_items_inside_submenus` pins this).
+
+The pseudo-popups stay **popups that open when chosen** rather than submenus: Sort By and Group By (shared with the keyboard commands
+`sort-menu` / `group-menu`, which open the same popup), the encoding pickers, the presets and User Commands (their contents are built at run time).
+Multi-column menus (`MF_MENUBARBREAK`) were **rejected**: the column break is a fixed position that does not follow the DPI, arrow-key
+navigation across columns is awkward, and it does not reduce what the user has to scan, only where it is placed.
+
 The state of the items is re-applied **every time the menu is opened** by `WM_INITMENUPOPUP` (`main_window/lifecycle.rs`).
 From the single `CommandContext` built by `StatusUiController::menu_command_context`, the enabled / disabled state is reflected by
 `command_registry::apply_menu_enable` (#876), and the check marks of toggle items by `apply_menu_check`
 (#1266). The ones that get a check are the commands that have `Command::checked`, and all of them are in the View
-menu (`checkable_commands_are_listed_in_the_menubar` pins their listing, and
+menu or its submenus (`checkable_commands_are_listed_in_the_menubar` pins their listing, and
 `only_view_toggles_have_check_predicates` pins the set of targets). The breakdown is as follows (as of 2026-10 the number of commands with `checked` is 58. `checked: Some` in `command_registry.rs` is the authority):
 
 | Kind | Items | Owner of the state |
@@ -228,7 +258,7 @@ and both the layout and the hit test draw from it.
   (`folder_view_properties.view_mode` = `"details"` / `"grid"`). `Tree` is outside
   the target of the folder settings.
 - The icon size of the grid has 3 steps: Medium (frame 96px) / Large (144px) / Extra Large (192px) (#883). The switching is by
-  "Medium / Large / Extra Large Icons" of the View menu and **Ctrl+mouse wheel** (details → medium → large → extra large,
+  "Medium / Large / Extra Large Icons" of the View > Icon Size menu and **Ctrl+mouse wheel** (details → medium → large → extra large,
   one step at a time, clamped at both ends), and the step is also saved per folder
   (`folder_view_properties.icon_size` = `"medium"` / `"large"` / `"extra-large"`).
   For the details of the steps, see [listview.md](listview.md).
@@ -269,7 +299,7 @@ temporarily replaces the whole part.
   `wsl://` do not appear, heading and all, when they have 0 children (`pinned://` appears even with 0 pins. `tag://` also appears
   with 0 tags, and is left out, section and all, only when `[tags] enabled = false`). The content of each section is
   left to [treeview.md](treeview.md).
-- It is shown by default (the default of `window.show_tree_view` is `true`). It can be toggled with `3` and the View menu,
+- It is shown by default (the default of `window.show_tree_view` is `true`). It can be toggled with `3` and the View > Layout menu,
   and can also be switched from "View › Layout" of the settings dialog.
 - The top-level sections hidden from the folder tree are saved to `window.hidden_tree_sections`
   (#2999; set in "View › Layout").

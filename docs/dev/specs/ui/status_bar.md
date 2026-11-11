@@ -11,7 +11,7 @@
 
 ### 1.1 Show and hide (#1505)
 
-It can be hidden from the "Status Bar" item of the "View" menu, from the command palette (`toggle-status-bar`), and from "View › Layout" in the settings dialog. The state is held by `LayoutState::show_status_bar` and persisted to `window.show_status_bar` (default `true`). No default key is assigned.
+It can be hidden from the "Status Bar" item of the "View > Layout" menu, from the command palette (`toggle-status-bar`), and from "View › Layout" in the settings dialog. The state is held by `LayoutState::show_status_bar` and persisted to `window.show_status_bar` (default `true`). No default key is assigned.
 
 - `MainWindowLayout::layout_status_bar` calls `ShowWindow(SW_HIDE)` and **returns an occupied height of 0**
   (`layout::status_bar_band_height`). The content grows downward by that amount.
