@@ -1596,6 +1596,17 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_FILE_NEW_WINDOW),
             MenuNode::Separator,
+            // Operations on the files themselves (#3016 moved them from Edit). Edit had mixed the
+            // undo history, these, the clipboard, the selection and the Recycle Bin, and ran off a
+            // 1366x768 screen at 150%; the File menu, which held only 5 items, is where operations
+            // on the selected files belong.
+            MenuNode::Item(IDM_EDIT_COPY),
+            MenuNode::Item(IDM_EDIT_MOVE),
+            MenuNode::Item(IDM_EDIT_DELETE),
+            MenuNode::Item(IDM_EDIT_DELETE_PERMANENT),
+            MenuNode::Item(IDM_EDIT_RENAME),
+            MenuNode::Item(IDM_BATCH_RENAME),
+            MenuNode::Separator,
             // Bulk file creation (#2678). As an item that creates into the current folder, it goes
             // in the same band as creating a shortcut or a link.
             MenuNode::Item(IDM_FILE_BULK_CREATE),
@@ -1653,13 +1664,6 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_EDIT_UNDO),
             MenuNode::Item(IDM_EDIT_REDO),
             MenuNode::Item(IDM_EDIT_UNDO_HISTORY),
-            MenuNode::Separator,
-            MenuNode::Item(IDM_EDIT_COPY),
-            MenuNode::Item(IDM_EDIT_MOVE),
-            MenuNode::Item(IDM_EDIT_DELETE),
-            MenuNode::Item(IDM_EDIT_DELETE_PERMANENT),
-            MenuNode::Item(IDM_EDIT_RENAME),
-            MenuNode::Item(IDM_BATCH_RENAME),
             MenuNode::Separator,
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),
@@ -2655,14 +2659,43 @@ mod tests {
         );
     }
 
-    /// The most rows (items, submenu headings **and separators**) one menu or submenu of the menu
-    /// bar may hold (#3016).
+    /// The height a popup of the menu bar may take at 150% scaling, in physical px (#3016): a
+    /// 1366x768 screen minus the menu bar (its bottom at 74 px) and the taskbar (72 px).
+    const MENU_HEIGHT_LIMIT_PX: usize = 768 - 74 - 72;
+    /// The height of one item row of the real menu at 144 DPI (#3016, measured).
+    const MENU_ITEM_PX: usize = 35;
+    /// The height of one separator row of the real menu at 144 DPI (#3016, measured).
+    const MENU_SEPARATOR_PX: usize = 11;
+    /// The popup's frame, top and bottom together (#3016, measured).
+    const MENU_FRAME_PX: usize = 6;
+
+    /// The height `items` take as a popup at 150% scaling.
     ///
-    /// Measured on the real menu at 144 DPI: every row is about 30 px, **separators included**, so
-    /// counting only the items underestimates the height. At 1366x768 with 150% scaling the room
-    /// below the menu bar (bottom at 74 px) and above the taskbar (72 px) is 622 px, which holds 20
-    /// rows (20 rows measured 610 px; 23 rows, 691 px, ran off).
-    const MENU_ROW_LIMIT: usize = 20;
+    /// The constants come from the real menu bar on a 144 DPI monitor: Edit with 17 items and 3
+    /// separators measured 634 px, View with 16 items and 4 separators 610 px, Tools with 14 and 4
+    /// 540 px — solving these gives 35 px per item and 11 per separator plus a 6 px frame. A row
+    /// count alone misjudges it: Edit and View both had 20 rows, and only Edit ran off.
+    fn popup_height_px(items: &[MenuNode]) -> usize {
+        let separators = items
+            .iter()
+            .filter(|node| matches!(node, MenuNode::Separator))
+            .count();
+        (items.len() - separators) * MENU_ITEM_PX + separators * MENU_SEPARATOR_PX + MENU_FRAME_PX
+    }
+
+    /// The model reproduces the 3 heights it was derived from (#3016), so a change of the constants
+    /// that no longer matches the measurement is caught here rather than trusted.
+    #[test]
+    fn popup_height_model_matches_the_measured_menus() {
+        let rows = |items: usize, separators: usize| -> Vec<MenuNode> {
+            let mut nodes: Vec<MenuNode> = (0..items).map(|_| MenuNode::Item(0)).collect();
+            nodes.extend((0..separators).map(|_| MenuNode::Separator));
+            nodes
+        };
+        assert_eq!(popup_height_px(&rows(17, 3)), 634, "Edit before the fix");
+        assert_eq!(popup_height_px(&rows(16, 4)), 610, "View");
+        assert_eq!(popup_height_px(&rows(14, 4)), 540, "Tools");
+    }
 
     fn entry_count(items: &[MenuNode]) -> usize {
         items
@@ -2691,34 +2724,31 @@ mod tests {
         assert!(seen.len() > 100, "only {} items were seen", seen.len());
     }
 
-    /// Every menu and submenu of the menu bar stays within [`MENU_ROW_LIMIT`] rows (#3016).
+    /// Every menu and submenu of the menu bar fits a 1366x768 screen at 150% scaling (#3016).
     ///
-    /// The Edit / View / Tools menus had grown to 41 / 35 / 33 rows and ran off smaller screens.
-    /// A new item goes into a fitting submenu instead of lengthening the top level.
+    /// The Edit / View / Tools menus had grown to 35 / 32 / 29 entries and ran off smaller
+    /// screens. A new item goes into a fitting submenu instead of lengthening the top level.
     #[test]
-    fn menubar_menus_stay_within_row_limit() {
+    fn menubar_menus_fit_a_small_screen() {
         let mut over = Vec::new();
         for section in MENUBAR {
-            let rows = section.items.len();
-            if rows > MENU_ROW_LIMIT {
-                over.push(format!("{}: {rows}", section.title_key));
+            let height = popup_height_px(section.items);
+            if height > MENU_HEIGHT_LIMIT_PX {
+                over.push(format!("{}: {height} px", section.title_key));
             }
             for node in section.items {
-                if let MenuNode::Submenu { title_key, items } = node
-                    && items.len() > MENU_ROW_LIMIT
-                {
-                    over.push(format!(
-                        "{} > {title_key}: {}",
-                        section.title_key,
-                        items.len()
-                    ));
+                if let MenuNode::Submenu { title_key, items } = node {
+                    let height = popup_height_px(items);
+                    if height > MENU_HEIGHT_LIMIT_PX {
+                        over.push(format!("{} > {title_key}: {height} px", section.title_key));
+                    }
                 }
             }
         }
         assert!(
             over.is_empty(),
-            "menus over the limit of {MENU_ROW_LIMIT} rows, separators included (move items into a \
-             submenu):\n{}",
+            "menus taller than {MENU_HEIGHT_LIMIT_PX} px at 150% (move items into a submenu or \
+             another menu):\n{}",
             over.join("\n")
         );
     }

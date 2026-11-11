@@ -167,7 +167,7 @@ in this order, and a later stage sees the result of the earlier one:
 3. **Pad** - zero-pads the numbers in names so that they have the same number of digits.
 4. **Case** - unchanged, UPPERCASE, lowercase or Title Case.
 
-**How to call it.** *Edit > Batch Rename...*, or `batch-rename` in the command palette (aliases
+**How to call it.** *File > Batch Rename...*, or `batch-rename` in the command palette (aliases
 `bulk-rename` and `bulk`). It has no key of its own, but `R` (and `F2`) with several items selected
 opens the same dialog. From the menu or the palette it opens even for a single item.
 

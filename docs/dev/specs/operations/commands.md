@@ -1907,7 +1907,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 #### Delete Permanently
 
 - **Behavior**: Deletes the selected items without going through the Recycle Bin.
-- **Trigger**: `Ctrl+D` / `Shift+Delete`, *Edit > Delete Permanently* in the menu bar, the command
+- **Trigger**: `Ctrl+D` / `Shift+Delete`, *File > Delete Permanently* in the menu bar, the command
   palette.
 - **Details**:
   - The way the target is chosen is the same as [Delete](#delete) (the checked ones if any, otherwise the
@@ -2178,7 +2178,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 #### Batch Rename
 
 - **Behavior**: Changes the names of the selected items all at once according to rules.
-- **Trigger**: *Edit > Batch Rename...* in the menu bar, the command palette, and a multiple selection
+- **Trigger**: *File > Batch Rename...* in the menu bar, the command palette, and a multiple selection
   with [Rename](#rename) (`R` / `F2`). It has no default key binding. When called from the menu /
   palette, the batch rename dialog opens even if only one item is selected.
 - **Details**:

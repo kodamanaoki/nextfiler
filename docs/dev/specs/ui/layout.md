@@ -129,9 +129,18 @@ the section's `title_key` (`menu-*`), and the wording of each menu item from the
 
 **Submenus (#3016).** A `MENUBAR` section lists `MenuNode::Item` / `Separator` / `Submenu`, so a menu can group related
 commands one level down. Submenus are **one level only** (a submenu does not contain another submenu), each is non-empty,
-and **no menu or submenu has more than 20 rows, separators included** (`menubar_submenus_are_one_level_and_non_empty` and
-`menubar_menus_stay_within_row_limit` pin these; on the real menu a separator is as tall as an item, about 30 px at 150%,
-and 20 rows is what fits below the menu bar of a 1366x768 screen at 150%. Synchronize Folders moved from Edit to Tools for this), which keeps every menu short enough to scan without scrolling. The submenus are:
+and **every menu and submenu fits a 1366x768 screen at 150%**: 622 px between the menu bar (bottom at 74 px) and the
+taskbar (72 px). The height is modeled from the real menu at 144 DPI — 35 px per item, 11 px per separator and a 6 px
+frame, solved from three measured menus (`popup_height_model_matches_the_measured_menus`) — because a row count alone
+misjudges it (Edit and View both had 20 rows, and only Edit, with more items, ran off). `menubar_submenus_are_one_level_and_non_empty`
+and `menubar_menus_fit_a_small_screen` pin these.
+
+To get there, two kinds of commands also left the Edit menu, which had mixed the undo history, operations on the files,
+the clipboard, the selection and the Recycle Bin: **Copy / Move / Delete / Delete Permanently / Rename / Batch Rename went
+to the File menu** (operations on the selected files; File held only 5 items, and Batch Rename's access key became `A`
+there, as Create Multiple Files keeps `B`), and **Synchronize Folders went to Tools**, next to Compare with Diff Tool.
+Edit now holds the undo history, the clipboard (with Copy Path) and the Select and Mark / Recycle Bin submenus. The
+submenus are:
 
 | Menu | Submenus |
 | --- | --- |
