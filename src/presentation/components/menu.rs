@@ -1700,6 +1700,7 @@ const MENUBAR: &[MenuSection] = &[
                     MenuNode::Item(IDM_COMPARE_MARK),
                 ],
             },
+            MenuNode::Separator,
             // Recycle Bin (#1326 / #3016). Restore and restore all are enabled only while the
             // Recycle Bin is open, and are lined up dimmed otherwise (`apply_menu_enable`). The 3
             // items are about the Recycle Bin alone, so they are grouped.

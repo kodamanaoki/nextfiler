@@ -294,6 +294,9 @@ menu-batch-rename = Batch Rename(&B)...
 menu-clipboard-copy = Copy to Clipboard(&K)
 menu-clipboard-cut = Cut to Clipboard(&T)
 menu-copy-path-submenu = Copy Path(&P)
+# Submenu headings of the menu bar (#3016). Since then an access key only has to be unique within
+# its own menu or submenu; the notes in this catalog that call a letter "free in the View / Tools
+# menu" record the state when that key was chosen, before the items moved into submenus.
 menu-mark-submenu = Select and Mark(&S)
 menu-recycle-bin-submenu = Recycle Bin(&N)
 menu-layout-submenu = Layout(&L)

@@ -134,7 +134,7 @@ and **no menu or submenu has more than 20 entries** (`menubar_submenus_are_one_l
 
 | Menu | Submenus |
 | --- | --- |
-| Edit | Copy Path (the same `COPY_PATH_SUBMENU` sequence as the list's context menu, so the 5 spelling variants and Copy Directory Tree are reachable here too) / Select and Mark (Select All and the mark commands) / Recycle Bin (Restore / Restore All / Empty Recycle Bin) |
+| Edit | Copy Path (the same `COPY_PATH_SUBMENU` sequence as the list's context menu, so the 5 spelling variants and Copy Folder Structure (Relative) are reachable here too) / Select and Mark (Select All and the mark commands) / Recycle Bin (Restore / Restore All / Empty Recycle Bin) |
 | View | Layout (pane split, tree and tree lock, toolbar / folder bar / status bar) / Preview and Details / Icon Size / Filter / Archive |
 | Tools | Folder Analysis / Verification / Modify Files / Drives |
 

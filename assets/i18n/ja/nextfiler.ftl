@@ -295,6 +295,9 @@ menu-batch-rename = 一括リネーム(&B)...
 menu-clipboard-copy = クリップボードにコピー(&K)
 menu-clipboard-cut = クリップボードに切り取り(&T)
 menu-copy-path-submenu = パスのコピー(&P)
+# メニューバーのサブメニュー見出し（#3016）。以後アクセスキーは自分のメニュー・サブメニューの中で
+# 一意なら足りる。このカタログで「表示メニュー／ツールメニューで空いている」と書いた注記は、
+# 項目がサブメニューへ移る前、そのキーを選んだ時点の状態を記録したもの。
 menu-mark-submenu = 選択とマーク(&S)
 menu-recycle-bin-submenu = ごみ箱(&N)
 menu-layout-submenu = レイアウト(&L)
