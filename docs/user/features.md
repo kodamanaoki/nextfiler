@@ -208,7 +208,7 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 - *Edit > Select and Mark > Mark by Folder Comparison...*, or `compare-mark` in the palette (aliases `diff` and
   `compare-folders`). It has no default key, and a key you assign to it works only while the list
   has the focus.
-- *Edit > Synchronize Folders...*, or `sync-folders` in the palette (alias `mirror`). It has no
+- *Tools > Synchronize Folders...*, or `sync-folders` in the palette (alias `mirror`). It has no
   default key.
 
 **Good to know.**

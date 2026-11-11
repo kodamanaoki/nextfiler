@@ -1700,7 +1700,6 @@ const MENUBAR: &[MenuSection] = &[
                     MenuNode::Item(IDM_COMPARE_MARK),
                 ],
             },
-            MenuNode::Separator,
             // Recycle Bin (#1326 / #3016). Restore and restore all are enabled only while the
             // Recycle Bin is open, and are lined up dimmed otherwise (`apply_menu_enable`). The 3
             // items are about the Recycle Bin alone, so they are grouped.
@@ -1712,8 +1711,6 @@ const MENUBAR: &[MenuSection] = &[
                     MenuNode::Item(IDM_EDIT_EMPTY_RECYCLE_BIN),
                 ],
             },
-            MenuNode::Separator,
-            MenuNode::Item(IDM_FOLDER_SYNC),
         ],
     },
     MenuSection {
@@ -1876,6 +1873,10 @@ const MENUBAR: &[MenuSection] = &[
             // dialog that targets the selected items.
             MenuNode::Item(IDM_TOOLS_SORT_SIMILAR),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
+            // Folder sync (#3016 moved it from Edit). It compares two folders and copies the
+            // differences, the same "compare the two sides" band as the diff tool; in Edit it was
+            // the row that made the menu run off a 1366x768 screen at 150%.
+            MenuNode::Item(IDM_FOLDER_SYNC),
             MenuNode::Separator,
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // The administrator version and Explorer (#1360). Placed right after the normal
@@ -2654,12 +2655,14 @@ mod tests {
         );
     }
 
-    /// The most entries (items and submenu headings, separators excluded) one menu or submenu of
-    /// the menu bar may hold (#3016).
+    /// The most rows (items, submenu headings **and separators**) one menu or submenu of the menu
+    /// bar may hold (#3016).
     ///
-    /// At 1366x768 with 150% scaling the work area below the menu bar is about 450 DIP, and a menu
-    /// row is about 20 DIP, so a menu longer than this runs off the screen and has to scroll.
-    const MENU_ENTRY_LIMIT: usize = 20;
+    /// Measured on the real menu at 144 DPI: every row is about 30 px, **separators included**, so
+    /// counting only the items underestimates the height. At 1366x768 with 150% scaling the room
+    /// below the menu bar (bottom at 74 px) and above the taskbar (72 px) is 622 px, which holds 20
+    /// rows (20 rows measured 610 px; 23 rows, 691 px, ran off).
+    const MENU_ROW_LIMIT: usize = 20;
 
     fn entry_count(items: &[MenuNode]) -> usize {
         items
@@ -2688,30 +2691,34 @@ mod tests {
         assert!(seen.len() > 100, "only {} items were seen", seen.len());
     }
 
-    /// Every menu and submenu of the menu bar stays within [`MENU_ENTRY_LIMIT`] (#3016).
+    /// Every menu and submenu of the menu bar stays within [`MENU_ROW_LIMIT`] rows (#3016).
     ///
-    /// The Edit / View / Tools menus had grown to 35 / 32 / 29 entries and ran off smaller
-    /// screens. A new item goes into a fitting submenu instead of lengthening the top level.
+    /// The Edit / View / Tools menus had grown to 41 / 35 / 33 rows and ran off smaller screens.
+    /// A new item goes into a fitting submenu instead of lengthening the top level.
     #[test]
-    fn menubar_menus_stay_within_entry_limit() {
+    fn menubar_menus_stay_within_row_limit() {
         let mut over = Vec::new();
         for section in MENUBAR {
-            let count = entry_count(section.items);
-            if count > MENU_ENTRY_LIMIT {
-                over.push(format!("{}: {count}", section.title_key));
+            let rows = section.items.len();
+            if rows > MENU_ROW_LIMIT {
+                over.push(format!("{}: {rows}", section.title_key));
             }
             for node in section.items {
-                if let MenuNode::Submenu { title_key, items } = node {
-                    let count = entry_count(items);
-                    if count > MENU_ENTRY_LIMIT {
-                        over.push(format!("{} > {title_key}: {count}", section.title_key));
-                    }
+                if let MenuNode::Submenu { title_key, items } = node
+                    && items.len() > MENU_ROW_LIMIT
+                {
+                    over.push(format!(
+                        "{} > {title_key}: {}",
+                        section.title_key,
+                        items.len()
+                    ));
                 }
             }
         }
         assert!(
             over.is_empty(),
-            "menus over the limit of {MENU_ENTRY_LIMIT} entries (move items into a submenu):\n{}",
+            "menus over the limit of {MENU_ROW_LIMIT} rows, separators included (move items into a \
+             submenu):\n{}",
             over.join("\n")
         );
     }

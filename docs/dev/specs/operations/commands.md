@@ -4642,7 +4642,7 @@ local side is passed as it is.
 
 - **Behavior**: Takes the folder of the active pane as the sync source and the opposite pane as the sync
   destination, previews the differences, and then transfers them together.
-- **Trigger**: "Edit > Synchronize Folders..." in the menu bar and the command palette. It has no default
+- **Trigger**: "Tools > Synchronize Folders..." in the menu bar and the command palette. It has no default
   key binding.
 - **Details**:
   - It can be executed **only in 2-pane display.** In single-pane it reports with a toast and does

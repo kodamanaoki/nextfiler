@@ -129,8 +129,9 @@ the section's `title_key` (`menu-*`), and the wording of each menu item from the
 
 **Submenus (#3016).** A `MENUBAR` section lists `MenuNode::Item` / `Separator` / `Submenu`, so a menu can group related
 commands one level down. Submenus are **one level only** (a submenu does not contain another submenu), each is non-empty,
-and **no menu or submenu has more than 20 entries** (`menubar_submenus_are_one_level_and_non_empty` and
-`menubar_menus_stay_within_entry_limit` pin these), which keeps every menu short enough to scan without scrolling. The submenus are:
+and **no menu or submenu has more than 20 rows, separators included** (`menubar_submenus_are_one_level_and_non_empty` and
+`menubar_menus_stay_within_row_limit` pin these; on the real menu a separator is as tall as an item, about 30 px at 150%,
+and 20 rows is what fits below the menu bar of a 1366x768 screen at 150%. Synchronize Folders moved from Edit to Tools for this), which keeps every menu short enough to scan without scrolling. The submenus are:
 
 | Menu | Submenus |
 | --- | --- |
