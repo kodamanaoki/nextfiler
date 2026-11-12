@@ -677,7 +677,7 @@ status-folder-size-masked = Tamanho da pasta {$size} (máscara {$mask})
 status-folder-size-masked-partial = Tamanho da pasta {$size} (máscara {$mask}, parcialmente ilegível)
 status-folder-size-masked-computing = Calculando tamanho da pasta... {$size} (máscara {$mask})
 folder-size-with-allocated = {$size} ({$allocated} em disco)
-folder-size-with-allocated-dedup = {$size} ({$allocated} em disco, links físicos duplicados excluídos: {$links})
+folder-size-with-allocated-dedup = {$size} ({$allocated} em disco, links físicos duplicados deixados de fora: {$links})
 status-disk = Livre: {$free} / {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filtro (ex.: *.jpg size:>1MB m/…/)
@@ -1436,10 +1436,7 @@ error-no-media-in-drive = Não há disco na unidade {$name}. Insira um disco e t
 error-device-busy = O dispositivo {$name} está ocupado com outra transferência e não pode ser lido agora. Tente novamente depois que a transferência terminar.
 error-device-unresponsive = O dispositivo {$name} não está respondendo. Se outro app o estiver mantendo aberto, feche esse app e tente novamente. Se ainda não for possível abri-lo, desbloqueie o dispositivo e reconecte o cabo USB.
 error-connection-not-registered = Você ainda não está conectado a {$endpoint} (a conexão ou as credenciais podem não estar salvas). Conecte-se a ele pelo menu Rede.
-error-connection-ambiguous = { $count ->
-    [one] { $count } conexão está salva para {$endpoint}. Inclua o nome de usuário (o ID da chave de acesso no S3) no endereço para escolher uma.
-   *[other] { $count } conexões estão salvas para {$endpoint}. Inclua o nome de usuário (o ID da chave de acesso no S3) no endereço para escolher uma.
-}
+error-connection-ambiguous = Conexões salvas para {$endpoint}: {$count}. Inclua o nome de usuário (o ID da chave de acesso no S3) no endereço para escolher uma.
 cloud-google-drive-credentials-title = Credenciais do Google Drive
 cloud-box-credentials-title = Credenciais do Box
 cloud-dropbox-credentials-title = Credenciais do Dropbox
@@ -1710,10 +1707,7 @@ error-detail-credential-decrypt-failed = Não foi possível descriptografar as c
 error-detail-mega-credentials-rejected = O MEGA rejeitou o e-mail, a senha ou o código de dois fatores
 error-detail-mega-storage-quota = A cota de armazenamento do MEGA foi excedida. Libere espaço ou altere seu plano. ({$detail})
 error-detail-mega-transfer-quota = A cota de transferência do MEGA foi excedida ({$detail})
-error-detail-mega-transfer-quota-wait = A cota de transferência do MEGA foi excedida. Tente novamente em { $seconds ->
-    [one] { $seconds } segundo
-   *[other] { $seconds } segundos
-}. ({$detail})
+error-detail-mega-transfer-quota-wait = A cota de transferência do MEGA foi excedida. Tente novamente em {$seconds} s. ({$detail})
 error-detail-mega-blocked = O recurso ou a conta está bloqueado pelo MEGA ({$detail})
 error-detail-mega-integrity = Os dados falharam na verificação de integridade ({$detail})
 error-detail-mega-proof-of-work = Não foi possível concluir a prova de trabalho exigida pelo MEGA. Tente novamente mais tarde.
@@ -3028,14 +3022,8 @@ file-type-summary-col-share = Proporção
 file-type-summary-kind-folder = Pastas
 file-type-summary-kind-no-extension = Sem extensão
 file-type-summary-selection-only = Somente itens selecionados(&S)
-file-type-summary-total = { $count ->
-    [one] { $count } item / { $size } no total
-   *[other] { $count } itens / { $size } no total
-}
-file-type-summary-total-with-folders = { $count ->
-    [one] { $count } item / { $size } no total (pastas: { $folders }; o conteúdo delas não é contado à parte)
-   *[other] { $count } itens / { $size } no total (pastas: { $folders }; o conteúdo delas não é contado à parte)
-}
+file-type-summary-total = Itens: { $count } / Tamanho total: { $size }
+file-type-summary-total-with-folders = Itens: { $count } / Tamanho total: { $size } (pastas: { $folders }; o conteúdo delas não é contado à parte)
 file-type-group-executable = Executável
 file-type-group-image = Imagem
 file-type-group-audio = Áudio
