@@ -1221,7 +1221,8 @@ For the test policy, test categories and test-related files, see the [Developer 
 - [Command Specification](specs/operations/commands.md) - Meaning and behavior of each command
 - [Key Bindings](specs/operations/keyboard.md) - List of keyboard shortcuts
 - [Developer Guide](development/guide.md) - Coding conventions and test strategy
-- [TODO](development/todo.md) - List of unimplemented features
+- [Unimplemented features](development/todo.md) - Only what is not implemented yet, and what was
+  deliberately deferred with the reason
 
 ---
 

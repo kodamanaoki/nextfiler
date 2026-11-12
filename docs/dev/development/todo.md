@@ -1,68 +1,31 @@
-# NextFiler TODO List
+# Unimplemented features
 
-## 🧪 Testing
+This file lists only what NextFiler does **not** do yet. Implemented features are described in the
+[feature list](../specs/features.md) and the [user feature guide](../../user/features.md), and are
+not repeated here. When an item is implemented, delete its row instead of checking it off.
 
-## 🔧 Refactoring
+Each row names what already exists (so the gap is not mistaken for the whole feature) and what is
+missing.
 
-## 📚 Documentation
+## Not implemented
 
-## 🚀 Features
+| Feature | What exists today | What is missing |
+| --- | --- | --- |
+| **Two-way synchronization** | Folder synchronization is one-way, with the active pane as the source of truth ("Update" / "Mirror", #940). The direction of a single row can be reversed by hand in the preview (#1383) | A two-way mode that decides the direction of every row by itself and propagates deletions. Telling "deleted on one side" from "created on the other" needs a record of the previous state, which `folder_sync.rs` does not keep |
+| **Color themes** | Light / dark / follow the system; the accent color follows the OS setting (#671). Individual colors — alternating rows, per-extension colors, tag colors — can be set one by one | An accent color, or a whole palette, chosen by the user. `[theme]` has no key for it |
+| **Background image** | Nothing. The window background is either the theme color or the system backdrop (Mica, #822) | Setting an image as the window background, with opacity adjustment and the like |
+| **Automatic color by path** | A tab color and a custom name are chosen by the user per location and saved in `tab_decorations` (#1437). An entry applies to exactly that location | Rules that color the tab or the background by a path condition — everything under a folder, or a pattern — without picking each location by hand (production environments, system folders and so on) |
+| **Pane layout presets** | Tab sets (#1396) save and restore by name the tabs of each pane, the locks, the active tab and pane, and whether the window has one pane or two | Saving the rest of the layout under a name and switching to it at once: whether the tree is shown, the splitter positions, and the Preview Pane / information pane |
+| **Switching tabs with the right button + wheel** | The wheel over the tab bar scrolls an overflowing row of tabs sideways (#1257). Mouse gestures (#1436) are sequences of directions and have no wheel vocabulary | Switching to the previous / next tab by turning the wheel while the right button is held down |
 
-### General features
-- [x] **Bookmarks**: a feature to register frequently visited paths and jump to them (called *registered folders* in the code: `registered_folder_manager.rs`; the Bookmarks panel in Settings)
-- [x] **Command palette**: pressing the `:` key while the list or tree has focus opens the address bar's command mode, and searches for and runs the commands that can be run in the current context among those listed in the palette (`Command::in_palette`) (#42). Commands with `in_palette: false`, and commands that are disabled for the current selection or path, do not appear as candidates
-- [x] **Key bindings**: change the keyboard shortcut of every command (`command_registry::COMMANDS`) in `[keybindings]` of `config.toml` (#41 / #1530). Reserved keys (`/` `:` `S` without `Ctrl` (including combinations with `Shift` / `Alt`), `Enter`/`Esc`/`Tab`/`Backspace`, the incremental-search start modifier + a letter (by default `Shift` + a letter (`Ctrl` + a letter before #2585); the start modifier can be changed in `[incremental_search]`; #1380), `Ctrl+Alt` + a letter (AltGr), `Alt+F4`/`Alt+Space`) are fixed, and assigning them is ignored. A lone `PageUp`/`PageDown` became assignable in #1575
-- [x] **Pinned folders**: pin a folder with `^` and reach it from the "Pinned" section of the tree (`pinned://`) (#657)
+## Deferred by decision
 
-### File operations
+These were looked at and deliberately put off. Read the reason before proposing one again.
 
-- [x] **Undo/Redo**: renaming, creating (folder / file / duplicate), deleting, copying, moving, creating shortcuts, batch rename, and bulk attribute/timestamp changes are recorded in the unified history, and **only those that satisfy the reversibility condition** can be undone and redone (#541). Except for attribute/timestamp changes, the requirement is a local FS that has a Recycle Bin (a move across file systems alone is reversible as an exception, because it goes through the transfer route that moves things back); transfers that involved an overwrite, permanent deletion, and deletion on the cloud are only recorded and cannot be undone. For an operation that partly failed, only the completed part that satisfies the reversibility condition can be undone (#544)
-- [x] **Advanced batch rename**: applies regular-expression and wildcard replacement, sequence numbers and zero-padding, and case conversion, with a real-time preview (#43 / #934-#938)
-- [x] **Directory comparison**: with two panes shown, compares left and right, and marks together the items that are missing, newer in this pane, or different in size (`compare-mark`. #861. The default key `W` was removed in #1525)
-- [x] **Folder synchronization (one-way)**: synchronizes with the left (the active pane) as the source of truth to the right, by "Update" / "Mirror". A preview is shown before execution (#940)
-- [ ] **Two-way synchronization**: not supported, because propagating deletions requires a record of the previous state (future scope of `folder_sync.rs`)
-- [x] **Quick preview**: quickly previews the contents of a file in the Preview Pane (`F3`. #795 / #796 / #849. #1531 removed the Quick Look popup #40 and unified it here). Images, text and code are drawn natively, and everything else is left to the OS `IPreviewHandler` (PDF and so on. #849)
-- [x] **Folder size calculation**: obtains the total size of the selected items, counting down into their contents on demand (menu "Tools > Folder Analysis > Calculate Folder Size". #39). The total appears in the status bar, and the value for each target appears in the Size column of its row (if sorted by the Size column, the calculated row moves to the position of its actual size. #1426). The scan is a job on the Concurrent lane; no progress dialog is shown, and progress along the way appears in the status bar. It is interrupted by navigating or recalculating. Every FS that has `list_directory` is a target, and it does not descend into name-surrogate reparse points (it does descend into cloud placeholders. #1481. It also does not descend into reparse folders whose contents cannot be read transparently, such as DFS links. #2409. If there is a branch that could not be read or a link that was skipped, "partly unreadable" is appended). "Calculate Usage on Disk" also obtains the occupied size (a hard link counted once) and shows it alongside in the status bar (local only. #1481). The result is persisted in the cache `folder_sizes.toml`, and on redisplay and after the next launch it is shown in the Size column in a pale color with a `≈` prefix (it is invalidated when a change directly under the displayed folder is seen by the watcher; changes in deeper levels are not detected. #1415)
-- [x] **File type summary**: a read-only dialog that counts the current list (the selected items, if there is a selection) by extension and lists the count, the total size, the share of size, and the group (Executable / Image / Audio / Video / Document / Archive) (menu "Tools > Folder Analysis > File Type Summary...". #1467). It only **folds already-enumerated items** and has no I/O, so it has neither a job nor progress and works on any FS that can show a list. What it counts are the rows being displayed after the filter is applied, and `..` is not counted. A folder is one row and its contents are not counted (that is the role of #39). The group table is shared with the per-extension coloring (#865) and the search `type=` (#650)
-- [x] **File list export**: writes the current list (the checked items, if any are checked) to CSV / TSV (menu "Tools > Folder Analysis > Export File List..." and `export-list`. #1366). The columns, the format, the BOM and recursion into subfolders are chosen in the dialog, and the writing is a job on the Concurrent lane (with progress and cancellation; it is replaced via a temporary file). The target is the set of checks, or, if there are none, all displayed rows (excluding `..`). It can also be used from search results and aggregated lists across locations
-- [x] **Duplicate file search**: a "Duplicate Files" dialog that recursively scans under a specified folder and lists the files whose **contents are identical**, grouped into sets (#879). The decision is a staged comparison of size → hash of the first 64 KiB → hash of the whole file (SHA-256), and only the sets that matched at the previous stage move on to the next. The scan is a job (with progress and cancellation), and from the result it leads to "select all but the first of each set" → delete (to the Recycle Bin, with Undo)
-- [x] **Restore from the Recycle Bin**: while the Recycle Bin is open (including search results based at the Recycle Bin), restores the selected items to their original paths ("Restore" and "Restore All". Left to the shell's `undelete` verb. #1326 / #1586 / #1784)
-- [ ] **Clipboard history (copy queue)**: a multi-stage copy queue that manages files copied several times as a list and lets you choose from the history at the paste destination
-- [x] **File hash display**: the "Verify Files" dialog, which computes and lists the MD5 / SHA-1 / SHA-256 of the selected files, and lets you compare them with a hash published by the distributor and copy them to the clipboard (#643). Every FS that can open a read stream (local / inside an archive / cloud / SFTP / FTP / WebDAV) is a target, and the computation is a job (with progress and cancellation). Verification of the digital signature (Authenticode) (#1240) is also in the same dialog, and shows the signer, the certificate chain, the timestamp, and the trust decision of `WinVerifyTrust` (local only, because `WinVerifyTrust` requires a real file path)
-- [x] **Creating checksum files and bulk verification**: writes `.sha256` / `.sha1` / `.md5` / `.sfv` from the selected files (combined into one / one per file), and checks in bulk all the files written in a checksum file against the current folder, listing OK / Mismatch / Missing / Unreadable (#1391, the counterpart of Total Commander's `cm_CRCcreate` / `cm_CRCcheck`). It reads the GNU coreutils / BSD / SFV formats, and decides the algorithm from the number of digits on each line
-- [x] **Batch attribute change**: a dialog that changes together the read-only, hidden, system and archive attributes of multiple files (#1464 added not-indexed, compressed and encrypted) with three-state checkboxes (set / clear / leave unchanged) (#939). Only the local FS has attribute bits, and an unsupported FS either returns `Unsupported` (Graph / Box / Google Drive) or ignores the change and treats it as a success (Dropbox / WebDAV / connection file systems)
-
-### File system extensions
-- [x] **Shell namespace**: browsing support for the shell namespace (Recycle Bin, This PC, etc.) (`shell_filesystem.rs`)
-- [x] **Archives**: browse the contents of an archive as a folder (ZIP/RAR/7z/tar family/gz/bz2/xz/zst/lz4/CAB/ISO/LZH. A ZIP that is a physical archive is writable = #1477; nested archives and everything other than ZIP are read-only)
-- [x] **Cloud storage**: supports SharePoint / OneDrive (Business and Personal) / Google Drive / Dropbox / Box (each service can be enabled or disabled in the settings, and all are disabled by default). iCloud Drive is out of scope because there is no public API for third parties (#408 study closed), and the synced folder of iCloud for Windows is treated as local
-- [x] **Network protocols**: supports SMB (UNC paths) / SFTP (`sftp://`. #539) / FTP and FTPS (`ftp://` / `ftps://`. #871) / WebDAV (`webdav://` / `davs://`. #870) / S3 and S3-compatible (`s3://` / `s3http://`. #407) / Seafile (`seafile://` / `seafilehttp://`. #2537) / MEGA (`mega://`. #2536)
-- [x] **Portable devices (MTP/PTP)**: browse, copy, create folders in, rename and delete on a smartphone or digital camera connected over USB as `wpd://<device name>/<storage>/…` (the "Devices" section of the tree, `devices://`. #1401). Connecting and disconnecting are reflected automatically in the tree and in `devices://` (`WM_DEVICECHANGE`. #2758). Thumbnails and native Copy/Move are out of scope
-- [x] **Search folders**: treats search results as a virtual folder (`search://`) that can be followed as is. Pressing the `S` key while the list or tree has focus opens the address bar's search mode (#482 / #649)
-- [x] **File tagging**: tagging files and folders independently of the OS hierarchy, and extracting by tag (#1317 / #1318 / #1319 / #1410 / #1455 / #1769). You assign colored tags, and `tag://{id}` lists the items carrying that tag across locations. It has quick assignment and clear-all from the keyboard, automatic assignment rules, and temporary tags ([File tags](../specs/ui/tags.md))
-
-### Search and filter
-- [x] **Incremental filter**: pressing the `/` key while the list or tree has focus opens the address bar's filter mode, and narrows the displayed entries in real time (#642). When the tree has focus, it narrows the tree (#1447)
-- [x] **Content search (full-text search)**: with the `content:` token (`&content=` in a URL), searches including the **contents of files** and shows the results as a list (#800). The text scan is our own implementation and does not use the Windows Search index
-
-### Session and state management
-- [x] **Saving and restoring the session**: saves the tab list, the active tab and the pane configuration (two panes / tree / splitter / Preview Pane) at exit to `config.toml`, and restores them at the next launch. What is saved is **local tabs (`Physical` and not SMB) and `tag://{id}` tabs**, and cloud / Shell / SMB tabs are excluded. The lock state of tabs is also saved (#1395). If no local tab remains on one side, it collapses to a single pane, and if none remain on either side, it starts with the default `C:\`. The display mode and sort state are held by the per-folder view properties (#478). The location to open at startup can be chosen from restoring the previous one, a fixed folder, or the Home view (#1472, `startup_location`)
-- [ ] **Pinned tabs**: a feature to fix a tab so that it is always shown across sessions (a different concept from bookmarks). With tab locking (#1395), pinning that cannot be closed and saving across sessions (`left_locked_tabs` / `right_locked_tabs`) are already implemented
-
-### Internationalization (i18n)
-
-### UI/UX improvements
-- [x] **Appearance**: applying a modern design such as Fluent 2 or Material Design. The migration to Windows 11 Fluent Design compliance (#670) has applied color tokens, Fluent glyphs, typography, Mica, rounded selection, breadcrumbs, the command bar, the context menu, the status bar, the finishing of the tab bar (#679), the Home view (#681), and motion (#682)
-- [x] **Theme support**: a switch between dark mode and light mode (`theme.rs`, `dark_mode.rs`, the Theme panel in Settings)
-- [ ] **Color themes**: user customization of the accent color and so on (currently it only follows the system accent color. #671)
-- [ ] **Background image**: setting an image on the window background (with opacity adjustment and so on)
-- [x] **Tab color and custom name**: puts a color band on the bottom edge of a tab and renames the tab (context menu. Saved per path in `tab_decorations` of `config.toml`. #1437)
-- [ ] **Automatic background color change based on path**: automatically changing the tab or background color based on particular paths (production environments, system folders, etc.) (the color of #1437 is chosen by the user per location, and is not automatically applied by a path condition)
-- [ ] **Stronger command bar**: increase the kinds of command buttons available by default, so that more operations can be run with one click
-- [ ] **Toolbar customization**: a feature that lets the user freely place and change the buttons shown on the toolbar (command bar), and save and restore that setting
-- [ ] **Saving pane layout presets**: a feature to save a layout configuration such as left/right panes and the tree view as a named preset and switch to it instantly (related: tab sets (#1396) save and restore the arrangement of tabs by name, and the pane configuration itself is out of scope)
-- [x] **Side button support**: moving through the navigation history with the back/forward side buttons (`XBUTTON1` / `XBUTTON2`) (#900)
-- [x] **Mouse gestures**: with the right button held down on the margin of the list or tree (optionally on a row too, in the settings), move up, down, left or right, and run the command for the sequence of directions when you release (by default left = Back, right = Forward, up = Go to the parent folder. `[mouse_gestures]`. #1436)
-- [ ] **Switching tabs with right button + wheel**: a tab-switching feature using the wheel, separate from mouse gestures (not implemented. The wheel on the tab bar is already implemented as an operation that scrolls the overflowing row of tabs sideways = #1257. It is not tab switching)
-
-## 🐛 Bug Fixes
+| Feature | What exists today | Reason for deferring |
+| --- | --- | --- |
+| **Pause and resume of copy / move jobs** | A job can be canceled, and waiting jobs are listed | `IFileOperation` has no way to suspend. Only the streaming route could be stopped, so the same "pause" button would work across clouds and not for local-to-local ([job_queue_visibility.md](../architecture/job_queue_visibility.md#deferred)) |
+| **Scripting and macro recording** | User-defined commands launch external programs with argument macros (#1344) and can chain built-in commands with `steps` (#1536) | A scripting language and the recording of operations are far larger than the uses seen so far justify |
+| **NFS** | — | Little demand for an NFS client on Windows |
+| **Azure Blob Storage** | — | A developer-oriented store; S3 and S3-compatible storage (#407) covers the object-storage use |
+| **Proton Drive** | — | There is no official public API for third parties |
