@@ -65,8 +65,8 @@ const BUTTON_BOTTOM_MARGIN: i32 = 12;
 // the same height, so the layout constants are shared and **only the vertical position is a
 // function of the row number**.
 const EXTRA_ROW_GAP: i32 = 10;
-/// Wide enough for the longest label of every catalog on one line (#2988).
-const EXTRA_LABEL_W: i32 = 84;
+/// Wide enough for the longest label of every catalog on one line (#2988); fr `Mot de passe` (#3020).
+const EXTRA_LABEL_W: i32 = 100;
 const EXTRA_LABEL_GAP: i32 = 8;
 const EXTRA_CONTROL_H: i32 = 24;
 /// The height of the slot one row takes (#2988). A check box wraps (`BS_MULTILINE`) and the longest

@@ -88,8 +88,9 @@ const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
 // Layout constants (at 96 DPI)
 /// Width of this dialog. The common `DIALOG_WIDTH` (400) cannot fit four buttons in a row, and
-/// since #2988 the four buttons each have the width their caption needs ([`button_width`]).
-const DIALOG_WIDTH: i32 = 610;
+/// since #2988 the four buttons each have the width their caption needs ([`button_width`]). 624
+/// since the fr Keep both grew to 172 (#3020).
+const DIALOG_WIDTH: i32 = 624;
 const MARGIN: i32 = 16;
 /// Height of the heading (2 lines). 36 → 40 (#2988): two lines of the dialog font did not fit.
 const HEADING_HEIGHT: i32 = 40;
@@ -289,13 +290,14 @@ fn button_ids(multi: bool) -> Vec<i32> {
 }
 
 /// The width of a button (at 96 DPI) (#2988). Each caption gets what it needs in the longest
-/// catalog; pinned by `overwrite_confirm_text_fits_every_catalog`.
+/// catalog; pinned by `overwrite_confirm_text_fits_every_catalog`. Keep both is 172 for the fr
+/// caption (#3020).
 fn button_width(id: i32) -> i32 {
     use crate::presentation::constants::id as const_id;
     match id {
         const_id::ID_OK => 150,
         ID_SKIP => 140,
-        ID_KEEP_BOTH => 160,
+        ID_KEEP_BOTH => 172,
         _ => BUTTON_WIDTH,
     }
 }
