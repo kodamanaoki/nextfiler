@@ -26,9 +26,10 @@
 use nextfiler::infrastructure::auth::oauth_callback_page::{CallbackOutcome, response_for};
 use nextfiler::infrastructure::i18n::{self, APP_NAME, contains_japanese};
 
-/// One outcome and its heading in en, ja, zh-CN, de, ko, es and pt-BR.
+/// One outcome and its heading in en, ja, zh-CN, de, ko, es, pt-BR and fr.
 type Case = (
     CallbackOutcome,
+    &'static str,
     &'static str,
     &'static str,
     &'static str,
@@ -54,6 +55,7 @@ fn cases() -> Vec<Case> {
             "인증 완료",
             "Autenticación completada",
             "Autenticação concluída",
+            "Authentification terminée",
         ),
         (
             CallbackOutcome::Denied,
@@ -64,6 +66,7 @@ fn cases() -> Vec<Case> {
             "인증이 취소됨",
             "Autenticación cancelada",
             "Autenticação cancelada",
+            "Authentification annulée",
         ),
         (
             CallbackOutcome::Failed("boom".to_string()),
@@ -74,13 +77,17 @@ fn cases() -> Vec<Case> {
             "인증을 완료할 수 없음",
             "No se pudo completar la autenticación",
             "Não foi possível concluir a autenticação",
+            // The page escapes the apostrophe (`&#39;`).
+            "L&#39;authentification n&#39;a pas pu être terminée",
         ),
     ]
 }
 
 #[test]
 fn every_page_is_rendered_in_the_current_locale() {
-    for (outcome, en_title, ja_title, zh_title, de_title, ko_title, es_title, pt_title) in cases() {
+    for (outcome, en_title, ja_title, zh_title, de_title, ko_title, es_title, pt_title, fr_title) in
+        cases()
+    {
         // --- en ---
         i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
@@ -211,6 +218,23 @@ fn every_page_is_rendered_in_the_current_locale() {
             "{outcome:?}: the lang attribute is not pt-BR"
         );
 
+        // --- fr ---
+        i18n::change_language(Some("fr".to_string())).expect("switching to fr should succeed");
+        let fr = response_for(&outcome);
+
+        assert!(
+            fr.contains(fr_title),
+            "{outcome:?}: the fr wording was not drawn from the catalog:\n{fr}"
+        );
+        assert!(
+            fr.contains("Vous pouvez fermer cet onglet manuellement."),
+            "{outcome:?}: the fr hint was not drawn from the catalog:\n{fr}"
+        );
+        assert!(
+            fr.contains("lang=\"fr\""),
+            "{outcome:?}: the lang attribute is not fr"
+        );
+
         // `<title>` and the heading come from the same key. Translated separately, forgetting to
         // translate only one of them splits the locale within a single page (the cause of the
         // filing).
@@ -222,6 +246,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("ko", &ko),
             ("es", &es),
             ("pt-BR", &pt),
+            ("fr", &fr),
         ] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
@@ -245,6 +270,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("ko", &ko),
             ("es", &es),
             ("pt-BR", &pt),
+            ("fr", &fr),
         ] {
             assert!(
                 page.contains(APP_NAME),
@@ -266,6 +292,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("ko", &ko),
             ("es", &es),
             ("pt-BR", &pt),
+            ("fr", &fr),
         ] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
                 panic!("{outcome:?} / {locale}: the headers and the body are not separated")

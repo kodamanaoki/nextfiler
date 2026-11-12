@@ -63,10 +63,10 @@ const ID_CLEAR_SELECTION: i32 = 105;
 const ID_DELETE: i32 = 106;
 
 // Layout (relative to 96 DPI)
-/// 720 → 840 (#2988): the two buttons on the left of the band need up to 408 + 168 px in some
-/// catalogs, and they must end before the buttons at the right; pinned by
-/// `duplicate_text_fits_every_catalog`.
-const DIALOG_CLIENT_WIDTH: i32 = 840;
+/// 720 → 840 (#2988), → 856 (#3020, the fr Delete button is 112): the two buttons on the left of
+/// the band need up to 408 + 168 px in some catalogs, and they must end before the buttons at the
+/// right; pinned by `duplicate_text_fits_every_catalog`.
+const DIALOG_CLIENT_WIDTH: i32 = 856;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const ROW_H: i32 = 20;
@@ -87,6 +87,9 @@ const WIDE_BUTTON_W: i32 = 170;
 /// underlined access key touch the edge.
 const BUTTON_TEXT_SLACK: i32 = 16;
 const BUTTON_GAP: i32 = 8;
+/// The widths of the Delete and Close buttons on the right (96 DPI). Delete is 112 for the fr
+/// caption `Supprimer(&D)` (#3020); pinned by `duplicate_text_fits_every_catalog`.
+const RIGHT_BUTTON_WIDTHS: [i32; 2] = [112, BUTTON_WIDTH];
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
 /// Set / Name / Location / Size. The Location (folder) is the column most worth reading —
@@ -429,7 +432,11 @@ impl DialogState {
             };
         }
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs = DialogHelper::right_aligned_button_xs(
+            s(DIALOG_CLIENT_WIDTH, dpi),
+            &RIGHT_BUTTON_WIDTHS,
+            dpi,
+        );
         for (index, (ctrl_id, text, default)) in [
             (ID_DELETE, crate::fl!("duplicate-delete"), false),
             (id::ID_CANCEL, crate::fl!("common-close"), true),
@@ -448,7 +455,12 @@ impl DialogState {
                 } else {
                     style
                 })
-                .rect_raw(btn_xs[index], btn_y, s(BUTTON_WIDTH, dpi), s(BUTTON_H, dpi))
+                .rect_raw(
+                    btn_xs[index],
+                    btn_y,
+                    s(RIGHT_BUTTON_WIDTHS[index], dpi),
+                    s(BUTTON_H, dpi),
+                )
                 .id(*ctrl_id);
             if index == 0 {
                 builder.build()?
@@ -494,8 +506,11 @@ impl DialogState {
     fn fit_left_buttons(&self, window: HWND) {
         let dpi = self.dpi;
         // The left edge of the group of buttons at the right end. Fit in before this.
-        let right_limit =
-            DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi)[0];
+        let right_limit = DialogHelper::right_aligned_button_xs(
+            s(DIALOG_CLIENT_WIDTH, dpi),
+            &RIGHT_BUTTON_WIDTHS,
+            dpi,
+        )[0];
         let mut x = s(MARGIN_H, dpi);
         for ctrl_id in [ID_SELECT_EXTRAS, ID_CLEAR_SELECTION] {
             let Ok(btn) = (unsafe { GetDlgItem(Some(window), ctrl_id) }) else {
@@ -794,8 +809,8 @@ mod tests {
         ] {
             assert_line_fits_in_every_catalog(key, width, 12);
         }
-        assert_button_fits_in_every_catalog("duplicate-delete", BUTTON_WIDTH);
-        assert_button_fits_in_every_catalog("common-close", BUTTON_WIDTH);
+        assert_button_fits_in_every_catalog("duplicate-delete", RIGHT_BUTTON_WIDTHS[0]);
+        assert_button_fits_in_every_catalog("common-close", RIGHT_BUTTON_WIDTHS[1]);
 
         // What the left buttons may take, plus the text slack the run-time fitting adds.
         let (extras_w, clear_w) = (412, 172);
@@ -804,8 +819,11 @@ mod tests {
         }
         assert_button_fits_in_every_catalog("duplicate-clear-selection", clear_w);
         for dpi in [96u32, 120, 144, 150, 192] {
-            let right_limit =
-                DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi)[0];
+            let right_limit = DialogHelper::right_aligned_button_xs(
+                s(DIALOG_CLIENT_WIDTH, dpi),
+                &RIGHT_BUTTON_WIDTHS,
+                dpi,
+            )[0];
             let left_end = s(MARGIN_H + extras_w + BUTTON_GAP + clear_w + BUTTON_GAP, dpi);
             assert!(
                 left_end <= right_limit,

@@ -941,6 +941,6 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
 
 ## 10. Internationalization (i18n)
 
-- The UI can be displayed in Japanese, English, Simplified Chinese, Korean, German, Spanish and Brazilian Portuguese
+- The UI can be displayed in Japanese, English, Simplified Chinese, Korean, German, Spanish, Brazilian Portuguese and French
 - Translations are managed in Fluent-format resource files (`assets/i18n/`)
 - The language can be switched while running, in addition to the startup setting

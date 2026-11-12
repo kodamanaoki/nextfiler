@@ -573,13 +573,14 @@ pub(crate) mod menu_access_key {
     /// would read a string where the parentheses are part of the word, such as
     /// `OneDrive (&Personal) Login`, as "has a notation" (a form that really existed when #1666
     /// was filed). A trailing ellipsis (`...` / `…`) and the colon of a field label (`変換先(&T):`)
-    /// are outside the notation, so they are dropped first.
+    /// are outside the notation, so they are dropped first — with the no-break space French
+    /// writes before the colon (`Convertir en(&T) :`, #3020).
     ///
     /// The inline form (`&Network`), and a string in which an `&` remains besides the trailing
     /// notation, give `None`. Whether "the access key is closed in the single place at the end"
     /// is also decided here.
     pub(crate) fn of(label: &str) -> Option<char> {
-        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}', ':', '：']);
+        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}', '\u{a0}', ':', '：']);
         let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
         let mut keys = key.chars();
         let access_key = keys.next()?;
@@ -1218,9 +1219,9 @@ selected = { $n ->
     ///
     /// In the English letters `M` is both the month and the minute, and the message about an
     /// unreadable shift sends the reader to this very sample. A catalog with the sample left in
-    /// English passes every parity check. German, Spanish and Portuguese are exempt from the time
-    /// samples only: `H:M:S` and `HHMM` are their own letters too (`Stunde`, `Minute`, `Sekunde`;
-    /// `hora`, `minuto`, `segundo`; #3018, #3019).
+    /// English passes every parity check. German, Spanish, Portuguese and French are exempt from the
+    /// time samples only: `H:M:S` and `HHMM` are their own letters too (`Stunde`, `Minute`,
+    /// `Sekunde`; `hora`, `minuto`, `segundo`; `heure`, `minute`, `seconde`; #3018, #3019, #3020).
     #[test]
     fn date_samples_are_translated_outside_english() {
         const DATE_SAMPLES: [&str; 2] = ["Y:M:D", "Y-M-D"];
@@ -1236,7 +1237,7 @@ selected = { $n ->
         }
 
         for locale in comparison_locales() {
-            let time_samples: &[&str] = if matches!(locale.as_str(), "de" | "es" | "pt-BR") {
+            let time_samples: &[&str] = if matches!(locale.as_str(), "de" | "es" | "pt-BR" | "fr") {
                 &[]
             } else {
                 &TIME_SAMPLES
@@ -1594,6 +1595,168 @@ selected = { $n ->
         // CLDR `pt` puts 0 in `one` (as it does for French), so 0 takes the singular. The `[one]`
         // variant must therefore not write the digit 1: it reads "0 item", never "1 item".
         assert_eq!(resolve(0), "0 item");
+    }
+
+    /// The messages of the `fr` catalog that read the same as English on purpose.
+    const FR_SAME_AS_ENGLISH: &[&str] = &[
+        "about-version",
+        "acc-name-menu",
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "batch-rename-insert-metadata",
+        "batch-rename-insert-metadata-name",
+        "batch-rename-token-album",
+        "batch-rename-token-ext",
+        "batch-rename-token-pages",
+        "checksum-verify-status-match",
+        "cloud-connections-col-service",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "common-ok",
+        "confirmation-overwrite-source",
+        "confirmation-title",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-property-archive",
+        "dialog-settings-category-box",
+        "dialog-settings-category-cloud-general",
+        "dialog-settings-category-confirm-automation",
+        "dialog-settings-category-google-drive",
+        "dialog-settings-category-movement",
+        "dialog-settings-category-search",
+        "export-list-col-extension",
+        "file-size-dir",
+        "file-type-group-archive",
+        "file-type-group-audio",
+        "file-type-group-document",
+        "file-type-group-image",
+        "file-type-summary-col-kind",
+        "group-pages-few",
+        "group-pages-many",
+        "group-pages-one",
+        "ipc-forward-failed-title",
+        "label-col-album",
+        "label-col-dimensions",
+        "label-col-pages",
+        "label-col-type",
+        "label-col-zone",
+        "label-datetime-picker",
+        "menu-archive-submenu",
+        "notification-history-col-message",
+        "op-compress-format-label",
+        "op-compress-level-normal",
+        "op-duplicate-count-label",
+        "op-link-mode-label",
+        "operation-log-origin-forward",
+        "preview-details-type",
+        "settings-bookmarks-alias-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "settings-google-drive-export-document-label",
+        "settings-saved-filters-query-label",
+        "shortcut-category-navigation",
+        "shortcut-help-column-action",
+        "similar-sort-col-dest",
+        "split-size-note-cd",
+        "sync-preview-col-action",
+        "tag-color-orange",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-pcloud",
+        "tree-section-wsl",
+        "tree-sharepoint",
+        "zone-internet",
+    ];
+
+    /// No value of the `fr` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#3020).
+    #[test]
+    fn fr_catalog_copies_no_english_value_and_has_no_kana() {
+        assert_translated("fr", FR_SAME_AS_ENGLISH);
+        assert_no_kana("fr");
+    }
+
+    /// A count is resolved with the plural rules of French: one takes `[one]`, the others
+    /// `*[other]`. The count is a number (policy §4.3).
+    #[test]
+    fn french_counts_select_the_singular_for_one() {
+        let loader = build_loader_from(&Localizations, &tags(&["fr"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("fr"));
+        let resolve = |count: i64| {
+            let args: std::collections::HashMap<&str, i64> = [("count", count)].into();
+            loader.get_args("status-items", args)
+        };
+        assert_eq!(resolve(1), "1 élément");
+        assert_eq!(resolve(2), "2 éléments");
+        // CLDR `fr` puts 0 in `one` (as it does for Portuguese), so 0 takes the singular. The
+        // `[one]` variant must therefore not write the digit 1: it reads "0 élément".
+        assert_eq!(resolve(0), "0 élément");
+    }
+
+    /// The `fr` catalog writes a no-break space (U+00A0) before `:` `;` `?` `!` and inside
+    /// `« »` (#3020).
+    ///
+    /// Not U+202F, the narrow no-break space of French typography: Meiryo UI, Yu Gothic UI and
+    /// MS UI Gothic have no glyph for it (measured), so it would draw as a box. Not a plain
+    /// space either: it lets the mark wrap alone onto the next line. A missing space is caught
+    /// too, where the mark is punctuation and not a sample: `: ; ? !` glued to a word and followed
+    /// by a space or the end. `H:M:S` and `C:\` are not followed by a space, and a search-syntax
+    /// token (`content:`, `in:`) is written as the English value writes it, so it is left alone.
+    #[test]
+    fn french_punctuation_uses_a_no_break_space() {
+        let is_word = |c: char| c.is_alphanumeric() || matches!(c, ')' | '}');
+        let english = message_texts(REFERENCE_LOCALE);
+        let offenders: Vec<String> = message_texts("fr")
+            .into_iter()
+            .filter(|(key, text)| {
+                let chars: Vec<char> = text.chars().collect();
+                let english = english.get(key).map(String::as_str).unwrap_or_default();
+                let glued = (1..chars.len()).any(|i| {
+                    if !is_word(chars[i - 1])
+                        || !matches!(chars[i], ':' | ';' | '?' | '!')
+                        || !chars.get(i + 1).is_none_or(|next| next.is_whitespace())
+                    {
+                        return false;
+                    }
+                    // The word in front of a colon, with the colon: a token copied from English.
+                    let start = chars[..i]
+                        .iter()
+                        .rposition(|c| !c.is_alphanumeric())
+                        .map_or(0, |at| at + 1);
+                    let token: String = chars[start..=i].iter().collect();
+                    // Only a lowercase ASCII word is a token: `Source:` copied from English is
+                    // still a missing space.
+                    let is_token = token.len() >= 2
+                        && token[..token.len() - 1]
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase())
+                        && english.contains(&token);
+                    chars[i] != ':' || !is_token
+                });
+                chars.contains(&'\u{202F}')
+                    || glued
+                    || chars.windows(2).any(|w| {
+                        (w[0] == ' ' && matches!(w[1], ':' | ';' | '?' | '!' | '»'))
+                            || (w[0] == '«' && w[1] == ' ')
+                    })
+            })
+            .map(|(key, _)| key)
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "a plain space, no space or U+202F at French punctuation: {offenders:?}"
+        );
     }
 
     /// No value of the `ko` catalog is a whole copy of the English one, and none holds Han or
@@ -2013,7 +2176,7 @@ selected = { $n ->
     }
 
     /// The catalogs shipped so far.
-    const SHIPPED: &[&str] = &["de", "en", "es", "ja", "ko", "pt-BR", "zh-CN"];
+    const SHIPPED: &[&str] = &["de", "en", "es", "fr", "ja", "ko", "pt-BR", "zh-CN"];
 
     /// Windows reports Simplified Chinese with or without the script, and these all read it.
     #[test]
@@ -2076,16 +2239,20 @@ selected = { $n ->
             ("ko-KR", "ko"),
             ("es-MX", "es"),
             ("es-ES", "es"),
+            ("fr-FR", "fr"),
+            ("fr-CA", "fr"),
+            ("fr-BE", "fr"),
+            ("fr-CH", "fr"),
         ] {
             assert_eq!(reached(&[tag], SHIPPED).as_deref(), Some(catalog), "{tag}");
         }
-        assert_eq!(reached(&["fr-FR"], SHIPPED), None);
+        assert_eq!(reached(&["it-IT"], SHIPPED), None);
     }
 
     #[test]
     fn the_first_request_with_a_catalog_wins() {
         assert_eq!(
-            reached(&["fr-FR", "ja-JP", "en-US"], SHIPPED).as_deref(),
+            reached(&["it-IT", "ja-JP", "en-US"], SHIPPED).as_deref(),
             Some("ja")
         );
         assert_eq!(reached(&["en-US", "ja-JP"], SHIPPED).as_deref(), Some("en"));
@@ -2109,7 +2276,7 @@ selected = { $n ->
     /// With no catalog for anything requested, the application still has a language.
     #[test]
     fn a_language_without_a_catalog_is_shown_in_english() {
-        let loader = build_loader_from(&CHAIN_ASSETS, &tags(&["fr-FR"]));
+        let loader = build_loader_from(&CHAIN_ASSETS, &tags(&["it-IT"]));
         assert_eq!(language_code(&loader).as_deref(), Some("en"));
         assert_eq!(loader.get("only-en"), "en");
     }
@@ -2161,6 +2328,7 @@ selected = { $n ->
         assert_eq!(name_of("ko"), Some("한국어"));
         assert_eq!(name_of("de"), Some("Deutsch"));
         assert_eq!(name_of("pt-BR"), Some("Português (Brasil)"));
+        assert_eq!(name_of("fr"), Some("Français"));
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A

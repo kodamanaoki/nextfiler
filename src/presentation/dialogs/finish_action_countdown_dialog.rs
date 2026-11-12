@@ -85,9 +85,9 @@ const MESSAGE_Y: i32 = 16;
 const MESSAGE_H: i32 = 80;
 const BUTTON_AREA_TOP: i32 = MESSAGE_Y + MESSAGE_H + 14;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// The widths of [Run now] and [Cancel] (96 DPI) (#2988); pinned by
+/// The widths of [Run now] and [Cancel] (96 DPI) (#2988), and Run now is 148 for fr (#3020); pinned by
 /// `finish_action_countdown_text_fits_every_catalog`.
-const BUTTON_WIDTHS: [i32; 2] = [132, 96];
+const BUTTON_WIDTHS: [i32; 2] = [148, 96];
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 

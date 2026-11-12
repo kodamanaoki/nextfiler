@@ -238,8 +238,8 @@ const ROW_STEP: i32 = 32;
 /// The width of the labels. The left column (type, prefix, extension). Wide enough for the longest
 /// of every catalog (#2988); pinned by `bulk_create_labels_fit_every_catalog`.
 const LABEL_W: i32 = 96;
-/// The width of the labels of the right column (suffix, digits).
-const LABEL2_W: i32 = 64;
+/// The width of the labels of the right column (suffix, digits). 68 for the fr `Chiffres :` and `Nombre :` (#3020).
+const LABEL2_W: i32 = 68;
 /// The width of one column of a row laid out in 2 columns (including the label).
 const HALF_W: i32 = CONTENT_W / 2;
 /// The width of one column of a row laid out in 3 columns (start value, digits, count), including

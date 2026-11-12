@@ -36,7 +36,7 @@ pub fn name_part(original: &str, part: NamePart) -> &str {
 }
 
 /// Removes the suffix added by duplication or collision avoidance (` - コピー` / ` - Copy` /
-/// ` - 副本` / ` - 복사본` / ` - Kopie` / ` - copia` / ` - Cópia` / ` (2)` / `~1`). `None` if nothing changes.
+/// ` - 副本` / ` - 복사본` / ` - Kopie` / ` - copia` / ` - Cópia` / ` - Copie` / ` (2)` / `~1`). `None` if nothing changes.
 ///
 /// Stacked suffixes (`a - コピー - コピー (2)`) are removed repeatedly until none is left. The
 /// numbers of ` (N)` and `~N` are limited to 1 to 3 digits — removing even a year such as
@@ -129,7 +129,7 @@ fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
 
 /// Removes exactly one suffix. `None` if none can be removed.
 fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
-    const COPY_MARKERS: [&str; 7] = [
+    const COPY_MARKERS: [&str; 8] = [
         " - コピー",
         " - Copy",
         " - 副本",
@@ -137,6 +137,7 @@ fn strip_one_copy_suffix(stem: &str) -> Option<&str> {
         " - Kopie",
         " - copia",
         " - Cópia",
+        " - Copie",
     ];
     if let Some(rest) = strip_numbered(stem, " (", ")") {
         return Some(rest);
@@ -195,6 +196,8 @@ mod tests {
             ("report - copia (2).txt", "report.txt"),
             ("report - Cópia.txt", "report.txt"),
             ("report - Cópia (2).txt", "report.txt"),
+            ("report - Copie.txt", "report.txt"),
+            ("report - Copie (2).txt", "report.txt"),
             ("report (3).txt", "report.txt"),
             ("report~1.txt", "report.txt"),
             ("report - コピー - コピー.txt", "report.txt"),

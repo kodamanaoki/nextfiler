@@ -35,6 +35,12 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("pt-BR", "pt-BR"),
         ("pt-PT", "pt-BR"),
         ("pt-AO", "pt-BR"),
+        // French, in every region (#3020).
+        ("fr", "fr"),
+        ("fr-FR", "fr"),
+        ("fr-CA", "fr"),
+        ("fr-BE", "fr"),
+        ("fr-CH", "fr"),
         // The forms Windows reports for Korean all reach the real catalog (#2959).
         ("ko", "ko"),
         ("ko-KR", "ko"),
@@ -42,7 +48,7 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         // Traditional Chinese has no catalog yet and must not read the Simplified one.
         ("zh-TW", "en"),
         // No catalog: the application shows English, and the setting is left to the caller.
-        ("fr-FR", "en"),
+        ("it-IT", "en"),
     ] {
         i18n::change_language(Some(configured.to_string())).expect("change_language");
         assert_eq!(
