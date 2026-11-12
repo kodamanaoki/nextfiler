@@ -47,7 +47,7 @@ const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12; // 268
 /// The widths of the New / Reconnect / Remove / Close buttons (96 DPI). The captions of en need 152
 /// / 136 / 168 (#2988); pinned by `smb_connections_text_fits_every_catalog`.
-const BUTTON_WIDTHS: [i32; 4] = [156, 140, 172, 96];
+const BUTTON_WIDTHS: [i32; 4] = [156, 140, 180, 96];
 
 fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96

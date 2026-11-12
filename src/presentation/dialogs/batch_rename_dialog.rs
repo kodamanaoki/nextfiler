@@ -395,7 +395,7 @@ const COUNTER_SLOTS: [(i32, i32); 6] = [
 /// Padding row 1: stage enable check / auto check / fixed digits field.
 const PAD_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (164, 274), (442, 68)];
 /// Padding row 2: 4 target radio buttons / the field for the value of "Nth".
-const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 76), (168, 76), (248, 88), (344, 68)];
+const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 78), (170, 76), (250, 88), (344, 68)];
 
 const LIST_H: i32 = 200;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
