@@ -29,7 +29,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Driving View Rows from Outside](development/view_row_coordinates.md) | How to compute row coordinates in owner-draw views, and the observation points for the expanded result |
 | [Release Procedure](development/release.md)     | Tagging and publishing the artifacts |
 | [Pre-Publication Checklist](development/publishing.md) | Checking personal information, licenses and dependency notices; enabling the reporting channels right after publication |
-| [TODO](development/todo.md)                     | List of unimplemented features     |
+| [Unimplemented Features](development/todo.md)   | Only what is not implemented yet, and what was deliberately deferred with the reason (implemented features are in the [feature list](specs/features.md)) |
 
 ### Operation and settings
 

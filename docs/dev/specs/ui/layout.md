@@ -443,7 +443,7 @@ It conforms to Windows 11's Fluent Design (#670).
 ### Background image
 
 The feature of setting an arbitrary image as the background (opacity adjustment, etc.) is **not implemented**
-(it is at the concept stage in [todo.md](../../development/todo.md)).
+(it is listed among the unimplemented features in [todo.md](../../development/todo.md)).
 
 ---
 
