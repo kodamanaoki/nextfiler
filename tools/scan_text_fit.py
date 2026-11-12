@@ -1,6 +1,6 @@
 """Find text that does not fit its control in the running NextFiler (#2601).
 
-    python tools/scan_text_fit.py [--exe target/debug/nextfiler.exe] [--dialogs] [--tsv out.tsv] en ja de ko zh-CN es
+    python tools/scan_text_fit.py [--exe target/debug/nextfiler.exe] [--dialogs] [--tsv out.tsv] en ja de ko zh-CN es pt-BR
 
 It launches the app once per locale, selects every page of the settings dialog and measures each
 visible control against the text it holds. With --dialogs it also opens the windows in DIALOGS and

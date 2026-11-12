@@ -67,8 +67,9 @@ const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
 const BUTTON_H: i32 = 26;
 /// The widths of the right-aligned band (Restore, Delete, Empty all, Close), at 96 DPI. The captions
-/// of en need 134 / 82 / 98 (#2988); pinned by `virtual_trash_text_fits_every_catalog`.
-const BUTTON_WIDTHS: [i32; 4] = [140, 96, 104, 96];
+/// of en need 134 / 82 / 98 (#2988), and Empty all is 108 for pt-BR (#3019); pinned by
+/// `virtual_trash_text_fits_every_catalog`.
+const BUTTON_WIDTHS: [i32; 4] = [140, 96, 108, 96];
 /// [Open folder] at the left edge. Its text is long, so it is wider than the buttons of the right
 /// band.
 const OPEN_FOLDER_W: i32 = 130;

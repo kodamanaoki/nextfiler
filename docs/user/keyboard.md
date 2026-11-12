@@ -135,7 +135,7 @@ the following.
 - Insert today's date (`2026-10-17`) or the current date and time (`20261017_153000`). The format is
   the same as the date and time insertion of batch rename.
 - Remove suffixes added by duplicating or a name collision, such as " - Copy" (including the
-  localized form Windows adds in a Japanese, Simplified Chinese, Korean, German or Spanish environment), " (2)" and "~1" (numbers of 4 or more digits, like `(2023)`, are kept).
+  localized form Windows adds in a Japanese, Simplified Chinese, Korean, German, Spanish or Brazilian Portuguese environment), " (2)" and "~1" (numbers of 4 or more digits, like `(2023)`, are kept).
 - Remove the digits at the start / end of the name together with the adjacent separator (space, `_`,
   `-`, `.`).
 

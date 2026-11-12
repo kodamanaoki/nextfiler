@@ -1218,9 +1218,9 @@ selected = { $n ->
     ///
     /// In the English letters `M` is both the month and the minute, and the message about an
     /// unreadable shift sends the reader to this very sample. A catalog with the sample left in
-    /// English passes every parity check. German and Spanish are exempt from the time samples
-    /// only: `H:M:S` and `HHMM` are their own letters too (`Stunde`, `Minute`, `Sekunde`; `hora`,
-    /// `minuto`, `segundo`; #3018).
+    /// English passes every parity check. German, Spanish and Portuguese are exempt from the time
+    /// samples only: `H:M:S` and `HHMM` are their own letters too (`Stunde`, `Minute`, `Sekunde`;
+    /// `hora`, `minuto`, `segundo`; #3018, #3019).
     #[test]
     fn date_samples_are_translated_outside_english() {
         const DATE_SAMPLES: [&str; 2] = ["Y:M:D", "Y-M-D"];
@@ -1236,7 +1236,7 @@ selected = { $n ->
         }
 
         for locale in comparison_locales() {
-            let time_samples: &[&str] = if locale == "de" || locale == "es" {
+            let time_samples: &[&str] = if matches!(locale.as_str(), "de" | "es" | "pt-BR") {
                 &[]
             } else {
                 &TIME_SAMPLES
@@ -1499,6 +1499,101 @@ selected = { $n ->
         };
         assert_eq!(resolve(1), "1 elemento");
         assert_eq!(resolve(2), "2 elementos");
+    }
+
+    /// The messages of the `pt-BR` catalog that read the same as English on purpose.
+    const PT_BR_SAME_AS_ENGLISH: &[&str] = &[
+        "acc-name-menu",
+        "address-scheme-davs",
+        "address-scheme-mega",
+        "address-scheme-seafile",
+        "batch-rename-col-status",
+        "batch-rename-insert-metadata",
+        "batch-rename-insert-metadata-name",
+        "bulk-create-col-status",
+        "checksum-verify-status-match",
+        "cloud-connection-edit-label-url",
+        "cloud-connections-service-box",
+        "cloud-connections-service-dropbox",
+        "cloud-connections-service-google-drive",
+        "cloud-connections-service-onedrive",
+        "cloud-connections-service-sharepoint",
+        "common-ok",
+        "connections-col-status",
+        "connections-new-ftp",
+        "connections-new-mega",
+        "connections-new-seafile",
+        "connections-new-sftp",
+        "connections-new-webdav",
+        "dialog-settings-category-box",
+        "dialog-settings-category-editor",
+        "dialog-settings-category-google-drive",
+        "dialog-settings-category-layout",
+        "dialog-settings-category-navigation",
+        "dialog-settings-category-settings-transfer",
+        "file-size-dir",
+        "file-verify-col-item",
+        "ftp-connect-dialog-host",
+        "group-size-empty",
+        "ipc-forward-failed-title",
+        "job-list-col-status",
+        "label-col-status",
+        "label-datetime-picker",
+        "menu-layout-submenu",
+        "op-compress-level-normal",
+        "operation-log-origin-forward",
+        "settings-bookmarks-alias",
+        "settings-bookmarks-alias-title",
+        "settings-box-client-id-label",
+        "settings-box-client-secret-label",
+        "settings-editor-command-label",
+        "settings-google-drive-client-id-label",
+        "settings-google-drive-client-secret-label",
+        "sftp-connect-dialog-host",
+        "smb-connections-dialog-col-status",
+        "split-size-note-cd",
+        "status-box-connected",
+        "status-dropbox-connected",
+        "status-gd-connected",
+        "status-m365-connected",
+        "status-pcloud-connected",
+        "text-convert-col-status",
+        "tree-box",
+        "tree-dropbox",
+        "tree-google-drive",
+        "tree-onedrive",
+        "tree-pcloud",
+        "tree-section-wsl",
+        "tree-sharepoint",
+        "undo-history-col-status",
+        "virtual-trash-col-status",
+        "webdav-connect-dialog-host",
+        "zone-internet",
+    ];
+
+    /// No value of the `pt-BR` catalog is a whole copy of the English one, and none picked up
+    /// Japanese (#3019).
+    #[test]
+    fn pt_br_catalog_copies_no_english_value_and_has_no_kana() {
+        assert_translated("pt-BR", PT_BR_SAME_AS_ENGLISH);
+        assert_no_kana("pt-BR");
+    }
+
+    /// A count is resolved with the plural rules of Portuguese: one takes `[one]`, the others
+    /// `*[other]`. The count is a number (policy §4.3).
+    #[test]
+    fn portuguese_counts_select_the_singular_for_one() {
+        let loader = build_loader_from(&Localizations, &tags(&["pt-BR"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("pt-BR"));
+        let resolve = |count: i64| {
+            let args: std::collections::HashMap<&str, i64> = [("count", count)].into();
+            loader.get_args("status-items", args)
+        };
+        assert_eq!(resolve(1), "1 item");
+        assert_eq!(resolve(2), "2 itens");
+        // CLDR `pt` puts 0 in `one` (as it does for French), so 0 takes the singular. The `[one]`
+        // variant must therefore not write the digit 1: it reads "0 item", never "1 item".
+        assert_eq!(resolve(0), "0 item");
     }
 
     /// No value of the `ko` catalog is a whole copy of the English one, and none holds Han or
@@ -1918,7 +2013,7 @@ selected = { $n ->
     }
 
     /// The catalogs shipped so far.
-    const SHIPPED: &[&str] = &["de", "en", "es", "ja", "ko", "zh-CN"];
+    const SHIPPED: &[&str] = &["de", "en", "es", "ja", "ko", "pt-BR", "zh-CN"];
 
     /// Windows reports Simplified Chinese with or without the script, and these all read it.
     #[test]
@@ -1947,6 +2042,28 @@ selected = { $n ->
                 "{tag}"
             );
         }
+    }
+
+    /// Portuguese of Portugal, Angola and Mozambique read the Brazilian catalog (#3019).
+    ///
+    /// The spelling is shared since the 1990 agreement and only the vocabulary differs, so the
+    /// Brazilian catalog reads better than English. `zh-TW` is the opposite case and stays on
+    /// English, because a Simplified catalog is unreadable text to a Traditional reader. A `pt-PT`
+    /// catalog would win the moment it exists.
+    #[test]
+    fn portuguese_of_portugal_reads_the_brazilian_catalog() {
+        for tag in ["pt", "pt-BR", "pt-PT", "pt-AO", "pt-MZ"] {
+            assert_eq!(reached(&[tag], SHIPPED).as_deref(), Some("pt-BR"), "{tag}");
+        }
+        let with_portugal = ["en", "pt-BR", "pt-PT"];
+        assert_eq!(
+            reached(&["pt-PT"], &with_portugal).as_deref(),
+            Some("pt-PT")
+        );
+        assert_eq!(
+            reached(&["pt-BR"], &with_portugal).as_deref(),
+            Some("pt-BR")
+        );
     }
 
     #[test]
@@ -2043,6 +2160,7 @@ selected = { $n ->
         assert_eq!(name_of("zh-CN"), Some("简体中文"));
         assert_eq!(name_of("ko"), Some("한국어"));
         assert_eq!(name_of("de"), Some("Deutsch"));
+        assert_eq!(name_of("pt-BR"), Some("Português (Brasil)"));
     }
 
     /// A catalog is loaded from `<tag>/nextfiler.ftl`, with the tag in its canonical spelling. A

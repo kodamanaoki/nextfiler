@@ -30,6 +30,11 @@ fn a_configured_language_reports_the_catalog_it_reached() {
         ("es-MX", "es"),
         ("es-419", "es"),
         ("es-US", "es"),
+        // Brazilian Portuguese, and every other region of Portuguese (#3019).
+        ("pt", "pt-BR"),
+        ("pt-BR", "pt-BR"),
+        ("pt-PT", "pt-BR"),
+        ("pt-AO", "pt-BR"),
         // The forms Windows reports for Korean all reach the real catalog (#2959).
         ("ko", "ko"),
         ("ko-KR", "ko"),

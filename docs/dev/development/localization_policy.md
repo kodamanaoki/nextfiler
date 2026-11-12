@@ -158,6 +158,12 @@ What was decided and done:
   `zh-SG` reach the `zh-CN` catalog. `zh-TW`, `zh-HK` and `zh-Hant*` do **not**: Traditional
   characters shown through a Simplified catalog would be wrong text, not a fallback, so they stay on
   English until a `zh-TW` catalog exists (a decision made for #2600).
+- **Portuguese of Portugal reads the Brazilian catalog** (#3019). `pt`, `pt-PT`, `pt-AO` and
+  `pt-MZ` reach the `pt-BR` catalog (the third step of `best_catalog`, the first candidate of the
+  same language). Unlike `zh-TW`, nothing here is wrong text: the spelling is shared since the 1990
+  agreement and only the vocabulary differs, so the Brazilian catalog reads better than English. A
+  `pt-PT` catalog would win the moment it exists. Pinned by
+  `portuguese_of_portugal_reads_the_brazilian_catalog`.
 - **The language list comes from the catalogs.** The Language panel lists
   `i18n::available_languages()`: each embedded catalog, shown by its own `language-self-name` (the
   name a speaker of that language recognizes, not its English name). The selected row is the
@@ -175,7 +181,8 @@ What was decided and done:
   tests, so a shared helper fails on a value that is wholly the English one, beyond a listed set
   of names. It is used by `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958) and
   `de_catalog_copies_no_english_value_and_has_no_kana` (#2960) and
-  `es_catalog_copies_no_english_value_and_has_no_kana` (#3018), which also fail on kana, and by
+  `es_catalog_copies_no_english_value_and_has_no_kana` (#3018) and
+  `pt_br_catalog_copies_no_english_value_and_has_no_kana` (#3019), which also fail on kana, and by
   `ko_catalog_copies_no_english_value_and_has_no_han_or_kana` (#2959), which also fails on Han
   and kana except for the one message that shows a Japanese sample on purpose. A value translated
   only in part is not detected. A later language adds its own check when it needs one.
@@ -223,7 +230,7 @@ What #2601 found and decided:
   control, so run it when a catalog is added:
 
   ```powershell
-  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN es
+  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN es pt-BR
   ```
 
   It reports nothing outside the accepted classes in its docstring. It does not reach the
