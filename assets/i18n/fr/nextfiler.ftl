@@ -2742,9 +2742,9 @@ confirm-image-reencode-message = { $count ->
    *[other] {$count} images JPEG ne peuvent pas être pivotées sans perte en raison de leurs dimensions.{"\u000A"}Les réencoder et les pivoter ? La qualité diminue légèrement et cette action est irréversible.
 }
 toast-text-convert-nothing = Aucun fichier ne nécessite de conversion
-toast-text-convert-backup-kept = Échec de l'écriture ; {$name} conservé{ $others ->
+toast-text-convert-backup-kept = Échec de l'écriture ; sauvegarde conservée : {$name}{ $others ->
     [0] {""}
-   *[other] { " " }et {$others} autre(s)
+   *[other] { " " }et {$others} de plus
 }
 similar-sort-title = Trier dans des dossiers de nom similaire
 similar-sort-target-label = Candidats :

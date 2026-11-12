@@ -1710,26 +1710,42 @@ selected = { $n ->
     /// Not U+202F, the narrow no-break space of French typography: Meiryo UI, Yu Gothic UI and
     /// MS UI Gothic have no glyph for it (measured), so it would draw as a box. Not a plain
     /// space either: it lets the mark wrap alone onto the next line. A missing space is caught
-    /// too, where it cannot be a sample: `; ? !` glued to a word and followed by a space or the
-    /// end, and a label that ends in `word:` (`H:M:S`, `C:\` and `content:` are left alone).
+    /// too, where the mark is punctuation and not a sample: `: ; ? !` glued to a word and followed
+    /// by a space or the end. `H:M:S` and `C:\` are not followed by a space, and a search-syntax
+    /// token (`content:`, `in:`) is written as the English value writes it, so it is left alone.
     #[test]
     fn french_punctuation_uses_a_no_break_space() {
-        let is_word = |c: char| c.is_alphanumeric() || c == ')';
+        let is_word = |c: char| c.is_alphanumeric() || matches!(c, ')' | '}');
+        let english = message_texts(REFERENCE_LOCALE);
         let offenders: Vec<String> = message_texts("fr")
             .into_iter()
-            .filter(|(_, text)| {
+            .filter(|(key, text)| {
                 let chars: Vec<char> = text.chars().collect();
+                let english = english.get(key).map(String::as_str).unwrap_or_default();
                 let glued = (1..chars.len()).any(|i| {
-                    is_word(chars[i - 1])
-                        && matches!(chars[i], ';' | '?' | '!')
-                        && chars.get(i + 1).is_none_or(|next| next.is_whitespace())
+                    if !is_word(chars[i - 1])
+                        || !matches!(chars[i], ':' | ';' | '?' | '!')
+                        || !chars.get(i + 1).is_none_or(|next| next.is_whitespace())
+                    {
+                        return false;
+                    }
+                    // The word in front of a colon, with the colon: a token copied from English.
+                    let start = chars[..i]
+                        .iter()
+                        .rposition(|c| !c.is_alphanumeric())
+                        .map_or(0, |at| at + 1);
+                    let token: String = chars[start..=i].iter().collect();
+                    // Only a lowercase ASCII word is a token: `Source:` copied from English is
+                    // still a missing space.
+                    let is_token = token.len() >= 2
+                        && token[..token.len() - 1]
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase())
+                        && english.contains(&token);
+                    chars[i] != ':' || !is_token
                 });
-                let glued_label_colon = chars.len() >= 2
-                    && chars[chars.len() - 1] == ':'
-                    && is_word(chars[chars.len() - 2]);
                 chars.contains(&'\u{202F}')
                     || glued
-                    || glued_label_colon
                     || chars.windows(2).any(|w| {
                         (w[0] == ' ' && matches!(w[1], ':' | ';' | '?' | '!' | '»'))
                             || (w[0] == '«' && w[1] == ' ')
