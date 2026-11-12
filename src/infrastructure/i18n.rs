@@ -573,13 +573,14 @@ pub(crate) mod menu_access_key {
     /// would read a string where the parentheses are part of the word, such as
     /// `OneDrive (&Personal) Login`, as "has a notation" (a form that really existed when #1666
     /// was filed). A trailing ellipsis (`...` / `…`) and the colon of a field label (`変換先(&T):`)
-    /// are outside the notation, so they are dropped first.
+    /// are outside the notation, so they are dropped first — with the no-break space French
+    /// writes before the colon (`Convertir en(&T) :`, #3020).
     ///
     /// The inline form (`&Network`), and a string in which an `&` remains besides the trailing
     /// notation, give `None`. Whether "the access key is closed in the single place at the end"
     /// is also decided here.
     pub(crate) fn of(label: &str) -> Option<char> {
-        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}', ':', '：']);
+        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}', '\u{a0}', ':', '：']);
         let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
         let mut keys = key.chars();
         let access_key = keys.next()?;
