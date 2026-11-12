@@ -394,7 +394,8 @@ const COUNTER_SLOTS: [(i32, i32); 6] = [
 ];
 /// Padding row 1: stage enable check / auto check / fixed digits field.
 const PAD_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (164, 274), (442, 68)];
-/// Padding row 2: 4 target radio buttons / the field for the value of "Nth".
+/// Padding row 2: 4 target radio buttons / the field for the value of "Nth". "First" is 78 for
+/// pt-BR (#3019).
 const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 78), (170, 76), (250, 88), (344, 68)];
 
 const LIST_H: i32 = 200;

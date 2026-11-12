@@ -26,12 +26,8 @@
 use nextfiler::infrastructure::auth::oauth_callback_page::{CallbackOutcome, response_for};
 use nextfiler::infrastructure::i18n::{self, APP_NAME, contains_japanese};
 
-/// The outcomes, and the wording that should appear in the heading in each locale.
-///
-/// **The wording itself is written out** as a vacuity guard. `fl!` returns the key as it is when
-/// the loader is uninitialized, so "en has no Japanese" alone would pass even if the catalog could
-/// not be drawn from.
-fn cases() -> Vec<(
+/// One outcome and its heading in en, ja, zh-CN, de, ko, es and pt-BR.
+type Case = (
     CallbackOutcome,
     &'static str,
     &'static str,
@@ -40,7 +36,14 @@ fn cases() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
-)> {
+);
+
+/// The outcomes, and the wording that should appear in the heading in each locale.
+///
+/// **The wording itself is written out** as a vacuity guard. `fl!` returns the key as it is when
+/// the loader is uninitialized, so "en has no Japanese" alone would pass even if the catalog could
+/// not be drawn from.
+fn cases() -> Vec<Case> {
     vec![
         (
             CallbackOutcome::Success("the-code".to_string()),

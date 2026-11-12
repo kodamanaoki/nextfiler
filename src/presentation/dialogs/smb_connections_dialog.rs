@@ -33,11 +33,12 @@ const ID_BTN_REMOVE: i32 = 104;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 // Layout constants (based on 96 DPI)
-const DIALOG_CLIENT_WIDTH: i32 = 624;
+/// Wide enough for the button row: Remove is 180 for the pt-BR caption (#3019).
+const DIALOG_CLIENT_WIDTH: i32 = 632;
 const MARGIN_H: i32 = 12; // The left and right margin (= matches MARGIN_RIGHT of dialog_helper)
 const LISTVIEW_X: i32 = MARGIN_H; // 12
 const LISTVIEW_Y: i32 = 12;
-const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 600
+const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 608
 const LISTVIEW_HEIGHT: i32 = 190;
 const LISTVIEW_COL_WIDTHS: [i32; 3] = [216, 216, 140]; // The width of each column (96 DPI)
 const LISTVIEW_SEPARATOR_GAP: i32 = 12; // The margin between the list view bottom and the separator
@@ -46,7 +47,8 @@ const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12; // 226  (top padding inside the gr
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12; // 268
 /// The widths of the New / Reconnect / Remove / Close buttons (96 DPI). The captions of en need 152
-/// / 136 / 168 (#2988); pinned by `smb_connections_text_fits_every_catalog`.
+/// / 136 / 168 (#2988), and pt-BR needs 180 for Remove (#3019); pinned by
+/// `smb_connections_text_fits_every_catalog`.
 const BUTTON_WIDTHS: [i32; 4] = [156, 140, 180, 96];
 
 fn s(v: i32, dpi: u32) -> i32 {
