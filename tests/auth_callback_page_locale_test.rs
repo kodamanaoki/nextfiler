@@ -39,6 +39,7 @@ fn cases() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
+    &'static str,
 )> {
     vec![
         (
@@ -49,6 +50,7 @@ fn cases() -> Vec<(
             "Authentifizierung abgeschlossen",
             "인증 완료",
             "Autenticación completada",
+            "Autenticação concluída",
         ),
         (
             CallbackOutcome::Denied,
@@ -58,6 +60,7 @@ fn cases() -> Vec<(
             "Authentifizierung abgebrochen",
             "인증이 취소됨",
             "Autenticación cancelada",
+            "Autenticação cancelada",
         ),
         (
             CallbackOutcome::Failed("boom".to_string()),
@@ -67,13 +70,14 @@ fn cases() -> Vec<(
             "Die Authentifizierung konnte nicht abgeschlossen werden",
             "인증을 완료할 수 없음",
             "No se pudo completar la autenticación",
+            "Não foi possível concluir a autenticação",
         ),
     ]
 }
 
 #[test]
 fn every_page_is_rendered_in_the_current_locale() {
-    for (outcome, en_title, ja_title, zh_title, de_title, ko_title, es_title) in cases() {
+    for (outcome, en_title, ja_title, zh_title, de_title, ko_title, es_title, pt_title) in cases() {
         // --- en ---
         i18n::change_language(Some("en".to_string())).expect("switching to en should succeed");
         let en = response_for(&outcome);
@@ -186,6 +190,24 @@ fn every_page_is_rendered_in_the_current_locale() {
             "{outcome:?}: the lang attribute is not es"
         );
 
+        // --- pt-BR ---
+        i18n::change_language(Some("pt-BR".to_string()))
+            .expect("switching to pt-BR should succeed");
+        let pt = response_for(&outcome);
+
+        assert!(
+            pt.contains(pt_title),
+            "{outcome:?}: the pt-BR wording was not drawn from the catalog:\n{pt}"
+        );
+        assert!(
+            pt.contains("Você pode fechar esta guia manualmente."),
+            "{outcome:?}: the pt-BR hint was not drawn from the catalog:\n{pt}"
+        );
+        assert!(
+            pt.contains("lang=\"pt-BR\""),
+            "{outcome:?}: the lang attribute is not pt-BR"
+        );
+
         // `<title>` and the heading come from the same key. Translated separately, forgetting to
         // translate only one of them splits the locale within a single page (the cause of the
         // filing).
@@ -196,6 +218,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("de", &de),
             ("ko", &ko),
             ("es", &es),
+            ("pt-BR", &pt),
         ] {
             let title = between(page, "<title>", "</title>");
             let heading = heading(page);
@@ -218,6 +241,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("de", &de),
             ("ko", &ko),
             ("es", &es),
+            ("pt-BR", &pt),
         ] {
             assert!(
                 page.contains(APP_NAME),
@@ -238,6 +262,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             ("de", &de),
             ("ko", &ko),
             ("es", &es),
+            ("pt-BR", &pt),
         ] {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
                 panic!("{outcome:?} / {locale}: the headers and the body are not separated")
