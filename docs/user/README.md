@@ -41,7 +41,7 @@ open on the same screen with the same key operations.
 - **[Resident mode, mouse gestures and command bar](features.md#ways-to-call-nextfiler)** — Choose
   how to call NextFiler to suit the way you work.
 - **Settings dialog** — Change the display, operation, key bindings and more on screen.
-- **Japanese / English / Simplified Chinese / Korean / German / Spanish / Brazilian Portuguese** — The display language can be switched.
+- **Japanese / English / Simplified Chinese / Korean / German / Spanish / Brazilian Portuguese / French** — The display language can be switched.
 
 ## Contents
 

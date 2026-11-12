@@ -35,7 +35,7 @@ pub struct LanguagePanel {
 /// The row of the language the application is showing.
 ///
 /// It is looked up from the tag of the loaded catalog rather than from `config.language`: a value
-/// such as `ja-JP` shows the `ja` catalog, and a language with no catalog (`fr`) shows English, so
+/// such as `ja-JP` shows the `ja` catalog, and a language with no catalog (`it`) shows English, so
 /// the raw setting would select the wrong row. Without a match it is the English row.
 fn row_of_language(tags: &[String], current: Option<&str>) -> usize {
     let row_of = |tag: &str| tags.iter().position(|candidate| candidate == tag);
@@ -48,7 +48,7 @@ fn row_of_language(tags: &[String], current: Option<&str>) -> usize {
 /// What to write into `config.language` for the selected row, `None` to leave it alone.
 ///
 /// An unchanged selection writes nothing. The row only says which catalog is showing, not what is
-/// configured: writing it back would turn `ja-JP` into `ja`, `fr` into `en`, and an unset language,
+/// configured: writing it back would turn `ja-JP` into `ja`, `it` into `en`, and an unset language,
 /// which follows Windows, into a fixed one, just by pressing OK.
 fn language_to_save(tags: &[String], initial_row: usize, selected_row: isize) -> Option<&str> {
     let selected_row = usize::try_from(selected_row).ok()?;
@@ -307,10 +307,10 @@ mod tests {
     fn without_a_match_the_row_is_english() {
         let tags = tags();
         assert_eq!(row_of_language(&tags, None), 1);
-        assert_eq!(row_of_language(&tags, Some("fr")), 1);
+        assert_eq!(row_of_language(&tags, Some("it")), 1);
     }
 
-    /// Pressing OK does not rewrite `ja-JP`, `fr` or an unset language (the row they show is only
+    /// Pressing OK does not rewrite `ja-JP`, `it` or an unset language (the row they show is only
     /// the catalog they reached).
     #[test]
     fn an_unchanged_selection_writes_nothing() {

@@ -320,6 +320,7 @@ mod tests {
             ("de", "insgesamt"),
             ("es", "en total"),
             ("pt-BR", "no total"),
+            ("fr", "au total"),
         ] {
             let text = ftl_message(locale, "undo-history-more");
             assert!(text.contains(total), "{locale}: {text}");

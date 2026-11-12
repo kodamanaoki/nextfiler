@@ -164,11 +164,16 @@ What was decided and done:
   agreement and only the vocabulary differs, so the Brazilian catalog reads better than English. A
   `pt-PT` catalog would win the moment it exists. Pinned by
   `portuguese_of_portugal_reads_the_brazilian_catalog`.
+- **French spacing before punctuation** (#3020). The `fr` catalog writes a no-break space U+00A0
+  before `:` `;` `?` `!` and inside `« »`. Not U+202F: Meiryo UI, Yu Gothic UI and MS UI Gothic
+  have no glyph for it (measured with `GetGlyphIndicesW`). Not a plain space: it lets the mark
+  wrap alone onto the next line. A separator the code composes (`format!("{}: {}")`) keeps the
+  English form. Pinned by `french_punctuation_uses_a_no_break_space`.
 - **The language list comes from the catalogs.** The Language panel lists
   `i18n::available_languages()`: each embedded catalog, shown by its own `language-self-name` (the
   name a speaker of that language recognizes, not its English name). The selected row is the
   catalog that is being shown. An unchanged selection writes nothing, so a `language` such as
-  `ja-JP` or `fr`, or an unset one, survives pressing OK; a changed selection writes the tag of the
+  `ja-JP` or `it`, or an unset one, survives pressing OK; a changed selection writes the tag of the
   catalog.
 - **Adding a language touches nothing else for the list.** Create
   `assets/i18n/<tag>/nextfiler.ftl`, with the canonical tag (`zh-CN`, not `zh_cn`) as the directory
@@ -182,7 +187,8 @@ What was decided and done:
   of names. It is used by `zh_cn_catalog_copies_no_english_value_and_has_no_kana` (#2958) and
   `de_catalog_copies_no_english_value_and_has_no_kana` (#2960) and
   `es_catalog_copies_no_english_value_and_has_no_kana` (#3018) and
-  `pt_br_catalog_copies_no_english_value_and_has_no_kana` (#3019), which also fail on kana, and by
+  `pt_br_catalog_copies_no_english_value_and_has_no_kana` (#3019) and
+  `fr_catalog_copies_no_english_value_and_has_no_kana` (#3020), which also fail on kana, and by
   `ko_catalog_copies_no_english_value_and_has_no_han_or_kana` (#2959), which also fails on Han
   and kana except for the one message that shows a Japanese sample on purpose. A value translated
   only in part is not detected. A later language adds its own check when it needs one.
@@ -230,7 +236,7 @@ What #2601 found and decided:
   control, so run it when a catalog is added:
 
   ```powershell
-  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN es pt-BR
+  python tools/scan_text_fit.py --dialogs en ja de ko zh-CN es pt-BR fr
   ```
 
   It reports nothing outside the accepted classes in its docstring. It does not reach the
