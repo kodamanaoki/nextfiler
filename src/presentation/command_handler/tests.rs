@@ -2258,6 +2258,7 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
             kind_mismatch: false,
             target_is_link: false,
             content: ContentVerdict::NotCompared,
+            target_untrashable: false,
         }],
         skipped_links: 0,
         unreadable: 0,

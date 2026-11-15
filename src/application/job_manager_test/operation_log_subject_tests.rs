@@ -194,11 +194,13 @@ fn sync_apply_declares_deletes_and_copies() {
                 overwrite: false,
                 direction: SyncDirection::ToTarget,
             }],
+            kept_untrashable: 0,
         },
         source_fs: fs.clone(),
         target_fs: fs,
         hwnd: None,
         timestamp_tolerance: Default::default(),
+        virtual_trash: None,
     };
     let s = job
         .log_subjects()
@@ -245,11 +247,13 @@ fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
                 overwrite: false,
                 direction: SyncDirection::ToTarget,
             }],
+            kept_untrashable: 0,
         },
         source_fs: fs.clone(),
         target_fs: fs,
         hwnd: None,
         timestamp_tolerance: Default::default(),
+        virtual_trash: None,
     };
     let s = job
         .log_subjects()

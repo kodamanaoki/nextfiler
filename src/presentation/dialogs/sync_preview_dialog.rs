@@ -187,6 +187,8 @@ fn action_label(action: RowAction) -> String {
             overwrite: true,
         } => crate::fl!("sync-preview-op-overwrite-back"),
         RowAction::Delete => crate::fl!("sync-preview-op-delete"),
+        // M2: replaced by the keep label
+        RowAction::KeepUntrashable => crate::fl!("sync-preview-op-none"),
         RowAction::Nothing => crate::fl!("sync-preview-op-none"),
     }
 }
@@ -958,6 +960,7 @@ mod tests {
             kind_mismatch: false,
             target_is_link: false,
             content: ContentVerdict::NotCompared,
+            target_untrashable: false,
         }
     }
 

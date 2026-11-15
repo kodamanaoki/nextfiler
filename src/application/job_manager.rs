@@ -2503,6 +2503,10 @@ impl JobManager {
     ///
     /// If there is nothing to change, no job is started and `None` is returned. Copy and delete are
     /// mixed, so no Undo information is carried (see [`SyncApplyJob`]).
+    ///
+    /// `virtual_trash` (#3072) is the policy of the user's delete (`JobManager::virtual_trash`):
+    /// the mirror's deletions on a location without a Recycle Bin are set aside to the Virtual
+    /// Trash. `None` means the setting is off.
     pub fn request_sync_apply(
         &self,
         plan: crate::application::folder_sync::SyncPlan,
@@ -2510,6 +2514,7 @@ impl JobManager {
         target_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
         timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+        virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
     ) -> Option<JobId> {
         if plan.is_empty() {
             return None;
@@ -2517,6 +2522,7 @@ impl JobManager {
         Some(self.submit(Box::new(SyncApplyJob {
             plan,
             timestamp_tolerance,
+            virtual_trash,
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),
