@@ -258,6 +258,51 @@ fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
     }
 }
 
+/// A step that the shell carries out inside the delivery (emptying the Recycle Bin, #3047) moves
+/// on only when something actually changed, and stops on a cancel of the shell's confirmation.
+///
+/// Since #3047 the shell's Recycle Bin operations are posted, so the step is a modal delivery that
+/// starts no job. Read by the rule for closed dialogs alone, a successful emptying would stop the
+/// sequence; the delivery must report what it did. Conversely, the cancel must still stop it —
+/// before #3047 the step ran synchronously and the next step ran even after a cancel.
+#[test]
+fn a_recycle_bin_step_moves_on_only_when_the_shell_changed_something() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+
+    for (cancelled, desc) in [(false, "emptied"), (true, "cancelled")] {
+        let mut setup = TestSetup::new();
+        let calls = seed(&mut setup);
+        let shell = MockFileSystem::new(vec![]).shell_actionable();
+        let shell = Arc::new(if cancelled {
+            shell.shell_delete_cancelled()
+        } else {
+            shell
+        });
+        setup.state.services.shell_fs = shell.clone();
+        start(&mut setup, &["empty-recycle-bin", "select-all"]);
+
+        advance_pumped(&mut setup);
+        assert!(
+            shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+            "{desc}: the step did not reach the shell"
+        );
+        advance(&mut setup);
+
+        if cancelled {
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: the sequence remained after the shell's confirmation was canceled"
+            );
+            assert!(!selected_all(&calls), "{desc}: the next step ran");
+        } else {
+            assert!(
+                selected_all(&calls),
+                "{desc}: the sequence stopped although the Recycle Bin was emptied"
+            );
+        }
+    }
+}
+
 /// A step that started a job waits for its completion and the re-enumeration before moving on to
 /// the next.
 #[test]

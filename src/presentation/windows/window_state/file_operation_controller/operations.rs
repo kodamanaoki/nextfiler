@@ -2996,6 +2996,9 @@ impl FileOperationController {
                 }
             };
             UndoController::record_forward_opaque(state, op_type);
+            // In a built-in command sequence (#1536) this delivery carried out the step itself,
+            // so it must not be read as a closed dialog. A cancel stays silent and stops it.
+            super::super::CommandSequenceController::on_modal_accomplished(state);
         }
         if let Some((opname, e)) = done.error {
             let title = crate::fl!("error-title-with-op", opname = opname);
