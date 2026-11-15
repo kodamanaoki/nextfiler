@@ -360,8 +360,10 @@ fn a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched() {
 fn an_execute_step_moves_on_unless_the_warning_was_cancelled() {
     use crate::tests::mocks::{CallLog, MockFileSystem};
 
-    // (the error the shell returns, whether the sequence must move on, description)
-    let cases: [(Option<fn() -> AppError>, bool, &str); 3] = [
+    /// (the error the shell returns, whether the sequence must move on, description)
+    type Case = (Option<fn() -> AppError>, bool, &'static str);
+
+    let cases: [Case; 3] = [
         (None, true, "launched"),
         (
             Some(|| AppError::OperationCancelled),
