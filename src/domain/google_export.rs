@@ -66,7 +66,7 @@
 //! [`from_mime`]: GoogleNativeKind::from_mime
 //! [`AppError::GoogleDriveNotDownloadable`]: crate::domain::error::AppError::GoogleDriveNotDownloadable
 
-use super::file_system::ExportPlan;
+use super::file_system::{ExportPlan, ItemSubkind};
 use std::sync::{Arc, RwLock};
 
 /// One format to export — **a pair of the `mimeType` to fire and the extension to append**.
@@ -393,6 +393,88 @@ impl ExportFormatCell {
     }
 }
 
+/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables).
+///
+/// They exist only to carry the icon kind in the listing; they do not change the export/copy
+/// behaviour (the diagnosis of #1868 stays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoogleAppKind {
+    /// Google Forms.
+    Form,
+    /// Google Sites.
+    Site,
+    /// Google My Maps.
+    Map,
+    /// Google Jamboard.
+    Jam,
+    /// Google Fusion Tables.
+    FusionTable,
+}
+
+/// The single table of Google-native file types: Drive `mimeType` → subkind → the file extension
+/// Google Drive for desktop registers for its icon (`HKCR\.gdoc` → `GoogleDriveFS.gdoc`, #3065).
+///
+/// **The only place in the product code that spells these MIME types.** Folders, shortcuts and
+/// `drive-sdk` links are deliberately not in it.
+pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, &str)] = &[
+    (
+        "application/vnd.google-apps.document",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Document),
+        ".gdoc",
+    ),
+    (
+        "application/vnd.google-apps.spreadsheet",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Spreadsheet),
+        ".gsheet",
+    ),
+    (
+        "application/vnd.google-apps.presentation",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Presentation),
+        ".gslides",
+    ),
+    (
+        "application/vnd.google-apps.drawing",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Drawing),
+        ".gdraw",
+    ),
+    (
+        "application/vnd.google-apps.script",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Script),
+        ".gscript",
+    ),
+    // Which spelling Drive returns for Vids is measured in #3066; this mapping may change.
+    (
+        "application/vnd.google-apps.video",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Video),
+        ".gvid",
+    ),
+    (
+        "application/vnd.google-apps.form",
+        ItemSubkind::GoogleApp(GoogleAppKind::Form),
+        ".gform",
+    ),
+    (
+        "application/vnd.google-apps.site",
+        ItemSubkind::GoogleApp(GoogleAppKind::Site),
+        ".gsite",
+    ),
+    (
+        "application/vnd.google-apps.map",
+        ItemSubkind::GoogleApp(GoogleAppKind::Map),
+        ".gmap",
+    ),
+    (
+        "application/vnd.google-apps.jam",
+        ItemSubkind::GoogleApp(GoogleAppKind::Jam),
+        ".gjam",
+    ),
+    (
+        "application/vnd.google-apps.fusiontable",
+        ItemSubkind::GoogleApp(GoogleAppKind::FusionTable),
+        ".gtable",
+    ),
+];
+
 /// The kinds of Google native formats that can be taken out with `export` (#1874).
 ///
 /// **The spelling of `mimeType` itself is not carried around.** Folding it into a kind confines the
@@ -421,13 +503,8 @@ impl GoogleNativeKind {
     /// `None` means "do not convert", not "broken". Ordinary files can be carried as they are with
     /// `?alt=media`, and the diagnostics of #1868 catch native formats that cannot be exported.
     pub fn from_mime(mime: &str) -> Option<Self> {
-        match mime {
-            "application/vnd.google-apps.document" => Some(Self::Document),
-            "application/vnd.google-apps.spreadsheet" => Some(Self::Spreadsheet),
-            "application/vnd.google-apps.presentation" => Some(Self::Presentation),
-            "application/vnd.google-apps.drawing" => Some(Self::Drawing),
-            "application/vnd.google-apps.script" => Some(Self::Script),
-            "application/vnd.google-apps.video" => Some(Self::Video),
+        match ItemSubkind::from_google_mime(mime) {
+            Some(ItemSubkind::GoogleNative(kind)) => Some(kind),
             _ => None,
         }
     }
@@ -501,6 +578,85 @@ mod tests {
                 "{mime} must map to a kind"
             );
         }
+    }
+
+    /// Every row of [`GOOGLE_FILE_TYPES`] maps to its subkind and icon extension. Fails if a row's
+    /// subkind or extension is wrong.
+    #[test]
+    fn google_file_types_map_every_mime() {
+        use GoogleAppKind as A;
+        use GoogleNativeKind as N;
+        let rows = [
+            (
+                "application/vnd.google-apps.document",
+                ItemSubkind::GoogleNative(N::Document),
+                ".gdoc",
+            ),
+            (
+                "application/vnd.google-apps.spreadsheet",
+                ItemSubkind::GoogleNative(N::Spreadsheet),
+                ".gsheet",
+            ),
+            (
+                "application/vnd.google-apps.presentation",
+                ItemSubkind::GoogleNative(N::Presentation),
+                ".gslides",
+            ),
+            (
+                "application/vnd.google-apps.drawing",
+                ItemSubkind::GoogleNative(N::Drawing),
+                ".gdraw",
+            ),
+            (
+                "application/vnd.google-apps.script",
+                ItemSubkind::GoogleNative(N::Script),
+                ".gscript",
+            ),
+            (
+                "application/vnd.google-apps.video",
+                ItemSubkind::GoogleNative(N::Video),
+                ".gvid",
+            ),
+            (
+                "application/vnd.google-apps.form",
+                ItemSubkind::GoogleApp(A::Form),
+                ".gform",
+            ),
+            (
+                "application/vnd.google-apps.site",
+                ItemSubkind::GoogleApp(A::Site),
+                ".gsite",
+            ),
+            (
+                "application/vnd.google-apps.map",
+                ItemSubkind::GoogleApp(A::Map),
+                ".gmap",
+            ),
+            (
+                "application/vnd.google-apps.jam",
+                ItemSubkind::GoogleApp(A::Jam),
+                ".gjam",
+            ),
+            (
+                "application/vnd.google-apps.fusiontable",
+                ItemSubkind::GoogleApp(A::FusionTable),
+                ".gtable",
+            ),
+        ];
+        for (mime, subkind, ext) in rows {
+            assert_eq!(ItemSubkind::from_google_mime(mime), Some(subkind), "{mime}");
+            assert_eq!(subkind.google_icon_extension(), Some(ext), "{mime}");
+        }
+        assert_eq!(GOOGLE_FILE_TYPES.len(), rows.len());
+        for mime in [
+            "application/vnd.google-apps.folder",
+            "application/vnd.google-apps.shortcut",
+            "image/jpeg",
+            "application/vnd.google-apps.unknown",
+        ] {
+            assert_eq!(ItemSubkind::from_google_mime(mime), None, "{mime}");
+        }
+        assert_eq!(ItemSubkind::Bookmark.google_icon_extension(), None);
     }
 
     /// **Native formats that cannot be exported, and folders, give `None`.** If this turns into
