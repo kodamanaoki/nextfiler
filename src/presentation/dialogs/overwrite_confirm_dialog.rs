@@ -495,7 +495,11 @@ impl DialogState {
             .rect_raw(scale(MARGIN), top, icon_size, icon_size)
             .id(spec.ids.icon)
             .build()?;
-        let hicon = shell_icon(spec.name, spec.side.is_dir, icon_size);
+        let hicon = shell_icon(
+            &crate::infrastructure::system_icon::icon_lookup_name(spec.name, spec.side.subkind),
+            spec.side.is_dir,
+            icon_size,
+        );
         if let Some(h) = hicon {
             unsafe {
                 SendMessageW(
@@ -747,7 +751,11 @@ impl DialogHandler for DialogState {
                 // but the name and the source of the picture are kept from disagreeing.
                 let name = section_name(&self.conflict, which);
                 if let Ok(icon_ctrl) = GetDlgItem(Some(window), ids.icon) {
-                    if let Some(h) = shell_icon(name, side.is_dir, new_icon_size) {
+                    if let Some(h) = shell_icon(
+                        &crate::infrastructure::system_icon::icon_lookup_name(name, side.subkind),
+                        side.is_dir,
+                        new_icon_size,
+                    ) {
                         SendMessageW(
                             icon_ctrl,
                             STM_SETICON,
@@ -1023,6 +1031,7 @@ mod tests {
             size,
             modified: secs_from_epoch.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
             is_dir: false,
+            subkind: None,
         }
     }
 

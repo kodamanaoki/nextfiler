@@ -100,7 +100,10 @@ pub(crate) fn build_role_item(
         index: stable_id,
         path: item.path.clone(),
         file_type: item.file_type,
-        name: item.name.clone(),
+        // The single merge point for list rows, search rows and the info chip (#3066): a
+        // Google-native item is looked up under the extension Drive for desktop registers.
+        name: crate::infrastructure::system_icon::icon_lookup_name(&item.name, item.subkind)
+            .into_owned(),
         is_virtual,
         thumb_size,
         entry_fs,
@@ -1728,5 +1731,44 @@ mod tests {
         assert!(entry_fs(&dir, &archive, Some(&fs)).is_none());
         assert!(entry_fs(&file, &physical, Some(&fs)).is_none());
         assert!(entry_fs(&file, &archive, None).is_none());
+    }
+
+    /// A Google-native item's role name goes through `icon_lookup_name` (#3066), while an ordinary
+    /// item keeps its exact name. On a machine with Drive for desktop, dropping the call fails the
+    /// equality (`メモ` vs `メモ.gdoc`); on CI (no registration) both sides are `メモ`.
+    #[test]
+    fn build_role_item_names_google_items_for_icon_lookup() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::{FileType, ItemSubkind};
+        use crate::domain::google_export::GoogleNativeKind;
+
+        let current = VirtualPath::Physical(PathBuf::from("C:\\work"));
+        let subkind = Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document));
+        let doc = FileItem::new(
+            "メモ".to_string(),
+            PathBuf::from("gdrive://DOC"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+        .with_subkind(subkind);
+        let role = build_role_item(0, &doc, &current, 96, None).expect("role item");
+        assert_eq!(
+            role.name,
+            crate::infrastructure::system_icon::icon_lookup_name("メモ", subkind)
+        );
+        assert!(role.name.starts_with("メモ"));
+
+        let plain = FileItem::new(
+            "メモ".to_string(),
+            PathBuf::from("gdrive://DOC"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        let role = build_role_item(0, &plain, &current, 96, None).expect("role item");
+        assert_eq!(role.name, "メモ");
     }
 }

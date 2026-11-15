@@ -44,6 +44,9 @@ pub struct ConflictSide {
     pub size: Option<u64>,
     pub modified: Option<std::time::SystemTime>,
     pub is_dir: bool,
+    /// Carried only to pick the icon in the overwrite dialog (#3066): a Google-native item is
+    /// shown with the icon of the extension Drive for desktop registers for it.
+    pub subkind: Option<crate::domain::file_system::ItemSubkind>,
 }
 
 impl ConflictSide {
@@ -59,6 +62,7 @@ impl ConflictSide {
             size: (!item.is_dir()).then_some(item.size),
             modified: item.last_modified,
             is_dir: item.is_dir(),
+            subkind: item.subkind,
         }
     }
 }
@@ -533,6 +537,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn conflict_side_of_carries_the_subkind() {
+        use crate::domain::file_system::{FileItem, FileType, ItemSubkind};
+        use crate::domain::google_export::GoogleNativeKind;
+        let subkind = Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document));
+        let item = FileItem::new("x".into(), "x".into(), FileType::File, 0, None, 0);
+        assert_eq!(ConflictSide::of(&item).subkind, None);
+        assert_eq!(
+            ConflictSide::of(&item.with_subkind(subkind)).subkind,
+            subkind
+        );
+    }
+
     /// A test delegate that records the number of calls and returns a fixed choice.
     struct CountingDelegate {
         choice: OverwriteChoice,
@@ -699,11 +716,13 @@ mod tests {
             size: Some(10),
             modified: None,
             is_dir: false,
+            subkind: None,
         };
         let dest = ConflictSide {
             size: Some(20),
             modified: None,
             is_dir: false,
+            subkind: None,
         };
         let full = ConflictInfo::new("a.txt", source, dest);
         assert_eq!(full.name, "a.txt");
@@ -775,11 +794,13 @@ mod tests {
                 size: None,
                 modified: src.map(at),
                 is_dir: false,
+                subkind: None,
             },
             ConflictSide {
                 size: None,
                 modified: dest.map(at),
                 is_dir: false,
+                subkind: None,
             },
         )
     }

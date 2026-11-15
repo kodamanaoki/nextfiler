@@ -165,6 +165,7 @@ mod tests {
             size: Some(size),
             modified: None,
             is_dir: false,
+            subkind: None,
         }
     }
 
