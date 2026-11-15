@@ -515,6 +515,20 @@ impl TreeController {
         state.ui.tree_view_state.tags_disabled == config.tags_enabled()
     }
 
+    /// Whether a settings change has to rebuild the tree roots: a cloud service was turned on or
+    /// off (#639), the hidden sections changed (#2999), or tags were turned on or off (#3031).
+    ///
+    /// The single condition `on_settings_changed` asks, so that a test sees every input — a
+    /// check left out of this `||` would leave its section stale until a restart.
+    pub fn tree_roots_need_rebuild(
+        state: &WindowState,
+        config: &crate::domain::config::AppConfig,
+    ) -> bool {
+        Self::cloud_roots_changed(state, config)
+            || Self::hidden_sections_changed(state, config)
+            || Self::tags_enabled_changed(state, config)
+    }
+
     /// Whether the cloud service roots on the tree disagree with what `config` would build
     /// (#639 / #779): a service root is expected exactly when the service is enabled **and the
     /// Cloud section is not hidden** (#2999).
@@ -6261,6 +6275,43 @@ mod tests {
             &state,
             &crate::domain::config::AppConfig::default()
         ));
+    }
+
+    /// The rebuild condition of a settings change includes each of its inputs (#3031).
+    ///
+    /// **Fails when**: a check is dropped from `tree_roots_need_rebuild` — then turning tags off,
+    /// hiding a section or enabling a cloud service leaves the tree stale until a restart — or
+    /// when an unchanged config asks for a rebuild (every save collapses the tree, #639).
+    #[test]
+    fn tree_roots_need_rebuild_covers_every_input() {
+        use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        install_view(&mut state, vec![]);
+        let base = crate::domain::config::AppConfig::default();
+        assert!(!TreeController::tree_roots_need_rebuild(&state, &base));
+
+        let mut tags_off = base.clone();
+        tags_off.tags = Some(crate::domain::config::TagConfig {
+            enabled: Some(false),
+        });
+        assert!(
+            TreeController::tree_roots_need_rebuild(&state, &tags_off),
+            "turning tags off"
+        );
+        assert!(
+            TreeController::tree_roots_need_rebuild(&state, &config_hiding(&[WSL_ROOT_PATH])),
+            "hiding a section"
+        );
+        let mut dropbox_on = base.clone();
+        dropbox_on.dropbox = Some(crate::domain::config::DropboxConfig {
+            client_id: None,
+            enabled: Some(true),
+        });
+        assert!(
+            TreeController::tree_roots_need_rebuild(&state, &dropbox_on),
+            "enabling a cloud service"
+        );
     }
 
     /// With Cloud hidden, an enabled service whose root is absent is the expected state, not a

@@ -1935,10 +1935,7 @@ pub unsafe fn handle(
         // Tags can also be absent for reasons of their own (0 items, disabled). Turning
         // `[tags] enabled` on or off is compared the same way (#3031).
         {
-            let changed = TreeController::cloud_roots_changed(state, &config)
-                || TreeController::hidden_sections_changed(state, &config)
-                || TreeController::tags_enabled_changed(state, &config);
-            if changed {
+            if TreeController::tree_roots_need_rebuild(state, &config) {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
                 // The rebuild drops the current location's highlight, and a section that appears
