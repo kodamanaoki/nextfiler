@@ -284,7 +284,8 @@ fn row_of(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> LogRow {
 }
 
 /// The body of the details. In order: the destination, the full paths of the targets (a rename is
-/// `before → after`), the number of items not recorded, and the error text.
+/// `before → after`; `name — path` when the path does not end in the item's name, #3030), the
+/// number of items not recorded, and the error text.
 ///
 /// **Paths are passed through [`display_safe`](crate::domain::suspicious_name::display_safe)**
 /// (#1987). If `U+202E` remains in a name or path, the following lines also look reversed inside
@@ -300,7 +301,27 @@ fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
     if !entry.items.is_empty() {
         lines.push((labels.items_heading)(entry.total.max(entry.items.len())));
         for item in &entry.items {
-            let mut line = display_safe(&item.path).into_owned();
+            // When the path does not end in the display name — a Recycle Bin item (`$R…`, #3030)
+            // or a flat-id cloud (the path is the id) — the path alone does not say which file
+            // it was, so the name goes in front. The search and the export are built from this
+            // text, so the name becomes searchable too.
+            // A rename records the new name, which the `to` path ends in.
+            let ends_in_name = |path: &str| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy() == item.name.as_str())
+            };
+            let named_by_path =
+                ends_in_name(&item.path) || item.to.as_deref().is_some_and(ends_in_name);
+            let mut line = if named_by_path || item.name.is_empty() {
+                display_safe(&item.path).into_owned()
+            } else {
+                format!(
+                    "{} \u{2014} {}",
+                    display_safe(&item.name),
+                    display_safe(&item.path)
+                )
+            };
             if let Some(to) = &item.to {
                 line.push_str(" \u{2192} ");
                 line.push_str(&display_safe(to));
@@ -668,6 +689,43 @@ mod tests {
         assert_eq!(hit("report 削除"), vec!["削除"]);
         assert!(hit("report コピー").is_empty());
         assert_eq!(hit("  ").len(), 2, "an empty query matches all rows");
+    }
+
+    /// When a path does not end in the item's name (a Recycle Bin `$R…` path, #3030; a flat-id
+    /// cloud), every item's name is shown in the details, and so can be searched and exported —
+    /// the list's target names only the first. A name equal to the path's file name is not
+    /// repeated.
+    ///
+    /// **Fails when**: the details show only the paths (the second original name cannot be found
+    /// by search, nor read in the details or the export).
+    #[test]
+    fn names_that_the_path_does_not_carry_are_shown_and_searchable() {
+        let entries = vec![entry(
+            "x",
+            "削除",
+            &[
+                ("a.txt", "C:\\$Recycle.Bin\\S-1\\$RAAAAAA.txt"),
+                ("report.txt", "C:\\$Recycle.Bin\\S-1\\$RBBBBBB.txt"),
+            ],
+        )];
+        let rows = newest_rows(&entries, 10, &labels());
+        assert_eq!(filter_indices(&rows, "report.txt"), vec![0]);
+        assert!(
+            rows[0]
+                .detail
+                .contains("report.txt \u{2014} C:\\$Recycle.Bin\\S-1\\$RBBBBBB.txt"),
+            "{:?}",
+            rows[0].detail
+        );
+        assert!(export_text(&[&rows[0]]).contains("report.txt"));
+
+        let plain = vec![entry("x", "削除", &[("a.txt", "C:\\w\\a.txt")])];
+        let rows = newest_rows(&plain, 10, &labels());
+        assert!(
+            !rows[0].detail.contains('\u{2014}'),
+            "a name the path already ends in is repeated: {:?}",
+            rows[0].detail
+        );
     }
 
     /// The export has, per entry, a tab-separated heading and the indented details, a blank line

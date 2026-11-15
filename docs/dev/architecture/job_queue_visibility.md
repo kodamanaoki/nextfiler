@@ -294,7 +294,8 @@ undo / redo) that the job declared added. The screen is "Tools > Operation Log..
 The screen (`presentation/dialogs/operation_log_dialog.rs`, modal) posts `ModalDialogKind::OperationLog`,
 and `open_operation_log` in `app_messages.rs` opens it. The search applies to the columns and the full
 text of the details (case-insensitive, whitespace-separated terms are ANDed). The details are the
-destination, the full path (for a rename "before → after") and the error text, and the names displayed
+destination, the full path (for a rename "before → after"; "name — path" when the path does not end in
+the item's name, such as a Recycle Bin `$R…` path or a flat-id cloud, #3030) and the error text, and the names displayed
 go through `display_safe`. Export writes the rows being displayed into UTF-8 (with BOM) text, and the
 save dialog shares `export_list_dialog::choose_save_path` with the list export.
 
