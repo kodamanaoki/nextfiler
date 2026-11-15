@@ -2,8 +2,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::UPDOWN_CLASS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, GetWindowTextW, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD,
-    WS_VISIBLE,
+    GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW, WINDOW_STYLE, WS_BORDER,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -26,6 +26,9 @@ const UDS_ARROWKEYS: u32 = 0x0020;
 const UDM_SETRANGE32: u32 = 0x046F;
 const UDM_SETPOS32: u32 = 0x0471;
 const UDM_GETPOS32: u32 = 0x0472;
+/// The up-down's position behind an empty (unset) size edit, so the first arrow press gives a size
+/// near the body text (#3028). It is never written to the config by itself.
+const UNSET_SPIN_POS: i32 = 11;
 
 const FONT_IDS: [i32; 4] = [
     ID_FONT_FAMILY_LABEL,
@@ -112,7 +115,10 @@ pub fn create(
     // rect is set again once the buddy is taken.
     place_spin(size_spin, dpi);
 
-    let font_size_init = theme_config.font_size.unwrap_or(11);
+    // An unset size stays unset (#3028): the edit is left empty, and an empty edit is written back
+    // as `None`, so the type ramp keeps its per-style sizes. The up-down still gets a position, so
+    // the first arrow press from the empty edit starts next to it.
+    let font_size_init = theme_config.font_size.unwrap_or(UNSET_SPIN_POS);
     unsafe {
         SendMessageW(size_spin, UDM_SETRANGE32, Some(WPARAM(6)), Some(LPARAM(72)));
         SendMessageW(
@@ -121,6 +127,10 @@ pub fn create(
             Some(WPARAM(0)),
             Some(LPARAM(font_size_init as isize)),
         );
+        if theme_config.font_size.is_none() {
+            // `UDS_SETBUDDYINT` has just written the position into the edit.
+            let _ = SetWindowTextW(size_edit, w!(""));
+        }
     }
 
     DialogHelper::apply_font_to_controls(parent, &FONT_IDS, h_font);
@@ -131,6 +141,19 @@ pub fn create(
         size_edit,
         size_spin,
     }))
+}
+
+/// The text of an edit control.
+fn edit_text(edit: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(edit);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(edit, &mut buf).max(0) as usize;
+        String::from_utf16_lossy(&buf[..copied])
+    }
 }
 
 /// Puts the size's up-down at [`SIZE_SPIN`] scaled to `dpi`.
@@ -155,25 +178,21 @@ impl SettingsPanel for FontPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        let family = unsafe {
-            let len = GetWindowTextLengthW(self.family_edit);
-            if len > 0 {
-                let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
-                GetWindowTextW(self.family_edit, &mut buf);
-                let text = String::from_utf16_lossy(&buf[..len as usize]);
-                if text.is_empty() { None } else { Some(text) }
-            } else {
-                None
-            }
-        };
+        let family = Some(edit_text(self.family_edit)).filter(|text| !text.is_empty());
 
-        let size = unsafe {
-            let pos = SendMessageW(
-                self.size_spin,
-                UDM_GETPOS32,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            )
+        // An empty size edit means "not set" (#3028); only a size in the edit is read through the
+        // up-down, which clamps it to the range.
+        let size = if edit_text(self.size_edit).trim().is_empty() {
+            None
+        } else {
+            let pos = unsafe {
+                SendMessageW(
+                    self.size_spin,
+                    UDM_GETPOS32,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+            }
             .0 as i32;
             if pos > 0 { Some(pos) } else { None }
         };
@@ -263,6 +282,71 @@ mod tests {
             SIZE_EDIT,
             SIZE_SPIN,
         ]);
+    }
+
+    /// Creates the panel on `config` in a hidden host, runs `edit` on the size edit, and returns
+    /// the size edit's text and the `font_size` the panel writes back over `config`.
+    fn save_with(config: &Config, edit: impl FnOnce(HWND)) -> (String, Option<i32>) {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+        let host = PanelHost::hidden();
+        let panel = create(host.container(), HFONT::default(), 96, config).unwrap();
+        let size_edit = host.control(ID_FONT_SIZE_EDIT);
+        edit(size_edit);
+        let shown = edit_text(size_edit);
+        let mut saved = config.clone();
+        panel.write_to_config(&mut saved);
+        (shown, saved.theme.and_then(|t| t.font_size))
+    }
+
+    fn with_size(size: Option<i32>) -> Config {
+        Config {
+            theme: Some(crate::domain::config::ThemeConfig {
+                font_size: size,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn type_into(edit: HWND, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetWindowTextW(edit, windows::core::PCWSTR(wide.as_ptr())).unwrap();
+        }
+    }
+
+    /// #3028: Saving the dialog over a config without `font_size` leaves it unset. It used to show
+    /// 11 and save `Some(11)`, which replaced every per-style size of the type ramp with 11 pt.
+    #[test]
+    fn an_unset_size_stays_unset_after_saving() {
+        for config in [Config::default(), with_size(None)] {
+            let (shown, saved) = save_with(&config, |_| {});
+            assert_eq!(shown, "", "an unset size shows an empty edit");
+            assert_eq!(saved, None, "an unset size is written back as unset");
+        }
+    }
+
+    /// A size the user set is shown and saved as it is.
+    #[test]
+    fn a_chosen_size_is_still_saved() {
+        let (shown, saved) = save_with(&with_size(Some(14)), |_| {});
+        assert_eq!(shown, "14");
+        assert_eq!(saved, Some(14));
+    }
+
+    /// Emptying the edit goes back to the type ramp's sizes.
+    #[test]
+    fn clearing_the_size_returns_to_the_default() {
+        let (_, saved) = save_with(&with_size(Some(14)), |edit| type_into(edit, ""));
+        assert_eq!(saved, None);
+    }
+
+    /// A size typed into the empty edit of an unset size is saved.
+    #[test]
+    fn typing_a_size_into_the_empty_field_saves_it() {
+        let (_, saved) = save_with(&Config::default(), |edit| type_into(edit, "13"));
+        assert_eq!(saved, Some(13));
     }
 
     /// The size's up-down shows right after its edit, as tall as it, both as created and after a
