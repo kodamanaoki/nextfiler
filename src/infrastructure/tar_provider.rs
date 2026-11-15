@@ -20,8 +20,22 @@ type TarReader<'a> = Box<dyn Read + 'a>;
 #[derive(Default)]
 pub struct TarArchiveProvider;
 
+/// Aligns an entry name (or a requested internal path) to the form the tree is built from:
+/// `/`-separated, no trailing `/`, and **no `.` segments** (#3050).
+///
+/// `tar -cf x.tar -C dir .` (GNU tar and the bsdtar shipped with Windows) writes `./`,
+/// `./dir/`, `./one.txt`, …, and the tar crate hands the name over as it is. Unless the `.`
+/// segments are dropped here, every entry lands below a directory named `.`. A bare `./` becomes
+/// empty and is skipped as the root itself, the same as the extracting side, where
+/// `safe_out_path` skips `Component::CurDir`. Only `.` is dropped: `..`, dot-prefixed names such
+/// as `.hidden`, and empty segments (a leading `/`) are kept as they are.
 fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/").trim_end_matches('/').to_string()
+    name.replace('\\', "/")
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn ext_of(path: &Path) -> Option<String> {
@@ -452,6 +466,52 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
+    /// The same tree as `make_raw_tar()`, spelled the way `tar -cf x.tar -C dir .` writes it:
+    /// `./`, `./folder/`, `./hello.txt`, `./folder/inner.txt` (#3050).
+    ///
+    /// The name is written into the header bytes directly — `Header::set_path` (and so
+    /// `append_data`) of the tar crate silently drops a `./` prefix, so going through it would
+    /// build the plain tree and the test would pass without exercising anything.
+    fn make_raw_tar_dot_prefixed() -> Vec<u8> {
+        fn append_raw(
+            builder: &mut tar::Builder<Vec<u8>>,
+            name: &str,
+            entry_type: tar::EntryType,
+            data: &[u8],
+        ) {
+            let mut header = tar::Header::new_gnu();
+            let field = &mut header.as_gnu_mut().unwrap().name;
+            assert!(
+                name.len() <= field.len(),
+                "{name:?} does not fit in the 100-byte name field"
+            );
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_entry_type(entry_type);
+            header.set_size(data.len() as u64);
+            header.set_mode(if entry_type.is_dir() { 0o755 } else { 0o644 });
+            header.set_mtime(TEST_MTIME);
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        }
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_raw(&mut builder, "./", tar::EntryType::Directory, b"");
+        append_raw(&mut builder, "./folder/", tar::EntryType::Directory, b"");
+        append_raw(
+            &mut builder,
+            "./hello.txt",
+            tar::EntryType::Regular,
+            b"Hello World",
+        );
+        append_raw(
+            &mut builder,
+            "./folder/inner.txt",
+            tar::EntryType::Regular,
+            b"Inner",
+        );
+        builder.into_inner().unwrap()
+    }
+
     fn make_raw_tar_implicit_dirs() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
 
@@ -666,6 +726,62 @@ mod tests {
             let archive_path = temp_dir.path().join(file_name);
             write(&archive_path, &raw_tar);
             assert_tar_container(&archive_path, file_name);
+        }
+    }
+
+    /// A tar whose entries start with `./` (`tar -C dir .`) exposes the same tree as the plain
+    /// one in every container format, instead of a single `.` row (#3050). Fails with a mutation
+    /// that stops dropping the `.` segments in `normalize_path`.
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let raw_tar = make_raw_tar_dot_prefixed();
+
+        // Premise: the fixture really carries the `./` spelling (the tar crate's builder would
+        // have dropped it, and the test would then prove nothing).
+        let names: Vec<String> = tar::Archive::new(&raw_tar[..])
+            .entries()
+            .unwrap()
+            .map(|e| String::from_utf8_lossy(&e.unwrap().path_bytes()).into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["./", "./folder/", "./hello.txt", "./folder/inner.txt"],
+            "the fixture should keep the ./ prefix"
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        for (file_name, write) in CONTAINER_FORMATS {
+            let archive_path = temp_dir.path().join(file_name);
+            write(&archive_path, &raw_tar);
+            assert_tar_container(&archive_path, &format!("./-prefixed {file_name}"));
+        }
+    }
+
+    /// `normalize_path` drops only the `.` segments (#3050): a bare `./` becomes the root, and
+    /// `..`, dot-prefixed names and the other spellings stay as they were.
+    #[test]
+    fn normalize_path_drops_only_dot_segments() {
+        for (raw, expected) in [
+            ("./", ""),
+            (".", ""),
+            ("././", ""),
+            ("./a.txt", "a.txt"),
+            ("././a/b/", "a/b"),
+            ("a/./b", "a/b"),
+            ("a/.", "a"),
+            (".\\a\\b", "a/b"),
+            // Kept as they were.
+            ("a\\b", "a/b"),
+            ("dir/", "dir"),
+            ("..", ".."),
+            ("../a", "../a"),
+            (".hidden", ".hidden"),
+            ("./.hidden/x", ".hidden/x"),
+            ("a..b/c", "a..b/c"),
+            ("/abs/x", "/abs/x"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_path(raw), expected, "normalize_path({raw:?})");
         }
     }
 
