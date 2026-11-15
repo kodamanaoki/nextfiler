@@ -80,11 +80,9 @@ pub fn entry_from(
 ///
 /// The shell returns `Ok` even when its confirmation is cancelled, so the outcome is decided from
 /// the results and the error together. `changed` is "at least one item changed"; `all_confirmed`
-/// is "every item is confirmed to have changed". Deleting the selection confirms item by item;
-/// emptying names no items and passes `true`. A restore's results stop at the first item that came
-/// back, so it passes `true`, and a restore that brought back only part of the selection without
-/// an error (another item cancelled in the shell's conflict dialog) reads as a success — a known
-/// limit (#3030).
+/// is "every item is confirmed to have changed". Deleting and restoring the selection confirm item
+/// by item (an item passed over in the shell's own dialog, or whose check failed, is not
+/// confirmed); emptying names no items and passes `true`.
 ///
 /// | changed | all confirmed | error | recorded as |
 /// | --- | --- | --- | --- |

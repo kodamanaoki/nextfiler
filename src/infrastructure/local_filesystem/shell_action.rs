@@ -196,16 +196,27 @@ fn apply_to_all<T>(items: &[T], mut run: impl FnMut(&T) -> Result<(), AppError>)
 /// would always answer "absent" = "gone", but the policy is to **fall to the side of setting the
 /// mark assertively**, so a canceled run may get pushed, but a run that restored never fails to be
 /// pushed. [`probe_delete_outcome`] uses the same material, so the nature is common.
+///
+/// **Every item is checked** (#3030), the same cost as [`probe_delete_outcome`]: besides the mark,
+/// the operation log needs to know whether some item did not come back (`unconfirmed`), or a
+/// restore with one item passed over in the conflict dialog would be logged as a success.
 fn probe_restore_outcome(trash_paths: &[PathBuf]) -> RestoreOutcome {
+    let mut outcome = RestoreOutcome::none();
     for path in trash_paths {
+        let gone = vanished(path, "restore");
         // `None` (the check itself failed) is also counted in the results. **Set the mark
         // assertively** — folding "may have come back" into "nothing happened" makes the next `Z`
         // undo the unrelated operation before it (#1764).
-        if vanished(path, "restore") != Some(false) {
-            return RestoreOutcome::restored();
+        if gone != Some(false) {
+            outcome.restored_any = true;
+        }
+        // For the log the same `None` is **not** a confirmation: only "certainly gone from the
+        // Recycle Bin" counts, as `deleted` of a permanent deletion does.
+        if gone != Some(true) {
+            outcome.unconfirmed = true;
         }
     }
-    RestoreOutcome::none()
+    outcome
 }
 
 /// The **real path** (`C:\$Recycle.Bin\…\$R…`) of a Recycle Bin namespace item. `None` if it
@@ -1904,8 +1915,20 @@ mod probe_tests {
             "if the matching found 0 items there are no results (this call moved nothing)"
         );
         assert!(
-            probe_restore_outcome(&[left, gone]).restored_any,
+            probe_restore_outcome(&[left.clone(), gone.clone()]).restored_any,
             "the mark is set if even one came back"
+        );
+
+        // For the operation log (#3030): every item is checked, so an item left behind after one
+        // that came back is still seen. An early return at the first vanished item fails here.
+        assert!(
+            !probe_restore_outcome(std::slice::from_ref(&gone)).unconfirmed,
+            "everything came back"
+        );
+        let partial = probe_restore_outcome(&[gone, left]);
+        assert!(
+            partial.restored_any && partial.unconfirmed,
+            "one came back and one was left behind: {partial:?}"
         );
     }
 

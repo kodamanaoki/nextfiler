@@ -226,6 +226,10 @@ pub struct MockFileSystem {
     /// conflict dialog is closed with [Cancel]; the return value cannot be told apart from a
     /// success.
     pub shell_restore_nothing: bool,
+    /// When true, a restore brings something back but reports that not every item is confirmed
+    /// back (`unconfirmed`, no `Err`) (#3030) — an item passed over in the shell's conflict
+    /// dialog.
+    pub shell_restore_unconfirmed: bool,
     /// Called inside the three shell-run Recycle Bin operations (`delete_recycle_bin_items` /
     /// `restore_items` / `empty_recycle_bin`) and inside `execute` / `edit` (the security warning
     /// of a file with the Mark of the Web, #3073), standing in for what the shell's nested message
@@ -607,6 +611,7 @@ impl MockFileSystem {
             shell_delete_missing: 0,
             shell_delete_unconfirmed: false,
             shell_restore_nothing: false,
+            shell_restore_unconfirmed: false,
             shell_dialog_hook: None,
             shell_bin_already_empty: false,
             web_openable: false,
@@ -807,8 +812,18 @@ impl MockFileSystem {
         if self.shell_restore_nothing {
             RestoreOutcome::none()
         } else {
-            RestoreOutcome::restored()
+            RestoreOutcome {
+                unconfirmed: self.shell_restore_unconfirmed,
+                ..RestoreOutcome::restored()
+            }
         }
+    }
+
+    /// Makes a mock in which a restore brings something back but not every item is confirmed
+    /// back (#3030).
+    pub fn shell_restore_unconfirmed(mut self) -> Self {
+        self.shell_restore_unconfirmed = true;
+        self
     }
 
     /// Makes a mock whose `as_watchable()` returns `Some` (the local FS equivalent) (#1375).

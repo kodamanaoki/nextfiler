@@ -3008,8 +3008,7 @@ impl FileOperationController {
                     RecycleBinShellDone {
                         changed: outcome.restored_any,
                         nothing_to_do: false,
-                        // The results stop at the first item that came back (a known limit).
-                        all_confirmed: true,
+                        all_confirmed: !outcome.unconfirmed,
                         error: result.err().map(|e| ("restore", e)),
                     }
                 }
@@ -13455,6 +13454,7 @@ mod tests {
     #[test]
     fn a_recycle_bin_shell_op_that_changed_nothing_records_nothing() {
         use crate::tests::mocks::MockFileSystem;
+        crate::tests::i18n::init_i18n();
 
         let shell = || MockFileSystem::new(vec![]).shell_actionable();
         for (case, op, shell) in [
@@ -13490,6 +13490,7 @@ mod tests {
     fn a_partial_recycle_bin_delete_is_recorded_as_incomplete() {
         use crate::application::operation_log::LogOutcome;
         use crate::tests::mocks::MockFileSystem;
+        crate::tests::i18n::init_i18n();
 
         let entries = recycle_bin_op_log(
             "delete",
@@ -13499,54 +13500,73 @@ mod tests {
         );
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].outcome, LogOutcome::Incomplete);
-        assert!(
-            !entries[0].detail.is_empty(),
-            "the error text did not reach the detail"
+        assert_eq!(
+            entries[0].detail,
+            crate::presentation::error_notification::ErrorPresenter::localize(
+                &crate::domain::error::AppError::RecycleBinDeleteFailed(1)
+            ),
+            "the localized error text did not reach the detail"
         );
     }
 
-    /// A delete in which the shell reports a change but not every item is confirmed gone (one was
-    /// skipped in the shell's own dialog, or its check failed) is **incomplete**, even without an
-    /// error (#3030) — the entry names the whole selection, so a success would claim that an item
-    /// still in the Recycle Bin was deleted.
+    /// A delete or restore in which the shell reports a change but not every item is confirmed
+    /// (one was passed over in the shell's own dialog, or its check failed) is **incomplete**,
+    /// even without an error (#3030) — the entry names the whole selection, so a success would
+    /// claim that an item still in the Recycle Bin was deleted or restored.
     ///
-    /// **Fails when**: the outcome is decided from `deleted_any` alone.
+    /// **Fails when**: the outcome is decided from `deleted_any` / `restored_any` alone.
     #[test]
-    fn an_unconfirmed_recycle_bin_delete_is_recorded_as_incomplete() {
+    fn an_unconfirmed_recycle_bin_op_is_recorded_as_incomplete() {
         use crate::application::operation_log::LogOutcome;
         use crate::tests::mocks::MockFileSystem;
+        crate::tests::i18n::init_i18n();
 
-        // Two items selected; the mock confirms only the first.
-        let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
-            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
-            std::sync::Arc::new(
-                MockFileSystem::new(vec![])
-                    .shell_actionable()
-                    .shell_delete_unconfirmed(),
-            ),
-        );
-        state.services.shell_fs = fs.clone();
-        let paths = vec![
-            PathBuf::from(RECYCLED_ITEM),
-            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R1BB3XY.txt"),
-        ];
-        let subjects = FileOperationController::recycle_bin_log_subjects(&state, &paths);
-        let fs: std::sync::Arc<dyn crate::domain::FileSystem> = fs;
-        let entries = crate::presentation::components::operation_log::capture_records(|| {
-            with_modal_pump(&mut state, |_, w| {
-                FileOperationController::post_modal(
-                    w,
-                    ModalDialogKind::RecycleBinShellOp(RecycleBinShellOp::DeleteItems {
-                        fs,
-                        paths,
-                        subjects,
-                    }),
-                )
+        for op in ["delete", "restore"] {
+            // Two items selected; the mock confirms only part of them.
+            let shell = MockFileSystem::new(vec![]).shell_actionable();
+            let shell = if op == "delete" {
+                shell.shell_delete_unconfirmed()
+            } else {
+                shell.shell_restore_unconfirmed()
+            };
+            let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+                VirtualPath::Shell(
+                    crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                ),
+                std::sync::Arc::new(shell),
+            );
+            state.services.shell_fs = fs.clone();
+            let paths = vec![
+                PathBuf::from(RECYCLED_ITEM),
+                PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R1BB3XY.txt"),
+            ];
+            let subjects = FileOperationController::recycle_bin_log_subjects(&state, &paths);
+            let fs: std::sync::Arc<dyn crate::domain::FileSystem> = fs;
+            let shell_op = if op == "delete" {
+                RecycleBinShellOp::DeleteItems {
+                    fs,
+                    paths,
+                    subjects,
+                }
+            } else {
+                RecycleBinShellOp::RestoreItems {
+                    fs,
+                    paths,
+                    subjects,
+                }
+            };
+            let entries = crate::presentation::components::operation_log::capture_records(|| {
+                with_modal_pump(&mut state, |_, w| {
+                    FileOperationController::post_modal(
+                        w,
+                        ModalDialogKind::RecycleBinShellOp(shell_op),
+                    )
+                });
             });
-        });
-        assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_eq!(entries[0].outcome, LogOutcome::Incomplete);
-        assert_eq!(entries[0].total, 2);
+            assert_eq!(entries.len(), 1, "{op}: {entries:?}");
+            assert_eq!(entries[0].outcome, LogOutcome::Incomplete, "{op}");
+            assert_eq!(entries[0].total, 2, "{op}");
+        }
     }
 
     /// A **search result based on the Recycle Bin** (#1586) must also ride the same route
