@@ -177,6 +177,26 @@ pub fn has_shell_unaddressable_component(path: &Path) -> bool {
     first_shell_unaddressable_component(path).is_some()
 }
 
+/// Whether the shell's Recycle Bin refuses the item at `path` because of its length (#3048).
+///
+/// True when the full path is `MAX_PATH` (260) UTF-16 code units or longer. Measured on Windows 11
+/// 26300 / local NTFS with `LongPathsEnabled=1` (2026-11-15): a file of 259 units goes to the Recycle
+/// Bin; at 260 and above `IFileOperation::DeleteItem` with `FOF_ALLOWUNDO` deletes it
+/// **permanently**, with no error and no question, even when `FOF_WANTNUKEWARNING` is set. The
+/// registry value and the manifest declaration do not change this.
+///
+/// Only the item's own path is examined. A short folder whose **descendants** are that long is
+/// also refused by the Recycle Bin, but the shell does ask about that case once
+/// `FOF_WANTNUKEWARNING` is set (`crud::delete_flags`), so it needs no walk here.
+///
+/// Counted in code units, not characters: a character outside the BMP takes two, exactly as in
+/// the buffer the shell checks.
+pub fn exceeds_recycle_bin_path_limit(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const MAX_PATH: usize = 260;
+    path.as_os_str().encode_wide().count() >= MAX_PATH
+}
+
 /// Returns the **first** segment in the path that is a name the shell cannot address (#1720).
 ///
 /// The substance of [`has_shell_unaddressable_component`]. It is needed to put "which name should
@@ -511,6 +531,26 @@ mod tests {
         let w = file_api_wide(Path::new(p));
         assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
         String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    /// The Recycle Bin limit starts at exactly `MAX_PATH` code units (#3048). 259 is the last
+    /// length measured to reach the Recycle Bin, 260 the first one measured to be deleted
+    /// permanently; an off-by-one either way lets a file be destroyed silently or refuses one the
+    /// Recycle Bin would take.
+    #[test]
+    fn recycle_bin_path_limit_starts_at_max_path() {
+        let of_len = |n: usize| {
+            let prefix = r"C:\";
+            PathBuf::from(format!("{prefix}{}", "a".repeat(n - prefix.len())))
+        };
+        assert!(!exceeds_recycle_bin_path_limit(&of_len(259)));
+        assert!(exceeds_recycle_bin_path_limit(&of_len(260)));
+        assert!(exceeds_recycle_bin_path_limit(&of_len(300)));
+
+        // A character outside the BMP counts as two code units: 257 + 2 = 259 / 258 + 2 = 260.
+        let with_astral = |n: usize| PathBuf::from(format!(r"C:\{}😀", "a".repeat(n - 3)));
+        assert!(!exceeds_recycle_bin_path_limit(&with_astral(257)));
+        assert!(exceeds_recycle_bin_path_limit(&with_astral(258)));
     }
 
     #[test]

@@ -4330,6 +4330,30 @@ fn virtual_trash_location_rule_depends_on_drive_type() {
     assert_eq!(classify_location(r"\\?\C:\x"), PathLocation::Drive('C'));
 }
 
+/// A path the Recycle Bin would silently destroy (#3048) is not offered to it — but only where the
+/// shell's Recycle Bin is the route. On a location without one the Virtual Trash takes the item, so
+/// the answer stays `true` there; refusing it would leave only permanent deletion.
+#[test]
+fn can_move_to_trash_rejects_a_local_path_at_max_path() {
+    let types = |letter: char| match letter.to_ascii_lowercase() {
+        'n' => DRIVE_REMOTE,
+        _ => 3, // DRIVE_FIXED
+    };
+    let of_len =
+        |prefix: &str, n: usize| PathBuf::from(format!("{prefix}{}", "a".repeat(n - prefix.len())));
+
+    assert!(can_move_to_trash_with(&of_len(r"C:\", 259), types));
+    assert!(!can_move_to_trash_with(&of_len(r"C:\", 260), types));
+    assert!(can_move_to_trash_with(&of_len(r"N:\", 260), types));
+    assert!(can_move_to_trash_with(
+        &of_len(r"\\server\share\", 300),
+        types
+    ));
+    // The abnormal-name rule (#1706) still wins at any length.
+    assert!(!can_move_to_trash_with(Path::new(r"C:\dir\dot."), types));
+    assert!(!can_move_to_trash_with(Path::new(r"N:\dir\dot."), types));
+}
+
 /// The local `item_location` makes the boundary path a physical path as it is (UNC likewise).
 #[test]
 fn item_location_matches_resolver_identity() {

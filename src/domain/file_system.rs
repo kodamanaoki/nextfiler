@@ -3435,17 +3435,24 @@ pub trait WritableFileSystem: Send + Sync {
         )
     }
 
-    /// Whether this item can be sent to the Recycle Bin (#1706). The default is true.
+    /// Whether this item can be sent to the Recycle Bin (#1706 / #3048). The default is true.
     ///
     /// Whereas `supports_permanent_delete` declares a property of the **whole FS**, this varies **per
-    /// item**. On `LocalFileSystem` it is decided by the shape of the name — the Recycle Bin is a shell
-    /// feature, and names with a trailing period / space and bare reserved device names cannot produce
-    /// the `IShellItem` passed to the shell, so only that item cannot be sent to the Recycle Bin.
+    /// item**. `LocalFileSystem` answers false for two kinds of item:
+    ///
+    /// - **The shape of the name** (#1706) — the Recycle Bin is a shell feature, and names with a
+    ///   trailing period / space and bare reserved device names cannot produce the `IShellItem`
+    ///   passed to the shell.
+    /// - **The length of the path** (#3048) — a full path of `MAX_PATH` or more on a location that
+    ///   has a Recycle Bin, which the shell would delete permanently instead of recycling.
     ///
     /// The caller (UI) **excludes items for which this is false from the targets of the move to the
-    /// Recycle Bin**. If they were thrown in without excluding, it would only stop with
-    /// [`AppError::UntrashableName`] and would not turn into a permanent deletion, but then a single
-    /// such item mixed into the selection would make all the rest undeletable.
+    /// Recycle Bin**, before its confirmation. What happens to an item thrown in without excluding
+    /// differs by kind: a name of the wrong shape stops the whole request with
+    /// [`AppError::UntrashableName`] (so a single such item would make all the rest undeletable),
+    /// but **a path that is too long is deleted permanently and silently** — the delete itself has no
+    /// length guard, because other routes (the source deletion after a cross-FS move) rely on it.
+    /// A new route that sends user-chosen items to the Recycle Bin must exclude them too.
     fn can_move_to_trash(&self, _path: &Path) -> bool {
         true
     }
