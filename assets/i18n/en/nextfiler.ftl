@@ -80,7 +80,10 @@ toast-create-dirs-invalid = Invalid folder name: {$item}
 toast-create-dirs-empty = No folder name to create
 toast-create-dirs-move-needs-single = Moving the selection is only available when creating a single folder
 toast-path-copied = Copied to the clipboard ({$count})
-toast-path-copied-short-fallback = Copied to the clipboard ({$count}). {$fallback} could not be converted to the 8.3 form and were copied as-is
+toast-path-copied-short-fallback = { $fallback ->
+    [one] Copied to the clipboard ({$count}). {$fallback} could not be converted to the 8.3 form and was copied as-is
+   *[other] Copied to the clipboard ({$count}). {$fallback} could not be converted to the 8.3 form and were copied as-is
+}
 toast-dir-tree-copied = Copied the folder structure ({$count})
 toast-dir-tree-copied-partial = Copied the folder structure ({$count}). {$unreadable} folder(s) could not be read and are not included
 toast-dir-tree-empty = There are no folders to copy
@@ -226,7 +229,10 @@ toast-preview-copy-text-no-selection = Nothing is selected. Drag to select text,
 toast-preview-copy-text-failed = Could not copy the text to the clipboard
 toast-preview-advance-no-more = No more files in this folder
 toast-preview-advance-unavailable = Show the preview pane first
-toast-preview-slideshow-started = Slideshow started (every { $seconds } seconds)
+toast-preview-slideshow-started = { $seconds ->
+    [one] Slideshow started (every { $seconds } second)
+   *[other] Slideshow started (every { $seconds } seconds)
+}
 toast-preview-slideshow-stopped = Slideshow stopped
 toast-preview-slideshow-ended = Slideshow ended
 toast-archive-encoding-no-target = Select one archive, or run this inside an archive
@@ -462,12 +468,18 @@ menu-help-about = About(&A)
 status-processing = Processing... ({$count})
 status-key-prefix-pending = { $keys } — waiting for the next key (Esc to cancel)
 status-preparing = Preparing...
-status-items = {$count} items
+status-items = { $count ->
+    [one] {$count} item
+   *[other] {$count} items
+}
 # Shown only while auto update is paused (#1375): the one persistent hint that the list is frozen.
 status-auto-update-paused = Auto update paused
 status-nav-sync = Synced
 status-tree-locked = Tree locked
-status-items-filtered = {$visible} / {$total} items
+status-items-filtered = { $total ->
+    [one] {$visible} / {$total} item
+   *[other] {$visible} / {$total} items
+}
 # Shown only while the instant filter is held (#1347): the query stays applied across folders.
 status-held-filter = Held: {$query}
 status-held-filter-scoped = Held: {$query} (applies to operations)
@@ -487,7 +499,10 @@ status-folder-size-masked-computing = Folder size calculating... {$size} (mask {
 # Disk usage calculation (#1481). Replaces {$size} in the messages above with the logical size
 # plus the allocated size; the dedup variant is used when hard-link duplicates were excluded.
 folder-size-with-allocated = {$size} ({$allocated} on disk)
-folder-size-with-allocated-dedup = {$size} ({$allocated} on disk, {$links} duplicate hard links excluded)
+folder-size-with-allocated-dedup = { $links ->
+    [one] {$size} ({$allocated} on disk, {$links} duplicate hard link excluded)
+   *[other] {$size} ({$allocated} on disk, {$links} duplicate hard links excluded)
+}
 # Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
@@ -610,7 +625,10 @@ confirm-transfer-mask-note = Inside folders, only files matching the mask "{$mas
 # (destructive operation).
 confirm-lift-title = Confirm Lift
 confirm-lift-one = Move the contents of "{ $name }" into "{ $dest }" and delete the emptied folder?
-confirm-lift = Move the contents of { $count } folders into "{ $dest }" and delete the emptied folders?
+confirm-lift = { $count ->
+    [one] Move the contents of { $count } folder into "{ $dest }" and delete the emptied folder?
+   *[other] Move the contents of { $count } folders into "{ $dest }" and delete the emptied folders?
+}
 
 # Confirmation shown before a duplicate runs (#1924). Gated by the copy toggle (before_copy).
 # No destination is shown - it is always the same folder. Not shown for a single item, where
@@ -814,7 +832,10 @@ preview-attr-hidden = Hidden
 preview-attr-system = System
 preview-attr-none = —
 preview-multi = {$count} items selected · {$size} total
-preview-folder-items = {$count} items
+preview-folder-items = { $count ->
+    [one] {$count} item
+   *[other] {$count} items
+}
 # Details pane: tab strip and rows (#1507)
 info-tab-details = Details
 info-tab-preview = Preview
@@ -1137,7 +1158,10 @@ dialog-tags-btn-close = Close
 dialog-tags-delete-confirm-title = Delete Tag
 dialog-tags-delete-confirm = Delete the tag "{ $name }". It will be removed from { $count } item(s). Continue?
 dialog-tags-confirm-demote-title = Make Tag Temporary
-dialog-tags-confirm-demote = Making "{ $name }" temporary stops saving it and its { $count } assignments; they will be discarded when the app exits. Continue?
+dialog-tags-confirm-demote = { $count ->
+    [one] Making "{ $name }" temporary stops saving it and its { $count } assignment; it will be discarded when the app exits. Continue?
+   *[other] Making "{ $name }" temporary stops saving it and its { $count } assignments; they will be discarded when the app exits. Continue?
+}
 dialog-tags-sweep-confirm-title = Sweep Missing Assignments
 dialog-tags-sweep-confirm = { $count } assignment(s) point at items that no longer exist. Their tags will be dropped. Continue?
 dialog-tag-rules-title = Auto-Tagging Rules
@@ -1637,7 +1661,7 @@ error-detail-credential-decrypt-failed = The saved credentials could not be decr
 error-detail-mega-credentials-rejected = MEGA rejected the email address, the password, or the two-factor code
 error-detail-mega-storage-quota = The MEGA storage quota is exceeded. Free up space or change your plan. ({$detail})
 error-detail-mega-transfer-quota = The MEGA transfer quota is exceeded ({$detail})
-error-detail-mega-transfer-quota-wait = The MEGA transfer quota is exceeded. Try again in {$seconds} seconds. ({$detail})
+error-detail-mega-transfer-quota-wait = The MEGA transfer quota is exceeded. Try again in {$seconds} second(s). ({$detail})
 error-detail-mega-blocked = The resource or account is blocked by MEGA ({$detail})
 error-detail-mega-integrity = The data failed the integrity check ({$detail})
 error-detail-mega-proof-of-work = The proof of work MEGA asks for could not be completed. Try again later.
@@ -1792,8 +1816,14 @@ batch-rename-status-exists = Already exists
 batch-rename-status-invalid = Invalid name
 batch-rename-status-pending = Loading...
 batch-rename-status-missing = No value (skipped)
-batch-rename-summary = {$changed} to rename, {$conflicts} conflicts
-batch-rename-summary-with-skipped = {$changed} to rename, {$skipped} skipped, {$conflicts} conflicts
+batch-rename-summary = { $conflicts ->
+    [one] {$changed} to rename, {$conflicts} conflict
+   *[other] {$changed} to rename, {$conflicts} conflicts
+}
+batch-rename-summary-with-skipped = { $conflicts ->
+    [one] {$changed} to rename, {$skipped} skipped, {$conflicts} conflict
+   *[other] {$changed} to rename, {$skipped} skipped, {$conflicts} conflicts
+}
 batch-rename-summary-loading = Loading...
 batch-rename-invalid-date-format = Invalid date format: {$format}
 batch-rename-invalid-token = Invalid token: {$token}
@@ -1825,7 +1855,10 @@ progress-remaining-jobs = {" "}({$count} queued)
 progress-operation-verifying = { $operation } (verifying)
 # Apply view settings recursively to a subtree (#485, Dolphin ApplyViewPropsJob equivalent)
 progress-operation-apply-viewprops = Applying view settings...
-apply-viewprops-progress = Processing {$count} folders...
+apply-viewprops-progress = { $count ->
+    [one] Processing {$count} folder...
+   *[other] Processing {$count} folders...
+}
 # Progress while collecting the targets of an unblock (Zone.Identifier removal) job (#1373).
 unblock-progress-collecting = Collecting targets... ({$count})
 menu-view-apply-viewprops = Apply view settings to all subfolders(&S)
@@ -1835,12 +1868,18 @@ confirm-apply-viewprops-message = Apply the current view settings (view mode, so
 confirm-unblock-title = Unblock
 confirm-unblock-message = Remove the Mark of the Web (Zone.Identifier) from {$count} selected item(s)? Folders are processed recursively: every file and subfolder inside them will be unblocked too (junctions and symbolic links are not followed).
 confirm-edit-many-title = Edit multiple files
-confirm-edit-many-message = Open { $count } files in the editor?
+confirm-edit-many-message = { $count ->
+    [one] Open { $count } file in the editor?
+   *[other] Open { $count } files in the editor?
+}
 confirm-remote-edit-upload-title = Upload changes
 confirm-remote-edit-upload-message = Upload the changes to "{ $name }" to { $location }, overwriting it?
 confirm-remote-edit-upload-message-here = Upload the changes to "{ $name }" to its original location, overwriting it?
 confirm-user-command-many-title = Run the command repeatedly
-confirm-user-command-many-message = Start { $count } processes?
+confirm-user-command-many-message = { $count ->
+    [one] Start { $count } process?
+   *[other] Start { $count } processes?
+}
 
 # Discard this folder's own view settings and fall back to the defaults (#1492, the inverse of the bulk apply)
 menu-view-reset-props = Reset view settings for this folder(&D)
@@ -2234,7 +2273,10 @@ settings-config-list-state-set = Set
 settings-config-list-state-edited = Edited
 settings-config-list-default = (default: { $value })
 settings-config-list-unset = (not set)
-settings-config-list-count = { $count } items
+settings-config-list-count = { $count ->
+    [one] { $count } item
+   *[other] { $count } items
+}
 settings-config-list-kind-bool = Type: boolean (true / false)
 settings-config-list-kind-int = Type: integer ({ $min } to { $max })
 settings-config-list-kind-str = Type: string
@@ -2665,8 +2707,17 @@ toast-folder-size-no-target = No items selected to measure
 # ask the user to close it again.
 toast-file-type-summary-none = There is nothing to summarize
 toast-export-list-none = There is nothing to export
-toast-export-list-done = Exported { $count } items to { $file }
-toast-export-list-partial = Exported { $count } items to { $file } ({ $unreadable } folders could not be read; their contents are not included)
+toast-export-list-done = { $count ->
+    [one] Exported { $count } item to { $file }
+   *[other] Exported { $count } items to { $file }
+}
+toast-export-list-partial = { $count ->
+    [one] Exported { $count } item
+   *[other] Exported { $count } items
+} to { $file } ({ $unreadable ->
+    [one] { $unreadable } folder could not be read; its contents are not included
+   *[other] { $unreadable } folders could not be read; their contents are not included
+})
 
 # File verification (#643; signatures in #1240)
 progress-operation-hash-files = Verifying files...
@@ -2806,7 +2857,10 @@ text-convert-status-unreadable = Skipped (cannot read: {$reason})
 text-convert-summary = Convert {$convert} - Unchanged {$unchanged} - Skipped {$excluded}
 toast-text-convert-unsupported = Cannot convert in this folder
 toast-text-convert-no-files = No files to convert
-toast-text-converted = Converted {$count} files
+toast-text-converted = { $count ->
+    [one] Converted {$count} file
+   *[other] Converted {$count} files
+}
 toast-image-rotate-no-images = No rotatable images (JPEG, PNG, BMP) are selected
 toast-image-rotate-unsupported = Images can be rotated only in local folders
 toast-image-rotate-link = Links cannot be rotated: {$name}
@@ -3047,8 +3101,14 @@ export-list-col-modified = Modified
 export-list-col-created = Created
 export-list-col-attributes = Attributes
 export-list-title = Export File List
-export-list-target-checked = Target: { $count } checked items
-export-list-target-all = Target: { $count } items in the list
+export-list-target-checked = { $count ->
+    [one] Target: { $count } checked item
+   *[other] Target: { $count } checked items
+}
+export-list-target-all = { $count ->
+    [one] Target: { $count } item in the list
+   *[other] Target: { $count } items in the list
+}
 export-list-format-label = Format:
 export-list-bom = Add a UTF-8 BOM (for opening in Excel)
 export-list-columns-label = Columns:
@@ -3151,8 +3211,14 @@ virtual-trash-status-unresolvable = Location unknown
 virtual-trash-status-unreadable = Record unreadable
 virtual-trash-empty = The virtual trash is empty
 virtual-trash-summary-none = Select items (multiple selection allowed)
-virtual-trash-summary-ready = Restore the { $count } selected items to their original location
-virtual-trash-summary-partial = Restore the { $count } selected items. Partly deleted folders are merged into the folder left at the original location, and the trash copy is kept
+virtual-trash-summary-ready = { $count ->
+    [one] Restore the { $count } selected item to its original location
+   *[other] Restore the { $count } selected items to their original location
+}
+virtual-trash-summary-partial = { $count ->
+    [one] Restore the { $count } selected item.
+   *[other] Restore the { $count } selected items.
+} Partly deleted folders are merged into the folder left at the original location, and the trash copy is kept
 virtual-trash-summary-unrestorable = { $count } of the selected items cannot be restored because their original location is unknown (they can still be permanently deleted)
 virtual-trash-button-restore = Restore
 virtual-trash-button-discard = Delete
@@ -3175,11 +3241,11 @@ finish-action-hibernate = Hibernate
 finish-action-shutdown = Shut down
 finish-action-countdown-title = All jobs finished
 finish-action-countdown =
-    All jobs have finished. "{ $action }" will run in { $seconds } seconds.
+    All jobs have finished. "{ $action }" will run in { $seconds } second(s).
     Click Cancel to keep using the computer.
 finish-action-countdown-paused =
     Paused while a window is waiting for your answer.
-    "{ $action }" will run { $seconds } seconds after it is closed.
+    "{ $action }" will run { $seconds } second(s) after it is closed.
 finish-action-execute-now = Run now
 finish-action-failed = Could not run "{ $action }": { $detail }
 finish-action-orphaned = A window was closed while its jobs were still running, so the finish action was canceled (NextFiler can no longer tell when those jobs end).
