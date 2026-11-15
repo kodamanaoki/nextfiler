@@ -3,9 +3,15 @@
 //! One entry is built from the same material as the in-session history of completed jobs (#2020,
 //! [`job_history`](super::job_history)) ([`CompletedJob`]), plus the subjects the job itself
 //! declared ([`OperationSubjects`]; the completion notification carries them) and the origin
-//! (Normal / Undo / Redo). There is a single recording point,
-//! `FileOperationController::handle_file_op_complete`, and
-//! `tests/operation_log_record_point_test.rs` pins that it is a single one.
+//! (Normal / Undo / Redo). There are exactly two recording points, and
+//! `tests/operation_log_record_point_test.rs` pins both:
+//!
+//! - `FileOperationController::handle_file_op_complete` — every job that went through
+//!   `JobManager` ([`entry_from`]).
+//! - `FileOperationController::run_recycle_bin_shell_op` — the three Recycle Bin operations the
+//!   shell runs synchronously on the UI thread (restore and delete of the selection, emptying;
+//!   #3030, [`shell_op_entry`]). They have no job and so no completion notification, but they all
+//!   merge in that one function (#3047), so one more point covers them.
 //!
 //! # Relation to the in-session history
 //!
@@ -16,8 +22,10 @@
 //!
 //! # What does not get in
 //!
-//! Operations that do not go through `JobManager` (verbs of the shell's right-click menu,
-//! operations performed by other apps).
+//! Other operations that do not go through `JobManager` (verbs of the shell's right-click menu,
+//! operations performed by other apps), and a Recycle Bin operation that changed nothing and
+//! reported no error (the shell's confirmation was cancelled, or there was nothing to empty — the
+//! same as a job whose confirmation is cancelled before it is submitted).
 
 use crate::application::operation_log::{
     LogOrigin, LogOutcome, OperationLogEntry, OperationSubjects,
@@ -67,13 +75,54 @@ pub fn entry_from(
     }
 }
 
-/// Records one completed job in the persistent operation log (it only posts to the writer
-/// thread).
+/// Builds one record of a Recycle Bin operation the shell ran synchronously (#3030), or `None`
+/// when there is nothing to record.
 ///
-/// The **only entrance** called from the recording point (`handle_file_op_complete`), and the only
-/// place that calls the writer's `record_configured`
+/// The shell returns `Ok` even when its confirmation is cancelled, so the outcome is decided from
+/// the results (`changed`) and the error together:
+///
+/// | changed | error | recorded as |
+/// | --- | --- | --- |
+/// | yes | none | Succeeded |
+/// | yes | some | Incomplete (part of it went through, #1764) |
+/// | no | some | Failed |
+/// | no | none | not recorded (cancelled at the shell's confirmation, or nothing to do) |
+///
+/// The origin is always "Normal": these operations cannot be undone (`Opaque` in the Undo
+/// history), so no Undo / Redo ever reruns them. The target summary is left empty — the list then
+/// names the first item and the count of the rest — and the detail is the error text.
+pub fn shell_op_entry(
+    operation: String,
+    changed: bool,
+    error: Option<String>,
+    subjects: OperationSubjects,
+    at: chrono::DateTime<chrono::Local>,
+) -> Option<OperationLogEntry> {
+    let outcome = match (changed, error.is_some()) {
+        (true, false) => LogOutcome::Succeeded,
+        (true, true) => LogOutcome::Incomplete,
+        (false, true) => LogOutcome::Failed,
+        (false, false) => return None,
+    };
+    Some(OperationLogEntry {
+        at: at.to_rfc3339(),
+        operation,
+        origin: LogOrigin::Forward,
+        outcome,
+        target: String::new(),
+        items: subjects.items,
+        total: subjects.total,
+        destination: subjects.destination,
+        detail: error.unwrap_or_default(),
+    })
+}
+
+/// Records one entry in the persistent operation log (it only posts to the writer thread).
+///
+/// The **only entrance** called from the two recording points (`handle_file_op_complete` and
+/// `run_recycle_bin_shell_op`), and the only place that calls the writer's `record_configured`
 /// (`tests/operation_log_record_point_test.rs`). Tests stack the entries with
-/// [`capture_records`] in place of the writer, to see what the recording point built.
+/// [`capture_records`] in place of the writer, to see what a recording point built.
 pub fn record_completed_job(entry: OperationLogEntry) {
     #[cfg(test)]
     if CAPTURED.with(|c| {
@@ -341,6 +390,53 @@ mod tests {
                 .single()
                 .expect("the fixed date and time are not unique in local time"),
         }
+    }
+
+    /// A shell-run Recycle Bin operation is decided by its results and its error together (#3030).
+    ///
+    /// **Fails when**: a cancel at the shell's confirmation (no change, no error) is recorded, a
+    /// partial run is recorded as a plain success or failure, or the subjects / error text do not
+    /// reach the entry.
+    #[test]
+    fn shell_op_entry_maps_results_and_error_to_the_outcome() {
+        let at = Local
+            .with_ymd_and_hms(2026, 11, 15, 10, 0, 0)
+            .single()
+            .expect("the fixed date and time are not unique in local time");
+        let subjects = || {
+            OperationSubjects::new(
+                [SubjectItem::of(
+                    "a.txt",
+                    Path::new("C:\\$Recycle.Bin\\S-1\\$R1.txt"),
+                )],
+                None,
+            )
+        };
+        let entry = |changed, error: Option<&str>| {
+            shell_op_entry(
+                "Restore".to_string(),
+                changed,
+                error.map(str::to_string),
+                subjects(),
+                at,
+            )
+        };
+
+        assert_eq!(entry(false, None), None, "a cancel must not be recorded");
+        let outcome = |changed, error| entry(changed, error).map(|e| e.outcome);
+        assert_eq!(outcome(true, None), Some(LogOutcome::Succeeded));
+        assert_eq!(outcome(true, Some("gone")), Some(LogOutcome::Incomplete));
+        assert_eq!(outcome(false, Some("gone")), Some(LogOutcome::Failed));
+
+        let full = entry(true, Some("gone")).expect("recorded");
+        assert_eq!(full.operation, "Restore");
+        assert_eq!(full.origin, LogOrigin::Forward);
+        assert_eq!(full.at, at.to_rfc3339());
+        assert_eq!(full.items, subjects().items);
+        assert_eq!(full.total, 1);
+        assert_eq!(full.destination, None);
+        assert_eq!(full.detail, "gone");
+        assert_eq!(full.target, "");
     }
 
     /// A job with no context (permanent deletion, etc.) and a forward context are "Normal".

@@ -258,16 +258,22 @@ struct CreateDirRequest {
 /// `fs` is the FS the operation goes to — the active pane's FS for the selection-based two, and
 /// `services.shell_fs` for emptying (the target is the Recycle Bin itself, #1326). It is checked to
 /// be shell-actionable on the delivery side, where it is called.
+///
+/// `subjects` is what the operation log records as its items (#3030): the selection with its
+/// display names, fixed at the press like `paths` (the Recycle Bin path is `$R…`, so a name derived
+/// from it would not tell the user which file it was).
 pub enum RecycleBinShellOp {
     /// Permanent deletion of the selected Recycle Bin items (#1600).
     DeleteItems {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         paths: Vec<PathBuf>,
+        subjects: crate::application::operation_log::OperationSubjects,
     },
     /// Restoring the selected Recycle Bin items to their original locations (#563 / #1326).
     RestoreItems {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         paths: Vec<PathBuf>,
+        subjects: crate::application::operation_log::OperationSubjects,
     },
     /// Emptying the Recycle Bin (#1326).
     Empty {
@@ -2910,10 +2916,15 @@ impl FileOperationController {
 
         let active_idx = state.ui.pane_manager.active_pane_index();
         let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        let subjects = Self::recycle_bin_log_subjects(state, &paths);
         Self::post_recycle_bin_shell_op(
             state,
             window,
-            RecycleBinShellOp::DeleteItems { fs, paths },
+            RecycleBinShellOp::DeleteItems {
+                fs,
+                paths,
+                subjects,
+            },
         );
     }
 
@@ -2928,6 +2939,27 @@ impl FileOperationController {
         } else {
             Self::refresh_ui_after_op(state, window, None);
         }
+    }
+
+    /// The items the operation log records for a selection-based Recycle Bin operation (#3030).
+    ///
+    /// The paths stay the ones the shell is given; only the display names are looked up from the
+    /// selection (the original name, not the `$R…` of the Recycle Bin path). A path the selection
+    /// does not name falls back to its file name.
+    fn recycle_bin_log_subjects(
+        state: &WindowState,
+        paths: &[PathBuf],
+    ) -> crate::application::operation_log::OperationSubjects {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let names: std::collections::HashMap<PathBuf, String> =
+            Self::get_selected_items(state).into_iter().collect();
+        OperationSubjects::new(
+            paths.iter().map(|path| match names.get(path) {
+                Some(name) => SubjectItem::of(name.clone(), path),
+                None => SubjectItem::named_by_path(path),
+            }),
+            None,
+        )
     }
 
     /// Runs a Recycle Bin operation that the shell carries out with its own dialog (#3047).
@@ -2984,6 +3016,13 @@ impl FileOperationController {
                 }
             },
         };
+        // Into the persistent operation log (#3030) — **the record point of the shell-run Recycle
+        // Bin operations** (`tests/operation_log_record_point_test.rs`). It needs no window state,
+        // so it is written before the borrow is taken again: the operation has happened even if
+        // the window was closed inside the shell's dialog.
+        if let Some(entry) = Self::recycle_bin_shell_op_log_entry(&op, &done) {
+            crate::presentation::components::operation_log::record_completed_job(entry);
+        }
         // --- 3. After the shell returned: take the borrow again ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             log::info!(
@@ -3039,6 +3078,44 @@ impl FileOperationController {
                 Self::refresh_ui_after_op(state, window, None);
             }
         }
+    }
+
+    /// Builds the operation-log entry of a shell-run Recycle Bin operation (#3030), or `None` when
+    /// nothing is to be recorded (see [`shell_op_entry`]).
+    ///
+    /// The kinds are the nouns the log already uses: restoring is the same "Restore" as restoring
+    /// everything (a job), deleting inside the Recycle Bin is "Delete", and emptying is the
+    /// command's own name, since it has no item list to tell it apart.
+    ///
+    /// [`shell_op_entry`]: crate::presentation::components::operation_log::shell_op_entry
+    fn recycle_bin_shell_op_log_entry(
+        op: &RecycleBinShellOp,
+        done: &RecycleBinShellDone,
+    ) -> Option<crate::application::operation_log::OperationLogEntry> {
+        use crate::presentation::components::operation_log::shell_op_entry;
+        let (operation, subjects) = match op {
+            RecycleBinShellOp::DeleteItems { subjects, .. } => {
+                (crate::fl!("toolbar-delete"), subjects.clone())
+            }
+            RecycleBinShellOp::RestoreItems { subjects, .. } => {
+                (crate::fl!("op-restore-title"), subjects.clone())
+            }
+            RecycleBinShellOp::Empty { .. } => (
+                crate::fl!("cmd-edit-empty-recycle-bin"),
+                crate::application::operation_log::OperationSubjects::default(),
+            ),
+        };
+        let error = done
+            .error
+            .as_ref()
+            .map(|(_, e)| crate::presentation::error_notification::ErrorPresenter::localize(e));
+        shell_op_entry(
+            operation,
+            done.changed,
+            error,
+            subjects,
+            chrono::Local::now(),
+        )
     }
 
     /// Deletes with the FS to delete from **made explicit**.
@@ -11074,10 +11151,15 @@ impl FileOperationController {
         // The shell's conflict dialog can come up, so it is posted and run with zero borrows
         // (#3047). A run that restored only part and ended with `Err` is recorded too — the part
         // that was restored has actually moved (#1764).
+        let subjects = Self::recycle_bin_log_subjects(state, &paths);
         Self::post_recycle_bin_shell_op(
             state,
             window,
-            RecycleBinShellOp::RestoreItems { fs, paths },
+            RecycleBinShellOp::RestoreItems {
+                fs,
+                paths,
+                subjects,
+            },
         );
     }
 
@@ -13273,6 +13355,139 @@ mod tests {
                  gone (the re-enumeration ran on the freed state): {calls:?}"
             );
         }
+    }
+
+    /// Runs one shell-run Recycle Bin operation (`"delete"` / `"restore"` / `"empty"`) on a
+    /// Recycle Bin listing with [`RECYCLED_ITEM`] selected, and returns what reached the
+    /// operation log (#3030).
+    fn recycle_bin_op_log(
+        op: &str,
+        shell: crate::tests::mocks::MockFileSystem,
+    ) -> Vec<crate::application::operation_log::OperationLogEntry> {
+        let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
+            std::sync::Arc::new(shell),
+        );
+        state.services.shell_fs = fs;
+        crate::presentation::components::operation_log::capture_records(|| {
+            with_modal_pump(&mut state, |s, w| match op {
+                "delete" => FileOperationController::handle_delete_paths(s, w),
+                "restore" => FileOperationController::handle_restore_items(s, w),
+                _ => FileOperationController::handle_empty_recycle_bin(s, w),
+            });
+        })
+    }
+
+    /// Each shell-run Recycle Bin operation that changed something leaves exactly one entry in
+    /// the operation log (#3030) — with its kind, the selected item under its **display name**
+    /// (not the `$R…` of the Recycle Bin path), and a success. It is recorded even when the window
+    /// was closed inside the shell's dialog: the operation itself has happened.
+    ///
+    /// **Fails when**: the record in `run_recycle_bin_shell_op` is removed (no entry), it is
+    /// placed after the window-state check (no entry for a closed window), or the subjects are
+    /// derived from the path.
+    #[test]
+    fn recycle_bin_shell_ops_record_one_log_entry() {
+        use crate::application::operation_log::{LogOrigin, LogOutcome, SubjectItem};
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::modal_pump::simulate_window_destroyed;
+
+        for window_closed in [false, true] {
+            for (op, kind) in [
+                ("delete", crate::fl!("toolbar-delete")),
+                ("restore", crate::fl!("op-restore-title")),
+                ("empty", crate::fl!("cmd-edit-empty-recycle-bin")),
+            ] {
+                let shell = MockFileSystem::new(vec![]).shell_actionable();
+                let shell = if window_closed {
+                    shell.on_shell_dialog(simulate_window_destroyed)
+                } else {
+                    shell
+                };
+                let entries = recycle_bin_op_log(op, shell);
+                let case = format!("{op} (window closed: {window_closed})");
+                assert_eq!(entries.len(), 1, "{case}: {entries:?}");
+                let entry = &entries[0];
+                assert_eq!(entry.operation, kind, "{case}");
+                assert_eq!(entry.origin, LogOrigin::Forward, "{case}");
+                assert_eq!(entry.outcome, LogOutcome::Succeeded, "{case}");
+                assert_eq!(entry.detail, "", "{case}");
+                if op == "empty" {
+                    assert!(entry.items.is_empty(), "{case}: {:?}", entry.items);
+                    assert_eq!(entry.total, 0, "{case}");
+                } else {
+                    assert_eq!(
+                        entry.items,
+                        vec![SubjectItem::of(
+                            "report.txt",
+                            std::path::Path::new(RECYCLED_ITEM)
+                        )],
+                        "{case}"
+                    );
+                    assert_eq!(entry.total, 1, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A Recycle Bin operation that changed nothing and reported no error is not recorded
+    /// (#3030): a cancel at the shell's confirmation, a restore that brought nothing back, and
+    /// emptying an already empty Recycle Bin. The same as a job whose confirmation is cancelled
+    /// before it is submitted.
+    ///
+    /// **Fails when**: the record is made from the shell's return value (`Ok` even on a cancel)
+    /// rather than the results.
+    #[test]
+    fn a_recycle_bin_shell_op_that_changed_nothing_records_nothing() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let shell = || MockFileSystem::new(vec![]).shell_actionable();
+        for (case, op, shell) in [
+            (
+                "delete cancelled",
+                "delete",
+                shell().shell_delete_cancelled(),
+            ),
+            (
+                "restore of nothing",
+                "restore",
+                shell().shell_restore_nothing(),
+            ),
+            ("empty cancelled", "empty", shell().shell_delete_cancelled()),
+            (
+                "empty of an empty bin",
+                "empty",
+                shell().shell_bin_already_empty(),
+            ),
+        ] {
+            let entries = recycle_bin_op_log(op, shell);
+            assert!(entries.is_empty(), "{case}: {entries:?}");
+        }
+    }
+
+    /// A run that changed something but also failed for some items is recorded as **incomplete**,
+    /// with the error text as its detail (#3030; the same reason as recording it into the
+    /// history, #1764).
+    ///
+    /// **Fails when**: the error is dropped (a plain success), or the partial run is not recorded
+    /// because of the error.
+    #[test]
+    fn a_partial_recycle_bin_delete_is_recorded_as_incomplete() {
+        use crate::application::operation_log::LogOutcome;
+        use crate::tests::mocks::MockFileSystem;
+
+        let entries = recycle_bin_op_log(
+            "delete",
+            MockFileSystem::new(vec![])
+                .shell_actionable()
+                .shell_delete_missing(1),
+        );
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].outcome, LogOutcome::Incomplete);
+        assert!(
+            !entries[0].detail.is_empty(),
+            "the error text did not reach the detail"
+        );
     }
 
     /// A **search result based on the Recycle Bin** (#1586) must also ride the same route
