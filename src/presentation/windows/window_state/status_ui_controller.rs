@@ -862,6 +862,13 @@ impl StatusUiController {
             // (`switch-side-pane-tab`) looks at it, so unless it is filled in here it never appears
             // in the palette.
             side_pane_open: state.ui.layout_state.preview_visible,
+            // Pane split (#1496, #3043). Like `tree_visible`, it is both a check mark
+            // (`single-pane` / `dual-pane`) and an `enabled` predicate (`move-tab-to-other-pane` /
+            // `copy-tab-to-other-pane`), so unless it is filled in here those two never appear in
+            // the palette and a command sequence halts on them as disabled. It counts the panes
+            // that exist right now (`PaneManager::panes`), so it touches neither the config nor
+            // the FS.
+            dual_pane: state.ui.pane_manager.panes.len() >= 2,
             // From here down are toggles that are purely check marks (#1266). The `enabled`
             // predicates do not look at them, so they are left at the default (the reason in the
             // comment above). The icon size step (#883) and the group display criterion (#880) are
@@ -869,7 +876,6 @@ impl StatusUiController {
             toolbar_visible: false,
             folder_bar_visible: false,
             status_bar_visible: false,
-            dual_pane: false,
             grid_view: false,
             icon_size: Default::default(),
             group_role: None,
@@ -967,10 +973,8 @@ impl StatusUiController {
                 .config_repository
                 .as_ref()
                 .is_some_and(|repo| repo.load().held_filter_scopes_operations()),
-            // Pane split (#1496). Like the tree / toolbar, the state of the whole window, drawn
-            // from the real entity (the number of `PaneManager::panes`). It is not held in
-            // `LayoutState`, so the panes that exist right now are counted, not a saved value.
-            dual_pane: state.ui.pane_manager.panes.len() >= 2,
+            // The pane split (`dual_pane`) is taken over from the base `command_context` (#3043),
+            // like `tree_visible`: it is an enabling condition too, so it has one origin.
             ..Self::command_context(state)
         }
     }
@@ -1151,7 +1155,10 @@ mod tests {
     /// is filled in on the hot path side too — because it had been pinned down, the tree commands
     /// had vanished from the command palette. The boundary is "does it read the config / FS", not
     /// "is it a toggle". The pinning on the tree side is held by
-    /// `command_context_reports_whether_the_tree_is_visible`.
+    /// `command_context_reports_whether_the_tree_is_visible`. `side_pane_open` (#2611) and
+    /// `dual_pane` (#3043, `both_contexts_report_the_pane_split`) are the same kind of exception;
+    /// the classification of every field is made explicit by
+    /// `command_registry::tests::enabled_never_reads_check_only_fields`.
     #[test]
     fn only_the_menu_context_carries_check_only_toggle_states() {
         let mut state = create_test_state();
@@ -1343,19 +1350,17 @@ mod tests {
         );
     }
 
-    /// The state of the pane split is carried **into the menu context** (#1496).
+    /// The state of the pane split is carried into **both** contexts (#1496, #3043).
     ///
     /// The check marks of "single pane view / dual pane view" are drawn from this one field. If
-    /// it were forgotten, the predicate would always read `dual_pane == false`, and **even after
-    /// switching to dual pane the menu would keep putting the check mark on the single-pane
-    /// side** — the command works, so the build and the dispatch check stay green, and it shows up
-    /// only when the menu is opened (a hole of the same shape as #1266).
+    /// it were forgotten in the menu context, **even after switching to dual pane the menu would
+    /// keep putting the check mark on the single-pane side** (a hole of the same shape as #1266).
     ///
-    /// On the hot path's `command_context` side it stays false like the other toggles. That value
-    /// is not used for check marks, so there is no reason to count the panes every time the
-    /// selection moves.
+    /// It is also an `enabled` predicate (`move-tab-to-other-pane` / `copy-tab-to-other-pane`),
+    /// so the hot path's `command_context` must fill it too. It used to stay `false` there, and
+    /// the two commands never appeared in the palette (#3043).
     #[test]
-    fn menu_context_reports_the_pane_split() {
+    fn both_contexts_report_the_pane_split() {
         let mut state = create_test_state();
         assert_eq!(
             state.ui.pane_manager.panes.len(),
@@ -1374,9 +1379,49 @@ mod tests {
             "once there are two panes, the menu context must report two panes too"
         );
         assert!(
-            !StatusUiController::command_context(&state).dual_pane,
-            "the hot path side stays at the default like the other toggles (not used for check marks)"
+            StatusUiController::command_context(&state).dual_pane,
+            "once there are two panes, the hot path context must report two panes too (it is an enabling condition)"
         );
+    }
+
+    /// `move-tab-to-other-pane` / `copy-tab-to-other-pane` appear among the command palette's
+    /// candidates in dual-pane view, and not in single-pane view (#3043).
+    ///
+    /// This is the very symptom of #3043: the commands worked from the tab's right-click menu but
+    /// had never been listed in the palette, because the palette draws on `command_context`.
+    #[test]
+    fn tab_to_other_pane_commands_reach_the_palette_only_in_dual_pane() {
+        use crate::presentation::command_registry::{self, PaletteTarget};
+        use crate::presentation::components::menu::{
+            IDM_TAB_COPY_TO_OTHER_PANE, IDM_TAB_MOVE_TO_OTHER_PANE,
+        };
+
+        let listed = |state: &WindowState, name: &str, id: usize| {
+            let ctx = StatusUiController::command_context(state);
+            command_registry::palette_candidates(name, &ctx, &[])
+                .iter()
+                .any(|c| c.target == PaletteTarget::Builtin(id))
+        };
+        let commands = [
+            ("move-tab-to-other-pane", IDM_TAB_MOVE_TO_OTHER_PANE),
+            ("copy-tab-to-other-pane", IDM_TAB_COPY_TO_OTHER_PANE),
+        ];
+
+        let mut state = create_test_state();
+        for (name, id) in commands {
+            assert!(
+                !listed(&state, name, id),
+                "'{name}' must not be offered in single-pane view"
+            );
+        }
+
+        push_second_pane(&mut state);
+        for (name, id) in commands {
+            assert!(
+                listed(&state, name, id),
+                "'{name}' must be offered in the palette in dual-pane view"
+            );
+        }
     }
 
     /// The context is the Recycle Bin even for a search result based on the Recycle Bin (#1586).

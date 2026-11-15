@@ -373,7 +373,9 @@ pub struct CommandContext {
     // the predicate of `enabled` ([`is_tree_visible`]), and fixing it to `false` on the hot-path
     // side makes the corresponding commands vanish altogether from the command palette candidates
     // (because `palette_candidates` filters by `(c.enabled)(ctx)`). **When you add a field
-    // referenced from `enabled` here, fill it on the `command_context` side too.**
+    // referenced from `enabled` here, fill it on the `command_context` side too.** `side_pane_open`
+    // (#2611) and `dual_pane` (#3043) are the same kind; `enabled_never_reads_check_only_fields`
+    // makes the classification of every field explicit.
     /// The tree pane is shown (`IDM_VIEW_TREE`). A state of the whole window.
     ///
     /// Looked at by both the check display (`IDM_VIEW_TREE`) and the enabled condition
@@ -452,6 +454,10 @@ pub struct CommandContext {
     /// menu are checked radio-style from this one value, **only one of the two** (making them two
     /// bools would let the type allow a state where both are checked at the same time). A state of
     /// the whole window, and reading it touches neither the FS nor the config.
+    ///
+    /// It is also **the predicate of `enabled`** (`move-tab-to-other-pane` /
+    /// `copy-tab-to-other-pane`), so like `tree_visible` it is filled by the hot-path
+    /// `command_context` too (#3043).
     pub dual_pane: bool,
     /// The grouping criterion of the active content pane (#880). "No Grouping" and the 11
     /// criteria of the grouping popup (#2570) are checked radio-style from this one value,
@@ -3344,11 +3350,12 @@ pub const COMMANDS: &[Command] = &[
     // registry's "when in doubt, enable it" policy.
     //
     // Only the two of move / duplicate (#1417), however, use `is_dual_pane` — because it is
-    // obvious that neither can run in single-pane view. The tab count of the source pane ("move
-    // refuses a source pane with only one tab") is not held in `CommandContext` — the trap where
-    // the `0` of `Default` makes the candidates vanish altogether applies here as well. This
-    // condition is not narrowed by `enabled` and is explained by `toast-tab-move-last` on the
-    // execution side.
+    // obvious that neither can run in single-pane view. `dual_pane` is filled by the hot-path
+    // `command_context` as well, so the palette lists them in dual-pane view (#3043; before that
+    // it never did). The tab count of the source pane ("move refuses a source pane with only one
+    // tab") is not held in `CommandContext` — the trap where the `0` of `Default` makes the
+    // candidates vanish altogether applies here as well. This condition is not narrowed by
+    // `enabled` and is explained by `toast-tab-move-last` on the execution side.
     Command {
         id: menu::IDM_TAB_DUPLICATE,
         name: "duplicate-tab",
@@ -3805,10 +3812,11 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::View,
-        // In single-pane view the execution side stops with a warning toast. `enabled` is not made
-        // `is_dual_pane` — the hot-path `command_context` does not fill `dual_pane` (`false`), so
-        // the candidate would vanish from the palette altogether (the same trap as the comment on
-        // `tree_visible`).
+        // `always` is a decision, not a leftover. In single-pane view the execution side stops
+        // with a warning toast that says why it cannot run, which explains more than a candidate
+        // that silently disappears. `command_context` fills `dual_pane` since #3043, so gating on
+        // `is_dual_pane` would now work — it is kept `always` for the explanation, not for the
+        // old trap.
         enabled: always,
         checked: Some(is_nav_sync_on),
     },
@@ -5960,6 +5968,165 @@ mod tests {
             .iter()
             .filter(|c| !(c.enabled)(&CommandContext::default()))
             .collect()
+    }
+
+    /// One way of moving a single check-only field: the field's name and the mutation.
+    type Variation = (&'static str, Box<dyn Fn(&mut CommandContext)>);
+
+    /// Variations of the fields that the hot-path `StatusUiController::command_context` leaves at
+    /// their default (#1266) — each closure moves exactly one of them off the value it was given.
+    ///
+    /// **The destructuring below is exhaustive on purpose.** Adding a field to `CommandContext`
+    /// stops it compiling, so whoever adds one has to decide which of the two kinds it is: filled
+    /// by `command_context` (an `_`, no variation) or check-only (a variation here). The second
+    /// kind must never be read by `enabled` — see `enabled_never_reads_check_only_fields`.
+    ///
+    /// This only forces the classification; it does not check it against the implementation. A
+    /// field put in the first group must really be filled in `command_context`, with a test on the
+    /// `status_ui_controller` side that reads it back from a real state (the shape of
+    /// `both_contexts_report_the_pane_split` / `command_context_reports_whether_the_tree_is_visible`).
+    fn check_only_variations() -> Vec<Variation> {
+        let CommandContext {
+            // Filled by `command_context` (they are enabling conditions, or cheap and wanted by a
+            // menu that is built from the hot-path context).
+            has_target: _,
+            has_items: _,
+            list_focused: _,
+            single_folder_target: _,
+            writable: _,
+            target_writable: _,
+            rows_resolve_own_fs: _,
+            shell_listing: _,
+            synced_root_target: _,
+            unrenamable_tree_target: _,
+            has_parent: _,
+            clipboard_has_files: _,
+            clipboard_has_content: _,
+            clipboard_history_nonempty: _,
+            has_real_dest: _,
+            local_dest: _,
+            drive_ejectable: _,
+            drive_is_subst: _,
+            drive_is_network: _,
+            in_recycle_bin: _,
+            in_search_view: _,
+            can_go_back: _,
+            can_go_forward: _,
+            tree_visible: _,
+            side_pane_open: _,
+            tree_locked: _,
+            // #3043: it used to be check-only, and the two tab commands gated on it never
+            // appeared in the palette.
+            dual_pane: _,
+            // Check-only: left at the default by `command_context`.
+            toolbar_visible: _,
+            folder_bar_visible: _,
+            status_bar_visible: _,
+            grid_view: _,
+            icon_size: _,
+            group_role: _,
+            sort: _,
+            show_hidden: _,
+            flattened: _,
+            preview_visible: _,
+            info_pane_visible: _,
+            preview_floating: _,
+            preview_window_topmost: _,
+            auto_update_paused: _,
+            nav_sync_on: _,
+            global_hide_suspended: _,
+            filter_held: _,
+            held_filter_scoped: _,
+        } = CommandContext::default();
+
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        let mut v: Vec<Variation> = vec![
+            ("toolbar_visible", Box::new(|c| c.toolbar_visible ^= true)),
+            (
+                "folder_bar_visible",
+                Box::new(|c| c.folder_bar_visible ^= true),
+            ),
+            (
+                "status_bar_visible",
+                Box::new(|c| c.status_bar_visible ^= true),
+            ),
+            ("grid_view", Box::new(|c| c.grid_view ^= true)),
+            ("show_hidden", Box::new(|c| c.show_hidden ^= true)),
+            ("flattened", Box::new(|c| c.flattened ^= true)),
+            ("preview_visible", Box::new(|c| c.preview_visible ^= true)),
+            (
+                "info_pane_visible",
+                Box::new(|c| c.info_pane_visible ^= true),
+            ),
+            ("preview_floating", Box::new(|c| c.preview_floating ^= true)),
+            (
+                "preview_window_topmost",
+                Box::new(|c| c.preview_window_topmost ^= true),
+            ),
+            (
+                "auto_update_paused",
+                Box::new(|c| c.auto_update_paused ^= true),
+            ),
+            ("nav_sync_on", Box::new(|c| c.nav_sync_on ^= true)),
+            (
+                "global_hide_suspended",
+                Box::new(|c| c.global_hide_suspended ^= true),
+            ),
+            ("filter_held", Box::new(|c| c.filter_held ^= true)),
+            (
+                "held_filter_scoped",
+                Box::new(|c| c.held_filter_scoped ^= true),
+            ),
+            ("group_role = None", Box::new(|c| c.group_role = None)),
+            ("sort = None", Box::new(|c| c.sort = None)),
+        ];
+        for size in [IconSize::Medium, IconSize::Large, IconSize::ExtraLarge] {
+            v.push(("icon_size", Box::new(move |c| c.icon_size = size)));
+        }
+        for (_, role) in SORT_ROLE_RADIOS {
+            let role = *role;
+            v.push(("group_role", Box::new(move |c| c.group_role = Some(role))));
+            for descending in [false, true] {
+                v.push((
+                    "sort",
+                    Box::new(move |c| {
+                        c.sort = Some(crate::application::item_model::SortSpec::single(
+                            role, descending,
+                        ))
+                    }),
+                ));
+            }
+        }
+        v
+    }
+
+    /// No command's `enabled` reads a field that the hot-path `command_context` leaves at its
+    /// default (#3043).
+    ///
+    /// The palette and command sequences judge `enabled` with `command_context`, which does not
+    /// fill the check-only toggle states (#1266). A predicate that reads one of them is therefore
+    /// stuck at the default there: `tree_visible` (#1468) and `dual_pane` (#3043) each made
+    /// commands vanish from the palette this way, and both were found only on a real machine.
+    /// Each variation is applied to both the empty and the full context, so a predicate that only
+    /// looks at the field together with another condition is caught too.
+    #[test]
+    fn enabled_never_reads_check_only_fields() {
+        for base in [CommandContext::default(), full()] {
+            for (field, vary) in check_only_variations() {
+                let mut varied = base;
+                vary(&mut varied);
+                for c in COMMANDS {
+                    assert_eq!(
+                        (c.enabled)(&base),
+                        (c.enabled)(&varied),
+                        "'{}' changes its `enabled` with `{field}`, which `command_context` leaves \
+                         at the default — fill the field in `command_context` (and move it out of \
+                         the check-only group here), or do not gate `enabled` on it",
+                        c.name
+                    );
+                }
+            }
+        }
     }
 
     /// The same id is not listed twice.
