@@ -761,6 +761,10 @@ mod tests {
             applied("notes.txt", big).is_empty(),
             "{example} does not narrow by name"
         );
+        assert!(
+            applied("small.bak", 100).is_empty(),
+            "{example} does not narrow by the second token"
+        );
     }
 
     /// The fields on the right do not overlap one another (#2988: the labels got taller).
