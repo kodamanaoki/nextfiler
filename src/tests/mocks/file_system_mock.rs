@@ -215,6 +215,11 @@ pub struct MockFileSystem {
     /// It does not model which items were not found (the implementation decides that by
     /// matching).
     pub shell_delete_missing: usize,
+    /// When true, the permanent deletion of Recycle Bin items reports a change but confirms
+    /// **only the first** item as gone (`deleted_any` with a shorter `deleted`, no `Err`) (#3030).
+    /// On a real machine this is a selection where an item was skipped in the shell's own
+    /// dialog, or whose existence check failed.
+    pub shell_delete_unconfirmed: bool,
     /// When true, restoring from the Recycle Bin (`restore_items` / `restore_all_items`)
     /// **returns `Ok` without restoring a single real entity** (#1784). On a real machine this
     /// is what happens when "Restore All" is run on an empty Recycle Bin, and when the
@@ -600,6 +605,7 @@ impl MockFileSystem {
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
+            shell_delete_unconfirmed: false,
             shell_restore_nothing: false,
             shell_dialog_hook: None,
             shell_bin_already_empty: false,
@@ -757,6 +763,13 @@ impl MockFileSystem {
     /// too) (#1765).
     pub fn shell_delete_missing(mut self, count: usize) -> Self {
         self.shell_delete_missing = count;
+        self
+    }
+
+    /// Makes a mock in which the permanent deletion of Recycle Bin items confirms only the first
+    /// item as gone, without an error (#3030).
+    pub fn shell_delete_unconfirmed(mut self) -> Self {
+        self.shell_delete_unconfirmed = true;
         self
     }
 
@@ -1615,7 +1628,11 @@ impl ShellActionFileSystem for MockFileSystem {
             DeleteOutcome::none()
         } else {
             DeleteOutcome {
-                deleted: paths.to_vec(),
+                deleted: if self.shell_delete_unconfirmed {
+                    paths.iter().take(1).cloned().collect()
+                } else {
+                    paths.to_vec()
+                },
                 deleted_any: true,
                 ..DeleteOutcome::none()
             }

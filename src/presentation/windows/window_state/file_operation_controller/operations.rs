@@ -299,6 +299,9 @@ struct RecycleBinShellDone {
     /// There was nothing to do in the first place (emptying an already empty Recycle Bin) — not a
     /// cancel, although nothing changed either.
     nothing_to_do: bool,
+    /// Every item of the operation is confirmed to have changed (#3030; see
+    /// [`shell_op_entry`](crate::presentation::components::operation_log::shell_op_entry)).
+    all_confirmed: bool,
     /// The `opname` of the error title and the error.
     error: Option<(&'static str, crate::domain::error::AppError)>,
 }
@@ -2995,6 +2998,8 @@ impl FileOperationController {
                     RecycleBinShellDone {
                         changed: outcome.deleted_any,
                         nothing_to_do: false,
+                        // `deleted` holds only the items that are certainly gone.
+                        all_confirmed: outcome.deleted.len() >= paths.len(),
                         error: result.err().map(|e| ("delete-permanent", e)),
                     }
                 }
@@ -3003,6 +3008,8 @@ impl FileOperationController {
                     RecycleBinShellDone {
                         changed: outcome.restored_any,
                         nothing_to_do: false,
+                        // The results stop at the first item that came back (a known limit).
+                        all_confirmed: true,
                         error: result.err().map(|e| ("restore", e)),
                     }
                 }
@@ -3011,6 +3018,8 @@ impl FileOperationController {
                     RecycleBinShellDone {
                         changed: outcome.deleted_any,
                         nothing_to_do: outcome.nothing_to_delete,
+                        // Emptying names no items.
+                        all_confirmed: true,
                         error: result.err().map(|e| ("empty-recycle-bin", e)),
                     }
                 }
@@ -3083,9 +3092,10 @@ impl FileOperationController {
     /// Builds the operation-log entry of a shell-run Recycle Bin operation (#3030), or `None` when
     /// nothing is to be recorded (see [`shell_op_entry`]).
     ///
-    /// The kinds are the nouns the log already uses: restoring is the same "Restore" as restoring
-    /// everything (a job), deleting inside the Recycle Bin is "Delete", and emptying is the
-    /// command's own name, since it has no item list to tell it apart.
+    /// The kinds are the nouns the log already uses, from the same table as jobs
+    /// (`get_operation_name` of the `op_type` the Undo history records): restoring is the same
+    /// "Restore" as restoring everything (a job), deleting inside the Recycle Bin is "Delete", and
+    /// emptying is the command's own name, since it has no item list to tell it apart.
     ///
     /// [`shell_op_entry`]: crate::presentation::components::operation_log::shell_op_entry
     fn recycle_bin_shell_op_log_entry(
@@ -3093,13 +3103,16 @@ impl FileOperationController {
         done: &RecycleBinShellDone,
     ) -> Option<crate::application::operation_log::OperationLogEntry> {
         use crate::presentation::components::operation_log::shell_op_entry;
+        use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
         let (operation, subjects) = match op {
-            RecycleBinShellOp::DeleteItems { subjects, .. } => {
-                (crate::fl!("toolbar-delete"), subjects.clone())
-            }
-            RecycleBinShellOp::RestoreItems { subjects, .. } => {
-                (crate::fl!("op-restore-title"), subjects.clone())
-            }
+            RecycleBinShellOp::DeleteItems { subjects, .. } => (
+                FileOperationLogic::get_operation_name(file_op::DELETE_ITEMS),
+                subjects.clone(),
+            ),
+            RecycleBinShellOp::RestoreItems { subjects, .. } => (
+                FileOperationLogic::get_operation_name(file_op::RESTORE_ITEMS),
+                subjects.clone(),
+            ),
             RecycleBinShellOp::Empty { .. } => (
                 crate::fl!("cmd-edit-empty-recycle-bin"),
                 crate::application::operation_log::OperationSubjects::default(),
@@ -3112,6 +3125,7 @@ impl FileOperationController {
         shell_op_entry(
             operation,
             done.changed,
+            done.all_confirmed,
             error,
             subjects,
             chrono::Local::now(),
@@ -13489,6 +13503,50 @@ mod tests {
             !entries[0].detail.is_empty(),
             "the error text did not reach the detail"
         );
+    }
+
+    /// A delete in which the shell reports a change but not every item is confirmed gone (one was
+    /// skipped in the shell's own dialog, or its check failed) is **incomplete**, even without an
+    /// error (#3030) — the entry names the whole selection, so a success would claim that an item
+    /// still in the Recycle Bin was deleted.
+    ///
+    /// **Fails when**: the outcome is decided from `deleted_any` alone.
+    #[test]
+    fn an_unconfirmed_recycle_bin_delete_is_recorded_as_incomplete() {
+        use crate::application::operation_log::LogOutcome;
+        use crate::tests::mocks::MockFileSystem;
+
+        // Two items selected; the mock confirms only the first.
+        let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
+            std::sync::Arc::new(
+                MockFileSystem::new(vec![])
+                    .shell_actionable()
+                    .shell_delete_unconfirmed(),
+            ),
+        );
+        state.services.shell_fs = fs.clone();
+        let paths = vec![
+            PathBuf::from(RECYCLED_ITEM),
+            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R1BB3XY.txt"),
+        ];
+        let subjects = FileOperationController::recycle_bin_log_subjects(&state, &paths);
+        let fs: std::sync::Arc<dyn crate::domain::FileSystem> = fs;
+        let entries = crate::presentation::components::operation_log::capture_records(|| {
+            with_modal_pump(&mut state, |_, w| {
+                FileOperationController::post_modal(
+                    w,
+                    ModalDialogKind::RecycleBinShellOp(RecycleBinShellOp::DeleteItems {
+                        fs,
+                        paths,
+                        subjects,
+                    }),
+                )
+            });
+        });
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].outcome, LogOutcome::Incomplete);
+        assert_eq!(entries[0].total, 2);
     }
 
     /// A **search result based on the Recycle Bin** (#1586) must also ride the same route

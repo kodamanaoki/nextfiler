@@ -553,8 +553,9 @@ impl FileOperationController {
             Self::completed_job_record(job_id, op_type, label, effective, transfer_report.as_ref());
         // To the persistent operation log (#1449). To the same material as the in-session history,
         // add the subjects the job declared and the source. A job that declares no subjects (a
-        // read-only one) is not recorded. **The recording point is this one place**
-        // (`tests/operation_log_record_point_test.rs`). The write is on a dedicated thread, and
+        // read-only one) is not recorded. **The recording point of jobs is this one place** (the
+        // other point is the shell-run Recycle Bin operations', `run_recycle_bin_shell_op`;
+        // `tests/operation_log_record_point_test.rs`). The write is on a dedicated thread, and
         // this only posts.
         if let Some(subjects) = subjects {
             use crate::presentation::components::operation_log::{

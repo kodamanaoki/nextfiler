@@ -79,14 +79,20 @@ pub fn entry_from(
 /// when there is nothing to record.
 ///
 /// The shell returns `Ok` even when its confirmation is cancelled, so the outcome is decided from
-/// the results (`changed`) and the error together:
+/// the results and the error together. `changed` is "at least one item changed"; `all_confirmed`
+/// is "every item is confirmed to have changed". Deleting the selection confirms item by item;
+/// emptying names no items and passes `true`. A restore's results stop at the first item that came
+/// back, so it passes `true`, and a restore that brought back only part of the selection without
+/// an error (another item cancelled in the shell's conflict dialog) reads as a success — a known
+/// limit (#3030).
 ///
-/// | changed | error | recorded as |
-/// | --- | --- | --- |
-/// | yes | none | Succeeded |
-/// | yes | some | Incomplete (part of it went through, #1764) |
-/// | no | some | Failed |
-/// | no | none | not recorded (cancelled at the shell's confirmation, or nothing to do) |
+/// | changed | all confirmed | error | recorded as |
+/// | --- | --- | --- | --- |
+/// | yes | yes | none | Succeeded |
+/// | yes | no | none | Incomplete (an item was skipped or could not be confirmed) |
+/// | yes | either | some | Incomplete (part of it went through, #1764) |
+/// | no | either | some | Failed |
+/// | no | either | none | not recorded (cancelled at the shell's confirmation, or nothing to do) |
 ///
 /// The origin is always "Normal": these operations cannot be undone (`Opaque` in the Undo
 /// history), so no Undo / Redo ever reruns them. The target summary is left empty — the list then
@@ -94,15 +100,16 @@ pub fn entry_from(
 pub fn shell_op_entry(
     operation: String,
     changed: bool,
+    all_confirmed: bool,
     error: Option<String>,
     subjects: OperationSubjects,
     at: chrono::DateTime<chrono::Local>,
 ) -> Option<OperationLogEntry> {
-    let outcome = match (changed, error.is_some()) {
-        (true, false) => LogOutcome::Succeeded,
-        (true, true) => LogOutcome::Incomplete,
-        (false, true) => LogOutcome::Failed,
-        (false, false) => return None,
+    let outcome = match (changed, all_confirmed, error.is_some()) {
+        (true, true, false) => LogOutcome::Succeeded,
+        (true, _, _) => LogOutcome::Incomplete,
+        (false, _, true) => LogOutcome::Failed,
+        (false, _, false) => return None,
     };
     Some(OperationLogEntry {
         at: at.to_rfc3339(),
@@ -412,21 +419,33 @@ mod tests {
                 None,
             )
         };
-        let entry = |changed, error: Option<&str>| {
+        let entry_of = |changed, all_confirmed, error: Option<&str>| {
             shell_op_entry(
                 "Restore".to_string(),
                 changed,
+                all_confirmed,
                 error.map(str::to_string),
                 subjects(),
                 at,
             )
         };
 
+        let entry = |changed, error| entry_of(changed, true, error);
+
         assert_eq!(entry(false, None), None, "a cancel must not be recorded");
-        let outcome = |changed, error| entry(changed, error).map(|e| e.outcome);
-        assert_eq!(outcome(true, None), Some(LogOutcome::Succeeded));
-        assert_eq!(outcome(true, Some("gone")), Some(LogOutcome::Incomplete));
-        assert_eq!(outcome(false, Some("gone")), Some(LogOutcome::Failed));
+        assert_eq!(entry_of(false, false, None), None);
+        let outcome = |changed, all, error| entry_of(changed, all, error).map(|e| e.outcome);
+        assert_eq!(outcome(true, true, None), Some(LogOutcome::Succeeded));
+        assert_eq!(
+            outcome(true, false, None),
+            Some(LogOutcome::Incomplete),
+            "an item that was not confirmed gone must not read as a success"
+        );
+        assert_eq!(
+            outcome(true, true, Some("gone")),
+            Some(LogOutcome::Incomplete)
+        );
+        assert_eq!(outcome(false, true, Some("gone")), Some(LogOutcome::Failed));
 
         let full = entry(true, Some("gone")).expect("recorded");
         assert_eq!(full.operation, "Restore");
