@@ -187,8 +187,7 @@ fn action_label(action: RowAction) -> String {
             overwrite: true,
         } => crate::fl!("sync-preview-op-overwrite-back"),
         RowAction::Delete => crate::fl!("sync-preview-op-delete"),
-        // M2: replaced by the keep label
-        RowAction::KeepUntrashable => crate::fl!("sync-preview-op-none"),
+        RowAction::KeepUntrashable => crate::fl!("sync-preview-op-keep-untrashable"),
         RowAction::Nothing => crate::fl!("sync-preview-op-none"),
     }
 }
@@ -629,6 +628,9 @@ impl DialogState {
 ///
 /// Right → left copies (#1383) are counted separately. Mixed into "N to copy", it could not be
 /// read that **the data of the left (the sync source) is rewritten**.
+///
+/// Rows kept because their item cannot go to the Recycle Bin (#3072) are counted too, since
+/// otherwise the right would silently stay different from the left.
 pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
     let back = plan
         .copies
@@ -643,6 +645,12 @@ pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
     );
     if back > 0 {
         text.push_str(&crate::fl!("sync-preview-summary-back", count = back));
+    }
+    if plan.kept_untrashable > 0 {
+        text.push_str(&crate::fl!(
+            "sync-preview-untrashable",
+            count = plan.kept_untrashable
+        ));
     }
     if scan.unreadable > 0 {
         text.push_str(&crate::fl!(
@@ -1217,6 +1225,45 @@ mod tests {
         );
         assert!(with_links.starts_with(&plain));
         assert!(with_links.len() > plain.len());
+    }
+
+    /// Fails when: the label of `RowAction::KeepUntrashable` falls back to another label (the user
+    /// would read a kept row as a deletion or as "nothing").
+    #[test]
+    fn an_untrashable_row_is_labelled_as_kept() {
+        crate::tests::i18n::init_i18n();
+        let mut untrashable = scan();
+        untrashable.entries[3].target_untrashable = true;
+        let rows = preview_rows(
+            &untrashable,
+            SyncMode::Mirror,
+            SyncOptions::default(),
+            &SyncOverrides::default(),
+        );
+        assert_eq!(rows[3][0], crate::fl!("sync-preview-op-keep-untrashable"));
+
+        let rows = preview_rows(
+            &scan(),
+            SyncMode::Mirror,
+            SyncOptions::default(),
+            &SyncOverrides::default(),
+        );
+        assert_eq!(rows[3][0], crate::fl!("sync-preview-op-delete"));
+    }
+
+    /// Fails when: `summary_text` does not append the kept count (or appends it at 0).
+    #[test]
+    fn summary_mentions_untrashable_rows_only_when_there_are_any() {
+        crate::tests::i18n::init_i18n();
+        let scan = SyncScan::default();
+        let none = summary_text(&plan(), &scan);
+        assert!(!none.contains(&crate::fl!("sync-preview-untrashable", count = 1usize)));
+        let kept = SyncPlan {
+            kept_untrashable: 2,
+            ..plan()
+        };
+        let text = summary_text(&kept, &scan);
+        assert!(text.contains(&crate::fl!("sync-preview-untrashable", count = 2usize)));
     }
 
     #[test]

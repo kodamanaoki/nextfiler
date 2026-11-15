@@ -548,7 +548,9 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   earlier generation from the clipboard history (#1433).
 - **Folder sync**: compares the left and right folders of 2 panes recursively and transfers the
   differences in either mirror or update mode. The scan result does not depend on the mode, so
-  switching the mode on the preview screen does not cause a rescan.
+  switching the mode on the preview screen does not cause a rescan. The mirror's deletions go to
+  the Recycle Bin, or to the Virtual Trash where there is none; an item the Recycle Bin cannot take
+  (a path of 260 characters or more) is kept, not deleted, and the preview says so (#3072).
 - **Handling of links (junctions / symbolic links)**: delete, permanent delete and timestamp change
   target **only the link itself** and do not touch the entity it points to (the same when you delete a
   folder that contains a link). A copy duplicates the entity the link points to, and a move within the
