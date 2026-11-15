@@ -25,10 +25,9 @@ const UDS_AUTOBUDDY: u32 = 0x0010;
 const UDS_ARROWKEYS: u32 = 0x0020;
 const UDM_SETRANGE32: u32 = 0x046F;
 const UDM_SETPOS32: u32 = 0x0471;
-const UDM_GETPOS32: u32 = 0x0472;
-/// The up-down's position behind an empty (unset) size edit, so the first arrow press gives a size
-/// near the body text (#3028). It is never written to the config by itself.
-const UNSET_SPIN_POS: i32 = 11;
+/// The range of the size spin, in pt.
+const SIZE_MIN: i32 = 6;
+const SIZE_MAX: i32 = 72;
 
 const FONT_IDS: [i32; 4] = [
     ID_FONT_FAMILY_LABEL,
@@ -116,11 +115,17 @@ pub fn create(
     place_spin(size_spin, dpi);
 
     // An unset size stays unset (#3028): the edit is left empty, and an empty edit is written back
-    // as `None`, so the type ramp keeps its per-style sizes. The up-down still gets a position, so
-    // the first arrow press from the empty edit starts next to it.
-    let font_size_init = theme_config.font_size.unwrap_or(UNSET_SPIN_POS);
+    // as `None`, so the type ramp keeps its per-style sizes. An arrow press on the empty edit starts
+    // from the bottom of the range whatever the position (measured: the up-down reads the empty
+    // buddy as `SIZE_MIN`), so the position of an unset size is that.
+    let font_size_init = theme_config.font_size.unwrap_or(SIZE_MIN);
     unsafe {
-        SendMessageW(size_spin, UDM_SETRANGE32, Some(WPARAM(6)), Some(LPARAM(72)));
+        SendMessageW(
+            size_spin,
+            UDM_SETRANGE32,
+            Some(WPARAM(SIZE_MIN as usize)),
+            Some(LPARAM(SIZE_MAX as isize)),
+        );
         SendMessageW(
             size_spin,
             UDM_SETPOS32,
@@ -141,6 +146,23 @@ pub fn create(
         size_edit,
         size_spin,
     }))
+}
+
+/// The `font_size` to save for the text of the size edit.
+///
+/// An empty edit means "not set" (#3028). A number is clamped to the spin's range. Text that is not
+/// a number keeps `current`, the size already in the config. The up-down cannot be asked instead:
+/// for such text it reports a position of its own, which would be saved as a size the user never
+/// chose.
+fn size_from_edit(text: &str, current: Option<i32>) -> Option<i32> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.parse::<i64>() {
+        Ok(n) => Some(n.clamp(SIZE_MIN as i64, SIZE_MAX as i64) as i32),
+        Err(_) => current,
+    }
 }
 
 /// The text of an edit control.
@@ -180,26 +202,9 @@ impl SettingsPanel for FontPanel {
     fn write_to_config(&self, config: &mut Config) {
         let family = Some(edit_text(self.family_edit)).filter(|text| !text.is_empty());
 
-        // An empty size edit means "not set" (#3028); only a size in the edit is read through the
-        // up-down, which clamps it to the range.
-        let size = if edit_text(self.size_edit).trim().is_empty() {
-            None
-        } else {
-            let pos = unsafe {
-                SendMessageW(
-                    self.size_spin,
-                    UDM_GETPOS32,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(0)),
-                )
-            }
-            .0 as i32;
-            if pos > 0 { Some(pos) } else { None }
-        };
-
         let mut theme = config.theme.clone().unwrap_or_default();
         theme.font_family = family;
-        theme.font_size = size;
+        theme.font_size = size_from_edit(&edit_text(self.size_edit), theme.font_size);
         config.theme = Some(theme);
     }
 
@@ -340,6 +345,52 @@ mod tests {
     fn clearing_the_size_returns_to_the_default() {
         let (_, saved) = save_with(&with_size(Some(14)), |edit| type_into(edit, ""));
         assert_eq!(saved, None);
+    }
+
+    /// Text that is not a number keeps the size the config already has. Reading the up-down for it
+    /// instead returns its own position, so an unset size was saved as 11 again (#3028).
+    #[test]
+    fn text_that_is_not_a_number_keeps_the_saved_size() {
+        for text in ["abc", "１２", "12pt"] {
+            let (_, saved) = save_with(&Config::default(), |edit| type_into(edit, text));
+            assert_eq!(saved, None, "'{text}' over an unset size");
+            let (_, saved) = save_with(&with_size(Some(14)), |edit| type_into(edit, text));
+            assert_eq!(saved, Some(14), "'{text}' over 14");
+        }
+    }
+
+    /// A number outside the spin's range is saved at the nearest end of the range.
+    #[test]
+    fn a_number_out_of_range_is_clamped_to_the_spin() {
+        for (text, expected) in [
+            ("100", SIZE_MAX),
+            ("0", SIZE_MIN),
+            ("-3", SIZE_MIN),
+            (" 9 ", 9),
+        ] {
+            let (_, saved) = save_with(&Config::default(), |edit| type_into(edit, text));
+            assert_eq!(saved, Some(expected), "'{text}'");
+        }
+    }
+
+    /// An arrow press on the empty edit of an unset size puts a size in it, and that size is saved.
+    /// The up-down reads the empty edit as the bottom of the range, so it is the one above it.
+    #[test]
+    fn an_arrow_press_on_an_unset_size_saves_the_size_it_shows() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+
+        let (shown, saved) = save_with(&Config::default(), |edit| unsafe {
+            SendMessageW(
+                edit,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_UP.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        });
+        let expected = SIZE_MIN + 1;
+        assert_eq!(shown, expected.to_string());
+        assert_eq!(saved, Some(expected));
     }
 
     /// A size typed into the empty edit of an unset size is saved.

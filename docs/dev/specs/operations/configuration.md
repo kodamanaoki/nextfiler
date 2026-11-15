@@ -3904,7 +3904,7 @@ iterates over this trait for pressing OK, DPI changes and commands.
 | Auto Update (10) | `panel_watch.rs` | A description label + a debounce time edit (`ES_NUMBER`) + an item count threshold edit (`ES_NUMBER`) + a checkbox (close the tab when the folder is gone, `BS_MULTILINE`) + a multi-line edit for excluded paths | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | Appearance (11) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Theme (12) | `panel_theme.rs` | 3 radio buttons (System / Light / Dark) + 2 checkboxes (translucent background / animations) + a description label | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| Font (13) | `panel_font.rs` | A font name edit + a size spin | `theme.font_family` / `theme.font_size` |
+| Font (13) | `panel_font.rs` | A font name edit + a size spin (an empty size field is saved as no `font_size`, so the type ramp keeps its per-style sizes; text that is not a number keeps the saved size, #3028) | `theme.font_family` / `theme.font_size` |
 | Filter (14) | — (`EmptyPanel`) | (A parent node for child categories. No dedicated controls) | — |
 | Always Hidden (15) | `panel_global_hide.rs` | A description label + a multi-line edit for the names to always hide (one pattern per line) | `filter.hide_patterns` |
 | Presets (16) | `panel_saved_filters.rs` | A list box + a name edit + a condition edit + save / delete / up / down buttons + a description label (Save and Delete are enabled / disabled depending on the content of the name field) | `saved_filters` |
