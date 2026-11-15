@@ -14,11 +14,9 @@ impl PathResolver {
 
         // Resolving a root-relative path (e.g. `\` → `C:\`)
         if let VirtualPath::Physical(p) = &path
-            && p.is_relative()
-            && (p.starts_with("\\") || p.starts_with("/"))
             // A server-only UNC (`\\server`) is treated as relative by std but is an absolute
             // location (#1489). Joining it would give `\\server\share\server`.
-            && crate::domain::virtual_path::unc_server_root(p).is_none()
+            && Self::is_root_relative(p)
             && let VirtualPath::Physical(current_p) = base
             && let Some(Component::Prefix(prefix)) = current_p.components().next()
         {
@@ -29,6 +27,43 @@ impl PathResolver {
         }
 
         path
+    }
+
+    /// Anchors a root-relative path (starting with `\` / `/`) to the drive or UNC share of
+    /// `base`, the way navigation does (#3035). Used for the destination dialogs, whose input
+    /// would otherwise reach the file system as a relative path and resolve against the
+    /// **process's** current drive.
+    ///
+    /// - Input that is not root-relative is returned unchanged (absolute paths, URLs, pseudo
+    ///   roots, a bare `\\server`, and plain relative names are outside this rule).
+    /// - The anchor is the outermost physical location of `base`, so inside an archive it is the
+    ///   drive that holds the archive file.
+    /// - `None` when the input is root-relative but `base` has no drive or UNC share to anchor
+    ///   to (a cloud location, a shell namespace, a pseudo root, a search or tag view). The
+    ///   caller rejects such input instead of letting it fall to the process's current drive.
+    pub fn anchor_root_relative(base: &VirtualPath, input: VirtualPath) -> Option<VirtualPath> {
+        let VirtualPath::Physical(p) = &input else {
+            return Some(input);
+        };
+        if !Self::is_root_relative(p) {
+            return Some(input);
+        }
+        let anchor = base.outermost_physical_path()?;
+        if !matches!(anchor.components().next(), Some(Component::Prefix(_))) {
+            return None;
+        }
+        Some(Self::normalize(
+            &VirtualPath::Physical(anchor.clone()),
+            input,
+        ))
+    }
+
+    /// Whether `p` is root-relative (`\foo` / `/foo`): relative to std, starting with a
+    /// separator, and not a server-only UNC (`\\server`, #1489).
+    fn is_root_relative(p: &std::path::Path) -> bool {
+        p.is_relative()
+            && (p.starts_with("\\") || p.starts_with("/"))
+            && crate::domain::virtual_path::unc_server_root(p).is_none()
     }
 }
 
@@ -49,6 +84,85 @@ mod tests {
         // An ordinary root-relative path is still completed as before.
         let result = PathResolver::normalize(&phys(r"\\server\share"), phys(r"\foo"));
         assert_eq!(result, phys(r"\\server\share\foo"));
+    }
+
+    /// #3035: a root-relative destination lands on the drive of `base`, not on the process's
+    /// current drive. Without the anchoring, `\foo` stays relative and the transfer job creates
+    /// it under whatever drive the app was started from.
+    #[test]
+    fn anchor_root_relative_uses_the_drive_of_base() {
+        let base = phys(r"D:\x");
+        for (input, expected) in [
+            (r"\foo", r"D:\foo"),
+            (r"/foo/bar", r"D:\foo\bar"),
+            (r"\a\..\b", r"D:\b"),
+            (r"\", r"D:\"),
+        ] {
+            assert_eq!(
+                PathResolver::anchor_root_relative(&base, phys(input)),
+                Some(phys(expected)),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// A UNC location anchors to its share, and an archive to the drive that holds the archive
+    /// file (its outermost physical path).
+    #[test]
+    fn anchor_root_relative_uses_the_unc_share_or_the_archive_files_drive() {
+        assert_eq!(
+            PathResolver::anchor_root_relative(&phys(r"\\server\share\x"), phys(r"\foo")),
+            Some(phys(r"\\server\share\foo"))
+        );
+        let in_archive = VirtualPath::Archive {
+            archive_path: Box::new(phys(r"E:\a.zip")),
+            internal_path: PathBuf::from("dir"),
+        };
+        assert_eq!(
+            PathResolver::anchor_root_relative(&in_archive, phys(r"\foo")),
+            Some(phys(r"E:\foo"))
+        );
+    }
+
+    /// With no drive or UNC share to anchor to, a root-relative input is refused (`None`)
+    /// instead of being returned relative — returning it would fall back to the process's
+    /// current drive, which is the defect itself.
+    #[test]
+    fn anchor_root_relative_refuses_a_base_without_a_drive() {
+        for base in [
+            VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/Documents"),
+            VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
+            phys("drives://"),
+            VirtualPath::from_string("search://C:/x?q=a"),
+        ] {
+            assert_eq!(
+                PathResolver::anchor_root_relative(&base, phys(r"\foo")),
+                None,
+                "{base:?}"
+            );
+        }
+    }
+
+    /// Input that is not root-relative passes through untouched, whatever `base` is — the rule
+    /// covers `\foo` only, and must not widen into rewriting other spellings.
+    #[test]
+    fn anchor_root_relative_leaves_other_input_unchanged() {
+        let cloud = VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/x");
+        for base in [phys(r"D:\x"), cloud] {
+            for input in [
+                phys(r"E:\y"),
+                phys(r"\\server"),
+                phys(r"\\server\share\y"),
+                phys("foo"),
+                VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team"),
+            ] {
+                assert_eq!(
+                    PathResolver::anchor_root_relative(&base, input.clone()),
+                    Some(input.clone()),
+                    "{base:?} / {input:?}"
+                );
+            }
+        }
     }
 
     // Basic `..` resolution

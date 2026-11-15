@@ -829,6 +829,18 @@ enum InlineRenameStart {
     Fallback,
 }
 
+/// Why the input of a destination dialog was not accepted
+/// ([`FileOperationController::resolve_dest_location`], #2706 / #3035).
+#[derive(Debug)]
+enum DestRejection {
+    /// An alias form that matches nothing (`/nosuch`, `/$label`, `~` without a home).
+    Alias(crate::domain::error::AppError),
+    /// A root-relative `\foo` while the active pane has no drive or UNC share to anchor it to.
+    RootRelativeWithoutDrive,
+    /// A synthetic view (search / tag aggregation) has no real folder to write into.
+    IntoView,
+}
+
 impl FileOperationController {
     /// Posts a request to open a modal dialog (#1942).
     ///
@@ -10673,16 +10685,18 @@ impl FileOperationController {
     /// extract, partial extract) into a destination location (#2706). The confirmation of all 4
     /// entry points goes through here.
     ///
-    /// In order: expanding a folder alias (#1461) → parsing into a [`VirtualPath`] → rejecting a
-    /// synthetic view (search #482 / tag aggregation #1318). If it fails, it notifies and returns
-    /// `None` (restoring the focus is up to the caller). The rule is [`Self::expand_dest_input`].
+    /// The rule is [`Self::resolve_dest_location`]; this wrapper supplies the alias sources and
+    /// the active pane's location, and notifies on failure. It returns `None` after notifying
+    /// (restoring the focus is up to the caller).
     fn dest_location_or_warn(state: &WindowState, window: HWND, raw: &str) -> Option<VirtualPath> {
         let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
             state.services.registered_folder_manager.get(),
         );
-        let dest = match Self::expand_dest_input(raw, &sources) {
-            Ok(dest) => dest,
-            Err(e) => {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let base = state.ui.pane_manager.panes[active_idx].get_current_path();
+        let message = match Self::resolve_dest_location(raw, base, &sources) {
+            Ok(vp) => return Some(vp),
+            Err(DestRejection::Alias(e)) => {
                 crate::presentation::error_notification::ErrorPresenter::post_notify(
                     window,
                     &crate::fl!("error-title-default"),
@@ -10690,17 +10704,45 @@ impl FileOperationController {
                 );
                 return None;
             }
+            Err(DestRejection::IntoView) => crate::fl!("error-transfer-into-view"),
+            Err(DestRejection::RootRelativeWithoutDrive) => {
+                crate::fl!("error-dest-root-relative-no-drive")
+            }
         };
-        let vp = VirtualPath::from_string(&dest);
+        crate::presentation::error_notification::ErrorPresenter::post_message(
+            window,
+            &crate::fl!("error-title-default"),
+            &message,
+        );
+        None
+    }
+
+    /// Resolves the input of a destination dialog into a location (#2706 / #3035).
+    ///
+    /// In order: expanding a folder alias (#1461) → parsing into a [`VirtualPath`] → anchoring a
+    /// root-relative `\foo` to the drive of `base` (the active pane's location, the same rule as
+    /// navigation) → rejecting a synthetic view (search #482 / tag aggregation #1318).
+    ///
+    /// The anchoring step exists because the transfer and extract jobs take a relative
+    /// destination as it is: `\foo` resolved against the **process's** current drive (the drive
+    /// the app was started from), where the job created the folder before failing (#3035,
+    /// measured). When the active pane has no drive to anchor to (a cloud location, a shell
+    /// namespace, a pseudo root), the input is refused rather than falling back to that drive.
+    fn resolve_dest_location(
+        raw: &str,
+        base: &VirtualPath,
+        sources: &impl crate::application::location_alias::AliasSources,
+    ) -> Result<VirtualPath, DestRejection> {
+        let dest = Self::expand_dest_input(raw, sources).map_err(DestRejection::Alias)?;
+        let vp = crate::application::navigator::PathResolver::anchor_root_relative(
+            base,
+            VirtualPath::from_string(&dest),
+        )
+        .ok_or(DestRejection::RootRelativeWithoutDrive)?;
         if vp.is_synthetic_view() {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-transfer-into-view"),
-            );
-            return None;
+            return Err(DestRejection::IntoView);
         }
-        Some(vp)
+        Ok(vp)
     }
 
     /// Expands the folder alias in the input of a destination dialog (#2706).
@@ -21481,12 +21523,13 @@ mod copy_path_text_tests {
 
 #[cfg(test)]
 mod dest_input_tests {
-    //! Alias expansion of the destination dialog's input (#2706). It checks only the rules of
-    //! `expand_dest_input`.
+    //! The destination dialog's input: alias expansion (#2706, `expand_dest_input`) and the
+    //! resolution into a location (#3035, `resolve_dest_location`).
     use super::FileOperationController;
     use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
     use crate::domain::config::RegisteredFolder;
     use crate::domain::error::AppError;
+    use crate::domain::virtual_path::VirtualPath;
 
     /// `proj` → `C:\p`; home resolves only when `home` is true.
     struct Sources {
@@ -21566,6 +21609,70 @@ mod dest_input_tests {
             AppError::LocationAliasNotFound("nosuch".into()).message_key(),
             "error-location-alias-not-found-root-hint"
         );
+    }
+
+    fn located(raw: &str, base: &str) -> Result<VirtualPath, super::DestRejection> {
+        FileOperationController::resolve_dest_location(
+            raw,
+            &VirtualPath::from_string(base),
+            &Sources { home: true },
+        )
+    }
+
+    /// #3035: `\foo` lands on the active pane's drive. Before the fix the parsed value stayed the
+    /// relative `\foo`, and the job resolved it against the process's current drive.
+    #[test]
+    fn a_root_relative_destination_lands_on_the_active_panes_drive() {
+        assert_eq!(
+            located(r"\foo", r"D:\x").unwrap(),
+            VirtualPath::from_string(r"D:\foo")
+        );
+        // The guidance of the alias error ("start with `\`") leads here, so the escape it
+        // recommends has to land on the pane's drive as well.
+        assert_eq!(
+            located(r"\home\work", r"D:\x").unwrap(),
+            VirtualPath::from_string(r"D:\home\work")
+        );
+        // An expanded alias is absolute and is not re-anchored to the pane.
+        assert_eq!(
+            located("/proj", r"D:\x").unwrap(),
+            VirtualPath::from_string(r"C:\p")
+        );
+        assert_eq!(
+            located(r"E:\y", r"D:\x").unwrap(),
+            VirtualPath::from_string(r"E:\y")
+        );
+    }
+
+    /// With the active pane on a location without a drive, `\foo` is refused instead of falling
+    /// back to the process's current drive; an absolute destination is still accepted there.
+    #[test]
+    fn a_root_relative_destination_is_refused_without_a_drive() {
+        let cloud = "https://contoso-my.sharepoint.com/personal/u/Documents";
+        assert!(matches!(
+            located(r"\foo", cloud),
+            Err(super::DestRejection::RootRelativeWithoutDrive)
+        ));
+        assert_eq!(
+            located(r"D:\y", cloud).unwrap(),
+            VirtualPath::from_string(r"D:\y")
+        );
+    }
+
+    /// The existing rejections keep their own kind (the order of the steps does not swallow
+    /// them into the new one).
+    #[test]
+    fn alias_and_view_rejections_keep_their_kind() {
+        assert!(matches!(
+            located("/nosuch", r"D:\x"),
+            Err(super::DestRejection::Alias(
+                AppError::LocationAliasNotFound(_)
+            ))
+        ));
+        assert!(matches!(
+            located("search://C:/x?q=a", r"D:\x"),
+            Err(super::DestRejection::IntoView)
+        ));
     }
 }
 
