@@ -1155,7 +1155,10 @@ mod tests {
     /// is filled in on the hot path side too — because it had been pinned down, the tree commands
     /// had vanished from the command palette. The boundary is "does it read the config / FS", not
     /// "is it a toggle". The pinning on the tree side is held by
-    /// `command_context_reports_whether_the_tree_is_visible`.
+    /// `command_context_reports_whether_the_tree_is_visible`. `side_pane_open` (#2611) and
+    /// `dual_pane` (#3043, `both_contexts_report_the_pane_split`) are the same kind of exception;
+    /// the classification of every field is made explicit by
+    /// `command_registry::tests::enabled_never_reads_check_only_fields`.
     #[test]
     fn only_the_menu_context_carries_check_only_toggle_states() {
         let mut state = create_test_state();

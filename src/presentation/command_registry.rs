@@ -3351,12 +3351,11 @@ pub const COMMANDS: &[Command] = &[
     //
     // Only the two of move / duplicate (#1417), however, use `is_dual_pane` — because it is
     // obvious that neither can run in single-pane view. `dual_pane` is filled by the hot-path
-    // `command_context` as well, so the palette lists them in dual-pane view (#3043; before that it
-    // never did). The tab count of the source pane ("move
-    // refuses a source pane with only one tab") is not held in `CommandContext` — the trap where
-    // the `0` of `Default` makes the candidates vanish altogether applies here as well. This
-    // condition is not narrowed by `enabled` and is explained by `toast-tab-move-last` on the
-    // execution side.
+    // `command_context` as well, so the palette lists them in dual-pane view (#3043; before that
+    // it never did). The tab count of the source pane ("move refuses a source pane with only one
+    // tab") is not held in `CommandContext` — the trap where the `0` of `Default` makes the
+    // candidates vanish altogether applies here as well. This condition is not narrowed by
+    // `enabled` and is explained by `toast-tab-move-last` on the execution side.
     Command {
         id: menu::IDM_TAB_DUPLICATE,
         name: "duplicate-tab",
@@ -3813,9 +3812,11 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::View,
-        // In single-pane view the execution side stops with a warning toast, which explains why
-        // it cannot run. `enabled` was kept `always` while `command_context` did not fill
-        // `dual_pane`; it now does (#3043), but gating this toggle on it was left out of that fix.
+        // `always` is a decision, not a leftover. In single-pane view the execution side stops
+        // with a warning toast that says why it cannot run, which explains more than a candidate
+        // that silently disappears. `command_context` fills `dual_pane` since #3043, so gating on
+        // `is_dual_pane` would now work — it is kept `always` for the explanation, not for the
+        // old trap.
         enabled: always,
         checked: Some(is_nav_sync_on),
     },
@@ -5969,6 +5970,9 @@ mod tests {
             .collect()
     }
 
+    /// One way of moving a single check-only field: the field's name and the mutation.
+    type Variation = (&'static str, Box<dyn Fn(&mut CommandContext)>);
+
     /// Variations of the fields that the hot-path `StatusUiController::command_context` leaves at
     /// their default (#1266) — each closure moves exactly one of them off the value it was given.
     ///
@@ -5976,7 +5980,12 @@ mod tests {
     /// stops it compiling, so whoever adds one has to decide which of the two kinds it is: filled
     /// by `command_context` (an `_`, no variation) or check-only (a variation here). The second
     /// kind must never be read by `enabled` — see `enabled_never_reads_check_only_fields`.
-    fn check_only_variations() -> Vec<(&'static str, Box<dyn Fn(&mut CommandContext)>)> {
+    ///
+    /// This only forces the classification; it does not check it against the implementation. A
+    /// field put in the first group must really be filled in `command_context`, with a test on the
+    /// `status_ui_controller` side that reads it back from a real state (the shape of
+    /// `both_contexts_report_the_pane_split` / `command_context_reports_whether_the_tree_is_visible`).
+    fn check_only_variations() -> Vec<Variation> {
         let CommandContext {
             // Filled by `command_context` (they are enabling conditions, or cheap and wanted by a
             // menu that is built from the hot-path context).
@@ -6031,7 +6040,7 @@ mod tests {
         } = CommandContext::default();
 
         use crate::presentation::itemviews::item_list_view::IconSize;
-        let mut v: Vec<(&'static str, Box<dyn Fn(&mut CommandContext)>)> = vec![
+        let mut v: Vec<Variation> = vec![
             ("toolbar_visible", Box::new(|c| c.toolbar_visible ^= true)),
             (
                 "folder_bar_visible",
