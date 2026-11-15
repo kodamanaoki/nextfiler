@@ -571,6 +571,7 @@ tag-temporary-default-name = 作業セット { $n }
 # 一時タグを場所・選択肢として出すときの表示名（ツリー・タブ・パンくず, #1769）。
 tag-temporary-label = { $name }（一時）
 error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動できません
+error-dest-root-relative-no-drive = \ で始まる宛先は現在のフォルダーのドライブに置かれますが、現在のフォルダーはドライブ上にありません。C:\フォルダー のようにドライブから入力してください。
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
 error-synced-root-not-deletable = 「同期フォルダー」からは削除できません。フォルダー自体を削除する場合は、実際の場所から操作してください。

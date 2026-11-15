@@ -645,6 +645,7 @@ tag-view-name = 태그: {$name}
 tag-temporary-default-name = 작업 세트 { $n }
 tag-temporary-label = { $name } (임시)
 error-transfer-into-view = 검색 결과나 태그 보기로는 항목을 복사하거나 이동할 수 없습니다
+error-dest-root-relative-no-drive = \로 시작하는 대상은 현재 폴더가 있는 드라이브에 놓이지만, 현재 폴더는 드라이브에 있지 않습니다. C:\폴더 와 같이 전체 경로를 입력하세요.
 error-root-not-transferable = 드라이브와 클라우드 서비스 루트는 복사하거나 이동할 수 없습니다
 error-root-not-deletable = 드라이브와 클라우드 서비스 루트는 삭제할 수 없습니다
 error-synced-root-not-deletable = 여기서는 동기화 폴더를 삭제할 수 없습니다. 폴더 자체를 삭제하려면 실제 위치에서 여십시오.

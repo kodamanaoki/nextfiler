@@ -707,6 +707,7 @@ tag-view-name = Tag: {$name}
 tag-temporary-default-name = Arbeitssatz { $n }
 tag-temporary-label = { $name } (temporär)
 error-transfer-into-view = In Suchergebnisse oder Tag-Ansichten können keine Elemente kopiert oder verschoben werden
+error-dest-root-relative-no-drive = Ein Ziel, das mit \ beginnt, wird auf dem Laufwerk des aktuellen Ordners angelegt, aber der aktuelle Ordner liegt nicht auf einem Laufwerk. Geben Sie den vollständigen Pfad ein, zum Beispiel C:\Ordner.
 error-root-not-transferable = Laufwerke und Stammverzeichnisse von Cloud-Diensten können nicht kopiert oder verschoben werden
 error-root-not-deletable = Laufwerke und Stammverzeichnisse von Cloud-Diensten können nicht gelöscht werden
 error-synced-root-not-deletable = Synchronisierte Ordner können hier nicht gelöscht werden. Um den Ordner selbst zu löschen, öffnen Sie ihn an seinem tatsächlichen Speicherort.

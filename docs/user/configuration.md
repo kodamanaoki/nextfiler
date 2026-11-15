@@ -580,9 +580,10 @@ cascading menu" on the same page of the Settings dialog.
   cannot be used, the reason is shown in a balloon on the field.
 - A bookmark's name takes priority over the built-in names above (such as `/downloads`). If you give
   the same name, you can replace the built-in destination.
-- A `/foo` that matches no name is treated, as before, as `foo` directly under the current drive. If
-  you want to point to a folder with the same spelling as a name (including built-in names) directly
-  under the drive, start with `\`, like `\home\work` (`/home/work` points under the home folder).
+- A `/foo` that matches no name is treated, as before, as `foo` directly under the drive of the current
+  folder (the folder open in the active pane). If you want to point to a folder with the same spelling
+  as a name (including built-in names) directly under the drive, start with `\`, like `\home\work`
+  (`/home/work` points under the home folder).
 - What `/$label` can look up is **drives connected to this computer** (internal, USB, optical drives
   and so on). **It cannot look up by the label of a network drive** (because asking the share can make
   the app stall for a long time). Drives assigned with `subst` are also excluded. When no drive
@@ -599,7 +600,11 @@ cascading menu" on the same page of the Settings dialog.
   is not treated as directly under the drive; a message appears and the copy / move and the like do
   not start. This is because a destination that does not exist is created automatically, and this
   prevents a typo from creating a folder in an unexpected place. If you want a place directly under a
-  drive as the destination, start with `\`, like `\foo`. Built-in names also take priority in a
+  drive as the destination, start with `\`, like `\foo`; this points directly under the drive of the
+  folder open in the active pane (directly under the share for a UNC location, and under the drive of
+  the archive file when you are inside an archive). If the active pane is on a place that is not on a
+  drive, such as cloud storage or a place like This PC or Network, a message appears and the copy /
+  move and the like do not start. Built-in names also take priority in a
   destination, so `/home/work` points under the home folder (and is created there if it does not
   exist).
 

@@ -746,6 +746,7 @@ tag-view-name = Etiqueta: {$name}
 tag-temporary-default-name = Conjunto de trabalho { $n }
 tag-temporary-label = { $name } (temporária)
 error-transfer-into-view = Não é possível copiar nem mover itens para resultados de pesquisa ou exibições de etiquetas
+error-dest-root-relative-no-drive = Um destino que começa com \ é colocado na unidade da pasta atual, mas a pasta atual não está em uma unidade. Digite o caminho completo, por exemplo C:\pasta.
 error-root-not-transferable = Unidades e raízes de serviços de nuvem não podem ser copiadas nem movidas
 error-root-not-deletable = Unidades e raízes de serviços de nuvem não podem ser excluídas
 error-synced-root-not-deletable = Pastas sincronizadas não podem ser excluídas daqui. Para excluir a própria pasta, abra-a a partir do local real.

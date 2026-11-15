@@ -610,6 +610,7 @@ tag-view-name = 标签：{$name}
 tag-temporary-default-name = 工作集 { $n }
 tag-temporary-label = { $name }（临时）
 error-transfer-into-view = 无法将项目复制或移动到搜索结果或标签视图中
+error-dest-root-relative-no-drive = 以 \ 开头的目标位置会放在当前文件夹所在的驱动器上，但当前文件夹不在驱动器上。请输入完整路径，例如 C:\文件夹。
 error-root-not-transferable = 无法复制或移动驱动器和云服务根目录
 error-root-not-deletable = 无法删除驱动器和云服务根目录
 error-synced-root-not-deletable = 无法在此处删除同步文件夹。要删除文件夹本身，请从其实际位置打开。
