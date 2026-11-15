@@ -828,6 +828,71 @@ fn sync_mirror_never_deletes_an_untrashable_target() {
     assert_eq!(deleted, vec![PathBuf::from(r"C:\dst\gone.txt")]);
 }
 
+/// Fails when: the scan marks only the right row of a kind mismatch whose right item cannot go to
+/// the Recycle Bin, so the left file is still copied onto the kept folder.
+#[test]
+fn sync_scan_carries_the_mark_to_the_left_row_of_a_kind_mismatch() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("data", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("data", r"C:\dst")]);
+    fs.set_untrashable(PathBuf::from(r"C:\dst\data"));
+    let scan = scan(&fs);
+    assert_eq!(scan.entries.len(), 2);
+    assert!(
+        scan.entries
+            .iter()
+            .all(|e| e.kind_mismatch && e.target_untrashable),
+        "{:?}",
+        scan.entries
+    );
+
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert!(job.plan.is_empty());
+    assert_eq!(job.plan.kept_untrashable, 2);
+}
+
+/// Fails when: a mirror whose set-aside would exceed the Virtual Trash limit deletes anything,
+/// copies anything, or does not stop with the limit error (the same as the user's delete).
+#[test]
+fn sync_apply_job_stops_before_anything_when_the_set_aside_exceeds_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let mut policy = set_aside_policy(&root);
+    policy.max_bytes = 1;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("new.txt", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("gone.txt", r"C:\dst", 5, 100)],
+    );
+    fs.set_read_data(PathBuf::from(r"C:\dst\gone.txt"), b"hello".to_vec());
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!((job.plan.deletes.len(), job.plan.copies.len()), (1, 1));
+    job.virtual_trash = Some(policy);
+
+    let (res, _, _) = run_recording_progress(&job);
+    assert!(
+        matches!(res, Err(AppError::VirtualTrashTooLarge { .. })),
+        "{res:?}"
+    );
+    assert!(set_aside_entries(&root).is_empty(), "nothing is set aside");
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_) | CallLog::CopyItems(..)
+        )),
+        "nothing is deleted or copied: {:?}",
+        fs.get_calls()
+    );
+}
+
 /// A mock imitating a location without a Recycle Bin, with `gone.txt` only on the right, and a
 /// job whose plan deletes it.
 fn virtual_sync_fixture(

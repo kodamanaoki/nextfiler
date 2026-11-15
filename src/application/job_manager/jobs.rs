@@ -6227,6 +6227,22 @@ impl SyncScanJob {
                     entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
                 }
             }
+            // The left row of a kind mismatch carries the mark of its right counterpart (see
+            // `SyncEntry::target_untrashable`): both rows sit in this level under the same name, matched
+            // by the same identity rule as the scan (`case`).
+            let kept: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|e| e.source.is_none() && e.kind_mismatch && e.target_untrashable)
+                .map(|e| case.name_key(&e.relative))
+                .collect();
+            for entry in &mut entries {
+                if entry.source.is_some()
+                    && entry.kind_mismatch
+                    && kept.contains(&case.name_key(&entry.relative))
+                {
+                    entry.target_untrashable = true;
+                }
+            }
         }
         let found = {
             let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
