@@ -1,10 +1,16 @@
-//! Pins that the persistent operation log (#1449) has **exactly one record point**.
+//! Pins that the persistent operation log (#1449) has **exactly two record points**.
 //!
 //! `FileOperationController::handle_file_op_complete` posts the record one entry at a time, from
 //! the same material it pushes into the in-session history (#2020). That there is exactly one
-//! such place is the basis for "every mutating job that went through `JobManager` is recorded,
-//! and none is recorded twice" (the only production delivery destination of the completion
-//! notification is there, and the subjects are declared by the job itself with `log_subjects()`).
+//! such place for jobs is the basis for "every mutating job that went through `JobManager` is
+//! recorded, and none is recorded twice" (the only production delivery destination of the
+//! completion notification is there, and the subjects are declared by the job itself with
+//! `log_subjects()`).
+//!
+//! The second is `FileOperationController::run_recycle_bin_shell_op` (#3030): the three Recycle
+//! Bin operations the shell runs synchronously (restore and delete of the selection, emptying)
+//! have no job and so no completion notification, and they all merge in that one function (#3047).
+//! A third place is a route that passes through neither merge point, and fails here.
 //!
 //! Writing it in prose alone cannot protect it — deleting the recording line makes not a single
 //! other test fail (the repository's tests hit the writer directly; the pattern measured in
@@ -22,9 +28,14 @@ use syn::visit::Visit;
 
 const SRC_DIR: &str = "src";
 
-/// The only place where the record point should be.
+/// The record point of jobs: the merge point of the completion notification.
 const RECORD_FILE: &str = "src/presentation/windows/window_state/file_operation_controller.rs";
 const RECORD_FUNCTION: &str = "handle_file_op_complete";
+
+/// The record point of the shell-run Recycle Bin operations (#3030): their merge point (#3047).
+const SHELL_RECORD_FILE: &str =
+    "src/presentation/windows/window_state/file_operation_controller/operations.rs";
+const SHELL_RECORD_FUNCTION: &str = "run_recycle_bin_shell_op";
 
 /// The only entry that calls the writer (a seam that tests can swap out).
 const SEAM_FILE: &str = "src/presentation/components/operation_log.rs";
@@ -33,11 +44,11 @@ const SEAM_FUNCTION: &str = "record_completed_job";
 /// The definition of the writer itself (`record_configured` calls `record`) is not counted.
 const WRITER_FILE: &str = "src/infrastructure/operation_log_repository.rs";
 
-/// **Fails when**: the record point is gone (no mutating job is recorded any more), or a second
-/// place has sprung up (the same operation is recorded twice / a record enters from a route that
-/// does not pass through the completion notification).
+/// **Fails when**: a record point is gone (no mutating job, or no shell-run Recycle Bin operation,
+/// is recorded any more), or a third place has sprung up (the same operation is recorded twice / a
+/// record enters from a route that passes through neither merge point).
 #[test]
-fn the_operation_log_is_recorded_in_exactly_one_function() {
+fn the_operation_log_is_recorded_in_exactly_two_functions() {
     let found: BTreeSet<(String, String, String)> = collect_record_calls().into_iter().collect();
     assert_eq!(
         found,
@@ -48,14 +59,20 @@ fn the_operation_log_is_recorded_in_exactly_one_function() {
                 RECORD_FUNCTION.to_string()
             ),
             (
+                "record_completed_job".to_string(),
+                SHELL_RECORD_FILE.to_string(),
+                SHELL_RECORD_FUNCTION.to_string()
+            ),
+            (
                 "record_configured".to_string(),
                 SEAM_FILE.to_string(),
                 SEAM_FUNCTION.to_string()
             ),
         ]),
         "the record into the persistent operation log (#1449) (`.record_configured(…)`) is not in\n\
-         the single place `FileOperationController::handle_file_op_complete`\n\
-         (the only caller of the writer is `components::operation_log::record_completed_job`).\n\
+         exactly the two places `FileOperationController::handle_file_op_complete` (jobs) and\n\
+         `FileOperationController::run_recycle_bin_shell_op` (shell-run Recycle Bin operations,\n\
+         #3030) (the only caller of the writer is `components::operation_log::record_completed_job`).\n\
          Declare the subjects with the job's `log_subjects()` and record at the merge point of the \
          completion notification"
     );

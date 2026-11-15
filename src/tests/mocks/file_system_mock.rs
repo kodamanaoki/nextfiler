@@ -215,12 +215,21 @@ pub struct MockFileSystem {
     /// It does not model which items were not found (the implementation decides that by
     /// matching).
     pub shell_delete_missing: usize,
+    /// When true, the permanent deletion of Recycle Bin items reports a change but confirms
+    /// **only the first** item as gone (`deleted_any` with a shorter `deleted`, no `Err`) (#3030).
+    /// On a real machine this is a selection where an item was skipped in the shell's own
+    /// dialog, or whose existence check failed.
+    pub shell_delete_unconfirmed: bool,
     /// When true, restoring from the Recycle Bin (`restore_items` / `restore_all_items`)
     /// **returns `Ok` without restoring a single real entity** (#1784). On a real machine this
     /// is what happens when "Restore All" is run on an empty Recycle Bin, and when the
     /// conflict dialog is closed with [Cancel]; the return value cannot be told apart from a
     /// success.
     pub shell_restore_nothing: bool,
+    /// When true, a restore brings something back but reports that not every item is confirmed
+    /// back (`unconfirmed`, no `Err`) (#3030) — an item passed over in the shell's conflict
+    /// dialog.
+    pub shell_restore_unconfirmed: bool,
     /// Called inside the three shell-run Recycle Bin operations (`delete_recycle_bin_items` /
     /// `restore_items` / `empty_recycle_bin`) and inside `execute` / `edit` (the security warning
     /// of a file with the Mark of the Web, #3073), standing in for what the shell's nested message
@@ -600,7 +609,9 @@ impl MockFileSystem {
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
+            shell_delete_unconfirmed: false,
             shell_restore_nothing: false,
+            shell_restore_unconfirmed: false,
             shell_dialog_hook: None,
             shell_bin_already_empty: false,
             web_openable: false,
@@ -760,6 +771,13 @@ impl MockFileSystem {
         self
     }
 
+    /// Makes a mock in which the permanent deletion of Recycle Bin items confirms only the first
+    /// item as gone, without an error (#3030).
+    pub fn shell_delete_unconfirmed(mut self) -> Self {
+        self.shell_delete_unconfirmed = true;
+        self
+    }
+
     /// Makes a mock in which restoring from the Recycle Bin **restores nothing** (`Ok`, but the
     /// results are empty) (#1784). Equivalent to running "Restore All" on an empty
     /// Recycle Bin.
@@ -794,8 +812,18 @@ impl MockFileSystem {
         if self.shell_restore_nothing {
             RestoreOutcome::none()
         } else {
-            RestoreOutcome::restored()
+            RestoreOutcome {
+                unconfirmed: self.shell_restore_unconfirmed,
+                ..RestoreOutcome::restored()
+            }
         }
+    }
+
+    /// Makes a mock in which a restore brings something back but not every item is confirmed
+    /// back (#3030).
+    pub fn shell_restore_unconfirmed(mut self) -> Self {
+        self.shell_restore_unconfirmed = true;
+        self
     }
 
     /// Makes a mock whose `as_watchable()` returns `Some` (the local FS equivalent) (#1375).
@@ -1615,7 +1643,11 @@ impl ShellActionFileSystem for MockFileSystem {
             DeleteOutcome::none()
         } else {
             DeleteOutcome {
-                deleted: paths.to_vec(),
+                deleted: if self.shell_delete_unconfirmed {
+                    paths.iter().take(1).cloned().collect()
+                } else {
+                    paths.to_vec()
+                },
                 deleted_any: true,
                 ..DeleteOutcome::none()
             }

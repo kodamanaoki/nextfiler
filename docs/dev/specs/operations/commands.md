@@ -705,7 +705,7 @@ menu only one of sign-in and sign-out appears.
 | [About](#about) | Menu only | Shows the version information dialog |
 | Notification History (`notifications`) | Menu / Palette | Looks back, in a list, at the toasts that disappeared automatically (#1411) |
 | Job List (`jobs`) | Menu / Palette | Lists the running and waiting jobs and cancels them individually. The results of finished jobs can also be reviewed (#2019 / #2020). See [Job Management](jobs.md). |
-| Operation Log (`operation-log`) | Menu / Palette | Lets the record of file operations that went through `JobManager` (including Undo and Redo, and permanent deletion, compression, extraction and sync, which are outside the scope of Undo) be searched and exported even after a restart. The record is `operation_log.jsonl` next to the exe (#1449) |
+| Operation Log (`operation-log`) | Menu / Palette | Lets the record of file operations that went through `JobManager` (including Undo and Redo, and permanent deletion, compression, extraction and sync, which are outside the scope of Undo), and of restoring, deleting and emptying in the Recycle Bin, which the shell runs without a job (#3030), be searched and exported even after a restart. The record is `operation_log.jsonl` next to the exe (#1449) |
 | Export Settings (`settings-export`) | Menu / Palette | Writes `config.toml` and the tags together into one zip (for details, see [Configuration 3.4](configuration.md#34-exporting-and-importing-settings)) |
 | Import Settings (`settings-import`) | Menu / Palette | Reads the settings from an exported zip (for details, see [Configuration 3.4](configuration.md#34-exporting-and-importing-settings)) |
 

@@ -3,9 +3,15 @@
 //! One entry is built from the same material as the in-session history of completed jobs (#2020,
 //! [`job_history`](super::job_history)) ([`CompletedJob`]), plus the subjects the job itself
 //! declared ([`OperationSubjects`]; the completion notification carries them) and the origin
-//! (Normal / Undo / Redo). There is a single recording point,
-//! `FileOperationController::handle_file_op_complete`, and
-//! `tests/operation_log_record_point_test.rs` pins that it is a single one.
+//! (Normal / Undo / Redo). There are exactly two recording points, and
+//! `tests/operation_log_record_point_test.rs` pins both:
+//!
+//! - `FileOperationController::handle_file_op_complete` — every job that went through
+//!   `JobManager` ([`entry_from`]).
+//! - `FileOperationController::run_recycle_bin_shell_op` — the three Recycle Bin operations the
+//!   shell runs synchronously on the UI thread (restore and delete of the selection, emptying;
+//!   #3030, [`shell_op_entry`]). They have no job and so no completion notification, but they all
+//!   merge in that one function (#3047), so one more point covers them.
 //!
 //! # Relation to the in-session history
 //!
@@ -16,8 +22,10 @@
 //!
 //! # What does not get in
 //!
-//! Operations that do not go through `JobManager` (verbs of the shell's right-click menu,
-//! operations performed by other apps).
+//! Other operations that do not go through `JobManager` (verbs of the shell's right-click menu,
+//! operations performed by other apps), and a Recycle Bin operation that changed nothing and
+//! reported no error (the shell's confirmation was cancelled, or there was nothing to empty — the
+//! same as a job whose confirmation is cancelled before it is submitted).
 
 use crate::application::operation_log::{
     LogOrigin, LogOutcome, OperationLogEntry, OperationSubjects,
@@ -67,13 +75,59 @@ pub fn entry_from(
     }
 }
 
-/// Records one completed job in the persistent operation log (it only posts to the writer
-/// thread).
+/// Builds one record of a Recycle Bin operation the shell ran synchronously (#3030), or `None`
+/// when there is nothing to record.
 ///
-/// The **only entrance** called from the recording point (`handle_file_op_complete`), and the only
-/// place that calls the writer's `record_configured`
+/// The shell returns `Ok` even when its confirmation is cancelled, so the outcome is decided from
+/// the results and the error together. `changed` is "at least one item changed"; `all_confirmed`
+/// is "every item is confirmed to have changed". Deleting and restoring the selection confirm item
+/// by item (an item passed over in the shell's own dialog, or whose check failed, is not
+/// confirmed); emptying names no items and passes `true`.
+///
+/// | changed | all confirmed | error | recorded as |
+/// | --- | --- | --- | --- |
+/// | yes | yes | none | Succeeded |
+/// | yes | no | none | Incomplete (an item was skipped or could not be confirmed) |
+/// | yes | either | some | Incomplete (part of it went through, #1764) |
+/// | no | either | some | Failed |
+/// | no | either | none | not recorded (cancelled at the shell's confirmation, or nothing to do) |
+///
+/// The origin is always "Normal": these operations cannot be undone (`Opaque` in the Undo
+/// history), so no Undo / Redo ever reruns them. The target summary is left empty — the list then
+/// names the first item and the count of the rest — and the detail is the error text.
+pub fn shell_op_entry(
+    operation: String,
+    changed: bool,
+    all_confirmed: bool,
+    error: Option<String>,
+    subjects: OperationSubjects,
+    at: chrono::DateTime<chrono::Local>,
+) -> Option<OperationLogEntry> {
+    let outcome = match (changed, all_confirmed, error.is_some()) {
+        (true, true, false) => LogOutcome::Succeeded,
+        (true, _, _) => LogOutcome::Incomplete,
+        (false, _, true) => LogOutcome::Failed,
+        (false, _, false) => return None,
+    };
+    Some(OperationLogEntry {
+        at: at.to_rfc3339(),
+        operation,
+        origin: LogOrigin::Forward,
+        outcome,
+        target: String::new(),
+        items: subjects.items,
+        total: subjects.total,
+        destination: subjects.destination,
+        detail: error.unwrap_or_default(),
+    })
+}
+
+/// Records one entry in the persistent operation log (it only posts to the writer thread).
+///
+/// The **only entrance** called from the two recording points (`handle_file_op_complete` and
+/// `run_recycle_bin_shell_op`), and the only place that calls the writer's `record_configured`
 /// (`tests/operation_log_record_point_test.rs`). Tests stack the entries with
-/// [`capture_records`] in place of the writer, to see what the recording point built.
+/// [`capture_records`] in place of the writer, to see what a recording point built.
 pub fn record_completed_job(entry: OperationLogEntry) {
     #[cfg(test)]
     if CAPTURED.with(|c| {
@@ -230,7 +284,8 @@ fn row_of(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> LogRow {
 }
 
 /// The body of the details. In order: the destination, the full paths of the targets (a rename is
-/// `before → after`), the number of items not recorded, and the error text.
+/// `before → after`; `name — path` when the path does not end in the item's name, #3030), the
+/// number of items not recorded, and the error text.
 ///
 /// **Paths are passed through [`display_safe`](crate::domain::suspicious_name::display_safe)**
 /// (#1987). If `U+202E` remains in a name or path, the following lines also look reversed inside
@@ -246,7 +301,27 @@ fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
     if !entry.items.is_empty() {
         lines.push((labels.items_heading)(entry.total.max(entry.items.len())));
         for item in &entry.items {
-            let mut line = display_safe(&item.path).into_owned();
+            // When the path does not end in the display name — a Recycle Bin item (`$R…`, #3030)
+            // or a flat-id cloud (the path is the id) — the path alone does not say which file
+            // it was, so the name goes in front. The search and the export are built from this
+            // text, so the name becomes searchable too.
+            // A rename records the new name, which the `to` path ends in.
+            let ends_in_name = |path: &str| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy() == item.name.as_str())
+            };
+            let named_by_path =
+                ends_in_name(&item.path) || item.to.as_deref().is_some_and(ends_in_name);
+            let mut line = if named_by_path || item.name.is_empty() {
+                display_safe(&item.path).into_owned()
+            } else {
+                format!(
+                    "{} \u{2014} {}",
+                    display_safe(&item.name),
+                    display_safe(&item.path)
+                )
+            };
             if let Some(to) = &item.to {
                 line.push_str(" \u{2192} ");
                 line.push_str(&display_safe(to));
@@ -341,6 +416,65 @@ mod tests {
                 .single()
                 .expect("the fixed date and time are not unique in local time"),
         }
+    }
+
+    /// A shell-run Recycle Bin operation is decided by its results and its error together (#3030).
+    ///
+    /// **Fails when**: a cancel at the shell's confirmation (no change, no error) is recorded, a
+    /// partial run is recorded as a plain success or failure, or the subjects / error text do not
+    /// reach the entry.
+    #[test]
+    fn shell_op_entry_maps_results_and_error_to_the_outcome() {
+        let at = Local
+            .with_ymd_and_hms(2026, 11, 15, 10, 0, 0)
+            .single()
+            .expect("the fixed date and time are not unique in local time");
+        let subjects = || {
+            OperationSubjects::new(
+                [SubjectItem::of(
+                    "a.txt",
+                    Path::new("C:\\$Recycle.Bin\\S-1\\$R1.txt"),
+                )],
+                None,
+            )
+        };
+        let entry_of = |changed, all_confirmed, error: Option<&str>| {
+            shell_op_entry(
+                "Restore".to_string(),
+                changed,
+                all_confirmed,
+                error.map(str::to_string),
+                subjects(),
+                at,
+            )
+        };
+
+        let entry = |changed, error| entry_of(changed, true, error);
+
+        assert_eq!(entry(false, None), None, "a cancel must not be recorded");
+        assert_eq!(entry_of(false, false, None), None);
+        let outcome = |changed, all, error| entry_of(changed, all, error).map(|e| e.outcome);
+        assert_eq!(outcome(true, true, None), Some(LogOutcome::Succeeded));
+        assert_eq!(
+            outcome(true, false, None),
+            Some(LogOutcome::Incomplete),
+            "an item that was not confirmed gone must not read as a success"
+        );
+        assert_eq!(
+            outcome(true, true, Some("gone")),
+            Some(LogOutcome::Incomplete)
+        );
+        assert_eq!(outcome(false, true, Some("gone")), Some(LogOutcome::Failed));
+
+        let full = entry(true, Some("gone")).expect("recorded");
+        assert_eq!(full.operation, "Restore");
+        assert_eq!(full.origin, LogOrigin::Forward);
+        assert_eq!(full.at, at.to_rfc3339());
+        assert_eq!(full.items, subjects().items);
+        assert_eq!(full.total, 1);
+        assert_eq!(full.destination, None);
+        assert_eq!(full.detail, "gone");
+        assert_eq!(full.target, "");
     }
 
     /// A job with no context (permanent deletion, etc.) and a forward context are "Normal".
@@ -555,6 +689,43 @@ mod tests {
         assert_eq!(hit("report 削除"), vec!["削除"]);
         assert!(hit("report コピー").is_empty());
         assert_eq!(hit("  ").len(), 2, "an empty query matches all rows");
+    }
+
+    /// When a path does not end in the item's name (a Recycle Bin `$R…` path, #3030; a flat-id
+    /// cloud), every item's name is shown in the details, and so can be searched and exported —
+    /// the list's target names only the first. A name equal to the path's file name is not
+    /// repeated.
+    ///
+    /// **Fails when**: the details show only the paths (the second original name cannot be found
+    /// by search, nor read in the details or the export).
+    #[test]
+    fn names_that_the_path_does_not_carry_are_shown_and_searchable() {
+        let entries = vec![entry(
+            "x",
+            "削除",
+            &[
+                ("a.txt", "C:\\$Recycle.Bin\\S-1\\$RAAAAAA.txt"),
+                ("report.txt", "C:\\$Recycle.Bin\\S-1\\$RBBBBBB.txt"),
+            ],
+        )];
+        let rows = newest_rows(&entries, 10, &labels());
+        assert_eq!(filter_indices(&rows, "report.txt"), vec![0]);
+        assert!(
+            rows[0]
+                .detail
+                .contains("report.txt \u{2014} C:\\$Recycle.Bin\\S-1\\$RBBBBBB.txt"),
+            "{:?}",
+            rows[0].detail
+        );
+        assert!(export_text(&[&rows[0]]).contains("report.txt"));
+
+        let plain = vec![entry("x", "削除", &[("a.txt", "C:\\w\\a.txt")])];
+        let rows = newest_rows(&plain, 10, &labels());
+        assert!(
+            !rows[0].detail.contains('\u{2014}'),
+            "a name the path already ends in is repeated: {:?}",
+            rows[0].detail
+        );
     }
 
     /// The export has, per entry, a tab-separated heading and the indented details, a blank line

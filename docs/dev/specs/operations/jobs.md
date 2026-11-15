@@ -410,7 +410,7 @@ merge point as the history of completed jobs and from the same record, but diffe
 | --- | --- | --- |
 | Lifetime | The session, per window | Persistent (`operation_log.jsonl` next to the executable) |
 | Size | 100 entries | `[file_operations] operation_log_max_entries` (default 1000, `0` disables) |
-| What is recorded | Every user-visible job | Only jobs that change items (`FileJob::log_subjects` is `Some`) |
+| What is recorded | Every user-visible job | Only jobs that change items (`FileJob::log_subjects` is `Some`), plus restoring, deleting and emptying in the Recycle Bin, which the shell runs without a job (#3030; recorded where those three merge, not here) |
 | Per-item detail | Items not transferred, with reasons | Every source and landing, up to 1000 items per entry |
 
 The design of the log is in

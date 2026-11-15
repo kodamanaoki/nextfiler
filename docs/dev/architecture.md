@@ -934,7 +934,7 @@ each operation goes through, and how it handles the Recycle Bin, elevation and p
 | `scheme_completion.rs`  | The rules of the remote scheme candidates shown when path editing is blank or a scheme name is half typed (#1493). The candidates are drawn from `domain::virtual_path::REMOTE_SCHEMES` |
 | `job_list.rs` / `job_history.rs` | Building the rows of the job list (#2019), and the in-session history of completed jobs (#2020) |
 | `notification_history.rs` / `undo_history.rs` | The history of toast notifications (#1411), and the row model of the undo history list (#1463) |
-| `operation_log.rs` | Building one entry of the persistent operation log (#1449) (`entry_from` / `origin_of`), and the rows, search and export body of the list |
+| `operation_log.rs` | Building one entry of the persistent operation log (#1449) (`entry_from` / `origin_of`, and `shell_op_entry` for the shell-run Recycle Bin operations, #3030), and the rows, search and export body of the list |
 | `split_drop_overlay.rs` | A translucent marker showing the extent where the new pane will appear while a tab is carried to the right edge of the list (#1497) |
 
 > The substance of the file list and the folder tree is not Win32's native ListView/TreeView, but

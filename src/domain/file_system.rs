@@ -2125,6 +2125,12 @@ impl DeleteOutcome {
 pub struct RestoreOutcome {
     /// Whether even one piece of substance went back to its original place in this restore.
     pub restored_any: bool,
+    /// Whether some item passed **is not confirmed to have come back** — it is still in the
+    /// Recycle Bin (skipped or cancelled in the shell's conflict dialog), or its check failed
+    /// (#3030). The operation log uses it so that a partial restore does not read as a success
+    /// with every selected item; the Undo history looks only at `restored_any`. Only the selective
+    /// restore measures it; restoring everything leaves it `false`.
+    pub unconfirmed: bool,
 }
 
 /// The per-item results of a restore from the server-side trash
@@ -2156,7 +2162,10 @@ impl RestoreOutcome {
 
     /// One or more came back.
     pub fn restored() -> Self {
-        Self { restored_any: true }
+        Self {
+            restored_any: true,
+            unconfirmed: false,
+        }
     }
 }
 
