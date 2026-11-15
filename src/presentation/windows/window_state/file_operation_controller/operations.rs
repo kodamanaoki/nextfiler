@@ -13391,6 +13391,7 @@ mod tests {
         use crate::application::operation_log::{LogOrigin, LogOutcome, SubjectItem};
         use crate::tests::mocks::MockFileSystem;
         use crate::tests::modal_pump::simulate_window_destroyed;
+        crate::tests::i18n::init_i18n();
 
         for window_closed in [false, true] {
             for (op, kind) in [
