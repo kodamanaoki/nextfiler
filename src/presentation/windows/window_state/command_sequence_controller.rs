@@ -602,6 +602,18 @@ impl CommandSequenceController {
             .and_then(|sequence| sequence.current.as_ref())
             .is_some_and(|watch| watch.halt.is_some())
     }
+
+    /// Whether anything was reported as done on the current step — a job submitted, or a modal's
+    /// delivery that carried out its operation in place (used by tests to see whether a delivery
+    /// reported after the window was gone, #3073).
+    pub(crate) fn accomplished_for_test(state: &WindowState) -> bool {
+        state
+            .ui
+            .command_sequence
+            .as_ref()
+            .and_then(|sequence| sequence.current.as_ref())
+            .is_some_and(|watch| watch.submissions > 0)
+    }
 }
 
 #[cfg(test)]

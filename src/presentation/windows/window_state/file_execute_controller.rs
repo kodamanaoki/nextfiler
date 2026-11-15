@@ -211,6 +211,47 @@ impl EditPlan {
     }
 }
 
+/// The first failure of a run of launches, after **all of them** ran (see
+/// [`FileExecuteController::run_edit_plan`] for why the rest is not abandoned).
+fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<(), AppError> {
+    let mut first = None;
+    for result in results {
+        if let Err(error) = result
+            && first.is_none()
+        {
+            first = Some(error);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+/// Handing an item to the shell, carried by [`ModalDialogKind::ShellLaunch`] to
+/// [`FileExecuteController::run_shell_launch`] (#3073).
+///
+/// For a file with the Mark of the Web, `ShellExecuteExW` shows "Open File - Security Warning"
+/// and waits in a nested message loop on the calling thread — measured on 2026-11-15 for the
+/// default verb (`.bat`) and for the `edit` verb (`.bat` / `.vbs`). Closing the main window
+/// inside it frees the `WindowState` before the call returns, so the call is made with no borrow.
+/// The *Properties* verb is not here: its sheet is modeless and the call returns at once
+/// (measured the same day, 74 ms with the sheet still open).
+///
+/// **The target is fixed at the time of the press.**
+pub enum ShellLaunch {
+    /// The default verb of an item (`X` / Enter / double-click / *Open*, and the local referent
+    /// of a `.lnk` on a remote FS).
+    Open {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        target: std::path::PathBuf,
+    },
+    /// `E` through the shell's `edit` verb (no `[editor] command`).
+    Edit(Box<EditPlan>),
+    /// A remote file's fetched copy (#2880), opened by the local file system.
+    FetchedCopy {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pending: super::remote_open_controller::PendingOpenFetch,
+    },
+}
+
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
 ///
 /// With a multiple selection, **if even one item applies, the whole thing is stopped**
@@ -291,8 +332,19 @@ impl FileExecuteController {
                     );
                     return;
                 }
-                if let Err(error) = Self::run_edit_plan(plan, window) {
-                    Self::notify_error(window, &error);
+                // The `edit` verb can show the security warning of a file with the Mark of the
+                // Web, whose nested message loop may destroy the window (#3073): post it. The
+                // configured editor is started with `CreateProcessW`, which shows nothing here.
+                // One exhaustive `match`: a new launch method must decide which side it is on.
+                match &plan.method {
+                    EditLaunch::Verb { .. } => {
+                        Self::post_shell_launch(window, ShellLaunch::Edit(Box::new(plan)));
+                    }
+                    EditLaunch::Editor { command, launches } => {
+                        if let Err(error) = Self::launch_in_editor(command, launches) {
+                            Self::notify_error(window, &error);
+                        }
+                    }
                 }
             }
             // Rejections are handled in one exhaustive `match`. If the arms were split and the gap
@@ -374,6 +426,107 @@ impl FileExecuteController {
         }
     }
 
+    /// Posts a hand-over to the shell (#3073). See [`ShellLaunch`].
+    pub(crate) fn post_shell_launch(window: HWND, launch: ShellLaunch) {
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::ShellLaunch(launch)),
+        );
+    }
+
+    /// Hands an item to the shell to open or edit it (the delivery target of
+    /// [`ModalDialogKind::ShellLaunch`], #3073).
+    ///
+    /// For a file with the Mark of the Web the shell's security warning runs **a nested message
+    /// loop on this thread**, in which `WM_CLOSE` is processed: `DestroyWindow` → `WM_DESTROY`
+    /// frees the `WindowState` (`Box::from_raw`) while `ShellExecuteExW` is still on the stack.
+    /// The command used to call it holding `&mut WindowState` and then put the focus back through
+    /// it — measured on 2026-11-15, the window was already gone when the call returned. So the
+    /// borrow is split into the 3 stages of `popup_host`, and **when the window is gone after the
+    /// shell returns, nothing that needs the state is done**.
+    ///
+    /// The follow-up, when the window is still there: the focus goes back to the list for an open
+    /// (the warning took it; `X` did this right after the call before #3073, and from the list —
+    /// Enter, a double-click — it is already there), a built-in command sequence (#1536) is told
+    /// that the step did its work (it starts no job), and a fetched copy gets its toast. The
+    /// cleanup of a fetched copy whose launch was cancelled or failed needs no state and is done
+    /// either way.
+    ///
+    /// # Safety
+    ///
+    /// Call from the UI thread. `window` must be the main window, and no borrow of its
+    /// `WindowState` may be alive at the time of the call.
+    pub(crate) unsafe fn run_shell_launch(window: HWND, launch: ShellLaunch) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // --- 1. Before calling: the window must still carry its state ---
+        if unsafe { popup_host::state_of(window) }.is_none() {
+            if let ShellLaunch::FetchedCopy { pending, .. } = launch {
+                super::RemoteOpenController::after_launch(
+                    window,
+                    pending,
+                    Err(AppError::OperationCancelled),
+                );
+            }
+            return;
+        }
+        // --- 2. During the shell's dialog: zero borrows ---
+        let hwnd = Some(window.0 as isize);
+        let (launched, toast, refocus) = match launch {
+            ShellLaunch::Open { fs, target } => {
+                // The result is not reported (as before #3073). For a command sequence only a
+                // cancel at the warning stops the step: the other failures are not shown, so a
+                // stop would come with "Stopped after the execute dialog" for a dialog nobody
+                // saw — before #3073 the sequence moved on past them, and it still does.
+                let result = match fs.as_shell_actionable() {
+                    Some(shell_fs) => shell_fs.execute(&target, hwnd),
+                    None => Err(AppError::ExternalOpenUnavailable),
+                };
+                (
+                    !matches!(result, Err(AppError::OperationCancelled)),
+                    None,
+                    true,
+                )
+            }
+            ShellLaunch::Edit(plan) => {
+                let result = Self::run_edit_plan(*plan, window);
+                let ok = result.is_ok();
+                if let Err(error) = result {
+                    Self::notify_error(window, &error);
+                }
+                // `E` did not move the focus after launching (as before).
+                (ok, None, false)
+            }
+            ShellLaunch::FetchedCopy { fs, pending } => {
+                let result = match fs.as_shell_actionable() {
+                    Some(shell_fs) => {
+                        shell_fs.execute(super::RemoteOpenController::local_path(&pending), hwnd)
+                    }
+                    None => Err(AppError::ExternalOpenUnavailable),
+                };
+                let toast = super::RemoteOpenController::after_launch(window, pending, result);
+                // The fetch's completion handler did not move the focus either (as before).
+                (toast.is_some(), toast, false)
+            }
+        };
+        // --- 3. After the shell returned: take the borrow again ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            log::info!(
+                "the window was closed during the shell's security warning; skipping the follow-up"
+            );
+            return;
+        };
+        if launched {
+            super::CommandSequenceController::on_modal_accomplished(state);
+        }
+        if let Some(message) = toast {
+            super::RemoteOpenController::show_opened_toast(state, message);
+        }
+        if refocus {
+            LayoutController::restore_focus(state);
+        }
+    }
+
     /// Launches according to the plan. Returns the **first failure** (`Ok` on success).
     ///
     /// Even if one fails midway, the remaining launches continue. That one item could not be
@@ -386,43 +539,43 @@ impl FileExecuteController {
     /// **everything up to the notification**. No side effect is interposed between the decision
     /// (`edit_action`) and the notification (`handle_edit_file`).
     fn run_edit_plan(plan: EditPlan, window: HWND) -> Result<(), AppError> {
-        let mut first_error = None;
-        let mut record = |result: Result<(), AppError>| {
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        };
-
         match plan.method {
-            EditLaunch::Editor { command, launches } => {
-                for paths in &launches {
-                    record(
-                        crate::infrastructure::external_app_launch::open_in_external_app(
-                            &command, paths,
-                        ),
-                    );
-                }
-            }
-            EditLaunch::Verb { targets } => {
-                for (fs, path) in &targets {
-                    // The capability has been confirmed by `edit_action`, but it can only be
-                    // taken out again from the `Arc<dyn FileSystem>` (it cannot be carried
-                    // across the borrow). When it cannot be taken out, **do not return
-                    // silently** — that is exactly the unresponsiveness removed in #1886.
-                    record(match fs.as_shell_actionable() {
-                        Some(shell_fs) => shell_fs.edit(path, Some(window.0 as isize)),
-                        None => Err(AppError::ExternalOpenUnavailable),
-                    });
-                }
-            }
+            EditLaunch::Editor { command, launches } => Self::launch_in_editor(&command, &launches),
+            EditLaunch::Verb { targets } => Self::launch_by_edit_verb(&targets, window),
         }
+    }
 
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    /// The configured editor's part of [`Self::run_edit_plan`]. `CreateProcessW` shows no dialog
+    /// in this process, so it may run where `WindowState` is borrowed — kept apart from the shell's
+    /// part so that this stays visible to `tests/modal_dialog_borrow_test.rs` (#3073).
+    fn launch_in_editor(
+        command: &str,
+        launches: &[Vec<std::path::PathBuf>],
+    ) -> Result<(), AppError> {
+        first_failure(launches.iter().map(|paths| {
+            crate::infrastructure::external_app_launch::open_in_external_app(command, paths)
+        }))
+    }
+
+    /// The `edit` verb's part of [`Self::run_edit_plan`]. It can show the shell's security
+    /// warning, so it is called only from a delivery target (#3073).
+    fn launch_by_edit_verb(
+        targets: &[(
+            std::sync::Arc<dyn crate::domain::FileSystem>,
+            std::path::PathBuf,
+        )],
+        window: HWND,
+    ) -> Result<(), AppError> {
+        first_failure(targets.iter().map(|(fs, path)| {
+            // The capability has been confirmed by `edit_action`, but it can only be taken out
+            // again from the `Arc<dyn FileSystem>` (it cannot be carried across the borrow). When
+            // it cannot be taken out, **do not return silently** — that is exactly the
+            // unresponsiveness removed in #1886.
+            match fs.as_shell_actionable() {
+                Some(shell_fs) => shell_fs.edit(path, Some(window.0 as isize)),
+                None => Err(AppError::ExternalOpenUnavailable),
+            }
+        }))
     }
 
     /// Shows a warning toast (does nothing on a headless route that has no toast manager).
@@ -1003,8 +1156,10 @@ impl FileExecuteController {
             return;
         }
 
-        if let Some(shell_fs) = fs.as_shell_actionable() {
-            let _ = shell_fs.execute(&target, Some(window.0 as isize));
+        // The shell may show its security warning (a file with the Mark of the Web) in a nested
+        // message loop that can destroy the window, so the call is posted (#3073).
+        if fs.as_shell_actionable().is_some() {
+            Self::post_shell_launch(window, ShellLaunch::Open { fs, target });
             return;
         }
 
@@ -1422,8 +1577,15 @@ impl FileExecuteController {
                 if Self::launch_by_open_rule(state, window, local_fs.as_ref(), &target, &name) {
                     return;
                 }
-                if let Some(shell_fs) = local_fs.as_shell_actionable() {
-                    let _ = shell_fs.execute(&target, Some(window.0 as isize));
+                // Posted for the same reason as in `open_directly` (#3073).
+                if local_fs.as_shell_actionable().is_some() {
+                    Self::post_shell_launch(
+                        window,
+                        ShellLaunch::Open {
+                            fs: local_fs,
+                            target,
+                        },
+                    );
                 }
             }
             LinkOpen::EnterLinkedDirectory => {
@@ -4060,6 +4222,85 @@ mod tests {
             FileExecuteController::edit_action(&mut state, 0),
             EditAction::Nothing
         ));
+    }
+
+    /// Closing the main window while the shell's security warning is up must not leave the
+    /// follow-up of `X` running on the freed state (#3073). `E` has no focus follow-up; its
+    /// window-closed case is pinned on the command sequence
+    /// (`a_window_closed_inside_a_launch_steps_warning_leaves_the_sequence_untouched`).
+    ///
+    /// For a file with the Mark of the Web, `ShellExecuteExW` waits in a nested message loop in
+    /// which `WM_CLOSE` -> `WM_DESTROY` frees `WindowState`. `X` held `&mut WindowState` across
+    /// the call and then put the focus back through it (measured on the real machine: the window
+    /// was already gone when the call returned). The hook stands in for the window being
+    /// destroyed inside the warning: `state_of` returns `None` from then on, as after
+    /// `WM_NCDESTROY`, and anything the follow-up does to the list after that moment is a write
+    /// through a dangling borrow. The window that stays open is the positive control — there the
+    /// focus does come back after the warning, so the observation can see a follow-up.
+    #[test]
+    fn a_window_closed_during_the_security_warning_skips_the_follow_up() {
+        use crate::presentation::windows::window_state::FocusedPane;
+        use crate::tests::modal_pump::simulate_window_destroyed;
+
+        for closed in [false, true] {
+            let view = crate::tests::mocks::MockListView::new();
+            view.model_items.lock().unwrap().push(file_item("a.bat"));
+            *view.selected_index.lock().unwrap() = Some(0);
+            let view_calls = view.calls.clone();
+            // Where the list's record stood when the warning came up.
+            let at_warning = Arc::new(Mutex::new(None::<usize>));
+            let hook = {
+                let view_calls = view_calls.clone();
+                let at_warning = at_warning.clone();
+                move || {
+                    *at_warning.lock().unwrap() = Some(view_calls.lock().unwrap().len());
+                    if closed {
+                        simulate_window_destroyed();
+                    }
+                }
+            };
+            let fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\"])
+                    .shell_actionable()
+                    .on_shell_dialog(hook),
+            );
+            let mut state = create_test_state_with_fs(fs.clone());
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(view));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::handle_execute_file(s, 0, w)
+            });
+
+            let desc = format!("window closed: {closed}");
+            let reached = CallLog::Execute(PathBuf::from(r"C:\a.bat"));
+            assert!(
+                fs.get_calls().contains(&reached),
+                "{desc}: the shell was not called: {:?}",
+                fs.get_calls()
+            );
+            let at_warning = at_warning
+                .lock()
+                .unwrap()
+                .expect("the hook did not run inside the shell call");
+            let refocused = view_calls.lock().unwrap()[at_warning..]
+                .iter()
+                .any(|c| c == "set_focus");
+            if closed {
+                assert!(
+                    !refocused,
+                    "{desc}: the focus was put back after the window was gone (the follow-up ran \
+                     on the freed state): {:?}",
+                    view_calls.lock().unwrap()
+                );
+            } else {
+                assert!(
+                    refocused,
+                    "{desc}: the focus did not come back after the warning: {:?}",
+                    view_calls.lock().unwrap()
+                );
+            }
+        }
     }
 
     /// **The branch of `E` is also decided by the active pane's FS** (#1886).
