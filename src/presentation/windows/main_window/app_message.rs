@@ -1172,6 +1172,19 @@ pub enum ModalDialogKind {
     MapNetworkDrive {
         prefill: Option<String>,
     },
+    /// A Recycle Bin operation that the shell carries out with its own dialog — permanent deletion
+    /// of the selection, restoring the selection, emptying the Recycle Bin (#3047).
+    ///
+    /// The shell's confirmation (and the conflict dialog of a restore) runs a nested message loop
+    /// on the calling thread, in which `WM_CLOSE` is processed and `WM_DESTROY` frees the
+    /// `WindowState`. Run while the command still held `&mut WindowState`, the follow-up wrote to
+    /// the freed state and the process died with heap corruption (`0xC0000374`). So it is posted,
+    /// and the delivery target calls the shell with zero borrows.
+    ///
+    /// **The target is fixed at the time of the press** (the same practice as `UnblockConfirm`).
+    RecycleBinShellOp(
+        crate::presentation::windows::window_state::file_operation_controller::RecycleBinShellOp,
+    ),
     /// The confirmation of a forced disconnect of a network drive (#1378). It is shown after a
     /// normal disconnect was refused because of open files. On consent, the disconnect is
     /// requested again with `force = true`.

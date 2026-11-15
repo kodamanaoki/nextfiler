@@ -258,6 +258,94 @@ fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
     }
 }
 
+/// A step that the shell carries out inside the delivery (emptying the Recycle Bin, #3047) moves
+/// on only when something actually changed, and stops on a cancel of the shell's confirmation.
+///
+/// Since #3047 the shell's Recycle Bin operations are posted, so the step is a modal delivery that
+/// starts no job. Read by the rule for closed dialogs alone, a successful emptying would stop the
+/// sequence; the delivery must report what it did. Conversely, the cancel must still stop it —
+/// before #3047 the step ran synchronously and the next step ran even after a cancel.
+#[test]
+fn a_recycle_bin_step_moves_on_only_when_the_shell_changed_something() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+
+    // (the mock's state, whether the sequence must move on, description)
+    for (bin, moves_on, desc) in [
+        ("full", true, "emptied"),
+        ("cancel", false, "cancelled"),
+        ("empty", true, "already empty (nothing was asked)"),
+    ] {
+        let mut setup = TestSetup::new();
+        let calls = seed(&mut setup);
+        let shell = MockFileSystem::new(vec![]).shell_actionable();
+        let shell = Arc::new(match bin {
+            "cancel" => shell.shell_delete_cancelled(),
+            "empty" => shell.shell_bin_already_empty(),
+            _ => shell,
+        });
+        setup.state.services.shell_fs = shell.clone();
+        start(&mut setup, &["empty-recycle-bin", "select-all"]);
+
+        advance_pumped(&mut setup);
+        assert!(
+            shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+            "{desc}: the step did not reach the shell"
+        );
+        advance(&mut setup);
+
+        if !moves_on {
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: the sequence remained after the shell's confirmation was canceled"
+            );
+            assert!(!selected_all(&calls), "{desc}: the next step ran");
+        } else {
+            assert!(
+                selected_all(&calls),
+                "{desc}: the sequence stopped although nothing was cancelled"
+            );
+        }
+    }
+}
+
+/// When the window is closed inside the shell's dialog of a sequence step, **the delivery exit
+/// must not write to the sequence** (#3047).
+///
+/// The exit that reports a counted modal's delivery (`on_counted_modal_delivered`) used the
+/// `WindowState` pointer read when the message entered `wnd_proc`. `WM_DESTROY` inside the shell's
+/// nested message loop frees that state, so writing the reason to stop through it was the same
+/// heap corruption as the crash itself. The exit must take the state again and, finding none, not
+/// touch it. Here the state is only made unreachable (the scaffold's view), so a write through the
+/// stale pointer shows as a raised reason to stop.
+#[test]
+fn a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+    use crate::tests::modal_pump::simulate_window_destroyed;
+
+    let mut setup = TestSetup::new();
+    let _calls = seed(&mut setup);
+    let shell = Arc::new(
+        MockFileSystem::new(vec![])
+            .shell_actionable()
+            .shell_delete_cancelled()
+            .on_shell_dialog(simulate_window_destroyed),
+    );
+    setup.state.services.shell_fs = shell.clone();
+    start(&mut setup, &["empty-recycle-bin", "select-all"]);
+
+    advance_pumped(&mut setup);
+
+    assert!(
+        shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+        "the step did not reach the shell"
+    );
+    assert!(
+        !CommandSequenceController::halted_for_test(&setup.state),
+        "the delivery exit wrote to the sequence after the window was gone (through the pointer \
+         read before the state was freed)"
+    );
+}
+
 /// A step that started a job waits for its completion and the re-enumeration before moving on to
 /// the next.
 #[test]

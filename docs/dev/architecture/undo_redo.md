@@ -255,7 +255,9 @@ The recording points, how targets are taken and the limits are in the section
 
 Permanent deletion of Recycle Bin items (#1600) and "Empty the Recycle Bin" (#1326) run the shell API **synchronously**
 on the UI thread. While the shell's confirmation dialog is shown modally the user does nothing else,
-so they are not put on a job (putting them on one would make only the confirmation dialog float up from another thread). As a result, these two
+so they are not put on a job (putting them on one would make only the confirmation dialog float up from another thread). Since #3047
+they are **posted** (`ModalDialogKind::RecycleBinShellOp`) and the delivery target calls the shell holding no borrow of `WindowState`—the
+window can be closed inside the shell's dialog, and the follow-up then has nothing to write to. As a result, these two
 have no completion notification and do not pass through `handle_completion`, which holds the recording rules—the fix of #1758 that added
 `DELETE_ITEMS` to `is_recordable_mutation` does not take effect here.
 
@@ -288,8 +290,8 @@ Conversely, a change that stops stacking fails the tests on the recording side. 
 
 Restoring also has two entry points, and **the same hole as permanent deletion was open under a different verb**.
 
-- Restoring selected items (`handle_restore_items`) runs the `undelete` verb synchronously on the UI thread
-  = starts no job, so it does not pass through the completion notification.
+- Restoring selected items (`handle_restore_items`) runs the `undelete` verb synchronously on the UI thread (posted first since
+  #3047, like permanent deletion) = starts no job, so it does not pass through the completion notification.
 - "Restore All" (`RestoreAllItemsJob`) passes through a job, but `is_recordable_mutation` did not have
   `RESTORE_ITEMS`.
 

@@ -1301,8 +1301,16 @@ pub unsafe fn handle(
         // closed (= the delivery returned). The mark is attached by the posting side
         // (`try_post_app_message`). It is placed here rather than inside each arm because this is
         // the only exit that every arm opening a modal passes through without omission.
+        //
+        // **The state is taken again here, not reused from the entrance** (#3047). The window can
+        // be closed inside the modal (`WM_CLOSE` is processed by the nested message loop of a
+        // dialog, including the shell's own), and `WM_DESTROY` then frees the `WindowState`;
+        // `state_ptr` was read before that and would point at freed memory.
         if let Some(mark) = counted_modal {
-            unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, state_ptr, mark) };
+            let live =
+                unsafe { crate::presentation::windows::window_state::popup_host::state_of(hwnd) }
+                    .map_or(std::ptr::null_mut(), |state| state as *mut WindowState);
+            unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, live, mark) };
         }
         return Some(LRESULT(0));
     }
@@ -2409,6 +2417,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ApplyViewPropsConfirm { current, fs } => {
                 FileOperationController::confirm_apply_view_props(hwnd, current, fs)
             }
+            Kind::RecycleBinShellOp(op) => FileOperationController::run_recycle_bin_shell_op(hwnd, op),
             Kind::UnblockConfirm { fs, items } => {
                 FilePropertiesController::confirm_unblock(hwnd, fs, items)
             }

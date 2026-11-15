@@ -421,6 +421,19 @@ impl CommandSequenceController {
         }
     }
 
+    /// A modal's delivery **carried out its operation in place** (#3047) — the shell's Recycle Bin
+    /// operations (permanent deletion, restore, emptying) run inside the delivery and start no job.
+    ///
+    /// Without this notification, a delivery during which something actually vanished or came
+    /// back would look the same as a closed dialog (no job, no next modal), and the sequence would
+    /// stop as a cancel. Call it **only when the operation changed something** — on a cancel of the
+    /// shell's confirmation stay silent, so the sequence stops as before.
+    pub fn on_modal_accomplished(state: &mut WindowState) {
+        if let Some(watch) = Self::watch_mut(state) {
+            watch.submissions += 1;
+        }
+    }
+
     /// A generic-route job completed (`handle_file_op_complete`). If it is a job the current step
     /// is waiting for, its outcome is noted.
     pub fn on_job_complete(state: &mut WindowState, id: JobId, result: &Result<(), AppError>) {
@@ -577,6 +590,17 @@ impl CommandSequenceController {
             .and_then(|sequence| sequence.current.as_ref())
             .map(|watch| watch.jobs.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Whether a reason to stop has been raised on the current step (used by tests to see whether
+    /// the delivery exit wrote to the sequence).
+    pub(crate) fn halted_for_test(state: &WindowState) -> bool {
+        state
+            .ui
+            .command_sequence
+            .as_ref()
+            .and_then(|sequence| sequence.current.as_ref())
+            .is_some_and(|watch| watch.halt.is_some())
     }
 }
 

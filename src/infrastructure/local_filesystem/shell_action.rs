@@ -317,6 +317,7 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
         trashed: Vec::new(),
         deleted_any: unknown || !deleted.is_empty(),
         deleted,
+        nothing_to_delete: false,
     }
 }
 
@@ -807,6 +808,8 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
     (
         DeleteOutcome {
             deleted_any,
+            // Told apart from a cancel by the sample before the call (#3047).
+            nothing_to_delete: matches!(sample, Ok(RecycleBinSample::Empty)),
             ..DeleteOutcome::none()
         },
         result,

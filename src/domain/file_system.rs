@@ -2007,6 +2007,13 @@ pub struct DeleteOutcome {
     /// Whether one or more pieces of substance disappeared in this deletion. It can be true even if
     /// [`deleted`](Self::deleted) is empty.
     pub deleted_any: bool,
+    /// **There was nothing to delete in the first place** — only emptying the Recycle Bin sets it,
+    /// when the Recycle Bin was empty before the call (#3047).
+    ///
+    /// `deleted_any == false` alone cannot tell this from a cancel of the shell's confirmation (the
+    /// shell returns success for both). A built-in command sequence stops on a cancel but must move
+    /// on past an emptying that had nothing to do.
+    pub nothing_to_delete: bool,
 }
 
 impl DeleteOutcome {
@@ -2037,12 +2044,14 @@ impl DeleteOutcome {
                 trashed,
                 deleted: requested.to_vec(),
                 deleted_any: true,
+                nothing_to_delete: false,
             };
         }
         Self {
             trashed,
             deleted_any: destroyed || !deleted.is_empty(),
             deleted,
+            nothing_to_delete: false,
         }
     }
 

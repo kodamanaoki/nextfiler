@@ -251,6 +251,52 @@ struct CreateDirRequest {
     entered_last_time: bool,
 }
 
+/// A Recycle Bin operation carried out by the shell, with its target fixed at the time of the
+/// press (#3047). [`ModalDialogKind::RecycleBinShellOp`] carries it to
+/// [`FileOperationController::run_recycle_bin_shell_op`].
+///
+/// `fs` is the FS the operation goes to — the active pane's FS for the selection-based two, and
+/// `services.shell_fs` for emptying (the target is the Recycle Bin itself, #1326). It is checked to
+/// be shell-actionable on the delivery side, where it is called.
+pub enum RecycleBinShellOp {
+    /// Permanent deletion of the selected Recycle Bin items (#1600).
+    DeleteItems {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        paths: Vec<PathBuf>,
+    },
+    /// Restoring the selected Recycle Bin items to their original locations (#563 / #1326).
+    RestoreItems {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        paths: Vec<PathBuf>,
+    },
+    /// Emptying the Recycle Bin (#1326).
+    Empty {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    },
+}
+
+impl RecycleBinShellOp {
+    fn fs(&self) -> &std::sync::Arc<dyn crate::domain::FileSystem> {
+        match self {
+            Self::DeleteItems { fs, .. } | Self::RestoreItems { fs, .. } | Self::Empty { fs } => fs,
+        }
+    }
+}
+
+/// What the shell's run of a [`RecycleBinShellOp`] left, carried from stage 2 to stage 3 of
+/// [`FileOperationController::run_recycle_bin_shell_op`].
+#[derive(Default)]
+struct RecycleBinShellDone {
+    /// Something actually vanished or came back (the results, not the return value — the shell
+    /// returns `Ok` on a cancel).
+    changed: bool,
+    /// There was nothing to do in the first place (emptying an already empty Recycle Bin) — not a
+    /// cancel, although nothing changed either.
+    nothing_to_do: bool,
+    /// The `opname` of the error title and the error.
+    error: Option<(&'static str, crate::domain::error::AppError)>,
+}
+
 /// The material fixed before the compress dialog is opened (stage 0) (#1942).
 ///
 /// **The targets, the parent of the destination and the FS are those at the moment of the press.**
@@ -2840,8 +2886,9 @@ impl FileOperationController {
     /// measured), so stacking one would ask the same question twice. The same handling as
     /// [`Self::handle_empty_recycle_bin`].
     ///
-    /// It runs synchronously for the same reason as [`Self::handle_restore_items`] — while the
-    /// shell's confirmation is shown modally, the user does no other operation.
+    /// It runs on the UI thread for the same reason as [`Self::handle_restore_items`] — while the
+    /// shell's confirmation is shown modally, the user does no other operation — but **posted**
+    /// (#3047): see [`Self::run_recycle_bin_shell_op`], which also does the cleanup.
     ///
     /// Into the [Undo](Self::submit_delete) history it **pushes only a record** (it is a permanent
     /// deletion and cannot be reverted, #1765). It is pushed only when it has been confirmed that
@@ -2862,28 +2909,136 @@ impl FileOperationController {
         }
 
         let active_idx = state.ui.pane_manager.active_pane_index();
-        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        Self::post_recycle_bin_shell_op(
+            state,
+            window,
+            RecycleBinShellOp::DeleteItems { fs, paths },
+        );
+    }
 
-        if let Some(shell_fs) = active_fs.as_shell_actionable() {
-            let (outcome, result) =
-                shell_fs.delete_recycle_bin_items(&paths, Some(window.0 as isize));
-            // **Record before the error notification.** The notification can become modal, so the
-            // results are fixed first (even if some were not found and it is `Err`, what was
-            // deleted goes into the history; the same reason as #1764).
-            if outcome.deleted_any {
-                UndoController::record_forward_opaque(state, file_op::DELETE_ITEMS);
+    /// Posts a shell-run Recycle Bin operation (#3047). On an FS without shell capability nothing
+    /// is called: the selection-based two re-enumerate as before, and emptying only puts the focus
+    /// back (its FS is `services.shell_fs`, which always has the capability in the product).
+    fn post_recycle_bin_shell_op(state: &mut WindowState, window: HWND, op: RecycleBinShellOp) {
+        if op.fs().as_shell_actionable().is_some() {
+            Self::post_modal(window, ModalDialogKind::RecycleBinShellOp(op));
+        } else if matches!(op, RecycleBinShellOp::Empty { .. }) {
+            LayoutController::restore_focus(state);
+        } else {
+            Self::refresh_ui_after_op(state, window, None);
+        }
+    }
+
+    /// Runs a Recycle Bin operation that the shell carries out with its own dialog (#3047).
+    ///
+    /// The shell's confirmation (and the conflict dialog of a restore) runs **a nested message
+    /// loop on this thread**, in which `WM_CLOSE` is processed: `DestroyWindow` → `WM_DESTROY`
+    /// frees the `WindowState` (`Box::from_raw`) while the shell is still on the stack. When the
+    /// command held `&mut WindowState` across the call, the cleanup after it wrote to the freed
+    /// state and the process died in `ntdll` with heap corruption (`0xC0000374`). So the borrow is
+    /// split into the 3 stages of `popup_host`, and **when the window is gone after the shell
+    /// returns, nothing is done** — the operation itself has already been decided by the shell.
+    ///
+    /// The cleanup is that of a synchronous run (a route with no completion notification): the
+    /// history (only when something actually changed — the shell returns `Ok` on a cancel, so the
+    /// results decide it, #1765 / #1784), the error notification, and the re-enumeration.
+    ///
+    /// # Safety
+    ///
+    /// Call from the UI thread. `window` must be the main window, and no borrow of its
+    /// `WindowState` may be alive at the time of the call.
+    pub(crate) unsafe fn run_recycle_bin_shell_op(window: HWND, op: RecycleBinShellOp) {
+        // --- 1. Before calling: the window must still carry its state ---
+        if unsafe { popup_host::state_of(window) }.is_none() {
+            return;
+        }
+        // --- 2. During the shell's dialog: zero borrows ---
+        let hwnd = Some(window.0 as isize);
+        let done = match op.fs().as_shell_actionable() {
+            None => RecycleBinShellDone::default(),
+            Some(shell) => match &op {
+                RecycleBinShellOp::DeleteItems { paths, .. } => {
+                    let (outcome, result) = shell.delete_recycle_bin_items(paths, hwnd);
+                    RecycleBinShellDone {
+                        changed: outcome.deleted_any,
+                        nothing_to_do: false,
+                        error: result.err().map(|e| ("delete-permanent", e)),
+                    }
+                }
+                RecycleBinShellOp::RestoreItems { paths, .. } => {
+                    let (outcome, result) = shell.restore_items(paths, hwnd);
+                    RecycleBinShellDone {
+                        changed: outcome.restored_any,
+                        nothing_to_do: false,
+                        error: result.err().map(|e| ("restore", e)),
+                    }
+                }
+                RecycleBinShellOp::Empty { .. } => {
+                    let (outcome, result) = shell.empty_recycle_bin(hwnd);
+                    RecycleBinShellDone {
+                        changed: outcome.deleted_any,
+                        nothing_to_do: outcome.nothing_to_delete,
+                        error: result.err().map(|e| ("empty-recycle-bin", e)),
+                    }
+                }
+            },
+        };
+        // --- 3. After the shell returned: take the borrow again ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            log::info!(
+                "the window was closed during the shell's Recycle Bin operation; skipping the follow-up"
+            );
+            return;
+        };
+        // **Record before the error notification.** The notification can become modal, so the
+        // results are fixed first (even if some were not found and it is `Err`, what changed goes
+        // into the history; the same reason as #1764). A restore is also an entry that cannot be
+        // undone (`Opaque`).
+        if done.changed {
+            let op_type = match op {
+                RecycleBinShellOp::RestoreItems { .. } => file_op::RESTORE_ITEMS,
+                RecycleBinShellOp::DeleteItems { .. } | RecycleBinShellOp::Empty { .. } => {
+                    file_op::DELETE_ITEMS
+                }
+            };
+            UndoController::record_forward_opaque(state, op_type);
+        }
+        // In a built-in command sequence (#1536) this delivery carried out the step itself, so it
+        // must not be read as a closed dialog — neither when something changed nor when there was
+        // nothing to do (an already empty Recycle Bin asks nothing). A cancel of the shell's
+        // confirmation stays silent and stops it.
+        if (done.changed || done.nothing_to_do) && done.error.is_none() {
+            super::super::CommandSequenceController::on_modal_accomplished(state);
+        }
+        if let Some((opname, e)) = done.error {
+            let title = crate::fl!("error-title-with-op", opname = opname);
+            crate::presentation::error_notification::ErrorPresenter::post_notify(
+                window, &title, &e,
+            );
+        }
+        match op {
+            // Do not leave the emptied Recycle Bin open as it was. Re-enumerate **only when the
+            // Recycle Bin is open** — this command can be run from anywhere (`enabled: always`),
+            // and re-enumerating unconditionally would force an unrelated enumeration when the
+            // current location is SMB / a cloud (`Path::exists()` was measured blocking for tens
+            // of seconds on SMB, #1198). It is looked at now, after the shell returned.
+            RecycleBinShellOp::Empty { .. } => {
+                if state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+                    .get_current_path()
+                    .is_recycle_bin()
+                {
+                    Self::refresh_ui_after_op(state, window, None);
+                } else {
+                    LayoutController::restore_focus(state);
+                }
             }
-            if let Err(e) = result {
-                let title = crate::fl!("error-title-with-op", opname = "delete-permanent");
-                crate::presentation::error_notification::ErrorPresenter::post_notify(
-                    window, &title, &e,
-                );
+            // It does not consume the tree-derived submission record (that is consumed when the
+            // corresponding job completes).
+            RecycleBinShellOp::DeleteItems { .. } | RecycleBinShellOp::RestoreItems { .. } => {
+                Self::refresh_ui_after_op(state, window, None);
             }
         }
-
-        // Cleanup of the synchronous run (a route with no completion notification). The same as
-        // [`Self::handle_restore_items`].
-        Self::refresh_ui_after_op(state, window, None);
     }
 
     /// Deletes with the FS to delete from **made explicit**.
@@ -10897,7 +11052,8 @@ impl FileOperationController {
     /// Restores the selected Recycle Bin items to their original locations (#563 / #1326).
     ///
     /// It does not start a job = it has no completion notification, so the recording into the
-    /// history is also done here (#1784). If not recorded, the `Z` right after would undo the
+    /// history is also done by the delivery target ([`Self::run_recycle_bin_shell_op`], posted
+    /// since #3047) (#1784). If not recorded, the `Z` right after would undo the
     /// unrelated operation before it (the pillar of #541; the same failure as #1758 / #1765). It
     /// is recorded **only when it has been confirmed that something was actually restored** —
     /// `undelete` returns `Ok` even if the conflict dialog is canceled, so it is decided not by the
@@ -10914,27 +11070,15 @@ impl FileOperationController {
         }
 
         let active_idx = state.ui.pane_manager.active_pane_index();
-        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-
-        if let Some(shell_fs) = active_fs.as_shell_actionable() {
-            let (outcome, result) = shell_fs.restore_items(&paths, Some(window.0 as isize));
-            // Record also a run that restored only part and ended with `Err` — the part that was
-            // restored has actually moved (#1764).
-            if outcome.restored_any {
-                UndoController::record_forward_opaque(state, file_op::RESTORE_ITEMS);
-            }
-            if let Err(e) = result {
-                let title = crate::fl!("error-title-with-op", opname = "restore");
-                crate::presentation::error_notification::ErrorPresenter::post_notify(
-                    window, &title, &e,
-                );
-            }
-        }
-
-        // This is the cleanup of a synchronous execution, a route that has no completion
-        // notification (job_id / op_type). It does not consume the tree-derived submission record
-        // (that is consumed when the corresponding job completes).
-        Self::refresh_ui_after_op(state, window, None);
+        let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        // The shell's conflict dialog can come up, so it is posted and run with zero borrows
+        // (#3047). A run that restored only part and ended with `Err` is recorded too — the part
+        // that was restored has actually moved (#1764).
+        Self::post_recycle_bin_shell_op(
+            state,
+            window,
+            RecycleBinShellOp::RestoreItems { fs, paths },
+        );
     }
 
     /// Restores all items of the Recycle Bin to their original locations (#1326).
@@ -10966,45 +11110,21 @@ impl FileOperationController {
     /// Empties the Recycle Bin (#1326).
     ///
     /// The confirmation, progress, and completion sound are produced by the shell, so the app-side
-    /// confirmation dialog is not stacked on top. It runs synchronously (on the UI thread) because
-    /// the user does not do other operations while the shell's confirmation dialog is shown
-    /// modally — if put on a job, only the confirmation dialog would float up from a different
-    /// thread.
+    /// confirmation dialog is not stacked on top. It runs on the UI thread because the user does
+    /// not do other operations while the shell's confirmation dialog is shown modally — if put on
+    /// a job, only the confirmation dialog would float up from a different thread. It is
+    /// **posted** and run by [`Self::run_recycle_bin_shell_op`] with zero borrows (#3047).
     ///
     /// It does not start a job = it has no completion notification, so the recording into the
-    /// history is also done here (#1765).
+    /// history is also done by that delivery target (#1765).
     pub fn handle_empty_recycle_bin(state: &mut WindowState, window: HWND) {
-        let shell_fs = state.services.shell_fs.clone();
-        if let Some(shell) = shell_fs.as_shell_actionable() {
-            let (outcome, result) = shell.empty_recycle_bin(Some(window.0 as isize));
-            // It is a permanent deletion and cannot be undone. Only when it was actually emptied,
-            // **record only the entry** (#1765). `SHEmptyRecycleBin` returns `Ok` even on cancel,
-            // so it is decided by the results rather than the return value — if recorded even on
-            // cancel, `Z` would be blocked by an operation that did nothing.
-            if outcome.deleted_any {
-                UndoController::record_forward_opaque(state, file_op::DELETE_ITEMS);
-            }
-            if let Err(e) = result {
-                let title = crate::fl!("error-title-with-op", opname = "empty-recycle-bin");
-                crate::presentation::error_notification::ErrorPresenter::post_notify(
-                    window, &title, &e,
-                );
-            }
-        }
-
-        // Do not leave the emptied Recycle Bin open as it was (it runs synchronously so no
-        // completion notification comes). Re-enumerate **only when the Recycle Bin is open**. This
-        // command can be run from anywhere (`enabled: always`), so re-enumerating unconditionally
-        // would force an unrelated enumeration when the current location is SMB / a cloud —
-        // `Path::exists()` was measured blocking for tens of seconds on SMB (#1198).
-        if state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
-            .get_current_path()
-            .is_recycle_bin()
-        {
-            Self::refresh_ui_after_op(state, window, None);
-        } else {
-            LayoutController::restore_focus(state);
-        }
+        // It is a permanent deletion and cannot be undone. Only when it was actually emptied,
+        // **record only the entry** (#1765). `SHEmptyRecycleBin` returns `Ok` even on cancel, so
+        // it is decided by the results rather than the return value — if recorded even on cancel,
+        // `Z` would be blocked by an operation that did nothing. The shell's confirmation is a
+        // nested message loop, so it is posted and run with zero borrows (#3047).
+        let fs = state.services.shell_fs.clone();
+        Self::post_recycle_bin_shell_op(state, window, RecycleBinShellOp::Empty { fs });
     }
 
     /// Opens the restore screen of the Virtual Trash (#2714). It posts rather than opening — this
@@ -12791,7 +12911,9 @@ mod tests {
         let shell = std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         state.services.shell_fs = shell.clone();
 
-        FileOperationController::handle_empty_recycle_bin(&mut state, HWND(std::ptr::null_mut()));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_empty_recycle_bin(s, w)
+        });
 
         assert!(
             shell.get_calls().contains(&CallLog::EmptyRecycleBin),
@@ -12997,10 +13119,9 @@ mod tests {
             });
             state.services.shell_fs = shell.clone();
 
-            FileOperationController::handle_empty_recycle_bin(
-                &mut state,
-                HWND(std::ptr::null_mut()),
-            );
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_empty_recycle_bin(s, w)
+            });
 
             assert!(
                 shell.get_calls().contains(&CallLog::EmptyRecycleBin),
@@ -13060,7 +13181,9 @@ mod tests {
                 .into(),
             );
 
-            FileOperationController::handle_restore_items(&mut state, HWND(std::ptr::null_mut()));
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_restore_items(s, w)
+            });
 
             assert!(
                 fs.get_calls()
@@ -13092,6 +13215,63 @@ mod tests {
                     "if nothing happened, the redo series is not touched either"
                 );
             }
+        }
+    }
+
+    /// Closing the main window while the shell's Recycle Bin dialog is up must not leave the
+    /// follow-up running on the freed state (#3047).
+    ///
+    /// The shell's confirmation (and the conflict dialog of a restore) runs a nested message loop,
+    /// in which `WM_CLOSE` -> `WM_DESTROY` frees `WindowState`. When the command held
+    /// `&mut WindowState` across the shell call, the history record and the re-enumeration after
+    /// it wrote to the freed state and the process died with `0xC0000374`. The delivery target
+    /// must take the borrow again after the shell returns and, finding the window gone, do
+    /// nothing. The hook stands in for the window being destroyed inside the dialog: with the
+    /// scaffold's state taken away, `state_of` returns `None`, as it does after `WM_NCDESTROY`.
+    #[test]
+    fn a_window_closed_during_the_shell_dialog_skips_the_follow_up() {
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+        use crate::tests::modal_pump::simulate_window_destroyed;
+
+        for op in ["delete", "restore", "empty"] {
+            let shell = std::sync::Arc::new(
+                MockFileSystem::new(vec![])
+                    .shell_actionable()
+                    .on_shell_dialog(simulate_window_destroyed),
+            );
+            let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+                VirtualPath::Shell(
+                    crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                ),
+                shell,
+            );
+            state.services.shell_fs = fs.clone();
+            let calls_before = fs.get_calls().len();
+
+            with_modal_pump(&mut state, |s, w| match op {
+                "delete" => FileOperationController::handle_delete_paths(s, w),
+                "restore" => FileOperationController::handle_restore_items(s, w),
+                _ => FileOperationController::handle_empty_recycle_bin(s, w),
+            });
+
+            let calls = fs.get_calls();
+            let reached = match op {
+                "delete" => CallLog::RecycleBinDelete(vec![PathBuf::from(RECYCLED_ITEM)]),
+                "restore" => CallLog::RestoreItems(vec![PathBuf::from(RECYCLED_ITEM)]),
+                _ => CallLog::EmptyRecycleBin,
+            };
+            assert!(calls.contains(&reached), "{op}: the shell was not called");
+            assert!(
+                state.ui.undo.undo_stack.is_empty(),
+                "{op}: the history was recorded after the window was gone (the follow-up ran on \
+                 the freed state)"
+            );
+            assert_eq!(
+                calls.len(),
+                calls_before + 1,
+                "{op}: something other than the shell call reached the FS after the window was \
+                 gone (the re-enumeration ran on the freed state): {calls:?}"
+            );
         }
     }
 
