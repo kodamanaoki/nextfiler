@@ -6421,11 +6421,26 @@ impl SyncApplyJob {
         if let Some(policy) = self.virtual_trash.as_ref()
             && !vpaths.is_empty()
         {
-            // A context of its own so that the count bar stays a running total (`progress` adds
-            // `done`) and no undo information leaks into this job's slots.
+            // The set-aside move carries each parent folder as its own group and reports each
+            // group's count from 0 again (PR #3086 review). Fold what the previous groups reached
+            // into a base, so that the running total (`progress` adds `done`) never goes back.
+            let base = AtomicUsize::new(0);
+            let last = AtomicUsize::new(0);
+            let set_aside_progress = |info: ProgressInfo| {
+                let previous = last.swap(info.processed_items, Ordering::Relaxed);
+                if info.processed_items < previous {
+                    base.fetch_add(previous, Ordering::Relaxed);
+                }
+                progress(ProgressInfo {
+                    processed_items: base.load(Ordering::Relaxed) + info.processed_items,
+                    ..info
+                });
+            };
+            // A context of its own so that the count bar stays a running total and no undo
+            // information leaks into this job's slots.
             let inner_ctx = JobContext {
                 job_id: ctx.job_id,
-                progress,
+                progress: &set_aside_progress,
                 cancellation_token: ctx.cancellation_token,
                 ui: ctx.ui,
                 archive_password: ctx.archive_password,

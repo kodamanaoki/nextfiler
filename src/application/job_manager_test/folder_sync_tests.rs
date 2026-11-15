@@ -989,6 +989,52 @@ fn sync_apply_job_sets_aside_deletions_where_there_is_no_recycle_bin() {
     );
 }
 
+/// Fails when: setting aside right-only items from **different parent folders** makes the count bar
+/// go back. The set-aside move carries each parent as its own group and reports each from 0
+/// (PR #3086 review).
+#[test]
+fn sync_apply_job_keeps_the_running_total_across_set_aside_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![dir("a", r"C:\src"), dir("b", r"C:\src")],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![dir("a", r"C:\dst"), dir("b", r"C:\dst")],
+    );
+    for side in ["a", "b"] {
+        fs.set_directory_listing(PathBuf::from(format!(r"C:\src\{side}")), vec![]);
+        let parent = format!(r"C:\dst\{side}");
+        fs.set_directory_listing(
+            PathBuf::from(&parent),
+            vec![file("old.txt", &parent, 5, 100)],
+        );
+        fs.set_read_data(
+            PathBuf::from(format!(r"{parent}\old.txt")),
+            b"hello".to_vec(),
+        );
+    }
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.deletes.len(), 2);
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, seen) = run_recording_progress(&job);
+    res.expect("setting aside succeeds");
+    assert_eq!(set_aside_entries(&root).len(), 1, "one set-aside unit");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the count bar must not decrease: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|&n| n >= 1),
+        "progress was reported: {seen:?}"
+    );
+}
+
 /// Fails when: without a policy (setting off) the deletion is not handed to `delete_items` as
 /// before, or something is set aside anyway.
 #[test]
