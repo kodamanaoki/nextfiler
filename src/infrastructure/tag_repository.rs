@@ -32,7 +32,7 @@
 //!
 //! [[rules]]
 //! tag = "t1"
-//! condition = "*.bak type:txt"
+//! condition = "*.bak size:>1MB"
 //! under = "file:///C:/work"
 //! enabled = true
 //! ```
@@ -217,7 +217,7 @@ struct TagEntry {
 
 /// One auto-assignment rule (#1455).
 ///
-/// The condition is held in **exactly the search token notation** (`*.bak type:txt`). If the
+/// The condition is held in **exactly the search token notation** (`*.bak size:>1MB`). If the
 /// interpreted structure were expanded and written out, this file format would change every
 /// time `SearchQuery` gained one more condition — the token notation is guaranteed to round-trip
 /// (`to_omnibar_text` / `parse_omnibar_text`), so a single string is enough. It is also the form

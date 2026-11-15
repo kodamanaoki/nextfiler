@@ -1262,7 +1262,7 @@ dialog-tags-sweep-confirm = { $count ->
 }
 dialog-tag-rules-title = Reglas de etiquetado automático
 dialog-tag-rules-label-tag = Etiqueta que se aplica
-dialog-tag-rules-label-condition = Condición (p. ej. *.bak type:txt)
+dialog-tag-rules-label-condition = Condición (p. ej. *.bak size:>1MB)
 dialog-tag-rules-label-under = Ubicación (esta carpeta y sus subcarpetas)
 dialog-tag-rules-check-enabled = Activar esta regla
 dialog-tag-rules-hint = Use m/…/ para una expresión regular; con * o ? el nombre debe coincidir por completo (use ; para varios); si no, una parte del nombre. No se pueden usar content: / empty: / tag:.

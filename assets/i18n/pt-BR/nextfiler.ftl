@@ -1301,7 +1301,7 @@ dialog-tags-sweep-confirm =
     } para itens que não existem mais. Serão removidas. Continuar?
 dialog-tag-rules-title = Regras de etiquetagem automática
 dialog-tag-rules-label-tag = Etiqueta a aplicar
-dialog-tag-rules-label-condition = Condição (ex.: *.bak type:txt)
+dialog-tag-rules-label-condition = Condição (ex.: *.bak size:>1MB)
 dialog-tag-rules-label-under = Local (esta pasta e abaixo)
 dialog-tag-rules-check-enabled = Ativar esta regra
 dialog-tag-rules-hint = Use m/…/ para uma expressão regular; com * ou ? o nome deve corresponder por inteiro (use ; para vários); caso contrário, uma parte do nome. content: / empty: / tag: não podem ser usados.
