@@ -1283,8 +1283,35 @@ pub(crate) fn collect_missing_keys(
 /// taken back, so, as with the disappearance decision for the displayed folder (`PathPresence` of
 /// #1310), it falls to the present side. With the `bool` `exists`, an archive key that hit a
 /// momentary drop of the NAS was counted as "no real entity".
+///
+/// **A key on a drive (or share) whose root is not confirmed present is "unknown" too** (#3032).
+/// A drive letter that is not assigned — an unplugged USB stick, a released mapping — answers
+/// `ERROR_PATH_NOT_FOUND` (measured: `GetFileAttributesW("F:\a\b.txt")` on a free letter gives 3,
+/// and so does `F:\` itself), which the local FS folds into `Ok(false)` on purpose for the
+/// displayed-folder disappearance check. For the sweep that would drop the tags of every item on
+/// a drive that is merely not plugged in, so the root itself must answer `Ok(true)` before a key
+/// under it counts as missing. Paths with no Windows prefix (inside an archive, on a cloud) have
+/// no drive root to ask and keep the plain check.
 pub(crate) fn is_confirmed_missing(fs: &dyn crate::domain::FileSystem, path: &Path) -> bool {
-    matches!(fs.try_exists(path), Ok(false))
+    if !matches!(fs.try_exists(path), Ok(false)) {
+        return false;
+    }
+    match drive_root(path) {
+        Some(root) => matches!(fs.try_exists(root), Ok(true)),
+        None => true,
+    }
+}
+
+/// The drive root (`C:\`, `\\server\share\`, `\\?\C:\`) of a path that starts with a Windows
+/// prefix, or `None` for a path without one (#3032).
+fn drive_root(path: &Path) -> Option<&Path> {
+    if !matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return None;
+    }
+    path.ancestors().last()
 }
 
 /// Confirmation of the sweep. The count is shown because the decision differs between 1 item and
@@ -1600,12 +1627,110 @@ mod tests {
         );
     }
 
-    /// An FS whose answer is fixed per archive-internal path (for the sweep scan, #2146).
+    /// **A key on a drive whose root is not confirmed present is kept** (#3032).
+    ///
+    /// An unassigned drive letter answers "missing" for every path on it, so without asking the
+    /// root an unplugged stick's tags were all swept. It fails under the mutation that drops the
+    /// root check (the first two cases become sweep targets).
+    #[test]
+    fn sweep_keeps_keys_whose_drive_root_is_missing() {
+        fn missing() -> Result<bool, AppError> {
+            Ok(false)
+        }
+        fn present() -> Result<bool, AppError> {
+            Ok(true)
+        }
+        fn unreachable_root() -> Result<bool, AppError> {
+            Err(AppError::Io(std::io::Error::from_raw_os_error(21)))
+        }
+        let key = Path::new("X:\\dir\\a.txt");
+        let with_root = |root: PathProbeAnswer| {
+            PathProbeFs(vec![
+                (PathBuf::from("X:\\dir\\a.txt"), missing as PathProbeAnswer),
+                (PathBuf::from("X:\\"), root),
+            ])
+        };
+
+        assert!(
+            !is_confirmed_missing(&with_root(missing), key),
+            "a key on a drive letter that is not assigned must not be swept"
+        );
+        assert!(
+            !is_confirmed_missing(&with_root(unreachable_root), key),
+            "a key on a drive whose root cannot be read must not be swept"
+        );
+        assert!(
+            is_confirmed_missing(&with_root(present), key),
+            "a missing key on a present drive is still a sweep target"
+        );
+
+        let share_key = Path::new(r"\\server\share\a.txt");
+        let share = PathProbeFs(vec![
+            (
+                PathBuf::from(r"\\server\share\a.txt"),
+                missing as PathProbeAnswer,
+            ),
+            (
+                PathBuf::from(r"\\server\share\"),
+                missing as PathProbeAnswer,
+            ),
+        ]);
+        assert!(
+            !is_confirmed_missing(&share, share_key),
+            "a key on a share that is gone must not be swept"
+        );
+    }
+
+    /// The same on the real local FS: a key on a drive letter that is free on this machine is
+    /// kept, and a missing file on an existing drive is still swept (#3032).
+    ///
+    /// The second half guards the over-fix that makes every local key "unknown".
+    ///
+    /// The letter is taken from the low end, outside `Q..=Z`: other tests in this binary (and
+    /// `cargo test` in other worktrees — DOS devices are per logon session) really assign free
+    /// letters with `DefineDosDeviceW`, `dos_device::Mounted` from the highest free one and
+    /// `resource_key`'s `TempSubst` from `Q..=Z`. A letter taken by one of them between the pick
+    /// and the probe would have a present root, so the result is only asserted when the letter is
+    /// still free afterwards.
+    #[test]
+    fn sweep_keeps_keys_on_an_unassigned_drive_letter_on_the_real_fs() {
+        use crate::infrastructure::dos_device::{free_drive_letters, is_letter_free};
+        use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+        let fs = LocalFileSystem::new();
+        let Some(letter) = free_drive_letters()
+            .into_iter()
+            .find(|c| ('E'..'Q').contains(c))
+        else {
+            eprintln!("no free drive letter in E..=P on this machine; skipping");
+            return;
+        };
+        let on_free_letter = PathBuf::from(format!("{letter}:\\nextfiler_3032\\a.txt"));
+        let swept = is_confirmed_missing(&fs, &on_free_letter);
+        if is_letter_free(letter) {
+            assert!(
+                !swept,
+                "a key on the free letter {letter}: must not be swept"
+            );
+        } else {
+            eprintln!("{letter}: was assigned while probing; skipping the first half");
+        }
+
+        let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
+        let gone = dir.path().join("gone.txt");
+        assert!(
+            is_confirmed_missing(&fs, &gone),
+            "a missing file on an existing drive must still be swept"
+        );
+    }
+
+    /// An FS whose answer is fixed per path (for the sweep scan, #2146 / #3032).
     ///
     /// `ScopedLocationResolver` returns the same FS for keys of the same archive, so `try_exists`
     /// must choose its answer by the internal path at call time (`ProbeFs` ignores the path and
-    /// has a single fixed answer, so it cannot distinguish two keys of the same archive). A path
-    /// that matches nothing `panic!`s.
+    /// has a single fixed answer, so it cannot distinguish two keys of the same archive). The
+    /// drive-root check of #3032 likewise asks a key and its root separately. A path that matches
+    /// nothing `panic!`s.
     type PathProbeAnswer = fn() -> Result<bool, AppError>;
     struct PathProbeFs(Vec<(PathBuf, PathProbeAnswer)>);
     impl FileSystem for PathProbeFs {
@@ -1623,10 +1748,7 @@ mod tests {
         fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
             match self.0.iter().find(|(p, _)| p == path) {
                 Some((_, answer)) => answer(),
-                None => panic!(
-                    "an internal path with no answer was resolved: {}",
-                    path.display()
-                ),
+                None => panic!("a path with no answer was probed: {}", path.display()),
             }
         }
         fn list_drives(&self) -> Result<Vec<String>, AppError> {
