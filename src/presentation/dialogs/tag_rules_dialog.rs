@@ -695,6 +695,78 @@ mod tests {
         assert_button_fits_in_every_catalog("dialog-tag-rules-btn-close", BTN_W);
     }
 
+    /// The example in the condition caption is one a user can type as shown and see match
+    /// something (#3033). The earlier `*.bak type:txt` matched nothing: `txt` is not a group name,
+    /// so `type:txt` became an exact `.txt` extension that can never hold together with `*.bak`.
+    ///
+    /// The example is the same text in every catalog — it is search syntax, not prose — so it is
+    /// taken from each catalog and compared with the one in en, and the en one is evaluated.
+    #[test]
+    fn the_condition_example_matches_a_real_item() {
+        use crate::application::tag_rule::TagRuleSet;
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::dialogs::layout_constants::{catalog_locales, ftl_message};
+
+        const KEY: &str = "dialog-tag-rules-label-condition";
+        let example_of = |locale: &str| {
+            let caption = ftl_message(locale, KEY);
+            let start = caption
+                .find("*.bak")
+                .unwrap_or_else(|| panic!("{KEY} in {locale} has no `*.bak` example: {caption}"));
+            let rest = &caption[start..];
+            let end = rest.find([')', '）']).unwrap_or_else(|| {
+                panic!("{KEY} in {locale} does not close the example: {caption}")
+            });
+            rest[..end].trim().to_string()
+        };
+
+        let example = example_of("en");
+        for locale in catalog_locales() {
+            assert_eq!(
+                example_of(&locale),
+                example,
+                "the example in {locale} differs from en"
+            );
+        }
+
+        let parsed = parse_condition(&example);
+        assert!(
+            parsed.dropped.is_empty(),
+            "{example} loses {:?}",
+            parsed.dropped
+        );
+        let rules = [TagRule::new(TagId::new("t1"), &example, "", true)];
+        let set = TagRuleSet::compile(&rules);
+        let applied = |name: &str, size: u64| {
+            let path = format!(r"C:\work\{name}");
+            let item = FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(&path),
+                FileType::File,
+                size,
+                None,
+                0,
+            );
+            let key = VirtualPath::from_string(&path).to_canonical_url();
+            set.tags_for(Some(&key), &item, &|| None)
+        };
+        let big = 2 * 1024 * 1024;
+        assert_eq!(
+            applied("old.bak", big),
+            vec![TagId::new("t1")],
+            "{example} matches nothing"
+        );
+        assert!(
+            applied("notes.txt", big).is_empty(),
+            "{example} does not narrow by name"
+        );
+        assert!(
+            applied("small.bak", 100).is_empty(),
+            "{example} does not narrow by the second token"
+        );
+    }
+
     /// The fields on the right do not overlap one another (#2988: the labels got taller).
     #[test]
     fn the_fields_on_the_right_do_not_overlap() {

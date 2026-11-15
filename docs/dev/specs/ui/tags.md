@@ -108,7 +108,7 @@ color = "red"
 
 [[rules]]
 tag = "t1"
-condition = "*.bak type:txt"
+condition = "*.bak size:>1MB"
 under = "file:///C:/work"
 enabled = true
 ```

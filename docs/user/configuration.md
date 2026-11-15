@@ -1571,7 +1571,7 @@ attached all at once when reading finishes (they are not attached until the read
 places where the file itself is not at hand, such as the cloud or SFTP, nothing matches these
 conditions.
 
-Putting these side by side with spaces means "satisfy all" (`*.bak type:txt`). If you write a
+Putting these side by side with spaces means "satisfy all" (`*.bak size:>1MB`). If you write a
 "location", only what is under that folder is targeted. If it is empty, it applies everywhere. If you
 clear the check, you can stop just that rule without deleting its condition.
 
