@@ -171,6 +171,13 @@ impl RemoteOpenController {
     /// session is removed. The failure itself has already been reported by the generic route.
     ///
     /// Called by `FileOperationController` after the progress dialog is closed.
+    ///
+    /// The copy carries the Mark of the Web (#2896), so the shell shows its security warning in a
+    /// nested message loop before running it. The launch is therefore **posted**
+    /// ([`ShellLaunch::FetchedCopy`]) and made with no borrow of `WindowState` (#3073); this
+    /// function only fixes the material. The rest is [`Self::after_launch`].
+    ///
+    /// [`ShellLaunch::FetchedCopy`]: super::file_execute_controller::ShellLaunch::FetchedCopy
     pub(crate) fn on_fetch_complete(
         state: &mut WindowState,
         window: HWND,
@@ -183,27 +190,51 @@ impl RemoteOpenController {
         }
         // The copy is a local file, so it is opened by the local file system, the same default
         // action as any local file.
-        let launched = match state.services.file_system.as_shell_actionable() {
-            Some(shell_fs) => shell_fs.execute(&pending.local, Some(window.0 as isize)),
-            None => Err(AppError::ExternalOpenUnavailable),
-        };
+        let fs = state.services.file_system.clone();
+        FileExecuteController::post_shell_launch(
+            window,
+            super::file_execute_controller::ShellLaunch::FetchedCopy { fs, pending },
+        );
+    }
+
+    /// The path of the copy to launch (read by the delivery target).
+    pub(crate) fn local_path(pending: &PendingOpenFetch) -> &Path {
+        &pending.local
+    }
+
+    /// What follows the launch of a fetched copy, **apart from what needs the window state**.
+    ///
+    /// A cancel or a failure removes the session (the copy was not opened) and reports a real
+    /// failure; neither needs `WindowState`, so it is done even when the window was closed
+    /// during the shell's security warning — otherwise the session would wait for the stale
+    /// sweep. On success the message of the toast is returned; the caller shows it only if the
+    /// window is still there.
+    pub(crate) fn after_launch(
+        window: HWND,
+        pending: PendingOpenFetch,
+        launched: Result<(), AppError>,
+    ) -> Option<String> {
         match launched {
-            Ok(()) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::info(Self::opened_message(
-                        &pending.name,
-                        pending.editable,
-                    )));
-                }
-            }
+            Ok(()) => Some(Self::opened_message(&pending.name, pending.editable)),
             // The user pressed Cancel on the security warning the shell shows before running a
             // copy with the Mark of the Web (#2904). Nothing failed, so nothing is reported; the
             // copy was not opened, so the session goes as for a failure.
-            Err(AppError::OperationCancelled) => Self::remove_session(&pending.session_dir),
+            Err(AppError::OperationCancelled) => {
+                Self::remove_session(&pending.session_dir);
+                None
+            }
             Err(error) => {
                 Self::remove_session(&pending.session_dir);
                 FileExecuteController::notify_error(window, &error);
+                None
             }
+        }
+    }
+
+    /// Shows the toast after a fetched copy was opened.
+    pub(crate) fn show_opened_toast(state: &mut WindowState, message: String) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(message));
         }
     }
 
@@ -301,6 +332,55 @@ mod tests {
         );
     }
 
+    /// When the window is closed inside the security warning of a fetched copy, the cleanup that
+    /// needs no window still happens (#3073).
+    ///
+    /// The launch is posted and its follow-up skips everything that needs the window state once
+    /// the window is gone — but removing the session of a copy that was not opened needs none, and
+    /// leaving it would keep the copy until the stale sweep. A copy that was opened keeps its
+    /// session either way (the app may still be reading it).
+    #[test]
+    fn a_window_closed_during_the_warning_still_settles_the_session() {
+        use crate::tests::modal_pump::simulate_window_destroyed;
+
+        for cancelled in [true, false] {
+            let local_fs = Arc::new(
+                MockFileSystem::new(vec![])
+                    .shell_actionable()
+                    .on_shell_dialog(simulate_window_destroyed),
+            );
+            let mut state = create_test_state_with_fs(local_fs.clone());
+            let temp = tempfile::tempdir().unwrap();
+            let pending = fetched(temp.path());
+            let session_dir = pending.session_dir.clone();
+            if cancelled {
+                local_fs
+                    .execute_errors
+                    .lock()
+                    .unwrap()
+                    .insert(pending.local.clone(), || AppError::OperationCancelled);
+            }
+
+            crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+                RemoteOpenController::on_fetch_complete(s, w, pending, &Ok(()))
+            });
+
+            assert!(
+                local_fs
+                    .get_calls()
+                    .iter()
+                    .any(|c| matches!(c, CallLog::Execute(_))),
+                "cancelled: {cancelled}: the copy was not handed to the shell"
+            );
+            assert_eq!(
+                session_dir.exists(),
+                !cancelled,
+                "cancelled: {cancelled}: the session was not settled as for an open window"
+            );
+            let _ = diff_temp::remove_session(&session_dir);
+        }
+    }
+
     /// A launch that really fails still reports it — the cancel above must not swallow failures.
     #[test]
     fn failed_launch_still_reports() {
@@ -382,7 +462,10 @@ mod tests {
         let local = pending.local.clone();
         let session_dir = pending.session_dir.clone();
 
-        RemoteOpenController::on_fetch_complete(&mut state, HWND::default(), pending, &Ok(()));
+        // The launch is posted (#3073), so it is run through to delivery.
+        crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+            RemoteOpenController::on_fetch_complete(s, w, pending, &Ok(()))
+        });
 
         assert!(
             local_fs

@@ -91,6 +91,12 @@
 //! `ShellActionFileSystem`, outside the scanned tree, so the origins are **the trait's method
 //! names at the call site** ([`SHELL_DIALOG_METHODS`]). The job-run ones (`restore_all_items`, the
 //! Undo of a delete) run on a worker thread and are not among them.
+//!
+//! Handing an item to the shell to open or edit it is the same (#3073): for a file with the Mark
+//! of the Web, `ShellExecuteExW` shows "Open File - Security Warning" and waits in a nested
+//! message loop (measured for the default verb and for `edit`). Those names are common (`execute`
+//! is also a dialog's own method), so they count only together with `as_shell_actionable` in the
+//! same body ([`SHELL_LAUNCH_METHODS`]) — the trait object is always taken out that way.
 
 use std::collections::BTreeSet;
 
@@ -118,6 +124,15 @@ const SHELL_DIALOG_METHODS: [&str; 3] = [
     ".restore_items(",
     ".empty_recycle_bin(",
 ];
+
+/// The methods of `ShellActionFileSystem` that can show the shell's security warning for a file
+/// with the Mark of the Web (#3073). Picked up only where the body also takes the capability out
+/// with [`SHELL_ACTIONABLE`], since `.execute(` alone also hits a dialog's `self.execute(window)`.
+const SHELL_LAUNCH_METHODS: [&str; 2] = [".execute(", ".edit("];
+
+/// How the shell capability is taken out of a `FileSystem` (the receiver of
+/// [`SHELL_LAUNCH_METHODS`]).
+const SHELL_ACTIONABLE: &str = "as_shell_actionable()";
 
 /// The mark of `IFileDialog::Show`. **Both** `.Show(` and a type name are needed.
 const FILE_DIALOG_SHOW: &str = ".Show(";
@@ -169,10 +184,13 @@ fn opens_os_modal(f: &Func) -> bool {
         || (body.contains(FILE_DIALOG_SHOW) && FILE_DIALOG_TYPES.iter().any(|t| body.contains(t)))
 }
 
-/// Whether this function calls a shell operation that shows the shell's own dialog (#3047).
+/// Whether this function calls a shell operation that shows the shell's own dialog (#3047), or
+/// hands an item to the shell where the security warning can come up (#3073).
 fn opens_shell_dialog(f: &Func) -> bool {
     let body = f.ui_body();
     SHELL_DIALOG_METHODS.iter().any(|m| body.contains(m))
+        || (body.contains(SHELL_ACTIONABLE)
+            && SHELL_LAUNCH_METHODS.iter().any(|m| body.contains(m)))
 }
 
 /// Whether this function opens a modal **in its own body**. It is the basis for deriving the routes
@@ -464,6 +482,43 @@ fn the_scanner_seeds_shell_recycle_bin_dialogs() {
     assert!(
         !opens_shell_dialog(&job_like),
         "the job's `request_restore_items(` is made an origin. It runs on a worker thread"
+    );
+}
+
+/// Opening and editing through the shell are among the origins (#3073).
+///
+/// For a file with the Mark of the Web the shell's security warning runs a nested message loop,
+/// and closing the window inside it freed the `WindowState` that `X` / `E` / the launch of a
+/// fetched copy still held. If this dies, [`nothing_holds_window_state_across_a_modal_dialog`]
+/// stays green while a command calls `ShellExecuteExW` holding `&mut WindowState` again. The side
+/// that must stay out is checked too: a dialog's own `self.execute(window)`, with no shell
+/// capability in sight.
+#[test]
+fn the_scanner_seeds_shell_launches() {
+    let funcs = all_functions();
+    let seeded: BTreeSet<&str> = funcs
+        .iter()
+        .filter(|f| f.file.ends_with("window_state/file_execute_controller.rs"))
+        .filter(|f| opens_shell_dialog(f))
+        .map(|f| f.name.as_str())
+        .collect();
+    for name in ["run_shell_launch", "launch_by_edit_verb"] {
+        assert!(
+            seeded.contains(name),
+            "`{name}` hands an item to the shell but is not an origin: {seeded:?}"
+        );
+    }
+
+    let dialog_like = Func {
+        file: "dummy.rs".to_string(),
+        impl_ty: Some("CountdownDialog".to_string()),
+        name: "on_timer".to_string(),
+        signature: " fn on_timer(&mut self, window: HWND) {".to_string(),
+        body: "Tick::Execute => self.execute(window),\n".to_string(),
+    };
+    assert!(
+        !opens_shell_dialog(&dialog_like),
+        "a dialog's own `self.execute(` is made an origin. Only a call on the shell capability is"
     );
 }
 

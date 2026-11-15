@@ -1238,6 +1238,18 @@ pub enum ModalDialogKind {
     BulkEditConfirm {
         plan: Box<crate::presentation::windows::window_state::file_execute_controller::EditPlan>,
     },
+    /// Handing an item to the shell to open or edit it (#3073).
+    ///
+    /// For a file with the Mark of the Web, `ShellExecuteExW` shows the shell's "Open File -
+    /// Security Warning" and waits for the answer in **a nested message loop on the calling
+    /// thread** (measured for the default verb and for `edit`). `WM_CLOSE` is processed inside it,
+    /// and `WM_DESTROY` frees the `WindowState` while the call is still on the stack. Called while
+    /// the command held `&mut WindowState`, the follow-up ran on the freed state — the same family
+    /// as the Recycle Bin dialogs of #3047. So it is posted, and the delivery target calls the
+    /// shell with zero borrows.
+    ///
+    /// **The target is fixed at the time of the press.**
+    ShellLaunch(crate::presentation::windows::window_state::file_execute_controller::ShellLaunch),
     /// The confirmation of the write-back of a remote edit (#1458). `hash` is the content being
     /// asked about (it matches the content the judgment waits for).
     RemoteEditUpload {

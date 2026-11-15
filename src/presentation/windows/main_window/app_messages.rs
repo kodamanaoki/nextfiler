@@ -2426,6 +2426,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *plan,
                 )
             }
+            Kind::ShellLaunch(launch) => {
+                crate::presentation::windows::window_state::FileExecuteController::run_shell_launch(
+                    hwnd, launch,
+                )
+            }
             Kind::RemoteEditUpload { id, hash } => {
                 crate::presentation::windows::window_state::RemoteEditController::confirm_upload(
                     hwnd, id, hash,

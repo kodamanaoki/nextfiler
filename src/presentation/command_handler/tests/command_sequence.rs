@@ -346,6 +346,109 @@ fn a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched() {
     );
 }
 
+/// An `execute` step moves on once the shell took the item, and stops when the security warning
+/// is cancelled (#3073).
+///
+/// Since #3073 the hand-over to the shell is posted (the security warning of a file with the Mark
+/// of the Web is a nested message loop), so the step is a modal delivery that starts no job. Read
+/// by the rule for closed dialogs alone, every `execute` step would stop the sequence; the
+/// delivery must report that it handed the item over. A cancel at the warning opened nothing, so
+/// it stops, like a cancel of the shell's Recycle Bin confirmation (#3047).
+#[test]
+fn an_execute_step_moves_on_only_when_the_shell_took_the_item() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+
+    for (cancelled, desc) in [
+        (false, "launched"),
+        (true, "cancelled at the security warning"),
+    ] {
+        let mut setup = TestSetup::new();
+        let calls = seed(&mut setup);
+        let shell = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        if cancelled {
+            shell
+                .execute_errors
+                .lock()
+                .unwrap()
+                .insert(std::path::PathBuf::from("C:\\a.txt"), || {
+                    AppError::OperationCancelled
+                });
+        }
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(shell.clone());
+        start(&mut setup, &["execute", "select-all"]);
+
+        advance_pumped(&mut setup);
+        assert!(
+            shell
+                .get_calls()
+                .contains(&CallLog::Execute(std::path::PathBuf::from("C:\\a.txt"))),
+            "{desc}: the step did not reach the shell: {:?}",
+            shell.get_calls()
+        );
+        advance(&mut setup);
+
+        if cancelled {
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: the sequence remained after the warning was cancelled"
+            );
+            assert!(!selected_all(&calls), "{desc}: the next step ran");
+        } else {
+            assert!(
+                selected_all(&calls),
+                "{desc}: the sequence stopped although the item was opened"
+            );
+        }
+    }
+}
+
+/// When the window is closed inside the security warning of an `execute` step, the delivery
+/// must not write to the sequence (#3073) — the counterpart of
+/// [`a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched`].
+#[test]
+fn a_window_closed_inside_an_execute_steps_warning_leaves_the_sequence_untouched() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+    use crate::tests::modal_pump::simulate_window_destroyed;
+
+    let mut setup = TestSetup::new();
+    let calls = seed(&mut setup);
+    let shell = Arc::new(
+        MockFileSystem::new(vec!["C:\\"])
+            .shell_actionable()
+            .on_shell_dialog(simulate_window_destroyed),
+    );
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_fs_for_test(shell.clone());
+    start(&mut setup, &["execute", "select-all"]);
+
+    advance_pumped(&mut setup);
+
+    assert!(
+        shell
+            .get_calls()
+            .contains(&CallLog::Execute(std::path::PathBuf::from("C:\\a.txt"))),
+        "the step did not reach the shell"
+    );
+    assert!(
+        !CommandSequenceController::halted_for_test(&setup.state),
+        "the delivery exit wrote to the sequence after the window was gone"
+    );
+    assert!(
+        !CommandSequenceController::accomplished_for_test(&setup.state),
+        "the delivery reported the step as done after the window was gone (the follow-up ran on \
+         the freed state)"
+    );
+    assert!(
+        !selected_all(&calls),
+        "the next step ran inside the delivery"
+    );
+}
+
 /// A step that started a job waits for its completion and the re-enumeration before moving on to
 /// the next.
 #[test]

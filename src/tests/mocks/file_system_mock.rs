@@ -218,7 +218,8 @@ pub struct MockFileSystem {
     /// success.
     pub shell_restore_nothing: bool,
     /// Called inside the three shell-run Recycle Bin operations (`delete_recycle_bin_items` /
-    /// `restore_items` / `empty_recycle_bin`), standing in for what the shell's nested message
+    /// `restore_items` / `empty_recycle_bin`) and inside `execute` / `edit` (the security warning
+    /// of a file with the Mark of the Web, #3073), standing in for what the shell's nested message
     /// loop may do while its dialog is up — such as the main window being closed (#3047).
     pub shell_dialog_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// When true, `empty_recycle_bin` finds the Recycle Bin already empty (nothing deleted, and
@@ -1526,6 +1527,7 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Execute(path.to_path_buf()));
+        self.run_shell_dialog_hook();
         match self.execute_errors.lock().unwrap().get(path).copied() {
             Some(make) => Err(make()),
             None => Ok(()),
@@ -1537,6 +1539,7 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Edit(path.to_path_buf()));
+        self.run_shell_dialog_hook();
         // Makes a launch failure reproducible (in production, no app answers the `edit` verb and
         // it is `SE_ERR_NOASSOC`, #1886). Whether the caller swallows the failure cannot be told
         // from the record alone (the same reason as `show_properties`, #1123).

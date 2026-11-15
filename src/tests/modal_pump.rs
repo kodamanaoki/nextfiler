@@ -195,6 +195,9 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         // The shell's Recycle Bin operations (#3047) go through the FS's `ShellActionFileSystem`,
         // which `MockFileSystem` answers without a window.
         | K::RecycleBinShellOp(_)
+        // The same for opening / editing through the shell (#3073): `MockFileSystem` records the
+        // call and launches nothing.
+        | K::ShellLaunch(_)
         | K::BulkEditConfirm { .. }
         | K::RemoteEditUpload { .. }
         | K::UserCommandPrompt { .. }
