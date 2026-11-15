@@ -27,6 +27,10 @@ mod elevation_probe;
 mod extract_nas_probe;
 pub mod extract_output;
 pub mod link;
+// A live check that measures where a send to the Recycle Bin silently turns into a permanent
+// deletion because of path length (`#[ignore]`, not run in CI; #3048).
+#[cfg(test)]
+mod long_path_trash_probe;
 mod ntfs_attributes;
 pub mod progress_sink;
 pub mod query;
@@ -426,6 +430,32 @@ fn location_lacks_recycle_bin(text: &str, drive_type: impl Fn(char) -> u32) -> b
     }
 }
 
+/// The drive type of `letter:\` (`GetDriveTypeW`).
+fn drive_type(letter: char) -> u32 {
+    let root = windows::core::HSTRING::from(format!("{letter}:\\"));
+    // SAFETY: `root` is null-terminated UTF-16. `GetDriveTypeW` only looks up the mount
+    // information, returns a type value even on failure, and shows no dialog even for a drive that
+    // is not attached.
+    unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) }
+}
+
+/// The rule of [`WritableFileSystem::can_move_to_trash`] with the drive-type lookup as a parameter
+/// (the same split as [`location_lacks_recycle_bin`]).
+///
+/// - A name the shell cannot address never goes to the Recycle Bin (#1706).
+/// - A path of `MAX_PATH` or more would be **deleted permanently** by the shell without a word
+///   (#3048, measured in `long_path_trash_probe`). On a location that has no Recycle Bin anyway
+///   the answer stays `true`: the delete job sets those items aside in the Virtual Trash (#1434),
+///   which moves them instead of handing them to the Recycle Bin, so refusing them here would take
+///   away the one route that keeps them restorable.
+fn can_move_to_trash_with(path: &Path, drive_type: impl Fn(char) -> u32) -> bool {
+    if crate::infrastructure::win32_path::has_shell_unaddressable_component(path) {
+        return false;
+    }
+    !crate::infrastructure::win32_path::exceeds_recycle_bin_path_limit(path)
+        || location_lacks_recycle_bin(&path.to_string_lossy(), drive_type)
+}
+
 impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
@@ -549,13 +579,7 @@ impl WritableFileSystem for LocalFileSystem {
     /// delete would become permanent, so the item is set aside in the Virtual Trash (#1434). A
     /// fixed disk uses the shell's Recycle Bin.
     fn supports_virtual_trash(&self, path: &Path) -> bool {
-        location_lacks_recycle_bin(&path.to_string_lossy(), |letter| {
-            let root = windows::core::HSTRING::from(format!("{letter}:\\"));
-            // SAFETY: `root` is null-terminated UTF-16. `GetDriveTypeW` only looks up the mount
-            // information, returns a type value even on failure, and shows no dialog even for a
-            // drive that is not attached.
-            unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) }
-        })
+        location_lacks_recycle_bin(&path.to_string_lossy(), drive_type)
     }
 
     /// A move across volumes is done by the shell as a copy plus a delete (#2621). The decision is
@@ -571,10 +595,11 @@ impl WritableFileSystem for LocalFileSystem {
     }
 
     /// Sending to the Recycle Bin goes through `IFileOperation` = the shell, so an item whose name
-    /// the shell cannot address cannot be sent (#1706). The decision depends only on the shape of
-    /// the name and does not touch the disk.
+    /// the shell cannot address cannot be sent (#1706), and neither can one whose path is too long
+    /// for the Recycle Bin (#3048). The decision does not touch the disk; the drive type is looked
+    /// up only for a path that is too long.
     fn can_move_to_trash(&self, path: &Path) -> bool {
-        !crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
+        can_move_to_trash_with(path, drive_type)
     }
 
     fn delete_items_permanently(

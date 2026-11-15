@@ -20,8 +20,8 @@ use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRI
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
-    FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
-    SHCreateItemFromParsingName,
+    FOF_SILENT, FOF_WANTNUKEWARNING, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -1345,8 +1345,13 @@ fn run_delete_into(
             if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
+            let ask = asks_before_permanent(
+                mode,
+                &shell_paths,
+                crate::infrastructure::local_filesystem::drive_type,
+            );
             file_op
-                .SetOperationFlags(delete_flags(mode, true))
+                .SetOperationFlags(delete_flags(mode, true, ask))
                 .map_err(|e| AppError::Io(e.into()))?;
 
             let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -1559,22 +1564,67 @@ fn run_delete_into(
 
 /// The `IFileOperation` flags of a deletion. `no_error_ui` is the only difference between the
 /// first pass (with `FOF_NOERRORUI`) and the second pass (without) (#1450).
-fn delete_flags(mode: DeleteMode, no_error_ui: bool) -> FILEOPERATION_FLAGS {
+///
+/// `ask_before_permanent` adds `FOF_WANTNUKEWARNING` (#3048); it is decided by
+/// [`asks_before_permanent`].
+fn delete_flags(
+    mode: DeleteMode,
+    no_error_ui: bool,
+    ask_before_permanent: bool,
+) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_NOCONFIRMATION | FOF_SILENT;
     if no_error_ui {
         flags |= FOF_NOERRORUI;
     }
     match mode {
+        DeleteMode::Trash if ask_before_permanent => flags | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING,
         DeleteMode::Trash => flags | FOF_ALLOWUNDO,
         DeleteMode::Permanent => flags,
     }
 }
 
+/// Whether a send to the Recycle Bin asks the shell to confirm before it turns an item into a
+/// permanent deletion (`FOF_WANTNUKEWARNING`, #3048).
+///
+/// `FOF_NOCONFIRMATION` (the app shows its own confirmation) also silences the shell's "this cannot
+/// go to the Recycle Bin — delete it permanently?" question, and the shell then **deletes
+/// permanently without a word**. Measured case (Windows 11 26300 / local NTFS, 2026-11-15): a
+/// folder whose own path is short but whose descendants reach `MAX_PATH` vanished without reaching
+/// the Recycle Bin. With `FOF_WANTNUKEWARNING` the shell shows "Delete Folder — the folder contains
+/// items whose names are too long for the Recycle Bin"; "No" leaves the folder in place with
+/// `PerformOperations()` returning `Ok` (no failure outcome, so no miss is reported), "Yes"
+/// deletes it. Spotting that case ourselves would mean walking every subtree before the delete.
+///
+/// An item **whose own path** reaches `MAX_PATH` is deleted permanently even with this flag (no
+/// question is shown). That case is kept away from this route before the confirmation instead
+/// ([`WritableFileSystem::can_move_to_trash`]).
+///
+/// Only a request that has an item on a location **with** a Recycle Bin asks. On a UNC path or a
+/// network / removable drive every item is "not recyclable", so the shell would ask about each one
+/// — those deletions are permanent by the user's choice (the Virtual Trash turned off, #1434) and
+/// keep their old behaviour.
+///
+/// [`WritableFileSystem::can_move_to_trash`]:
+///     crate::domain::file_system::WritableFileSystem::can_move_to_trash
+fn asks_before_permanent(
+    mode: DeleteMode,
+    paths: &[PathBuf],
+    drive_type: impl Fn(char) -> u32,
+) -> bool {
+    mode == DeleteMode::Trash
+        && paths.iter().any(|p| {
+            !crate::infrastructure::local_filesystem::location_lacks_recycle_bin(
+                &p.to_string_lossy(),
+                &drive_type,
+            )
+        })
+}
+
 /// The flags of the elevation retry (the second pass). Removes only `FOF_NOERRORUI` from the first
 /// pass (#1450). When the error UI appears, the shell handles the "Administrator permission is
 /// required" confirmation and UAC by itself.
-fn elevated_retry_flags(mode: DeleteMode) -> FILEOPERATION_FLAGS {
-    delete_flags(mode, false)
+fn elevated_retry_flags(mode: DeleteMode, ask_before_permanent: bool) -> FILEOPERATION_FLAGS {
+    delete_flags(mode, false, ask_before_permanent)
 }
 
 /// The top-level items **left by access denied (`COPYENGINE_E_ACCESS_DENIED_SRC`)** in the first
@@ -1664,7 +1714,12 @@ fn run_elevated_delete_retry(
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
-        if let Err(e) = file_op.SetOperationFlags(elevated_retry_flags(mode)) {
+        let ask = asks_before_permanent(
+            mode,
+            targets,
+            crate::infrastructure::local_filesystem::drive_type,
+        );
+        if let Err(e) = file_op.SetOperationFlags(elevated_retry_flags(mode, ask)) {
             return Some(AppError::Io(e.into()));
         }
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -2582,19 +2637,64 @@ mod tests {
     #[test]
     fn elevated_retry_flags_drop_noerrorui_and_keep_mode() {
         for mode in [DeleteMode::Trash, DeleteMode::Permanent] {
-            let f = elevated_retry_flags(mode).0;
-            assert_eq!(f & FOF_NOERRORUI.0, 0);
-            assert_ne!(f & FOF_NOCONFIRMATION.0, 0);
-            assert_ne!(f & FOF_SILENT.0, 0);
-            assert_eq!(f & FOF_ALLOWUNDO.0 != 0, mode == DeleteMode::Trash);
-            let first = delete_flags(mode, true).0;
-            assert_ne!(first & FOF_NOERRORUI.0, 0);
-            assert_eq!(
-                first & !FOF_NOERRORUI.0,
-                f,
-                "the only difference from the first pass is NOERRORUI"
-            );
+            for ask in [false, true] {
+                let f = elevated_retry_flags(mode, ask).0;
+                assert_eq!(f & FOF_NOERRORUI.0, 0);
+                assert_ne!(f & FOF_NOCONFIRMATION.0, 0);
+                assert_ne!(f & FOF_SILENT.0, 0);
+                assert_eq!(f & FOF_ALLOWUNDO.0 != 0, mode == DeleteMode::Trash);
+                let first = delete_flags(mode, true, ask).0;
+                assert_ne!(first & FOF_NOERRORUI.0, 0);
+                assert_eq!(
+                    first & !FOF_NOERRORUI.0,
+                    f,
+                    "the only difference from the first pass is NOERRORUI"
+                );
+            }
         }
+    }
+
+    /// A send to the Recycle Bin asks the shell before it turns into a permanent deletion (#3048).
+    ///
+    /// Without `FOF_WANTNUKEWARNING`, `FOF_NOCONFIRMATION` lets the shell destroy a folder whose
+    /// descendants are too long for the Recycle Bin without a word (measured). A permanent delete
+    /// must not carry it (the app already asked), and a request made only of items on locations
+    /// without a Recycle Bin does not either — every item there would raise the question.
+    #[test]
+    fn trash_flags_ask_before_turning_permanent() {
+        let types = |letter: char| match letter.to_ascii_lowercase() {
+            'n' => crate::infrastructure::local_filesystem::DRIVE_REMOTE,
+            _ => 3, // DRIVE_FIXED
+        };
+        let local = PathBuf::from(r"C:\dir\a");
+        let remote = PathBuf::from(r"N:\dir\b");
+        let unc = PathBuf::from(r"\\server\share\c");
+
+        assert!(asks_before_permanent(
+            DeleteMode::Trash,
+            std::slice::from_ref(&local),
+            types
+        ));
+        assert!(
+            asks_before_permanent(DeleteMode::Trash, &[remote.clone(), local.clone()], types),
+            "one local item is enough"
+        );
+        assert!(!asks_before_permanent(
+            DeleteMode::Trash,
+            &[remote, unc],
+            types
+        ));
+        assert!(!asks_before_permanent(
+            DeleteMode::Permanent,
+            std::slice::from_ref(&local),
+            types
+        ));
+
+        let nuke = |f: FILEOPERATION_FLAGS| f.0 & FOF_WANTNUKEWARNING.0 != 0;
+        assert!(nuke(delete_flags(DeleteMode::Trash, true, true)));
+        assert!(nuke(elevated_retry_flags(DeleteMode::Trash, true)));
+        assert!(!nuke(delete_flags(DeleteMode::Trash, true, false)));
+        assert!(!nuke(delete_flags(DeleteMode::Permanent, true, true)));
     }
 
     #[test]

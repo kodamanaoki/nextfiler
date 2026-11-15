@@ -5839,6 +5839,58 @@ fn trashing_only_untrashable_items_never_reaches_the_confirm_dialog() {
     );
 }
 
+/// A local file whose path reaches `MAX_PATH` is kept out of a send to the Recycle Bin before the
+/// confirmation (#3048), through the real `LocalFileSystem`.
+///
+/// The shell deletes such a file **permanently and silently** when asked to recycle it, so if the
+/// decision ever stops covering it, the confirmation would say "delete" and the file would be gone
+/// for good. The real file system is used because the decision lives in its
+/// `can_move_to_trash` — the mock's `set_untrashable` would pass whatever the rule says.
+#[test]
+fn trashing_a_local_path_at_max_path_never_reaches_the_confirm_dialog() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    dialogs
+        .delete_confirm_results
+        .lock()
+        .unwrap()
+        .push_back(true);
+
+    let tmp = crate::tests::recycle_bin::temp_dir();
+    let name = "long.txt";
+    let base = tmp.path().as_os_str().len() + 2 + name.len();
+    let dir = tmp.path().join("d".repeat(260 - base));
+    std::fs::create_dir(&dir).expect("create dir");
+    let file = dir.join(name);
+    std::fs::write(&file, b"x").expect("create file");
+    assert_eq!(
+        file.as_os_str().len(),
+        260,
+        "premise: exactly MAX_PATH (ASCII temp path)"
+    );
+
+    let fs: std::sync::Arc<dyn crate::domain::FileSystem> =
+        std::sync::Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_delete_paths_with_fs(
+            s,
+            vec![(file.clone(), name.to_string())],
+            fs.clone(),
+            w,
+            false,
+        )
+    });
+
+    assert!(
+        dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+        "no confirmation: the only item cannot go to the Recycle Bin"
+    );
+    assert!(file.exists(), "the file must not be deleted");
+}
+
 /// For permanent deletion (`Shift+Delete`), items that cannot be sent are **not excluded**.
 ///
 /// The reason for excluding is that they do not go into the Recycle Bin, so on a route that does
