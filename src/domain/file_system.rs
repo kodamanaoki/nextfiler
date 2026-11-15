@@ -1,6 +1,6 @@
 use super::archive_format::{CompressOptions, ExtractOptions};
 use super::error::{AppError, ErrorDetail};
-use super::google_export::GoogleNativeKind;
+use super::google_export::{GOOGLE_FILE_TYPES, GoogleAppKind, GoogleNativeKind};
 use super::virtual_path::{SearchQuery, VirtualPath};
 use super::visibility_filter::VisibilityFilter;
 use std::path::{Path, PathBuf};
@@ -59,8 +59,41 @@ pub enum ItemSubkind {
     ///
     /// [`GoogleNativeKind`] is held inside because the format to write out differs per kind
     /// (Docs → docx / Sheets → xlsx / …). A native format that **cannot be exported** (Forms, Sites,
-    /// etc.) does not have this subkind and stays falling to the diagnosis of #1868.
+    /// etc.) is [`GoogleApp`](Self::GoogleApp) instead.
     GoogleNative(GoogleNativeKind),
+    /// A Google-native file that cannot be exported (Forms, Sites, …).
+    ///
+    /// Carried so the listing can show the kind's icon (#3066). It has no byte sequence, so
+    /// [`ExportableFileSystem::export_plan`] returns `None` and copying still stops at the
+    /// diagnosis of #1868.
+    ///
+    /// **It is not icon-only for readers that ask `subkind.is_some()`.** The edit guard reads that
+    /// as "no byte sequence to write back" and refuses a Form or a Site as not writable, as it does
+    /// for the exportable kinds — before #3066 such an edit started and failed at the fetch with
+    /// the #1868 diagnosis.
+    GoogleApp(GoogleAppKind),
+}
+
+impl ItemSubkind {
+    /// Looks up the subkind of a Drive `mimeType` in
+    /// [`GOOGLE_FILE_TYPES`](crate::domain::google_export::GOOGLE_FILE_TYPES). Ordinary files,
+    /// folders and shortcuts give `None`.
+    pub fn from_google_mime(mime: &str) -> Option<Self> {
+        GOOGLE_FILE_TYPES
+            .iter()
+            .find(|(m, _, _)| *m == mime)
+            .map(|(_, subkind, _)| *subkind)
+    }
+
+    /// The file extension (with the dot) whose registered icon represents this subkind, from
+    /// [`GOOGLE_FILE_TYPES`](crate::domain::google_export::GOOGLE_FILE_TYPES). `None` for
+    /// [`Bookmark`](Self::Bookmark).
+    pub fn google_icon_extension(self) -> Option<&'static str> {
+        GOOGLE_FILE_TYPES
+            .iter()
+            .find(|(_, subkind, _)| *subkind == self)
+            .and_then(|(_, _, ext)| *ext)
+    }
 }
 
 /// The destination name and the requested format once it is decided that "this item is converted

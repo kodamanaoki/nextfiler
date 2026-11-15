@@ -4150,6 +4150,19 @@ mod tests {
         assert_eq!(refusal(&mut state), Some(EditBlocked::NotWritable));
     }
 
+    /// A Google app item that cannot be exported (a Form, #3066) has no byte sequence either, so it
+    /// is refused the same way.
+    #[test]
+    fn edit_action_refuses_a_google_app_form() {
+        let mut state = remote_state(Arc::new(MockFileSystem::new(vec![])));
+        let mut item = remote_item("survey");
+        item.subkind = Some(crate::domain::file_system::ItemSubkind::GoogleApp(
+            crate::domain::google_export::GoogleAppKind::Form,
+        ));
+        focus_item(&mut state, item);
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotWritable));
+    }
+
     fn remote_item(name: &str) -> crate::domain::FileItem {
         crate::domain::FileItem::new(
             name.to_string(),

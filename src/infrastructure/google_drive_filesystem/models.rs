@@ -1,5 +1,4 @@
 use crate::domain::file_system::{FileItem, FileType, ItemSubkind};
-use crate::domain::google_export::GoogleNativeKind;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -141,19 +140,19 @@ impl DriveFile {
             // The location (#1303) is known only by the side that enumerates recursively. Always None
             // in a normal listing.
             relative_dir: None,
-            // The subkind (#1873) carries only "whether it is a native format that needs export"
-            // (#1874). The Web URL (`open?id={id}`) is routed by Google regardless of the kind, so
-            // None was fine for the purpose of #1873 (copying a Box path), but **copy and D&D need
-            // the kind to decide the destination name** — `gdrive://{id}` is an opaque id that
-            // does not contain the mime, and the side that decides the name (`copy_one_item` /
-            // collecting descriptors) has only the value the listing carried.
+            // The subkind (#1873) carries the native kind: one that needs export (#1874), or one
+            // that cannot be exported (#3066, the icon and the edit refusal). The Web URL
+            // (`open?id={id}`) is routed by Google regardless of the kind, so None was fine for the
+            // purpose of #1873 (copying a Box path), but **copy and D&D need the kind to decide the
+            // destination name** — `gdrive://{id}` is an opaque id that does not contain the mime,
+            // and the side that decides the name (`copy_one_item` / collecting descriptors) has
+            // only the value the listing carried.
             //
             // What is looked at is [`effective_mime`](Self::effective_mime) — **for a shortcut
             // (#1869), it is the target's kind**. If the target is a Google Doc, both the export
             // format and the destination name are decided by the target's (only the id is looked up
             // again).
-            subkind: GoogleNativeKind::from_mime(self.effective_mime())
-                .map(ItemSubkind::GoogleNative),
+            subkind: ItemSubkind::from_google_mime(self.effective_mime()),
         }
     }
 }

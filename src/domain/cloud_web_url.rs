@@ -67,8 +67,10 @@ impl BoxItemKind {
     pub fn from_item(is_dir: bool, subkind: Option<ItemSubkind>) -> Self {
         match subkind {
             Some(ItemSubkind::Bookmark) => Self::WebLink,
-            Some(ItemSubkind::GoogleNative(_)) | None if is_dir => Self::Folder,
-            Some(ItemSubkind::GoogleNative(_)) | None => Self::File,
+            Some(ItemSubkind::GoogleNative(_) | ItemSubkind::GoogleApp(_)) | None if is_dir => {
+                Self::Folder
+            }
+            Some(ItemSubkind::GoogleNative(_) | ItemSubkind::GoogleApp(_)) | None => Self::File,
         }
     }
 
@@ -204,6 +206,15 @@ mod tests {
             BoxItemKind::from_item(false, Some(ItemSubkind::Bookmark)),
             BoxItemKind::WebLink
         );
+    }
+
+    // A Google app kind that cannot be exported (#3066) routes like an ordinary item.
+    #[test]
+    fn box_kind_google_app_follows_is_dir() {
+        use crate::domain::google_export::GoogleAppKind;
+        let form = Some(ItemSubkind::GoogleApp(GoogleAppKind::Form));
+        assert_eq!(BoxItemKind::from_item(false, form), BoxItemKind::File);
+        assert_eq!(BoxItemKind::from_item(true, form), BoxItemKind::Folder);
     }
 
     // **A bookmark takes precedence over `is_dir`.** Even if the referent is a folder, the item

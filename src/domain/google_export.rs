@@ -58,15 +58,15 @@
 //!
 //! # Kinds that cannot be exported remain "cannot"
 //!
-//! Forms / Sites / Maps / Jamboard are outside the scope of `export`, and [`from_mime`] returns
-//! `None` for them. Those items remain falling to [`AppError::GoogleDriveNotDownloadable`] of #1868
-//! — **that implementation is still alive after #1874**. It is not that "every native format can now
-//! be carried".
-//!
-//! [`from_mime`]: GoogleNativeKind::from_mime
+//! Forms / Sites / Maps / Jamboard are outside the scope of `export`. The listing marks them
+//! [`ItemSubkind::GoogleApp`] (only for their icon, #3066), and `export_plan` makes a plan only for
+//! [`ItemSubkind::GoogleNative`], so those items remain falling to
+//! [`AppError::GoogleDriveNotDownloadable`] of #1868 — **that implementation is still alive after
+//! #1874**. It is not that "every native format can now be carried". The row that decides which
+//! side a MIME type lands on is in [`GOOGLE_FILE_TYPES`].
 //! [`AppError::GoogleDriveNotDownloadable`]: crate::domain::error::AppError::GoogleDriveNotDownloadable
 
-use super::file_system::ExportPlan;
+use super::file_system::{ExportPlan, ItemSubkind};
 use std::sync::{Arc, RwLock};
 
 /// One format to export — **a pair of the `mimeType` to fire and the extension to append**.
@@ -393,6 +393,102 @@ impl ExportFormatCell {
     }
 }
 
+/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables,
+/// Vids).
+///
+/// They exist only to carry the icon kind in the listing; they do not change the export/copy
+/// behaviour (the diagnosis of #1868 stays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoogleAppKind {
+    /// Google Forms.
+    Form,
+    /// Google Sites.
+    Site,
+    /// Google My Maps.
+    Map,
+    /// Google Jamboard.
+    Jam,
+    /// Google Fusion Tables.
+    FusionTable,
+    /// Google Vids (`…apps.vid`). Drive refuses `files.export` for it (#3066).
+    Vids,
+}
+
+/// The single table of Google-native file types: Drive `mimeType` → subkind → the file extension
+/// Google Drive for desktop registers for its icon (`HKCR\.gdoc` → `GoogleDriveFS.gdoc`, #3065;
+/// `None` when no extension is known for the kind).
+///
+/// **The only place in the product code that spells these MIME types.** Folders, shortcuts and
+/// `drive-sdk` links are deliberately not in it.
+pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, Option<&str>)] = &[
+    (
+        "application/vnd.google-apps.document",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Document),
+        Some(".gdoc"),
+    ),
+    (
+        "application/vnd.google-apps.spreadsheet",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Spreadsheet),
+        Some(".gsheet"),
+    ),
+    (
+        "application/vnd.google-apps.presentation",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Presentation),
+        Some(".gslides"),
+    ),
+    (
+        "application/vnd.google-apps.drawing",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Drawing),
+        Some(".gdraw"),
+    ),
+    (
+        "application/vnd.google-apps.script",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Script),
+        Some(".gscript"),
+    ),
+    // "Google Drive video" in Drive's MIME type guide — **not Google Vids**, which #1874 assumed.
+    // Kept as the exportable kind it was; no file of this type was seen, so no icon is claimed.
+    (
+        "application/vnd.google-apps.video",
+        ItemSubkind::GoogleNative(GoogleNativeKind::Video),
+        None,
+    ),
+    // Google Vids is `…apps.vid` (measured 2026-11-15, #3066: a real Vids file got its icon only
+    // under this spelling). It is not exportable: `files.export` answers 403 "Google Vids does
+    // not support files.export. Use files.download …", so it carries only its icon and copying
+    // stops at the diagnosis of #1868.
+    (
+        "application/vnd.google-apps.vid",
+        ItemSubkind::GoogleApp(GoogleAppKind::Vids),
+        Some(".gvid"),
+    ),
+    (
+        "application/vnd.google-apps.form",
+        ItemSubkind::GoogleApp(GoogleAppKind::Form),
+        Some(".gform"),
+    ),
+    (
+        "application/vnd.google-apps.site",
+        ItemSubkind::GoogleApp(GoogleAppKind::Site),
+        Some(".gsite"),
+    ),
+    (
+        "application/vnd.google-apps.map",
+        ItemSubkind::GoogleApp(GoogleAppKind::Map),
+        Some(".gmap"),
+    ),
+    (
+        "application/vnd.google-apps.jam",
+        ItemSubkind::GoogleApp(GoogleAppKind::Jam),
+        Some(".gjam"),
+    ),
+    (
+        "application/vnd.google-apps.fusiontable",
+        ItemSubkind::GoogleApp(GoogleAppKind::FusionTable),
+        Some(".gtable"),
+    ),
+];
+
 /// The kinds of Google native formats that can be taken out with `export` (#1874).
 ///
 /// **The spelling of `mimeType` itself is not carried around.** Folding it into a kind confines the
@@ -410,7 +506,9 @@ pub enum GoogleNativeKind {
     Drawing,
     /// Google Apps Script.
     Script,
-    /// Google Vids.
+    /// `…apps.video`. #1874 took it for Google Vids, but Vids is `…apps.vid` and refuses
+    /// `files.export` (measured in #3066), so Vids is [`GoogleAppKind::Vids`]. What Drive lists
+    /// under `…video` is unmeasured; #3079 settles this kind.
     Video,
 }
 
@@ -420,14 +518,13 @@ impl GoogleNativeKind {
     ///
     /// `None` means "do not convert", not "broken". Ordinary files can be carried as they are with
     /// `?alt=media`, and the diagnostics of #1868 catch native formats that cannot be exported.
+    ///
+    /// **Not on the listing's path** since #3066: `DriveFile::to_file_item` calls
+    /// [`ItemSubkind::from_google_mime`], and this is a view of the same table narrowed to the
+    /// exportable rows.
     pub fn from_mime(mime: &str) -> Option<Self> {
-        match mime {
-            "application/vnd.google-apps.document" => Some(Self::Document),
-            "application/vnd.google-apps.spreadsheet" => Some(Self::Spreadsheet),
-            "application/vnd.google-apps.presentation" => Some(Self::Presentation),
-            "application/vnd.google-apps.drawing" => Some(Self::Drawing),
-            "application/vnd.google-apps.script" => Some(Self::Script),
-            "application/vnd.google-apps.video" => Some(Self::Video),
+        match ItemSubkind::from_google_mime(mime) {
+            Some(ItemSubkind::GoogleNative(kind)) => Some(kind),
             _ => None,
         }
     }
@@ -503,6 +600,92 @@ mod tests {
         }
     }
 
+    /// Every row of [`GOOGLE_FILE_TYPES`] maps to its subkind and icon extension. Fails if a row's
+    /// subkind or extension is wrong.
+    #[test]
+    fn google_file_types_map_every_mime() {
+        use GoogleAppKind as A;
+        use GoogleNativeKind as N;
+        let rows = [
+            (
+                "application/vnd.google-apps.document",
+                ItemSubkind::GoogleNative(N::Document),
+                ".gdoc",
+            ),
+            (
+                "application/vnd.google-apps.spreadsheet",
+                ItemSubkind::GoogleNative(N::Spreadsheet),
+                ".gsheet",
+            ),
+            (
+                "application/vnd.google-apps.presentation",
+                ItemSubkind::GoogleNative(N::Presentation),
+                ".gslides",
+            ),
+            (
+                "application/vnd.google-apps.drawing",
+                ItemSubkind::GoogleNative(N::Drawing),
+                ".gdraw",
+            ),
+            (
+                "application/vnd.google-apps.script",
+                ItemSubkind::GoogleNative(N::Script),
+                ".gscript",
+            ),
+            (
+                "application/vnd.google-apps.video",
+                ItemSubkind::GoogleNative(N::Video),
+                "",
+            ),
+            (
+                "application/vnd.google-apps.vid",
+                ItemSubkind::GoogleApp(A::Vids),
+                ".gvid",
+            ),
+            (
+                "application/vnd.google-apps.form",
+                ItemSubkind::GoogleApp(A::Form),
+                ".gform",
+            ),
+            (
+                "application/vnd.google-apps.site",
+                ItemSubkind::GoogleApp(A::Site),
+                ".gsite",
+            ),
+            (
+                "application/vnd.google-apps.map",
+                ItemSubkind::GoogleApp(A::Map),
+                ".gmap",
+            ),
+            (
+                "application/vnd.google-apps.jam",
+                ItemSubkind::GoogleApp(A::Jam),
+                ".gjam",
+            ),
+            (
+                "application/vnd.google-apps.fusiontable",
+                ItemSubkind::GoogleApp(A::FusionTable),
+                ".gtable",
+            ),
+        ];
+        for (mime, subkind, ext) in rows {
+            assert_eq!(ItemSubkind::from_google_mime(mime), Some(subkind), "{mime}");
+            // "" = no icon extension is claimed for the kind.
+            let expected = (!ext.is_empty()).then_some(ext);
+            assert_eq!(subkind.google_icon_extension(), expected, "{mime}");
+        }
+        assert_eq!(GOOGLE_FILE_TYPES.len(), rows.len());
+        for mime in [
+            "application/vnd.google-apps.folder",
+            "application/vnd.google-apps.shortcut",
+            "image/jpeg",
+            "application/vnd.google-apps.unknown",
+        ] {
+            assert_eq!(ItemSubkind::from_google_mime(mime), None, "{mime}");
+        }
+        assert_eq!(ItemSubkind::Bookmark.google_icon_extension(), None);
+    }
+
     /// **Native formats that cannot be exported, and folders, give `None`.** If this turns into
     /// `Some`, `export` would be fired at an item that cannot be exported, and the 403 would be read
     /// as "the conversion failed". Ordinary files (which can be carried with `?alt=media`) must also
@@ -516,6 +699,8 @@ mod tests {
             "application/vnd.google-apps.map",
             "application/vnd.google-apps.jam",
             "application/vnd.google-apps.shortcut",
+            // Google Vids: `files.export` answers 403 for it (#3066).
+            "application/vnd.google-apps.vid",
             "application/pdf",
             "text/plain",
             "",

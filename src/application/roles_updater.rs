@@ -100,7 +100,8 @@ pub struct RoleItem {
     /// The kind of the item (file/directory). Needed by `get_file_icon_index_virtual` for the
     /// virtual-path families (cloud, archive).
     pub file_type: FileType,
-    /// The display name. Used for icon resolution of the virtual-path families.
+    /// The name used for icon resolution of virtual-path items. For a Google-native item it may
+    /// carry the extension Drive for desktop registers (#3066), so it is not the display name.
     pub name: String,
     /// Whether it is a virtual path (URL/Shell/Archive, etc.).
     /// If true, the local-FS icon API is not used; the virtual side is used.

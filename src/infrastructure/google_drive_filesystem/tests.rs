@@ -5,7 +5,7 @@ use crate::domain::file_system::{
     FileSystem, FileType, ItemSubkind, SearchableFileSystem, TrashedItem, WebOpenableFileSystem,
     WritableFileSystem,
 };
-use crate::domain::google_export::{GoogleExportFormats, GoogleNativeKind};
+use crate::domain::google_export::{GoogleAppKind, GoogleExportFormats, GoogleNativeKind};
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support::{
@@ -4448,13 +4448,19 @@ fn export_plan_comes_from_the_listing_without_a_round_trip() {
 /// **A shortcut gets the target's kind** (`effective_mime`). If the target is a Google Sheet, both
 /// the export format and the destination name are decided by that.
 #[tokio::test]
-async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
+async fn list_page_marks_google_native_items_with_their_subkind() {
     let mut server = Server::new_async().await;
     let shortcut = gd_shortcut(
         "SC",
         "近道",
         "TARGET",
         Some("application/vnd.google-apps.spreadsheet"),
+    );
+    let form_shortcut = gd_shortcut(
+        "SC2",
+        "フォームへの近道",
+        "TARGET2",
+        Some("application/vnd.google-apps.form"),
     );
     let _m = server
         .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
@@ -4466,7 +4472,8 @@ async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
                 {{"id":"2","name":"アンケート","mimeType":"application/vnd.google-apps.form"}},
                 {{"id":"3","name":"写真.jpg","mimeType":"image/jpeg"}},
                 {{"id":"4","name":"フォルダー","mimeType":"application/vnd.google-apps.folder"}},
-                {shortcut}
+                {shortcut},
+                {form_shortcut}
             ]}}"#
         ))
         .create();
@@ -4487,14 +4494,21 @@ async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
                 "メモ",
                 Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document))
             ),
-            // A native format that cannot be exported stays with the diagnosis of #1868 (that
-            // implementation is alive).
-            ("アンケート", None),
+            // A native format that cannot be exported still stops at the diagnosis of #1868, but
+            // carries its kind so the listing can show the icon (#3066).
+            (
+                "アンケート",
+                Some(ItemSubkind::GoogleApp(GoogleAppKind::Form))
+            ),
             ("写真.jpg", None),
             ("フォルダー", None),
             (
                 "近道",
                 Some(ItemSubkind::GoogleNative(GoogleNativeKind::Spreadsheet))
+            ),
+            (
+                "フォームへの近道",
+                Some(ItemSubkind::GoogleApp(GoogleAppKind::Form))
             ),
         ]
     );

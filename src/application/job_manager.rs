@@ -3881,6 +3881,9 @@ fn copy_one_item(
             let source_side = match export {
                 Some(_) => ConflictSide {
                     size: None,
+                    // The source is shown as the converted file, whose name already carries an
+                    // extension, so no Google-native icon extension applies (#3066).
+                    subkind: None,
                     ..ConflictSide::of(&item)
                 },
                 None => ConflictSide::of(&item),

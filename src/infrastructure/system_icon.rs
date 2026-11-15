@@ -10,7 +10,7 @@ use crate::application::icon_tuning::IconTuning;
 use crate::application::item_model::IconRef;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileType;
+use crate::domain::file_system::{FileType, ItemSubkind};
 use crate::domain::virtual_path::VirtualPath;
 use std::path::Path;
 use windows::Win32::Storage::FileSystem::{
@@ -108,6 +108,59 @@ pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
     } else {
         *FILE.get_or_init(|| get_file_icon_index_virtual(&FileType::File, ""))
     }
+}
+
+/// A file name whose extension no handler registers: the reference for "the generic file icon"
+/// in [`extension_has_own_icon`].
+const UNREGISTERED_PROBE_NAME: &str = "x.nextfiler-unregistered-probe";
+
+/// Whether `ext` (with the leading dot, e.g. `".gdoc"`) has an icon of its own on this machine.
+///
+/// An unregistered extension answers with the generic file icon, so "differs from an extension
+/// that no handler registers" means a handler (e.g. Drive for desktop) registered one. #3067 uses
+/// the same detection to take over when Drive for desktop is absent. The answer is cached per
+/// extension for the process lifetime: one `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` per
+/// extension, touching no file — so installing or removing Drive for desktop while the app runs
+/// is picked up only after a restart.
+pub fn extension_has_own_icon(ext: &'static str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&known) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ext) {
+        return known;
+    }
+    // The reference is an extension nothing registers. Not `placeholder_icon_index`: the empty
+    // name resolves to a different icon (measured: 79 vs the generic 0). Not an extension-less
+    // name either: a machine that associates `HKCR\.` with an icon would answer differently for
+    // it, and every Google extension would then read as registered.
+    let own = get_file_icon_index_virtual(&FileType::File, &format!("x{ext}"))
+        != get_file_icon_index_virtual(&FileType::File, UNREGISTERED_PROBE_NAME);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ext, own);
+    own
+}
+
+/// The pure core of [`icon_lookup_name`]: appends the Google-native extension only when
+/// `registered` says it has its own icon, otherwise the name is passed unchanged (so the display
+/// does not change without Drive for desktop).
+pub fn icon_lookup_name_with<'a>(
+    name: &'a str,
+    subkind: Option<ItemSubkind>,
+    registered: impl Fn(&'static str) -> bool,
+) -> std::borrow::Cow<'a, str> {
+    match subkind.and_then(ItemSubkind::google_icon_extension) {
+        Some(ext) if registered(ext) => std::borrow::Cow::Owned(format!("{name}{ext}")),
+        _ => std::borrow::Cow::Borrowed(name),
+    }
+}
+
+/// The name handed to the icon lookup for an item (#3066). Only the lookup string changes; display,
+/// export and copy names are untouched.
+pub fn icon_lookup_name(name: &str, subkind: Option<ItemSubkind>) -> std::borrow::Cow<'_, str> {
+    icon_lookup_name_with(name, subkind, extension_has_own_icon)
 }
 
 /// Acquires the icon reference of an existing path. `SHGFI_OVERLAYINDEX` is specified as well, to
@@ -246,6 +299,34 @@ mod tests {
     /// were carried around without splitting, this value and overlay index 1 could not be told
     /// apart (#898).
     const CUSTOM_ICON_BASE: i32 = 1 << 24;
+
+    #[test]
+    fn icon_lookup_name_appends_only_registered_extension() {
+        use crate::domain::google_export::{GoogleAppKind, GoogleNativeKind};
+        let doc = Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document));
+        let form = Some(ItemSubkind::GoogleApp(GoogleAppKind::Form));
+        assert_eq!(icon_lookup_name_with("メモ", doc, |_| true), "メモ.gdoc");
+        assert_eq!(
+            icon_lookup_name_with("アンケート", form, |_| true),
+            "アンケート.gform"
+        );
+        let unregistered = icon_lookup_name_with("photo.png", doc, |_| false);
+        assert!(matches!(
+            unregistered,
+            std::borrow::Cow::Borrowed("photo.png")
+        ));
+        assert_eq!(
+            icon_lookup_name_with("a", Some(ItemSubkind::Bookmark), |_| true),
+            "a"
+        );
+        assert_eq!(icon_lookup_name_with("a", None, |_| true), "a");
+    }
+
+    #[test]
+    fn extension_has_own_icon_tells_registered_from_unregistered() {
+        assert!(!extension_has_own_icon(".zzqq9"));
+        assert!(extension_has_own_icon(".txt"));
+    }
 
     #[test]
     fn split_overlay_keeps_plain_index_untouched() {
