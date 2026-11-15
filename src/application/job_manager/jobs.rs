@@ -6357,6 +6357,38 @@ impl FileJob for SyncScanJob {
     }
 }
 
+/// The item count shown while the mirror's deletions are set aside to the Virtual Trash (#3072).
+///
+/// The set-aside move (`MoveJob` inside `trash_into_virtual`) reports counts that are not a
+/// running total: each parent folder is carried as its own group whose count starts from 0 again,
+/// and within a group the removal of the sources reports its own count after the copy's (PR #3086
+/// review, measured as `[0, 0, 1, 1, 0, 0, 1, 1]` for two parents). Telling those stages apart from
+/// the numbers alone is guesswork, so this passes on only **the highest count reached so far,
+/// capped at the number of items handed over**: it never goes back and never exceeds the plan. It
+/// may lag behind across groups; the exact number is settled from the outcome once the set-aside
+/// returns.
+pub(super) struct SetAsideCount {
+    reached: AtomicUsize,
+    limit: usize,
+}
+
+impl SetAsideCount {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            reached: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// The count to show for a report of `processed` from the set-aside move.
+    pub(super) fn observe(&self, processed: usize) -> usize {
+        let capped = processed.min(self.limit);
+        self.reached
+            .fetch_max(capped, Ordering::Relaxed)
+            .max(capped)
+    }
+}
+
 /// The job that executes the [`SyncPlan`] settled by the scan (#940).
 ///
 /// **It does not write Undo information (`transfer_undo`).** Copies and deletions are mixed in
@@ -6421,18 +6453,13 @@ impl SyncApplyJob {
         if let Some(policy) = self.virtual_trash.as_ref()
             && !vpaths.is_empty()
         {
-            // The set-aside move carries each parent folder as its own group and reports each
-            // group's count from 0 again (PR #3086 review). Fold what the previous groups reached
-            // into a base, so that the running total (`progress` adds `done`) never goes back.
-            let base = AtomicUsize::new(0);
-            let last = AtomicUsize::new(0);
+            // The count the set-aside move reports is not a running total of its own (see
+            // `SetAsideCount`); only what it has reached so far is passed on, so the running total
+            // (`progress` adds `done`) never goes back and never runs past the plan.
+            let count = SetAsideCount::new(vpaths.len());
             let set_aside_progress = |info: ProgressInfo| {
-                let previous = last.swap(info.processed_items, Ordering::Relaxed);
-                if info.processed_items < previous {
-                    base.fetch_add(previous, Ordering::Relaxed);
-                }
                 progress(ProgressInfo {
-                    processed_items: base.load(Ordering::Relaxed) + info.processed_items,
+                    processed_items: count.observe(info.processed_items),
                     ..info
                 });
             };

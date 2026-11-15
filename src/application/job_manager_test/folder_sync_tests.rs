@@ -1035,6 +1035,69 @@ fn sync_apply_job_keeps_the_running_total_across_set_aside_groups() {
     );
 }
 
+/// Fails when: the count shown while setting aside goes back or runs past the items handed over,
+/// for the two shapes the set-aside move reports (PR #3086 review): groups that restart from 0,
+/// and the removal of the sources reporting its own count after the copy's within one group (an
+/// inference from "the count dropped" took the latter for a new group and showed 3, 4 for 2 items).
+#[test]
+fn set_aside_count_only_grows_and_stays_within_the_items() {
+    use super::super::jobs::SetAsideCount;
+    let shown = |limit: usize, reports: &[usize]| {
+        let count = SetAsideCount::new(limit);
+        reports
+            .iter()
+            .map(|&n| count.observe(n))
+            .collect::<Vec<_>>()
+    };
+    // Two groups of one item each.
+    assert_eq!(
+        shown(2, &[0, 0, 1, 1, 0, 0, 1, 1]),
+        vec![0, 0, 1, 1, 1, 1, 1, 1]
+    );
+    // One group of two items: copy 1, 2, then the source removal 1, 2.
+    assert_eq!(shown(2, &[1, 2, 1, 2]), vec![1, 2, 2, 2]);
+    // A report beyond the items handed over (e.g. a count of descendants) is capped.
+    assert_eq!(shown(2, &[5]), vec![2]);
+}
+
+/// Fails when: two right-only files in one parent set aside before a left→right copy make the
+/// count bar go back or run past the plan's total.
+#[test]
+fn sync_apply_job_count_stays_within_the_plan_when_setting_aside_then_copying() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("new.txt", r"C:\src", 1, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("old1.txt", r"C:\dst", 5, 100),
+            file("old2.txt", r"C:\dst", 5, 100),
+        ],
+    );
+    for name in ["old1.txt", "old2.txt"] {
+        fs.set_read_data(PathBuf::from(format!(r"C:\dst\{name}")), b"hello".to_vec());
+    }
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.total(), 3);
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, seen) = run_recording_progress(&job);
+    res.expect("the sync succeeds");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the count bar must not decrease: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|&n| n <= 3),
+        "the count must not exceed the plan: {seen:?}"
+    );
+}
+
 /// Fails when: without a policy (setting off) the deletion is not handed to `delete_items` as
 /// before, or something is set aside anyway.
 #[test]
