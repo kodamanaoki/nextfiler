@@ -4685,6 +4685,12 @@ local side is passed as it is.
     (Left only / Right only / Content differs / Size differs / Left is newer / Right is newer) (#1383).
     Rows not sent in Update mode (the right is newer, only on the right) also line up as "(nothing)". The
     execution order is independent of the list order and is always delete → copy.
+  - In Update mode, a file whose sync destination is newer is protected **even when the size differs**
+    (#3029; the usual case after editing it on the right), unless dates are ignored. The reason column
+    still shows "Size differs" (or "Content differs") for such a row, since it names the difference, not
+    why the row is kept. On a sync destination that cannot set a modified time (such as S3), its date is
+    the upload time, so a source edit made within the clock skew of that server can read as
+    older and be kept; "→ To right" or Ignore dates sends it.
   - **Per-row override** (#1383): "→ To right", "← To left", "Exclude" and "Default" can be applied to the
     selected rows (multiple allowed). A row whose action became different from the default gets `*`.
     - "← To left" copies the version of the sync destination to the sync source (if the sync source has

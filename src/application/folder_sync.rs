@@ -51,8 +51,8 @@ use crate::domain::virtual_path::VirtualPath;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SyncMode {
     /// Update: copies what the right lacks, what the left has newer, and what differs in size —
-    /// except a file the right has newer, which it protects even when the size differs (#3029).
-    /// Does not delete.
+    /// except a file the right has newer, which it protects even when the size differs (#3029),
+    /// unless dates are ignored. Does not delete.
     ///
     /// It is made the default because it does not involve deletion, which cannot be taken back.
     /// Mirror must be chosen explicitly.
