@@ -254,8 +254,9 @@ What #2601 found and decided:
   fails on any other. Keeping a selector intact (§3.2) means not dropping one; adding one for the
   language's grammar is allowed. The English `file(s)` style is not copied into languages whose
   grammar has a better form.
-- An English message that can be shown with a count of one either selects on the count
-  (`{ $count -> [one] { $count } item *[other] { $count } items }`) or uses wording that reads
+- An English message that can be shown with a count of one either selects on the count (a
+  multi-line `{ $count ->` with `[one] { $count } item` and `*[other] { $count } items` on lines
+  of their own) or uses wording that reads
   right for any count (`file(s)`, `{ $count } selected`); a bare plural noun after a count reads
   `1 items` (#3056). `tests/i18n_english_plural_test.rs` fails on an English count followed by a
   plural noun, and on a count that another catalog selects on while English neither selects nor

@@ -91,10 +91,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "MAX_VIRTUAL_TRASH_DAYS (3650)",
     ),
     ("toast-tab-set-limit", "count", "TAB_SET_LIMIT (64)"),
+    // Not one in practice, and passed as text, which a selector would never match as [one].
     (
         "settings-migemo-status-ready",
         "count",
-        "the size of a Migemo dictionary",
+        "the readings of a Migemo dictionary, thousands; panel_migemo passes count.to_string()",
     ),
     // Not a counted noun.
     (

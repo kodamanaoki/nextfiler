@@ -1159,7 +1159,7 @@ dialog-tags-delete-confirm-title = Delete Tag
 dialog-tags-delete-confirm = Delete the tag "{ $name }". It will be removed from { $count } item(s). Continue?
 dialog-tags-confirm-demote-title = Make Tag Temporary
 dialog-tags-confirm-demote = { $count ->
-    [one] Making "{ $name }" temporary stops saving it and its { $count } assignment; it will be discarded when the app exits. Continue?
+    [one] Making "{ $name }" temporary stops saving it and its { $count } assignment; they will be discarded when the app exits. Continue?
    *[other] Making "{ $name }" temporary stops saving it and its { $count } assignments; they will be discarded when the app exits. Continue?
 }
 dialog-tags-sweep-confirm-title = Sweep Missing Assignments
@@ -1661,7 +1661,8 @@ error-detail-credential-decrypt-failed = The saved credentials could not be decr
 error-detail-mega-credentials-rejected = MEGA rejected the email address, the password, or the two-factor code
 error-detail-mega-storage-quota = The MEGA storage quota is exceeded. Free up space or change your plan. ({$detail})
 error-detail-mega-transfer-quota = The MEGA transfer quota is exceeded ({$detail})
-error-detail-mega-transfer-quota-wait = The MEGA transfer quota is exceeded. Try again in {$seconds} second(s). ({$detail})
+# "second(s)", not a selector: $seconds arrives as text (ErrorDetail), which never matches [one].
+error-detail-mega-transfer-quota-wait =The MEGA transfer quota is exceeded. Try again in {$seconds} second(s). ({$detail})
 error-detail-mega-blocked = The resource or account is blocked by MEGA ({$detail})
 error-detail-mega-integrity = The data failed the integrity check ({$detail})
 error-detail-mega-proof-of-work = The proof of work MEGA asks for could not be completed. Try again later.
@@ -3240,6 +3241,8 @@ finish-action-sleep = Sleep
 finish-action-hibernate = Hibernate
 finish-action-shutdown = Shut down
 finish-action-countdown-title = All jobs finished
+# "second(s)", not a selector, in both countdown messages: their fit test measures one text
+# (ftl_message), which a select expression does not have.
 finish-action-countdown =
     All jobs have finished. "{ $action }" will run in { $seconds } second(s).
     Click Cancel to keep using the computer.
