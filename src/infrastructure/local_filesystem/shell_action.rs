@@ -1228,7 +1228,9 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
 ///
 /// **Besides a cancel, only the absence of an association is turned into a typed error.** Far
 /// fewer extensions have an `edit` verb than an `open` verb, and this is the most frequent failure
-/// here (31 is returned for an extension with no association, and no modal appears). Returning it
+/// here (an extension with no association fails with no modal and folds into
+/// [`AppError::EditActionUnavailable`] — re-measured on 2026-11-15 through this `ShellExecuteExW`
+/// route with `the_shell_returns_no_association_for_an_unregistered_extension`). Returning it
 /// as a raw [`AppError::Io`] would make a toast that does not lead to the next action the user
 /// can take (the same viewpoint as "do not erase the kind" in #1864). See [`edit_error`].
 ///

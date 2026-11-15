@@ -2695,15 +2695,14 @@ pub trait ShellActionFileSystem: Send + Sync {
     ///
     /// When the user declines a prompt the OS shows before running (the security warning for a
     /// file with the Mark of the Web), the result is [`AppError::OperationCancelled`], not a
-    /// failure — the caller reports nothing (#2904). The local file system returns it;
-    /// `ShellFileSystem` still cannot tell it apart (its result is not looked at).
+    /// failure — the caller reports nothing (#2904). The local file system and `ShellFileSystem`
+    /// both return it (the latter since #3077).
     fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// Opens the item with the "edit" action
     ///
     /// A declined security warning is [`AppError::OperationCancelled`] here too, and the caller
-    /// reports nothing (#3077). The local file system returns it; `ShellFileSystem` still cannot
-    /// tell it apart.
+    /// reports nothing (#3077). An extension no app edits is [`AppError::EditActionUnavailable`].
     fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// Shows the OS properties dialog
