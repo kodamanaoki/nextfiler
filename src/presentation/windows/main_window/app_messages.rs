@@ -1932,11 +1932,10 @@ pub unsafe fn handle(
         //
         // The sections hidden from the tree (#2999) are compared with the set the current model
         // was built with — not with what the tree shows, because WSL / Cloud / Synced folders /
-        // Tags can also be absent for reasons of their own (0 items, disabled).
+        // Tags can also be absent for reasons of their own (0 items, disabled). Turning
+        // `[tags] enabled` on or off is compared the same way (#3031).
         {
-            let changed = TreeController::cloud_roots_changed(state, &config)
-                || TreeController::hidden_sections_changed(state, &config);
-            if changed {
+            if TreeController::tree_roots_need_rebuild(state, &config) {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
                 // The rebuild drops the current location's highlight, and a section that appears

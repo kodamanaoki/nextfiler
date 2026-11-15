@@ -34,6 +34,11 @@ pub struct TreeViewState {
     /// the config's set differs from this one, and saving keeps the collapsed state of these
     /// sections, which have no node to read it from.
     pub hidden_sections: Vec<&'static str>,
+    /// Whether the current tree model was built with `[tags] enabled = false` (#3031), which
+    /// leaves the Tags section out. `build_tree_roots` sets it, and a settings change rebuilds
+    /// the tree when the config disagrees. Stored negated so that `Default` (`false`) matches an
+    /// unset config, where tags are enabled.
+    pub tags_disabled: bool,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
     /// The navigation target (canonical URL, #1306) that the record "the loaded ancestors were
