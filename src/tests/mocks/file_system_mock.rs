@@ -217,6 +217,10 @@ pub struct MockFileSystem {
     /// conflict dialog is closed with [Cancel]; the return value cannot be told apart from a
     /// success.
     pub shell_restore_nothing: bool,
+    /// Called inside the three shell-run Recycle Bin operations (`delete_recycle_bin_items` /
+    /// `restore_items` / `empty_recycle_bin`), standing in for what the shell's nested message
+    /// loop may do while its dialog is up — such as the main window being closed (#3047).
+    pub shell_dialog_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// When true, `as_web_openable()` returns `Some(self)` (the cloud equivalent, #857).
     /// `document_url()` / `browser_url()` return `PathNotFound` if the corresponding map has no
     /// registration.
@@ -588,6 +592,7 @@ impl MockFileSystem {
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
             shell_restore_nothing: false,
+            shell_dialog_hook: None,
             web_openable: false,
             exportable: false,
             export_formats: crate::domain::google_export::GoogleExportFormats::default(),
@@ -751,6 +756,19 @@ impl MockFileSystem {
     pub fn shell_restore_nothing(mut self) -> Self {
         self.shell_restore_nothing = true;
         self
+    }
+
+    /// Runs `hook` while the shell's dialog would be up in the shell-run Recycle Bin operations
+    /// (#3047). See [`Self::shell_dialog_hook`].
+    pub fn on_shell_dialog(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.shell_dialog_hook = Some(Arc::new(hook));
+        self
+    }
+
+    fn run_shell_dialog_hook(&self) {
+        if let Some(hook) = &self.shell_dialog_hook {
+            hook();
+        }
     }
 
     /// The results of a restore (#1784). Both a selective restore and a full restore are decided
@@ -1541,6 +1559,7 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::RestoreItems(paths.to_vec()));
+        self.run_shell_dialog_hook();
         (self.restore_outcome(), Ok(()))
     }
 
@@ -1551,6 +1570,7 @@ impl ShellActionFileSystem for MockFileSystem {
 
     fn empty_recycle_bin(&self, _window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::EmptyRecycleBin);
+        self.run_shell_dialog_hook();
         // The operation names no target, so only the mark goes into the results (#1765).
         let outcome = DeleteOutcome {
             deleted_any: !self.shell_delete_cancelled,
@@ -1568,6 +1588,7 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::RecycleBinDelete(paths.to_vec()));
+        self.run_shell_dialog_hook();
         let outcome = if self.shell_delete_cancelled {
             DeleteOutcome::none()
         } else {

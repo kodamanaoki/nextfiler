@@ -192,6 +192,9 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::ExitConfirm { .. }
         | K::ApplyViewPropsConfirm { .. }
         | K::UnblockConfirm { .. }
+        // The shell's Recycle Bin operations (#3047) go through the FS's `ShellActionFileSystem`,
+        // which `MockFileSystem` answers without a window.
+        | K::RecycleBinShellOp(_)
         | K::BulkEditConfirm { .. }
         | K::RemoteEditUpload { .. }
         | K::UserCommandPrompt { .. }
@@ -282,6 +285,19 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         // --- A custom pop-up (the modal loop of `popup_menu::session`, #1359). ---
         K::TransferCascadeMenu { .. } => Some("TransferCascadeMenu"),
     }
+}
+
+/// Stands in for the main window being destroyed while a modal is up (#3047).
+///
+/// In the product, `WM_CLOSE` processed inside a nested message loop runs `DestroyWindow`, and
+/// from `WM_NCDESTROY` on `popup_host::state_of` returns `None`. This takes the installed state
+/// away so that the delivery target sees the same: it must take the borrow again after the modal
+/// and stop there. Only the view through `state_of` changes; the `WindowState` the test owns stays
+/// alive, so the test can still assert that nothing was written to it.
+///
+/// Does nothing if no scaffold is installed.
+pub fn simulate_window_destroyed() {
+    STATE.with(|s| s.set(std::ptr::null_mut()));
 }
 
 /// Delivers the accumulated posts **on the spot** (#1961).

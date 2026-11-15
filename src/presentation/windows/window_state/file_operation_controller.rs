@@ -13,7 +13,8 @@ pub use filtered_delete::PendingFilteredDelete;
 /// Material fixed before the dialog is opened (#1942). `AppMessage::ShowModalDialog` carries it,
 /// so it must be visible from outside `operations`.
 pub use operations::{
-    CompressRequest, ExtractRequest, PasteFollowUp, SplitRequest, TransferConfirmRequest,
+    CompressRequest, ExtractRequest, PasteFollowUp, RecycleBinShellOp, SplitRequest,
+    TransferConfirmRequest,
 };
 /// Material carried to the auto-sort (#1368) preview. `ModalDialogKind::SimilarSort` carries it.
 pub use similar_sort::SimilarSortModal;

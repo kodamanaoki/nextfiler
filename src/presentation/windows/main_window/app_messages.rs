@@ -2409,6 +2409,11 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ApplyViewPropsConfirm { current, fs } => {
                 FileOperationController::confirm_apply_view_props(hwnd, current, fs)
             }
+            Kind::RecycleBinShellOp(op) => {
+                crate::presentation::windows::window_state::FileOperationController::run_recycle_bin_shell_op(
+                    hwnd, op,
+                )
+            }
             Kind::UnblockConfirm { fs, items } => {
                 FilePropertiesController::confirm_unblock(hwnd, fs, items)
             }
