@@ -357,8 +357,11 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
                     }
                     _ => unreachable!("a variant that `capture` does not accept is in the queue"),
                 }
+                // As in the product, the state is taken again after the delivery (#3047): the
+                // window may have been destroyed inside it (`simulate_window_destroyed`).
                 if let Some(mark) = mark {
-                    CommandSequenceController::on_counted_modal_delivered(window, state_ptr, mark);
+                    let live = installed_state().unwrap_or(std::ptr::null_mut());
+                    CommandSequenceController::on_counted_modal_delivered(window, live, mark);
                 }
             }
         }

@@ -290,6 +290,9 @@ struct RecycleBinShellDone {
     /// Something actually vanished or came back (the results, not the return value — the shell
     /// returns `Ok` on a cancel).
     changed: bool,
+    /// There was nothing to do in the first place (emptying an already empty Recycle Bin) — not a
+    /// cancel, although nothing changed either.
+    nothing_to_do: bool,
     /// The `opname` of the error title and the error.
     error: Option<(&'static str, crate::domain::error::AppError)>,
 }
@@ -2914,8 +2917,9 @@ impl FileOperationController {
         );
     }
 
-    /// Posts a shell-run Recycle Bin operation (#3047), or, on an FS without shell capability,
-    /// does the cleanup that the synchronous run used to do with nothing called.
+    /// Posts a shell-run Recycle Bin operation (#3047). On an FS without shell capability nothing
+    /// is called: the selection-based two re-enumerate as before, and emptying only puts the focus
+    /// back (its FS is `services.shell_fs`, which always has the capability in the product).
     fn post_recycle_bin_shell_op(state: &mut WindowState, window: HWND, op: RecycleBinShellOp) {
         if op.fs().as_shell_actionable().is_some() {
             Self::post_modal(window, ModalDialogKind::RecycleBinShellOp(op));
@@ -2958,6 +2962,7 @@ impl FileOperationController {
                     let (outcome, result) = shell.delete_recycle_bin_items(paths, hwnd);
                     RecycleBinShellDone {
                         changed: outcome.deleted_any,
+                        nothing_to_do: false,
                         error: result.err().map(|e| ("delete-permanent", e)),
                     }
                 }
@@ -2965,6 +2970,7 @@ impl FileOperationController {
                     let (outcome, result) = shell.restore_items(paths, hwnd);
                     RecycleBinShellDone {
                         changed: outcome.restored_any,
+                        nothing_to_do: false,
                         error: result.err().map(|e| ("restore", e)),
                     }
                 }
@@ -2972,6 +2978,7 @@ impl FileOperationController {
                     let (outcome, result) = shell.empty_recycle_bin(hwnd);
                     RecycleBinShellDone {
                         changed: outcome.deleted_any,
+                        nothing_to_do: outcome.nothing_to_delete,
                         error: result.err().map(|e| ("empty-recycle-bin", e)),
                     }
                 }
@@ -2996,8 +3003,12 @@ impl FileOperationController {
                 }
             };
             UndoController::record_forward_opaque(state, op_type);
-            // In a built-in command sequence (#1536) this delivery carried out the step itself,
-            // so it must not be read as a closed dialog. A cancel stays silent and stops it.
+        }
+        // In a built-in command sequence (#1536) this delivery carried out the step itself, so it
+        // must not be read as a closed dialog — neither when something changed nor when there was
+        // nothing to do (an already empty Recycle Bin asks nothing). A cancel of the shell's
+        // confirmation stays silent and stops it.
+        if (done.changed || done.nothing_to_do) && done.error.is_none() {
             super::super::CommandSequenceController::on_modal_accomplished(state);
         }
         if let Some((opname, e)) = done.error {

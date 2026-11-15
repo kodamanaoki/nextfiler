@@ -591,6 +591,17 @@ impl CommandSequenceController {
             .map(|watch| watch.jobs.iter().copied().collect())
             .unwrap_or_default()
     }
+
+    /// Whether a reason to stop has been raised on the current step (used by tests to see whether
+    /// the delivery exit wrote to the sequence).
+    pub(crate) fn halted_for_test(state: &WindowState) -> bool {
+        state
+            .ui
+            .command_sequence
+            .as_ref()
+            .and_then(|sequence| sequence.current.as_ref())
+            .is_some_and(|watch| watch.halt.is_some())
+    }
 }
 
 #[cfg(test)]
