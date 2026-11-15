@@ -27,8 +27,9 @@
 # holds, and the comments of this sample are not kept. The first launch always saves (it writes
 # keyboard_layout and other values it detects), and it saves again whenever a setting changes
 # and when it exits. So uncomment the examples before you start NextFiler with the copy, or keep
-# config.toml.example and copy lines from it later. The content before each save is kept for one
-# generation in config.toml.bak.
+# config.toml.example and copy lines from it later. config.toml.bak keeps one generation: the
+# content from before the first save of each launch (later saves in the same launch do not
+# update it).
 #
 # For how to obtain and register credentials (client_id and so on), see
 # docs/user/cloud-setup.md.
