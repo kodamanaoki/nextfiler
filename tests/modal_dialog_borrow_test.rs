@@ -79,6 +79,18 @@
 //! - **Confirmation** (a `bool` or the like drives the rest) — the same shape as "Where the return
 //!   value drives the rest of the operation" above. The gatekeeper and the approval decision stay
 //!   before the post.
+//!
+//! # The shell's own dialogs are in the same family (#3047)
+//!
+//! The Recycle Bin operations that the shell carries out — the `delete` / `undelete` verbs of
+//! `IContextMenu::InvokeCommand` and `SHEmptyRecycleBin` — show the shell's confirmation (or the
+//! conflict dialog of a restore) and run **a nested message loop on the calling thread**. Inside
+//! it `WM_CLOSE` is processed, and `WM_DESTROY` frees the `WindowState` while the caller still
+//! held `&mut` to it: the follow-up wrote to freed memory and the process died with heap
+//! corruption (`0xC0000374`). The calls are made in `infrastructure` behind
+//! `ShellActionFileSystem`, outside the scanned tree, so the origins are **the trait's method
+//! names at the call site** ([`SHELL_DIALOG_METHODS`]). The job-run ones (`restore_all_items`, the
+//! Undo of a delete) run on a worker thread and are not among them.
 
 use std::collections::BTreeSet;
 
@@ -96,6 +108,16 @@ const MODAL_ENTRY: &str = "run_modal_loop(";
 /// (the shape always binds one of `IFileOpenDialog` / `IFileSaveDialog` / `IFileDialog` before
 /// calling `Show`, so nothing slips through).
 const OS_MODAL_ENTRIES: [&str; 1] = ["MessageBoxW("];
+
+/// The methods of `ShellActionFileSystem` whose implementation shows the shell's own dialog with a
+/// nested message loop on the calling thread (#3047). They are distinctive names called on the
+/// trait object, so the call site is picked up by the leading `.` (the job's
+/// `request_restore_items(` does not match `.restore_items(`).
+const SHELL_DIALOG_METHODS: [&str; 3] = [
+    ".delete_recycle_bin_items(",
+    ".restore_items(",
+    ".empty_recycle_bin(",
+];
 
 /// The mark of `IFileDialog::Show`. **Both** `.Show(` and a type name are needed.
 const FILE_DIALOG_SHOW: &str = ".Show(";
@@ -147,10 +169,16 @@ fn opens_os_modal(f: &Func) -> bool {
         || (body.contains(FILE_DIALOG_SHOW) && FILE_DIALOG_TYPES.iter().any(|t| body.contains(t)))
 }
 
+/// Whether this function calls a shell operation that shows the shell's own dialog (#3047).
+fn opens_shell_dialog(f: &Func) -> bool {
+    let body = f.ui_body();
+    SHELL_DIALOG_METHODS.iter().any(|m| body.contains(m))
+}
+
 /// Whether this function opens a modal **in its own body**. It is the basis for deriving the routes
 /// through the service.
 fn opens_modal_directly(f: &Func, types: &BTreeSet<String>) -> bool {
-    opens_modal_dialog(f, types) || opens_os_modal(f)
+    opens_modal_dialog(f, types) || opens_os_modal(f) || opens_shell_dialog(f)
 }
 
 /// The names of the methods of `DialogService` whose implementation reaches a modal loop.
@@ -401,6 +429,41 @@ fn the_scanner_seeds_os_modals() {
     assert!(
         !opens_os_modal(&show_only),
         "a `.Show(` without a type name is made an origin. It hits even the likes of `toast.show(`"
+    );
+}
+
+/// The shell's Recycle Bin operations are among the origins (#3047).
+///
+/// They are called through `ShellActionFileSystem` and the dialog comes up in `infrastructure`,
+/// which the scanner does not read. If this dies,
+/// [`nothing_holds_window_state_across_a_modal_dialog`] **stays green** while a command once again
+/// holds `&mut WindowState` across the shell's confirmation — the shape that crashed with
+/// `0xC0000374` when the window was closed inside it. So whether they are picked up is checked
+/// directly, together with the job's call that must stay out.
+#[test]
+fn the_scanner_seeds_shell_recycle_bin_dialogs() {
+    let funcs = all_functions();
+    let seeded: BTreeSet<&str> = funcs
+        .iter()
+        .filter(|f| f.file.ends_with("file_operation_controller/operations.rs"))
+        .filter(|f| opens_shell_dialog(f))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(
+        seeded.contains("run_recycle_bin_shell_op"),
+        "the shell's Recycle Bin operations are not origins: {seeded:?}"
+    );
+
+    let job_like = Func {
+        file: "dummy.rs".to_string(),
+        impl_ty: None,
+        name: "undo_like".to_string(),
+        signature: " fn undo_like() {".to_string(),
+        body: "jm.request_restore_items(paths, fs, hwnd);\n".to_string(),
+    };
+    assert!(
+        !opens_shell_dialog(&job_like),
+        "the job's `request_restore_items(` is made an origin. It runs on a worker thread"
     );
 }
 
