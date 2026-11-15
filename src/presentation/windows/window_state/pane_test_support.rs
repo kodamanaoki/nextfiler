@@ -243,8 +243,14 @@ pub(crate) fn create_test_state_observing_dialogs(
 /// resolution of #1106). With a single-pane state, a cancel that ignores the pane and one that
 /// looks at the pane cannot be told apart, and this kind of bug slips through.
 pub(crate) fn push_second_pane(state: &mut WindowState) {
+    push_second_pane_at(state, "C:\\");
+}
+
+/// [`push_second_pane`] whose pane starts at `path` — for tests where the two panes must be told
+/// apart by their location (the destination base of #3035).
+pub(crate) fn push_second_pane_at(state: &mut WindowState, path: &str) {
     let pane = Pane::new(
-        VirtualPath::from_physical(PathBuf::from("C:\\")),
+        VirtualPath::from_physical(PathBuf::from(path)),
         state.services.file_system.clone(),
         state.services.file_system.clone(),
         state.services.cloud_fs.clone(),

@@ -30,9 +30,12 @@ impl PathResolver {
     }
 
     /// Anchors a root-relative path (starting with `\` / `/`) to the drive or UNC share of
-    /// `base`, the way navigation does (#3035). Used for the destination dialogs, whose input
-    /// would otherwise reach the file system as a relative path and resolve against the
-    /// **process's** current drive.
+    /// `base` (#3035). Used for the destination dialogs, whose input would otherwise reach the
+    /// file system as a relative path and resolve against the **process's** current drive.
+    ///
+    /// It differs from [`Self::normalize`] (navigation) in two ways: an archive `base` anchors to
+    /// the drive of the archive file (navigation leaves `\foo` relative there), and a `base`
+    /// without a drive refuses instead of leaving the input relative.
     ///
     /// - Input that is not root-relative is returned unchanged (absolute paths, URLs, pseudo
     ///   roots, a bare `\\server`, and plain relative names are outside this rule).
