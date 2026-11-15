@@ -23,9 +23,11 @@
 # (the same key written twice makes the file unreadable). Do not move a line to another place:
 # a line belongs to the section header above it.
 #
-# When NextFiler saves its settings (when it exits, and when you press OK in the Settings
-# dialog), it writes the whole file again from the settings it holds. The comments of this
-# sample are not kept from the first save on; the content before the save is kept for one
+# Whenever NextFiler saves its settings, it writes the whole file again from the settings it
+# holds, and the comments of this sample are not kept. The first launch always saves (it writes
+# keyboard_layout and other values it detects), and it saves again whenever a setting changes
+# and when it exits. So uncomment the examples before you start NextFiler with the copy, or keep
+# config.toml.example and copy lines from it later. The content before each save is kept for one
 # generation in config.toml.bak.
 #
 # For how to obtain and register credentials (client_id and so on), see
@@ -34,7 +36,8 @@
 
 # --- Top-level keys -----------------------------------------------------------------------------
 # These keys belong to no section, so they must be written here, before the first [section]
-# header. Written below a header, TOML puts them inside that section, where they are ignored.
+# header. Written below a header, TOML puts them inside that section, where they are ignored —
+# or, below a header such as [keybindings], make the whole file unreadable.
 
 # The version of the settings schema. The app fills it in even if you do not write it.
 version = 2
@@ -191,9 +194,8 @@ mode = "system"
 # The spelling follows the same convention as built-in command names (lowercase letters, digits
 # and hyphen separators, such as win-merge), and a word that a built-in command uses (copy, cp,
 # new-folder ...) cannot be used (the built-in takes priority, and that alias is ignored). The
-# command palette (:) lists only the commands that can run where you are; every built-in command
-# name can be found in "Customize > Key bindings" in the Settings dialog (see [keybindings]
-# below).
+# command palette (:) shows the names of the commands it lists, but it lists only the commands
+# that can run where you are (see "Command names" under [keybindings] below).
 #
 # If you write context_menus (optional, #1440 / #1735), that registration also appears at the end
 # of the right-click menu. You can write "item" (on an item of the list), "background" (blank
@@ -239,8 +241,9 @@ mode = "system"
 # per_item = true             # launches one at a time, for as many items as are marked
 #
 # If you write steps instead of program, the registration runs NextFiler's built-in commands in
-# order (write only one of program and steps). Only built-in command names can be written, and
-# if any of them is not found, nothing runs. args, working_dir, per_item and the macros are not
+# order (write only one of program and steps). Only built-in commands that the command palette
+# can list can be written (rename-inline, for example, cannot), and if any of them is not found
+# or cannot be run this way, nothing runs. args, working_dir, per_item and the macros are not
 # used. In the Settings dialog, write the names in the "Steps" field separated by spaces.
 #
 # [[user_commands]]
@@ -301,8 +304,8 @@ mode = "system"
 #              under it are excluded. For SMB servers that respond unreliably.
 #              To leave out a whole server, write '\\server\*'.
 # on_folder_gone: What happens when the folder shown in a tab disappears. "ancestor" (default)
-#              moves to the nearest parent folder; "close-tab" closes the tab (the last tab of a
-#              pane is not closed and moves to the parent instead).
+#              moves to the nearest parent folder that still exists; "close-tab" closes the tab
+#              (the last tab of a pane is not closed and moves to that parent instead).
 #
 # Write paths as literal strings enclosed in ' ' (with " ", \ is interpreted as an escape, and
 # the whole settings file breaks).
@@ -379,8 +382,10 @@ mode = "system"
 # --- File operations (copy, move, delete and their surroundings) -------------------------------
 # Every key below belongs to the one [file_operations] section (a section header may appear only
 # once in a file). Every key is optional, and an unwritten key keeps the behavior described as
-# its default. The details are in docs/user/configuration.md; most of them can also be changed
-# from "File operations" in the Settings dialog.
+# its default. The details are in docs/user/configuration.md. In the Settings dialog, most of
+# them are under "File operations"; the two attention_ keys and parallel_transfers are under "Jobs",
+# unattended under "Confirmations > Unattended", and flatten_separator,
+# operation_log_max_entries, paste_name_format and clipboard_history_size are only here.
 #
 # [file_operations]
 #
@@ -427,7 +432,7 @@ mode = "system"
 # verify_after_move = true
 #
 # Modified times that differ by no more than this many seconds count as the same (default 2; 0
-# compares strictly). FAT / exFAT and archives keep times only in 2-second steps.
+# compares strictly). FAT drives and ZIP archives keep times only in 2-second steps.
 # timestamp_tolerance_secs = 2
 #
 # The character that joins folder names into the file name in "Copy / Move Flattening Folders"
@@ -891,9 +896,11 @@ mode = "system"
 # The names you can write as the value are the **names of all commands** (#1530; whether there
 # is a default key does not matter). The command palette lists only the commands that can run
 # where you are, and some commands are never listed there (rename-inline above is one), so it is
-# not the complete list. Every command is listed in "Customize > Key bindings" in the Settings
-# dialog, where you can narrow the list by typing a command name. Aliases are accepted when you
-# type them in the palette, but they are not shown there.
+# not the complete list of names. Aliases are accepted when you type them in the palette, but
+# they are not shown there. "Customize > Key bindings" in the Settings dialog lists every
+# command, but under its display name; typing a command name in its filter finds that command,
+# so it confirms a spelling without showing it. The names of the main commands are in
+# docs/user/keyboard.md.
 #
 # In addition, a registration in [[user_commands]] that has an alias can also be assigned by
 # name (#1344):
