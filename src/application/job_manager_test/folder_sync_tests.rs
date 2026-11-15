@@ -246,6 +246,7 @@ fn apply_job(fs: &Arc<MockFileSystem>, mode: SyncMode) -> SyncApplyJob {
         target_fs: fs.clone(),
         hwnd: None,
         timestamp_tolerance: Default::default(),
+        virtual_trash: None,
     }
 }
 
@@ -513,7 +514,8 @@ fn sync_apply_job_is_not_submitted_when_nothing_differs() {
                 fs.clone(),
                 fs,
                 None,
-                Default::default()
+                Default::default(),
+                None
             )
             .is_none()
     );
@@ -532,6 +534,7 @@ fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
             target_fs: fs.clone(),
             hwnd: None,
             timestamp_tolerance: Default::default(),
+            virtual_trash: None,
         }
         .lane(),
         JobLane::Exclusive
@@ -654,6 +657,7 @@ fn apply_reverse_copy_writes_into_the_source_side() {
         target_fs: fs.clone(),
         hwnd: None,
         timestamp_tolerance: Default::default(),
+        virtual_trash: None,
     };
     assert!(run_job(&job).0.is_ok());
 
@@ -711,6 +715,7 @@ fn apply_reverse_copy_reads_the_target_fs_and_writes_the_source_fs() {
         target_fs: right.clone(),
         hwnd: None,
         timestamp_tolerance: Default::default(),
+        virtual_trash: None,
     };
     assert!(run_job(&job).0.is_ok());
 
@@ -758,4 +763,358 @@ fn group_by_dest_separates_directions() {
     assert_eq!(groups[0].3.len(), 2);
     assert_eq!(groups[1].2, SyncDirection::ToSource);
     assert_eq!(groups[1].3.len(), 1);
+}
+
+// ---- #3072: the mirror's deletions and the Recycle Bin / Virtual Trash ----
+
+/// A layout with `gone.txt` and `long.txt` only on the right, `same.txt` on both sides and
+/// `new.txt` only on the left. `long.txt` is one the Recycle Bin cannot take.
+fn untrashable_tree() -> Arc<MockFileSystem> {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![
+            file("new.txt", r"C:\src", 10, 100),
+            file("same.txt", r"C:\src", 10, 100),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("gone.txt", r"C:\dst", 10, 100),
+            file("long.txt", r"C:\dst", 10, 100),
+            file("same.txt", r"C:\dst", 10, 50),
+        ],
+    );
+    fs.set_untrashable(PathBuf::from(r"C:\dst\long.txt"));
+    fs
+}
+
+/// Fails when: the scan job does not ask the right FS `can_move_to_trash` for right-only rows,
+/// marks rows that have a left counterpart, or marks the wrong row.
+#[test]
+fn sync_scan_marks_target_only_rows_the_recycle_bin_cannot_take() {
+    let fs = untrashable_tree();
+    let scan = scan(&fs);
+    let flag = |relative: &str| {
+        scan.entries
+            .iter()
+            .find(|e| e.relative == relative)
+            .unwrap_or_else(|| panic!("no row {relative}"))
+            .target_untrashable
+    };
+    assert!(flag("long.txt"), "the untrashable right-only row is marked");
+    assert!(!flag("gone.txt"), "a trashable right-only row is not");
+    assert!(!flag("new.txt"), "a row with a source is never marked");
+    assert!(!flag("same.txt"), "a row with a source is never marked");
+}
+
+/// Fails when: the plan or the apply step hands the untrashable path to a deletion (it would be
+/// deleted permanently and silently), or the trashable sibling is no longer deleted.
+#[test]
+fn sync_mirror_never_deletes_an_untrashable_target() {
+    let fs = untrashable_tree();
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.kept_untrashable, 1);
+    assert!(run_job(&job).0.is_ok());
+    let deleted: Vec<PathBuf> = fs
+        .get_calls()
+        .into_iter()
+        .flat_map(|c| match c {
+            CallLog::DeleteItems(p) | CallLog::DeleteItemsPermanently(p) => p,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(deleted, vec![PathBuf::from(r"C:\dst\gone.txt")]);
+}
+
+/// Fails when: the scan marks only the right row of a kind mismatch whose right item cannot go to
+/// the Recycle Bin, so the left file is still copied onto the kept folder.
+#[test]
+fn sync_scan_carries_the_mark_to_the_left_row_of_a_kind_mismatch() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("data", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("data", r"C:\dst")]);
+    fs.set_untrashable(PathBuf::from(r"C:\dst\data"));
+    let scan = scan(&fs);
+    assert_eq!(scan.entries.len(), 2);
+    assert!(
+        scan.entries
+            .iter()
+            .all(|e| e.kind_mismatch && e.target_untrashable),
+        "{:?}",
+        scan.entries
+    );
+
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert!(job.plan.is_empty());
+    assert_eq!(job.plan.kept_untrashable, 2);
+}
+
+/// Fails when: a mirror whose set-aside would exceed the Virtual Trash limit deletes anything,
+/// copies anything, or does not stop with the limit error (the same as the user's delete).
+#[test]
+fn sync_apply_job_stops_before_anything_when_the_set_aside_exceeds_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let mut policy = set_aside_policy(&root);
+    policy.max_bytes = 1;
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("new.txt", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("gone.txt", r"C:\dst", 5, 100)],
+    );
+    fs.set_read_data(PathBuf::from(r"C:\dst\gone.txt"), b"hello".to_vec());
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!((job.plan.deletes.len(), job.plan.copies.len()), (1, 1));
+    job.virtual_trash = Some(policy);
+
+    let (res, _, _) = run_recording_progress(&job);
+    assert!(
+        matches!(res, Err(AppError::VirtualTrashTooLarge { .. })),
+        "{res:?}"
+    );
+    assert!(set_aside_entries(&root).is_empty(), "nothing is set aside");
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_) | CallLog::CopyItems(..)
+        )),
+        "nothing is deleted or copied: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// A mock imitating a location without a Recycle Bin, with `gone.txt` only on the right, and a
+/// job whose plan deletes it.
+fn virtual_sync_fixture(
+    virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
+) -> (Arc<MockFileSystem>, SyncApplyJob) {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("gone.txt", r"C:\dst", 5, 100)],
+    );
+    fs.set_read_data(PathBuf::from(r"C:\dst\gone.txt"), b"hello".to_vec());
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.deletes.len(), 1);
+    job.virtual_trash = virtual_trash;
+    (fs, job)
+}
+
+fn set_aside_policy(root: &std::path::Path) -> crate::domain::virtual_trash::VirtualTrashPolicy {
+    crate::domain::virtual_trash::VirtualTrashPolicy {
+        root: root.to_path_buf(),
+        local_fs: Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new()),
+        retention_days: 7,
+        max_bytes: 1024,
+        verify: false,
+    }
+}
+
+/// Runs the job with COM initialized (the set-aside cleanup goes through the shell), recording
+/// every reported `processed_items`.
+fn run_recording_progress(
+    job: &dyn FileJob,
+) -> (Result<(), AppError>, Option<TransferUndoInfo>, Vec<usize>) {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let seen = Mutex::new(Vec::new());
+    let progress = |info: ProgressInfo| seen.lock().unwrap().push(info.processed_items);
+    let cancel = AtomicBool::new(false);
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let result = job.execute(&ctx);
+    let undo = ctx.transfer_undo.borrow_mut().take();
+    drop(ctx);
+    (result, undo, seen.into_inner().unwrap())
+}
+
+fn set_aside_entries(root: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fails when: a mirror deletion on a location without a Recycle Bin is not set aside, the sync
+/// job's undo slot receives information, or the count bar rolls back.
+#[test]
+fn sync_apply_job_sets_aside_deletions_where_there_is_no_recycle_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (fs, job) = virtual_sync_fixture(Some(set_aside_policy(&root)));
+
+    let (res, undo, seen) = run_recording_progress(&job);
+    res.expect("setting aside succeeds");
+
+    let entries = set_aside_entries(&root);
+    assert_eq!(entries.len(), 1, "one set-aside unit");
+    assert_eq!(
+        std::fs::read(entries[0].join("0").join("gone.txt")).unwrap(),
+        b"hello"
+    );
+    assert!(
+        fs.get_calls()
+            .contains(&CallLog::DeleteItems(vec![PathBuf::from(
+                r"C:\dst\gone.txt"
+            )])),
+        "the source is removed by the later stage of the move"
+    );
+    assert!(undo.is_none(), "a sync job writes no undo information");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the count bar must not decrease: {seen:?}"
+    );
+}
+
+/// Fails when: setting aside right-only items from **different parent folders** makes the count bar
+/// go back. The set-aside move carries each parent as its own group and reports each from 0
+/// (PR #3086 review).
+#[test]
+fn sync_apply_job_keeps_the_running_total_across_set_aside_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![dir("a", r"C:\src"), dir("b", r"C:\src")],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![dir("a", r"C:\dst"), dir("b", r"C:\dst")],
+    );
+    for side in ["a", "b"] {
+        fs.set_directory_listing(PathBuf::from(format!(r"C:\src\{side}")), vec![]);
+        let parent = format!(r"C:\dst\{side}");
+        fs.set_directory_listing(
+            PathBuf::from(&parent),
+            vec![file("old.txt", &parent, 5, 100)],
+        );
+        fs.set_read_data(
+            PathBuf::from(format!(r"{parent}\old.txt")),
+            b"hello".to_vec(),
+        );
+    }
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.deletes.len(), 2);
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, seen) = run_recording_progress(&job);
+    res.expect("setting aside succeeds");
+    assert_eq!(set_aside_entries(&root).len(), 1, "one set-aside unit");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the count bar must not decrease: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|&n| n >= 1),
+        "progress was reported: {seen:?}"
+    );
+}
+
+/// Fails when: the count shown while setting aside goes back or runs past the items handed over,
+/// for the two shapes the set-aside move reports (PR #3086 review): groups that restart from 0,
+/// and the removal of the sources reporting its own count after the copy's within one group (an
+/// inference from "the count dropped" took the latter for a new group and showed 3, 4 for 2 items).
+#[test]
+fn set_aside_count_only_grows_and_stays_within_the_items() {
+    use super::super::jobs::SetAsideCount;
+    let shown = |limit: usize, reports: &[usize]| {
+        let count = SetAsideCount::new(limit);
+        reports
+            .iter()
+            .map(|&n| count.observe(n))
+            .collect::<Vec<_>>()
+    };
+    // Two groups of one item each.
+    assert_eq!(
+        shown(2, &[0, 0, 1, 1, 0, 0, 1, 1]),
+        vec![0, 0, 1, 1, 1, 1, 1, 1]
+    );
+    // One group of two items: copy 1, 2, then the source removal 1, 2.
+    assert_eq!(shown(2, &[1, 2, 1, 2]), vec![1, 2, 2, 2]);
+    // A report beyond the items handed over (e.g. a count of descendants) is capped.
+    assert_eq!(shown(2, &[5]), vec![2]);
+}
+
+/// Fails when: two right-only files in one parent set aside before a left→right copy make the
+/// count bar go back or run past the plan's total.
+#[test]
+fn sync_apply_job_count_stays_within_the_plan_when_setting_aside_then_copying() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_virtual_trash_support(true);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("new.txt", r"C:\src", 1, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("old1.txt", r"C:\dst", 5, 100),
+            file("old2.txt", r"C:\dst", 5, 100),
+        ],
+    );
+    for name in ["old1.txt", "old2.txt"] {
+        fs.set_read_data(PathBuf::from(format!(r"C:\dst\{name}")), b"hello".to_vec());
+    }
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.total(), 3);
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, seen) = run_recording_progress(&job);
+    res.expect("the sync succeeds");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the count bar must not decrease: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|&n| n <= 3),
+        "the count must not exceed the plan: {seen:?}"
+    );
+}
+
+/// Fails when: without a policy (setting off) the deletion is not handed to `delete_items` as
+/// before, or something is set aside anyway.
+#[test]
+fn sync_apply_job_without_a_policy_deletes_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (fs, job) = virtual_sync_fixture(None);
+
+    let (res, undo, _) = run_recording_progress(&job);
+    res.expect("the deletion succeeds");
+
+    assert!(set_aside_entries(&root).is_empty(), "nothing is set aside");
+    assert!(
+        fs.get_calls()
+            .contains(&CallLog::DeleteItems(vec![PathBuf::from(
+                r"C:\dst\gone.txt"
+            )]))
+    );
+    assert!(undo.is_none());
 }

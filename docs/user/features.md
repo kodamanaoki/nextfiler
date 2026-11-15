@@ -237,9 +237,13 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 - Junctions and symbolic links are not entered and not synchronized; the preview counts them. The
   source and destination cannot be the same folder or one inside the other.
 - A synchronization is **not recorded for Undo**, because it mixes copies and deletions. Deletions
-  in Mirror mode go to the Recycle Bin only when the destination is on a local fixed drive. On a
-  network share, a removable drive or a connected server they are **permanent**: the Virtual Trash
-  is not used for synchronization. Check the preview carefully before you run Mirror there.
+  in Mirror mode go to the Recycle Bin on a local fixed drive, and to the Virtual Trash on a
+  network share, a removable drive or a connected server, the same as a normal delete. If the
+  Virtual Trash is turned off, deletions there are **permanent**. An item the Recycle Bin cannot
+  take (a path of 260 characters or more, or a name Windows cannot handle, such as one ending in a
+  period) is not deleted at all: the preview shows it as "Keep (no Recycle Bin)" and counts it in
+  the summary. When such an item is a folder that a file of the same name would replace, that file
+  is kept from being copied too.
 
 ### Finding duplicate files
 

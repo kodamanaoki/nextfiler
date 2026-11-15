@@ -151,6 +151,9 @@ pub enum RowAction {
     },
     /// Delete the right side.
     Delete,
+    /// A row that would delete the right side but whose item cannot go to the Recycle Bin. It is
+    /// kept, shown in the preview, and never executed (#3072).
+    KeepUntrashable,
     /// Do nothing.
     Nothing,
 }
@@ -214,6 +217,15 @@ pub struct SyncEntry {
     pub target_is_link: bool,
     /// The result of the content comparison.
     pub content: ContentVerdict,
+    /// True when the row's right-side item cannot be sent to the Recycle Bin
+    /// (`WritableFileSystem::can_move_to_trash` is false, #3048/#3072). Set by the scan job
+    /// (`SyncScanJob::walk`); `classify_level` itself leaves it false because it is pure (no FS).
+    ///
+    /// On a left row of a kind mismatch (`kind_mismatch` with a source) it means that **the
+    /// same-named item of the other kind on the right** cannot go to the Recycle Bin: a mirror
+    /// would delete it first and then place the left item, so with the right item kept the copy
+    /// would collide with it at execution time, which the preview never showed.
+    pub target_untrashable: bool,
 }
 
 impl SyncEntry {
@@ -418,6 +430,7 @@ pub fn classify_level(
                 .and_then(|c| target_by_name.get(c.name))
                 .is_some_and(|t| t.is_opaque_reparse_point()),
             content: ContentVerdict::NotCompared,
+            target_untrashable: false,
         });
     }
 
@@ -452,6 +465,7 @@ pub fn classify_level(
             // `skipped_links` above).
             target_is_link: false,
             content: ContentVerdict::NotCompared,
+            target_untrashable: false,
         });
     }
     out
@@ -589,6 +603,9 @@ pub struct SyncPlan {
     pub deletes: Vec<SyncDelete>,
     /// Copy.
     pub copies: Vec<SyncCopy>,
+    /// Number of rows kept because their item cannot go to the Recycle Bin (#3072). For the preview
+    /// summary; they are not executed, so they are not part of [`total`](Self::total).
+    pub kept_untrashable: usize,
 }
 
 impl SyncPlan {
@@ -623,6 +640,7 @@ impl SyncPlan {
         for entry in &scan.entries {
             match row_action(entry, mode, options, overrides) {
                 RowAction::Nothing => {}
+                RowAction::KeepUntrashable => plan.kept_untrashable += 1,
                 RowAction::Delete => {
                     let Some(target) = &entry.target else {
                         continue;
@@ -691,10 +709,14 @@ pub fn row_action(
         Some(SyncChoice::Skip) => return RowAction::Nothing,
         Some(SyncChoice::Forward) => {
             return match (&entry.source, &entry.target) {
+                (Some(_), _) if blocked_by_kept_counterpart(entry, mode) => {
+                    RowAction::KeepUntrashable
+                }
                 (Some(_), target) => RowAction::Copy {
                     direction: SyncDirection::ToTarget,
                     overwrite: target.is_some(),
                 },
+                (None, Some(_)) if entry.target_untrashable => RowAction::KeepUntrashable,
                 (None, Some(_)) => RowAction::Delete,
                 (None, None) => RowAction::Nothing,
             };
@@ -708,6 +730,7 @@ pub fn row_action(
         _ => {}
     }
     match (&entry.source, &entry.target) {
+        (Some(_), _) if blocked_by_kept_counterpart(entry, mode) => RowAction::KeepUntrashable,
         (Some(_), target) => {
             if should_transfer(entry, mode, options) {
                 RowAction::Copy {
@@ -718,9 +741,24 @@ pub fn row_action(
                 RowAction::Nothing
             }
         }
+        (None, Some(_)) if mode == SyncMode::Mirror && entry.target_untrashable => {
+            RowAction::KeepUntrashable
+        }
         (None, Some(_)) if mode == SyncMode::Mirror => RowAction::Delete,
         (None, _) => RowAction::Nothing,
     }
+}
+
+/// Whether a left row is a kind mismatch whose right counterpart is kept because it cannot go to
+/// the Recycle Bin (#3072). Only in mirror: there the copy relies on the right item being deleted
+/// first (`SyncApplyJob::execute`), so with the right item kept the copy is kept too instead of
+/// running into a collision the preview did not show. Update never deletes, so its rows are as
+/// before.
+fn blocked_by_kept_counterpart(entry: &SyncEntry, mode: SyncMode) -> bool {
+    mode == SyncMode::Mirror
+        && entry.source.is_some()
+        && entry.kind_mismatch
+        && entry.target_untrashable
 }
 
 /// Whether an item on the left should be transferred to the right.
@@ -1492,5 +1530,104 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    // ---- #3072: rows whose right side cannot go to the Recycle Bin ----
+
+    /// A scan with one right-only row (`gone.txt`), marked untrashable or not.
+    fn target_only_scan(untrashable: bool) -> SyncScan {
+        let mut scan = scan(vec![], vec![file("gone.txt", 10, 100)]);
+        assert_eq!(scan.entries.len(), 1);
+        scan.entries[0].target_untrashable = untrashable;
+        scan
+    }
+
+    /// Fails when: a right-only row that the Recycle Bin cannot take still becomes a deletion in
+    /// the mirror default or under a Forward override (including in update mode), or the
+    /// trashable control stops being a deletion.
+    #[test]
+    fn an_untrashable_target_only_row_is_kept_not_deleted() {
+        let kept = target_only_scan(true);
+        let row = &kept.entries[0];
+        let none = SyncOverrides::default();
+        assert_eq!(
+            row_action(row, SyncMode::Mirror, SyncOptions::default(), &none),
+            RowAction::KeepUntrashable
+        );
+        for mode in [SyncMode::Mirror, SyncMode::Update] {
+            let mut forward = SyncOverrides::default();
+            forward.set(row, SyncChoice::Forward);
+            assert_eq!(
+                row_action(row, mode, SyncOptions::default(), &forward),
+                RowAction::KeepUntrashable,
+                "{mode:?}"
+            );
+        }
+        let plan = SyncPlan::from_scan(&kept, SyncMode::Mirror);
+        assert!(plan.deletes.is_empty());
+        assert_eq!(plan.kept_untrashable, 1);
+        assert!(plan.is_empty(), "a kept row is not executed");
+
+        // Control: the same row that the Recycle Bin can take is deleted.
+        let ok = target_only_scan(false);
+        assert_eq!(
+            row_action(
+                &ok.entries[0],
+                SyncMode::Mirror,
+                SyncOptions::default(),
+                &none
+            ),
+            RowAction::Delete
+        );
+        let plan = SyncPlan::from_scan(&ok, SyncMode::Mirror);
+        assert_eq!(plan.deletes.len(), 1);
+        assert_eq!(plan.kept_untrashable, 0);
+    }
+
+    /// Fails when: in a kind mismatch whose right item is kept, the left item is still planned as a
+    /// copy (it would collide with the kept item at execution time, which the preview never
+    /// showed), or update mode, which never deletes, stops copying it as before.
+    #[test]
+    fn a_kind_mismatch_with_a_kept_right_item_keeps_the_left_copy_too() {
+        let mut kept = scan(vec![file("data", 10, 100)], vec![dir("data")]);
+        assert_eq!(kept.entries.len(), 2);
+        // The scan job marks both rows (`SyncScanJob::walk`).
+        for entry in &mut kept.entries {
+            entry.target_untrashable = true;
+        }
+        let plan = SyncPlan::from_scan(&kept, SyncMode::Mirror);
+        assert!(plan.deletes.is_empty());
+        assert!(
+            plan.copies.is_empty(),
+            "the left copy is kept with the right item"
+        );
+        assert_eq!(plan.kept_untrashable, 2);
+        let left = kept.entries.iter().find(|e| e.source.is_some()).unwrap();
+        let mut forward = SyncOverrides::default();
+        forward.set(left, SyncChoice::Forward);
+        assert_eq!(
+            row_action(left, SyncMode::Mirror, SyncOptions::default(), &forward),
+            RowAction::KeepUntrashable
+        );
+
+        let update = SyncPlan::from_scan(&kept, SyncMode::Update);
+        assert_eq!(update.copies.len(), 1, "update is as before");
+        assert_eq!(update.kept_untrashable, 0);
+    }
+
+    /// Fails when: marking a row untrashable also blocks copying it back to the left.
+    #[test]
+    fn an_untrashable_row_can_still_be_copied_back() {
+        let kept = target_only_scan(true);
+        let row = &kept.entries[0];
+        let mut reverse = SyncOverrides::default();
+        reverse.set(row, SyncChoice::Reverse);
+        assert!(matches!(
+            row_action(row, SyncMode::Mirror, SyncOptions::default(), &reverse),
+            RowAction::Copy {
+                direction: SyncDirection::ToSource,
+                ..
+            }
+        ));
     }
 }

@@ -446,6 +446,7 @@ impl FolderSyncController {
                 pending.target_fs,
                 Some(window.into()),
                 pending.timestamp_tolerance,
+                jm.virtual_trash(),
             )
         });
     }

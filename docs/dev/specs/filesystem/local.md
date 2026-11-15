@@ -312,8 +312,10 @@ more is deleted without a question either way. So:
   `AppError::UntrashableName` (the same `Shift+Delete` guidance as above).
 - For a folder with long descendants the shell's question is the guard (§5.1).
 - Not covered: an item whose own path is 260 or more deleted by a route that skips the UI decision
-  (the source deletion after a cross-file-system move, Undo removing copies, mirror-sync
-  `delete_extras`, `UndoLinksJob`) is still deleted permanently and silently.
+  (the source deletion after a cross-file-system move, Undo removing copies, `UndoLinksJob`) is
+  still deleted permanently and silently.
+- Folder sync (#3072) asks `can_move_to_trash` during the scan and keeps (never deletes) a
+  right-only item the Recycle Bin cannot take; the preview shows it as kept.
 
 ### 5.3 Results and partial failure
 
@@ -335,6 +337,7 @@ On a UNC path, a network drive or a removable drive (`GetDriveTypeW` is `DRIVE_R
 `DRIVE_REMOVABLE`) the shell would delete permanently. `supports_virtual_trash` answers `true`
 there, and the delete job sets the items aside into NextFiler's Virtual Trash instead of calling
 `delete_items` (#1434; [File Operation Jobs](../../architecture/file_operation_jobs.md#delete-jobs-and-the-virtual-trash-1434)).
+The mirror's deletions of folder sync take the same route (#3072).
 
 ---
 

@@ -2677,6 +2677,8 @@ sync-preview-op-copy-back = ← Copy
 sync-preview-op-overwrite-back = ← Overwrite
 sync-preview-op-delete = Delete
 sync-preview-op-none = (nothing)
+# A right-only row a mirror would delete, but whose item cannot go to the Recycle Bin (a path of 260+ characters, a name the shell cannot address); it is kept instead (#3072).
+sync-preview-op-keep-untrashable = Keep (no Recycle Bin)
 # Mark for rows whose action was changed from the default per row (#1383).
 sync-preview-manual-mark = {" "}*
 sync-preview-reason-source-only = Left only
@@ -2699,6 +2701,7 @@ sync-preview-summary-back = {" "}/ {$count} right-to-left
 sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-unreadable-files = {" "}/ {$count} file(s) could not be read; content not compared
+sync-preview-untrashable = {" "}/ {$count} kept: can't go to the Recycle Bin
 sync-preview-execute = &Run
 
 # Folder size calculation (#39)

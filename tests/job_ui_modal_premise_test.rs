@@ -78,9 +78,11 @@ const JOB_TRAIT: &str = "FileJob";
 /// It is not one per type — `CopyJob` / `MoveJob` have two each: `ConflictResolver` (overwrite
 /// confirmation) and `JobArchivePassword` (the source of the key when carrying out of an archive,
 /// #2187), and `CopyJob` has one more `JobArchivePassword` for re-reading the source archive in the
-/// post-copy verification (#1387) (3 in total). `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` /
+/// post-copy verification (#1387) (3 in total). `SyncApplyJob` has two: `ConflictResolver` for an
+/// unexpected conflict, and the context it builds to set the mirror's deletions aside to the Virtual
+/// Trash (#3072; the set-aside move reaches the same delegate). `ExtractJob` / `CreateLinksJob` /
 /// `DiffFetchJob` have one each.
-const KNOWN_USE_COUNT: usize = 9;
+const KNOWN_USE_COUNT: usize = 10;
 
 /// One `ctx.ui` reference.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

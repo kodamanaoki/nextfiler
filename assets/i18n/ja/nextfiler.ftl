@@ -2621,6 +2621,7 @@ sync-preview-op-copy-back = ← コピー
 sync-preview-op-overwrite-back = ← 上書き
 sync-preview-op-delete = 削除
 sync-preview-op-none = （何もしない）
+sync-preview-op-keep-untrashable = 残す（ごみ箱不可）
 # 行ごとの上書きで既定と違う操作になった行の印（#1383）。
 sync-preview-manual-mark = {" "}*
 sync-preview-reason-source-only = 左のみ
@@ -2643,6 +2644,7 @@ sync-preview-summary-back = {" "}／ 右→左 {$count} 件
 sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
 sync-preview-unreadable-files = {" "}／ {$count} 件のファイルは読めず内容未比較
+sync-preview-untrashable = {" "}／ {$count} 件はごみ箱へ送れないため残す
 sync-preview-execute = 実行(&R)
 
 # フォルダーサイズ計算（#39）

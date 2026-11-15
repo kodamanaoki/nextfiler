@@ -2560,6 +2560,7 @@ sync-preview-op-copy-back = ← Kopieren
 sync-preview-op-overwrite-back = ← Überschreiben
 sync-preview-op-delete = Löschen
 sync-preview-op-none = (nichts)
+sync-preview-op-keep-untrashable = Behalten (kein Papierkorb)
 sync-preview-manual-mark = {" "}*
 sync-preview-reason-source-only = Nur links
 sync-preview-reason-target-only = Nur rechts
@@ -2589,6 +2590,10 @@ sync-preview-unreadable = { $count ->
 sync-preview-unreadable-files = { $count ->
     [one] {" "}/ { $count } Datei konnte nicht gelesen werden; Inhalt nicht verglichen
    *[other] {" "}/ { $count } Dateien konnten nicht gelesen werden; Inhalt nicht verglichen
+}
+sync-preview-untrashable = { $count ->
+    [one] {" "}/ { $count } Element behalten: kann nicht in den Papierkorb
+   *[other] {" "}/ { $count } Elemente behalten: können nicht in den Papierkorb
 }
 sync-preview-execute = Ausführen(&R)
 toast-folder-size-no-target = Keine Elemente zum Messen ausgewählt

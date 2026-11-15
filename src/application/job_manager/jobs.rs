@@ -2810,38 +2810,38 @@ pub struct DeleteJob {
     pub virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
 }
 
-impl DeleteJob {
-    /// Splits the group's items into "those set aside to the Virtual Trash" and "those deleted as
-    /// before" (#1434). What is under the set-aside folder is not set aside (in portable use, when
-    /// the set-aside destination is on removable media, deleting the contents of the set-aside
-    /// folder would set them aside nested into itself).
-    fn split_virtual(
-        &self,
-        writable: &dyn crate::domain::file_system::WritableFileSystem,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-    ) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>, Vec<String>) {
-        let Some(policy) = self.virtual_trash.as_ref().filter(|_| !self.permanent) else {
-            return (Vec::new(), Vec::new(), paths, names);
-        };
-        let (mut vp, mut vn, mut rp, mut rn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (path, name) in paths.into_iter().zip(names) {
-            // Neither what is under the set-aside folder nor its ancestors are set aside. Setting
-            // an ancestor aside would try to carry the set-aside folder itself into its own
-            // subtree (when the exe's folder is deleted in portable use).
-            if writable.supports_virtual_trash(&path)
-                && !crate::domain::virtual_trash::is_under_root(&path, &policy.root)
-                && !crate::domain::virtual_trash::is_under_root(&policy.root, &path)
-            {
-                vp.push(path);
-                vn.push(name);
-            } else {
-                rp.push(path);
-                rn.push(name);
-            }
+/// Splits the group's items into "those set aside to the Virtual Trash" and "those deleted as
+/// before" (#1434). What is under the set-aside folder is not set aside (in portable use, when
+/// the set-aside destination is on removable media, deleting the contents of the set-aside
+/// folder would set them aside nested into itself). With `policy` `None` nothing is set aside.
+///
+/// Shared by [`DeleteJob`] and [`SyncApplyJob`] (#3072).
+fn split_virtual(
+    policy: Option<&crate::domain::virtual_trash::VirtualTrashPolicy>,
+    writable: &dyn crate::domain::file_system::WritableFileSystem,
+    paths: Vec<PathBuf>,
+    names: Vec<String>,
+) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>, Vec<String>) {
+    let Some(policy) = policy else {
+        return (Vec::new(), Vec::new(), paths, names);
+    };
+    let (mut vp, mut vn, mut rp, mut rn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (path, name) in paths.into_iter().zip(names) {
+        // Neither what is under the set-aside folder nor its ancestors are set aside. Setting
+        // an ancestor aside would try to carry the set-aside folder itself into its own
+        // subtree (when the exe's folder is deleted in portable use).
+        if writable.supports_virtual_trash(&path)
+            && !crate::domain::virtual_trash::is_under_root(&path, &policy.root)
+            && !crate::domain::virtual_trash::is_under_root(&policy.root, &path)
+        {
+            vp.push(path);
+            vn.push(name);
+        } else {
+            rp.push(path);
+            rn.push(name);
         }
-        (vp, vn, rp, rn)
     }
+    (vp, vn, rp, rn)
 }
 
 impl FileJob for DeleteJob {
@@ -2901,7 +2901,12 @@ impl FileJob for DeleteJob {
                 let Some(writable) = fs.as_writable() else {
                     return Err(unsupported_write_err());
                 };
-                let (vpaths, vnames, paths, names) = self.split_virtual(writable, paths, names);
+                let (vpaths, vnames, paths, names) = split_virtual(
+                    self.virtual_trash.as_ref().filter(|_| !self.permanent),
+                    writable,
+                    paths,
+                    names,
+                );
                 if let Some(policy) = self.virtual_trash.as_ref()
                     && !vpaths.is_empty()
                 {
@@ -6213,9 +6218,35 @@ impl SyncScanJob {
             self.timestamp_tolerance,
             self.compare_content,
         );
+        let mut entries = out.entries;
+        // Only right-only rows can become deletions, so only they are asked whether the Recycle Bin
+        // can take the item (#3072). `classify_level` is pure and leaves the flag false.
+        if let Some(writable) = self.target_fs.as_writable() {
+            for entry in &mut entries {
+                if let (None, Some(target)) = (&entry.source, &entry.target) {
+                    entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
+                }
+            }
+            // The left row of a kind mismatch carries the mark of its right counterpart (see
+            // `SyncEntry::target_untrashable`): both rows sit in this level under the same name, matched
+            // by the same identity rule as the scan (`case`).
+            let kept: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|e| e.source.is_none() && e.kind_mismatch && e.target_untrashable)
+                .map(|e| case.name_key(&e.relative))
+                .collect();
+            for entry in &mut entries {
+                if entry.source.is_some()
+                    && entry.kind_mismatch
+                    && kept.contains(&case.name_key(&entry.relative))
+                {
+                    entry.target_untrashable = true;
+                }
+            }
+        }
         let found = {
             let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entries.extend(out.entries);
+            guard.entries.extend(entries);
             guard.skipped_links += out.skipped_links;
             guard.entries.len()
         };
@@ -6326,13 +6357,48 @@ impl FileJob for SyncScanJob {
     }
 }
 
+/// The item count shown while the mirror's deletions are set aside to the Virtual Trash (#3072).
+///
+/// The set-aside move (`MoveJob` inside `trash_into_virtual`) reports counts that are not a
+/// running total: each parent folder is carried as its own group whose count starts from 0 again,
+/// and within a group the removal of the sources reports its own count after the copy's (PR #3086
+/// review, measured as `[0, 0, 1, 1, 0, 0, 1, 1]` for two parents). Telling those stages apart from
+/// the numbers alone is guesswork, so this passes on only **the highest count reached so far,
+/// capped at the number of items handed over**: it never goes back and never exceeds the plan. It
+/// may lag behind across groups; the exact number is settled from the outcome once the set-aside
+/// returns.
+pub(super) struct SetAsideCount {
+    reached: AtomicUsize,
+    limit: usize,
+}
+
+impl SetAsideCount {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            reached: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// The count to show for a report of `processed` from the set-aside move.
+    pub(super) fn observe(&self, processed: usize) -> usize {
+        let capped = processed.min(self.limit);
+        self.reached
+            .fetch_max(capped, Ordering::Relaxed)
+            .max(capped)
+    }
+}
+
 /// The job that executes the [`SyncPlan`] settled by the scan (#940).
 ///
 /// **It does not write Undo information (`transfer_undo`).** Copies and deletions are mixed in
 /// one job, so the reverse operation cannot be expressed as a single Undo entry (there is no way
 /// to correctly "delete the copies and restore the deletions" in one step). As with permanent
 /// deletion (#862), the caller does not register an Undo context either. The deletions of a
-/// mirror go through the Recycle Bin, so they can be reverted by restoring from there.
+/// mirror go to the Recycle Bin, or to the Virtual Trash on locations without one (#1434), so
+/// they can be reverted by restoring from there. Items that can go to neither are never in the
+/// plan (they are kept and shown in the preview, #3072). With the Virtual Trash setting off, a
+/// location without a Recycle Bin deletes permanently, the same as the user's delete.
 ///
 /// With the per-row change of direction (#1383), it also carries right-to-left copies
 /// ([`SyncDirection::ToSource`]).
@@ -6348,10 +6414,16 @@ pub struct SyncApplyJob {
     /// actually appears. If the same value as the scan (`SyncScanJob`) were not carried, the
     /// preview and the dialog would decide "newer" by different rules within the same single sync.
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// The Virtual Trash policy (#1434 / #3072). The mirror's deletion is a deletion the user chose
+    /// in the preview, so like the user's delete items on a location without a Recycle Bin are
+    /// set aside to the Virtual Trash. `None` = the setting is off, the same as the user's delete.
+    pub virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
 }
 
 impl SyncApplyJob {
-    /// Sends the items that exist only on the right in a mirror to the Recycle Bin.
+    /// Deletes the items that exist only on the right in a mirror: items on a location without a
+    /// Recycle Bin are set aside to the Virtual Trash (when the policy is on), and the rest go to
+    /// the Recycle Bin. Items that can go to neither were already left out of the plan (#3072).
     fn delete_extras(
         &self,
         ctx: &JobContext,
@@ -6373,18 +6445,56 @@ impl SyncApplyJob {
             .iter()
             .map(|d| d.target.file_name().unwrap_or_default())
             .collect();
-        self.target_fs
-            .as_writable()
-            .map(|w| {
-                w.delete_items(
-                    &paths,
-                    Some(&names),
-                    self.hwnd,
-                    Some(progress),
-                    Some(ctx.cancellation_token),
-                )
-            })
-            .unwrap_or_else(|| Err(unsupported_write_err()))?;
+        let Some(writable) = self.target_fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let (vpaths, vnames, paths, names) =
+            split_virtual(self.virtual_trash.as_ref(), writable, paths, names);
+        if let Some(policy) = self.virtual_trash.as_ref()
+            && !vpaths.is_empty()
+        {
+            // The count the set-aside move reports is not a running total of its own (see
+            // `SetAsideCount`); only what it has reached so far is passed on, so the running total
+            // (`progress` adds `done`) never goes back and never runs past the plan.
+            let count = SetAsideCount::new(vpaths.len());
+            let set_aside_progress = |info: ProgressInfo| {
+                progress(ProgressInfo {
+                    processed_items: count.observe(info.processed_items),
+                    ..info
+                });
+            };
+            // A context of its own so that the count bar stays a running total and no undo
+            // information leaks into this job's slots.
+            let inner_ctx = JobContext {
+                job_id: ctx.job_id,
+                progress: &set_aside_progress,
+                cancellation_token: ctx.cancellation_token,
+                ui: ctx.ui,
+                archive_password: ctx.archive_password,
+                transfer_undo: std::cell::RefCell::new(None),
+                transfer_report: std::cell::RefCell::new(None),
+            };
+            let (outcome, vresult) = super::virtual_trash_jobs::trash_into_virtual(
+                &inner_ctx,
+                policy,
+                &self.target_fs,
+                &vpaths,
+                &vnames,
+                self.hwnd,
+            );
+            done.fetch_add(outcome.trashed.len(), Ordering::Relaxed);
+            vresult?;
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        writable.delete_items(
+            &paths,
+            Some(&names),
+            self.hwnd,
+            Some(progress),
+            Some(ctx.cancellation_token),
+        )?;
         done.fetch_add(paths.len(), Ordering::Relaxed);
         Ok(())
     }
