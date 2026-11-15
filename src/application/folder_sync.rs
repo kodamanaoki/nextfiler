@@ -50,8 +50,9 @@ use crate::domain::virtual_path::VirtualPath;
 /// future scope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SyncMode {
-    /// Update: copies what the right lacks, what the left has newer, and what differs in size. Does
-    /// not delete.
+    /// Update: copies what the right lacks, what the left has newer, and what differs in size —
+    /// except a file the right has newer, which it protects even when the size differs (#3029).
+    /// Does not delete.
     ///
     /// It is made the default because it does not involve deletion, which cannot be taken back.
     /// Mirror must be chosen explicitly.
@@ -765,15 +766,17 @@ fn blocked_by_kept_counterpart(entry: &SyncEntry, mode: SyncMode) -> bool {
 ///
 /// Only mirror includes `older` (the right is newer). The aim is to make the right a replica of the
 /// left, so changes made on the right are overwritten. Update, conversely, excludes this to protect
-/// the newer version on the right. A row confirmed to have different content (#1383) is treated the
-/// same way, and update protects it if the right is newer (not protected when ignoring the date).
-/// When ignoring the date, a difference of only newer/older is not transferred.
+/// the newer version on the right. A row whose size differs, or whose content is confirmed to differ
+/// (#1383), is treated the same way: update protects it if the right is newer (#3029; before that,
+/// a size difference was sent before the mode was looked at, so editing a file on the right —
+/// which usually changes its size — lost the edit). When ignoring the date, the right being newer
+/// protects nothing, and a difference of only newer/older is not transferred.
 fn should_transfer(entry: &SyncEntry, mode: SyncMode, options: SyncOptions) -> bool {
     let diff = entry.diff;
-    if diff.missing || diff.size_differs {
+    if diff.missing {
         return true;
     }
-    if entry.content == ContentVerdict::Differs {
+    if diff.size_differs || entry.content == ContentVerdict::Differs {
         return match mode {
             SyncMode::Update => options.ignore_date || !diff.older,
             SyncMode::Mirror => true,
@@ -1175,6 +1178,42 @@ mod tests {
         let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
         assert_eq!(relatives(&plan), (vec!["a.txt"], vec![]));
         assert!(plan.copies[0].overwrite);
+    }
+
+    /// The right was edited after the last sync: it is newer, and the edit changed its size (#3029).
+    fn newer_and_resized_target() -> SyncScan {
+        let scan = scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 20, 300)]);
+        assert!(scan.entries[0].diff.size_differs);
+        assert!(scan.entries[0].diff.older);
+        scan
+    }
+
+    #[test]
+    fn update_mode_keeps_a_newer_target_even_when_sizes_differ() {
+        let scan = newer_and_resized_target();
+        assert!(SyncPlan::from_scan(&scan, SyncMode::Update).is_empty());
+    }
+
+    #[test]
+    fn mirror_mode_overwrites_a_newer_target_even_when_sizes_differ() {
+        let scan = newer_and_resized_target();
+        let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
+        assert_eq!(relatives(&plan), (vec!["a.txt"], vec![]));
+        assert!(plan.copies[0].overwrite);
+    }
+
+    #[test]
+    fn ignore_date_still_sends_size_differences_when_the_target_is_newer() {
+        // With the date ignored, "the right is newer" is not a reason to keep it; the size is.
+        let scan = newer_and_resized_target();
+        let options = SyncOptions {
+            ignore_date: true,
+            ..SyncOptions::default()
+        };
+        for mode in [SyncMode::Update, SyncMode::Mirror] {
+            let plan = build(&scan, mode, options, &SyncOverrides::default());
+            assert_eq!(relatives(&plan), (vec!["a.txt"], vec![]), "{mode:?}");
+        }
     }
 
     #[test]
