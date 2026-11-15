@@ -12,18 +12,54 @@
 # automatically at startup and exit, so they are not included here (you can leave them empty).
 #
 # For a key or section you do not write, only that item takes its default value. You may write
-# only the lines you need (as long as the file is valid TOML, your other settings are never
-# lost as a side effect).
+# only the lines you need. However, if the file cannot be read as a whole — it is not valid TOML,
+# or a value has the wrong type (for example confirm_threshold = "10" where a number is
+# expected) — every setting falls back to the defaults, and the file is set aside as
+# config.toml.invalid.
+#
+# How to use the examples: each example is written in its own section. Remove the leading "# "
+# of the lines you want, together with the section header above them ([editor] and so on).
+# Where several alternative lines for the same key are given, remove "# " from only one of them
+# (the same key written twice makes the file unreadable). Do not move a line to another place:
+# a line belongs to the section header above it.
+#
+# Whenever NextFiler saves its settings, it writes the whole file again from the settings it
+# holds, and the comments of this sample are not kept. The first launch always saves (it writes
+# keyboard_layout and other values it detects), and it saves again whenever a setting changes
+# and when it exits. So uncomment the examples before you start NextFiler with the copy, or keep
+# config.toml.example and copy lines from it later. config.toml.bak keeps one generation: the
+# content from before the first save of each launch (later saves in the same launch do not
+# update it).
 #
 # For how to obtain and register credentials (client_id and so on), see
 # docs/user/cloud-setup.md.
 # Each value is a placeholder, not a real value. Set only the services you use.
 
+# --- Top-level keys -----------------------------------------------------------------------------
+# These keys belong to no section, so they must be written here, before the first [section]
+# header. Written below a header, TOML puts them inside that section, where they are ignored —
+# or, below a header such as [keybindings], make the whole file unreadable.
+
 # The version of the settings schema. The app fills it in even if you do not write it.
 version = 2
 
-# The UI language, as a language tag such as "ja" / "en". If omitted, it is decided from the system locale.
-language = "ja"
+# The UI language, as a language tag such as "ja" / "en". If omitted, it is decided from the
+# Windows language.
+# language = "ja"
+
+# The keyboard layout that decides some default key bindings: "jis" or "us". The app writes it
+# on first launch; see "Differences of the defaults by keyboard layout" under [keybindings] below.
+# keyboard_layout = "jis"
+
+# Bookmarks. They are personal data, so none are set here; if you add one from "Bookmarks" in
+# the app, it is saved in this format (an array of inline tables). label is the name shown, alias
+# a short name to type as /name in the address bar, and cascade = true expands the folders under
+# it as submenus of copy-to-folder-menu / move-to-folder-menu. All three are optional.
+# registered_folders = [
+#     { path = "C:\\Users\\user\\Documents", label = "Documents", alias = "docs" },
+#     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
+#     { path = "D:\\Archive", cascade = true },
+# ]
 
 [theme]
 # Color mode: "system" / "light" / "dark"
@@ -84,6 +120,8 @@ mode = "system"
 # contains spaces, enclose it in " yourself. You can also specify it from
 # "External apps > Diff tool" in the Settings dialog.
 #
+# The three command lines below are alternatives: remove "# " from only one of them.
+#
 # [diff]
 # command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 # command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'
@@ -98,6 +136,8 @@ mode = "system"
 # the end, in quotation marks, at run time, so do not write it here. Arguments can be added.
 # For an executable whose path contains spaces, enclose it in " yourself.
 # You can also register it from "External apps > Viewer" in the Settings dialog.
+#
+# The two command lines below are alternatives: remove "# " from only one of them.
 #
 # [viewer]
 # command = "notepad.exe"
@@ -136,6 +176,14 @@ mode = "system"
 #   $D  The current folder                          $MF All checked items (expands into as many
 #                                                       arguments as there are items)
 #   $O  The folder of the opposite pane             $$  $ itself
+#   $OF The full path of the item at the cursor in the opposite pane
+#   $OC The name of the item at the cursor in the opposite pane
+#   $OX The same name without the extension        $MO All items marked in the opposite pane
+#   $I  Asks for a value in an input field at run time, and puts in what you type
+#   $~  The folder where nextfiler.exe is           %NAME% The environment variable NAME
+# The opposite-pane macros ($OF / $OC / $OX / $MO) work only while two panes are shown. Macros
+# that start with $ are replaced in args and working_dir; %NAME% also in program (it is not put in
+# quotation marks, so write "%NAME%" when the value may contain spaces).
 # Quotation marks are added by NextFiler, so there is no need to write " in args (if you do, it
 # ends up doubled). An unknown spelling ($JAVA_HOME and the like) is passed as it is.
 #
@@ -146,8 +194,9 @@ mode = "system"
 # If you do not give one, it is only in the Ctrl+U launcher, as before.
 # The spelling follows the same convention as built-in command names (lowercase letters, digits
 # and hyphen separators, such as win-merge), and a word that a built-in command uses (copy, cp,
-# new-folder ...) cannot be used (the built-in takes priority, and that alias is ignored). All
-# command names are listed alongside the candidates in the command palette (:).
+# new-folder ...) cannot be used (the built-in takes priority, and that alias is ignored). The
+# command palette (:) shows the names of the commands it lists, but it lists only the commands
+# that can run where you are (see "Command names" under [keybindings] below).
 #
 # If you write context_menus (optional, #1440 / #1735), that registration also appears at the end
 # of the right-click menu. You can write "item" (on an item of the list), "background" (blank
@@ -191,6 +240,16 @@ mode = "system"
 # program = 'C:\tools\convert.exe'
 # args = "$F"
 # per_item = true             # launches one at a time, for as many items as are marked
+#
+# If you write steps instead of program, the registration runs NextFiler's built-in commands in
+# order (write only one of program and steps). Only built-in commands that the command palette
+# can list can be written (rename-inline, for example, cannot), and if any of them is not found
+# or cannot be run this way, nothing runs. args, working_dir, per_item and the macros are not
+# used. In the Settings dialog, write the names in the "Steps" field separated by spaces.
+#
+# [[user_commands]]
+# name = "Select all and copy"
+# steps = ["select-all", "clipboard-copy"]
 
 # --- Settings for user commands as a whole ---------------------------------------------------
 # When the processes started by a per_item registration reach this count, a confirmation appears
@@ -225,6 +284,11 @@ mode = "system"
 #
 # [filter]
 # hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
+#
+# Two more switches of the same [filter] section (both off by default; the details are in
+# docs/user/configuration.md):
+# clear_on_go_up = true           # "Up" (Backspace) first clears the instant filter (/), then goes up
+# held_scopes_operations = true   # a filter held with Shift+Enter also narrows copy / move and folder sizes
 
 # --- Tuning of automatic refresh (directory watching) ----------------------------------------
 # Watches the folder being shown, and automatically reflects creation, deletion and renaming made
@@ -240,6 +304,9 @@ mode = "system"
 # excludes:    Folders not to watch. * ? [...] can be used. The written folder and everything
 #              under it are excluded. For SMB servers that respond unreliably.
 #              To leave out a whole server, write '\\server\*'.
+# on_folder_gone: What happens when the folder shown in a tab disappears. "ancestor" (default)
+#              moves to the nearest parent folder that still exists; "close-tab" closes the tab
+#              (the last tab of a pane is not closed and moves to that parent instead).
 #
 # Write paths as literal strings enclosed in ' ' (with " ", \ is interpreted as an escape, and
 # the whole settings file breaks).
@@ -251,6 +318,22 @@ mode = "system"
 # debounce_ms = 300
 # max_items = 200000
 # excludes = ['\\unstable-server\share', 'Z:\*']
+# on_folder_gone = "close-tab"
+
+# --- Incremental search (jumping to an item by typing its name) -------------------------------
+# Typing a letter with a modifier key held jumps to the next item whose name matches. forward is
+# the modifier for the next item (default "Shift"), backward the one for the previous item
+# (default "Ctrl+Shift"). Ctrl / Alt / Shift and their combinations can be written, and "none"
+# stops using that direction. With the modifier you choose, all 26 letters become search, so the
+# key bindings on them can no longer be used (see docs/user/keyboard.md).
+# match_mode is "prefix" (default: the name starts with what you type) or "substring" (anywhere
+# in the name). match_mode can also be switched from "Search > Incremental search" in the
+# Settings dialog.
+#
+# [incremental_search]
+# forward = "Alt"
+# backward = "Alt+Shift"
+# match_mode = "substring"
 
 # --- migemo (incremental search of Japanese file names in Latin letters) ----------------------
 # Lets an in-list search that starts with Shift+[A-Z] (Shift is the default modifier key) match
@@ -286,7 +369,7 @@ mode = "system"
 # not kept here (the Settings dialog reads and writes the registry directly, under
 # "General > Startup").
 #
-# tray = true stores the window in the system tray instead of closing it (the tray icon is
+# With tray = true, closing stores the window in the system tray instead (the tray icon is
 # shown). hotkey is the global hotkey that brings the window to the front, and it uses the same
 # format as [keybindings] (a key name combined with Ctrl or Alt; Shift is allowed only together
 # with them). The reserved keys of [keybindings] (Ctrl+Shift+letter, Ctrl+Alt+letter and so on)
@@ -297,33 +380,77 @@ mode = "system"
 # tray = true
 # hotkey = "Ctrl+Shift+F9"
 
-# --- Attention (job completion and waiting for input, #2669) -----------------------------------
-# When all file operations have finished, or when an operation is waiting for your response
-# partway through, such as an overwrite confirmation or an archive password, this draws
-# attention to the window. Both are off by default.
-#
-# attention_flash_taskbar = true flashes the taskbar button when the window is not in front
-# (it stops when you bring the window to the front).
-# attention_restore_minimized = true restores the window to its original size if it is minimized.
+# --- File operations (copy, move, delete and their surroundings) -------------------------------
+# Every key below belongs to the one [file_operations] section (a section header may appear only
+# once in a file). Every key is optional, and an unwritten key keeps the behavior described as
+# its default. The details are in docs/user/configuration.md. In the Settings dialog, most of
+# them are under "File operations"; the two attention_ keys and parallel_transfers are under "Jobs",
+# unattended under "Confirmations > Unattended", and flatten_separator,
+# operation_log_max_entries, paste_name_format and clipboard_history_size are only here.
 #
 # [file_operations]
+#
+# Attention (job completion and waiting for input, #2669): when all file operations have
+# finished, or when an operation is waiting for your response partway through, such as an
+# overwrite confirmation or an archive password, this draws attention to the window. Both are
+# off by default. The first flashes the taskbar button when the window is not in front (it stops
+# when you bring the window to the front); the second restores the window if it is minimized.
 # attention_flash_taskbar = true
 # attention_restore_minimized = true
-
-# --- Virtual Trash (deletion at a destination with no Recycle Bin, #1434) ---------------------
-# For network shares, removable drives, SFTP / FTP, WebDAV, S3 and the like, where the Windows
-# Recycle Bin cannot be used, an item you delete is set aside in virtual-trash\ next to the exe,
-# so that Undo can put it back.
-# You can also change it from "File operations > Virtual Trash" in the Settings dialog.
 #
-# virtual_trash_days is the number of days to keep set-aside items (default 7, max 3650, 0 to
-# not use it). virtual_trash_max_mb is the upper limit (MiB) on the total that can be set aside
-# in one deletion (default 1024). A deletion that exceeds it stops without deleting anything and
-# points you to Shift+Delete.
-#
-# [file_operations]
+# Virtual Trash (deletion at a destination with no Recycle Bin, #1434): for network shares,
+# removable drives, SFTP / FTP, WebDAV, S3 and the like, where the Windows Recycle Bin cannot be
+# used, an item you delete is set aside in virtual-trash\ next to the exe, so that Undo can put
+# it back. virtual_trash_days is the number of days to keep set-aside items (default 7, max
+# 3650, 0 to not use it). virtual_trash_max_mb is the upper limit (MiB) on the total that can be
+# set aside in one deletion (default 1024). A deletion that exceeds it stops without deleting
+# anything and points you to Shift+Delete.
 # virtual_trash_days = 7
 # virtual_trash_max_mb = 1024
+#
+# Access permissions on copy / move (local drives only). The defaults behave like Explorer: a
+# copy takes only the permissions inherited from the destination, and a move within one drive
+# keeps its own. "preserve" carries the source's permissions; "reinherit" makes a move take the
+# destination's.
+# copy_acl = "inherit"       # "inherit" (default) / "preserve"
+# move_acl = "keep"          # "keep" (default) / "reinherit" / "preserve"
+#
+# Sets the modified time of copied / moved folders back to the source's (default false). When
+# you merge into an existing folder, that folder's own time is rewritten too.
+# preserve_dir_timestamps = true
+#
+# What to do when an item with the same name exists at the destination, decided in advance
+# instead of asking each time (unattended mode).
+# unattended = "off"         # "off" (default, ask each time) / "overwrite" / "skip" / "keep-both" / "newer"
+#
+# Runs copy / move / duplicate / compress / extract whose drives do not overlap at the same time
+# (default false: one at a time, in order).
+# parallel_transfers = true
+#
+# Reads the files again after a copy, or before deleting the source of a move across drives or
+# the cloud, and compares the contents by SHA-256 (both default false).
+# verify_after_copy = true
+# verify_after_move = true
+#
+# Modified times that differ by no more than this many seconds count as the same (default 2; 0
+# compares strictly). FAT drives and ZIP archives keep times only in 2-second steps.
+# timestamp_tolerance_secs = 2
+#
+# The character that joins folder names into the file name in "Copy / Move Flattening Folders"
+# (one character usable in a file name; default "_").
+# flatten_separator = "_"
+#
+# The number of records kept in operation_log.jsonl next to the exe (default 1000, max 100000,
+# 0 records nothing).
+# operation_log_max_entries = 1000
+#
+# The name (without the extension) of the file that "Paste from Clipboard" creates from text or
+# an image; %Y %m %d %H %M %S can be used.
+# paste_name_format = "clip_%Y%m%d_%H%M%S"
+#
+# The number of generations offered by "Paste from Clipboard History" (default 15, max 100, 0
+# keeps no history).
+# clipboard_history_size = 15
 
 # --- OAuth client information of cloud storage ------------------------------------------------
 # client_id is a public identifier, so it is stored in plain text.
@@ -344,17 +471,17 @@ mode = "system"
 # If tenant_id is unset or empty, it works with "common" (multi-tenant).
 # Specify a GUID or a domain only when you want to pin it to a specific tenant.
 # tenant_id = "common"
-# Cloud services are "disabled (hidden in the left pane)" by default. To show one, set
-# enabled = true (you can also switch it from "Network > Services" in the Settings dialog).
+# Cloud services are "disabled (hidden in the left pane)" by default. To show one, uncomment the
+# line below (you can also switch it from "Network > Services" in the Settings dialog).
 # enabled = true
 
 # OneDrive
-# OneDrive for Business authenticates with the same Azure tenant as [sharepoint], so on the
-# actual route [sharepoint].tenant_id is used ([onedrive].tenant_id is unused).
-# OneDrive Personal (a personal MSA) always pins the tenant to "consumers".
+# OneDrive for Business signs in together with SharePoint, so it uses the client_id and
+# tenant_id of [sharepoint] above. The client_id of [onedrive] is used only by OneDrive Personal
+# (a personal Microsoft account), which always uses the "consumers" tenant, so a tenant_id
+# written in [onedrive] is not used by either.
 [onedrive]
-# client_id = "YOUR_AZURE_APP_CLIENT_ID"
-# tenant_id = "common"
+# client_id = "YOUR_AZURE_APP_CLIENT_ID"   # OneDrive Personal only
 # enabled = true  # show OneDrive in the left pane (hidden by default)
 
 # Google Drive (Bring-your-own credentials)
@@ -383,6 +510,7 @@ mode = "system"
 # NextFiler does not bundle an App key for Dropbox, so you cannot sign in unless you set this line
 # (if it stays commented out, or is an empty string "", it is treated as unconfigured and a
 # message prompting registration appears).
+# Register "http://localhost:48484" as the redirect URI in the App Console (the port is fixed).
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
 # enabled = true  # show Dropbox in the left pane (hidden by default)
@@ -595,6 +723,10 @@ mode = "system"
 # [preview]
 # advance_across_folders = true   # continue viewing in the adjacent folder (default: false)
 # slideshow_interval_secs = 5    # slideshow auto-advance interval (seconds. default: 5, range: 1 to 3600)
+# excludes = ['\\*', 'L:\*', '*.pdf']   # not previewed automatically even when selected (default: none)
+#                                # An element with \ or a drive's : is a location (that folder and
+#                                # everything under it); one without is a file name pattern.
+#                                # Enclose paths in ' '.
 #
 # The state of the floating preview (#1443) is written to [window] by the app (you normally do
 # not need to write it by hand. Switch it with the commands toggle-preview-window /
@@ -603,16 +735,6 @@ mode = "system"
 # preview_floating = false       # show the side pane in a separate window (default: false)
 # preview_window_topmost = true  # keep the separate window always on top (default: true)
 # preview_window_bounds = { x = 100, y = 100, width = 640, height = 480 }   # separate window position and size (screen coordinates, physical px)
-
-# --- Bookmarks ---------------------------------------------------------------------------------
-# They are not included in this sample because they are personal data. If you add one from
-# "Bookmarks" in the app, it is saved in the following format (an array of inline tables).
-#
-# registered_folders = [
-#     { path = "C:\\Users\\user\\Documents", label = "Documents" },
-#     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
-#     { path = "D:\\Archive" },   # label is optional
-# ]
 
 # --- Tab colors and custom names (#1437) ------------------------------------------------------
 # The decorations you add with "Rename Tab…" and "Tab Color" in the tab's right-click menu are
@@ -679,10 +801,10 @@ mode = "system"
 #                 of a US layout
 #
 # Differences of the defaults by keyboard layout (#1529):
-#   On first launch the layout is detected, and
-#     keyboard_layout = "jis"      # or "us"
-#   is written at the top of the file (before any section). From then on this value is followed,
-#   and it is not rewritten even if you replace the keyboard.
+#   On first launch the layout is detected and written as the top-level key keyboard_layout
+#   ("jis" or "us"; the example is at the top of this file, because a top-level key must come
+#   before any section). From then on this value is followed, and it is not rewritten even if
+#   you replace the keyboard.
 #   With "us", the default of pinning (pin-folder) is = instead of ^ (the same position as the ^
 #   key of JIS), and ^ (the ' key on US) becomes free. A layout that is neither JIS nor US
 #   becomes "jis". If you delete that line and start again, the layout is detected again
@@ -741,36 +863,11 @@ mode = "system"
 # "Ctrl+I"      = "information"       #   attributes is A, changing attributes; information is I,
 #                                     #   Properties (the shell's property sheet) (#1528).
 #
-# --- Per-context bindings (#1351) ---
-#
-# A chord written flat in [keybindings] as above is redefined in both the list and the tree.
-# When you want to change it "only in the list" or "only in the tree", write it in the
-# subtables [keybindings.list] / [keybindings.tree] (a section with a name other than list /
-# tree is ignored).
-#   - A chord written in a section replaces only that context. The bindings of the opposite
-#     context do not change (a default binding that works in both contexts is re-pointed to the
-#     opposite side and stays)
-#   - They are layered in the order list → tree after the flat specification. If you write the
-#     same chord in both, the section wins
-#   - Setting the value to "" disables it for that context only
-#   - A command that can be used only in the opposite context (a list-only command in
-#     [keybindings.tree], for example) is ignored
-#   - A chord written in a section intercepts the key only in the view of the context it was
-#     written for. The flat specification and the default bindings intercept in both views as
-#     before (in the tree, a key that has a list-only binding is consumed and nothing happens)
-#
-# [keybindings.list]
-# "J"           = "copy-path"         # Assign J in the list only (J in the tree does not change)
-# "Ctrl+S"      = "copy-name"
-#
-# [keybindings.tree]
-# "H"           = "toggle-hidden"     # Assign H in the tree only
-#
 # --- Two-stroke bindings (#1351) ---
 #
 # If you write two chords separated by a space, it becomes a binding of "press the first stroke,
 # then press the second stroke" (up to two strokes. It can be written in the flat [keybindings]
-# and in the subtables above).
+# and in the per-context subtables below).
 #   - A key that cannot be written as the first stroke is a reserved key (see "Note" above)
 #   - The second stroke can be anything except Esc (Enter / Tab / digits / arrows / Ctrl+letter /
 #     Alt+letter are also fine)
@@ -789,19 +886,22 @@ mode = "system"
 # "J I"         = "information"       # Press J, then I for Properties
 # "J N"         = "new-folder"        # Press J, then N for a new folder
 #
-# Note: an old version cannot read subtables such as [keybindings.list]. If you open a
-# config.toml with a subtable written in it with an old version, loading the whole settings
-# fails and it starts with the defaults (the original file is set aside as config.toml.invalid).
+# --- Command names ---
 #
-# The command names are the same as the names the command palette (:) lists alongside its
+# The command names are the same as the names the command palette (:) shows next to its
 # candidates (#1355). The separators - and _ and upper / lower case are not distinguished
 # ("new-folder" and "new_folder" are the same). Aliases (cp, info, prop ...) can also be written
 # as they are (#1528). The spellings from before #1355 (nav_back, tab_new, view_tree,
 # tree_info ...) still work as they are, but use the current names when you write something new.
 #
 # The names you can write as the value are the **names of all commands** (#1530; whether there
-# is a default key does not matter). The list is always shown alongside the candidates that
-# appear when you open the command palette (:).
+# is a default key does not matter). The command palette lists only the commands that can run
+# where you are, and some commands are never listed there (rename-inline above is one), so it is
+# not the complete list of names. Aliases are accepted when you type them in the palette, but
+# they are not shown there. "Customize > Key bindings" in the Settings dialog lists every
+# command, but under its display name; typing a command name in its filter finds that command,
+# so it confirms a spelling without showing it. The names of the main commands are in
+# docs/user/keyboard.md.
 #
 # In addition, a registration in [[user_commands]] that has an alias can also be assigned by
 # name (#1344):
@@ -813,8 +913,37 @@ mode = "system"
 # alias or delete the registration, that key tells you "The user command it is assigned to was
 # not found".
 #
+# --- Per-context bindings (#1351) ---
+#
+# A chord written flat in [keybindings] as above is redefined in both the list and the tree.
+# When you want to change it "only in the list" or "only in the tree", write it in the
+# subtables [keybindings.list] / [keybindings.tree] (a section with a name other than list /
+# tree is ignored). Write them after all the flat bindings: a line below one of these headers
+# belongs to that subtable.
+#   - A chord written in a section replaces only that context. The bindings of the opposite
+#     context do not change (a default binding that works in both contexts is re-pointed to the
+#     opposite side and stays)
+#   - They are layered in the order list → tree after the flat specification. If you write the
+#     same chord in both, the section wins
+#   - Setting the value to "" disables it for that context only
+#   - A command that can be used only in the opposite context (a list-only command in
+#     [keybindings.tree], for example) is ignored
+#   - A chord written in a section intercepts the key only in the view of the context it was
+#     written for. The flat specification and the default bindings intercept in both views as
+#     before (in the tree, a key that has a list-only binding is consumed and nothing happens)
+#
+# Note: an old version cannot read subtables such as [keybindings.list]. If you open a
+# config.toml with a subtable written in it with an old version, loading the whole settings
+# fails and it starts with the defaults (the original file is set aside as config.toml.invalid).
+#
+# [keybindings.list]
+# "Y"           = "copy-path"         # Assign Y in the list only (Y in the tree does not change)
+# "Ctrl+S"      = "copy-name"
+#
+# [keybindings.tree]
+# "H"           = "toggle-hidden"     # Assign H in the tree only
+#
 # For the default bindings, see docs/user/keyboard.md.
-# You can check the names and aliases of all commands in the command palette (:).
 
 # --- Mouse gestures (#1436) ---
 #

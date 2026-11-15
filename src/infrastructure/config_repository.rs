@@ -1409,7 +1409,7 @@ unknown_key_kept_by_hand = 42
     /// Guarantees that a settings file copied straight from `config.toml.example` can actually be
     /// read (#1289). The example has no `[window]` and says "you may leave it empty", but back
     /// when `AppConfig.window` was required, **merely copying this file made the settings be
-    /// ignored entirely** (even `language = "ja"` had no effect).
+    /// ignored entirely** (even the `language = "ja"` it then had took no effect).
     ///
     /// The real file is pulled in with `include_str!`, so even if the example later drifts into
     /// a form that lacks a required field, this stops it.
@@ -1425,8 +1425,10 @@ unknown_key_kept_by_hand = 42
         fs::write(_temp_file.path(), example).expect("failed to write the test TOML");
 
         let config = repo.load();
+        // `language` is only a commented example (#3040): a copy used as it is must follow the
+        // Windows language instead of pinning the UI to Japanese.
+        assert_eq!(config.language, None);
         // The values written in the example are actually in effect.
-        assert_eq!(config.language, Some("ja".to_string()));
         let theme = config.theme.expect("[theme] could not be read");
         assert_eq!(theme.mode, "system");
         // The [window] that is not written is the default.
