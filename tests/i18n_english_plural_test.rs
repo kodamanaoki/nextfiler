@@ -35,38 +35,92 @@ const REFERENCE: &str = "en";
 const CATEGORIES: &[&str] = &["zero", "one", "two", "few", "many"];
 
 /// Words that end in `s` and follow a value without being a plural noun (`{ $drive } is …`).
-const NOT_NOUNS: &[&str] = &["as", "does", "exists", "has", "is", "its", "points", "this", "was"];
+const NOT_NOUNS: &[&str] = &[
+    "as", "does", "exists", "has", "is", "its", "points", "this", "was",
+];
 
 /// `(message, variable, reason)` that read correctly without a plural selector.
 const ALLOWED: &[(&str, &str, &str)] = &[
     // Reached only with two or more.
-    ("confirmation-delete-multiple", "count", "one item takes confirmation-delete-single"),
+    (
+        "confirmation-delete-multiple",
+        "count",
+        "one item takes confirmation-delete-single",
+    ),
     (
         "confirmation-delete-permanent-multiple",
         "count",
         "one item takes confirmation-delete-permanent-single",
     ),
-    ("dialog-attr-target-multiple", "count", "one item shows its name"),
-    ("error-connection-ambiguous", "count", "ambiguous means two or more connections"),
-    ("file-verify-verdict-match-multiple", "count", "one match takes file-verify-verdict-match"),
+    (
+        "dialog-attr-target-multiple",
+        "count",
+        "one item shows its name",
+    ),
+    (
+        "error-connection-ambiguous",
+        "count",
+        "ambiguous means two or more connections",
+    ),
+    (
+        "file-verify-verdict-match-multiple",
+        "count",
+        "one match takes file-verify-verdict-match",
+    ),
     ("info-title-multi", "count", "shown for two or more marks"),
     ("preview-multi", "count", "shown for two or more marks"),
-    ("toast-pinned-removed-count", "count", "one pin takes toast-pinned-removed"),
+    (
+        "toast-pinned-removed-count",
+        "count",
+        "one pin takes toast-pinned-removed",
+    ),
     // Constants, never one.
-    ("operation-log-detail-truncated", "limit", "MAX_SUBJECT_ITEMS (1000)"),
-    ("settings-virtual-trash-days-description", "default", "DEFAULT_VIRTUAL_TRASH_DAYS (7)"),
-    ("settings-virtual-trash-days-description", "max", "MAX_VIRTUAL_TRASH_DAYS (3650)"),
+    (
+        "operation-log-detail-truncated",
+        "limit",
+        "MAX_SUBJECT_ITEMS (1000)",
+    ),
+    (
+        "settings-virtual-trash-days-description",
+        "default",
+        "DEFAULT_VIRTUAL_TRASH_DAYS (7)",
+    ),
+    (
+        "settings-virtual-trash-days-description",
+        "max",
+        "MAX_VIRTUAL_TRASH_DAYS (3650)",
+    ),
     ("toast-tab-set-limit", "count", "TAB_SET_LIMIT (64)"),
-    ("settings-migemo-status-ready", "count", "the size of a Migemo dictionary"),
+    (
+        "settings-migemo-status-ready",
+        "count",
+        "the size of a Migemo dictionary",
+    ),
     // Not a counted noun.
-    ("bulk-create-error-width", "max", "Digits is the label of the field"),
-    ("error-credentials-not-configured", "service", "a service name, not a count"),
+    (
+        "bulk-create-error-width",
+        "max",
+        "Digits is the label of the field",
+    ),
+    (
+        "error-credentials-not-configured",
+        "service",
+        "a service name, not a count",
+    ),
     // Neutral wording: no noun takes the count.
     ("duplicate-selection", "count", "{$count} selected"),
-    ("file-verify-summary-failed", "count", "{$count} could not be read"),
+    (
+        "file-verify-summary-failed",
+        "count",
+        "{$count} could not be read",
+    ),
     ("status-selection", "count", "{$count} selected"),
     ("status-selection-simple", "count", "{$count} selected"),
-    ("virtual-trash-summary-unrestorable", "count", "{$count} of the selected items"),
+    (
+        "virtual-trash-summary-unrestorable",
+        "count",
+        "{$count} of the selected items",
+    ),
 ];
 
 /// One stretch of text with the values it shows, and the variables a plural selector around it has
@@ -229,15 +283,31 @@ fn english_counted_nouns_select_on_the_count() {
     let english = catalog(REFERENCE);
     let others = other_catalogs();
     // Guard against vacuity: a parse that finds nothing would pass.
-    assert!(english.len() >= 2_000, "only {} English messages", english.len());
+    assert!(
+        english.len() >= 2_000,
+        "only {} English messages",
+        english.len()
+    );
     let selected_elsewhere = others
         .iter()
-        .map(|other| other.values().filter(|m| !m.plural_selectors.is_empty()).count())
+        .map(|other| {
+            other
+                .values()
+                .filter(|m| !m.plural_selectors.is_empty())
+                .count()
+        })
         .max()
         .unwrap_or_default();
-    assert!(selected_elsewhere >= 50, "only {selected_elsewhere} plural selectors in any catalog");
     assert!(
-        english.values().filter(|m| !m.plural_selectors.is_empty()).count() >= 20,
+        selected_elsewhere >= 50,
+        "only {selected_elsewhere} plural selectors in any catalog"
+    );
+    assert!(
+        english
+            .values()
+            .filter(|m| !m.plural_selectors.is_empty())
+            .count()
+            >= 20,
         "the English catalog lost its plural selectors"
     );
 
@@ -290,20 +360,31 @@ after = { $count ->\n    [one] one\n   *[other] many\n} {$total} folders
     for entry in &resource.body {
         if let ast::Entry::Message(message) = entry {
             let mut collected = Message::default();
-            walk(message.value.as_ref().unwrap(), &BTreeSet::new(), &mut collected);
+            walk(
+                message.value.as_ref().unwrap(),
+                &BTreeSet::new(),
+                &mut collected,
+            );
             messages.insert(message.id.name.to_string(), collected);
         }
     }
     let pair = |id: &str, variable: &str| (id.to_string(), variable.to_string());
     assert_eq!(
         plural_nouns_after_values(&messages),
-        [pair("after", "total"), pair("bare", "count"), pair("two-words", "count")].into()
+        [
+            pair("after", "total"),
+            pair("bare", "count"),
+            pair("two-words", "count")
+        ]
+        .into()
     );
 
     let mut translated = BTreeMap::new();
     for id in ["bare", "neutral", "selected", "verb"] {
         let mut message = Message::default();
-        message.plural_selectors.insert(if id == "verb" { "drive" } else { "count" }.into());
+        message
+            .plural_selectors
+            .insert(if id == "verb" { "drive" } else { "count" }.into());
         translated.insert(id.to_string(), message);
     }
     assert_eq!(
