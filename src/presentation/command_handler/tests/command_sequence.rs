@@ -353,26 +353,37 @@ fn a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched() {
 /// of the Web is a nested message loop), so the step is a modal delivery that starts no job. Read
 /// by the rule for closed dialogs alone, every `execute` step would stop the sequence; the
 /// delivery must report that it handed the item over. A cancel at the warning opened nothing, so
-/// it stops, like a cancel of the shell's Recycle Bin confirmation (#3047).
+/// it stops, like a cancel of the shell's Recycle Bin confirmation (#3047). Any other failure is
+/// not shown to the user, so stopping on it would come with "Stopped after the execute dialog"
+/// for a dialog nobody saw; it moves on, as it did before #3073.
 #[test]
-fn an_execute_step_moves_on_only_when_the_shell_took_the_item() {
+fn an_execute_step_moves_on_unless_the_warning_was_cancelled() {
     use crate::tests::mocks::{CallLog, MockFileSystem};
 
-    for (cancelled, desc) in [
-        (false, "launched"),
-        (true, "cancelled at the security warning"),
-    ] {
+    // (the error the shell returns, whether the sequence must move on, description)
+    let cases: [(Option<fn() -> AppError>, bool, &str); 3] = [
+        (None, true, "launched"),
+        (
+            Some(|| AppError::OperationCancelled),
+            false,
+            "cancelled at the security warning",
+        ),
+        (
+            Some(|| AppError::PathNotFound("C:\\a.txt".to_string())),
+            true,
+            "failed without a dialog",
+        ),
+    ];
+    for (error, moves_on, desc) in cases {
         let mut setup = TestSetup::new();
         let calls = seed(&mut setup);
         let shell = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
-        if cancelled {
+        if let Some(make) = error {
             shell
                 .execute_errors
                 .lock()
                 .unwrap()
-                .insert(std::path::PathBuf::from("C:\\a.txt"), || {
-                    AppError::OperationCancelled
-                });
+                .insert(std::path::PathBuf::from("C:\\a.txt"), make);
         }
         setup.state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -390,63 +401,70 @@ fn an_execute_step_moves_on_only_when_the_shell_took_the_item() {
         );
         advance(&mut setup);
 
-        if cancelled {
+        if moves_on {
+            assert!(
+                selected_all(&calls),
+                "{desc}: the sequence stopped although nothing was cancelled"
+            );
+        } else {
             assert!(
                 setup.state.ui.command_sequence.is_none(),
                 "{desc}: the sequence remained after the warning was cancelled"
             );
             assert!(!selected_all(&calls), "{desc}: the next step ran");
-        } else {
-            assert!(
-                selected_all(&calls),
-                "{desc}: the sequence stopped although the item was opened"
-            );
         }
     }
 }
 
-/// When the window is closed inside the security warning of an `execute` step, the delivery
-/// must not write to the sequence (#3073) — the counterpart of
-/// [`a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched`].
+/// When the window is closed inside the security warning of an `execute` or `edit` step, the
+/// delivery must not write to the sequence (#3073) — the counterpart of
+/// [`a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched`]. Reporting the
+/// step as done is the follow-up of both; it must not run once the window is gone.
 #[test]
-fn a_window_closed_inside_an_execute_steps_warning_leaves_the_sequence_untouched() {
+fn a_window_closed_inside_a_launch_steps_warning_leaves_the_sequence_untouched() {
     use crate::tests::mocks::{CallLog, MockFileSystem};
     use crate::tests::modal_pump::simulate_window_destroyed;
 
-    let mut setup = TestSetup::new();
-    let calls = seed(&mut setup);
-    let shell = Arc::new(
-        MockFileSystem::new(vec!["C:\\"])
-            .shell_actionable()
-            .on_shell_dialog(simulate_window_destroyed),
-    );
-    setup.state.ui.pane_manager.panes[0]
-        .active_tab_mut()
-        .navigator
-        .set_current_fs_for_test(shell.clone());
-    start(&mut setup, &["execute", "select-all"]);
+    for step in ["execute", "edit"] {
+        let mut setup = TestSetup::new();
+        let calls = seed(&mut setup);
+        let shell = Arc::new(
+            MockFileSystem::new(vec!["C:\\"])
+                .shell_actionable()
+                .on_shell_dialog(simulate_window_destroyed),
+        );
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(shell.clone());
+        start(&mut setup, &[step, "select-all"]);
 
-    advance_pumped(&mut setup);
+        advance_pumped(&mut setup);
 
-    assert!(
-        shell
-            .get_calls()
-            .contains(&CallLog::Execute(std::path::PathBuf::from("C:\\a.txt"))),
-        "the step did not reach the shell"
-    );
-    assert!(
-        !CommandSequenceController::halted_for_test(&setup.state),
-        "the delivery exit wrote to the sequence after the window was gone"
-    );
-    assert!(
-        !CommandSequenceController::accomplished_for_test(&setup.state),
-        "the delivery reported the step as done after the window was gone (the follow-up ran on \
-         the freed state)"
-    );
-    assert!(
-        !selected_all(&calls),
-        "the next step ran inside the delivery"
-    );
+        let path = std::path::PathBuf::from("C:\\a.txt");
+        let reached = match step {
+            "execute" => CallLog::Execute(path),
+            _ => CallLog::Edit(path),
+        };
+        assert!(
+            shell.get_calls().contains(&reached),
+            "{step}: the step did not reach the shell: {:?}",
+            shell.get_calls()
+        );
+        assert!(
+            !CommandSequenceController::halted_for_test(&setup.state),
+            "{step}: the delivery exit wrote to the sequence after the window was gone"
+        );
+        assert!(
+            !CommandSequenceController::accomplished_for_test(&setup.state),
+            "{step}: the delivery reported the step as done after the window was gone (the \
+             follow-up ran on the freed state)"
+        );
+        assert!(
+            !selected_all(&calls),
+            "{step}: the next step ran inside the delivery"
+        );
+    }
 }
 
 /// A step that started a job waits for its completion and the re-enumeration before moving on to

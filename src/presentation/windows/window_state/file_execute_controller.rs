@@ -209,12 +209,6 @@ impl EditPlan {
         self.confirm_from
             .is_some_and(|threshold| self.target_count() >= threshold)
     }
-
-    /// Whether the plan hands the items to the shell's `edit` verb (as opposed to the configured
-    /// editor, which is started with `CreateProcessW` and shows no dialog in this process).
-    fn goes_through_the_shell(&self) -> bool {
-        matches!(self.method, EditLaunch::Verb { .. })
-    }
 }
 
 /// The first failure of a run of launches, after **all of them** ran (see
@@ -341,14 +335,16 @@ impl FileExecuteController {
                 // The `edit` verb can show the security warning of a file with the Mark of the
                 // Web, whose nested message loop may destroy the window (#3073): post it. The
                 // configured editor is started with `CreateProcessW`, which shows nothing here.
-                if plan.goes_through_the_shell() {
-                    Self::post_shell_launch(window, ShellLaunch::Edit(Box::new(plan)));
-                    return;
-                }
-                if let EditLaunch::Editor { command, launches } = &plan.method
-                    && let Err(error) = Self::launch_in_editor(command, launches)
-                {
-                    Self::notify_error(window, &error);
+                // One exhaustive `match`: a new launch method must decide which side it is on.
+                match &plan.method {
+                    EditLaunch::Verb { .. } => {
+                        Self::post_shell_launch(window, ShellLaunch::Edit(Box::new(plan)));
+                    }
+                    EditLaunch::Editor { command, launches } => {
+                        if let Err(error) = Self::launch_in_editor(command, launches) {
+                            Self::notify_error(window, &error);
+                        }
+                    }
                 }
             }
             // Rejections are handled in one exhaustive `match`. If the arms were split and the gap
@@ -450,9 +446,11 @@ impl FileExecuteController {
     /// shell returns, nothing that needs the state is done**.
     ///
     /// The follow-up, when the window is still there: the focus goes back to the list for an open
-    /// or an edit (the warning took it; `X` used to do this right after the call), a built-in command sequence (#1536) is told that the step did its work
-    /// (it starts no job), and a fetched copy gets its toast. The cleanup of a fetched copy whose
-    /// launch was cancelled or failed needs no state and is done either way.
+    /// (the warning took it; `X` did this right after the call before #3073, and from the list —
+    /// Enter, a double-click — it is already there), a built-in command sequence (#1536) is told
+    /// that the step did its work (it starts no job), and a fetched copy gets its toast. The
+    /// cleanup of a fetched copy whose launch was cancelled or failed needs no state and is done
+    /// either way.
     ///
     /// # Safety
     ///
@@ -476,13 +474,19 @@ impl FileExecuteController {
         let hwnd = Some(window.0 as isize);
         let (launched, toast, refocus) = match launch {
             ShellLaunch::Open { fs, target } => {
-                // The result is not reported (as before #3073). A cancel at the warning is not a
-                // failure, and the other failures are a separate matter.
+                // The result is not reported (as before #3073). For a command sequence only a
+                // cancel at the warning stops the step: the other failures are not shown, so a
+                // stop would come with "Stopped after the execute dialog" for a dialog nobody
+                // saw — before #3073 the sequence moved on past them, and it still does.
                 let result = match fs.as_shell_actionable() {
                     Some(shell_fs) => shell_fs.execute(&target, hwnd),
                     None => Err(AppError::ExternalOpenUnavailable),
                 };
-                (result.is_ok(), None, true)
+                (
+                    !matches!(result, Err(AppError::OperationCancelled)),
+                    None,
+                    true,
+                )
             }
             ShellLaunch::Edit(plan) => {
                 let result = Self::run_edit_plan(*plan, window);
@@ -490,7 +494,8 @@ impl FileExecuteController {
                 if let Err(error) = result {
                     Self::notify_error(window, &error);
                 }
-                (ok, None, true)
+                // `E` did not move the focus after launching (as before).
+                (ok, None, false)
             }
             ShellLaunch::FetchedCopy { fs, pending } => {
                 let result = match fs.as_shell_actionable() {
@@ -4220,7 +4225,9 @@ mod tests {
     }
 
     /// Closing the main window while the shell's security warning is up must not leave the
-    /// follow-up of `X` / `E` running on the freed state (#3073).
+    /// follow-up of `X` running on the freed state (#3073). `E` has no focus follow-up; its
+    /// window-closed case is pinned on the command sequence
+    /// (`a_window_closed_inside_a_launch_steps_warning_leaves_the_sequence_untouched`).
     ///
     /// For a file with the Mark of the Web, `ShellExecuteExW` waits in a nested message loop in
     /// which `WM_CLOSE` -> `WM_DESTROY` frees `WindowState`. `X` held `&mut WindowState` across
@@ -4235,12 +4242,7 @@ mod tests {
         use crate::presentation::windows::window_state::FocusedPane;
         use crate::tests::modal_pump::simulate_window_destroyed;
 
-        for (verb, closed) in [
-            ("execute", false),
-            ("execute", true),
-            ("edit", false),
-            ("edit", true),
-        ] {
+        for closed in [false, true] {
             let view = crate::tests::mocks::MockListView::new();
             view.model_items.lock().unwrap().push(file_item("a.bat"));
             *view.selected_index.lock().unwrap() = Some(0);
@@ -4266,16 +4268,12 @@ mod tests {
             state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(view));
             state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-            with_modal_pump(&mut state, |s, w| match verb {
-                "execute" => FileExecuteController::handle_execute_file(s, 0, w),
-                _ => FileExecuteController::handle_edit_file(s, 0, w),
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::handle_execute_file(s, 0, w)
             });
 
-            let desc = format!("{verb}, window closed: {closed}");
-            let reached = match verb {
-                "execute" => CallLog::Execute(PathBuf::from(r"C:\a.bat")),
-                _ => CallLog::Edit(PathBuf::from(r"C:\a.bat")),
-            };
+            let desc = format!("window closed: {closed}");
+            let reached = CallLog::Execute(PathBuf::from(r"C:\a.bat"));
             assert!(
                 fs.get_calls().contains(&reached),
                 "{desc}: the shell was not called: {:?}",
