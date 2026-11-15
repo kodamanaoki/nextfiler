@@ -502,6 +502,19 @@ impl TreeController {
         state.ui.tree_view_state.hidden_sections != Self::hidden_section_roots(config)
     }
 
+    /// Whether the tree has to be rebuilt to follow `[tags] enabled` of `config` (#3031): the
+    /// Tags section exists only while tags are enabled.
+    ///
+    /// It compares with the value the current model was built with, not with whether the Tags
+    /// heading is on the tree, because a hidden Tags section (#2999) is absent too — that case
+    /// belongs to [`hidden_sections_changed`](Self::hidden_sections_changed).
+    pub fn tags_enabled_changed(
+        state: &WindowState,
+        config: &crate::domain::config::AppConfig,
+    ) -> bool {
+        state.ui.tree_view_state.tags_disabled == config.tags_enabled()
+    }
+
     /// Whether the cloud service roots on the tree disagree with what `config` would build
     /// (#639 / #779): a service root is expected exactly when the service is enabled **and the
     /// Cloud section is not hidden** (#2999).
@@ -6215,6 +6228,36 @@ mod tests {
             &config_hiding(&[WSL_ROOT_PATH, "nosuch://"])
         ));
         assert!(TreeController::hidden_sections_changed(
+            &state,
+            &crate::domain::config::AppConfig::default()
+        ));
+    }
+
+    /// A settings change asks for a rebuild only when `[tags] enabled` differs from the value the
+    /// tree was built with (#3031).
+    ///
+    /// **Fails when**: turning tags off or on is missed (the Tags section stays, or does not come
+    /// back, until a restart) or reported when nothing changed (every save collapses the tree).
+    #[test]
+    fn tags_enabled_changed_compares_with_the_applied_state() {
+        let tags_off = || {
+            let mut config = crate::domain::config::AppConfig::default();
+            config.tags = Some(crate::domain::config::TagConfig {
+                enabled: Some(false),
+            });
+            config
+        };
+
+        let (mut state, _fs) = create_test_state();
+        assert!(!TreeController::tags_enabled_changed(
+            &state,
+            &crate::domain::config::AppConfig::default()
+        ));
+        assert!(TreeController::tags_enabled_changed(&state, &tags_off()));
+
+        state.ui.tree_view_state.tags_disabled = true;
+        assert!(!TreeController::tags_enabled_changed(&state, &tags_off()));
+        assert!(TreeController::tags_enabled_changed(
             &state,
             &crate::domain::config::AppConfig::default()
         ));

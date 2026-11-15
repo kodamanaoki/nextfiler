@@ -100,6 +100,9 @@ impl MainWindowInitializer {
         // a path inside a hidden section neither fails nor re-creates the node.
         let visible = |root_path: &str| !config.window.is_tree_section_hidden(root_path);
         state.ui.tree_view_state.hidden_sections = TreeController::hidden_section_roots(&config);
+        // Recorded for the same reason (#3031): the Tags section below also depends on
+        // `[tags] enabled`, and a settings change has to know what this model was built with.
+        state.ui.tree_view_state.tags_disabled = !config.tags_enabled();
 
         // Adds an SVG as a custom icon (with an in-view cache; it does not grow on rebuild). Shared
         // by the Pinned section heading (114) and the cloud section heading / services
@@ -1201,6 +1204,49 @@ mod tests {
             ],
             "the applied set is recorded in section_specs() order"
         );
+    }
+
+    /// Turning tags off and on again and rebuilding drops and restores the Tags section, and the
+    /// applied value follows each time (#3031).
+    ///
+    /// **Fails when**: `build_tree_roots` stops recording `tags_disabled` (or records it stale),
+    /// so a settings change cannot see the switch, or stops leaving the section out for disabled
+    /// tags.
+    #[test]
+    fn build_tree_roots_follows_tags_enabled() {
+        use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
+
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo.clone());
+        state.ui.tree_view_state.view = Some(Box::new(
+            crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
+        ));
+
+        let set_tags = |enabled: bool| {
+            let mut config = repo.load();
+            config.tags = Some(crate::domain::config::TagConfig {
+                enabled: Some(enabled),
+            });
+            repo.save(&config).expect("failed to save config");
+        };
+
+        set_tags(false);
+        MainWindowInitializer::rebuild_tree_roots(&mut state);
+        assert!(
+            !root_paths(&state).iter().any(|r| r == TAG_ROOT_PATH),
+            "disabled tags must leave the Tags section out"
+        );
+        assert!(state.ui.tree_view_state.tags_disabled);
+
+        set_tags(true);
+        MainWindowInitializer::rebuild_tree_roots(&mut state);
+        assert!(
+            root_paths(&state).iter().any(|r| r == TAG_ROOT_PATH),
+            "enabled tags must bring the Tags section back"
+        );
+        assert!(!state.ui.tree_view_state.tags_disabled);
     }
 
     /// Hiding the always-present sections (Home, Pinned, Drives) removes them too, and the shell
