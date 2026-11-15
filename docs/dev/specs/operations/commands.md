@@ -1728,7 +1728,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     reported in a modal with the [Delete Permanently](#delete-permanently) (`Shift+Delete`) guidance,
     as for a name the shell cannot address. On a location without a Recycle Bin (UNC, network, removable
     drive) it is not removed, because the Virtual Trash takes it. **A folder that contains such items**
-    makes Windows ask whether to delete permanently; answering No keeps the folder (it is then reported as not deleted). A route that does not
+    makes Windows ask whether to delete permanently; answering No keeps the folder and ends the delete as cancelled. A route that does not
     ask first (the source deletion after a cross-drive move, Undo removing copies, folder sync's
     extras, link Undo) still deletes an item of 260 characters or more permanently and silently.
   - While deleting, a progress dialog is shown and interrupting (canceling) is possible.

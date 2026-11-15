@@ -14,8 +14,10 @@
 //! | File, full path ≥ 260 | **Permanent, silent** | **Permanent, silent** (no question) |
 //! | Short folder, a descendant ≥ 260 | **Permanent, silent** | "Delete Folder" question; No keeps it |
 //!
-//! The question answered "No" leaves the folder with `PerformOperations()` returning `Ok` and no
-//! failure outcome in the sink; the app reads `GetAnyOperationsAborted` and reports it as not deleted.
+//! The question answered with a posted `IDNO` (as here) leaves the folder with `PerformOperations()`
+//! returning `Ok` and no failure outcome in the sink; the app reads `GetAnyOperationsAborted` and
+//! reports it as not deleted (`ItemsNotDeleted`). Pressing the "No" button in the running app (a
+//! single-item question) returned a cancellation instead (operation log `cancelled`).
 //!
 //! These tests press the shell's dialog themselves, but only dialogs owned by **the test's own
 //! thread**, and every item lives under a [`recycle_bin::temp_dir`], which reclaims whatever reached
@@ -145,12 +147,13 @@ fn trash_answering(folder: &Path, answer: usize) -> (Vec<String>, bool, bool) {
     clicker.join().expect("clicker");
     drop(guard);
     let seen = seen.lock().unwrap().clone();
+    println!("  result={:?}", result.as_ref().map(|_| ()));
     (seen, result.is_ok(), folder.exists())
 }
 
 /// A short folder whose descendant is too long for the Recycle Bin: with `FOF_WANTNUKEWARNING`
-/// the shell asks, and "No" keeps the folder. The shell itself returns `Ok` with no failure
-/// outcome, so the app reports the folder as not deleted (from `GetAnyOperationsAborted`) —
+/// the shell asks, and "No" (a posted `IDNO`) keeps the folder. The shell itself returns `Ok` with
+/// no failure outcome, so the app reports the folder as not deleted (from `GetAnyOperationsAborted`) —
 /// otherwise a cross-FS move would record its source as gone.
 ///
 /// The descendant lengths cover the boundary: 259 is not asked about (it reaches the Recycle Bin),

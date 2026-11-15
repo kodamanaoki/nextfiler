@@ -1322,9 +1322,11 @@ fn run_delete_into(
     // the first pass (#1450).
     let mut elevation_targets: Vec<PathBuf> = Vec::new();
     // Whether the first pass reported an aborted operation without failing as a whole
-    // (`GetAnyOperationsAborted`). Answering "No" to the shell's question before a permanent
-    // deletion (`FOF_WANTNUKEWARNING`, #3048) ends this way: `PerformOperations()` is `Ok`, the sink
-    // reports no failure, and the item is still there.
+    // (`GetAnyOperationsAborted`). Declining the shell's question before a permanent deletion
+    // (`FOF_WANTNUKEWARNING`, #3048) can end this way: `PerformOperations()` is `Ok`, the sink
+    // reports no failure, and the item is still there (measured when the dialog was answered with a
+    // posted `IDNO`; pressing the "No" button of a single-item question returned a cancellation
+    // instead, which the `is_cancelled` branch handles).
     let mut any_aborted = false;
 
     // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
@@ -1608,9 +1610,11 @@ fn delete_flags(
 /// folder whose own path is short but whose descendants reach `MAX_PATH` vanished without reaching
 /// the Recycle Bin. With `FOF_WANTNUKEWARNING` the shell shows "Delete Folder — the folder contains
 /// items whose names are too long for the Recycle Bin" (from a descendant of 260 code units; 259
-/// is recycled without a question); "Yes" deletes it, "No" leaves the folder in place with
-/// `PerformOperations()` returning `Ok` and no failure outcome — only `GetAnyOperationsAborted`
-/// tells, and `run_delete_into` reports the folder as not deleted from it. Spotting that case
+/// is recycled without a question); "Yes" deletes it, "No" leaves the folder in place. Pressing
+/// "No" in the app made `PerformOperations()` return a cancellation (the job ends as cancelled);
+/// answering with a posted `IDNO` returned `Ok` with no failure outcome, which only
+/// `GetAnyOperationsAborted` tells — `run_delete_into` reports the folder as not deleted from it.
+/// Either way the caller sees an error, never "gone". Spotting that case
 /// ourselves would mean walking every subtree before the delete.
 ///
 /// An item **whose own path** reaches `MAX_PATH` is deleted permanently even with this flag (no
