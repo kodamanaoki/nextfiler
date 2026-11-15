@@ -434,14 +434,31 @@ With a probe that removed the declaration (= reproducing a machine with the regi
 
 | Shell-based feature | Call | Result in a process that is not long-path aware |
 | --- | --- | --- |
-| Rename / delete (including sending to the Recycle Bin) / copy / move | `RenameItem` / `DeleteItem` / `CopyItem` of `IFileOperation` | Works (really works) |
+| Rename / delete (the item disappears) / copy / move | `RenameItem` / `DeleteItem` / `CopyItem` of `IFileOperation` | Works (really works) |
+| **Sending to the Recycle Bin** (`FOF_ALLOWUNDO`) | `DeleteItem` of `IFileOperation` | **Does not reliably work: an item whose full path is `MAX_PATH` (260) UTF-16 units or more is deleted permanently and silently** (no `$R` entry, no error). It does not depend on the manifest or `LongPathsEnabled`: the Issue #3048 measurement (below) was taken with `LongPathsEnabled=1` |
 | Properties, default actions, context menu | `SHParseDisplayName` / `ILCreateFromPathW` / `IContextMenu` | Works |
 | Icons, thumbnails, sync status column | `SHGetFileInfoW` / `IShellItemImageFactory` / `SHGetPropertyStoreFromParsingName` | Works |
 | **Creating a new folder** | `IFileOperation::NewItem` | **`PerformOperations()` returns `Ok` but nothing is created** |
 
 So only `local_filesystem::crud::create_dir` uses `std::fs::create_dir` (the reason is in that function's doc comment). With this, creation is aligned to the same family as `create_file`. Only when access is denied in a place that needs administrator privileges is it redone with `NewItem` to elevate (#2344. [UAC elevation §7](../operations/elevation.md#7-new-folder--new-file)), but a path of `MAX_PATH` or more is not routed to that path.
 
-That read, rename, delete, and transfer work is **a measurement, not a contract**. Nor is it "works because it is set aside to an 8.3 short name" — it worked even in a deep tree where the 8.3 short form is 314 characters (= over 260 even after setting aside), and the shell resolved it in the long form. It is not documented behavior, so **we do not write "long paths supported"**. At the same time, **we also do not** carry out a rework that falls back to a non-shell route such as `MoveFileExW` on this ground (Undo #563, overwrite confirmation #576, and losing shell notification) — no symptom worth the price has been measured.
+That read, rename, delete (as "the item disappears"), and transfer work is **a measurement, not a contract**. Nor is it "works because it is set aside to an 8.3 short name" — it worked even in a deep tree where the 8.3 short form is 314 characters (= over 260 even after setting aside), and the shell resolved it in the long form. It is not documented behavior, so **we do not write "long paths supported"**. At the same time, **we also do not** carry out a rework that falls back to a non-shell route such as `MoveFileExW` on this ground (Undo #563, overwrite confirmation #576, and losing shell notification) — no symptom worth the price has been measured.
+
+**Sending to the Recycle Bin is the exception (Issue #3048).** The #1705 measurement only confirmed that the item disappeared, not that it reached the Recycle Bin. Measured on Windows 11 26300 / local NTFS / `LongPathsEnabled=1` (2026-11-15), through the app's own route (`LocalFileSystem::delete_items_partial`, flags `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI`):
+
+| Item | Without `FOF_WANTNUKEWARNING` | With `FOF_WANTNUKEWARNING` |
+| --- | --- | --- |
+| File, full path 259 UTF-16 units | Recycle Bin | Recycle Bin |
+| File, full path 260 or more | **Permanent, silent** (no `$R`, no error) | **Still permanent, silent** (no question) |
+| Short folder (68 characters) with a descendant of 261 or more | **Permanent, silent** (the whole folder) | The shell asks "contains items whose names are too long for the Recycle Bin, delete permanently?"; No keeps the folder and `PerformOperations()` returns `Ok`; Yes deletes it |
+
+What the app does now:
+
+- `win32_path::exceeds_recycle_bin_path_limit(path)` is true for a full path of `MAX_PATH` or more UTF-16 units. `LocalFileSystem::can_move_to_trash` (via `can_move_to_trash_with`) returns false for such a path on a location that has a Recycle Bin, so the UI (`split_off_untrashable`) removes it from a normal delete before the confirmation and reports it with `AppError::UntrashableName` and the `Shift+Delete` guidance. On UNC / network / removable drives it stays true, because the delete job sets those items aside in the Virtual Trash (#1434).
+- `crud::delete_flags` adds `FOF_WANTNUKEWARNING` to `DeleteMode::Trash` when `crud::asks_before_permanent` is true (the request has at least one item on a location with a Recycle Bin), so a folder with over-long descendants makes the shell ask before deleting permanently. The elevation retry (second pass) carries the same decision.
+- The live measurements are kept as `#[ignore]` checks in `local_filesystem/long_path_trash_probe.rs`.
+
+Not covered: an item whose own path is 260 or more, deleted by a route that does not go through the UI decision — the source deletion after a cross-file-system move, Undo removing the products (copies), mirror-sync `delete_extras`, and `UndoLinksJob` — is still deleted permanently and silently. (A folder with long descendants gets the shell question on those routes too, since the flag is in the shared `delete_flags`.)
 
 **The converted form is closed inside the call site.** An API that returns a path, like `GetLongPathNameW`, returns it with `\\?\` still attached, so it is restored with `win32_path::strip_verbatim_prefix()` before going out. If it leaked, the shape of the paths the app holds would change per route, and the matching of `transfer::match_key` (the app-side path) against the shell's `SIGDN_FILESYSPATH` (ordinary form) would not match a single item.
 

@@ -67,7 +67,7 @@ The capability answers that steer the job layer are fixed for this file system:
 | --- | --- | --- |
 | `supports_permanent_delete` | `true` | Removing `FOF_ALLOWUNDO` guarantees the item is not in the Recycle Bin (#862) |
 | `supports_virtual_trash(path)` | `true` for UNC paths, network drives and removable drives | The shell's Recycle Bin is not available there, so a delete would be permanent (#1434; §5.4) |
-| `can_move_to_trash(path)` | `false` for a path with a name the shell cannot address | The Recycle Bin is a shell feature (#1706) |
+| `can_move_to_trash(path)` | `false` for a path with a name the shell cannot address, or a full path of `MAX_PATH` (260) UTF-16 units or more on a location with a Recycle Bin. Stays `true` on UNC paths, network drives and removable drives | The Recycle Bin is a shell feature (#1706). The shell deletes a too-long path permanently and silently (#3048; §5.2); on the locations without a Recycle Bin the Virtual Trash takes the item (#1434) |
 | `native_move_rewrites_data(srcs, dest)` | `true` when any source is on another volume than `dest` | The shell carries out such a move as a copy plus a delete (#2621; §2.4) |
 | `supports_exclusive_create` | `true` | `create_file` opens with `create_new` (#1391) |
 | `timestamp_change_support` | `All` | `SetFileTime` sets creation, modification and access times (#939) |
@@ -274,7 +274,11 @@ and without it for permanent deletion (`DeleteMode::Permanent`):
 "replace an existing item with a link" job (`replace_existing_with_link`), which deletes the item it
 set aside, or removes the new link when it rolls back, and must not raise UAC midway.
 
-The confirmation is the app's own (the shell's is suppressed by `FOF_NOCONFIRMATION`); see
+The confirmation is the app's own (the shell's is suppressed by `FOF_NOCONFIRMATION`), with one
+exception: `DeleteMode::Trash` adds `FOF_WANTNUKEWARNING` when `crud::asks_before_permanent` is true
+(the request has at least one item on a location with a Recycle Bin), so the shell asks before it
+permanently deletes a folder that contains items too long for the Recycle Bin (#3048; §5.2). The
+elevation retry carries the same decision. See
 [Command Specification](../operations/commands.md#delete).
 
 ### 5.2 Names the shell cannot address
@@ -290,6 +294,22 @@ by a shell part that has not run yet. It does **not** make the request all-or-no
 deletion runs even when the shell part failed or left items behind (a lock, a denial), and the
 result then carries both the items deleted on either route and the error. A cancel is checked by
 the direct part itself, between items.
+
+Paths too long for the Recycle Bin (#3048). Measured on Windows 11 26300 / local NTFS /
+`LongPathsEnabled=1` (2026-11-15): with `FOF_ALLOWUNDO` the shell deletes a file whose full path is
+260 UTF-16 units or more **permanently and silently** (259 goes to the Recycle Bin), and does the
+same to a short folder that has a descendant of 261 or more. `FOF_WANTNUKEWARNING` makes the shell
+ask only in the folder case (No keeps the folder and the call still returns `Ok`); a file of 260 or
+more is deleted without a question either way. So:
+
+- `can_move_to_trash` is false for a path where `win32_path::exceeds_recycle_bin_path_limit` holds,
+  on a location with a Recycle Bin (UNC / network / removable stay true: the Virtual Trash takes
+  them, §5.4). The UI removes such an item before the confirmation and reports it with
+  `AppError::UntrashableName` (the same `Shift+Delete` guidance as above).
+- For a folder with long descendants the shell's question is the guard (§5.1).
+- Not covered: an item whose own path is 260 or more deleted by a route that skips the UI decision
+  (the source deletion after a cross-file-system move, Undo removing copies, mirror-sync
+  `delete_extras`, `UndoLinksJob`) is still deleted permanently and silently.
 
 ### 5.3 Results and partial failure
 

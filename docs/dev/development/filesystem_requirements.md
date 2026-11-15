@@ -339,7 +339,8 @@ Declarations and entry points that have defaults and are overridden only by the 
   renames on its own, if another item is there it stops with `AlreadyExists` without calling the restore.
   Permanent deletion (`delete_items_permanently`) is not put on this route.
   `can_move_to_trash(path)` (#1706, default true) is a declaration **per item**, and on local it makes false an item that cannot be sent to the Recycle Bin because of the shape of its name
-  (a trailing period / space, a bare reserved device name).
+  (a trailing period / space, a bare reserved device name), and also a path too long for the Recycle Bin
+  (a full path of `MAX_PATH` (260) UTF-16 units or more on a location that has a Recycle Bin; the shell would delete it permanently and silently, #3048).
 - `native_move_rewrites_data(srcs, dest)` (#2621, default `false`) — whether a native move is effectively
   "copy and delete". If true, a verified move goes the route "copy → verify → delete only the sources that matched".
   Local is true when any of the sources is on a different volume from the destination. When unsure, true (it only gets slower and the source is not lost).

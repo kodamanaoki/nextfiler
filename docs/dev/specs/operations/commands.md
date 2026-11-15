@@ -1723,6 +1723,14 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     deletion of a folder: if there is a reparse point underneath, only the link is removed and it does
     not descend to the link target.
   - A delete confirmation dialog is shown.
+  - **An item whose full path is 260 characters or more cannot go through the Recycle Bin** (Windows deletes
+    it permanently and silently, #3048). It is removed from a normal delete **before the confirmation** and
+    reported in a modal with the [Delete Permanently](#delete-permanently) (`Shift+Delete`) guidance,
+    as for a name the shell cannot address. On a location without a Recycle Bin (UNC, network, removable
+    drive) it is not removed, because the Virtual Trash takes it. **A folder that contains such items**
+    makes Windows ask whether to delete permanently; answering No keeps the folder. A route that does not
+    ask first (the source deletion after a cross-drive move, Undo removing copies, folder sync's
+    extras, link Undo) still deletes an item of 260 characters or more permanently and silently.
   - While deleting, a progress dialog is shown and interrupting (canceling) is possible.
   - **For items that require administrator permission, the shell's elevation prompt (UAC) is shown
     after the rest has been deleted** (#1450). Items for which the user did not continue are reported as
