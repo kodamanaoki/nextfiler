@@ -1666,8 +1666,14 @@ mod tests {
 
         let share_key = Path::new(r"\\server\share\a.txt");
         let share = PathProbeFs(vec![
-            (PathBuf::from(r"\\server\share\a.txt"), missing as PathProbeAnswer),
-            (PathBuf::from(r"\\server\share\"), missing as PathProbeAnswer),
+            (
+                PathBuf::from(r"\\server\share\a.txt"),
+                missing as PathProbeAnswer,
+            ),
+            (
+                PathBuf::from(r"\\server\share\"),
+                missing as PathProbeAnswer,
+            ),
         ]);
         assert!(
             !is_confirmed_missing(&share, share_key),
@@ -1679,23 +1685,36 @@ mod tests {
     /// kept, and a missing file on an existing drive is still swept (#3032).
     ///
     /// The second half guards the over-fix that makes every local key "unknown".
+    ///
+    /// The letter is taken from the low end, outside `Q..=Z`: other tests in this binary (and
+    /// `cargo test` in other worktrees — DOS devices are per logon session) really assign free
+    /// letters with `DefineDosDeviceW`, `dos_device::Mounted` from the highest free one and
+    /// `resource_key`'s `TempSubst` from `Q..=Z`. A letter taken by one of them between the pick
+    /// and the probe would have a present root, so the result is only asserted when the letter is
+    /// still free afterwards.
     #[test]
     fn sweep_keeps_keys_on_an_unassigned_drive_letter_on_the_real_fs() {
+        use crate::infrastructure::dos_device::{free_drive_letters, is_letter_free};
         use crate::infrastructure::local_filesystem::LocalFileSystem;
 
         let fs = LocalFileSystem::new();
-        let Some(letter) = crate::infrastructure::dos_device::free_drive_letters()
+        let Some(letter) = free_drive_letters()
             .into_iter()
-            .next_back()
+            .find(|c| ('E'..'Q').contains(c))
         else {
-            eprintln!("no free drive letter on this machine; skipping");
+            eprintln!("no free drive letter in E..=P on this machine; skipping");
             return;
         };
         let on_free_letter = PathBuf::from(format!("{letter}:\\nextfiler_3032\\a.txt"));
-        assert!(
-            !is_confirmed_missing(&fs, &on_free_letter),
-            "a key on the free letter {letter}: must not be swept"
-        );
+        let swept = is_confirmed_missing(&fs, &on_free_letter);
+        if is_letter_free(letter) {
+            assert!(
+                !swept,
+                "a key on the free letter {letter}: must not be swept"
+            );
+        } else {
+            eprintln!("{letter}: was assigned while probing; skipping the first half");
+        }
 
         let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
         let gone = dir.path().join("gone.txt");
@@ -1705,12 +1724,13 @@ mod tests {
         );
     }
 
-    /// An FS whose answer is fixed per archive-internal path (for the sweep scan, #2146).
+    /// An FS whose answer is fixed per path (for the sweep scan, #2146 / #3032).
     ///
     /// `ScopedLocationResolver` returns the same FS for keys of the same archive, so `try_exists`
     /// must choose its answer by the internal path at call time (`ProbeFs` ignores the path and
-    /// has a single fixed answer, so it cannot distinguish two keys of the same archive). A path
-    /// that matches nothing `panic!`s.
+    /// has a single fixed answer, so it cannot distinguish two keys of the same archive). The
+    /// drive-root check of #3032 likewise asks a key and its root separately. A path that matches
+    /// nothing `panic!`s.
     type PathProbeAnswer = fn() -> Result<bool, AppError>;
     struct PathProbeFs(Vec<(PathBuf, PathProbeAnswer)>);
     impl FileSystem for PathProbeFs {
@@ -1728,10 +1748,7 @@ mod tests {
         fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
             match self.0.iter().find(|(p, _)| p == path) {
                 Some((_, answer)) => answer(),
-                None => panic!(
-                    "an internal path with no answer was resolved: {}",
-                    path.display()
-                ),
+                None => panic!("a path with no answer was probed: {}", path.display()),
             }
         }
         fn list_drives(&self) -> Result<Vec<String>, AppError> {
