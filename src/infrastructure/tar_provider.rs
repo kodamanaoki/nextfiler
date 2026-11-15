@@ -30,12 +30,8 @@ pub struct TarArchiveProvider;
 /// `safe_out_path` skips `Component::CurDir`. Only `.` is dropped: `..`, dot-prefixed names such
 /// as `.hidden`, and empty segments (a leading `/`) are kept as they are.
 fn normalize_path(name: &str) -> String {
-    let unified = name.replace('\\', "/");
-    let trimmed = unified.trim_end_matches('/');
-    if !trimmed.split('/').any(|s| s == ".") {
-        return trimmed.to_string();
-    }
-    trimmed
+    name.replace('\\', "/")
+        .trim_end_matches('/')
         .split('/')
         .filter(|s| *s != ".")
         .collect::<Vec<_>>()
@@ -485,6 +481,10 @@ mod tests {
         ) {
             let mut header = tar::Header::new_gnu();
             let field = &mut header.as_gnu_mut().unwrap().name;
+            assert!(
+                name.len() <= field.len(),
+                "{name:?} does not fit in the 100-byte name field"
+            );
             field[..name.len()].copy_from_slice(name.as_bytes());
             header.set_entry_type(entry_type);
             header.set_size(data.len() as u64);
