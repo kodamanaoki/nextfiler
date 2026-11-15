@@ -12,10 +12,10 @@
 //! | --- | --- | --- |
 //! | File, full path 259 | Recycle Bin | Recycle Bin |
 //! | File, full path ≥ 260 | **Permanent, silent** | **Permanent, silent** (no question) |
-//! | Short folder, a descendant ≥ 261 | **Permanent, silent** | "Delete Folder" question; No keeps it |
+//! | Short folder, a descendant ≥ 260 | **Permanent, silent** | "Delete Folder" question; No keeps it |
 //!
 //! The question answered "No" leaves the folder with `PerformOperations()` returning `Ok` and no
-//! failure outcome in the sink.
+//! failure outcome in the sink; the app reads `GetAnyOperationsAborted` and reports it as not deleted.
 //!
 //! These tests press the shell's dialog themselves, but only dialogs owned by **the test's own
 //! thread**, and every item lives under a [`recycle_bin::temp_dir`], which reclaims whatever reached
@@ -149,23 +149,33 @@ fn trash_answering(folder: &Path, answer: usize) -> (Vec<String>, bool, bool) {
 }
 
 /// A short folder whose descendant is too long for the Recycle Bin: with `FOF_WANTNUKEWARNING`
-/// the shell asks, "No" keeps the folder and the call still returns `Ok`.
+/// the shell asks, and "No" keeps the folder. The shell itself returns `Ok` with no failure
+/// outcome, so the app reports the folder as not deleted (from `GetAnyOperationsAborted`) —
+/// otherwise a cross-FS move would record its source as gone.
 ///
-/// Without the flag (the app before #3048) no dialog appears and the folder is destroyed.
+/// The descendant lengths cover the boundary: 259 is not asked about (it reaches the Recycle Bin),
+/// 260 is. Without the flag (the app before #3048) no dialog appears and the folder is destroyed.
 #[test]
 #[ignore = "uses the real Recycle Bin and presses the shell's dialog (not run in CI)"]
 fn long_path_trash_probe_folder_with_a_long_descendant_asks() {
     let _com = ComScope::new();
-    let tmp = recycle_bin::temp_dir();
-    let top = tmp.path().join("top");
-    std::fs::create_dir(&top).expect("create top");
-    file_of_len(&top, 270, "c");
+    for (child_len, asked) in [(259usize, false), (260, true), (270, true)] {
+        let tmp = recycle_bin::temp_dir();
+        let top = tmp.path().join("top");
+        std::fs::create_dir(&top).expect("create top");
+        file_of_len(&top, child_len, "c");
 
-    let (seen, ok, exists) = trash_answering(&top, IDNO);
-    println!("dialogs={seen:?} ok={ok} exists={exists}");
-    assert_eq!(seen.len(), 1, "exactly one question from the shell");
-    assert!(ok, "answering No is not an error");
-    assert!(exists, "answering No keeps the folder");
+        let (seen, ok, exists) = trash_answering(&top, IDNO);
+        println!("child_len={child_len} dialogs={seen:?} ok={ok} exists={exists}");
+        if asked {
+            assert_eq!(seen.len(), 1, "exactly one question from the shell");
+            assert!(exists, "answering No keeps the folder");
+            assert!(!ok, "the folder that stayed is reported as not deleted");
+        } else {
+            assert!(seen.is_empty(), "no question below the limit");
+            assert!(ok && !exists, "it went to the Recycle Bin");
+        }
+    }
 }
 
 /// Answering "Yes" deletes the folder (the user agreed to a permanent deletion).

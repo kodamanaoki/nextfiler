@@ -278,7 +278,11 @@ The confirmation is the app's own (the shell's is suppressed by `FOF_NOCONFIRMAT
 exception: `DeleteMode::Trash` adds `FOF_WANTNUKEWARNING` when `crud::asks_before_permanent` is true
 (the request has at least one item on a location with a Recycle Bin), so the shell asks before it
 permanently deletes a folder that contains items too long for the Recycle Bin (#3048; §5.2). The
-elevation retry carries the same decision. See
+flag is not specific to length — by its documentation the shell asks about any item it would
+destroy instead of recycling (only the length case is measured) — and it is set once per
+operation, so a request that mixes a local item with items on a network drive asks about those too;
+a request made only of items on locations without a Recycle Bin keeps the old silent permanent
+deletion. The elevation retry carries the same decision. See
 [Command Specification](../operations/commands.md#delete).
 
 ### 5.2 Names the shell cannot address
@@ -298,8 +302,8 @@ the direct part itself, between items.
 Paths too long for the Recycle Bin (#3048). Measured on Windows 11 26300 / local NTFS /
 `LongPathsEnabled=1` (2026-11-15): with `FOF_ALLOWUNDO` the shell deletes a file whose full path is
 260 UTF-16 units or more **permanently and silently** (259 goes to the Recycle Bin), and does the
-same to a short folder that has a descendant of 261 or more. `FOF_WANTNUKEWARNING` makes the shell
-ask only in the folder case (No keeps the folder and the call still returns `Ok`); a file of 260 or
+same to a short folder that has a descendant of 260 or more (259 is recycled). `FOF_WANTNUKEWARNING` makes the shell
+ask only in the folder case (No keeps the folder; the shell still returns `Ok`, so the app reads `GetAnyOperationsAborted` and reports the folder as not deleted); a file of 260 or
 more is deleted without a question either way. So:
 
 - `can_move_to_trash` is false for a path where `win32_path::exceeds_recycle_bin_path_limit` holds,

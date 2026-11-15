@@ -450,7 +450,7 @@ That read, rename, delete (as "the item disappears"), and transfer work is **a m
 | --- | --- | --- |
 | File, full path 259 UTF-16 units | Recycle Bin | Recycle Bin |
 | File, full path 260 or more | **Permanent, silent** (no `$R`, no error) | **Still permanent, silent** (no question) |
-| Short folder (68 characters) with a descendant of 261 or more | **Permanent, silent** (the whole folder) | The shell asks "contains items whose names are too long for the Recycle Bin, delete permanently?"; No keeps the folder and `PerformOperations()` returns `Ok`; Yes deletes it |
+| Short folder (68 characters) with a descendant of 260 or more (259 is recycled) | **Permanent, silent** (the whole folder) | The shell asks "contains items whose names are too long for the Recycle Bin, delete permanently?"; Yes deletes it; No keeps the folder, and `PerformOperations()` still returns `Ok` with no failure outcome — the app reads `GetAnyOperationsAborted` and reports the folder as not deleted (`ItemsNotDeleted`), so a cross-FS move records its source as retained |
 
 What the app does now:
 

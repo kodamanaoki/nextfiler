@@ -1321,6 +1321,11 @@ fn run_delete_into(
     // The targets sent to the second pass (the elevation retry) = items that were access denied in
     // the first pass (#1450).
     let mut elevation_targets: Vec<PathBuf> = Vec::new();
+    // Whether the first pass reported an aborted operation without failing as a whole
+    // (`GetAnyOperationsAborted`). Answering "No" to the shell's question before a permanent
+    // deletion (`FOF_WANTNUKEWARNING`, #3048) ends this way: `PerformOperations()` is `Ok`, the sink
+    // reports no failure, and the item is still there.
+    let mut any_aborted = false;
 
     // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
     // `PerformOperations()` empty gives `E_UNEXPECTED`(0x8000FFFF) (measurement).
@@ -1410,7 +1415,13 @@ fn run_delete_into(
                     let _ = file_op.Unadvise(cookie);
                 }
                 match op_res {
-                    Ok(()) => None,
+                    Ok(()) => {
+                        any_aborted = file_op
+                            .GetAnyOperationsAborted()
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false);
+                        None
+                    }
                     Err(e) => {
                         let code = e.code().0 as u32;
                         if win32_error_codes::is_cancelled(code) {
@@ -1503,11 +1514,16 @@ fn run_delete_into(
 
     let survived = if queued == 0 {
         unresolved
-    } else if !delete_failures.is_empty() {
+    } else if !delete_failures.is_empty() || any_aborted {
         // There are items that could be queued but failed in execution (#1348). Not only
         // `unresolved` (the targets that could not be queued) but also the top-level paths that
         // could be queued are checked together with "does it still exist" — because an execution
         // failure happens for the queued path itself.
+        //
+        // An abort without a failure outcome is the same kind of miss (#3048): the user declined
+        // the shell's "delete permanently?" question and the item stayed. Returning `Ok` there
+        // would tell every caller that the item is gone — a cross-FS move would record a
+        // reversible Move whose source still exists.
         let mut candidates = unresolved;
         candidates.extend(queued_paths.iter().cloned());
         still_present(candidates)
@@ -1591,18 +1607,26 @@ fn delete_flags(
 /// permanently without a word**. Measured case (Windows 11 26300 / local NTFS, 2026-11-15): a
 /// folder whose own path is short but whose descendants reach `MAX_PATH` vanished without reaching
 /// the Recycle Bin. With `FOF_WANTNUKEWARNING` the shell shows "Delete Folder — the folder contains
-/// items whose names are too long for the Recycle Bin"; "No" leaves the folder in place with
-/// `PerformOperations()` returning `Ok` (no failure outcome, so no miss is reported), "Yes"
-/// deletes it. Spotting that case ourselves would mean walking every subtree before the delete.
+/// items whose names are too long for the Recycle Bin" (from a descendant of 260 code units; 259
+/// is recycled without a question); "Yes" deletes it, "No" leaves the folder in place with
+/// `PerformOperations()` returning `Ok` and no failure outcome — only `GetAnyOperationsAborted`
+/// tells, and `run_delete_into` reports the folder as not deleted from it. Spotting that case
+/// ourselves would mean walking every subtree before the delete.
 ///
 /// An item **whose own path** reaches `MAX_PATH` is deleted permanently even with this flag (no
 /// question is shown). That case is kept away from this route before the confirmation instead
 /// ([`WritableFileSystem::can_move_to_trash`]).
 ///
-/// Only a request that has an item on a location **with** a Recycle Bin asks. On a UNC path or a
-/// network / removable drive every item is "not recyclable", so the shell would ask about each one
-/// — those deletions are permanent by the user's choice (the Virtual Trash turned off, #1434) and
-/// keep their old behaviour.
+/// The flag is not specific to path length: the shell asks about **any** item it is about to
+/// destroy instead of recycling (by its documentation; only the length case was measured). That
+/// is the intended reading — a send to the Recycle Bin must not silently become a permanent
+/// deletion for any reason.
+///
+/// It is decided once per operation. Only a request that has an item on a location **with** a
+/// Recycle Bin asks; on a UNC path or a network / removable drive every item is "not recyclable",
+/// so a request made only of those (the Virtual Trash turned off, #1434, or a route that does not
+/// use it) keeps its old silent permanent deletion. A request mixing both kinds asks about the
+/// network items too.
 ///
 /// [`WritableFileSystem::can_move_to_trash`]:
 ///     crate::domain::file_system::WritableFileSystem::can_move_to_trash

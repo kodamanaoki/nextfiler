@@ -5859,17 +5859,19 @@ fn trashing_a_local_path_at_max_path_never_reaches_the_confirm_dialog() {
         .unwrap()
         .push_back(true);
 
+    use std::os::windows::ffi::OsStrExt;
+    let utf16_len = |p: &std::path::Path| p.as_os_str().encode_wide().count();
     let tmp = crate::tests::recycle_bin::temp_dir();
     let name = "long.txt";
-    let base = tmp.path().as_os_str().len() + 2 + name.len();
+    let base = utf16_len(tmp.path()) + 2 + name.len();
     let dir = tmp.path().join("d".repeat(260 - base));
     std::fs::create_dir(&dir).expect("create dir");
     let file = dir.join(name);
     std::fs::write(&file, b"x").expect("create file");
     assert_eq!(
-        file.as_os_str().len(),
+        utf16_len(&file),
         260,
-        "premise: exactly MAX_PATH (ASCII temp path)"
+        "premise: exactly MAX_PATH in UTF-16 code units"
     );
 
     let fs: std::sync::Arc<dyn crate::domain::FileSystem> =
