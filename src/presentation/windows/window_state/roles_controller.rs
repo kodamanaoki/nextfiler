@@ -82,6 +82,27 @@ pub(crate) fn build_role_item(
     thumb_size: i32,
     fs: Option<&std::sync::Arc<dyn crate::domain::file_system::FileSystem>>,
 ) -> Option<crate::application::roles_updater::RoleItem> {
+    build_role_item_with(
+        stable_id,
+        item,
+        current,
+        thumb_size,
+        fs,
+        crate::infrastructure::system_icon::extension_has_own_icon,
+    )
+}
+
+/// [`build_role_item`] with the registration check of the Google-native icon extensions passed in
+/// (#3066), so a test can pin "registered" without depending on whether this machine has Google
+/// Drive for desktop.
+fn build_role_item_with(
+    stable_id: usize,
+    item: &crate::domain::FileItem,
+    current: &crate::domain::virtual_path::VirtualPath,
+    thumb_size: i32,
+    fs: Option<&std::sync::Arc<dyn crate::domain::file_system::FileSystem>>,
+    registered: impl Fn(&'static str) -> bool,
+) -> Option<crate::application::roles_updater::RoleItem> {
     let path_str = item.path.to_string_lossy();
     if crate::presentation::utils::section_listing_svg_id(current, &path_str).is_some() {
         return None;
@@ -102,8 +123,12 @@ pub(crate) fn build_role_item(
         file_type: item.file_type,
         // The single merge point for list rows, search rows and the info chip (#3066): a
         // Google-native item is looked up under the extension Drive for desktop registers.
-        name: crate::infrastructure::system_icon::icon_lookup_name(&item.name, item.subkind)
-            .into_owned(),
+        name: crate::infrastructure::system_icon::icon_lookup_name_with(
+            &item.name,
+            item.subkind,
+            registered,
+        )
+        .into_owned(),
         is_virtual,
         thumb_size,
         entry_fs,
@@ -1733,9 +1758,10 @@ mod tests {
         assert!(entry_fs(&file, &archive, None).is_none());
     }
 
-    /// A Google-native item's role name goes through `icon_lookup_name` (#3066), while an ordinary
-    /// item keeps its exact name. On a machine with Drive for desktop, dropping the call fails the
-    /// equality (`メモ` vs `メモ.gdoc`); on CI (no registration) both sides are `メモ`.
+    /// A Google-native item's role name carries the registered icon extension (#3066) — and only
+    /// when it is registered — while an ordinary item keeps its exact name. The registration is
+    /// pinned through the seam, so dropping the naming from the one builder of list rows fails on
+    /// any machine, with or without Google Drive for desktop.
     #[test]
     fn build_role_item_names_google_items_for_icon_lookup() {
         use crate::domain::FileItem;
@@ -1753,12 +1779,20 @@ mod tests {
             0,
         )
         .with_subkind(subkind);
-        let role = build_role_item(0, &doc, &current, 96, None).expect("role item");
+        let named = |registered: bool| {
+            build_role_item_with(0, &doc, &current, 96, None, |_| registered)
+                .expect("role item")
+                .name
+        };
+        assert_eq!(named(true), "メモ.gdoc");
+        assert_eq!(named(false), "メモ");
+        // The production entry point goes through the same naming with the real check.
         assert_eq!(
-            role.name,
+            build_role_item(0, &doc, &current, 96, None)
+                .expect("role item")
+                .name,
             crate::infrastructure::system_icon::icon_lookup_name("メモ", subkind)
         );
-        assert!(role.name.starts_with("メモ"));
 
         let plain = FileItem::new(
             "メモ".to_string(),

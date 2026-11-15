@@ -63,9 +63,14 @@ pub enum ItemSubkind {
     GoogleNative(GoogleNativeKind),
     /// A Google-native file that cannot be exported (Forms, Sites, …).
     ///
-    /// Carried only so the listing can show the kind's icon. It has no byte sequence, so
+    /// Carried so the listing can show the kind's icon (#3066). It has no byte sequence, so
     /// [`ExportableFileSystem::export_plan`] returns `None` and copying still stops at the
     /// diagnosis of #1868.
+    ///
+    /// **It is not icon-only for readers that ask `subkind.is_some()`.** The edit guard reads that
+    /// as "no byte sequence to write back" and refuses a Form or a Site as not writable, as it does
+    /// for the exportable kinds — before #3066 such an edit started and failed at the fetch with
+    /// the #1868 diagnosis.
     GoogleApp(GoogleAppKind),
 }
 
@@ -87,7 +92,7 @@ impl ItemSubkind {
         GOOGLE_FILE_TYPES
             .iter()
             .find(|(_, subkind, _)| *subkind == self)
-            .map(|(_, _, ext)| *ext)
+            .and_then(|(_, _, ext)| *ext)
     }
 }
 

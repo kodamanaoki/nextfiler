@@ -110,12 +110,18 @@ pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
     }
 }
 
+/// A file name whose extension no handler registers: the reference for "the generic file icon"
+/// in [`extension_has_own_icon`].
+const UNREGISTERED_PROBE_NAME: &str = "x.nextfiler-unregistered-probe";
+
 /// Whether `ext` (with the leading dot, e.g. `".gdoc"`) has an icon of its own on this machine.
 ///
-/// An unregistered extension answers with the generic file icon, so "differs from an
-/// extension-less name" means a handler (e.g. Drive for desktop) registered one. #3067 uses the same detection to take
-/// over when Drive for desktop is absent. The answer is cached per extension for the process
-/// lifetime: one `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` per extension, touching no file.
+/// An unregistered extension answers with the generic file icon, so "differs from an extension
+/// that no handler registers" means a handler (e.g. Drive for desktop) registered one. #3067 uses
+/// the same detection to take over when Drive for desktop is absent. The answer is cached per
+/// extension for the process lifetime: one `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` per
+/// extension, touching no file — so installing or removing Drive for desktop while the app runs
+/// is picked up only after a restart.
 pub fn extension_has_own_icon(ext: &'static str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -124,10 +130,12 @@ pub fn extension_has_own_icon(ext: &'static str) -> bool {
     if let Some(&known) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ext) {
         return known;
     }
-    // The reference is a name with no extension, not `placeholder_icon_index` (the empty name
-    // resolves to a different icon, measured: 79 vs the generic 0 of any unregistered extension).
+    // The reference is an extension nothing registers. Not `placeholder_icon_index`: the empty
+    // name resolves to a different icon (measured: 79 vs the generic 0). Not an extension-less
+    // name either: a machine that associates `HKCR\.` with an icon would answer differently for
+    // it, and every Google extension would then read as registered.
     let own = get_file_icon_index_virtual(&FileType::File, &format!("x{ext}"))
-        != get_file_icon_index_virtual(&FileType::File, "x");
+        != get_file_icon_index_virtual(&FileType::File, UNREGISTERED_PROBE_NAME);
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())

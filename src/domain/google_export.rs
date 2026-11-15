@@ -58,12 +58,12 @@
 //!
 //! # Kinds that cannot be exported remain "cannot"
 //!
-//! Forms / Sites / Maps / Jamboard are outside the scope of `export`, and [`from_mime`] returns
-//! `None` for them. Those items remain falling to [`AppError::GoogleDriveNotDownloadable`] of #1868
-//! — **that implementation is still alive after #1874**. It is not that "every native format can now
-//! be carried".
-//!
-//! [`from_mime`]: GoogleNativeKind::from_mime
+//! Forms / Sites / Maps / Jamboard are outside the scope of `export`. The listing marks them
+//! [`ItemSubkind::GoogleApp`] (only for their icon, #3066), and `export_plan` makes a plan only for
+//! [`ItemSubkind::GoogleNative`], so those items remain falling to
+//! [`AppError::GoogleDriveNotDownloadable`] of #1868 — **that implementation is still alive after
+//! #1874**. It is not that "every native format can now be carried". The row that decides which
+//! side a MIME type lands on is in [`GOOGLE_FILE_TYPES`].
 //! [`AppError::GoogleDriveNotDownloadable`]: crate::domain::error::AppError::GoogleDriveNotDownloadable
 
 use super::file_system::{ExportPlan, ItemSubkind};
@@ -393,7 +393,8 @@ impl ExportFormatCell {
     }
 }
 
-/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables).
+/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables,
+/// Vids).
 ///
 /// They exist only to carry the icon kind in the listing; they do not change the export/copy
 /// behaviour (the diagnosis of #1868 stays).
@@ -409,69 +410,82 @@ pub enum GoogleAppKind {
     Jam,
     /// Google Fusion Tables.
     FusionTable,
+    /// Google Vids (`…apps.vid`). Drive refuses `files.export` for it (#3066).
+    Vids,
 }
 
 /// The single table of Google-native file types: Drive `mimeType` → subkind → the file extension
-/// Google Drive for desktop registers for its icon (`HKCR\.gdoc` → `GoogleDriveFS.gdoc`, #3065).
+/// Google Drive for desktop registers for its icon (`HKCR\.gdoc` → `GoogleDriveFS.gdoc`, #3065;
+/// `None` when no extension is known for the kind).
 ///
 /// **The only place in the product code that spells these MIME types.** Folders, shortcuts and
 /// `drive-sdk` links are deliberately not in it.
-pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, &str)] = &[
+pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, Option<&str>)] = &[
     (
         "application/vnd.google-apps.document",
         ItemSubkind::GoogleNative(GoogleNativeKind::Document),
-        ".gdoc",
+        Some(".gdoc"),
     ),
     (
         "application/vnd.google-apps.spreadsheet",
         ItemSubkind::GoogleNative(GoogleNativeKind::Spreadsheet),
-        ".gsheet",
+        Some(".gsheet"),
     ),
     (
         "application/vnd.google-apps.presentation",
         ItemSubkind::GoogleNative(GoogleNativeKind::Presentation),
-        ".gslides",
+        Some(".gslides"),
     ),
     (
         "application/vnd.google-apps.drawing",
         ItemSubkind::GoogleNative(GoogleNativeKind::Drawing),
-        ".gdraw",
+        Some(".gdraw"),
     ),
     (
         "application/vnd.google-apps.script",
         ItemSubkind::GoogleNative(GoogleNativeKind::Script),
-        ".gscript",
+        Some(".gscript"),
     ),
-    // Which spelling Drive returns for Vids is measured in #3066; this mapping may change.
+    // "Google Drive video" in Drive's MIME type guide — **not Google Vids**, which #1874 assumed.
+    // Kept as the exportable kind it was; no file of this type was seen, so no icon is claimed.
     (
         "application/vnd.google-apps.video",
         ItemSubkind::GoogleNative(GoogleNativeKind::Video),
-        ".gvid",
+        None,
+    ),
+    // Google Vids is `…apps.vid` (measured 2026-11-15, #3066: a real Vids file got its icon only
+    // under this spelling). It is not exportable: `files.export` answers 403 "Google Vids does
+    // not support files.export. Use files.download …", so it carries only its icon and copying
+    // stops at the diagnosis of #1868.
+    (
+        "application/vnd.google-apps.vid",
+        ItemSubkind::GoogleApp(GoogleAppKind::Vids),
+        Some(".gvid"),
     ),
     (
         "application/vnd.google-apps.form",
         ItemSubkind::GoogleApp(GoogleAppKind::Form),
-        ".gform",
+        Some(".gform"),
     ),
     (
         "application/vnd.google-apps.site",
         ItemSubkind::GoogleApp(GoogleAppKind::Site),
-        ".gsite",
+        Some(".gsite"),
     ),
     (
         "application/vnd.google-apps.map",
         ItemSubkind::GoogleApp(GoogleAppKind::Map),
-        ".gmap",
+        Some(".gmap"),
     ),
     (
         "application/vnd.google-apps.jam",
         ItemSubkind::GoogleApp(GoogleAppKind::Jam),
-        ".gjam",
+        Some(".gjam"),
     ),
     (
         "application/vnd.google-apps.fusiontable",
         ItemSubkind::GoogleApp(GoogleAppKind::FusionTable),
-        ".gtable",
+        Some(".gtable"),
     ),
 ];
 
@@ -492,7 +506,9 @@ pub enum GoogleNativeKind {
     Drawing,
     /// Google Apps Script.
     Script,
-    /// Google Vids.
+    /// `…apps.video`. #1874 took it for Google Vids, but Vids is `…apps.vid` and refuses
+    /// `files.export` (measured in #3066), so Vids is [`GoogleAppKind::Vids`]. What Drive lists
+    /// under `…video` is unmeasured; #3079 settles this kind.
     Video,
 }
 
@@ -502,6 +518,10 @@ impl GoogleNativeKind {
     ///
     /// `None` means "do not convert", not "broken". Ordinary files can be carried as they are with
     /// `?alt=media`, and the diagnostics of #1868 catch native formats that cannot be exported.
+    ///
+    /// **Not on the listing's path** since #3066: `DriveFile::to_file_item` calls
+    /// [`ItemSubkind::from_google_mime`], and this is a view of the same table narrowed to the
+    /// exportable rows.
     pub fn from_mime(mime: &str) -> Option<Self> {
         match ItemSubkind::from_google_mime(mime) {
             Some(ItemSubkind::GoogleNative(kind)) => Some(kind),
@@ -615,6 +635,11 @@ mod tests {
             (
                 "application/vnd.google-apps.video",
                 ItemSubkind::GoogleNative(N::Video),
+                "",
+            ),
+            (
+                "application/vnd.google-apps.vid",
+                ItemSubkind::GoogleApp(A::Vids),
                 ".gvid",
             ),
             (
@@ -645,7 +670,9 @@ mod tests {
         ];
         for (mime, subkind, ext) in rows {
             assert_eq!(ItemSubkind::from_google_mime(mime), Some(subkind), "{mime}");
-            assert_eq!(subkind.google_icon_extension(), Some(ext), "{mime}");
+            // "" = no icon extension is claimed for the kind.
+            let expected = (!ext.is_empty()).then_some(ext);
+            assert_eq!(subkind.google_icon_extension(), expected, "{mime}");
         }
         assert_eq!(GOOGLE_FILE_TYPES.len(), rows.len());
         for mime in [
@@ -672,6 +699,8 @@ mod tests {
             "application/vnd.google-apps.map",
             "application/vnd.google-apps.jam",
             "application/vnd.google-apps.shortcut",
+            // Google Vids: `files.export` answers 403 for it (#3066).
+            "application/vnd.google-apps.vid",
             "application/pdf",
             "text/plain",
             "",
