@@ -303,7 +303,7 @@ Paths too long for the Recycle Bin (#3048). Measured on Windows 11 26300 / local
 `LongPathsEnabled=1` (2026-11-15): with `FOF_ALLOWUNDO` the shell deletes a file whose full path is
 260 UTF-16 units or more **permanently and silently** (259 goes to the Recycle Bin), and does the
 same to a short folder that has a descendant of 260 or more (259 is recycled). `FOF_WANTNUKEWARNING` makes the shell
-ask only in the folder case (No keeps the folder: pressing the button in the app ended the job as cancelled; a dialog answered with a posted `IDNO` returned `Ok`, which the app reads from `GetAnyOperationsAborted` and reports as not deleted); a file of 260 or
+ask only in the folder case (declining keeps the folder: alone, No cancels the operation; with other items queued, Skip deletes the rest and the shell returns `Ok` with an aborted operation, which the app reads from `GetAnyOperationsAborted` and reports as `ItemsNotDeleted`; Cancel cancels); a file of 260 or
 more is deleted without a question either way. So:
 
 - `can_move_to_trash` is false for a path where `win32_path::exceeds_recycle_bin_path_limit` holds,

@@ -5860,6 +5860,8 @@ fn trashing_a_local_path_at_max_path_never_reaches_the_confirm_dialog() {
         .push_back(true);
 
     use std::os::windows::ffi::OsStrExt;
+    // `recycle_bin::temp_dir` reaps orphans through the shell on first use.
+    let _com = crate::infrastructure::com_scope::ComScope::new();
     let utf16_len = |p: &std::path::Path| p.as_os_str().encode_wide().count();
     let tmp = crate::tests::recycle_bin::temp_dir();
     let name = "long.txt";

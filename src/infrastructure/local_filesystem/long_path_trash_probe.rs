@@ -14,10 +14,10 @@
 //! | File, full path ≥ 260 | **Permanent, silent** | **Permanent, silent** (no question) |
 //! | Short folder, a descendant ≥ 260 | **Permanent, silent** | "Delete Folder" question; No keeps it |
 //!
-//! The question answered with a posted `IDNO` (as here) leaves the folder with `PerformOperations()`
-//! returning `Ok` and no failure outcome in the sink; the app reads `GetAnyOperationsAborted` and
-//! reports it as not deleted (`ItemsNotDeleted`). Pressing the "No" button in the running app (a
-//! single-item question) returned a cancellation instead (operation log `cancelled`).
+//! How declining ends depends on how it is answered: a click on No (alone) or Cancel returns a
+//! cancellation, a click on Skip (with other items queued) or a posted `IDNO` returns `Ok` with an
+//! aborted operation and no failure outcome, which the app reads from `GetAnyOperationsAborted`
+//! and reports as `ItemsNotDeleted` (`long_path_trash_probe_declining_by_click`).
 //!
 //! These tests press the shell's dialog themselves, but only dialogs owned by **the test's own
 //! thread**, and every item lives under a [`recycle_bin::temp_dir`], which reclaims whatever reached
@@ -149,6 +149,135 @@ fn trash_answering(folder: &Path, answer: usize) -> (Vec<String>, bool, bool) {
     let seen = seen.lock().unwrap().clone();
     println!("  result={:?}", result.as_ref().map(|_| ()));
     (seen, result.is_ok(), folder.exists())
+}
+
+fn child_windows(parent: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the `Vec` passed below, alive for the duration of the enumeration.
+        let v = unsafe { &mut *(l.0 as *mut Vec<HWND>) };
+        v.push(h);
+        BOOL(1)
+    }
+    let mut v: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `v`, which outlives the call.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumChildWindows(
+            Some(parent),
+            Some(collect),
+            LPARAM(&mut v as *mut _ as isize),
+        );
+    }
+    v
+}
+
+/// Deletes `paths` through the app's route and answers the shell's question by **clicking the
+/// button** whose caption starts with `button` (`BM_CLICK`, the same as a user's click — a posted
+/// `WM_COMMAND` id ends the operation differently). The captions are those of a Japanese Windows.
+/// Returns `(the button captions of each dialog seen, result, which paths still exist)`.
+fn trash_clicking(
+    paths: &[PathBuf],
+    button: &'static str,
+) -> (Vec<Vec<String>>, Result<(), String>, Vec<bool>) {
+    use windows::Win32::UI::WindowsAndMessaging::BM_CLICK;
+    // SAFETY: only fetches the current thread id.
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (seen2, stop2) = (seen.clone(), stop.clone());
+    let clicker = std::thread::spawn(move || {
+        let mut answered: Vec<isize> = Vec::new();
+        while !stop2.load(Ordering::Relaxed) {
+            for h in windows_of_thread(tid) {
+                // SAFETY: `h` was just enumerated; a stale handle only makes the call fail.
+                if !unsafe { IsWindowVisible(h) }.as_bool() || answered.contains(&(h.0 as isize)) {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let children = child_windows(h);
+                let captions: Vec<String> = children.iter().map(|&c| window_text(c)).collect();
+                seen2.lock().unwrap().push(captions.clone());
+                answered.push(h.0 as isize);
+                if let Some(&target) = children
+                    .iter()
+                    .zip(&captions)
+                    .find(|(_, t)| t.starts_with(button))
+                    .map(|(c, _)| c)
+                {
+                    // SAFETY: posting keeps the click inside the dialog's own loop.
+                    unsafe {
+                        let _ = PostMessageW(Some(target), BM_CLICK, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let fs = LocalFileSystem::new();
+    let (guard, _outcome, result) = Recycled::send_partial(&fs, paths);
+    stop.store(true, Ordering::Relaxed);
+    clicker.join().expect("clicker");
+    drop(guard);
+    let seen = seen.lock().unwrap().clone();
+    let exists = paths.iter().map(|p| p.exists()).collect();
+    (seen, result.map_err(|e| format!("{e:?}")), exists)
+}
+
+/// How declining by a **click** ends, alone and in a selection with ordinary files (#3048).
+///
+/// Measured (2026-11-15): alone the question offers Yes / No, and No ends the whole operation as a
+/// cancellation. With other items queued it offers Yes / Skip / Cancel: Skip keeps the folder,
+/// deletes the rest, and returns `Ok` with an aborted operation — the miss
+/// `GetAnyOperationsAborted` turns into `ItemsNotDeleted`; Cancel stops there. The captions are
+/// matched as a Japanese Windows shows them (escaped below).
+#[test]
+#[ignore = "uses the real Recycle Bin and presses the shell's dialog (not run in CI)"]
+fn long_path_trash_probe_declining_by_click() {
+    let _com = ComScope::new();
+    let make = |with_files: bool| {
+        let tmp = recycle_bin::temp_dir();
+        let top = tmp.path().join("top");
+        std::fs::create_dir(&top).expect("create top");
+        file_of_len(&top, 270, "c");
+        let mut paths = vec![top];
+        if with_files {
+            for n in ["a.txt", "b.txt"] {
+                let f = tmp.path().join(n);
+                std::fs::write(&f, b"x").expect("create file");
+                paths.push(f);
+            }
+        }
+        (tmp, paths)
+    };
+    let cases: [(bool, &str, &str, &[bool]); 3] = [
+        (
+            false,
+            "\u{3044}\u{3044}\u{3048}",
+            "OperationCancelled",
+            &[true],
+        ),
+        (
+            true,
+            "\u{30b9}\u{30ad}\u{30c3}\u{30d7}",
+            "ItemsNotDeleted(\"top\")",
+            &[true, false, false],
+        ),
+        (
+            true,
+            "\u{30ad}\u{30e3}\u{30f3}\u{30bb}\u{30eb}",
+            "OperationCancelled",
+            &[true, true, true],
+        ),
+    ];
+    for (with_files, button, expected_err, expected_exists) in cases {
+        let (_tmp, paths) = make(with_files);
+        let (seen, result, exists) = trash_clicking(&paths, button);
+        println!(
+            "files={with_files} button={button}: dialogs={seen:?} result={result:?} exists={exists:?}"
+        );
+        assert_eq!(seen.len(), 1, "{button}: exactly one question");
+        assert_eq!(result, Err(expected_err.to_string()), "{button}");
+        assert_eq!(exists, expected_exists, "{button}: what remains");
+    }
 }
 
 /// A short folder whose descendant is too long for the Recycle Bin: with `FOF_WANTNUKEWARNING`

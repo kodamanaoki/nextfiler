@@ -1322,11 +1322,10 @@ fn run_delete_into(
     // the first pass (#1450).
     let mut elevation_targets: Vec<PathBuf> = Vec::new();
     // Whether the first pass reported an aborted operation without failing as a whole
-    // (`GetAnyOperationsAborted`). Declining the shell's question before a permanent deletion
-    // (`FOF_WANTNUKEWARNING`, #3048) can end this way: `PerformOperations()` is `Ok`, the sink
-    // reports no failure, and the item is still there (measured when the dialog was answered with a
-    // posted `IDNO`; pressing the "No" button of a single-item question returned a cancellation
-    // instead, which the `is_cancelled` branch handles).
+    // (`GetAnyOperationsAborted`). "Skip" on the shell's question before a permanent deletion
+    // (`FOF_WANTNUKEWARNING`, #3048) ends this way: `PerformOperations()` is `Ok`, the sink reports
+    // no failure, and the folder is still there. ("No" on a single-item question and "Cancel"
+    // return a cancellation instead, which the `is_cancelled` branch handles.)
     let mut any_aborted = false;
 
     // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
@@ -1514,23 +1513,18 @@ fn run_delete_into(
         .map(|(path, _, code)| (path.clone(), *code))
         .collect();
 
-    let survived = if queued == 0 {
-        unresolved
-    } else if !delete_failures.is_empty() || any_aborted {
-        // There are items that could be queued but failed in execution (#1348). Not only
-        // `unresolved` (the targets that could not be queued) but also the top-level paths that
-        // could be queued are checked together with "does it still exist" — because an execution
-        // failure happens for the queued path itself.
-        //
-        // An abort without a failure outcome is the same kind of miss (#3048): the user declined
-        // the shell's "delete permanently?" question and the item stayed. Returning `Ok` there
-        // would tell every caller that the item is gone — a cross-FS move would record a
-        // reversible Move whose source still exists.
-        let mut candidates = unresolved;
-        candidates.extend(queued_paths.iter().cloned());
-        still_present(candidates)
-    } else {
-        still_present(unresolved)
+    // An abort the user asked for through the cancellation token is not a miss to report.
+    let cancelled_by_token =
+        cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed));
+    let survived = match miss_candidates(
+        queued,
+        !delete_failures.is_empty(),
+        any_aborted && !cancelled_by_token,
+        unresolved,
+        &queued_paths,
+    ) {
+        MissCandidates::Certain(paths) => paths,
+        MissCandidates::IfStillPresent(paths) => still_present(paths),
     };
     if !survived.is_empty() {
         // Even with a miss, it is not certain that **all the rest were deleted**. The mark is
@@ -1580,6 +1574,45 @@ fn run_delete_into(
     Ok(())
 }
 
+/// Which targets a deletion reports as misses ([`miss_candidates`]).
+#[derive(Debug, PartialEq, Eq)]
+enum MissCandidates {
+    /// Reported as they are (nothing was queued, so nothing happened to any of them).
+    Certain(Vec<PathBuf>),
+    /// Reported only if they still exist ([`still_present`]).
+    IfStillPresent(Vec<PathBuf>),
+}
+
+/// The decision of what counts as a miss in [`run_delete_into`], split out so that it can be
+/// pinned without the shell.
+///
+/// - Nothing queued: this deletion caused nothing, so every unresolved target is a miss.
+/// - A failure outcome in execution (#1348) **or an aborted operation without one** (#3048): the
+///   queued top-level paths join the unresolved ones and are checked for still existing. The abort
+///   is how "Skip" on the shell's "delete permanently?" question ends (`FOF_WANTNUKEWARNING`):
+///   `PerformOperations()` returns `Ok`, the sink reports no failure, and the folder stays.
+///   Leaving the queued paths out would return `Ok` for it — every caller would take it as gone,
+///   and a cross-FS move would record a reversible Move whose source still exists.
+/// - Otherwise only the unresolved targets are checked (a queued item that is gone is what the
+///   user wanted).
+fn miss_candidates(
+    queued: usize,
+    any_failure: bool,
+    any_aborted: bool,
+    unresolved: Vec<PathBuf>,
+    queued_paths: &[PathBuf],
+) -> MissCandidates {
+    if queued == 0 {
+        MissCandidates::Certain(unresolved)
+    } else if any_failure || any_aborted {
+        let mut candidates = unresolved;
+        candidates.extend(queued_paths.iter().cloned());
+        MissCandidates::IfStillPresent(candidates)
+    } else {
+        MissCandidates::IfStillPresent(unresolved)
+    }
+}
+
 /// The `IFileOperation` flags of a deletion. `no_error_ui` is the only difference between the
 /// first pass (with `FOF_NOERRORUI`) and the second pass (without) (#1450).
 ///
@@ -1610,11 +1643,11 @@ fn delete_flags(
 /// folder whose own path is short but whose descendants reach `MAX_PATH` vanished without reaching
 /// the Recycle Bin. With `FOF_WANTNUKEWARNING` the shell shows "Delete Folder — the folder contains
 /// items whose names are too long for the Recycle Bin" (from a descendant of 260 code units; 259
-/// is recycled without a question); "Yes" deletes it, "No" leaves the folder in place. Pressing
-/// "No" in the app made `PerformOperations()` return a cancellation (the job ends as cancelled);
-/// answering with a posted `IDNO` returned `Ok` with no failure outcome, which only
-/// `GetAnyOperationsAborted` tells — `run_delete_into` reports the folder as not deleted from it.
-/// Either way the caller sees an error, never "gone". Spotting that case
+/// is recycled without a question); "Yes" deletes it. Declining keeps it: alone the question
+/// offers Yes / No and No cancels the operation; with other items queued it offers Yes / Skip /
+/// Cancel — Skip deletes the rest and returns `Ok` with no failure outcome, which only
+/// `GetAnyOperationsAborted` tells ([`miss_candidates`] turns it into a miss), and Cancel cancels.
+/// Every ending is an error for the caller, never "gone". Spotting that case
 /// ourselves would mean walking every subtree before the delete.
 ///
 /// An item **whose own path** reaches `MAX_PATH` is deleted permanently even with this flag (no
@@ -2680,6 +2713,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An aborted operation without a failure outcome still checks the queued paths (#3048).
+    ///
+    /// That is how "Skip" on the shell's "delete permanently?" question ends. If the abort stopped
+    /// counting, the folder the user kept would come back as `Ok` = "gone" (measured in
+    /// `long_path_trash_probe_declining_by_click`, which CI does not run — this pins the decision).
+    #[test]
+    fn an_abort_without_a_failure_checks_the_queued_paths() {
+        let queued = vec![PathBuf::from(r"C:\d\top"), PathBuf::from(r"C:\d\a.txt")];
+        let unresolved = vec![PathBuf::from(r"C:\d\gone")];
+
+        let both = {
+            let mut v = unresolved.clone();
+            v.extend(queued.iter().cloned());
+            v
+        };
+        assert_eq!(
+            miss_candidates(2, false, true, unresolved.clone(), &queued),
+            MissCandidates::IfStillPresent(both.clone()),
+            "abort alone"
+        );
+        assert_eq!(
+            miss_candidates(2, true, false, unresolved.clone(), &queued),
+            MissCandidates::IfStillPresent(both),
+            "a failure outcome (#1348)"
+        );
+        assert_eq!(
+            miss_candidates(2, false, false, unresolved.clone(), &queued),
+            MissCandidates::IfStillPresent(unresolved.clone()),
+            "a clean run looks only at what could not be queued"
+        );
+        assert_eq!(
+            miss_candidates(0, false, true, unresolved.clone(), &queued),
+            MissCandidates::Certain(unresolved),
+            "nothing queued"
+        );
     }
 
     /// A send to the Recycle Bin asks the shell before it turns into a permanent deletion (#3048).
