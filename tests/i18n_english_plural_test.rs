@@ -117,6 +117,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("status-selection", "count", "{$count} selected"),
     ("status-selection-simple", "count", "{$count} selected"),
+    ("sync-preview-untrashable", "count", "{$count} kept"),
     (
         "virtual-trash-summary-unrestorable",
         "count",
