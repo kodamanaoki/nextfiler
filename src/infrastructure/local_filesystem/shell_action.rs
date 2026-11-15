@@ -13,7 +13,6 @@ use windows::Win32::UI::Shell::{
     SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
     SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHGetIDListFromObject, SHParseDisplayName, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
-    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,
@@ -1227,18 +1226,38 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
 
 /// Opens with the `edit` verb (`E`, #1886).
 ///
-/// **Unlike `execute`, only the absence of an association (`SE_ERR_NOASSOC`) is turned into a typed
-/// error.** Far fewer extensions have an `edit` verb than an `open` verb, and this is the most
-/// frequent failure here (measured in the same environment: 31 is returned for an extension with no
-/// association, and no modal appears). Returning it as a raw [`AppError::Io`] would make the toast
-/// "I/O error occurred: ShellExecuteW failed with error code: 31", which does not lead to the
-/// next action the user can take (the same viewpoint as "do not erase the kind" in #1864).
+/// **Besides a cancel, only the absence of an association is turned into a typed error.** Far
+/// fewer extensions have an `edit` verb than an `open` verb, and this is the most frequent failure
+/// here (an extension with no association fails with no modal and folds into
+/// [`AppError::EditActionUnavailable`] — re-measured on 2026-11-15 through this `ShellExecuteExW`
+/// route with `the_shell_returns_no_association_for_an_unregistered_extension`). Returning it
+/// as a raw [`AppError::Io`] would make a toast that does not lead to the next action the user
+/// can take (the same viewpoint as "do not erase the kind" in #1864). See [`edit_error`].
 ///
-/// Other codes are passed through without folding. Rephrasing `SE_ERR_ACCESSDENIED` or
-/// `SE_ERR_FNF` as "there is no association" would give failures with different causes the same
-/// text.
+/// **It goes through `ShellExecuteExW` with `SEE_MASK_FLAG_NO_UI`, as [`execute`] does (#3077).**
+/// The `edit` verb of a file with the Mark of the Web shows "Open File - Security Warning" too
+/// (measured on 2026-11-15 for a marked `.bat` / `.vbs`), and `ShellExecuteW` returned 5 on its
+/// Cancel — the same value as a real access denial, so the user who chose not to open the file was
+/// shown an error. `ShellExecuteExW` returns `ERROR_CANCELLED` (1223) as its last error; the flag
+/// is what makes 1223 mean the user's cancel (see [`execute`]).
 pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(edit_error)
+    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        // The parent window owns the security warning and the association-choice UI.
+        hwnd: window.map_or(HWND::default(), |w| HWND(w as *mut _)),
+        lpVerb: w!("edit"),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` is a valid `SHELLEXECUTEINFOW` with `cbSize` filled in. `lpVerb` is a static
+    //         NUL-terminated string, and `lpFile` is NUL-terminated and stays alive for the
+    //         duration of the call.
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|error| edit_error((error.code().0 as u32) & 0xFFFF, info.hInstApp.0 as usize))
 }
 
 /// Opens `path` with the `edit` verb and **returns the handle of the process it started** (#1458).
@@ -1249,21 +1268,16 @@ pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
 /// - `Ok(None)`: `hProcess` is NULL. For a handover through DDE or a forward to an existing
 ///   instance, **there is no process to wait for** (not a failure). The caller does not follow the
 ///   exit and continues with save detection alone.
-/// - No association (`SE_ERR_NOASSOC` / `ERROR_NO_ASSOCIATION`) is
-///   [`AppError::EditActionUnavailable`] as in [`edit`]. Anything else is [`AppError::Io`] without
-///   folding.
+/// - Failures are folded by [`edit_error`] as in [`edit`]: a cancel of a prompt is
+///   [`AppError::OperationCancelled`], no association is [`AppError::EditActionUnavailable`], and
+///   anything else is [`AppError::Io`].
 ///
 /// `SEE_MASK_FLAG_NO_UI` keeps the shell from showing its error dialog (we return failures as a
-/// toast). The path is turned directly from `OsStr` into UTF-16, as in [`shell_execute_code`].
+/// toast). The path is turned directly from `OsStr` into UTF-16, as in [`edit`].
 pub fn shell_edit_tracked(
     path: &Path,
     window: Option<isize>,
 ) -> Result<Option<Owned<HANDLE>>, AppError> {
-    /// The `GetLastError` on a `ShellExecuteExW` failure that means no app answers to the verb.
-    const ERROR_NO_ASSOCIATION: u32 = 1155;
-    /// The old-style error code carried by `hInstApp`, with the same meaning ([`edit_error`]).
-    const SE_ERR_NOASSOC: usize = 31;
-
     let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -1281,22 +1295,10 @@ pub fn shell_edit_tracked(
     //         NUL-terminated string, and `lpFile` is NUL-terminated and stays alive for the
     //         duration of the call.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
-        let hresult_code = (error.code().0 as u32) & 0xFFFF;
-        return if hresult_code == ERROR_NO_ASSOCIATION || info.hInstApp.0 as usize == SE_ERR_NOASSOC
-        {
-            Err(AppError::EditActionUnavailable)
-        } else {
-            Err(AppError::Io(
-                ErrorDetail::with_diagnostic(
-                    "error-detail-shell-failed",
-                    format!(
-                        "ShellExecuteExW(edit) failed: {error} (hInstApp: {})",
-                        info.hInstApp.0 as usize
-                    ),
-                )
-                .into_io(std::io::ErrorKind::Other),
-            ))
-        };
+        return Err(edit_error(
+            (error.code().0 as u32) & 0xFFFF,
+            info.hInstApp.0 as usize,
+        ));
     }
 
     if info.hProcess.is_invalid() {
@@ -1309,22 +1311,44 @@ pub fn shell_edit_tracked(
     }
 }
 
-/// Folds the failure code of [`edit`]. It is a **pure function that does not raise the shell** so
-/// that the mapping itself (31 → [`AppError::EditActionUnavailable`]) can be verified by code
-/// values alone.
+/// Folds a failure of the `edit` verb ([`edit`] / [`shell_edit_tracked`]) from the last error
+/// (`win32`) and the old-style code carried by `hInstApp` (`instance`). It is a **pure function
+/// that does not raise the shell** so that the mapping can be verified by code values alone.
 ///
-/// Verifying by actually calling `ShellExecuteW` would **depend on the machine's registry state**
-/// — Windows can register any extension, so "a spelling dedicated to the product is unregistered"
-/// is not a guarantee. In an environment where it is registered, the launch succeeds and `Ok(())`
-/// is returned, the test fails, and the external app's window is left behind.
-fn edit_error(code: usize) -> AppError {
-    /// The value `ShellExecuteW` returns when "there is no app that answers to this verb".
+/// - `ERROR_CANCELLED` (1223) → [`AppError::OperationCancelled`]: the user declined the security
+///   warning (#3077). Keyed on the last error only — `hInstApp` is 5 on a cancel, the same as a
+///   real access denial.
+/// - `ERROR_NO_ASSOCIATION` (1155) or `SE_ERR_NOASSOC` (31) → [`AppError::EditActionUnavailable`]
+///   (#1886).
+/// - Anything else → [`AppError::Io`] without folding. Rephrasing an access denial or a missing
+///   file as "there is no association" would give failures with different causes the same text.
+///
+/// Verifying by actually calling the shell would **depend on the machine's registry state** —
+/// Windows can register any extension, so "a spelling dedicated to the product is unregistered"
+/// is not a guarantee. In an environment where it is registered, the launch succeeds, the test
+/// fails, and the external app's window is left behind.
+fn edit_error(win32: u32, instance: usize) -> AppError {
+    /// The user cancelled a prompt the shell showed before running (the security warning).
+    const ERROR_CANCELLED: u32 = 1223;
+    /// The last error when no app answers to the verb.
+    const ERROR_NO_ASSOCIATION: u32 = 1155;
+    /// The old-style code with the same meaning.
     const SE_ERR_NOASSOC: usize = 31;
 
-    if code == SE_ERR_NOASSOC {
+    if win32 == ERROR_CANCELLED {
+        AppError::OperationCancelled
+    } else if win32 == ERROR_NO_ASSOCIATION || instance == SE_ERR_NOASSOC {
         AppError::EditActionUnavailable
     } else {
-        shell_execute_error(code)
+        AppError::Io(
+            ErrorDetail::with_diagnostic(
+                "error-detail-shell-failed",
+                format!(
+                    "ShellExecuteExW(edit) failed with error code: {instance} (last error: {win32})"
+                ),
+            )
+            .into_io(std::io::ErrorKind::Other),
+        )
     }
 }
 
@@ -1394,81 +1418,51 @@ pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), 
     })
 }
 
-/// Calls `ShellExecuteW` and on failure **returns the raw code without folding** (#1886).
-///
-/// Only [`edit`] uses it now ([`execute`] moved to `ShellExecuteExW` to see a cancel, #2904);
-/// [`edit_error`] decides how the `edit` verb folds the code.
-fn shell_execute_code(
-    path: &Path,
-    verb: Option<PCWSTR>,
-    window: Option<isize>,
-    show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
-) -> Result<(), usize> {
-    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
-    let hwnd = window.map(|w| HWND(w as *mut _));
-
-    // SAFETY: `path_wide` is null-terminated UTF-16 and stays alive during the call. `verb` is a
-    //         static `w!` literal or null. On success the return value is a pseudo HINSTANCE
-    //         greater than 32.
-    unsafe {
-        let result = ShellExecuteW(
-            hwnd,
-            verb.unwrap_or(PCWSTR::null()),
-            PCWSTR(path_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            show_cmd,
-        );
-
-        if result.0 as usize <= 32 {
-            return Err(result.0 as usize);
-        }
-    }
-    Ok(())
-}
-
-/// The default way of folding a failure without telling its kind apart.
-fn shell_execute_error(code: usize) -> AppError {
-    AppError::Io(
-        ErrorDetail::with_diagnostic(
-            "error-detail-shell-failed",
-            format!("ShellExecuteW failed with error code: {code}"),
-        )
-        .into_io(std::io::ErrorKind::Other),
-    )
-}
-
 /// How the failure of the `edit` verb is folded (#1886). **It does not raise the shell.**
 ///
-/// Verification gives code values directly to [`edit_error`]. A form that actually calls
-/// `ShellExecuteW` depends on the machine's registry state — see the doc of [`edit_error`] for the
+/// Verification gives code values directly to [`edit_error`]. A form that actually calls the
+/// shell depends on the machine's registry state — see the doc of [`edit_error`] for the
 /// details.
 #[cfg(test)]
 mod edit_verb_tests {
     use super::*;
 
     /// A code meaning there is no app that answers to `edit` is mapped to a typed error (not folded
-    /// into a raw [`AppError::Io`]).
+    /// into a raw [`AppError::Io`]) — whether the last error or the `hInstApp` code says so.
     ///
-    /// Left folded, the toast would be
-    /// "I/O error occurred: ShellExecuteW failed with error code: 31", which does not lead to the
-    /// next action the user can take (setting up an association).
+    /// Left folded, the toast would be an I/O error with a code, which does not lead to the next
+    /// action the user can take (setting up an association).
     #[test]
     fn edit_error_maps_a_missing_association_to_its_own_error() {
+        for (win32, instance) in [(1155u32, 31usize), (1155, 42), (0, 31)] {
+            assert!(
+                matches!(edit_error(win32, instance), AppError::EditActionUnavailable),
+                "({win32}, {instance}) should be the absence of an association"
+            );
+        }
+    }
+
+    /// A cancel of the security warning (`ERROR_CANCELLED`) is a cancel, not an I/O error (#3077).
+    ///
+    /// Through `ShellExecuteW` the user who pressed Cancel on the warning of a marked file was
+    /// shown an access-denied error for a file they chose not to open.
+    #[test]
+    fn edit_error_maps_a_cancel_to_operation_cancelled() {
         assert!(
-            matches!(edit_error(31), AppError::EditActionUnavailable),
-            "SE_ERR_NOASSOC should be a dedicated error"
+            matches!(edit_error(1223, 5), AppError::OperationCancelled),
+            "ERROR_CANCELLED should be a cancel"
         );
     }
 
-    /// **Other codes are not folded.** Rephrasing even `SE_ERR_ACCESSDENIED` (5) or `SE_ERR_FNF`
-    /// (2) as "there is no association" would give failures with different causes the same text.
+    /// **Other codes are not folded.** Rephrasing an access denial (5) or a missing file (2) as
+    /// "there is no association" or as a cancel would give failures with different causes the same
+    /// outcome — and `hInstApp` is 5 on a cancel too, so it must not decide the cancel.
     #[test]
     fn edit_error_leaves_other_failures_alone() {
-        for code in [2usize, 5, 8, 32] {
+        for (win32, instance) in [(2u32, 2usize), (5, 5), (8, 8), (3, 3)] {
             assert!(
-                matches!(edit_error(code), AppError::Io(_)),
-                "code {code} must not be mapped to the absence of an association"
+                matches!(edit_error(win32, instance), AppError::Io(_)),
+                "last error {win32} must stay an I/O error"
             );
         }
     }

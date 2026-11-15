@@ -213,12 +213,22 @@ impl EditPlan {
 
 /// The first failure of a run of launches, after **all of them** ran (see
 /// [`FileExecuteController::run_edit_plan`] for why the rest is not abandoned).
+///
+/// **A cancel ([`AppError::OperationCancelled`]) gives way to a real failure** (#3077). The user
+/// declined the security warning of one item; that is not what the toast should be spent on when
+/// another item really failed — and a cancel is not shown, so letting it win would swallow the
+/// failure. It is returned only when nothing else failed, so the caller still knows that not
+/// everything was opened.
 fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<(), AppError> {
-    let mut first = None;
+    let is_cancel = |error: &AppError| matches!(error, AppError::OperationCancelled);
+    let mut first: Option<AppError> = None;
     for result in results {
-        if let Err(error) = result
-            && first.is_none()
-        {
+        let Err(error) = result else { continue };
+        let replaces = match &first {
+            None => true,
+            Some(kept) => is_cancel(kept) && !is_cancel(&error),
+        };
+        if replaces {
             first = Some(error);
         }
     }
@@ -421,8 +431,17 @@ impl FileExecuteController {
         if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
             return;
         }
-        if let Err(error) = Self::run_edit_plan(plan, window) {
-            Self::notify_error(window, &error);
+        Self::notify_edit_failure(window, Self::run_edit_plan(plan, window));
+    }
+
+    /// Reports the result of an `E` launch: a failure is shown, **a cancel is not** (#3077) — the
+    /// user pressed Cancel on the shell's security warning, so nothing went wrong. The one merge
+    /// point of the two deliveries that launch an [`EditPlan`] (`run_shell_launch`'s
+    /// [`ShellLaunch::Edit`] and [`Self::confirm_bulk_edit_and_run`]).
+    fn notify_edit_failure(window: HWND, result: Result<(), AppError>) {
+        match result {
+            Ok(()) | Err(AppError::OperationCancelled) => {}
+            Err(error) => Self::notify_error(window, &error),
         }
     }
 
@@ -491,9 +510,7 @@ impl FileExecuteController {
             ShellLaunch::Edit(plan) => {
                 let result = Self::run_edit_plan(*plan, window);
                 let ok = result.is_ok();
-                if let Err(error) = result {
-                    Self::notify_error(window, &error);
-                }
+                Self::notify_edit_failure(window, result);
                 // `E` did not move the focus after launching (as before).
                 (ok, None, false)
             }
@@ -4510,6 +4527,104 @@ mod tests {
             1,
             "a failure must not be swallowed"
         );
+    }
+
+    /// A cancel at the shell's security warning shows nothing (#3077).
+    ///
+    /// Before, the `edit` verb went through `ShellExecuteW`, whose 5 on Cancel came back as an
+    /// access-denied error for a file the user chose not to open.
+    #[test]
+    fn handle_edit_file_is_silent_when_the_security_warning_is_cancelled() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        pane_fs
+            .edit_errors
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(r"C:\a.txt"), || AppError::OperationCancelled);
+        focus_item(&mut state, file_item("a.txt"));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileExecuteController::handle_edit_file(s, 0, w)
+        });
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Edit(PathBuf::from(r"C:\a.txt"))),
+            "a launch should be attempted: {:?}",
+            pane_fs.get_calls()
+        );
+        assert!(
+            dialog.error_calls.lock().unwrap().is_empty(),
+            "a cancel at the security warning is not an error: {:?}",
+            dialog.error_calls.lock().unwrap()
+        );
+    }
+
+    /// In a confirmed bulk launch, a cancel on one item **does not hide a real failure** on
+    /// another, and a run with only cancels shows nothing (#3077).
+    ///
+    /// Only one toast is shown (the first failure). Had the cancel been kept as "the first", it
+    /// would have been dropped as silent and the real failure after it never reported.
+    #[test]
+    fn a_cancel_in_a_bulk_edit_gives_way_to_a_real_failure() {
+        for (b_fails, expected) in [(true, 1usize), (false, 0)] {
+            let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+            let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+            set_editor(&mut state, None, Some("separate"), Some(2));
+            check_items(&mut state, vec![file_item("a.txt"), file_item("b.txt")]);
+            dialog.confirm_results.lock().unwrap().push_back(true);
+            {
+                let mut errors = pane_fs.edit_errors.lock().unwrap();
+                errors.insert(PathBuf::from(r"C:\a.txt"), || AppError::OperationCancelled);
+                if b_fails {
+                    errors.insert(PathBuf::from(r"C:\b.txt"), || {
+                        AppError::Io(std::io::Error::other("ShellExecuteExW(edit) failed"))
+                    });
+                } else {
+                    errors.insert(PathBuf::from(r"C:\b.txt"), || AppError::OperationCancelled);
+                }
+            }
+
+            with_modal_pump(&mut state, |s, w| {
+                FileExecuteController::handle_edit_file(s, 0, w)
+            });
+
+            let edits = pane_fs
+                .get_calls()
+                .iter()
+                .filter(|c| matches!(c, CallLog::Edit(_)))
+                .count();
+            assert_eq!(edits, 2, "b_fails: {b_fails}: both items are handed over");
+            // Copied out first: `assert_eq!` keeps its operands alive while formatting the
+            // message, so locking the same mutex in both would deadlock on a failure.
+            let errors = dialog.error_calls.lock().unwrap().clone();
+            assert_eq!(errors.len(), expected, "b_fails: {b_fails}: {errors:?}");
+        }
+    }
+
+    /// The order rule of [`first_failure`] itself: a cancel is kept only while nothing else failed,
+    /// and among real failures the first one wins.
+    #[test]
+    fn first_failure_prefers_a_real_failure_over_a_cancel() {
+        let io = |text: &str| Err(AppError::Io(std::io::Error::other(text.to_string())));
+        let cancel = || Err(AppError::OperationCancelled);
+
+        assert!(first_failure([Ok(()), Ok(())].into_iter()).is_ok());
+        assert!(matches!(
+            first_failure([Ok(()), cancel(), cancel()].into_iter()),
+            Err(AppError::OperationCancelled)
+        ));
+        for results in [
+            vec![cancel(), io("first"), io("second")],
+            vec![io("first"), cancel(), io("second")],
+        ] {
+            match first_failure(results.into_iter()) {
+                Err(AppError::Io(e)) => assert_eq!(e.to_string(), "first"),
+                other => panic!("the first real failure should win: {other:?}"),
+            }
+        }
     }
 
     // ===== Explicit editor specification and multiple selection (#1490) =====

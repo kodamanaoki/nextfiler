@@ -114,6 +114,10 @@ pub struct MockFileSystem {
     /// type, the cancellation of a security warning (`OperationCancelled`) and a genuine launch
     /// failure (`Io`) can be told apart.
     pub execute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
+    /// Makes `edit` (the `edit` verb) fail per item (#3077). The same shape as `execute_errors`:
+    /// typed, so a cancel at the security warning (`OperationCancelled`) and a real launch failure
+    /// can be told apart. Looked at before `errors` (which always becomes `Unknown`).
+    pub edit_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// Makes `create_dir` fail for one created path, with a specific type (#2975).
     pub create_dir_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// The paths for which `get_item(path)` fails (#1984).
@@ -571,6 +575,7 @@ impl MockFileSystem {
             attribute_errors: Arc::new(Mutex::new(HashMap::new())),
             timestamp_errors: Arc::new(Mutex::new(HashMap::new())),
             execute_errors: Arc::new(Mutex::new(HashMap::new())),
+            edit_errors: Arc::new(Mutex::new(HashMap::new())),
             create_dir_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -1540,6 +1545,9 @@ impl ShellActionFileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::Edit(path.to_path_buf()));
         self.run_shell_dialog_hook();
+        if let Some(make) = self.edit_errors.lock().unwrap().get(path).copied() {
+            return Err(make());
+        }
         // Makes a launch failure reproducible (in production, no app answers the `edit` verb and
         // it is `SE_ERR_NOASSOC`, #1886). Whether the caller swallows the failure cannot be told
         // from the record alone (the same reason as `show_properties`, #1123).
