@@ -349,7 +349,13 @@ impl RemoteEditController {
                 // Stop the watch first (the folder cannot be deleted while the handle remains).
                 drop(watcher);
                 let _ = diff_temp::remove_session(&session_dir);
-                FileExecuteController::notify_error(window, &error);
+                // A prompt the shell showed before running was declined (#3077): nothing failed.
+                // The copy for editing carries no Mark of the Web (#2896), so this is not the
+                // security warning of `E` on a local file, but the `edit` verb folds the cancel
+                // the same way and it must not come back as an error here either.
+                if !matches!(error, AppError::OperationCancelled) {
+                    FileExecuteController::notify_error(window, &error);
+                }
                 return;
             }
         };

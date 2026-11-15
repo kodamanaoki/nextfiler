@@ -2700,6 +2700,10 @@ pub trait ShellActionFileSystem: Send + Sync {
     fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// Opens the item with the "edit" action
+    ///
+    /// A declined security warning is [`AppError::OperationCancelled`] here too, and the caller
+    /// reports nothing (#3077). The local file system returns it; `ShellFileSystem` still cannot
+    /// tell it apart.
     fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// Shows the OS properties dialog
