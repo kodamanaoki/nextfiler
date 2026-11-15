@@ -1401,6 +1401,22 @@ selected = { $n ->
         assert_no_kana("de");
     }
 
+    /// A count is resolved with the plural rules of English: one takes `[one]`, the others —
+    /// zero included — `*[other]` (#3056). It fails if the selector is dropped from the message;
+    /// `tests/i18n_english_plural_test.rs` fails on a counted message that never had one.
+    #[test]
+    fn english_counts_select_the_singular_for_one() {
+        let loader = build_loader_from(&Localizations, &tags(&["en"]));
+        assert_eq!(language_code(&loader).as_deref(), Some("en"));
+        let resolve = |count: i64| {
+            let args: std::collections::HashMap<&str, i64> = [("count", count)].into();
+            loader.get_args("status-items", args)
+        };
+        assert_eq!(resolve(1), "1 item");
+        assert_eq!(resolve(2), "2 items");
+        assert_eq!(resolve(0), "0 items");
+    }
+
     /// A count is resolved with the plural rules of German: one takes `[one]`, the others
     /// `*[other]`. It fails if the selector is dropped from the message, or if the plural rules do
     /// not run for `de`. The count is a number, as policy §4.3 requires: a string selector is
