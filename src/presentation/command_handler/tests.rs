@@ -4969,6 +4969,33 @@ fn marks_count_even_with_the_cursor_on_the_parent_dir() {
     assert!(enabled(menu::IDM_EDIT_DELETE, &ctx));
 }
 
+/// With the tree focused, the list's cursor on `..` says nothing about the target: the target is
+/// the tree node, so `parent_dir_focused` stays false. Goes red if the focus test is dropped and
+/// the list's `..` leaks into a tree-focused context (Execute would then be enabled from it).
+#[test]
+fn parent_dir_focus_is_ignored_while_the_tree_has_the_focus() {
+    use crate::presentation::windows::window_state::{FocusedPane, StatusUiController};
+
+    let mut setup = TestSetup::new();
+    let list = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+        &[],
+    );
+    assert!(
+        list.parent_dir_focused,
+        "precondition: the list cursor is on `..`"
+    );
+
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    let tree = StatusUiController::command_context(&setup.state);
+    assert!(
+        !tree.parent_dir_focused,
+        "the list's `..` must not count while the tree has the focus"
+    );
+}
+
 /// If the cursor is merely on `..`, the clipboard and shortcut creation are **silent no-ops**
 /// (#1274 review).
 ///

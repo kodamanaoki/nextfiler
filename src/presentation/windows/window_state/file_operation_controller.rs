@@ -2686,10 +2686,10 @@ mod tests {
     ///
     /// The same kind of rule is held in 2 places, so fixing one leaves the other behind (the
     /// pattern of #1753). Here "if it is offered, the menu can always be pressed" is pinned — the
-    /// reverse (it can be pressed but is not offered) is allowed. The menu side is a hot path that
-    /// runs every time the selection moves, so it cannot exclude a focus on `..` (the parent
-    /// directory) alone (an intentional exception of #1274), and the execution side is the more
-    /// precise one.
+    /// reverse (it can be pressed but is not offered) is allowed. Both sides leave out a focus on
+    /// `..` (the parent directory) since #3049, but the menu side is a hot path that runs every
+    /// time the selection moves and only asks whether a target exists, so the execution side,
+    /// which builds the actual item list, stays the more precise one.
     #[test]
     fn offering_the_checkbox_implies_the_menu_command_is_enabled() {
         use crate::presentation::command_registry::enabled;
