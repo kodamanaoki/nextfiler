@@ -4552,6 +4552,46 @@ preview_visible = true
         assert_eq!(back.preview_window_bounds, Some(bounds));
     }
 
+    /// `[view_defaults]` is written by hand only — nothing in the app writes it (#3034) — so a save
+    /// must carry the user's table through unchanged, and a folder without a `folder_views` entry
+    /// must resolve to it.
+    #[test]
+    fn hand_written_view_defaults_survive_a_roundtrip() {
+        // Read the way `ConfigRepository::load` does (`toml::Value::try_into`), which can drop
+        // fields that a plain `toml::from_str` keeps.
+        let config: AppConfig = toml::from_str::<toml::Value>(
+            r#"
+[view_defaults]
+view_mode = "grid"
+sort_role = "modified"
+sort_descending = true
+show_hidden = true
+"#,
+        )
+        .expect("a hand-written [view_defaults] parses")
+        .try_into()
+        .expect("a hand-written [view_defaults] converts to AppConfig");
+        let written = config.view_defaults.clone();
+        assert!(written.is_some(), "[view_defaults] was read");
+
+        let back = roundtrip(config);
+        assert_eq!(back.view_defaults, written);
+        assert_eq!(
+            back.resolved_view_mode("file:///C:/unregistered")
+                .as_deref(),
+            Some("grid")
+        );
+        assert_eq!(
+            back.resolved_sort("file:///C:/unregistered")
+                .map(|(role, descending, _)| (role, descending)),
+            Some(("modified".to_string(), true))
+        );
+        assert_eq!(
+            back.resolved_show_hidden("file:///C:/unregistered"),
+            Some(true)
+        );
+    }
+
     /// The initial view of a new tab (#1261). The default is the current path; only `"home"` makes
     /// it Home.
     #[test]

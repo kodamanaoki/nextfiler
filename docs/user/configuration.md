@@ -132,6 +132,43 @@ in priority order, as in `["modified:desc", "name:asc"]`. The spellings of the k
 `title` / `artist` / `album` / `pages` (page count) for sorting by information such as photos and
 songs, and the directions are `asc` (ascending) / `desc` (descending).
 
+### View defaults for every folder
+
+```toml
+[view_defaults]
+view_mode = "grid"        # "details" / "grid"
+sort_role = "modified"
+sort_descending = true
+show_hidden = false
+```
+
+Nothing in the app writes `[view_defaults]`: write it here by hand. The view of a folder is decided key
+by key: a key in that folder's `[folder_views."<folder>"]` wins, a key missing there is taken from
+`[view_defaults]`, and a key missing in both uses the built-in default. Two keys are exceptions:
+`column_widths` is laid over column by column, and `sort_then` is always taken from the same place as
+`sort_role` — a folder that has only `sort_role` gets no secondary keys from `[view_defaults]`, and a
+folder's `sort_then` is not used when its `sort_role` comes from `[view_defaults]`. An unknown word (such
+as `view_mode = "list"`) is ignored and the built-in default is used, but a value of the wrong type
+(such as `show_hidden = "false"`, a string instead of `true` / `false`) makes the whole file unreadable
+(see [What happens when the configuration file is broken](#what-happens-when-the-configuration-file-is-broken)).
+
+| Key | Values |
+| --- | --- |
+| `view_mode` | `"details"` / `"grid"` |
+| `sort_role` / `sort_descending` / `sort_then` | As in [Sorting](#sorting) above |
+| `show_hidden` | `true` / `false` |
+| `visible_columns` | A list of column names: `"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"` |
+| `column_widths` | Column name = width, in pixels at 100% scaling, as in `{ name = 320, size = 90 }` |
+| `icon_size` | The icon size of the grid: `"medium"` / `"large"` / `"extra-large"` |
+| `group_role` | The key to group by (the same spellings as `sort_role`), or `"none"` for no grouping |
+
+The app writes what you change in a folder into that folder's `[folder_views."<folder>"]`, so a key you
+changed there no longer follows `[view_defaults]`. **"Apply view settings to all subfolders"** copies
+the folder's settings, including the ones it takes from `[view_defaults]`, into each subfolder, so those
+subfolders keep those values when you change `[view_defaults]` later. **"Reset view
+settings for this folder"** in the View menu removes the folder's entry, so the folder follows
+`[view_defaults]` again.
+
 ### Automatic column width adjustment in details view
 
 ```toml
@@ -2158,7 +2195,6 @@ The app rewrites the following items at every startup and exit. You do not need 
 - The colors and names given to tabs (`[[tab_decorations]]`)
 - Presets saved in batch rename (`[[batch_rename_presets]]`. Updated only when you save or delete in the
   batch rename dialog)
-- The view defaults chosen in the View menu (`[view_defaults]`)
 - What you chose last time in the compress, extract and create folder dialogs
   (`last_compress_format` / `last_compress_level` / `last_extract_skip_single_root` /
   `last_create_dir_enter_created`)
