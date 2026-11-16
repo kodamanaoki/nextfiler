@@ -221,6 +221,7 @@ When you add a method to the `FileSystem` trait, extend the mock with the follow
 | `links` | Build material for junctions and symbolic links (#1402 / #1516) |
 | `zip_fixtures` | Generate ZIPs without the UTF-8 flag (CP932 entry names) |
 | `modal_pump` | Run a modal's "post → dispatch" synchronously without a window (#1942) |
+| `crash_report` (`--lib` test binary only) | Name the faulting test and write a minidump when a native fault kills the test binary (#3087, see [Developer Guide §4](guide.md#4-testing-strategy)) |
 
 ---
 

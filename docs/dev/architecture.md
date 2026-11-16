@@ -459,7 +459,7 @@ src/
 │   ├── mocks/                     # file_system_mock / archive_mock / service_mock /
 │   │                              #   job_ui_mock / ui_mock / chunk_strategy_mock / cloud_auth_mock
 │   └── (helpers)                  # modal_pump / wait / temp_files / recycle_bin / source / i18n /
-│                                  #   zip_fixtures / links / long_paths / abnormal_names and others
+│                                  #   zip_fixtures / links / long_paths / abnormal_names / crash_report and others
 ├── utils/windows.rs                # Common Win32 utilities
 ├── app_icon.rs                     # Generating and reading the app icon `.ico` (#2193)
 ├── third_party_licenses.rs         # License notices of the bundled third-party software (#1513)
