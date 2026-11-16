@@ -1595,21 +1595,29 @@ unknown_key_kept_by_hand = 42
         /// The commented lines that start like a key line (`# name =` / `# "name" =`).
         commented_key_lines: usize,
         /// Of those, the lines that were taken as a key (placed, or an announced alternative of
-        /// one). Equal to `commented_key_lines` unless a line was left out unchecked.
+        /// one). Every other one is reported as an error, so with no errors the two are equal;
+        /// the assertion on them keeps a skip added later from passing silently.
         commented_keys_taken: usize,
     }
 
     /// The key name when `body` starts like a TOML key line (`name =` or `"name" =`), whether or
-    /// not the rest is valid TOML. Deliberately looser than TOML, so that prose shaped like a key
-    /// line (`tray = true stores the window ...`) is reported instead of skipped.
+    /// not the rest is valid TOML. Deliberately looser than TOML: the name may contain `.`, so
+    /// that prose shaped like a key line
+    /// (`tray = true stores the window ...`) and a dotted key (`light.txt = ...`, which this
+    /// check cannot place) are reported instead of skipped.
     fn example_key_name(body: &str) -> Option<String> {
         let (name, rest) = if let Some(quoted) = body.strip_prefix('"') {
             quoted.split_once('"')?
         } else {
             let end = body
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .find(|c: char| c.is_whitespace() || c == '=')
                 .unwrap_or(body.len());
-            body.split_at(end)
+            let (name, rest) = body.split_at(end);
+            let key_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+            if !name.chars().all(key_char) {
+                return None;
+            }
+            (name, rest)
         };
         let rest = rest.trim_start();
         (!name.is_empty() && rest.starts_with('=') && !rest.starts_with("=="))
@@ -1645,7 +1653,7 @@ unknown_key_kept_by_hand = 42
     ///
     /// Reported in `errors`: a table header that appears twice, a key written more than once in
     /// one table unless the lines are announced as alternatives ("The two command lines below
-    /// are alternatives" between the section's `# ---` banner and the first of them), and a
+    /// are alternatives" between the section's `# ---` banner and its header), and a
     /// commented line that starts like a key line but is not valid TOML.
     fn uncomment_example(example: &str) -> UncommentedExample {
         let lines: Vec<&str> = example.lines().collect();
@@ -1754,16 +1762,21 @@ unknown_key_kept_by_hand = 42
                     continue;
                 };
                 let total = all.iter().filter(|(_, k, _)| k == key).count();
-                let banner = lines[..first - 1]
+                // The announcement goes between the section's `# ---` banner and its header (for
+                // the top level, the first of the lines).
+                let end = if table.header_line > 0 {
+                    table.header_line - 1
+                } else {
+                    first - 1
+                };
+                let banner = lines[..end]
                     .iter()
                     .rposition(|l| l.starts_with("# ---"))
                     .unwrap_or(0);
                 let words = ["zero", "one", "two", "three", "four", "five"];
                 let announced = words.get(total).is_some_and(|word| {
                     let announcement = format!("The {word} {key} lines below are alternatives");
-                    lines[banner..first - 1]
-                        .iter()
-                        .any(|l| l.contains(&announcement))
+                    lines[banner..end].iter().any(|l| l.contains(&announcement))
                 });
                 if !announced {
                     out.errors.push(format!(
@@ -1889,10 +1902,15 @@ unknown_key_kept_by_hand = 42
     /// `[mouse_gestures.bindings]`, `[file_colors.light]` and the like) keeps any key, so a key
     /// that lands there by mistake is not reported. The spelling of those keys is checked by
     /// `example_keybindings_resolve_to_real_commands` (keyboard/binding.rs) and the
-    /// `[file_colors]` example tests (itemviews/file_colors.rs).
+    /// `[file_colors]` example tests (itemviews/file_colors.rs). Nor is a key that `AppConfig`
+    /// reads but never writes back told apart from an unknown one: `client_secret` of
+    /// `[google_drive]` / `[box]` (`skip_serializing`) and a value that `skip_serializing_if`
+    /// leaves out (`cascade = false` in `registered_folders`) would be reported as misplaced, so
+    /// an example of one of those needs a value that is written back, or a change here.
     ///
     /// No line is excluded (the rule of `tests/user_docs_test.rs`): every commented line that
-    /// starts like a key line is either taken as a key or reported, and the count proves it.
+    /// starts like a key line is either taken as a key or reported. The count of the two keeps
+    /// that true when the code changes.
     #[test]
     fn test_config_example_examples_land_in_their_tables_when_uncommented() {
         let example = include_str!("../../config.toml.example");
@@ -1983,6 +2001,42 @@ unknown_key_kept_by_hand = 42
         // Reported, not taken: the count of the main test tells the two apart.
         assert_eq!(uncommented.commented_key_lines, 1);
         assert_eq!(uncommented.commented_keys_taken, 0);
+
+        // A dotted key cannot be placed by this check, so it is reported rather than passed.
+        let errors = placement_errors("version = 2\n# [file_colors]\n# light.txt = \"#000000\"\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("L3: starts like a key line")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn placement_check_reports_key_in_wrong_array_element() {
+        let errors = placement_errors(
+            "version = 2\n# [[open_rules]]\n# patterns = \"*.md\"\n# command = \"x.exe\"\n# registered_folders = []\n",
+        );
+        assert_eq!(
+            errors,
+            [
+                "L5: registered_folders lands in [open_rules] when uncommented, and AppConfig does \
+              not keep it there (a top-level key must come before the first header)"
+            ],
+        );
+    }
+
+    #[test]
+    fn placement_check_reads_the_whole_file_too() {
+        // Each table reads on its own, but together `theme` is defined twice.
+        let errors = placement_errors(
+            "version = 2\n# theme = { mode = \"dark\" }\n# [theme]\n# mode = \"light\"\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("the file with every example uncommented cannot be read"),
+            "{errors:?}"
+        );
     }
 
     /// Checks that registered_folders is written out together as an array of inline tables and
