@@ -691,8 +691,9 @@ impl StatusUiController {
     /// `FileOperationController::get_selected_items`. That one targets the tree's nodes when focus
     /// is on the tree, so looking only at the list here would leave the buttons in a state where
     /// "they cannot be pressed, yet it can be executed from the menu". The path and name are not
-    /// needed, so only the presence is judged. Only when focus is on `..` is it deliberately
-    /// shifted (it stays true; for the reason see the documentation of [`CommandContext`], #1274).
+    /// needed, so only the presence is judged. `..` under the cursor is not a target, as in
+    /// `Pane::get_selected_file_items`; that state is reported separately as `parent_dir_focused`
+    /// for Execute, which moves up from it (#3049, the documentation of [`CommandContext`]).
     ///
     /// The current state of the toggle items (#1266) is **not filled in** (it stays `false`). This
     /// function is called every time the selected row moves (`update_command_states`), so putting
@@ -710,19 +711,36 @@ impl StatusUiController {
         };
         let list_view = pane.active_tab().list_view.as_ref();
 
+        // The cursor sits on `..` with nothing checked (#3049). `..` is never checked (the view
+        // refuses to mark it), so any mark is a real target. `item_at` clones one
+        // row, which is cheap enough for this hot path (#1266).
+        let parent_dir_focused = state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+            && list_view.is_some_and(|lv| {
+                !lv.has_any_checked()
+                    && lv
+                        .get_focused_item_index()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| lv.item_at(i))
+                        .is_some_and(|item| item.file_type == crate::domain::FileType::ParentDir)
+            });
         let has_target = match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
                 TreeController::get_tree_selected_path_with_name(state).is_some()
             }
-            // If the check set is empty, the focused row is the target
-            // (`Pane::get_selected_items`).
-            FocusedPane::ListView => list_view
-                .is_some_and(|lv| lv.has_any_checked() || lv.get_focused_item_index().is_some()),
+            // If the check set is empty, the focused row is the target, except `..`
+            // (`Pane::get_selected_file_items`, #1274 / #3049).
+            FocusedPane::ListView => {
+                !parent_dir_focused
+                    && list_view.is_some_and(|lv| {
+                        lv.has_any_checked() || lv.get_focused_item_index().is_some()
+                    })
+            }
         };
         let writable = pane.get_current_fs().as_writable().is_some();
 
         CommandContext {
             has_target,
+            parent_dir_focused,
             has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
             // The material for commands that only make sense with a list selection (#1412).
             list_focused: state.ui.layout_state.last_focused_pane == FocusedPane::ListView,
