@@ -613,7 +613,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("folder_views", "State storage (sort and view per folder)"),
     (
         "view_defaults",
-        "State storage (defaults of the view chosen in the View menu)",
+        "Written by hand only (the view default for every folder; nothing in the app writes it)",
     ),
     ("pinned_folders", "State storage (pinned)"),
     (

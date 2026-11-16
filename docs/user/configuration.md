@@ -132,6 +132,21 @@ in priority order, as in `["modified:desc", "name:asc"]`. The spellings of the k
 `title` / `artist` / `album` / `pages` (page count) for sorting by information such as photos and
 songs, and the directions are `asc` (ascending) / `desc` (descending).
 
+### View defaults for every folder
+
+```toml
+[view_defaults]
+view_mode = "grid"        # "details" / "grid"
+sort_role = "modified"
+sort_descending = true
+show_hidden = false
+```
+
+A folder you have not changed the view of (one with no `[folder_views."<folder>"]`) uses
+`[view_defaults]`, and a key you leave out falls back to the built-in default. The keys are the same as
+in `[folder_views."<folder>"]`. Nothing in the app writes `[view_defaults]`: write it here by hand.
+**"Reset view settings for this folder"** in the View menu returns a folder to these defaults.
+
 ### Automatic column width adjustment in details view
 
 ```toml
@@ -2158,7 +2173,6 @@ The app rewrites the following items at every startup and exit. You do not need 
 - The colors and names given to tabs (`[[tab_decorations]]`)
 - Presets saved in batch rename (`[[batch_rename_presets]]`. Updated only when you save or delete in the
   batch rename dialog)
-- The view defaults chosen in the View menu (`[view_defaults]`)
 - What you chose last time in the compress, extract and create folder dialogs
   (`last_compress_format` / `last_compress_level` / `last_extract_skip_single_root` /
   `last_create_dir_enter_created`)
