@@ -270,15 +270,16 @@ calculated with the same mask, but the result is shown only in the status bar an
 the size column of the list.
 
 The mask applies to a copy / move started from the list with a menu, a key, a drag and drop inside
-NextFiler, or sending to a bookmark. It does not apply, and everything selected is carried, in these
-cases:
+NextFiler, or sending to a bookmark. It does not apply, and the operation acts on everything selected,
+in these cases:
 
-- Pasting (through the clipboard), and "Move to New Folder"
+- Pasting (through the clipboard), "Move to New Folder" and "Lift Folder Contents"
 - Delete and link creation
 - When the folder tree has the focus
 - Lists that gather items from several places (pinned items, synced folders, a tag's list)
-- When the held term consists only of conditions that need to read the files (such as `content:` or
-  `tag:`)
+- When the held term consists only of `content:`, `empty:`, `tag:`, `in:` and `exclude:` conditions
+  (the list is not narrowed by them either). Conditions on photo and song information (`width:`,
+  `title:` and so on) do apply to the transfer.
 
 ### Double-click on blank space to go to the parent folder
 
@@ -598,8 +599,11 @@ close_tab_focus = "right"          # "right" (default) / "left" / "first" / "las
   the same place. `"never"` always creates a new tab. `"pane"` looks for a tab with the same place
   among the tabs of that pane, and switches to it if there is one.
 - **`new_tab_position`** … Where a new tab is placed. `"end"` is the end of the tab strip, and
-  `"adjacent"` is right of the active tab. It does not apply to restoring tabs at startup (the
-  previous order is restored as it was).
+  `"adjacent"` is right of the active tab. Tabs opened one after another from the same tab line up to
+  its right in the order they were opened: the second and later ones go to the right of the tab
+  opened just before, not directly next to the active tab. The chain starts over when you open a tab
+  from another tab, or when the tab opened just before is closed or moved to the left of its origin. It
+  does not apply to restoring tabs at startup (the previous order is restored as it was).
 - **`close_tab_focus`** … The tab to make active after the active tab is closed. `"right"` (the tab
   on the right) / `"left"` (the tab on the left) / `"first"` (the first) / `"last"` (the last) /
   `"recent"` (the tab that was active just before).
@@ -715,8 +719,8 @@ Either direction can be a problem, so you can override it with settings.
 - `move_acl = "preserve"`: Keeps the access permissions of the move source (the individually set
   permissions and the "disable inheritance" setting) even when you move to a different drive, with the
   same result as a move within the same drive (an item that inherits also takes the destination's
-  inherited permissions). A move within the same drive keeps them in Windows anyway. It does not apply to NAS / SMB shares or to
-  drives that cannot hold permissions. If the permissions cannot be carried over for some item, the
+  inherited permissions). A move within the same drive keeps them in Windows anyway. It does not
+  apply to NAS / SMB shares or to drives that cannot hold permissions. If the permissions cannot be carried over for some item, the
   move itself still completes and the item is named in the error message. If the move itself also
   had errors, the move's error is shown instead.
 
@@ -841,8 +845,9 @@ match or could not be checked.
   (source kept)" and the like.
 - A move across drives (from C: to D:, from the PC to a NAS and so on) copies, verifies, and then
   sends the source to the Recycle Bin. The free space of the source drive does not come back until you
-  empty the Recycle Bin. This holds only when the source is in a place that has a Recycle Bin (a drive
-  inside the PC): a source on a USB stick, a network share or a network drive is deleted permanently
+  empty the Recycle Bin. This holds only when the source is on a drive that has a Recycle Bin (not a
+  removable drive and not on the network): a source on a USB stick, a network share or a network drive
+  is deleted permanently
   after it is verified, without being set aside in Virtual Trash.
 - A deletion set aside in [Virtual Trash](#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)
   is a move too, so with this setting on it is also verified before the original is removed. Putting an
@@ -1692,8 +1697,9 @@ conditions.
 
 Putting a name condition and conditions with a key (`type:`, `size:` and so on) side by side with
 spaces means "satisfy all" (`*.bak size:>1MB`). Words without a key are not separate conditions: they
-are joined, spaces included, into one name pattern (to match any of several names, separate them with
-`;`). If the same key is written twice, only the last one counts, except `attr:`. If you write a
+are joined, spaces included, into one name pattern (to match any of several names, write them as
+patterns with `*` or `?` separated by `;`, as in `*.bak;*.tmp`; without `*` or `?`, `;` is not a
+separator). If the same key is written twice, only the last one counts, except `attr:`. If you write a
 "location", only what is under that folder is targeted. If it is empty, it applies everywhere. If you
 clear the check, you can stop just that rule without deleting its condition.
 
@@ -1903,8 +1909,8 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
   shortcut (if not, the arguments and working folder set on the shortcut would be lost). That means
   that even if you write a `*.md` row, a shortcut to `report.md` opens with the association. If you
   want to assign shortcuts themselves, write `*.lnk`. A shortcut stored in the cloud or on SFTP and the
-  like that points to a file on this PC is different: it is matched by the name of the target file, and
-  the target is opened (without the shortcut's arguments and working folder).
+  like that points to a file on this PC or a network share is different: it is matched by the name of
+  the target file, and the target is opened (without the shortcut's arguments and working folder).
 
 The `V` key ([Viewing app](#viewing-app-viewer)) and the `E` key ([Editing app](#editing-app-editor)) are
 separate settings. You can use different apps depending on which key you open the same file with.
