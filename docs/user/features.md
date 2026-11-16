@@ -417,7 +417,9 @@ None of these has a default key; assign one as described in
 - Tags have a **Tags** column, which is hidden by default. Show it by right-clicking a column
   heading. It lists the names in the order the tags were created and cannot be used for sorting.
 - A tag listing shows the place each item is kept in a *Location* column. You can open and copy
-  or move items from it. Google Drive and Box items have no location there.
+  or move items from it. For Google Drive and Box items the location is asked of the service; it
+  stays blank when that fails, for Google Drive items that are only in "Shared with me", and for
+  items in the Box trash.
 - A **temporary tag** is a working set that exists only until you quit NextFiler; it is named like
   `Work set 1` and is not saved. To keep one, clear *Temporary (discarded on exit)* in *Manage
   Tags...*.
@@ -625,7 +627,8 @@ menu item or palette command; gestures are controlled by the `[mouse_gestures]` 
   lets gestures start on a row too, at the cost of right-button dragging from rows.
 - Any command name from the palette can be assigned, and an empty value removes a default.
   A command that works only in the list does nothing over the folder tree.
-- Gestures do not work on the tab strip or the breadcrumbs. Changes apply from the next launch.
+- Gestures do not work on the tab strip or the breadcrumbs. Changes made in the Settings dialog
+  apply as soon as you press OK or Apply; a hand edit of `config.toml` applies after a restart.
 - The full list of settings is in [Mouse gestures](configuration.md#mouse-gestures).
 
 ### Command bar
