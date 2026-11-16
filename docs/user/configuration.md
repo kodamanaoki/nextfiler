@@ -2303,8 +2303,7 @@ included, and importing does not change it. Turn it on again in the Settings dia
 The app writes the following items itself. You do not need to edit them by hand. Most are written when
 you change them, or when the app exits (including when the window is put away in the tray and when
 Windows shuts down). At startup the app writes only the values decided at first launch, the time of
-the update check, and the move of `client_secret` described at the end of this list. A save that would
-change nothing does not rewrite the file.
+the update check, and the move of `client_secret` described at the end of this list.
 
 - The window position, size and maximized state
 - The tabs and folders that were open, and the split position of the panes
