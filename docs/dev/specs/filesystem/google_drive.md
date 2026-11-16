@@ -154,12 +154,13 @@ issued in their own Google Cloud project.
 | Item | Stored in |
 | --- | --- |
 | `client_id` | `[google_drive]` in `config.toml` (plain text, because it is a public identifier) |
-| `client_secret` | The DPAPI-encrypted file `<data_dir>/nextfiler/google_drive_client_secret.dat` (**not written to config.toml**) |
+| `client_secret` | The DPAPI-encrypted file `<data_dir>/nextfiler/google_drive_client_secret.dat` (removed from config.toml once stored here) |
 | Access token / refresh token | A DPAPI-encrypted file (`google_drive_token.dat`) |
 
 > [!NOTE]
 > If an older version had written a plain-text `client_secret` in `[google_drive]` of `config.toml`,
-> it is automatically migrated to the DPAPI store at startup and removed from `config.toml`
+> it is automatically migrated to the DPAPI store at startup and removed from `config.toml` once the
+> store holds a copy. If the move fails, it stays in `config.toml` and is retried at the next startup
 > (`dpapi_secret_store::resolve_or_migrate_google_drive_secret`).
 
 When Google Drive sign-in or navigation to `gdrive://` is attempted while unregistered (`client_id` or `client_secret` is missing),

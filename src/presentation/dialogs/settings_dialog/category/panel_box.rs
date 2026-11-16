@@ -10,7 +10,7 @@ use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
 use crate::infrastructure::auth::dpapi_secret_store::{
-    DpapiSecretStore, SECRET_KEY_BOX_CLIENT_SECRET,
+    DpapiSecretStore, SECRET_KEY_BOX_CLIENT_SECRET, legacy_secret_to_keep, load_or_legacy,
 };
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -44,8 +44,8 @@ const CLIENT_SECRET_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 188, CONTENT_W, 24)
 
 /// The panel of the Box credentials (BYO credentials) category.
 ///
-/// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (the secret is not
-/// left in the toml).
+/// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (an unmigrated
+/// plain-text secret in the toml is kept until the DPAPI store holds a copy).
 pub struct BoxPanel {
     container: HWND,
     client_id: HWND,
@@ -57,8 +57,8 @@ pub struct BoxPanel {
 
 /// Creates the controls of the Box credentials panel.
 ///
-/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
-/// values.
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store (falling back to
+/// the plain-text value in the toml) as the initial values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -70,11 +70,15 @@ pub fn create(
         .as_ref()
         .and_then(|c| c.client_id.clone())
         .unwrap_or_default();
-    let secret_init = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET)
-        .load()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // DPAPI first; the plain text left in config.toml when the move to DPAPI failed (#3107).
+    let secret_init = load_or_legacy(
+        &DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET),
+        config
+            .box_storage
+            .as_ref()
+            .and_then(|c| c.client_secret.as_deref()),
+    )
+    .unwrap_or_default();
 
     // The description (guidance on bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
@@ -154,7 +158,12 @@ impl SettingsPanel for BoxPanel {
         let client_id = read_edit(self.client_id);
         let mut box_cfg = config.box_storage.clone().unwrap_or_default();
         box_cfg.client_id = client_id;
-        box_cfg.client_secret = None; // do not leave the secret in the toml
+        // Keep the plain text only while the field is unedited; it is dropped from the toml once
+        // DPAPI holds a copy at the next startup (#3107). Side-effect free (no DPAPI access).
+        box_cfg.client_secret = legacy_secret_to_keep(
+            read_edit(self.client_secret).as_deref(),
+            box_cfg.client_secret.as_deref(),
+        );
         config.box_storage = Some(box_cfg);
     }
 
@@ -163,7 +172,8 @@ impl SettingsPanel for BoxPanel {
     }
 
     fn after_save(&self, _saved: &Config) {
-        // client_secret is saved to the DPAPI store (it is not written to the toml).
+        // client_secret is saved to the DPAPI store (`write_to_config` keeps the toml's plain text
+        // only while the field is unedited).
         let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
         let result = match &client_secret {

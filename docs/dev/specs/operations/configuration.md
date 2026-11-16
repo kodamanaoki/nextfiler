@@ -168,28 +168,26 @@ the OAuth client information of each service (for pCloud, only enabled / disable
 Dropbox is a public client with the PKCE flow, so it has only `client_id` (the app key) and does not
 use `client_secret` (a value written in the past is ignored when loaded).
 Google Drive and Box use the bring-your-own credentials method: `client_id` is kept in `config.toml`,
-but `client_secret` is stored in a **DPAPI-encrypted file** and is not written to `config.toml`
-(`#[serde(skip_serializing)]`).
+but `client_secret` is stored in a **DPAPI-encrypted file**; it is written to `config.toml` only
+while a plain-text value has not yet been moved into DPAPI
+(`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 How a plaintext `client_secret` left in an old toml is handled is decided by
 `resolve_or_migrate_google_drive_secret` / `resolve_or_migrate_box_secret` in `dpapi_secret_store`.
 
-- **When there is a value already saved in DPAPI**, it takes priority, the plaintext is not read, and
-  **no migration is performed**. In this case the plaintext is not removed even if it remains in the
-  toml (it is still there at the next launch).
-- Only when **nothing is saved in DPAPI** and there is plaintext is it migrated to DPAPI, and
-  `main.rs` sets `client_secret = None` and then saves the config again. **Only when this re-save
-  succeeds** (together with `skip_serializing`) does the plaintext disappear from the toml. If the
-  re-save fails, only a `warn` log is written and the plaintext remains.
-  If saving to DPAPI itself fails, the plaintext is simply used for that session, and no re-save is
-  performed either.
+Both return a `SecretResolution { secret, strip_legacy }`; `main.rs` sets `client_secret = None` and
+resaves the config only when `strip_legacy` is true.
 
-> **A case in which the plaintext keeps remaining**: after the migration the value is in DPAPI, so
-> the following launches enter the first branch (the existing value takes priority and nothing is
-> migrated). Therefore, if the re-save of the config at migration time fails, that plaintext is not
-> removed at the later launches either. Delete the `client_secret` line from your `config.toml` by
-> hand, or enter it again in the settings dialog and save (it is rewritten to DPAPI and not output to
-> the toml).
+- **When there is a value already saved in DPAPI**, it wins, and a plaintext left in the toml is
+  discarded (`strip_legacy = true`, so the re-save removes the plaintext).
+- When **nothing is saved in DPAPI** and there is plaintext, it is written to DPAPI, and removed
+  from the toml (re-save) **only once the DPAPI store holds a copy**. If the re-save fails, only a
+  `warn` log is written; the value is already in DPAPI, so the leftover plaintext is removed at the
+  next launch by the first branch.
+- If saving to DPAPI itself fails, the plaintext stays in `config.toml` (it is serialized while
+  `Some`), is used for that session and shown in the settings dialog (`load_or_legacy`), is not lost
+  by a later save from the settings dialog (`legacy_secret_to_keep`), and the move is retried at the
+  next launch.
 For the registration procedure see the [Google Drive specification](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) /
 the [Box specification](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials).
 

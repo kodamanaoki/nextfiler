@@ -637,11 +637,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "google_drive.client_secret",
-        "For migrating the old format. Protected with DPAPI and not written to the toml",
+        "For migrating the old format. Protected with DPAPI; the plain text is kept in the toml only until moved",
     ),
     (
         "box.client_secret",
-        "For migrating the old format. Protected with DPAPI and not written to the toml",
+        "For migrating the old format. Protected with DPAPI; the plain text is kept in the toml only until moved",
     ),
     ("window.x", "State storage (window position)"),
     ("window.y", "State storage (window position)"),

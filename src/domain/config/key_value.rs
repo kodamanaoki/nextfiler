@@ -59,10 +59,10 @@ pub fn get<'a>(root: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
 /// Returns the [`AppConfig`] with `key` of `config` replaced by `value`. `None` removes the key
 /// (i.e. returns it to unset; the accessor decides the default value).
 ///
-/// The round trip goes through TOML, so **a field that is not written to TOML comes back as
-/// `None`** (`google_drive.client_secret` / `box.client_secret`, which are
-/// `#[serde(skip_serializing)]`; both are values held on the DPAPI side and never appear in the
-/// saved TOML to begin with). Be careful when using the return value for anything but saving.
+/// The round trip goes through TOML, so a field that serde does not write (`#[serde(skip)]`, or a
+/// `skip_serializing_if` that fires, such as `None`) comes back as its default. A set
+/// `google_drive.client_secret` / `box.client_secret` survives the round trip (it is written while
+/// the plain text is still kept in the toml, see `dpapi_secret_store`).
 ///
 /// Even if removing a key leaves an intermediate table empty, the table is kept — an empty
 /// `[network]` reads the same as a `None` section (each section's struct is `Default`), so it does
@@ -140,6 +140,37 @@ mod tests {
         assert_eq!(
             get(&to_value(&updated).unwrap(), TIMEOUT),
             Some(&toml::Value::Integer(1500))
+        );
+    }
+
+    /// The plain-text `client_secret` must survive the `AppConfig` -> TOML -> `AppConfig` round
+    /// trip of [`set`]; it fails if the field stops being serialized (`skip_serializing`).
+    #[test]
+    fn test_set_keeps_client_secret_through_round_trip() {
+        let config = AppConfig {
+            google_drive: Some(crate::domain::config::GoogleDriveConfig {
+                client_secret: Some("gd-plain".into()),
+                ..Default::default()
+            }),
+            box_storage: Some(crate::domain::config::BoxConfig {
+                client_secret: Some("box-plain".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let updated = set(&config, TIMEOUT, Some(toml::Value::Integer(1500))).expect("accepted");
+
+        assert_eq!(
+            updated
+                .google_drive
+                .and_then(|g| g.client_secret)
+                .as_deref(),
+            Some("gd-plain")
+        );
+        assert_eq!(
+            updated.box_storage.and_then(|b| b.client_secret).as_deref(),
+            Some("box-plain")
         );
     }
 

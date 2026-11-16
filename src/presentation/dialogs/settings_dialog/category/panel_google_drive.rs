@@ -26,7 +26,7 @@ use crate::domain::google_export::{
     DocumentFormat, DrawingFormat, ExportFormatChoice, PresentationFormat, SpreadsheetFormat,
 };
 use crate::infrastructure::auth::dpapi_secret_store::{
-    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET, legacy_secret_to_keep, load_or_legacy,
 };
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -111,8 +111,8 @@ const EXPORT_COMBO: (i32, i32, i32) = (212, 264, 200);
 
 /// The panel of the Google Drive category.
 ///
-/// `client_id` is saved in config.toml and `client_secret` in the DPAPI store (no secret is left
-/// in the toml). The export formats (#1885) are written in `[google_drive]` of config.toml with the
+/// `client_id` is saved in config.toml and `client_secret` in the DPAPI store (an unmigrated
+/// plain-text secret in the toml is kept until the DPAPI store holds a copy). The export formats (#1885) are written in `[google_drive]` of config.toml with the
 /// same spelling as the extension.
 pub struct GoogleDrivePanel {
     container: HWND,
@@ -206,8 +206,8 @@ fn selected_format<F: ExportFormatChoice>(combo: HWND) -> F {
 
 /// Creates the controls of the Google Drive credentials panel.
 ///
-/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
-/// values.
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store (falling back to
+/// the plain-text value in the toml) as the initial values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -219,11 +219,15 @@ pub fn create(
         .as_ref()
         .and_then(|c| c.client_id.clone())
         .unwrap_or_default();
-    let secret_init = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET)
-        .load()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // DPAPI first; the plain text left in config.toml when the move to DPAPI failed (#3107).
+    let secret_init = load_or_legacy(
+        &DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET),
+        config
+            .google_drive
+            .as_ref()
+            .and_then(|c| c.client_secret.as_deref()),
+    )
+    .unwrap_or_default();
 
     // Description (guidance on Bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
@@ -347,7 +351,12 @@ impl SettingsPanel for GoogleDrivePanel {
         let client_id = read_edit(self.client_id);
         let mut gd = config.google_drive.clone().unwrap_or_default();
         gd.client_id = client_id;
-        gd.client_secret = None; // no secret is left in the toml
+        // Keep the plain text only while the field is unedited; it is dropped from the toml once
+        // DPAPI holds a copy at the next startup (#3107). Side-effect free (no DPAPI access).
+        gd.client_secret = legacy_secret_to_keep(
+            read_edit(self.client_secret).as_deref(),
+            gd.client_secret.as_deref(),
+        );
         // The export formats (#1885). **Written out even when default** — if omitted, whether "it
         // was returned to the default" or "never touched" can no longer be read from the config
         // (the same convention as the icons' exclusion).
@@ -379,7 +388,8 @@ impl SettingsPanel for GoogleDrivePanel {
     }
 
     fn after_save(&self, _saved: &Config) {
-        // client_secret is saved to the DPAPI store (it is not written to the toml).
+        // client_secret is saved to the DPAPI store (`write_to_config` keeps the toml's plain text
+        // only while the field is unedited).
         let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
         let result = match &client_secret {

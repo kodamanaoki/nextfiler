@@ -92,7 +92,7 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
 /// Box).
 ///
 /// These do not ship an official secret, and the user-registered `client_id` (config.toml) and
-/// `client_secret` (DPAPI store) can be swapped while running. At a settings change, the
+/// `client_secret` (DPAPI store, falling back to the plain text in config.toml) can be swapped while running. At a settings change, the
 /// processing ([`apply_byo_credentials`]) that reads the credentials again from both sources and
 /// applies them to the running [`AuthService`](crate::application::auth_service::AuthService)
 /// takes the per-service differences from here (#792. About 40 lines x 2, nearly identical for
@@ -105,6 +105,9 @@ struct ByoCredentialsSpec {
     client_id_from_config: fn(&AppConfig) -> Option<String>,
     /// The `client_secret` key of the DPAPI secret store.
     secret_key: &'static str,
+    /// Takes the plain-text `client_secret` left in config.toml (`None` if not set). It stays
+    /// there only while the move to DPAPI failed (#3107), and is the fallback of the DPAPI value.
+    legacy_secret_from_config: fn(&AppConfig) -> Option<String>,
     /// Builds an `AuthConfig` from `(client_id, client_secret)`.
     make_config: fn(Option<String>, Option<String>) -> AuthConfig,
 }
@@ -120,19 +123,27 @@ fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
             service: ServiceType::GoogleDrive,
             client_id_from_config: |c| c.google_drive.as_ref().and_then(|g| g.client_id.clone()),
             secret_key: SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+            legacy_secret_from_config: |c| {
+                c.google_drive
+                    .as_ref()
+                    .and_then(|g| g.client_secret.clone())
+            },
             make_config: AuthConfig::for_google_drive,
         },
         ByoCredentialsSpec {
             service: ServiceType::Box,
             client_id_from_config: |c| c.box_storage.as_ref().and_then(|b| b.client_id.clone()),
             secret_key: SECRET_KEY_BOX_CLIENT_SECRET,
+            legacy_secret_from_config: |c| {
+                c.box_storage.as_ref().and_then(|b| b.client_secret.clone())
+            },
             make_config: AuthConfig::for_box,
         },
     ]
 }
 
 /// For one BYO credentials service, reads again the `client_id` of config.toml and the
-/// `client_secret` of the DPAPI store and swaps the settings of the running `AuthService` (no
+/// `client_secret` (DPAPI store first, then the plain text of config.toml) and swaps the settings of the running `AuthService` (no
 /// restart needed).
 ///
 /// Only when the credentials actually changed, the whole session tied to the old OAuth client
@@ -152,11 +163,14 @@ unsafe fn apply_byo_credentials(
         return;
     };
     let client_id = (spec.client_id_from_config)(config);
-    let secret = crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
-        spec.secret_key,
-    )
-    .load()
-    .unwrap_or(None);
+    // DPAPI first; the plain text of config.toml only when DPAPI holds no copy (#3107).
+    let legacy = (spec.legacy_secret_from_config)(config);
+    let secret = crate::infrastructure::auth::dpapi_secret_store::load_or_legacy(
+        &crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
+            spec.secret_key,
+        ),
+        legacy.as_deref(),
+    );
     let new_config = (spec.make_config)(client_id, secret);
 
     // Judge whether the credentials actually changed before swapping them.
@@ -2159,7 +2173,7 @@ pub unsafe fn handle(
         }
 
         // Immediate application of the BYO credentials of Google Drive / Box. The client_id of
-        // config.toml and the client_secret of the DPAPI store are read again and the running
+        // config.toml and the client_secret (DPAPI store first, plain-text fallback) are read again and the running
         // AuthService is swapped (no restart needed). Only when the credentials actually changed,
         // the session, timer and old token tied to the old client are discarded to prompt a sign-in
         // again (#792. About 40 lines x 2, nearly identical for GD/Box, were gathered into one
