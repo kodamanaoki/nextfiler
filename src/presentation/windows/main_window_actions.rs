@@ -34,8 +34,14 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
 /// `icon_style` is passed the same as for the parent menu (`None` = no icons for high contrast,
 /// #1110), and the ownership of the icons moves to the parent at `add_submenu`. When allocating
 /// the `HMENU` fails it is `None` (the caller omits the whole submenu).
+///
+/// Each item is grayed out by the registry's availability in `ctx` (#3106), the same decision the
+/// menu bar's copy of this layout gets through `apply_menu_enable`. With only `..` under the
+/// cursor there is nothing to copy the path of, so all but the directory tree (which works on the
+/// current folder) gray out.
 fn copy_path_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
+    ctx: &crate::presentation::command_registry::CommandContext,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
     use crate::infrastructure::i18n::tr;
     use crate::presentation::command_registry;
@@ -51,10 +57,7 @@ fn copy_path_submenu(
             MenuNode::Item(id) => match command_registry::by_id(*id) {
                 Some(command) => {
                     let label = command.menu_key.map(tr).unwrap_or_default();
-                    match command.glyph {
-                        Some(glyph) => builder.add_icon_item(*id, &label, glyph),
-                        None => builder.add_item(*id, &label),
-                    }
+                    add_by_registry(builder, ctx, *id, &label, command.glyph)
                 }
                 None => builder,
             },
@@ -66,6 +69,237 @@ fn copy_path_submenu(
         };
     }
     Some(builder)
+}
+
+/// Where the item menu (the list's right-click menu on a row) is opened: the facts about the
+/// **place** that decide which entries of [`item_operation_items`] are listed at all.
+///
+/// The caller takes them from `WindowState`, so the band itself can be built and read in a test
+/// without one.
+#[derive(Debug, Clone, Copy, Default)]
+struct ItemMenuSite {
+    in_recycle_bin: bool,
+    in_archive: bool,
+    /// The pressed row is a folder (Lift Contents, #1439).
+    selected_is_dir: bool,
+    /// `FileOperationController::local_physical_dest_ok`: the current location is a local folder.
+    local_dest_ok: bool,
+    /// `FileOperationController::local_physical_source_ok`: the listed items have an OS path.
+    local_source_ok: bool,
+}
+
+/// Adds `id` enabled when the registry enables it in `ctx`, grayed out otherwise.
+///
+/// The decision is the same `command_registry::enabled` that the menu bar (`apply_menu_enable`),
+/// the command bar and the palette use, so the right-click menu cannot disagree with them (#3106).
+/// This menu does not go through `WM_INITMENUPOPUP`, which is why it asks on its own.
+fn add_by_registry(
+    builder: crate::presentation::components::menu_builder::MenuBuilder,
+    ctx: &crate::presentation::command_registry::CommandContext,
+    id: usize,
+    label: &str,
+    glyph: Option<u16>,
+) -> crate::presentation::components::menu_builder::MenuBuilder {
+    if !crate::presentation::command_registry::enabled(id, ctx) {
+        return builder.add_disabled_item(id, label);
+    }
+    match glyph {
+        Some(glyph) => builder.add_icon_item(id, label, glyph),
+        None => builder.add_item(id, label),
+    }
+}
+
+/// Builds the operation band of the item menu: copy / move / clipboard / paste into / lift / copy
+/// path / shortcut / link / extract (or Restore in the Recycle Bin), then delete / rename,
+/// properties and unblock.
+///
+/// An entry is held back in one of 2 ways, and they answer different questions:
+///
+/// - **Not listed**: what the **place** structurally cannot do (a shortcut outside a local
+///   folder, extract outside an archive, paste into folder without a folder to paste into). The
+///   flags of [`ItemMenuSite`] decide it.
+/// - **Grayed out**: what depends on the **target** or on writability. Every entry that needs a
+///   target goes through [`add_by_registry`]. With only `..` under the cursor there is no target
+///   (#3049), so they all gray out together, and Open (which goes up) is the only one left
+///   enabled (#3106).
+///
+/// `ctx` is the one context the caller fetched for the whole menu. Fetching it per entry would
+/// rerun the clipboard format query and could let the decisions drift apart within one menu.
+fn item_operation_items(
+    builder: crate::presentation::components::menu_builder::MenuBuilder,
+    ctx: &crate::presentation::command_registry::CommandContext,
+    site: ItemMenuSite,
+    icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
+) -> crate::presentation::components::menu_builder::MenuBuilder {
+    use crate::presentation::command_registry::enabled;
+    use crate::presentation::glyph_icon::glyph;
+
+    let builder = if site.in_recycle_bin {
+        add_by_registry(
+            builder,
+            ctx,
+            menu::IDM_EDIT_RESTORE,
+            &crate::fl!("menu-edit-restore"),
+            Some(glyph::RESTORE),
+        )
+        .add_separator()
+    } else {
+        let builder = add_by_registry(
+            builder,
+            ctx,
+            menu::IDM_EDIT_COPY,
+            &crate::fl!("menu-edit-copy"),
+            Some(glyph::COPY),
+        );
+        // Move is grayed out by the registry's availability, like delete and rename (below)
+        // (#2440). The item's id is `IDM_EDIT_CUT` (dispatched to the same handling as
+        // `IDM_EDIT_MOVE`), but the availability is registered only for `IDM_EDIT_MOVE`, so it is
+        // looked up there. If it were always shown enabled, it could be pressed in a read-only
+        // place or a `sync://` list and be refused.
+        let move_label = crate::fl!("menu-edit-move");
+        let builder = if enabled(menu::IDM_EDIT_MOVE, ctx) {
+            builder.add_icon_item(menu::IDM_EDIT_CUT, &move_label, glyph::MOVE)
+        } else {
+            builder.add_disabled_item(menu::IDM_EDIT_CUT, &move_label)
+        };
+        // Copy / cut to the (OS) clipboard (#872). A different behavior from the 2 items above,
+        // which transfer between panes: this hands over to other apps such as Explorer. Cut is
+        // grayed out like move (#2449): a row of a `sync://` list (a sync root) is refused by the
+        // gatekeeper.
+        let builder = add_by_registry(
+            builder,
+            ctx,
+            menu::IDM_CLIPBOARD_COPY,
+            &crate::fl!("menu-clipboard-copy"),
+            Some(glyph::COPY),
+        );
+        let builder = add_by_registry(
+            builder,
+            ctx,
+            menu::IDM_CLIPBOARD_CUT,
+            &crate::fl!("menu-clipboard-cut"),
+            Some(glyph::CUT),
+        );
+        // Pasting directly into the selected folder (#1501). **The item is shown** only when
+        // there are files on the clipboard and the target is exactly 1 folder (not listed rather
+        // than grayed out; the same treatment as terminal and create shortcut). The decision is
+        // taken from the same registry as the menu bar and the palette.
+        let builder = if enabled(menu::IDM_PASTE_INTO_FOLDER, ctx) {
+            builder.add_icon_item(
+                menu::IDM_PASTE_INTO_FOLDER,
+                &crate::fl!("menu-paste-into-folder"),
+                glyph::PASTE,
+            )
+        } else {
+            builder
+        };
+        // Lifting the contents of a folder (#1439). The item is shown only when the pressed row is
+        // a folder and the registry's availability (the current location is writable and the list
+        // has a target) holds (the same not-listed approach as #1501).
+        let builder = if site.selected_is_dir && enabled(menu::IDM_EDIT_LIFT_CONTENTS, ctx) {
+            builder.add_icon_item(
+                menu::IDM_EDIT_LIFT_CONTENTS,
+                &crate::fl!("menu-lift-contents"),
+                glyph::MOVE,
+            )
+        } else {
+            builder
+        };
+        // Copying the path string (#863). There are several kinds, so they are gathered into a
+        // submenu to keep the context menu from growing taller. If allocating the HMENU fails, it
+        // is silently omitted (the other items remain usable as usual).
+        let builder = match copy_path_submenu(icon_style, ctx) {
+            Some(submenu) => builder.add_submenu(submenu, &crate::fl!("menu-copy-path-submenu")),
+            None => builder,
+        };
+        // Creating a shortcut (`.lnk`) (#882). It cannot be created anywhere but a local current
+        // location, so there the item is not listed at all. Where it is listed, the target decides
+        // whether it is enabled.
+        let builder = if site.local_dest_ok {
+            add_by_registry(
+                builder,
+                ctx,
+                menu::IDM_FILE_CREATE_SHORTCUT,
+                &crate::fl!("menu-create-shortcut"),
+                Some(glyph::LINK),
+            )
+        } else {
+            builder
+        };
+        // Creating a link (symbolic link / hard link / junction) (#1342). It cannot be created
+        // unless the source is a local real entity, so otherwise the item is not listed at all.
+        // Whether the destination (the opposite pane) is usable is looked at after the input is
+        // received.
+        let builder = if site.local_source_ok {
+            add_by_registry(
+                builder,
+                ctx,
+                menu::IDM_FILE_CREATE_LINK,
+                &crate::fl!("menu-create-link"),
+                Some(glyph::LINK),
+            )
+        } else {
+            builder
+        };
+        // Extracting the selected items from an archive (#1364). The command itself is also valid
+        // outside an archive, but **it is listed only inside an archive**.
+        let builder = if site.in_archive {
+            add_by_registry(
+                builder,
+                ctx,
+                menu::IDM_FILE_EXTRACT,
+                &crate::fl!("menu-file-extract"),
+                Some(glyph::EXTRACT),
+            )
+        } else {
+            builder
+        };
+        builder.add_separator()
+    };
+    // Delete and rename (#1328). They cannot be executed on a read-only FS such as an archive, so
+    // they are grayed out.
+    //
+    // **In the Recycle Bin, "Delete Permanently" is shown** (#1600). Deleting an item in the
+    // Recycle Bin is a permanent deletion with either command, so showing "Delete" would make it
+    // look like an operation that can be undone. Rename stays grayed out because Recycle Bin items
+    // have no `rename` verb.
+    let (delete_id, delete_label) = if site.in_recycle_bin {
+        (
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            crate::fl!("menu-edit-delete-permanent"),
+        )
+    } else {
+        (menu::IDM_EDIT_DELETE, crate::fl!("menu-edit-delete"))
+    };
+    let builder = add_by_registry(builder, ctx, delete_id, &delete_label, Some(glyph::DELETE));
+    let builder = add_by_registry(
+        builder,
+        ctx,
+        menu::IDM_EDIT_RENAME,
+        &crate::fl!("menu-edit-rename"),
+        Some(glyph::RENAME),
+    );
+    let builder = add_by_registry(
+        builder.add_separator(),
+        ctx,
+        menu::IDM_FILE_PROPERTIES,
+        &crate::fl!("menu-file-properties"),
+        Some(glyph::PROPERTIES),
+    );
+    // Unblock (#1373). `Zone.Identifier` is an NTFS ADS, so it is listed only when the list item
+    // has an OS path. Items in the Recycle Bin are meant to go back to their original place, so it
+    // is not listed for them.
+    if site.local_source_ok && !site.in_recycle_bin {
+        add_by_registry(
+            builder,
+            ctx,
+            menu::IDM_FILE_UNBLOCK,
+            &crate::fl!("menu-file-unblock"),
+            None,
+        )
+    } else {
+        builder
+    }
 }
 
 /// Builds the "New" submenu (#884) of the context menu.
@@ -1202,194 +1436,22 @@ impl MainWindowActions {
                     // clipboard format query for every item, and if the contents changed in
                     // between, the decisions would drift apart within the same menu.
                     let write_ctx = StatusUiController::command_context(state);
-                    let builder = if is_in_recycle_bin {
-                        builder
-                            .add_icon_item(
-                                menu::IDM_EDIT_RESTORE,
-                                &crate::fl!("menu-edit-restore"),
-                                glyph::RESTORE,
-                            )
-                            .add_separator()
-                    } else {
-                        let builder = builder.add_icon_item(
-                            menu::IDM_EDIT_COPY,
-                            &crate::fl!("menu-edit-copy"),
-                            glyph::COPY,
-                        );
-                        // Move is grayed out by the registry's availability, like delete and rename
-                        // (below) (#2440). The item's id is `IDM_EDIT_CUT` (dispatched to the same
-                        // handling as `IDM_EDIT_MOVE`), but the availability is registered only for
-                        // `IDM_EDIT_MOVE`, so it is looked up there. If it were always shown
-                        // enabled, it could be pressed in a read-only place or a `sync://` list and
-                        // be refused.
-                        let move_label = crate::fl!("menu-edit-move");
-                        let builder = if crate::presentation::command_registry::enabled(
-                            menu::IDM_EDIT_MOVE,
-                            &write_ctx,
-                        ) {
-                            builder.add_icon_item(menu::IDM_EDIT_CUT, &move_label, glyph::MOVE)
-                        } else {
-                            builder.add_disabled_item(menu::IDM_EDIT_CUT, &move_label)
-                        };
-                        let builder = builder
-                            // Copy / cut to the (OS) clipboard (#872). A different behavior from
-                            // the 2 items above, which transfer between panes: this hands over to
-                            // other apps such as Explorer.
-                            .add_icon_item(
-                                menu::IDM_CLIPBOARD_COPY,
-                                &crate::fl!("menu-clipboard-copy"),
-                                glyph::COPY,
-                            );
-                        // Cut is also grayed out by the registry's availability, like move (#2449).
-                        // A row of a `sync://` list (a sync root) is refused by the gatekeeper, so
-                        // if it were always shown enabled it could be pressed and then refused.
-                        let cut_label = crate::fl!("menu-clipboard-cut");
-                        let builder = if crate::presentation::command_registry::enabled(
-                            menu::IDM_CLIPBOARD_CUT,
-                            &write_ctx,
-                        ) {
-                            builder.add_icon_item(menu::IDM_CLIPBOARD_CUT, &cut_label, glyph::CUT)
-                        } else {
-                            builder.add_disabled_item(menu::IDM_CLIPBOARD_CUT, &cut_label)
-                        };
-                        // Pasting directly into the selected folder (#1501). **The item is shown**
-                        // only when there are files on the clipboard and the target is exactly 1
-                        // folder (not listed rather than grayed out; the same treatment as
-                        // terminal and create shortcut, since this menu does not go through
-                        // `apply_menu_enable`). The decision is taken from the same registry as
-                        // the menu bar and the palette, and the condition is not copied here.
-                        let builder = if crate::presentation::command_registry::enabled(
-                            menu::IDM_PASTE_INTO_FOLDER,
-                            &write_ctx,
-                        ) {
-                            builder.add_icon_item(
-                                menu::IDM_PASTE_INTO_FOLDER,
-                                &crate::fl!("menu-paste-into-folder"),
-                                glyph::PASTE,
-                            )
-                        } else {
-                            builder
-                        };
-                        // Lifting the contents of a folder (#1439). The item is shown only when the
-                        // pressed row is a folder and the registry's availability (the current
-                        // location is writable and the list has a target) holds (the same
-                        // not-listed approach as #1501).
-                        let builder = if selected_is_dir
-                            && crate::presentation::command_registry::enabled(
-                                menu::IDM_EDIT_LIFT_CONTENTS,
-                                &write_ctx,
-                            ) {
-                            builder.add_icon_item(
-                                menu::IDM_EDIT_LIFT_CONTENTS,
-                                &crate::fl!("menu-lift-contents"),
-                                glyph::MOVE,
-                            )
-                        } else {
-                            builder
-                        };
-                        // Copying the path string (#863). There are 3 kinds, so they are gathered
-                        // into a submenu to keep the context menu from growing taller. If
-                        // allocating the HMENU fails, it is silently omitted (the other items
-                        // remain usable as usual).
-                        let builder = match copy_path_submenu(icon_style) {
-                            Some(submenu) => {
-                                builder.add_submenu(submenu, &crate::fl!("menu-copy-path-submenu"))
-                            }
-                            None => builder,
-                        };
-                        // Creating a shortcut (`.lnk`) (#882). It cannot be created anywhere but a
-                        // local current location, so in that case the item is not shown at all
-                        // (instead of being grayed out; this menu is outside the registry linkage
-                        // done by `WM_INITMENUPOPUP`). The decision shares the same one place as
-                        // the command's enabling condition.
-                        let builder = if FileOperationController::local_physical_dest_ok(state, idx)
-                        {
-                            builder.add_icon_item(
-                                menu::IDM_FILE_CREATE_SHORTCUT,
-                                &crate::fl!("menu-create-shortcut"),
-                                glyph::LINK,
-                            )
-                        } else {
-                            builder
-                        };
-                        // Creating a link (symbolic link / hard link / junction) (#1342). It cannot
-                        // be created unless the source is a local real entity, so in that case the
-                        // item is not shown at all. Whether the destination (the opposite pane) is
-                        // usable is looked at after the input is received. The decision is the same
-                        // as `V` (the registered viewer): "whether the list item has an OS path".
-                        let builder =
-                            if FileOperationController::local_physical_source_ok(state, idx) {
-                                builder.add_icon_item(
-                                    menu::IDM_FILE_CREATE_LINK,
-                                    &crate::fl!("menu-create-link"),
-                                    glyph::LINK,
-                                )
-                            } else {
-                                builder
-                            };
-                        // Extracting the selected items from an archive (#1364). The command itself
-                        // is also valid outside an archive, but **it is listed only inside an
-                        // archive** (the decision is `is_in_archive`, one above).
-                        let builder = if is_in_archive {
-                            builder.add_icon_item(
-                                menu::IDM_FILE_EXTRACT,
-                                &crate::fl!("menu-file-extract"),
-                                glyph::EXTRACT,
-                            )
-                        } else {
-                            builder
-                        };
-                        builder.add_separator()
-                    };
-                    // Delete and rename (#1328). They cannot be executed on a read-only FS such as
-                    // an archive, so they are grayed out. This menu does not go through
-                    // `apply_menu_enable` (via `WM_INITMENUPOPUP`), so, as with paste (#873), the
-                    // registry's decision is queried on its own to show them differently (the
-                    // condition is not copied here).
-                    //
-                    // **In the Recycle Bin, "Delete Permanently" is shown** (#1600). Deleting an
-                    // item in the Recycle Bin is a permanent deletion with either command, so
-                    // showing "Delete" would make it look like an operation that can be undone.
-                    // Rename stays grayed out because Recycle Bin items have no `rename` verb.
-                    let (delete_id, delete_label) = if is_in_recycle_bin {
-                        (
-                            menu::IDM_EDIT_DELETE_PERMANENT,
-                            crate::fl!("menu-edit-delete-permanent"),
-                        )
-                    } else {
-                        (menu::IDM_EDIT_DELETE, crate::fl!("menu-edit-delete"))
-                    };
-                    let builder = [
-                        (delete_id, delete_label, glyph::DELETE),
-                        (
-                            menu::IDM_EDIT_RENAME,
-                            crate::fl!("menu-edit-rename"),
-                            glyph::RENAME,
-                        ),
-                    ]
-                    .into_iter()
-                    .fold(builder, |builder, (id, label, glyph)| {
-                        if crate::presentation::command_registry::enabled(id, &write_ctx) {
-                            builder.add_icon_item(id, &label, glyph)
-                        } else {
-                            builder.add_disabled_item(id, &label)
-                        }
-                    });
-                    let builder = builder.add_separator().add_icon_item(
-                        menu::IDM_FILE_PROPERTIES,
-                        &crate::fl!("menu-file-properties"),
-                        glyph::PROPERTIES,
+                    let builder = item_operation_items(
+                        builder,
+                        &write_ctx,
+                        ItemMenuSite {
+                            in_recycle_bin: is_in_recycle_bin,
+                            in_archive: is_in_archive,
+                            selected_is_dir,
+                            local_dest_ok: FileOperationController::local_physical_dest_ok(
+                                state, idx,
+                            ),
+                            local_source_ok: FileOperationController::local_physical_source_ok(
+                                state, idx,
+                            ),
+                        },
+                        icon_style,
                     );
-                    // Unblock (#1373). `Zone.Identifier` is an NTFS ADS, so it is shown only when
-                    // the list item has an OS path. Items in the Recycle Bin are meant to go back
-                    // to their original place, so it is not shown for them.
-                    let builder = if FileOperationController::local_physical_source_ok(state, idx)
-                        && !is_in_recycle_bin
-                    {
-                        builder.add_item(menu::IDM_FILE_UNBLOCK, &crate::fl!("menu-file-unblock"))
-                    } else {
-                        builder
-                    };
                     // Tags (#1317). Items in the Recycle Bin are meant to go back to their original
                     // place, and a tag put on the current path would not survive the restore, so
                     // it is not shown. It is not shown either when the setting is off or in high
@@ -2608,7 +2670,11 @@ mod tests {
 
         // Build it without icons (equivalent to high contrast). Not creating an HBITMAP makes
         // the test lighter, and that is enough because what is looked at is the order of ids.
-        let builder = copy_path_submenu(None).expect("the HMENU must be allocated");
+        let builder = copy_path_submenu(
+            None,
+            &crate::presentation::command_registry::CommandContext::default(),
+        )
+        .expect("the HMENU must be allocated");
         let h_menu = builder.h_menu;
 
         // SAFETY: h_menu is valid while builder is alive.
@@ -2655,6 +2721,160 @@ mod tests {
                     .any(|n| matches!(n, menu::MenuNode::Item(i) if *i == id)),
                 "id {id} is not in the \"Copy Path\" submenu (the layout this builder must follow)"
             );
+        }
+    }
+
+    /// The context of a list showing an ordinary local folder, with the cursor on a file row.
+    fn context_on_a_file_row() -> crate::presentation::command_registry::CommandContext {
+        crate::presentation::command_registry::CommandContext {
+            has_target: true,
+            has_items: true,
+            list_focused: true,
+            writable: true,
+            target_writable: true,
+            has_real_dest: true,
+            local_dest: true,
+            ..Default::default()
+        }
+    }
+
+    /// The same list with the cursor on `..` and nothing marked (#3049): no target, and only
+    /// Execute is kept alive through `parent_dir_focused`.
+    fn context_on_parent_dir() -> crate::presentation::command_registry::CommandContext {
+        crate::presentation::command_registry::CommandContext {
+            has_target: false,
+            parent_dir_focused: true,
+            ..context_on_a_file_row()
+        }
+    }
+
+    /// A place where every conditionally listed entry of the operation band is listed, so that
+    /// the tests below see all of them.
+    const EVERY_ENTRY_LISTED: ItemMenuSite = ItemMenuSite {
+        in_recycle_bin: false,
+        in_archive: true,
+        selected_is_dir: false,
+        local_dest_ok: true,
+        local_source_ok: true,
+    };
+
+    /// The entries of the item menu's operation band that act on the target. All of them do
+    /// nothing on `..` (`Pane::get_selected_file_items` drops it), so all of them must gray out
+    /// there together (#3106).
+    const TARGET_ENTRIES: &[usize] = &[
+        menu::IDM_EDIT_COPY,
+        menu::IDM_EDIT_CUT,
+        menu::IDM_CLIPBOARD_COPY,
+        menu::IDM_CLIPBOARD_CUT,
+        menu::IDM_COPY_PATH,
+        menu::IDM_COPY_NAME,
+        menu::IDM_COPY_PARENT_PATH,
+        menu::IDM_COPY_PATH_QUOTED,
+        menu::IDM_COPY_PATH_FORWARD_SLASH,
+        menu::IDM_COPY_PATH_DOUBLE_BACKSLASH,
+        menu::IDM_COPY_PATH_EXTENDED,
+        menu::IDM_COPY_PATH_SHORT,
+        menu::IDM_FILE_CREATE_SHORTCUT,
+        menu::IDM_FILE_CREATE_LINK,
+        menu::IDM_FILE_EXTRACT,
+        menu::IDM_EDIT_DELETE,
+        menu::IDM_EDIT_RENAME,
+        menu::IDM_FILE_PROPERTIES,
+        menu::IDM_FILE_UNBLOCK,
+    ];
+
+    /// Reads whether `id` is grayed out in `h_menu` (submenus included). Panics when the entry is
+    /// not in the menu at all, so a test cannot pass by an entry silently disappearing.
+    fn is_grayed(h_menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_GRAYED,
+        };
+        // SAFETY: h_menu is alive for the caller's builder; MF_BYCOMMAND also searches submenus.
+        let state = unsafe { GetMenuState(h_menu, id as u32, MF_BYCOMMAND) };
+        assert_ne!(state, u32::MAX, "id {id} is not in the menu");
+        MENU_ITEM_FLAGS(state) & MF_GRAYED != MENU_ITEM_FLAGS(0)
+    }
+
+    fn build_operation_band(
+        ctx: &crate::presentation::command_registry::CommandContext,
+        site: ItemMenuSite,
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        let builder = crate::presentation::components::menu_builder::MenuBuilder::new_popup()
+            .expect("the HMENU must be allocated");
+        item_operation_items(builder, ctx, site, None)
+    }
+
+    /// With only `..` under the cursor, every target entry of the item menu is grayed out, the
+    /// same as on the menu bar, the command bar and the palette (#3106). Copy, Copy to Clipboard,
+    /// the Copy Path submenu, Properties, Create Shortcut / Link, Extract and Unblock used to be
+    /// added unconditionally (or gated by the place alone), so they stayed enabled and did nothing.
+    /// The directory tree copy works on the current folder and stays enabled.
+    #[test]
+    fn item_menu_grays_target_entries_on_parent_dir() {
+        let builder = build_operation_band(&context_on_parent_dir(), EVERY_ENTRY_LISTED);
+        for &id in TARGET_ENTRIES {
+            assert!(
+                is_grayed(builder.h_menu, id),
+                "id {id} is enabled on `..`, where it has no target"
+            );
+        }
+        assert!(
+            !is_grayed(builder.h_menu, menu::IDM_COPY_DIR_TREE),
+            "the directory tree copy works on the current folder and must stay enabled on `..`"
+        );
+    }
+
+    /// The reverse direction of the test above: on a file row of a writable local folder, the
+    /// same entries are all enabled. It fails if an entry is grayed out by a condition other than
+    /// the missing target.
+    #[test]
+    fn item_menu_keeps_target_entries_enabled_on_a_file() {
+        let builder = build_operation_band(&context_on_a_file_row(), EVERY_ENTRY_LISTED);
+        for &id in TARGET_ENTRIES {
+            assert!(
+                !is_grayed(builder.h_menu, id),
+                "id {id} is grayed out on a file row"
+            );
+        }
+    }
+
+    /// Marked items are the target even with the cursor on `..` (`has_target` counts the marks),
+    /// so the entries stay enabled there.
+    #[test]
+    fn item_menu_keeps_target_entries_enabled_with_marks_on_parent_dir() {
+        let ctx = crate::presentation::command_registry::CommandContext {
+            has_target: true,
+            parent_dir_focused: false,
+            ..context_on_parent_dir()
+        };
+        let builder = build_operation_band(&ctx, EVERY_ENTRY_LISTED);
+        for &id in TARGET_ENTRIES {
+            assert!(
+                !is_grayed(builder.h_menu, id),
+                "id {id} is grayed out although marked items are the target"
+            );
+        }
+    }
+
+    /// Every item of the Copy Path submenu follows the registry, in both directions: the menu
+    /// bar's copy of the same layout is enabled through `apply_menu_enable`, and the two must not
+    /// disagree.
+    #[test]
+    fn copy_path_submenu_follows_the_registry() {
+        use crate::presentation::command_registry::enabled;
+
+        for ctx in [context_on_a_file_row(), context_on_parent_dir()] {
+            let builder = copy_path_submenu(None, &ctx).expect("the HMENU must be allocated");
+            for node in menu::COPY_PATH_SUBMENU {
+                if let menu::MenuNode::Item(id) = node {
+                    assert_eq!(
+                        is_grayed(builder.h_menu, *id),
+                        !enabled(*id, &ctx),
+                        "id {id}: the submenu disagrees with the registry (has_target = {})",
+                        ctx.has_target
+                    );
+                }
+            }
         }
     }
 
