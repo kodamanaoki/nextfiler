@@ -5,19 +5,20 @@
 //! one that crashed. This module installs a top-level exception filter before `main` runs, so
 //! the next occurrence leaves:
 //!
-//! - one line on stderr with the exception code, the fault address as `module+offset` and the
-//!   name of the faulting thread. libtest names each test thread after its test, so a fault on a
-//!   test thread names the test; a fault on a thread the test or a library started (a worker, a
-//!   shell or COM thread) names that thread or prints `?`, and the minidump's thread stacks are
-//!   then where to look;
+//! - a line on stderr with the exception code, the raw fault address and the thread id;
+//! - a line with the fault address as `module+offset` and the name of the faulting thread.
+//!   libtest names each test thread after its test, so a fault on a test thread names the test;
+//!   a fault on a thread the test or a library started (a worker, a shell or COM thread) names
+//!   that thread or prints `?`, and the minidump's thread stacks are then where to look;
 //! - a minidump next to the test binary in `crash-dumps\`, with thread information and the list
 //!   of unloaded modules (a shell extension that COM unloaded while the shell still held one of
-//!   its objects is one of the suspects of #3087).
+//!   its objects is one of the suspects of #3087), and a line with its path.
 //!
-//! The line is assembled in a stack buffer and written before the minidump is attempted: the
-//! process is in an unknown state (the heap may be corrupt, another thread may hold the loader
-//! lock), so the cheap and most useful part goes first, and a dump that cannot be written only
-//! costs the second line.
+//! The process is in an unknown state (the heap may be corrupt, another thread may hold the
+//! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
+//! a stack buffer with no other API call. The second resolves the module (loader lock) and reads
+//! the thread description, which `GetThreadDescription` allocates on the heap. The minidump comes
+//! last. A step that hangs or faults costs only the lines after it.
 //!
 //! The filter returns `EXCEPTION_CONTINUE_SEARCH`, so the process still dies with the original
 //! exception code and Windows Error Reporting still runs. It is compiled into the `--lib` test
@@ -75,12 +76,18 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
     // SAFETY: no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
 
-    // First the line, without touching the heap.
+    // 1. The code, the raw address and the tid: no heap, no lock, no other API call.
     let mut line = StackLine::new();
-    let _ = write_report_line(&mut line, code, address, CurrentThreadName, tid);
+    let _ = write_fault_line(&mut line, code, address, tid);
     write_stderr(line.as_bytes());
 
-    // Then the minidump, which allocates and takes locks.
+    // 2. The module and the thread name. Resolving the module takes the loader lock and
+    //    `GetThreadDescription` allocates, so this may not get out; line 1 already did.
+    let mut line = StackLine::new();
+    let _ = write_detail_line(&mut line, address, CurrentThreadName);
+    write_stderr(line.as_bytes());
+
+    // 3. The minidump, which allocates and takes locks.
     let mut line = StackLine::new();
     let _ = match current_dump_dir().and_then(|dir| write_minidump_to(&dir, info)) {
         Ok(path) => writeln!(line, "*** minidump: {}", path.display()),
@@ -169,19 +176,25 @@ fn write_wide(out: &mut impl fmt::Write, wide: &[u16]) -> fmt::Result {
     Ok(())
 }
 
-/// `*** unhandled exception 0xC0000005 at module.dll+0x1234 on thread 'name' (tid 42)`.
-fn write_report_line(
+/// `*** unhandled exception 0xC0000005 at 0x7ff612345678 (tid 42)`: formatting only.
+fn write_fault_line(out: &mut impl fmt::Write, code: u32, address: usize, tid: u32) -> fmt::Result {
+    writeln!(
+        out,
+        "\n*** unhandled exception {code:#010X} at {address:#x} (tid {tid})"
+    )
+}
+
+/// `*** in module.dll+0x1234 on thread 'name'`.
+fn write_detail_line(
     out: &mut impl fmt::Write,
-    code: u32,
     address: usize,
     thread: impl ThreadName,
-    tid: u32,
 ) -> fmt::Result {
-    write!(out, "\n*** unhandled exception {code:#010X} at ")?;
+    out.write_str("*** in ")?;
     write_location(out, address)?;
     out.write_str(" on thread '")?;
     thread.write_to(out)?;
-    writeln!(out, "' (tid {tid})")
+    out.write_str("'\n")
 }
 
 /// `module.dll+0x1234` for an address inside a loaded module, the bare address otherwise.
@@ -310,25 +323,31 @@ mod tests {
         assert!(describe_address(0).ends_with("(no module)"));
     }
 
-    /// The report line carries the code, the location, the thread name and the tid, built in
-    /// the stack buffer; an unnamed thread prints `?` rather than empty quotes.
+    /// The first line carries the code, the raw address and the tid; the second the location
+    /// and the thread name, where an unnamed thread prints `?` rather than empty quotes.
     #[test]
-    fn report_line_names_code_location_and_thread() {
-        let name: Vec<u16> = "tests::some::test".encode_utf16().collect();
+    fn report_lines_name_code_address_location_and_thread() {
         let mut line = StackLine::new();
-        write_report_line(&mut line, 0xC000_0005, 0, name.as_slice(), 42).unwrap();
+        write_fault_line(&mut line, 0xC000_0005, 0x7ff6_1234_5678, 42).unwrap();
         assert_eq!(
             std::str::from_utf8(line.as_bytes()).unwrap(),
-            "\n*** unhandled exception 0xC0000005 at 0x0 (no module) on thread \
-             'tests::some::test' (tid 42)\n"
+            "\n*** unhandled exception 0xC0000005 at 0x7ff612345678 (tid 42)\n"
+        );
+
+        let name: Vec<u16> = "tests::some::test".encode_utf16().collect();
+        let mut line = StackLine::new();
+        write_detail_line(&mut line, 0, name.as_slice()).unwrap();
+        assert_eq!(
+            std::str::from_utf8(line.as_bytes()).unwrap(),
+            "*** in 0x0 (no module) on thread 'tests::some::test'\n"
         );
 
         let mut line = StackLine::new();
-        write_report_line(&mut line, 0xC000_0005, 0, [].as_slice(), 7).unwrap();
+        write_detail_line(&mut line, 0, [].as_slice()).unwrap();
         assert!(
             std::str::from_utf8(line.as_bytes())
                 .unwrap()
-                .contains("on thread '?' (tid 7)")
+                .ends_with("on thread '?'\n")
         );
     }
 
