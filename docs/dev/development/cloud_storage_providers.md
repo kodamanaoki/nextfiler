@@ -728,7 +728,7 @@ and it appears in neither the tree nor the list unless the user edits `config.to
 >   `DpapiSecretStore` processing.
 > - **Reflecting it in the running `AuthService`** — `src/presentation/windows/main_window/app_messages.rs` is table-driven, and
 >   you add one `ByoCredentialsSpec` (`service` / `client_id_from_config` /
->   `secret_key` / `make_config`) to the array of `byo_credentials_specs()` (also update the array length in the return value `[ByoCredentialsSpec; N]`).
+>   `secret_key` / `legacy_secret_from_config` / `make_config`) to the array of `byo_credentials_specs()` (also update the array length in the return value `[ByoCredentialsSpec; N]`).
 >   After the settings are applied, `apply_byo_credentials` rereads `client_id` and the secret (`load_or_legacy`) and
 >   calls `auth.update_config(...)`, reflecting the new credentials without a restart (Google Drive / Box are real examples).
 

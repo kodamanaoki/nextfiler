@@ -111,8 +111,8 @@ const EXPORT_COMBO: (i32, i32, i32) = (212, 264, 200);
 
 /// The panel of the Google Drive category.
 ///
-/// `client_id` is saved in config.toml and `client_secret` in the DPAPI store (no secret is left
-/// in the toml). The export formats (#1885) are written in `[google_drive]` of config.toml with the
+/// `client_id` is saved in config.toml and `client_secret` in the DPAPI store (an unmigrated
+/// plain-text secret in the toml is kept until the DPAPI store holds a copy). The export formats (#1885) are written in `[google_drive]` of config.toml with the
 /// same spelling as the extension.
 pub struct GoogleDrivePanel {
     container: HWND,
@@ -206,8 +206,8 @@ fn selected_format<F: ExportFormatChoice>(combo: HWND) -> F {
 
 /// Creates the controls of the Google Drive credentials panel.
 ///
-/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
-/// values.
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store (falling back to
+/// the plain-text value in the toml) as the initial values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -388,7 +388,8 @@ impl SettingsPanel for GoogleDrivePanel {
     }
 
     fn after_save(&self, _saved: &Config) {
-        // client_secret is saved to the DPAPI store (it is not written to the toml).
+        // client_secret is saved to the DPAPI store (`write_to_config` keeps the toml's plain text
+        // only while the field is unedited).
         let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
         let result = match &client_secret {

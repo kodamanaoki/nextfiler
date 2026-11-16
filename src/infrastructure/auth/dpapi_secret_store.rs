@@ -66,14 +66,34 @@ impl DpapiSecretStore {
 }
 
 /// The outcome of resolving a `client_secret` at startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented by hand so that the secret is redacted (#2891).
+#[derive(Clone)]
 pub struct SecretResolution {
     /// The secret to use for this session.
     pub secret: Option<String>,
-    /// `true` when the DPAPI store holds a copy and the config.toml still has a plain-text
+    /// `true` when the DPAPI store holds a value and the config.toml still has a plain-text
     /// secret, i.e. the caller should set the field to `None` and save the config again. It is
-    /// `false` while DPAPI holds no copy, so the plain text stays in the toml (#3107).
+    /// `false` while DPAPI holds no value, so the plain text stays in the toml (#3107).
     pub strip_legacy: bool,
+}
+
+impl std::fmt::Debug for SecretResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let SecretResolution {
+            secret,
+            strip_legacy,
+        } = self;
+        f.debug_struct("SecretResolution")
+            .field(
+                "secret",
+                &secret.as_ref().map(|_| crate::domain::auth::REDACTED),
+            )
+            .field("strip_legacy", strip_legacy)
+            .finish()
+    }
 }
 
 /// Returns the trimmed, non-empty plain-text secret of config.toml, if any.
@@ -88,7 +108,15 @@ fn resolve_or_migrate(
 ) -> SecretResolution {
     let legacy = normalize_legacy(legacy_secret);
     if let Ok(Some(secret)) = store.load() {
-        // DPAPI holds a copy, so the plain text in the toml may be removed.
+        // DPAPI holds a value and wins, so the plain text in the toml is removed. That was already
+        // the effect before #3107 (the next save dropped it); when the two differ (e.g. the toml
+        // was edited by hand), say so instead of removing it silently.
+        if legacy.is_some_and(|l| l != secret) {
+            log::warn!(
+                "{label} client_secret in config.toml differs from the DPAPI store; \
+                 the DPAPI value is used and the plain text is removed"
+            );
+        }
         return SecretResolution {
             secret: Some(secret),
             strip_legacy: legacy.is_some(),
@@ -270,6 +298,19 @@ mod tests {
 
         let empty = DpapiSecretStore::at_path(dir.path().join("none.dat"));
         assert_eq!(load_or_legacy(&empty, Some("   ")), None);
+    }
+
+    /// #2891: `Debug` of `SecretResolution` must not print the secret.
+    #[test]
+    fn test_secret_resolution_debug_redacts_secret() {
+        let r = SecretResolution {
+            secret: Some("very-secret-value".to_string()),
+            strip_legacy: true,
+        };
+        let out = format!("{r:?}");
+        assert!(!out.contains("very-secret-value"), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+        assert!(out.contains("strip_legacy: true"), "{out}");
     }
 
     #[test]

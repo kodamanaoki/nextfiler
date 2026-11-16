@@ -1903,10 +1903,11 @@ unknown_key_kept_by_hand = 42
     /// that lands there by mistake is not reported. The spelling of those keys is checked by
     /// `example_keybindings_resolve_to_real_commands` (keyboard/binding.rs) and the
     /// `[file_colors]` example tests (itemviews/file_colors.rs). Nor is a key that `AppConfig`
-    /// reads but never writes back told apart from an unknown one: `client_secret` of
-    /// `[google_drive]` / `[box]` (`skip_serializing`) and a value that `skip_serializing_if`
-    /// leaves out (`cascade = false` in `registered_folders`) would be reported as misplaced, so
-    /// an example of one of those needs a value that is written back, or a change here.
+    /// reads but never writes back told apart from an unknown one: a value that
+    /// `skip_serializing_if` leaves out (`cascade = false` in `registered_folders`) would be
+    /// reported as misplaced, so an example of one of those needs a value that is written back, or
+    /// a change here. (`client_secret` of `[google_drive]` / `[box]` is written back while it is
+    /// `Some`, so it is not such a case.)
     ///
     /// No line is excluded (the rule of `tests/user_docs_test.rs`): every commented line that
     /// starts like a key line is either taken as a key or reported. The count of the two keeps

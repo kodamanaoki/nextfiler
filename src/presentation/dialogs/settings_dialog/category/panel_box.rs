@@ -44,8 +44,8 @@ const CLIENT_SECRET_EDIT: (i32, i32, i32, i32) = (CONTENT_X, 188, CONTENT_W, 24)
 
 /// The panel of the Box credentials (BYO credentials) category.
 ///
-/// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (the secret is not
-/// left in the toml).
+/// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (an unmigrated
+/// plain-text secret in the toml is kept until the DPAPI store holds a copy).
 pub struct BoxPanel {
     container: HWND,
     client_id: HWND,
@@ -57,8 +57,8 @@ pub struct BoxPanel {
 
 /// Creates the controls of the Box credentials panel.
 ///
-/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
-/// values.
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store (falling back to
+/// the plain-text value in the toml) as the initial values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -172,7 +172,8 @@ impl SettingsPanel for BoxPanel {
     }
 
     fn after_save(&self, _saved: &Config) {
-        // client_secret is saved to the DPAPI store (it is not written to the toml).
+        // client_secret is saved to the DPAPI store (`write_to_config` keeps the toml's plain text
+        // only while the field is unedited).
         let client_secret = read_edit(self.client_secret);
         let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
         let result = match &client_secret {

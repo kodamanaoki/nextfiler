@@ -488,8 +488,9 @@ mode = "system"
 # Set the client_id of an OAuth client issued in a GCP project.
 # There is no default value, and unless you set it, Google Drive stays unconfigured (cannot
 # sign in).
-# client_secret is not written in config.toml. If you enter it from the Settings dialog, it is
-# saved in a file encrypted with DPAPI.
+# client_secret: a plain-text value written here is moved into Windows-encrypted storage (DPAPI) at
+# startup and removed from this file once stored; it stays if that move fails. If you enter it
+# from the Settings dialog, it is saved in the encrypted storage directly.
 [google_drive]
 # client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
 # enabled = true  # show Google Drive in the left pane (hidden by default)
@@ -525,8 +526,9 @@ mode = "system"
 # Box's OAuth 2.0 is a confidential client (client_secret is required) and does not support
 # PKCE, so, as with Google Drive, you register your own client_id / client_secret.
 # There is no default value, and unless you set it, Box stays unconfigured (cannot sign in).
-# client_secret is not written in config.toml. If you enter it from the Settings dialog, it is
-# saved in a file encrypted with DPAPI.
+# client_secret: a plain-text value written here is moved into Windows-encrypted storage (DPAPI) at
+# startup and removed from this file once stored; it stays if that move fails. If you enter it
+# from the Settings dialog, it is saved in the encrypted storage directly.
 # Register "http://localhost:48485" as the redirect URI in the Developer Console
 # (Box matches the redirect URI exactly, including the port, so NextFiler uses the fixed port
 # 48485 for Box).

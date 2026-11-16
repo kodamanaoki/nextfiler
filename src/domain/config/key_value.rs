@@ -143,6 +143,37 @@ mod tests {
         );
     }
 
+    /// The plain-text `client_secret` must survive the `AppConfig` -> TOML -> `AppConfig` round
+    /// trip of [`set`]; it fails if the field stops being serialized (`skip_serializing`).
+    #[test]
+    fn test_set_keeps_client_secret_through_round_trip() {
+        let config = AppConfig {
+            google_drive: Some(crate::domain::config::GoogleDriveConfig {
+                client_secret: Some("gd-plain".into()),
+                ..Default::default()
+            }),
+            box_storage: Some(crate::domain::config::BoxConfig {
+                client_secret: Some("box-plain".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let updated = set(&config, TIMEOUT, Some(toml::Value::Integer(1500))).expect("accepted");
+
+        assert_eq!(
+            updated
+                .google_drive
+                .and_then(|g| g.client_secret)
+                .as_deref(),
+            Some("gd-plain")
+        );
+        assert_eq!(
+            updated.box_storage.and_then(|b| b.client_secret).as_deref(),
+            Some("box-plain")
+        );
+    }
+
     /// serde silently drops a misspelled key. If only the success of `try_into` is checked, the
     /// value that was supposed to be written is saved as gone.
     #[test]

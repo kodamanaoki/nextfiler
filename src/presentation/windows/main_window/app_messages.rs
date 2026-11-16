@@ -92,7 +92,7 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
 /// Box).
 ///
 /// These do not ship an official secret, and the user-registered `client_id` (config.toml) and
-/// `client_secret` (DPAPI store) can be swapped while running. At a settings change, the
+/// `client_secret` (DPAPI store, falling back to the plain text in config.toml) can be swapped while running. At a settings change, the
 /// processing ([`apply_byo_credentials`]) that reads the credentials again from both sources and
 /// applies them to the running [`AuthService`](crate::application::auth_service::AuthService)
 /// takes the per-service differences from here (#792. About 40 lines x 2, nearly identical for
@@ -143,7 +143,7 @@ fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
 }
 
 /// For one BYO credentials service, reads again the `client_id` of config.toml and the
-/// `client_secret` of the DPAPI store and swaps the settings of the running `AuthService` (no
+/// `client_secret` (DPAPI store first, then the plain text of config.toml) and swaps the settings of the running `AuthService` (no
 /// restart needed).
 ///
 /// Only when the credentials actually changed, the whole session tied to the old OAuth client
@@ -2173,7 +2173,7 @@ pub unsafe fn handle(
         }
 
         // Immediate application of the BYO credentials of Google Drive / Box. The client_id of
-        // config.toml and the client_secret of the DPAPI store are read again and the running
+        // config.toml and the client_secret (DPAPI store first, plain-text fallback) are read again and the running
         // AuthService is swapped (no restart needed). Only when the credentials actually changed,
         // the session, timer and old token tied to the old client are discarded to prompt a sign-in
         // again (#792. About 40 lines x 2, nearly identical for GD/Box, were gathered into one
