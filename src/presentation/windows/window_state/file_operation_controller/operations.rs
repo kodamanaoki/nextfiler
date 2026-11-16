@@ -5777,8 +5777,13 @@ impl FileOperationController {
         };
         // Alias expansion and the rejection of synthetic views are common to the destination
         // dialogs (#2706).
-        let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str, dest_pane_index)
-        else {
+        let Some(vp) = Self::dest_location_or_warn(
+            state,
+            window,
+            &dest_path_str,
+            dest_pane_index,
+            &current_path,
+        ) else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -6389,7 +6394,8 @@ impl FileOperationController {
         };
         // Alias expansion and the rejection of synthetic views are common to the destination
         // dialogs (#2706).
-        let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str, dest_pane_index)
+        let Some(vp) =
+            Self::dest_location_or_warn(state, window, &dest_path_str, dest_pane_index, &initial)
         else {
             LayoutController::restore_focus(state);
             return;
@@ -10551,8 +10557,13 @@ impl FileOperationController {
             let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
             // Expanding an alias and rejecting a synthetic view (#2256) are common to the
             // destination dialogs (#2706).
-            let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str, active_idx)
-            else {
+            let Some(vp) = Self::dest_location_or_warn(
+                state,
+                window,
+                &dest_path_str,
+                active_idx,
+                initial_dest,
+            ) else {
                 LayoutController::restore_focus(state);
                 return;
             };
@@ -10634,7 +10645,8 @@ impl FileOperationController {
 
         // Expanding an alias and rejecting a synthetic view are common to the destination dialogs
         // (#2706).
-        let Some(dest) = Self::dest_location_or_warn(state, window, &dest_path_str, active_idx)
+        let Some(dest) =
+            Self::dest_location_or_warn(state, window, &dest_path_str, active_idx, initial_dest)
         else {
             LayoutController::restore_focus(state);
             return;
@@ -10690,34 +10702,38 @@ impl FileOperationController {
     /// entry points goes through here.
     ///
     /// The rule is [`Self::resolve_dest_location`]; this wrapper supplies the alias sources and
-    /// the location of `base_pane`, and notifies on failure. It returns `None` after notifying
-    /// (restoring the focus is up to the caller).
+    /// the base, and notifies on failure. It returns `None` after notifying (restoring the focus
+    /// is up to the caller).
     ///
-    /// `base_pane` is **the pane the dialog was opened for**, the one each caller fixed when the
-    /// dialog was posted (#3035): the destination pane for copy / move and link creation (its
-    /// location is the initial value, and its navigator resolves the destination FS), the pane
-    /// holding the archive for extract (the initial value is the archive's folder). Re-reading
-    /// the active pane here would split one operation across two panes — with two panes and the
-    /// destination confirmation on, `\foo` typed over `E:\dst` would land on the other pane's
-    /// drive. A pane that is gone since posting stops the operation without a message, as the
-    /// callers do for the same staleness.
+    /// The base of a root-relative `\foo` is **`started_from`, the initial value the dialog
+    /// showed** (#3035) — the destination pane's folder for copy / move and link creation, the
+    /// archive's folder for extract. Each caller fixed it when the dialog was posted, so neither
+    /// a pane switch nor a tab switch processed between the post and the delivery can move it:
+    /// re-reading a pane here would anchor `\foo` typed over `D:\dst` to whatever that pane shows
+    /// by then (PR #3096 review), and reading the active pane would split one operation across
+    /// two panes. A location without a drive (cloud, shell namespace, search, an empty initial
+    /// value) parses to a base without a drive, and `\foo` is refused there.
+    ///
+    /// `pane` is the pane the caller goes on to use for the destination FS. If it is gone since
+    /// posting, the operation stops without a message, as the callers do for the same staleness.
     fn dest_location_or_warn(
         state: &WindowState,
         window: HWND,
         raw: &str,
-        base_pane: usize,
+        pane: usize,
+        started_from: &str,
     ) -> Option<VirtualPath> {
         let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
             state.services.registered_folder_manager.get(),
         );
-        let Some(pane) = state.ui.pane_manager.panes.get(base_pane) else {
+        if state.ui.pane_manager.panes.get(pane).is_none() {
             log::warn!(
-                "pane {base_pane} is gone during the destination input, so the destination is not resolved"
+                "pane {pane} is gone during the destination input, so the destination is not resolved"
             );
             return None;
-        };
-        let base = pane.get_current_path();
-        let message = match Self::resolve_dest_location(raw, base, &sources) {
+        }
+        let base = VirtualPath::from_string(started_from);
+        let message = match Self::resolve_dest_location(raw, &base, &sources) {
             Ok(vp) => return Some(vp),
             Err(DestRejection::Alias(e)) => {
                 crate::presentation::error_notification::ErrorPresenter::post_notify(
@@ -10743,8 +10759,8 @@ impl FileOperationController {
     /// Resolves the input of a destination dialog into a location (#2706 / #3035).
     ///
     /// In order: expanding a folder alias (#1461) → parsing into a [`VirtualPath`] → anchoring a
-    /// root-relative `\foo` to the drive of `base` (the location of the pane the dialog was
-    /// opened for) → rejecting a synthetic view (search #482 / tag aggregation #1318).
+    /// root-relative `\foo` to the drive of `base` (the location the dialog started from) →
+    /// rejecting a synthetic view (search #482 / tag aggregation #1318).
     ///
     /// The anchoring step exists because the transfer and extract jobs take a relative
     /// destination as it is: `\foo` resolved against the **process's** current drive (the drive
@@ -21699,17 +21715,18 @@ mod dest_input_tests {
         ));
     }
 
-    /// The base is the pane the dialog was opened for, not the active pane (#3035, self-review).
-    /// With two panes and the destination confirmation on, the copy dialog shows the opposite
-    /// pane's location and resolves the FS with that pane's navigator; anchoring `\foo` to the
-    /// active pane instead would land it on another drive than the one the dialog showed.
+    /// The base is the initial value the dialog showed, fixed at post time — not any pane's
+    /// location read at delivery (#3035, self-review and PR #3096 review). Here the active pane is
+    /// on `C:\` and the destination pane has meanwhile switched to a tab on `E:\other`, while the
+    /// dialog was opened over `D:\dst`: `\foo` has to land on `D:`. Reading the active pane gives
+    /// `C:\foo`, re-reading the destination pane gives `E:\foo`.
     #[test]
-    fn the_base_is_the_pane_the_dialog_was_opened_for() {
+    fn the_base_is_the_initial_value_fixed_at_post_time() {
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state, push_second_pane_at,
         };
         let mut state = create_test_state();
-        push_second_pane_at(&mut state, r"D:\dst");
+        push_second_pane_at(&mut state, r"E:\other");
         assert_eq!(
             state.ui.pane_manager.active_pane_index(),
             0,
@@ -21717,19 +21734,57 @@ mod dest_input_tests {
         );
         let window = windows::Win32::Foundation::HWND::default();
         assert_eq!(
-            FileOperationController::dest_location_or_warn(&state, window, r"\foo", 1),
+            FileOperationController::dest_location_or_warn(&state, window, r"\foo", 1, r"D:\dst"),
             Some(VirtualPath::from_string(r"D:\foo")),
-            "the destination pane's drive, not the active pane's"
-        );
-        assert_eq!(
-            FileOperationController::dest_location_or_warn(&state, window, r"\foo", 0),
-            Some(VirtualPath::from_string(r"C:\foo"))
         );
         // A pane that is gone since posting stops rather than falling back to another pane.
         assert_eq!(
-            FileOperationController::dest_location_or_warn(&state, window, r"\foo", 2),
+            FileOperationController::dest_location_or_warn(&state, window, r"\foo", 2, r"D:\dst"),
             None
         );
+    }
+
+    /// The initial values are spelled with `to_input_default()`, and the base is parsed back from
+    /// that spelling. The round trip has to keep the anchor: inside an archive the archive file's
+    /// drive, a UNC location its share, and a location without a drive (cloud) or an empty
+    /// initial value has to stay refused.
+    #[test]
+    fn the_input_spelling_of_the_initial_value_keeps_the_anchor() {
+        use std::path::PathBuf;
+        let sources = Sources { home: true };
+        let resolve = |started_from: &VirtualPath| {
+            FileOperationController::resolve_dest_location(
+                r"\foo",
+                &VirtualPath::from_string(&started_from.to_input_default()),
+                &sources,
+            )
+        };
+        let in_archive = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_string(r"D:\a.zip")),
+            internal_path: PathBuf::from("dir"),
+        };
+        assert_eq!(
+            resolve(&in_archive).unwrap(),
+            VirtualPath::from_string(r"D:\foo")
+        );
+        assert_eq!(
+            resolve(&VirtualPath::from_string(r"\\server\share\x")).unwrap(),
+            VirtualPath::from_string(r"\\server\share\foo")
+        );
+        assert!(matches!(
+            resolve(&VirtualPath::from_string(
+                "https://contoso-my.sharepoint.com/personal/u/Documents"
+            )),
+            Err(super::DestRejection::RootRelativeWithoutDrive)
+        ));
+        assert!(matches!(
+            FileOperationController::resolve_dest_location(
+                r"\foo",
+                &VirtualPath::from_string(""),
+                &sources
+            ),
+            Err(super::DestRejection::RootRelativeWithoutDrive)
+        ));
     }
 }
 
