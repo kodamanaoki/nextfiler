@@ -645,6 +645,13 @@ cascading menu" on the same page of the Settings dialog.
   appears and the operation does not start. Built-in names also take priority in a
   destination, so `/home/work` points under the home folder (and is created there if it does not
   exist).
+- In a destination dialog, a plain name such as `foo`, `sub\foo` or `..\foo` goes under the place the
+  dialog first showed (the same place as described for `\foo` above), with `.` and `..` resolved. If
+  that place is not a folder on a drive or a UNC share (cloud storage, This PC or Network, search
+  results, a tag view, or inside an archive), a message appears and the operation does not start. A
+  destination such as `D:foo` (a drive letter with no `\` after the colon) is also refused; type
+  `D:\foo`. A bare `D:` means `D:\`. Spaces typed before a `\` or a drive letter are ignored, while
+  spaces typed before a name are part of the name.
 
 ### Access permissions on copy / move
 
