@@ -311,19 +311,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .google_drive
         .as_ref()
         .and_then(|c| c.client_secret.clone());
-    let (gd_client_secret, gd_secret_migrated) =
+    let gd_resolution =
         nextfiler::infrastructure::auth::dpapi_secret_store::resolve_or_migrate_google_drive_secret(
             gd_legacy_secret.as_deref(),
         );
-    if gd_secret_migrated {
-        // Because of skip_serializing, saving again removes the plaintext secret from the toml
+    let gd_client_secret = gd_resolution.secret;
+    if gd_resolution.strip_legacy {
+        // DPAPI holds a copy: drop the plain text so the next save removes it from the toml.
+        // When strip_legacy is false it stays, so a failed move never loses the secret.
         if let Some(gd) = config.google_drive.as_mut() {
             gd.client_secret = None;
         }
         if let Err(e) = config_store.save(&config) {
             log::warn!("Failed to persist Google Drive client_secret migration: {e:?}");
         } else {
-            log::info!("Migrated Google Drive client_secret from config.toml to DPAPI store");
+            log::info!("Removed Google Drive client_secret from config.toml (DPAPI holds a copy)");
         }
     }
     let gd_auth_config =
@@ -346,19 +348,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .box_storage
         .as_ref()
         .and_then(|c| c.client_secret.clone());
-    let (box_client_secret, box_secret_migrated) =
+    let box_resolution =
         nextfiler::infrastructure::auth::dpapi_secret_store::resolve_or_migrate_box_secret(
             box_legacy_secret.as_deref(),
         );
-    if box_secret_migrated {
-        // Because of skip_serializing, saving again removes the plaintext secret from the toml
+    let box_client_secret = box_resolution.secret;
+    if box_resolution.strip_legacy {
+        // DPAPI holds a copy: drop the plain text so the next save removes it from the toml.
+        // When strip_legacy is false it stays, so a failed move never loses the secret.
         if let Some(b) = config.box_storage.as_mut() {
             b.client_secret = None;
         }
         if let Err(e) = config_store.save(&config) {
             log::warn!("Failed to persist Box client_secret migration: {e:?}");
         } else {
-            log::info!("Migrated Box client_secret from config.toml to DPAPI store");
+            log::info!("Removed Box client_secret from config.toml (DPAPI holds a copy)");
         }
     }
     // Decide whether to do the startup update check (#803) this time. It can be disabled in the

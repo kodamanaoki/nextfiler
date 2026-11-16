@@ -23,7 +23,12 @@ impl DpapiSecretStore {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
         path.push(format!("{}.dat", key));
-        Self { file_path: path }
+        Self::at_path(path)
+    }
+
+    /// Creates a store whose destination is the given file path.
+    pub(crate) fn at_path(file_path: PathBuf) -> Self {
+        Self { file_path }
     }
 
     /// Encrypts the secret string and saves it.
@@ -60,56 +65,100 @@ impl DpapiSecretStore {
     }
 }
 
+/// The outcome of resolving a `client_secret` at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretResolution {
+    /// The secret to use for this session.
+    pub secret: Option<String>,
+    /// `true` when the DPAPI store holds a copy and the config.toml still has a plain-text
+    /// secret, i.e. the caller should set the field to `None` and save the config again. It is
+    /// `false` while DPAPI holds no copy, so the plain text stays in the toml (#3107).
+    pub strip_legacy: bool,
+}
+
+/// Returns the trimmed, non-empty plain-text secret of config.toml, if any.
+fn normalize_legacy(legacy_secret: Option<&str>) -> Option<&str> {
+    legacy_secret.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn resolve_or_migrate(
+    store: &DpapiSecretStore,
+    legacy_secret: Option<&str>,
+    label: &str,
+) -> SecretResolution {
+    let legacy = normalize_legacy(legacy_secret);
+    if let Ok(Some(secret)) = store.load() {
+        // DPAPI holds a copy, so the plain text in the toml may be removed.
+        return SecretResolution {
+            secret: Some(secret),
+            strip_legacy: legacy.is_some(),
+        };
+    }
+    // Not saved in DPAPI. If the toml has a plain-text secret, move it to DPAPI.
+    match legacy {
+        Some(secret) => match store.save(secret) {
+            Ok(()) => SecretResolution {
+                secret: Some(secret.to_string()),
+                strip_legacy: true,
+            },
+            Err(e) => {
+                log::warn!(
+                    "Failed to migrate {label} client_secret to DPAPI: {e}; kept in config.toml"
+                );
+                // Keep the plain text in the toml so a later config save does not lose it.
+                SecretResolution {
+                    secret: Some(secret.to_string()),
+                    strip_legacy: false,
+                }
+            }
+        },
+        None => SecretResolution {
+            secret: None,
+            strip_legacy: false,
+        },
+    }
+}
+
 /// Resolves the Google Drive `client_secret` at startup.
 ///
 /// The value in the DPAPI store takes priority; when nothing is saved there, the plain-text
-/// `client_secret` of the old config.toml (`legacy_secret`) is migrated into the DPAPI store. The
-/// returned `bool` tells whether a migration happened (i.e. whether the caller should save the
-/// config again to remove the plain-text secret from the toml).
-pub fn resolve_or_migrate_google_drive_secret(
-    legacy_secret: Option<&str>,
-) -> (Option<String>, bool) {
+/// `client_secret` of config.toml (`legacy_secret`) is moved into the DPAPI store. The plain text
+/// stays in the toml until DPAPI holds a copy: `strip_legacy` of the result tells the caller when
+/// it may remove it and save the config again.
+pub fn resolve_or_migrate_google_drive_secret(legacy_secret: Option<&str>) -> SecretResolution {
     let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
-    if let Ok(Some(secret)) = store.load() {
-        return (Some(secret), false);
-    }
-    // Not saved in DPAPI. If the old toml has a plain-text secret, migrate it to DPAPI.
-    match legacy_secret.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(secret) => {
-            if let Err(e) = store.save(secret) {
-                log::warn!("Failed to migrate Google Drive client_secret to DPAPI: {e}");
-                // Even if the migration fails, use the value for this session (do not save again).
-                return (Some(secret.to_string()), false);
-            }
-            (Some(secret.to_string()), true)
-        }
-        None => (None, false),
-    }
+    resolve_or_migrate(&store, legacy_secret, "Google Drive")
 }
 
 /// Resolves the Box `client_secret` at startup.
 ///
-/// It follows the same policy as [`resolve_or_migrate_google_drive_secret`]: the value in the DPAPI
-/// store takes priority, and when nothing is saved there, the plain-text `client_secret`
-/// (`legacy_secret`) of the old config.toml is migrated into the DPAPI store. The returned `bool`
-/// tells whether a migration happened (i.e. whether the caller should save the config again to
-/// remove the plain-text secret from the toml).
-pub fn resolve_or_migrate_box_secret(legacy_secret: Option<&str>) -> (Option<String>, bool) {
+/// It follows the same policy as [`resolve_or_migrate_google_drive_secret`]: the plain text in
+/// config.toml stays until the DPAPI store holds a copy.
+pub fn resolve_or_migrate_box_secret(legacy_secret: Option<&str>) -> SecretResolution {
     let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
-    if let Ok(Some(secret)) = store.load() {
-        return (Some(secret), false);
+    resolve_or_migrate(&store, legacy_secret, "Box")
+}
+
+/// Returns the secret to use: the DPAPI value if readable, else the trimmed non-empty plain-text
+/// `legacy_secret` of config.toml, else `None`.
+pub fn load_or_legacy(store: &DpapiSecretStore, legacy_secret: Option<&str>) -> Option<String> {
+    match store.load() {
+        Ok(Some(secret)) => Some(secret),
+        _ => normalize_legacy(legacy_secret).map(str::to_string),
     }
-    // Not saved in DPAPI. If the old toml has a plain-text secret, migrate it to DPAPI.
-    match legacy_secret.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(secret) => {
-            if let Err(e) = store.save(secret) {
-                log::warn!("Failed to migrate Box client_secret to DPAPI: {e}");
-                // Even if the migration fails, use the value for this session (do not save again).
-                return (Some(secret.to_string()), false);
-            }
-            (Some(secret.to_string()), true)
-        }
-        None => (None, false),
+}
+
+/// Decides whether the plain-text secret of config.toml must be kept when a settings panel writes
+/// the config: only when the secret field was left unedited (`edit_value` equals the legacy
+/// value). An edited or emptied field drops it.
+pub fn legacy_secret_to_keep(
+    edit_value: Option<&str>,
+    legacy_secret: Option<&str>,
+) -> Option<String> {
+    let legacy = normalize_legacy(legacy_secret)?;
+    match edit_value.map(str::trim) {
+        Some(edit) if edit == legacy => Some(legacy.to_string()),
+        _ => None,
     }
 }
 
@@ -127,5 +176,112 @@ mod tests {
     fn test_with_key_builds_box_dat_path() {
         let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
         assert!(store.file_path.ends_with("box_client_secret.dat"));
+    }
+
+    fn temp_store(dir: &tempfile::TempDir) -> DpapiSecretStore {
+        DpapiSecretStore::at_path(dir.path().join("sub").join("secret.dat"))
+    }
+
+    /// A store whose parent is a regular file, so `save` fails.
+    fn failing_store(dir: &tempfile::TempDir) -> DpapiSecretStore {
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        DpapiSecretStore::at_path(blocker.join("secret.dat"))
+    }
+
+    #[test]
+    fn test_migrate_failure_keeps_legacy_secret_through_save_and_reload() {
+        use crate::domain::config::{AppConfig, BoxConfig, GoogleDriveConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let store = failing_store(&dir);
+        let r = resolve_or_migrate(&store, Some("s3cret"), "Test");
+        assert_eq!(r.secret.as_deref(), Some("s3cret"));
+        assert!(!r.strip_legacy);
+
+        // strip_legacy is false, so the caller leaves the config untouched.
+        let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                client_secret: Some("s3cret".to_string()),
+                ..Default::default()
+            }),
+            box_storage: Some(BoxConfig {
+                client_secret: Some("s3cret".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).unwrap();
+        let back: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            back.google_drive.unwrap().client_secret.as_deref(),
+            Some("s3cret")
+        );
+        assert_eq!(
+            back.box_storage.unwrap().client_secret.as_deref(),
+            Some("s3cret")
+        );
+    }
+
+    #[test]
+    fn test_migrate_success_strips_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(&dir);
+        let r = resolve_or_migrate(&store, Some("s3cret"), "Test");
+        assert_eq!(r.secret.as_deref(), Some("s3cret"));
+        assert!(r.strip_legacy);
+        assert_eq!(store.load().unwrap().as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn test_dpapi_value_wins_and_strips_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(&dir);
+        store.save("from-dpapi").unwrap();
+        let r = resolve_or_migrate(&store, Some("from-toml"), "Test");
+        assert_eq!(r.secret.as_deref(), Some("from-dpapi"));
+        assert!(r.strip_legacy);
+        let r = resolve_or_migrate(&store, None, "Test");
+        assert_eq!(r.secret.as_deref(), Some("from-dpapi"));
+        assert!(!r.strip_legacy);
+    }
+
+    #[test]
+    fn test_load_or_legacy_falls_back_when_store_empty_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(&dir);
+        assert_eq!(
+            load_or_legacy(&store, Some("legacy")).as_deref(),
+            Some("legacy")
+        );
+
+        // The store path is a directory, so `load` fails.
+        let dir_store = DpapiSecretStore::at_path(dir.path().to_path_buf());
+        assert!(dir_store.load().is_err());
+        assert_eq!(
+            load_or_legacy(&dir_store, Some("legacy")).as_deref(),
+            Some("legacy")
+        );
+
+        store.save("value").unwrap();
+        assert_eq!(
+            load_or_legacy(&store, Some("legacy")).as_deref(),
+            Some("value")
+        );
+
+        let empty = DpapiSecretStore::at_path(dir.path().join("none.dat"));
+        assert_eq!(load_or_legacy(&empty, Some("   ")), None);
+    }
+
+    #[test]
+    fn test_legacy_secret_to_keep() {
+        assert_eq!(
+            legacy_secret_to_keep(Some("abc"), Some("abc")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(legacy_secret_to_keep(Some("abd"), Some("abc")), None);
+        assert_eq!(legacy_secret_to_keep(Some(""), Some("abc")), None);
+        assert_eq!(legacy_secret_to_keep(None, Some("abc")), None);
+        assert_eq!(legacy_secret_to_keep(Some("abc"), None), None);
+        assert_eq!(legacy_secret_to_keep(Some(""), Some("  ")), None);
     }
 }

@@ -3935,9 +3935,10 @@ pub struct OneDriveConfig {
 /// own GCP project.
 ///
 /// `client_id` is a public identifier, so it is saved in plain text in config.toml, but
-/// `client_secret` is encrypted with DPAPI and saved in a separate file, and is **not written
-/// out to config.toml** (`skip_serializing`). If a plain-text `client_secret` remains in an old
-/// config.toml, it is accepted only when reading, and migrated to the DPAPI store at startup.
+/// `client_secret` is encrypted with DPAPI and saved in a separate file. The plain text in
+/// config.toml is only a fallback: startup moves it to the DPAPI store and sets the field to
+/// `None` once DPAPI holds a copy, so it is written back only while that move has not succeeded
+/// (#3107; dropping it on save would lose the secret when the DPAPI write failed).
 ///
 /// `export_*` have nothing to do with authentication; they are **the formats used when taking
 /// native formats out** (#1885). The `[google_drive]` section is the home of the settings related
@@ -3948,9 +3949,9 @@ pub struct OneDriveConfig {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct GoogleDriveConfig {
     pub client_id: Option<String>,
-    /// A read-only field for compatibility with the old config.toml (for migration).
-    /// It is not written out to the toml, because of DPAPI protection.
-    #[serde(skip_serializing, default)]
+    /// The plain-text secret of the old config.toml (for migration). Written back only while
+    /// DPAPI does not hold a copy; startup sets it to `None` once the move to DPAPI succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// Whether to show it as a tree root in the left pane. `None`/unset is treated as disabled
     /// (false) (off by default).
@@ -4034,17 +4035,18 @@ pub struct PCloudConfig {
 /// issued in their own Box app.
 ///
 /// `client_id` is a public identifier, so it is saved in plain text in config.toml, but
-/// `client_secret` is encrypted with DPAPI and saved in a separate file, and is **not written
-/// out to config.toml** (`skip_serializing`). If a plain-text `client_secret` remains in an old
-/// config.toml, it is accepted only when reading, and migrated to the DPAPI store at startup.
+/// `client_secret` is encrypted with DPAPI and saved in a separate file. The plain text in
+/// config.toml is only a fallback: startup moves it to the DPAPI store and sets the field to
+/// `None` once DPAPI holds a copy, so it is written back only while that move has not succeeded
+/// (#3107; dropping it on save would lose the secret when the DPAPI write failed).
 ///
 /// `Debug` is implemented by hand so that `client_secret` is redacted (#2891).
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct BoxConfig {
     pub client_id: Option<String>,
-    /// A read-only field for compatibility with the old config.toml (for migration).
-    /// It is not written out to the toml, because of DPAPI protection.
-    #[serde(skip_serializing, default)]
+    /// The plain-text secret of the old config.toml (for migration). Written back only while
+    /// DPAPI does not hold a copy; startup sets it to `None` once the move to DPAPI succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// Whether to show it as a tree root in the left pane. `None`/unset is treated as disabled
     /// (false) (off by default).
@@ -7086,19 +7088,44 @@ auto_fit = true
     }
 
     #[test]
-    fn test_box_config_client_secret_not_serialized() {
-        // client_secret is DPAPI-protected, so it is not written to toml (skip_serializing).
+    fn test_google_drive_and_box_client_secret_serialization() {
+        // None: no `client_secret` key at all.
         let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                client_id: Some("gd-client".to_string()),
+                ..Default::default()
+            }),
             box_storage: Some(BoxConfig {
                 client_id: Some("box-client".to_string()),
-                client_secret: Some("should-not-appear".to_string()),
-                enabled: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
         let toml_str = toml::to_string(&config).expect("serialize");
-        assert!(!toml_str.contains("should-not-appear"));
-        assert!(!toml_str.contains("client_secret"));
+        assert!(!toml_str.contains("client_secret"), "{toml_str}");
+
+        // Some: written and read back equal (the move to DPAPI has not succeeded yet).
+        let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                client_secret: Some("gd-plain".to_string()),
+                ..Default::default()
+            }),
+            box_storage: Some(BoxConfig {
+                client_secret: Some("box-plain".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        let back: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(
+            back.google_drive.unwrap().client_secret.as_deref(),
+            Some("gd-plain")
+        );
+        assert_eq!(
+            back.box_storage.unwrap().client_secret.as_deref(),
+            Some("box-plain")
+        );
     }
 
     /// #2891: `Debug` of the BYO credential sections prints `client_secret` redacted, and keeps
