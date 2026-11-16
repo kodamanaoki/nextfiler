@@ -587,6 +587,8 @@ tag-temporary-default-name = Work set { $n }
 # Label for a temporary tag where it is shown as a location/choice (tree, tab, breadcrumb; #1769).
 tag-temporary-label = { $name } (temporary)
 error-transfer-into-view = Cannot copy or move items into search results or tag views
+# A destination typed as `\foo` while the location the dialog started from is not on a drive (cloud, PC, network, search results and the like; #3035).
+error-dest-root-relative-no-drive = A destination that starts with \ is placed on the drive of the folder this dialog started from, but that folder is not on a drive. Type the full path, such as C:\folder.
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-synced-root-not-deletable = Synced folders can't be deleted from here. To delete the folder itself, open it from its real location.
