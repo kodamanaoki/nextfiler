@@ -4557,7 +4557,9 @@ preview_visible = true
     /// must resolve to it.
     #[test]
     fn hand_written_view_defaults_survive_a_roundtrip() {
-        let config: AppConfig = toml::from_str(
+        // Read the way `ConfigRepository::load` does (`toml::Value::try_into`), which can drop
+        // fields that a plain `toml::from_str` keeps.
+        let config: AppConfig = toml::from_str::<toml::Value>(
             r#"
 [view_defaults]
 view_mode = "grid"
@@ -4566,7 +4568,9 @@ sort_descending = true
 show_hidden = true
 "#,
         )
-        .expect("a hand-written [view_defaults] parses");
+        .expect("a hand-written [view_defaults] parses")
+        .try_into()
+        .expect("a hand-written [view_defaults] converts to AppConfig");
         let written = config.view_defaults.clone();
         assert!(written.is_some(), "[view_defaults] was read");
 

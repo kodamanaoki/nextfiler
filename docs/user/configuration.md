@@ -142,10 +142,27 @@ sort_descending = true
 show_hidden = false
 ```
 
-A folder you have not changed the view of (one with no `[folder_views."<folder>"]`) uses
-`[view_defaults]`, and a key you leave out falls back to the built-in default. The keys are the same as
-in `[folder_views."<folder>"]`. Nothing in the app writes `[view_defaults]`: write it here by hand.
-**"Reset view settings for this folder"** in the View menu returns a folder to these defaults.
+Nothing in the app writes `[view_defaults]`: write it here by hand. The view of a folder is decided key
+by key: a key in that folder's `[folder_views."<folder>"]` wins, a key missing there is taken from
+`[view_defaults]`, and a key missing in both uses the built-in default. Only `column_widths` is laid
+over column by column. A value the app cannot read is ignored and the built-in default is used.
+
+| Key | Values |
+| --- | --- |
+| `view_mode` | `"details"` / `"grid"` |
+| `sort_role` / `sort_descending` / `sort_then` | As in [Sorting](#sorting) above |
+| `show_hidden` | `true` / `false` |
+| `visible_columns` | A list of column names: `"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"` |
+| `column_widths` | Column name = width, in pixels at 100% scaling, as in `{ name = 320, size = 90 }` |
+| `icon_size` | The icon size of the grid: `"medium"` / `"large"` / `"extra-large"` |
+| `group_role` | The key to group by (the same spellings as `sort_role`), or `"none"` for no grouping |
+
+The app writes what you change in a folder into that folder's `[folder_views."<folder>"]`, so a key you
+changed there no longer follows `[view_defaults]`. **"Apply view settings to all subfolders"** copies
+the folder's settings, including the ones it takes from `[view_defaults]`, into each subfolder, so those
+subfolders keep those values when you change `[view_defaults]` later. **"Reset view
+settings for this folder"** in the View menu removes the folder's entry, so the folder follows
+`[view_defaults]` again.
 
 ### Automatic column width adjustment in details view
 
