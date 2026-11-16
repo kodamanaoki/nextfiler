@@ -830,13 +830,14 @@ enum InlineRenameStart {
 }
 
 /// Why the input of a destination dialog was not accepted
-/// ([`FileOperationController::resolve_dest_location`], #2706 / #3035).
+/// ([`FileOperationController::resolve_dest_location`], #2706 / #3035 / #3099).
 #[derive(Debug)]
 enum DestRejection {
     /// An alias form that matches nothing (`/nosuch`, `/$label`, `~` without a home).
     Alias(crate::domain::error::AppError),
-    /// A root-relative `\foo` while the active pane has no drive or UNC share to anchor it to.
-    RootRelativeWithoutDrive,
+    /// A relative destination the location the dialog started from cannot anchor
+    /// ([`PathResolver::anchor_dest_input`](crate::application::navigator::PathResolver::anchor_dest_input)).
+    Anchor(crate::application::navigator::AnchorRefusal),
     /// A synthetic view (search / tag aggregation) has no real folder to write into.
     IntoView,
 }
@@ -10723,6 +10724,7 @@ impl FileOperationController {
         pane: usize,
         started_from: &str,
     ) -> Option<VirtualPath> {
+        use crate::application::navigator::AnchorRefusal;
         let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
             state.services.registered_folder_manager.get(),
         );
@@ -10744,8 +10746,14 @@ impl FileOperationController {
                 return None;
             }
             Err(DestRejection::IntoView) => crate::fl!("error-transfer-into-view"),
-            Err(DestRejection::RootRelativeWithoutDrive) => {
+            Err(DestRejection::Anchor(AnchorRefusal::RootRelativeWithoutDrive)) => {
                 crate::fl!("error-dest-root-relative-no-drive")
+            }
+            Err(DestRejection::Anchor(AnchorRefusal::RelativeWithoutFolder)) => {
+                crate::fl!("error-dest-relative-no-folder")
+            }
+            Err(DestRejection::Anchor(AnchorRefusal::DriveRelative)) => {
+                crate::fl!("error-dest-drive-relative")
             }
         };
         crate::presentation::error_notification::ErrorPresenter::post_message(
@@ -10756,33 +10764,59 @@ impl FileOperationController {
         None
     }
 
-    /// Resolves the input of a destination dialog into a location (#2706 / #3035).
+    /// Resolves the input of a destination dialog into a location (#2706 / #3035 / #3099).
     ///
-    /// In order: expanding a folder alias (#1461) → parsing into a [`VirtualPath`] → anchoring a
-    /// root-relative `\foo` to the drive of `base` (the location the dialog started from) →
-    /// rejecting a synthetic view (search #482 / tag aggregation #1318).
+    /// In order: expanding a folder alias (#1461) → dropping whitespace that hides an absolute
+    /// form ([`Self::drop_whitespace_before_an_anchor`]) → parsing into a [`VirtualPath`] →
+    /// anchoring a relative input to `base`, the location the dialog started from
+    /// ([`PathResolver::anchor_dest_input`](crate::application::navigator::PathResolver::anchor_dest_input):
+    /// `\foo` to its drive, `foo` under it, `D:foo` refused) → rejecting a synthetic view (search
+    /// #482 / tag aggregation #1318).
     ///
     /// The anchoring step exists because the transfer and extract jobs take a relative
-    /// destination as it is: `\foo` resolved against the **process's** current drive (the drive
-    /// the app was started from), where the job created the folder before failing (#3035,
-    /// measured). When `base` has no drive to anchor to (a cloud location, a shell namespace, a
-    /// pseudo root, a search or tag view), the input is refused rather than falling back to
-    /// that drive.
+    /// destination as it is: it resolved against the **process's** working directory or current
+    /// drive (the folder the app was started from), where the job created the folder (#3035,
+    /// measured; #3099). When `base` cannot anchor the input (a cloud location, a shell
+    /// namespace, a pseudo root, a search or tag view, and for a name also inside an archive),
+    /// the input is refused rather than falling back there.
     fn resolve_dest_location(
         raw: &str,
         base: &VirtualPath,
         sources: &impl crate::application::location_alias::AliasSources,
     ) -> Result<VirtualPath, DestRejection> {
         let dest = Self::expand_dest_input(raw, sources).map_err(DestRejection::Alias)?;
-        let vp = crate::application::navigator::PathResolver::anchor_root_relative(
+        let dest = Self::drop_whitespace_before_an_anchor(&dest);
+        let vp = crate::application::navigator::PathResolver::anchor_dest_input(
             base,
-            VirtualPath::from_string(&dest),
+            VirtualPath::from_string(dest),
         )
-        .ok_or(DestRejection::RootRelativeWithoutDrive)?;
+        .map_err(DestRejection::Anchor)?;
         if vp.is_synthetic_view() {
             return Err(DestRejection::IntoView);
         }
         Ok(vp)
+    }
+
+    /// Drops leading whitespace **only when what follows is not a name** (#3099): a separator
+    /// (`\foo`, `\\server\share`), a drive letter (`C:\x`, `D:foo`), a URL or a shell parsing
+    /// name. Such input kept its whitespace before, became a relative name (a component `" "` or
+    /// `" C:"`), and resolved against the process's working directory.
+    ///
+    /// Anything else keeps the whitespace: the destination field is contracted not to trim
+    /// (#1894), because a name can start with whitespace (`" foo"`). Dropping it only where the
+    /// result changes kind follows argv's `trim_non_physical_arg` — none of the spellings dropped
+    /// here could be a name, since a name cannot be whitespace alone or contain `:`.
+    fn drop_whitespace_before_an_anchor(dest: &str) -> &str {
+        let trimmed = dest.trim_start();
+        let mut chars = trimmed.chars();
+        let not_a_name = trimmed.starts_with(['\\', '/'])
+            || matches!(
+                (chars.next(), chars.next()),
+                (Some(letter), Some(':')) if letter.is_ascii_alphabetic()
+            )
+            || crate::domain::virtual_path::url_scheme(trimmed).is_some()
+            || VirtualPath::is_shell_parsing_name(trimmed);
+        if not_a_name { trimmed } else { dest }
     }
 
     /// Expands the folder alias in the input of a destination dialog (#2706).
@@ -21564,9 +21598,10 @@ mod copy_path_text_tests {
 #[cfg(test)]
 mod dest_input_tests {
     //! The destination dialog's input: alias expansion (#2706, `expand_dest_input`) and the
-    //! resolution into a location (#3035, `resolve_dest_location`).
-    use super::FileOperationController;
+    //! resolution into a location (#3035 / #3099, `resolve_dest_location`).
+    use super::{DestRejection, FileOperationController};
     use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
+    use crate::application::navigator::AnchorRefusal;
     use crate::domain::config::RegisteredFolder;
     use crate::domain::error::AppError;
     use crate::domain::virtual_path::VirtualPath;
@@ -21691,7 +21726,9 @@ mod dest_input_tests {
         let cloud = "https://contoso-my.sharepoint.com/personal/u/Documents";
         assert!(matches!(
             located(r"\foo", cloud),
-            Err(super::DestRejection::RootRelativeWithoutDrive)
+            Err(super::DestRejection::Anchor(
+                AnchorRefusal::RootRelativeWithoutDrive
+            ))
         ));
         assert_eq!(
             located(r"D:\y", cloud).unwrap(),
@@ -21713,6 +21750,116 @@ mod dest_input_tests {
             located("search://C:/x?q=a", r"D:\x"),
             Err(super::DestRejection::IntoView)
         ));
+    }
+
+    /// #3099: a relative name lands under the location the dialog started from. Before the fix it
+    /// reached the job as `foo` and resolved against the process's working directory.
+    #[test]
+    fn a_relative_name_lands_under_the_started_from_folder() {
+        for (raw, expected) in [
+            ("foo", r"D:\x\foo"),
+            (r"..\y", r"D:\y"),
+            (r"sub\foo", r"D:\x\sub\foo"),
+            // Whitespace before a name is part of the name (the field does not trim).
+            (" foo", r"D:\x\ foo"),
+        ] {
+            assert_eq!(
+                located(raw, r"D:\x").unwrap(),
+                VirtualPath::from_string(expected),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// Off a physical folder a relative name is refused with its own kind, not the `\foo` one.
+    #[test]
+    fn a_relative_name_is_refused_off_a_physical_folder() {
+        for base in [
+            "https://contoso-my.sharepoint.com/personal/u/Documents",
+            "",
+            &VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::from_string(r"D:\a.zip")),
+                internal_path: std::path::PathBuf::from("dir"),
+            }
+            .to_input_default(),
+        ] {
+            assert!(
+                matches!(
+                    located("foo", base),
+                    Err(DestRejection::Anchor(AnchorRefusal::RelativeWithoutFolder))
+                ),
+                "{base:?}"
+            );
+        }
+    }
+
+    /// #3099: `D:foo` is refused; a bare `D:` is the drive's root.
+    #[test]
+    fn a_drive_relative_destination_is_refused() {
+        assert!(matches!(
+            located("D:foo", r"C:\x"),
+            Err(DestRejection::Anchor(AnchorRefusal::DriveRelative))
+        ));
+        assert_eq!(
+            located("D:", r"C:\x").unwrap(),
+            VirtualPath::from_string(r"D:\")
+        );
+    }
+
+    /// #3099: whitespace before a form that cannot be a name is dropped, so ` \foo` lands on the
+    /// base drive and ` E:\y` on `E:`, instead of becoming a name `" "` / `" E:"` under the
+    /// process's working directory.
+    #[test]
+    fn whitespace_before_an_absolute_form_is_dropped() {
+        for (raw, expected) in [
+            (r" \foo", r"D:\foo"),
+            (r"  E:\y", r"E:\y"),
+            (r" \\server\share\y", r"\\server\share\y"),
+        ] {
+            assert_eq!(
+                located(raw, r"D:\x").unwrap(),
+                VirtualPath::from_string(expected),
+                "{raw:?}"
+            );
+        }
+        assert!(matches!(
+            located(" D:foo", r"C:\x"),
+            Err(DestRejection::Anchor(AnchorRefusal::DriveRelative))
+        ));
+        assert_eq!(
+            FileOperationController::drop_whitespace_before_an_anchor(" https://example.com/x"),
+            "https://example.com/x"
+        );
+    }
+
+    /// The invariant of #3099 ("no destination resolves against the process's working
+    /// directory"): whatever the spelling, an accepted destination on a physical path is
+    /// absolute.
+    #[test]
+    fn no_accepted_destination_stays_relative() {
+        let inputs = [
+            "foo",
+            r"..\..\..",
+            ".",
+            " foo",
+            r" \foo",
+            r"\foo",
+            "/foo",
+            "D:",
+            "D:foo",
+            " D:foo",
+            r" C:\x",
+            "~user",
+            r"\proj",
+            "/proj",
+        ];
+        for base in [r"D:\x", r"\\server\share\x", "https://contoso.sharepoint.com/x", ""] {
+            for raw in inputs {
+                if let Ok(VirtualPath::Physical(p)) = located(raw, base) {
+                    assert!(p.is_absolute(), "{raw:?} over {base:?} gave {p:?}");
+                }
+            }
+        }
     }
 
     /// The base is the initial value the dialog showed, fixed at post time — not any pane's
@@ -21775,7 +21922,9 @@ mod dest_input_tests {
             resolve(&VirtualPath::from_string(
                 "https://contoso-my.sharepoint.com/personal/u/Documents"
             )),
-            Err(super::DestRejection::RootRelativeWithoutDrive)
+            Err(super::DestRejection::Anchor(
+                AnchorRefusal::RootRelativeWithoutDrive
+            ))
         ));
         assert!(matches!(
             FileOperationController::resolve_dest_location(
@@ -21783,7 +21932,9 @@ mod dest_input_tests {
                 &VirtualPath::from_string(""),
                 &sources
             ),
-            Err(super::DestRejection::RootRelativeWithoutDrive)
+            Err(super::DestRejection::Anchor(
+                AnchorRefusal::RootRelativeWithoutDrive
+            ))
         ));
     }
 }
