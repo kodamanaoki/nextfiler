@@ -79,8 +79,8 @@ character at a time. Nothing on disk changes; clearing the filter brings every i
 
 **How to call it.** Press `/`. `Enter` keeps the filter and returns to the list, and `Esc` clears
 it. `Shift+Enter` holds the filter word so that the same filter keeps applying when you move to
-other folders (press it with the input empty to release the hold). The *View* menu also has
-*Filter by Preset...* (palette name `filter-preset`). Its built-in entries (such as modified today
+other folders (press it with the input empty to release the hold). The *View > Filter* submenu
+also has *Filter by Preset...* (palette name `filter-preset`). Its built-in entries (such as modified today
 or 1 MB or larger) add a condition to the input; the saved filters listed below them replace the
 input with their own condition.
 
@@ -195,8 +195,9 @@ dates of the folder that has the focus.
 
 ### Special copy and move
 
-**What it does.** Variations of copy and move for cases the ordinary commands do not cover. All of
-them send to the other pane's folder, except Copy As / Move As, which ask for a destination.
+**What it does.** Variations of copy, move, delete and paste for cases the ordinary commands do
+not cover. The copies and moves send to the other pane's folder like an ordinary copy or move (in
+single-pane view they ask for the destination), except Copy As / Move As, which always ask.
 
 | Command | What it does |
 | :--- | :--- |
@@ -205,20 +206,21 @@ them send to the other pane's folder, except Copy As / Move As, which ask for a 
 | `copy-as` / `move-as` (*Copy As / Move As*) | Copies or moves one item under a new name. The destination dialog always opens, with a *Name* row filled in with the current name |
 | `copy-filtered` / `move-filtered` (*Copy / Move Filtered*) | Asks for one of your saved filters and carries only the files that match it. Inside a selected folder the matching files keep their subfolders |
 | `copy-excluding` / `move-excluding` (*Copy / Move excluding patterns*) | Asks for patterns to leave out, separated by `;`, such as `*.tmp;node_modules/` (a pattern ending in `/` matches folders only), and carries everything else. The patterns you typed are offered again next time |
-| `delete-filtered` (*Delete with Saved Filter*) | Asks for one of your saved filters, counts the matching files inside the selection, and after you confirm sends only those files to the Recycle Bin. Folders themselves are never deleted |
+| `delete-filtered` (*Delete with Saved Filter*) | Asks for one of your saved filters, counts the matching files inside the selection, and always asks before deleting only those files, the same way as a normal delete (the Recycle Bin, or the Virtual Trash where there is none). Folders themselves are never deleted |
 | `paste-into-folder` (*Edit > Paste into Selected Folder*) | Pastes the clipboard into the one folder selected in the list instead of into the current folder. Also in the list's right-click menu when exactly one folder is selected |
 | `new-folder-with-selection` (*Directory > Move Selection to New Folder*) | Opens the new folder dialog with *Move the selected items into it* ticked, so the selection ends up inside the new folder. The same check box is in the ordinary new folder dialog (`K`) |
 
 **Good to know.**
 
 - None of these has a default key or a menu-bar entry except the last two; run them from the
-  palette or assign keys. `copy-keep-folders` and `move-keep-folders` keys work only while the list
+  palette or assign keys. Keys for the keep-folders and flatten commands work only while the list
   has the focus.
-- Saved filters are registered under *Filter > Presets* in the Settings dialog. A saved filter that
-  needs to read contents or tags (`content:`, `empty:`, `tag:`), or that cannot be read, is
-  refused before anything is sent.
-- They go through the same confirmation, conflict handling and Undo as an ordinary copy, move or
-  delete.
+- Saved filters are registered under *Filter > Presets* in the Settings dialog. A saved filter is
+  refused before anything is sent when it uses `content:`, `empty:`, `tag:`, `in:` or `exclude:`,
+  when part of it cannot be read, or when it has no condition left.
+- The copies and moves go through the same confirmation, conflict handling and Undo as an ordinary
+  copy or move. `delete-filtered` always asks, whatever the delete confirmation setting says, and
+  can be undone like an ordinary delete.
 - **Smart paste.** When the clipboard holds no files but text or an image, *Paste* (`Ctrl+V`)
   creates a new file from it in the current folder: text becomes a UTF-8 `.txt` and an image a
   `.png` (text wins when both are present). It works only in local folders, and it can be undone.
@@ -243,8 +245,11 @@ without picking them one by one.
 
 **Good to know.**
 
-- All of them add to the marks you already have, except `mark-invert` and `mark-restore`.
-- `mark-restore` keeps one set of marks only, and only until you quit NextFiler.
+- The submenu also has *Select All* and *Toggle Last Pattern Mark*; see
+  [Selecting and marking](keyboard.md#selecting-and-marking).
+- The commands from `mark-to-end` down add to the marks you already have. A pattern can also
+  unmark or invert instead of adding.
+- `mark-restore` keeps one set of marks per window, and only until that window is closed.
 - `mark-copy-to-other` and `mark-copy-from-other` need the dual-pane view and real folders on both
   sides. Rows hidden by a filter are left alone.
 - Marking is not a file operation, so it is not in the Undo history.
@@ -319,8 +324,8 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   items newer than the other pane, items with a different size, items that also exist in the other
   pane, files with the same name and size, and files with identical contents (this one reads the
   files, so it runs as a job you can cancel). An item is marked when it meets any of the ticked
-  conditions. The first two are ticked at first, and your last choice is kept until you quit
-  NextFiler. Canceling the dialog leaves the marks as they were, and the new marks are added to
+  conditions. The first two are ticked at first, and your last choice is kept until you close
+  the window. Canceling the dialog leaves the marks as they were, and the new marks are added to
   the existing ones.
 - When comparing, the active pane's items are limited to the rows its filter shows, while the other
   pane is compared in full, so an item hidden only by a filter there is not mistaken for a missing
@@ -335,7 +340,8 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   deleting what exists only at the destination.
 - In the preview you can override single rows ("To right", "To left", "Exclude", "Default"; changed
   rows are marked with `*`), ignore dates, and compare file contents (which rescans). Files that
-  differ only in contents are found only with that last option.
+  differ only in contents are found only with that last option. With dates ignored, Update also
+  replaces a newer destination file when its size or contents differ.
 - Junctions and symbolic links are not entered and not synchronized; the preview counts them. The
   source and destination cannot be the same folder or one inside the other.
 - A synchronization is **not recorded for Undo**, because it mixes copies and deletions. Deletions
@@ -501,7 +507,7 @@ keys in [Tabs](keyboard.md#tabs), the right-click menu of a tab offers these hel
 | *Duplicate Tab* | `duplicate-tab` | Opens a second tab at the same place, with the same cursor, marks, scroll position and history |
 | *Move Tab to Other Pane* / *Copy Tab to Other Pane* | `move-tab-to-other-pane` / `copy-tab-to-other-pane` | Moves or copies the tab into the other pane (dual-pane view only). The last tab of a pane cannot be moved away |
 | *Lock Tab* | `toggle-tab-lock` | Protects the tab: it cannot be closed, and going to another place from it opens a new tab instead, so the locked tab keeps its place |
-| *Rename Tab…* | `tab-rename` | Gives the tab a name of your own; leave it empty to show the folder name again |
+| *Rename Tab…* | `tab-rename` | Gives the tab's place a name of your own. Every tab showing that place, in any window, shows the name; leave it empty to show the folder name again |
 | *Close Other Tabs* / *Close Tabs to the Left* / *Close Tabs to the Right* | `close-other-tabs` / `close-left-tabs` / `close-right-tabs` | Closes several tabs at once. Locked tabs stay open |
 
 **Good to know.**
@@ -509,7 +515,8 @@ keys in [Tabs](keyboard.md#tabs), the right-click menu of a tab offers these hel
 - `tab-list` (`Ctrl+↓`) lists the open tabs and recently closed ones and switches by narrowing.
 - `move-tab-left` and `move-tab-right` reorder tabs; they have no menu entry or key.
 - Locks are kept with the open tabs, so locked tabs are still locked when NextFiler starts again.
-  Tab names are not kept.
+  Tab names and colors are saved in the configuration file (`[[tab_decorations]]`) and stay
+  until you remove them.
 - [Tab sets](#other-tools) save and reopen the tabs of both panes under a name.
 
 ### Navigation sync
@@ -572,10 +579,11 @@ preview skips by your settings (see
 
 **Good to know.**
 
-- These commands act on **the drive of the place shown in the active pane**; they do not ask
-  which drive. Run from a place that is not on a drive letter, they only show a message. To work on
-  another drive, right-click it in the drive bar or in the *Drives* section of the folder tree: the
-  menu there acts on the drive you right-clicked.
+- *Safely Remove Drive*, *Unmount Drive* and *Disconnect Network Drive* act on **the drive of the
+  place shown in the active pane**; they do not ask which drive. Run from a place that is not on a
+  drive letter, they only show a message. To work on another drive, right-click it in the drive
+  bar or in the *Drives* section of the folder tree: the menu there acts on the drive you
+  right-clicked. *Map Network Drive...* works from any place.
 - None of them has a default key, and none can be undone.
 - Mapping a network drive is separate from the connections NextFiler keeps for network shares.
 
