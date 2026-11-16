@@ -146,7 +146,7 @@ mod tests {
     /// current drive. Without the anchoring, `\foo` stays relative and the transfer job creates
     /// it under whatever drive the app was started from.
     #[test]
-    fn anchor_root_relative_uses_the_drive_of_base() {
+    fn anchor_dest_input_puts_root_relative_on_the_drive_of_base() {
         let base = phys(r"D:\x");
         for (input, expected) in [
             (r"\foo", r"D:\foo"),
@@ -165,7 +165,7 @@ mod tests {
     /// A UNC location anchors to its share, and an archive to the drive that holds the archive
     /// file (its outermost physical path).
     #[test]
-    fn anchor_root_relative_uses_the_unc_share_or_the_archive_files_drive() {
+    fn anchor_dest_input_puts_root_relative_on_the_unc_share_or_the_archive_files_drive() {
         assert_eq!(
             PathResolver::anchor_dest_input(&phys(r"\\server\share\x"), phys(r"\foo")),
             Ok(phys(r"\\server\share\foo"))
@@ -198,7 +198,7 @@ mod tests {
     /// returned relative — returning it would fall back to the process's current drive, which is
     /// the defect itself.
     #[test]
-    fn anchor_root_relative_refuses_a_base_without_a_drive() {
+    fn anchor_dest_input_refuses_root_relative_without_a_drive() {
         for base in bases_without_a_drive() {
             assert_eq!(
                 PathResolver::anchor_dest_input(&base, phys(r"\foo")),

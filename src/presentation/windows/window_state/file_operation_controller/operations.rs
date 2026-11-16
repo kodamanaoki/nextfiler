@@ -10706,14 +10706,17 @@ impl FileOperationController {
     /// the base, and notifies on failure. It returns `None` after notifying (restoring the focus
     /// is up to the caller).
     ///
-    /// The base of a root-relative `\foo` is **`started_from`, the initial value the dialog
-    /// showed** (#3035) — the destination pane's folder for copy / move and link creation, the
-    /// archive's folder for extract. Each caller fixed it when the dialog was posted, so neither
-    /// a pane switch nor a tab switch processed between the post and the delivery can move it:
-    /// re-reading a pane here would anchor `\foo` typed over `D:\dst` to whatever that pane shows
-    /// by then (PR #3096 review), and reading the active pane would split one operation across
-    /// two panes. A location without a drive (cloud, shell namespace, search, an empty initial
-    /// value) parses to a base without a drive, and `\foo` is refused there.
+    /// The base of a relative input — a root-relative `\foo` (#3035) and a name `foo` / `..\foo`
+    /// (#3099) — is **`started_from`, the initial value the dialog showed**: the destination
+    /// pane's folder for copy / move and link creation, the archive's folder for extract. Each
+    /// caller fixed it when the dialog was posted, so neither a pane switch nor a tab switch
+    /// processed between the post and the delivery can move it: re-reading a pane here would
+    /// anchor `\foo` typed over `D:\dst` to whatever that pane shows by then (PR #3096 review),
+    /// and reading the active pane would split one operation across two panes. A location
+    /// without a drive (cloud, shell namespace, search, an empty initial value) parses to a base
+    /// without a drive, and both `\foo` and a name are refused there; inside an archive `\foo`
+    /// goes to the archive file's drive while a name is refused. `D:foo` is refused whatever the
+    /// base.
     ///
     /// `pane` is the pane the caller goes on to use for the destination FS. If it is gone since
     /// posting, the operation stops without a message, as the callers do for the same staleness.
@@ -10806,10 +10809,16 @@ impl FileOperationController {
     /// (#1894), because a name can start with whitespace (`" foo"`). Dropping it only where the
     /// result changes kind follows argv's `trim_non_physical_arg` — none of the spellings dropped
     /// here could be a name, since a name cannot be whitespace alone or contain `:`.
+    ///
+    /// Input that is whitespace alone is dropped to empty for the same reason. An empty
+    /// destination then names the folder the dialog started from itself (an empty name joined
+    /// under it), rather than a name of spaces under it — which Win32 would trim off the last
+    /// component but keep inside the paths of the items below it.
     fn drop_whitespace_before_an_anchor(dest: &str) -> &str {
         let trimmed = dest.trim_start();
         let mut chars = trimmed.chars();
-        let not_a_name = trimmed.starts_with(['\\', '/'])
+        let not_a_name = trimmed.is_empty()
+            || trimmed.starts_with(['\\', '/'])
             || matches!(
                 (chars.next(), chars.next()),
                 (Some(letter), Some(':')) if letter.is_ascii_alphabetic()
@@ -21762,6 +21771,10 @@ mod dest_input_tests {
             (r"sub\foo", r"D:\x\sub\foo"),
             // Whitespace before a name is part of the name (the field does not trim).
             (" foo", r"D:\x\ foo"),
+            // An empty field, or one of spaces alone, names the started-from folder itself —
+            // not the process's working directory, and not a name of spaces under the folder.
+            ("", r"D:\x"),
+            ("   ", r"D:\x"),
         ] {
             assert_eq!(
                 located(raw, r"D:\x").unwrap(),
@@ -21838,6 +21851,8 @@ mod dest_input_tests {
     #[test]
     fn no_accepted_destination_stays_relative() {
         let inputs = [
+            "",
+            "   ",
             "foo",
             r"..\..\..",
             ".",
