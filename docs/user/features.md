@@ -16,12 +16,21 @@ The aliases given with a command name are examples; some commands accept more.
   - [Search](#search)
   - [Go to place](#go-to-place)
 - [Organizing files](#organizing-files)
+  - [Basic file operations](#basic-file-operations)
+  - [Special copy and move](#special-copy-and-move)
+  - [Marking helpers](#marking-helpers)
   - [Batch rename](#batch-rename)
   - [Comparing folders and synchronizing them](#comparing-folders-and-synchronizing-them)
   - [Finding duplicate files](#finding-duplicate-files)
   - [Splitting and joining files](#splitting-and-joining-files)
   - [Verifying files and checksum files](#verifying-files-and-checksum-files)
 - [Other tools](#other-tools)
+- [Panes, tabs and drives](#panes-tabs-and-drives)
+  - [Tabs](#tabs)
+  - [Navigation sync](#navigation-sync)
+  - [Grouping the list](#grouping-the-list)
+  - [Preview](#preview)
+  - [Drives](#drives)
 - [Tags](#tags)
   - [Tagging files](#tagging-files)
 - [History and safety nets](#history-and-safety-nets)
@@ -154,6 +163,92 @@ menu bar.
   is also where bookmarks are managed.
 
 ## Organizing files
+
+### Basic file operations
+
+**What it does.** Besides copy, move, delete and rename, three everyday operations have a key of
+their own: **duplicate** makes copies in the same folder, **change dates and times** sets the
+created, modified and accessed times, and **compress** / **extract** make and unpack archives.
+
+**How to call it.** `B` (`duplicate`), `T` (`timestamp`), `P` (`compress`) and `U` (`extract`),
+or the same names in the palette. They are not in the menu bar. In the folder tree, `T` changes the
+dates of the folder that has the focus.
+
+**Good to know.**
+
+- Duplicating one item asks for the new name and for the number of copies (1 to 999). Duplicating
+  several items makes one copy of each under a free name without asking for names; see
+  [Confirm before an operation](configuration.md#confirm-before-an-operation-and-what-happens-when-nothing-is-marked)
+  for the confirmation.
+- In the date dialog, tick the times to change, then either **Set to** a date and time or **Shift
+  by** an amount written as `Y:M:D H:M:S` (for example `-0:0:1 -1:0:0` is one day and one hour
+  earlier). Items whose time cannot be shifted are skipped and counted. A place that cannot change
+  dates says so before the dialog opens.
+- Compress creates ZIP, 7z, TAR or TAR with gzip, bzip2, xz or zstd, with a compression level, an
+  optional password (ZIP and 7z) and an option to make one archive per selected item. The archive
+  is made next to the items, so items from different folders cannot be compressed together.
+- Extract asks where to put the contents, and can skip the top folder when the archive holds only
+  one. Both compress and extract work on local folders and network shares, not in the cloud or on
+  servers.
+- Duplicate and the date change can be undone; compress and extract are recorded but cannot be
+  undone (see [Undo and the Undo history](#undo-and-the-undo-history)).
+
+### Special copy and move
+
+**What it does.** Variations of copy and move for cases the ordinary commands do not cover. All of
+them send to the other pane's folder, except Copy As / Move As, which ask for a destination.
+
+| Command | What it does |
+| :--- | :--- |
+| `copy-keep-folders` / `move-keep-folders` (*Copy / Move Keeping Folders*) | Recreates, at the destination, the subfolders that items in search results were found in. In an ordinary folder the result is the same as a plain copy or move |
+| `copy-flatten` / `move-flatten` (*Copy / Move Flattening Folders*) | Puts every file directly into the destination and adds its original folders to the front of its name, such as `2024_01_IMG_001.jpg`. A selected folder is descended into. See [Separator when carrying with folders flattened](configuration.md#separator-when-carrying-with-folders-flattened) for the details and for when it can be undone |
+| `copy-as` / `move-as` (*Copy As / Move As*) | Copies or moves one item under a new name. The destination dialog always opens, with a *Name* row filled in with the current name |
+| `copy-filtered` / `move-filtered` (*Copy / Move Filtered*) | Asks for one of your saved filters and carries only the files that match it. Inside a selected folder the matching files keep their subfolders |
+| `copy-excluding` / `move-excluding` (*Copy / Move excluding patterns*) | Asks for patterns to leave out, separated by `;`, such as `*.tmp;node_modules/` (a pattern ending in `/` matches folders only), and carries everything else. The patterns you typed are offered again next time |
+| `delete-filtered` (*Delete with Saved Filter*) | Asks for one of your saved filters, counts the matching files inside the selection, and after you confirm sends only those files to the Recycle Bin. Folders themselves are never deleted |
+| `paste-into-folder` (*Edit > Paste into Selected Folder*) | Pastes the clipboard into the one folder selected in the list instead of into the current folder. Also in the list's right-click menu when exactly one folder is selected |
+| `new-folder-with-selection` (*Directory > Move Selection to New Folder*) | Opens the new folder dialog with *Move the selected items into it* ticked, so the selection ends up inside the new folder. The same check box is in the ordinary new folder dialog (`K`) |
+
+**Good to know.**
+
+- None of these has a default key or a menu-bar entry except the last two; run them from the
+  palette or assign keys. `copy-keep-folders` and `move-keep-folders` keys work only while the list
+  has the focus.
+- Saved filters are registered under *Filter > Presets* in the Settings dialog. A saved filter that
+  needs to read contents or tags (`content:`, `empty:`, `tag:`), or that cannot be read, is
+  refused before anything is sent.
+- They go through the same confirmation, conflict handling and Undo as an ordinary copy, move or
+  delete.
+- **Smart paste.** When the clipboard holds no files but text or an image, *Paste* (`Ctrl+V`)
+  creates a new file from it in the current folder: text becomes a UTF-8 `.txt` and an image a
+  `.png` (text wins when both are present). It works only in local folders, and it can be undone.
+  The file name is set in
+  [Name of the file created by pasting](configuration.md#name-of-the-file-created-by-pasting-smart-paste).
+
+### Marking helpers
+
+**What it does.** The *Edit > Select and Mark* submenu collects ways to mark many items at once
+without picking them one by one.
+
+| Command | What it marks |
+| :--- | :--- |
+| `mark-pattern` (`G`) | The items whose names match a pattern you type |
+| `mark-pattern-preset` (*Mark by Preset...*) | The items that match a pattern you registered under *Marks > Presets* in the Settings dialog |
+| `mark-invert` (`Shift+Home`) | Everything that is not marked, and unmarks what was |
+| `mark-restore` (*Restore Marks*) | The marks you had before the last file operation, when you are still in the same place |
+| `mark-to-end` / `mark-to-start` | From the cursor to the end, or from the start to the cursor |
+| `mark-range-from-last` | From the item you marked last to the cursor |
+| `mark-same-extension` / `mark-same-basename` | The items with the same extension, or the same name without the extension, as the cursor item |
+| `mark-copy-to-other` / `mark-copy-from-other` | In the other pane (or in this one), the items with the same names as the marked items of the opposite pane |
+
+**Good to know.**
+
+- All of them add to the marks you already have, except `mark-invert` and `mark-restore`.
+- `mark-restore` keeps one set of marks only, and only until you quit NextFiler.
+- `mark-copy-to-other` and `mark-copy-from-other` need the dual-pane view and real folders on both
+  sides. Rows hidden by a filter are left alone.
+- Marking is not a file operation, so it is not in the Undo history.
+- [Mark by folder comparison](#comparing-folders-and-synchronizing-them) is in the same submenu.
 
 ### Batch rename
 
@@ -393,6 +488,96 @@ marked items, or the item under the cursor when nothing is marked.
 | Create shortcut | *File > Create Shortcut*, `create-shortcut` (aliases `shortcut`, `lnk`); also in the right-click menu | Creates a Windows shortcut (`.lnk`) to each selected item in the current folder, named like `report.txt - Shortcut.lnk`. Local folders only. It can be undone |
 | Lift folder contents | Right-click a folder in the list and choose *Lift Folder Contents*, or `lift-contents` (aliases `lift`, `unnest`) | Moves everything directly inside the selected folders up into the current folder and deletes the folders that became empty. It always asks for confirmation. A folder that still has something left in it is kept. List selection only. It also works in cloud and server places, but it can be undone only in local folders |
 | Unblock | *Tools > Modify Files > Unblock*, `unblock` (aliases `zone`, `motw`); also in the right-click menu of local items | Removes the "downloaded from the Internet" mark (Mark of the Web) from the selected items, folders included, in one go. It asks for confirmation only when a folder is selected. Local files only, and it cannot be undone |
+
+## Panes, tabs and drives
+
+### Tabs
+
+**What it does.** Each pane holds several tabs. Besides opening, closing and switching them with the
+keys in [Tabs](keyboard.md#tabs), the right-click menu of a tab offers these helpers.
+
+| Right-click menu item | Palette name | What it does |
+| :--- | :--- | :--- |
+| *Duplicate Tab* | `duplicate-tab` | Opens a second tab at the same place, with the same cursor, marks, scroll position and history |
+| *Move Tab to Other Pane* / *Copy Tab to Other Pane* | `move-tab-to-other-pane` / `copy-tab-to-other-pane` | Moves or copies the tab into the other pane (dual-pane view only). The last tab of a pane cannot be moved away |
+| *Lock Tab* | `toggle-tab-lock` | Protects the tab: it cannot be closed, and going to another place from it opens a new tab instead, so the locked tab keeps its place |
+| *Rename Tab…* | `tab-rename` | Gives the tab a name of your own; leave it empty to show the folder name again |
+| *Close Other Tabs* / *Close Tabs to the Left* / *Close Tabs to the Right* | `close-other-tabs` / `close-left-tabs` / `close-right-tabs` | Closes several tabs at once. Locked tabs stay open |
+
+**Good to know.**
+
+- `tab-list` (`Ctrl+↓`) lists the open tabs and recently closed ones and switches by narrowing.
+- `move-tab-left` and `move-tab-right` reorder tabs; they have no menu entry or key.
+- Locks are kept with the open tabs, so locked tabs are still locked when NextFiler starts again.
+  Tab names are not kept.
+- [Tab sets](#other-tools) save and reopen the tabs of both panes under a name.
+
+### Navigation sync
+
+**What it does.** Makes the other pane follow when you move in one pane. If both panes show the
+same place when you turn it on, the other pane goes to exactly where you go. If they show different
+places, it repeats the same steps there: going up two levels and into `src` in one pane does the
+same in the other.
+
+**How to call it.** *View > Navigation Sync*, or `toggle-nav-sync` in the palette (aliases
+`nav-sync`, `sync-lock`). It has no default key. Run it again to turn it off.
+
+**Good to know.**
+
+- It needs the dual-pane view. While it is on, the status bar shows *Synced*.
+- When the other pane cannot follow (there is no matching place, the folder does not exist, or its
+  tab is locked), a message says so once, and it stays where it is until following is possible
+  again.
+
+### Grouping the list
+
+**What it does.** Divides the list into groups with headings, such as Today / Yesterday / This
+week for dates or Small / Medium / Large for sizes, instead of one long list.
+
+**How to call it.** *View > Group By...* (`group-menu`) opens a menu of the twelve choices: No
+Grouping, name, type, modified, created, size, and date taken, dimensions, title, artist, album and
+page count. Each choice is also a palette command (`group-none`, `group-by-name`,
+`group-by-modified` and so on). None has a default key.
+
+**Good to know.**
+
+- `←` and `→` collapse and expand the group under the cursor; see
+  [Changing how things are displayed](keyboard.md#changing-how-things-are-displayed).
+- Folders form a group of their own when you group by size.
+- The choice is remembered for each folder like the other view settings, and `group_role` in
+  `[view_defaults]` sets it for folders you have not changed; see
+  [View defaults for every folder](configuration.md#view-defaults-for-every-folder).
+
+### Preview
+
+The preview pane (`F3`) and the separate preview window are described in
+[Keyboard Shortcuts](keyboard.md#changing-how-things-are-displayed), with the
+[operations inside the preview](keyboard.md#operations-inside-the-preview). Two commands are not
+covered there: *Reopen with Encoding…* (`preview-encoding`) shows a text file again with an
+encoding you choose, and *Load This File* (`preview-load-excluded`) shows a file that the
+preview skips by your settings (see
+[Preview advancing and the slideshow](configuration.md#preview-advancing-and-the-slideshow)).
+
+### Drives
+
+**What it does.** Five commands in *Tools > Drives* work on drive letters.
+
+| Menu item | Palette name | What it does |
+| :--- | :--- | :--- |
+| *Safely Remove Drive* | `eject-drive` | Prepares the removable drive of the active pane's current folder for removal. If it is in use, a message says so, naming the app when Windows reports it |
+| *Mount as Drive Letter...* | `mount-as-drive` | Gives the current local folder a drive letter of its own, chosen from the free letters (like `subst`). It stays after NextFiler quits |
+| *Unmount Drive* | `unmount-drive` | Removes such a drive letter. Tabs that were open on it move to the same place in the real folder |
+| *Map Network Drive...* | `map-network-drive` | Opens Windows' own dialog for mapping a network drive. When the current place is a network share, that share is filled in |
+| *Disconnect Network Drive* | `disconnect-network-drive` | Disconnects the network drive of the active pane's current location. If files are open on it, you are asked before it is disconnected by force. Tabs that were open on it move to the same place on the share |
+
+**Good to know.**
+
+- These commands act on **the drive of the place shown in the active pane**; they do not ask
+  which drive. Run from a place that is not on a drive letter, they only show a message. To work on
+  another drive, right-click it in the drive bar or in the *Drives* section of the folder tree: the
+  menu there acts on the drive you right-clicked.
+- None of them has a default key, and none can be undone.
+- Mapping a network drive is separate from the connections NextFiler keeps for network shares.
 
 ## Tags
 
