@@ -4,6 +4,19 @@ use std::path::{Component, PathBuf};
 /// Handles path normalization. Implemented as stateless pure functions.
 pub struct PathResolver;
 
+/// Why [`PathResolver::anchor_dest_input`] did not anchor a destination (#3035 / #3099).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorRefusal {
+    /// `\foo`, while the base has no drive or UNC share (cloud, shell namespace, pseudo root,
+    /// search or tag view, an empty base).
+    RootRelativeWithoutDrive,
+    /// `foo`, while the base is not a physical folder on a drive or a UNC share (the above, and
+    /// inside an archive).
+    RelativeWithoutFolder,
+    /// `D:foo`: a drive letter without a separator after the colon, followed by a name.
+    DriveRelative,
+}
+
 impl PathResolver {
     /// Normalizes the input path.
     /// - Resolves `..` / `.` (delegated to `VirtualPath::normalize()`)
@@ -29,36 +42,76 @@ impl PathResolver {
         path
     }
 
-    /// Anchors a root-relative path (starting with `\` / `/`) to the drive or UNC share of
-    /// `base` (#3035). Used for the destination dialogs, whose input would otherwise reach the
-    /// file system as a relative path and resolve against the **process's** current drive.
+    /// Anchors a relative destination to `base`, the location a destination dialog started from
+    /// (#3035 / #3099). The destination dialogs' input would otherwise reach the file system as a
+    /// relative path and resolve against the **process's** working directory (or its current
+    /// drive), where the jobs create a missing destination along with its parents.
     ///
-    /// It differs from [`Self::normalize`] (navigation) in two ways: an archive `base` anchors to
-    /// the drive of the archive file (navigation leaves `\foo` relative there), and a `base`
-    /// without a drive refuses instead of leaving the input relative.
+    /// | Input | Result |
+    /// | --- | --- |
+    /// | root-relative `\foo` / `/foo` | the drive or UNC share of `base`'s outermost physical location (inside an archive, the drive of the archive file) |
+    /// | a relative name `foo` / `..\foo` | under `base` itself, with `.` / `..` resolved — only when `base` is a physical folder on a drive or a UNC share |
+    /// | a bare drive `D:` | `D:\` |
+    /// | drive-relative `D:foo` | refused: the per-drive working directory has no meaning in the app |
+    /// | anything else | unchanged (absolute paths, URLs and pseudo roots such as `drives://`, a bare `\\server`, non-physical locations) |
     ///
-    /// - Input that is not root-relative is returned unchanged (absolute paths, URLs, pseudo
-    ///   roots, a bare `\\server`, and plain relative names are outside this rule).
-    /// - The anchor is the outermost physical location of `base`, so inside an archive it is the
-    ///   drive that holds the archive file.
-    /// - `None` when the input is root-relative but `base` has no drive or UNC share to anchor
-    ///   to (a cloud location, a shell namespace, a pseudo root, a search or tag view). The
-    ///   caller rejects such input instead of letting it fall to the process's current drive.
-    pub fn anchor_root_relative(base: &VirtualPath, input: VirtualPath) -> Option<VirtualPath> {
+    /// It differs from [`Self::normalize`] (navigation) in that a `base` that cannot anchor the
+    /// input refuses instead of leaving the input relative: falling back is the defect itself.
+    /// A relative name under a cloud or archive `base` is refused rather than joined, because a
+    /// destination is written to and may be created; navigation's `join` there only reads.
+    pub fn anchor_dest_input(
+        base: &VirtualPath,
+        input: VirtualPath,
+    ) -> Result<VirtualPath, AnchorRefusal> {
         let VirtualPath::Physical(p) = &input else {
-            return Some(input);
+            return Ok(input);
         };
-        if !Self::is_root_relative(p) {
-            return Some(input);
+        if Self::is_root_relative(p) {
+            let anchor = base
+                .outermost_physical_path()
+                .filter(|a| matches!(a.components().next(), Some(Component::Prefix(_))))
+                .ok_or(AnchorRefusal::RootRelativeWithoutDrive)?;
+            return Ok(Self::normalize(
+                &VirtualPath::Physical(anchor.clone()),
+                input,
+            ));
         }
-        let anchor = base.outermost_physical_path()?;
-        if !matches!(anchor.components().next(), Some(Component::Prefix(_))) {
-            return None;
+        let mut components = p.components();
+        match components.next() {
+            // `has_root()` is false only for a disk prefix without a separator after the colon;
+            // the other prefixes (UNC, verbatim) are absolute by themselves.
+            Some(Component::Prefix(prefix)) if !p.has_root() => {
+                if components.next().is_some() {
+                    return Err(AnchorRefusal::DriveRelative);
+                }
+                let mut root = PathBuf::from(prefix.as_os_str());
+                root.push("\\");
+                return Ok(VirtualPath::Physical(root));
+            }
+            Some(Component::Prefix(_)) => return Ok(input),
+            _ => {}
         }
-        Some(Self::normalize(
-            &VirtualPath::Physical(anchor.clone()),
-            input,
-        ))
+        if !Self::is_relative_name(p) {
+            return Ok(input);
+        }
+        match base {
+            VirtualPath::Physical(b)
+                if b.has_root() && matches!(b.components().next(), Some(Component::Prefix(_))) =>
+            {
+                Ok(VirtualPath::Physical(b.join(p)).normalize())
+            }
+            _ => Err(AnchorRefusal::RelativeWithoutFolder),
+        }
+    }
+
+    /// Whether `p` (no prefix, not root-relative) is a name relative to a folder: not a URL-shaped
+    /// spelling (`drives://`, an unknown scheme — std calls those relative too, #1892) and not a
+    /// server-only UNC (`\\server`, #1489).
+    fn is_relative_name(p: &std::path::Path) -> bool {
+        p.is_relative()
+            && p.to_str()
+                .is_none_or(|s| crate::domain::virtual_path::url_scheme(s).is_none())
+            && crate::domain::virtual_path::unc_server_root(p).is_none()
     }
 
     /// Whether `p` is root-relative (`\foo` / `/foo`): relative to std, starting with a
@@ -93,7 +146,7 @@ mod tests {
     /// current drive. Without the anchoring, `\foo` stays relative and the transfer job creates
     /// it under whatever drive the app was started from.
     #[test]
-    fn anchor_root_relative_uses_the_drive_of_base() {
+    fn anchor_dest_input_puts_root_relative_on_the_drive_of_base() {
         let base = phys(r"D:\x");
         for (input, expected) in [
             (r"\foo", r"D:\foo"),
@@ -102,8 +155,8 @@ mod tests {
             (r"\", r"D:\"),
         ] {
             assert_eq!(
-                PathResolver::anchor_root_relative(&base, phys(input)),
-                Some(phys(expected)),
+                PathResolver::anchor_dest_input(&base, phys(input)),
+                Ok(phys(expected)),
                 "{input:?}"
             );
         }
@@ -112,56 +165,125 @@ mod tests {
     /// A UNC location anchors to its share, and an archive to the drive that holds the archive
     /// file (its outermost physical path).
     #[test]
-    fn anchor_root_relative_uses_the_unc_share_or_the_archive_files_drive() {
+    fn anchor_dest_input_puts_root_relative_on_the_unc_share_or_the_archive_files_drive() {
         assert_eq!(
-            PathResolver::anchor_root_relative(&phys(r"\\server\share\x"), phys(r"\foo")),
-            Some(phys(r"\\server\share\foo"))
+            PathResolver::anchor_dest_input(&phys(r"\\server\share\x"), phys(r"\foo")),
+            Ok(phys(r"\\server\share\foo"))
         );
-        let in_archive = VirtualPath::Archive {
-            archive_path: Box::new(phys(r"E:\a.zip")),
-            internal_path: PathBuf::from("dir"),
-        };
         assert_eq!(
-            PathResolver::anchor_root_relative(&in_archive, phys(r"\foo")),
-            Some(phys(r"E:\foo"))
+            PathResolver::anchor_dest_input(&in_archive(), phys(r"\foo")),
+            Ok(phys(r"E:\foo"))
         );
     }
 
-    /// With no drive or UNC share to anchor to, a root-relative input is refused (`None`)
-    /// instead of being returned relative — returning it would fall back to the process's
-    /// current drive, which is the defect itself.
-    #[test]
-    fn anchor_root_relative_refuses_a_base_without_a_drive() {
-        for base in [
+    fn in_archive() -> VirtualPath {
+        VirtualPath::Archive {
+            archive_path: Box::new(phys(r"E:\a.zip")),
+            internal_path: PathBuf::from("dir"),
+        }
+    }
+
+    /// Bases that are not a physical folder on a drive or a UNC share.
+    fn bases_without_a_drive() -> [VirtualPath; 5] {
+        [
             VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/Documents"),
             VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
             phys("drives://"),
             VirtualPath::from_string("search://C:/x?q=a"),
-        ] {
+            VirtualPath::from_string(""),
+        ]
+    }
+
+    /// With no drive or UNC share to anchor to, a root-relative input is refused instead of being
+    /// returned relative — returning it would fall back to the process's current drive, which is
+    /// the defect itself.
+    #[test]
+    fn anchor_dest_input_refuses_root_relative_without_a_drive() {
+        for base in bases_without_a_drive() {
             assert_eq!(
-                PathResolver::anchor_root_relative(&base, phys(r"\foo")),
-                None,
+                PathResolver::anchor_dest_input(&base, phys(r"\foo")),
+                Err(AnchorRefusal::RootRelativeWithoutDrive),
                 "{base:?}"
             );
         }
     }
 
-    /// Input that is not root-relative passes through untouched, whatever `base` is — the rule
-    /// covers `\foo` only, and must not widen into rewriting other spellings.
+    /// #3099: a relative name lands under `base` itself, with `.` / `..` resolved. Before the fix
+    /// it was returned unchanged, and the job resolved it against the process's working
+    /// directory.
     #[test]
-    fn anchor_root_relative_leaves_other_input_unchanged() {
+    fn a_relative_name_lands_under_base() {
+        let base = phys(r"D:\x");
+        for (input, expected) in [
+            ("foo", r"D:\x\foo"),
+            (r"foo\bar", r"D:\x\foo\bar"),
+            (r".\foo", r"D:\x\foo"),
+            (r"..\y", r"D:\y"),
+            (r"..\..\..", r"D:\"),
+            // A name may start with whitespace (the destination field does not trim).
+            (" foo", r"D:\x\ foo"),
+            ("~user", r"D:\x\~user"),
+        ] {
+            assert_eq!(
+                PathResolver::anchor_dest_input(&base, phys(input)),
+                Ok(phys(expected)),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            PathResolver::anchor_dest_input(&phys(r"\\server\share\x"), phys("foo")),
+            Ok(phys(r"\\server\share\x\foo"))
+        );
+    }
+
+    /// A relative name is refused where `base` is not a physical folder — including inside an
+    /// archive, where it is not anchored to the archive file's folder either.
+    #[test]
+    fn a_relative_name_is_refused_off_a_physical_folder() {
+        for base in bases_without_a_drive().into_iter().chain([in_archive()]) {
+            assert_eq!(
+                PathResolver::anchor_dest_input(&base, phys("foo")),
+                Err(AnchorRefusal::RelativeWithoutFolder),
+                "{base:?}"
+            );
+        }
+    }
+
+    /// #3099: `D:foo` would resolve against the process's per-drive working directory, which has
+    /// no meaning in the app, so it is refused; a bare `D:` is the drive's root.
+    #[test]
+    fn a_drive_relative_input_is_refused_and_a_bare_drive_is_its_root() {
+        for base in [phys(r"C:\x"), in_archive()] {
+            for input in ["D:foo", r"D:foo\bar", "d:.."] {
+                assert_eq!(
+                    PathResolver::anchor_dest_input(&base, phys(input)),
+                    Err(AnchorRefusal::DriveRelative),
+                    "{input:?}"
+                );
+            }
+            assert_eq!(
+                PathResolver::anchor_dest_input(&base, phys("D:")),
+                Ok(phys(r"D:\"))
+            );
+        }
+    }
+
+    /// Input outside these rules passes through untouched, whatever `base` is.
+    #[test]
+    fn anchor_dest_input_leaves_other_input_unchanged() {
         let cloud = VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/x");
         for base in [phys(r"D:\x"), cloud] {
             for input in [
                 phys(r"E:\y"),
                 phys(r"\\server"),
                 phys(r"\\server\share\y"),
-                phys("foo"),
+                phys(r"\\?\C:\y"),
+                phys("drives://"),
                 VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team"),
             ] {
                 assert_eq!(
-                    PathResolver::anchor_root_relative(&base, input.clone()),
-                    Some(input.clone()),
+                    PathResolver::anchor_dest_input(&base, input.clone()),
+                    Ok(input.clone()),
                     "{base:?} / {input:?}"
                 );
             }

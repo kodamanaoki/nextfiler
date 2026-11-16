@@ -589,6 +589,10 @@ tag-temporary-label = { $name } (temporary)
 error-transfer-into-view = Cannot copy or move items into search results or tag views
 # A destination typed as `\foo` while the location the dialog started from is not on a drive (cloud, PC, network, search results and the like; #3035).
 error-dest-root-relative-no-drive = A destination that starts with \ is placed on the drive of the folder this dialog started from, but that folder is not on a drive. Type the full path, such as C:\folder.
+# A destination typed as a plain name (`foo`, `..\foo`) while the location the dialog started from is not a folder on a drive (cloud, PC, network, inside an archive and the like; #3099).
+error-dest-relative-no-folder = A destination typed as a name is placed in the folder this dialog started from, but that place is not a folder on a drive. Type the full path, such as C:\folder.
+# A destination typed as `D:foo`, a drive letter with no \ after the colon (#3099).
+error-dest-drive-relative = A destination such as D:folder, with no \ after the drive letter, is not supported. Type D:\folder instead.
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-synced-root-not-deletable = Synced folders can't be deleted from here. To delete the folder itself, open it from its real location.

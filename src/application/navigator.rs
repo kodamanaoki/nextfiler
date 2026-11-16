@@ -19,7 +19,7 @@ pub use item_location::{
     transferred_identity_key,
 };
 pub use navigation_history::NavigationHistory;
-pub use path_resolver::PathResolver;
+pub use path_resolver::{AnchorRefusal, PathResolver};
 pub use scheme_registry::{
     CloudServiceSpec, SchemeDescriptor, SchemeKind, SectionSpec, build_cloud_children,
     cloud_services, descriptor_for, descriptor_for_service, descriptor_for_vpath, is_real_location,

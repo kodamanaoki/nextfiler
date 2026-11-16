@@ -693,9 +693,9 @@ Expansion is done at only the following 3 kinds of entries. All of them pass the
 | --- | --- |
 | Enter of the Omnibar `Edit` | Inside `handle_return_key`, **after** the user command judgment of §10 and **before** the UNC pre-check (`preflight_unc`) |
 | Move-destination (Goto, `L`) dialog | Inside `open_goto`, **right after** `normalize_goto_input`. The expansion result is an absolute place, so it does not fall into the branch that `join`s a relative name to the current location (a `/foo` that does not match is treated as relative as before) |
-| Destination dialogs of copy / move, link creation and extraction (a whole archive, and from inside an archive) (#2706) | The 4 confirmation routes (`open_transfer_destination` / `open_create_links` / `open_whole_archive_extract` / `open_partial_extract`) go through the common `dest_location_or_warn`. In the order of expansion → parsing into `VirtualPath` → rejection of synthetic views |
+| Destination dialogs of copy / move, link creation and extraction (a whole archive, and from inside an archive) (#2706) | The 4 confirmation routes (`open_transfer_destination` / `open_create_links` / `open_whole_archive_extract` / `open_partial_extract`) go through the common `dest_location_or_warn`. In the order of expansion → dropping whitespace before a non-name form → parsing into `VirtualPath` → anchoring a relative input to the dialog's initial value (`PathResolver::anchor_dest_input`, #3035 / #3099) → rejection of synthetic views |
 
-The destination dialogs differ from the move-destination in the following 2 points (the rule is `expand_dest_input`).
+The destination dialogs differ from the move-destination in the following 3 points (the rule is `expand_dest_input`).
 
 - **An alias form that does not match is stopped with an error** (`AppError::LocationAliasNotFound`,
   `error-location-alias-not-found`). The targets are `/name…` (the form that becomes a candidate in §12.1) and, when Home cannot be resolved,
@@ -706,8 +706,17 @@ The destination dialogs differ from the move-destination in the following 2 poin
   For `/name` it is `error-location-alias-not-found-root-hint`).
   The side that matched has the same property too: "a built-in name takes priority over root-relative" of §12.1 is the same for destinations,
   so `/home/work` points under Home, and if it does not exist it is created there.
-- **Dropping spaces is only for the judgment of expansion.** The destination field keeps the contract of not dropping leading and trailing spaces (a destination name
-  can have spaces), so if it is not an alias the input is passed to parsing as it is.
+- **Dropping spaces is only for the judgment of expansion, with one exception (#3099).** The destination field keeps the contract of not dropping leading and trailing spaces (a destination name
+  can have spaces), so if it is not an alias the input is passed to parsing as it is. The exception is leading whitespace before something that
+  cannot be a name: a `\` or `/`, a drive letter `X:`, a URL, or a shell name (`::{`, `shell:`). There it is dropped
+  (`drop_whitespace_before_an_anchor`), so ` \foo` acts like `\foo` and ` E:\y` like `E:\y`; before a name (` foo`) the space stays part of the name.
+- **A relative input is anchored to the dialog's initial value, never to the process's working directory (#3035 / #3099).**
+  `\foo` goes to the drive (or UNC share) of the place the dialog first showed; a name (`foo`, `sub\foo`, `..\foo`) goes under that place with `.` / `..`
+  resolved (`PathResolver::anchor_dest_input`, called from `resolve_dest_location`); a bare `D:` becomes `D:\`; `D:foo` is refused
+  (`error-dest-drive-relative`). A name is refused (`error-dest-relative-no-folder`) when the place is not a folder on a drive or a UNC share
+  (cloud, This PC / Network, search results, tag view, inside an archive, an empty initial value). Before, such input reached the jobs as a relative path and resolved against the process's
+  working directory. This differs from Goto, which `join`s a relative name under any location: a destination is written to and may be created,
+  so a name off a physical folder is refused instead of being placed somewhere unintended.
 
 - **The command judgment of §10 comes first.** The aliases of commands fit only the word form (`^[a-z0-9]+(-[a-z0-9]+)*$`) and
   do not overlap the format of folder aliases that contain `/` `~` `$`, so they do not compete. For the command judgment, as before, the value **before** dropping spaces
