@@ -20,9 +20,26 @@ use std::collections::{BTreeSet, HashSet};
 ///
 /// Measured (yet-another-migemo-dict with 89,177 entries / migemo-dict-latest with 160,718
 /// entries): the single-character reading `し` exceeds 14,000, while `けっ` stays at 168 and `しゃ` at 739.
-/// Placing the limit at this boundary makes migemo start to take effect once the second character
-/// is typed.
+///
+/// The limit does **not** guarantee that migemo takes effect from the second character: a whole
+/// syllable can be over it too (`か` has 12,268 candidates in yet-another-migemo-dict, #3063). Such
+/// a query is reported as [`NoCandidates::TooBroad`] -- "undecided", not "no match" -- so that the
+/// incremental search keeps it and lets the next character narrow it down.
 pub const MAX_CANDIDATES: usize = 5000;
+
+/// Why [`build`] produced no candidate set (#3063).
+///
+/// The two cases mean opposite things to the caller: [`Empty`](Self::Empty) is a real absence
+/// (migemo has nothing to say about the query), while [`TooBroad`](Self::TooBroad) is a query that
+/// migemo **could** match but has not narrowed down yet. Treating the latter as "no match" makes
+/// the incremental search throw the query away right before the character that would narrow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoCandidates {
+    /// The candidates exceeded [`MAX_CANDIDATES`].
+    TooBroad,
+    /// Not a single candidate could be built (an empty query, or no reading for it).
+    Empty,
+}
 
 /// A set of candidates to be matched against the prefix of a display name.
 #[derive(Debug)]
@@ -78,9 +95,9 @@ impl CandidateSet {
 
 /// Builds a candidate set from a romaji query.
 ///
-/// Returns `None` when the candidates exceed [`MAX_CANDIDATES`] or when not a single one can be
-/// built.
-pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
+/// Returns [`NoCandidates::TooBroad`] when the candidates exceed [`MAX_CANDIDATES`] and
+/// [`NoCandidates::Empty`] when not a single one can be built.
+pub fn build(query: &str, dict: &MigemoDictionary) -> Result<CandidateSet, NoCandidates> {
     let mut words: BTreeSet<String> = BTreeSet::new();
 
     for reading in romaji::to_readings(query) {
@@ -111,17 +128,17 @@ pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
             words.insert(prefix.clone());
             words.insert(to_katakana(&prefix));
             if words.len() > MAX_CANDIDATES {
-                return None;
+                return Err(NoCandidates::TooBroad);
             }
 
             if !dict.collect_words(&prefix, MAX_CANDIDATES, &mut words) {
-                return None;
+                return Err(NoCandidates::TooBroad);
             }
         }
     }
 
     if words.is_empty() {
-        return None;
+        return Err(NoCandidates::Empty);
     }
 
     // Align the candidates to the same normal form as the display name ([`normalize_for_match`]).
@@ -130,7 +147,7 @@ pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
     // shorter, so nothing is missed).
     let words: HashSet<String> = words.iter().map(|w| normalize_for_match(w)).collect();
     let max_chars = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
-    Some(CandidateSet { words, max_chars })
+    Ok(CandidateSet { words, max_chars })
 }
 
 /// Maps hiragana to katakana. Anything other than hiragana passes through as is.
@@ -202,7 +219,7 @@ mod tests {
         let dict = sample_dict();
         for query in ["kes", "kess", "kessa", "kessan"] {
             let set =
-                build(query, &dict).unwrap_or_else(|| panic!("{query} builds the candidate set"));
+                build(query, &dict).unwrap_or_else(|_| panic!("{query} builds the candidate set"));
             assert!(
                 set.matches_prefix("決算資料.xlsx"),
                 "{query} already matches `決算資料.xlsx`"
@@ -229,22 +246,23 @@ mod tests {
     }
 
     #[test]
-    fn returns_none_when_candidates_overflow() {
+    fn returns_too_broad_when_candidates_overflow() {
         // When the candidates exceed the limit, no set is built (the caller falls back to the ASCII
-        // prefix match alone).
+        // prefix match alone) -- and the reason is `TooBroad`, not `Empty`: the incremental search
+        // keeps such a query instead of resetting it (#3063).
         let mut text = String::new();
         for i in 0..(MAX_CANDIDATES + 10) {
             text.push_str(&format!("あい\tダミー{i}\n"));
         }
         let dict = MigemoDictionary::parse(&text);
-        assert!(build("ai", &dict).is_none());
+        assert_eq!(build("ai", &dict).err(), Some(NoCandidates::TooBroad));
     }
 
     #[test]
-    fn returns_none_for_empty_query() {
+    fn returns_empty_for_empty_query() {
         // When not a single reading can be built, there is no candidate set (the caller uses only
-        // the ASCII prefix match).
-        assert!(build("", &sample_dict()).is_none());
+        // the ASCII prefix match). A real absence, distinct from `TooBroad`.
+        assert_eq!(build("", &sample_dict()).err(), Some(NoCandidates::Empty));
     }
 
     #[test]
