@@ -22,7 +22,8 @@ have it at hand, you can copy it and use it.
 Copy-Item config.toml.example config.toml
 ```
 
-After editing, restart NextFiler (the key bindings in `[keybindings]` also take effect when you
+After editing, restart NextFiler (the key bindings in `[keybindings]`, the double-click actions in
+`[navigation.double_click]` and the mouse gestures in `[mouse_gestures]` also take effect when you
 open the Settings dialog and press "OK").
 
 > **Items you do not write become their default values.** It is enough to write only the lines you
@@ -66,7 +67,7 @@ open the Settings dialog and press "OK").
 | Jobs > Attention | Whether to notify you, with a flashing taskbar button or restoring from minimized, when an operation completes or is waiting for a response |
 | External apps > Open with | Per-file-name assignment of the app opened with `Enter`, a double-click or the `X` key |
 | External apps > Editor | The editing app opened with the `E` key, the behavior when several items are selected, the item count at which a confirmation appears |
-| External apps > Viewer | The viewer app opened with the `V` key |
+| External apps > Viewer | The viewer app opened with the `V` key: a list of per-extension rules (checked from the top; added, edited, deleted and reordered here) and the app used when no rule matches |
 | External apps > Diff tool | The external tool that receives two files for "Compare with diff tool" (WinMerge is detected automatically if not set) |
 | External apps > User commands | Registering the external commands called with `Ctrl+U` (they can be narrowed by target file name or condition), the threshold for confirmation when many are launched at once |
 | Customize > Key bindings | Checking, adding, deleting and resetting key bindings ([Changing key bindings](keyboard.md#changing-key-bindings)) |
@@ -75,6 +76,11 @@ open the Settings dialog and press "OK").
 
 Pressing "OK" saves, and **many items take effect immediately without a restart** (the color scheme,
 font, language, dual pane, tree display, sorting, key bindings and so on).
+
+"Apply" saves in the same way and applies the changes while the dialog stays open. It can be pressed
+only while there are changes not yet applied. After "Apply", "Cancel" discards only the changes made
+since then; what was applied stays saved. If the settings cannot be written, "Apply" shows the error
+and keeps the dialog open.
 
 ## Main settings
 
@@ -218,7 +224,9 @@ single press moves to the parent folder even during a filter. You can also switc
 
 While a filter is being held (held with `Shift+Enter`), the point is that the same filter keeps
 applying as you move between folders, so even with this setting on, "Up" moves to the parent folder
-in a single press.
+in a single press. The exception is while you are typing a different term after `/`: with this setting
+on, the first "Up" cancels the term being typed and goes back to the held filter (the filter stays
+held, and the folder does not change); the next "Up" moves to the parent folder.
 
 If you double-click `..` in the list (or press Enter on it), it moves to the parent folder as it is,
 regardless of this setting. `..` is always shown, even during a filter.
@@ -261,6 +269,17 @@ of the confirmation dialog settings, and the mask in use is shown in the body. F
 calculated with the same mask, but the result is shown only in the status bar and is not written to
 the size column of the list.
 
+The mask applies to a copy / move started from the list with a menu, a key, a drag and drop inside
+NextFiler, or sending to a bookmark. It does not apply, and everything selected is carried, in these
+cases:
+
+- Pasting (through the clipboard), and "Move to New Folder"
+- Delete and link creation
+- When the folder tree has the focus
+- Lists that gather items from several places (pinned items, synced folders, a tag's list)
+- When the held term consists only of conditions that need to read the files (such as `content:` or
+  `tag:`)
+
 ### Double-click on blank space to go to the parent folder
 
 ```toml
@@ -299,9 +318,10 @@ the folder tree.
   arrow that points outward becomes "Up"). In single-pane display it is `←`. It works only in details
   view when groups are not shown.
 - `root_backspace_drives` — Pressing `Backspace` in the list at a place you cannot go back up from
-  (the very top of a network share, the very top of the cloud, and so on) moves to the list of drives.
-  From the very top of a drive such as `C:\`, `Backspace` moves to the list of drives regardless of
-  this setting.
+  (the very top of the cloud, and so on) moves to the list of drives. From the very top of a drive such
+  as `C:\`, `Backspace` moves to the list of drives regardless of this setting. The very top of a
+  network share (`\\server\share`) does have a parent: `Backspace` goes to the list of that server's
+  shares (`\\server`), and from there to Network, regardless of this setting.
 
 ### Commands for double-click by modifier key
 
@@ -322,7 +342,9 @@ as key bindings (`[keybindings]`), and aliases of user commands can also be used
 operations (such as expanding the folder tree) cannot be assigned.
 
 It has no effect on blank space in the list, the column heading band, or double-clicks in the folder
-tree. The setting takes effect **from the next launch**.
+tree. A change made in the Settings dialog takes effect as soon as you press "OK" or "Apply" (as key
+bindings do); after editing `config.toml` by hand, restart NextFiler, or open the Settings dialog and
+press "OK".
 
 ### Return to the previous folder when switching drives
 
@@ -336,7 +358,8 @@ back there. **The default is on.** You can also switch it from *Navigation > Cur
 dialog.
 
 The memory applies when you enter a drive by choosing a drive in the drive bar, cycling drives with
-`Ctrl+←`/`Ctrl+→`, a drive card in Home, a pinned drive, or a row of the drive list (`drives://`).
+`Ctrl+←`/`Ctrl+→`, a drive card in Home, a pinned drive, a row of the drive list (`drives://`), or a
+drive row of "Go to place" (`go-to-place`).
 **If you choose the same drive you are on, it moves to the root** (as before). Moving to the root
 with `\`, a drive node in the folder tree, the breadcrumbs, typing an address, and opening by waiting
 over a drive row while dragging (spring-loaded transition) always enter the root regardless of this
@@ -415,8 +438,9 @@ on_items = "drag"
 - If you draw an operation that can be used only in the list over the folder tree (or the reverse),
   nothing happens (the same as key bindings). To cancel partway, move in a direction with no
   binding and then release.
-- It does not work on the tab strip or the breadcrumbs. The setting takes effect **from the next
-  launch** (the same as key bindings).
+- It does not work on the tab strip or the breadcrumbs. A change made in the Settings dialog takes
+  effect as soon as you press "OK" or "Apply" (the same as key bindings); after editing `config.toml`
+  by hand, restart NextFiler, or open the Settings dialog and press "OK".
 
 What the feature does and how to call it: [Feature guide](features.md#mouse-gestures).
 
@@ -521,7 +545,10 @@ dialog (`startup_folder` can be chosen with "Browse...").
 
 - "Fixed folder" and "Home" open **the same place in both panes when in dual pane**. Dual pane itself,
   and the display of the tree and toolbar, are restored as last time under any setting.
-- If the written folder cannot be found, `C:\` is opened.
+- If `startup_folder` is not written or is blank, it opens as with `"restore"`.
+- If the written folder is on this PC and cannot be found, `C:\` is opened. A folder on a network share
+  or a network drive is not checked beforehand; it is opened as it is, and if it cannot be read, that is
+  reported as for any folder that cannot be opened.
 - If you write an archive, its **contents** are opened (the same as when you write it in the address
   bar).
 - Under any setting, the tabs at exit continue to be recorded. If you go back to "continue from last
@@ -594,8 +621,8 @@ registered_folders = [
 ```
 
 In *Navigation > Bookmarks* in the Settings dialog, select a row from the list and enter the name in
-the "Alias:" field (it takes effect when you leave the field or press "OK"). In the list it is shown
-with ` /docs` appended.
+the "Alias:" field. When you leave the field, the list shows it with ` /docs` appended; it is saved
+and can be used once you press "OK" or "Apply", and "Cancel" discards it.
 
 For a bookmark with `cascade = true`, the folders under it expand as submenus in the menus of the
 commands `copy-to-folder-menu` / `move-to-folder-menu` (choose from the hierarchy of bookmarks to
@@ -614,7 +641,9 @@ cascading menu" on the same page of the Settings dialog.
 - A name can be a string of up to 64 characters that contains no space and none of `\` `/` `:` (non-English
   characters such as Japanese can also be used). It cannot start with `$` or `~`. You cannot give the
   same name as another bookmark (including a difference only in case). If you type a spelling that
-  cannot be used, the reason is shown in a balloon on the field.
+  cannot be used, the reason is shown in a balloon on the field. An `alias` written in `config.toml`
+  by hand is checked by the same rules when it is read: spaces before and after are removed, and a
+  name that cannot be used, or that repeats a name on an earlier row, is ignored.
 - A bookmark's name takes priority over the built-in names above (such as `/downloads`). If you give
   the same name, you can replace the built-in destination.
 - A `/foo` that matches no name is treated, as before, as `foo` directly under the drive of the current
@@ -662,8 +691,9 @@ copy / move in Explorer.
   So **if you copy a folder you do not want others to see into a shared folder, its contents become
   readable with the shared side's permissions at that moment**.
 - A file moved within the same drive **keeps its individually set access permissions and the "disable
-  inheritance" setting as they are**. So **even if you move it into a shared folder, the shared side's
-  permissions do not come along**.
+  inheritance" setting as they are**. If inheritance is not disabled on it (the usual case), it also
+  inherits the destination folder's permissions, so **moving it into a shared folder adds the shared
+  side's permissions**. Only an item whose inheritance is disabled keeps its own permissions alone.
 - A file moved to **a different drive** is treated like a copy. Its individually set permissions
   and the "disable inheritance" setting are not carried over, and it ends up with **only the
   permissions of the destination folder**. So if you move a file you do not want others to see to a
@@ -672,16 +702,20 @@ copy / move in Explorer.
 
 Either direction can be a problem, so you can override it with settings.
 
-- `copy_acl = "preserve"`: Brings in the access permissions of the copy source. Even if you copy a
-  folder you do not want others to see, its contents do not become readable. This works when you
-  copy to another drive as well.
+- `copy_acl = "preserve"`: Brings in the access permissions of the copy source (the individually set
+  permissions and the "disable inheritance" setting), in the same way as a move within the same drive.
+  If you copy a folder whose inheritance is disabled, its contents do not become readable with the
+  destination's permissions; a folder that inherits takes the destination's inherited permissions in
+  addition to its own. This works when you copy to another drive as well, and it also applies to
+  Duplicate.
 - `move_acl = "reinherit"`: Re-inherits the access permissions of the destination folder (the same
   state as pressing "enable inheritance" in the properties after moving). Moves to another drive end
   that way anyway, so this changes nothing there. "Keep" (the default) keeps the permissions only
   within the same drive.
 - `move_acl = "preserve"`: Keeps the access permissions of the move source (the individually set
-  permissions and the "disable inheritance" setting) even when you move to a different drive. A move
-  within the same drive keeps them in Windows anyway. It does not apply to NAS / SMB shares or to
+  permissions and the "disable inheritance" setting) even when you move to a different drive, with the
+  same result as a move within the same drive (an item that inherits also takes the destination's
+  inherited permissions). A move within the same drive keeps them in Windows anyway. It does not apply to NAS / SMB shares or to
   drives that cannot hold permissions. If the permissions cannot be carried over for some item, the
   move itself still completes and the item is named in the error message. If the move itself also
   had errors, the move's error is shown instead.
@@ -690,7 +724,8 @@ You can also choose it from *File operations > Permissions* in the Settings dial
 on local drives** (within one drive or between two), and is ignored in the cloud and in network
 locations. What is rewritten is the carried item itself; individual permissions are not set on each
 file inside it (the files inside inherit from the carried item). When you overwrite a file with the
-same name, the access permissions that were there are not rewritten.
+same name, or merge into an existing folder with the same name, the access permissions that were
+there are not rewritten.
 
 When a move rewrote the access permissions, **Undo (Ctrl+Z) also restores the access permissions**.
 
@@ -733,7 +768,8 @@ Seafile, MEGA, and WPD), the modified time at the destination becomes the time o
 locations that support changing timestamps (this PC, Google Drive, Box, pCloud, SFTP, FTP, and inside
 a ZIP archive), the destination's modified time is set to the same time as the source. However, **some FTP servers do
 not support the command that changes times**, and in that case the time stays as the time it was
-carried (it does not become an error, and the copy itself succeeds). Copies and moves that complete
+carried (it does not become an error, and the copy itself succeeds). Even a server that changes the
+time of files may refuse it for folders, with the same result for the folder. Copies and moves that complete
 only within the same cloud (for example, carrying to another folder inside Google Drive) depend on
 that service's behavior.
 
@@ -748,6 +784,10 @@ Copy, move, duplicate, compress and extract run one at a time, in order, by defa
 this setting on, operations whose source and destination are on different drives (or network shares,
 or cloud accounts) from each other run at the same time. Operations that touch the same drive still
 run in order as before, regardless of this setting.
+
+Only copy, move, duplicate, compress and extract run at the same time. Other operations (delete,
+rename, create, applying a folder sync, restoring from the Recycle Bin and so on) still run one at a
+time, waiting for every other operation, even with this setting on.
 
 Between SSDs, or for transfers over a network, running them at the same time can make it feel faster.
 On the other hand, **running operations that involve a spinning hard disk (HDD) at the same time can
@@ -801,7 +841,12 @@ match or could not be checked.
   (source kept)" and the like.
 - A move across drives (from C: to D:, from the PC to a NAS and so on) copies, verifies, and then
   sends the source to the Recycle Bin. The free space of the source drive does not come back until you
-  empty the Recycle Bin.
+  empty the Recycle Bin. This holds only when the source is in a place that has a Recycle Bin (a drive
+  inside the PC): a source on a USB stick, a network share or a network drive is deleted permanently
+  after it is verified, without being set aside in Virtual Trash.
+- A deletion set aside in [Virtual Trash](#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)
+  is a move too, so with this setting on it is also verified before the original is removed. Putting an
+  item back from Virtual Trash is not verified.
 - A move that has items whose source was kept is not made a target of Undo (because it is left in a
   half-done state with the source also remaining).
 - Because of the re-reading, moves take longer. That is why the default is off.
@@ -825,7 +870,9 @@ Both are off by default.
 
 - `attention_flash_taskbar`: When the window is not in front, flashes the taskbar button. It stops when
   you bring the window to the front.
-- `attention_restore_minimized`: If the window is minimized, restores it to its original size.
+- `attention_restore_minimized`: If the window is minimized, restores it to its original size. It
+  does not take the focus: the window you are working in stays in front.
+- A window put away in the system tray is neither flashed nor restored.
 - It is decided per window. For a chained run of built-in commands, it notifies you when the last step
   finishes.
 
@@ -840,7 +887,8 @@ virtual_trash_max_mb = 1024  # default 1024 (1 to 1048576)
 ```
 
 For network shares, removable drives such as USB sticks, SFTP / FTP, WebDAV (except servers that
-have their own trash bin, such as Nextcloud and ownCloud) and S3 — places where the Windows Recycle
+have their own trash bin, such as Nextcloud and ownCloud), S3 and portable devices such as phones and
+cameras (MTP / PTP) — places where the Windows Recycle
 Bin cannot be used — an item you delete (`Delete`) is first set aside in the `virtual-trash` folder
 next to NextFiler. A set-aside deletion can be put back with Undo.
 
@@ -866,8 +914,10 @@ operation_log_max_entries = 1000  # default 1000. 0 = do not record (max 100000)
 ```
 
 This is the number of records of file operations (copy, move, delete, rename, compress, extract, sync
-and so on, including Undo and Redo) to keep in `operation_log.jsonl` next to NextFiler. When the limit
-is exceeded, the oldest records are erased first. **With `0`, nothing is recorded.**
+and so on, including Undo and Redo) to keep in `operation_log.jsonl` next to NextFiler. The oldest
+records are erased in batches: once the file holds a tenth more than the limit (at least 10 more), it
+is trimmed back to the limit, so with the default 1000 the file can hold up to 1100 records. **With
+`0`, nothing is recorded.**
 
 - Full paths are recorded in plain text. Be careful if you share it.
 - Operations run from the shell's right-click menu, and operations done by other apps, are not
@@ -1111,9 +1161,10 @@ You can also choose it from *Marks > When unmarked* in the Settings dialog.
   rename, changing attributes or dates and times, and so on). **Operations that look at "the one item at
   the cursor", such as open, edit and show information, do not change.**
 - **It also has no effect on operations that target the folder selected in the folder tree on the left**
-  (because the tree has no "marks"). However, duplicate, split, join, change attributes and change
-  dates and times keep their target in the list on the right even when the tree is selected, so it
-  applies to these.
+  (because the tree has no "marks"). However, duplicate, split, join, change attributes, change
+  dates and times, lift folder contents and unblock keep their target in the list on the right even
+  when the tree is selected, so it applies to these. Extract does the same only while the list shows
+  the inside of an archive.
 - When the cursor is on `..` (the row that goes back up), no mark is placed even with `"mark"`.
 
 ### Check together at the end what was not carried
@@ -1124,12 +1175,23 @@ would be a problem if you could not check afterward what was not carried, so the
 pair. **This list also appears when not in unattended mode** — items for which you chose "Skip" on the
 confirmation screen are listed in the same way.
 
-The list shows "Name / Location / Reason". The reason is one of 3: "Skipped" (not carried, as decided),
-"Failed" (tried to carry but could not; an explanation from Windows is attached), and "Unknown" (it
-could not be determined whether it was carried).
+The list shows "Name / Location / Reason". The reason is one of these:
+
+| Reason | Meaning |
+| --- | --- |
+| "Skipped" | Not carried, as decided |
+| "Failed" | Tried to carry but could not; an explanation from Windows is attached |
+| "Unknown" | It could not be determined whether it was carried |
+| "Not attempted" | Not tried, because the transfer stopped at an earlier failure |
+| "Verification mismatch" | Carried, but the contents did not match in [verification](#verify-contents-after-copying-verification) |
+| "Could not verify" | Carried, but could not be read back to verify |
+| "Not verified (server-side copy)" | Copied inside the cloud, so it could not be verified |
+
+For a move, the three verification reasons say "(source kept)" instead, as in "Verification mismatch
+(source kept)", because the source of such an item is not deleted.
 
 Check the items you want to carry again and press "Retry", and only those are carried to the same
-place again.
+place again. Items of any reason, "Not attempted" included, can be checked.
 
 - **On a retry, the unattended-mode setting is not used.** With the same setting they would just be
   skipped again for the same reason, so it goes back to asking each time. Carrying again means "this
@@ -1140,8 +1202,9 @@ place again.
   the result of each item is not known, such as a copy that completes only within the cloud, the list
   does not appear. When it did not go well, you are notified with an error as before.
 - **If a failure occurs while carrying files to or from the cloud or a connection target, the whole
-  thing stops there.** So there is only one "Failed" in the list, and anything after it has not been
-  tried yet.
+  thing stops there.** So there is only one "Failed" in the list, and the items after it are listed as
+  "Not attempted", so that you can retry them together with the failed one. When the transfer stopped
+  before a group of items started, the list can hold "Not attempted" rows only.
 
 ### Automatic refresh (watching folders)
 
@@ -1314,7 +1377,8 @@ archive    = "#D9A6F2"
 
 There are 6 kind names: `executable` (executable files) / `archive` (archives) / `image` (images) /
 `video` (videos) / `audio` (audio) / `document` (documents). Only the kinds you write replace the
-default colors. A color that cannot be read, or an unknown kind name, is ignored for that line only.
+default colors. A line with an unknown kind name is ignored, and a color that cannot be read leaves
+that kind in its default color.
 
 `enabled` / `dim_hidden` / `warn_suspicious_names` each work separately. Even if you stop coloring, the
 setting that shows hidden files dimmed and the warning color described next remain. The date coloring
@@ -1373,7 +1437,13 @@ It is expanded in the following places.
 - Tab titles and the breadcrumbs (folder names)
 - Cards on the Home screen (recent files, drives)
 - Info tips shown when the mouse is over something, and the heading of the Preview Pane
-- Overwrite confirmations, delete confirmations, and copy / move confirmations
+- The Type column (the extension shown there)
+- Overwrite confirmations, delete confirmations, and copy / move confirmations, and the confirmation of
+  deleting by filter
+- The operation names in the progress dialog and the targets in the job list (including the mask of a
+  transfer that uses a held filter), the job history and the operation log
+- The notice shown when a tab is closed because its folder disappeared
+- The mask shown with a folder size in the status bar
 - The name passed to screen readers (the same spelling as what is visible on screen)
 
 Conversely, **it is not expanded where you edit a name**. The actual name goes as it is into the F2
@@ -1381,8 +1451,9 @@ rename field and the address bar, so there is no risk of confirming the expanded
 Filtering, and copy / move, also look at the actual name. The **contents** of a file shown in the
 Preview Pane are also excluded, and documents in Arabic or Hebrew are displayed correctly as they are.
 
-For **displays that only show a name after an operation has started**, such as the progress dialog, the
-title of Properties and the transfer report, the actual name is shown as it is for now (because nothing
+For **displays that only show a name after an operation has started**, such as the name of the file
+being processed in the progress dialog, the title of Properties and the list of the transfer report,
+the actual name is shown as it is for now (because nothing
 is decided to run or delete there). Whether to expand is based on the **screens where a decision is
 made**, such as opening, deleting or overwriting a file.
 
@@ -1414,7 +1485,8 @@ was last updated"). Turning it on by default would change the look of the whole 
 those who want it to turn on themselves.
 
 The boundary times (24 hours / 7 days / 30 days) cannot be changed. Colors can be rewritten band by
-band. A color that cannot be read, or an unknown band name, is ignored for that line only.
+band. A line with an unknown band name is ignored, and a color that cannot be read leaves that band
+in its default color.
 
 It is a **separate column** from the name color (coloring by kind and the warning color), so you can use
 both at once. `age_colors` works separately from `enabled`, so you can also use only this one while
@@ -1494,7 +1566,8 @@ kind.
 
 If you **write even one rule, it replaces the default of the two above (read-only and system) as a
 whole**. You cannot add just one line (because the order has meaning). A rule without colors gets the
-default color. A color that cannot be read, or an unknown attribute name, is ignored for that line only.
+default color, and so does a rule whose color cannot be read (the rule itself still applies). Only a
+rule without an attribute, or with an unknown attribute name, is ignored.
 
 By default read-only and system have the same color because there are no colors left that can be used
 for a name. The hues are already filled by the 6 colors by kind and the warning color, and only one
@@ -1565,8 +1638,10 @@ menus, "(temporary)" is added to its name, so you can tell it apart from an ordi
 you want to keep it, clear the check "Temporary (discarded on exit)" in "Manage Tags..." and press
 "Update", and it becomes an ordinary tag.
 
-Only for Google Drive and Box items, the "Location" column is blank. These services identify files by
-ID, not by "where they are", so showing the location needs a query for each item.
+For Google Drive and Box items, the "Location" column is filled in by asking the service. These
+services identify files by ID, not by "where they are", so the location needs a query for each item.
+It stays blank when that query fails, for a Google Drive item that is only in "Shared with me" (not
+in any folder of yours), and for an item in the Box trash.
 
 Tags follow the item itself. Even if you move, rename or copy it, the tag does not come off, and if you
 move a folder, the tags of the files inside follow along together. If you restore with Undo, the tags are
@@ -1583,7 +1658,8 @@ folder. Listing with a comma means "any" (`tag:work,read-later`), and repeating 
 (`tag:work tag:important`). It can be combined with `type:` and `after:`.
 
 Turning it off does not erase the tags; the display just stops. The "Tags" section of the tree also
-stops appearing.
+stops appearing as soon as you press "OK" or "Apply" in the Settings dialog (and comes back when you
+turn it on).
 
 What the feature does and how to call it: [Feature guide](features.md#tagging-files).
 
@@ -1614,7 +1690,10 @@ attached all at once when reading finishes (they are not attached until the read
 places where the file itself is not at hand, such as the cloud or SFTP, nothing matches these
 conditions.
 
-Putting these side by side with spaces means "satisfy all" (`*.bak size:>1MB`). If you write a
+Putting a name condition and conditions with a key (`type:`, `size:` and so on) side by side with
+spaces means "satisfy all" (`*.bak size:>1MB`). Words without a key are not separate conditions: they
+are joined, spaces included, into one name pattern (to match any of several names, separate them with
+`;`). If the same key is written twice, only the last one counts, except `attr:`. If you write a
 "location", only what is under that folder is targeted. If it is empty, it applies everywhere. If you
 clear the check, you can stop just that rule without deleting its condition.
 
@@ -1629,8 +1708,10 @@ What matches the condition cannot be removed, so in the menu the check stays on 
 (because pressing would not change the appearance). If you want to remove it, fix the rule. If you want
 to drop only what you attached by hand, you can use "Remove All Tags".
 
-Note that `content:`, which narrows by file contents, `empty:`, which matches only empty folders, and
-`tag:`, which refers to tags themselves, cannot be used in auto-tagging rules.
+Note that `content:`, which narrows by file contents, `empty:`, which matches only empty folders,
+`tag:`, which refers to tags themselves, and `in:` / `exclude:`, which narrow the place (use the
+rule's "Location" instead), cannot be used in auto-tagging rules. If you write them, they are removed
+from the condition.
 
 ### Editing app (editor)
 
@@ -1687,13 +1768,17 @@ command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 - **What is compared**: If exactly 2 items are marked in the active pane, those 2. Otherwise, the cursor
   items of the left and right panes (or, in a pane, the one marked item if only one is marked) are
   compared. Left is the pane on the left of the screen. A combination of a file and a folder cannot be
-  compared, and comparing folders is possible only between local ones.
+  compared, and comparing folders is possible only between local ones. With 3 or more items marked in
+  the active pane, or 2 or more in the other pane, nothing is compared and a notice says so. In
+  single-pane view, only exactly 2 marked items can be compared.
 - **Files in the cloud, SFTP and inside archives** can also be compared. They are first fetched into a
   temporary folder (`%TEMP%\nextfiler-diff`) and then passed to the diff tool (progress is shown while
   fetching, and you can cancel partway). The fetched files are **read-only** — because even if you edit
   and save in the diff tool, it does not go back to the original file (WinMerge shows a warning when you
   try to save). NextFiler deletes temporary files more than 24 hours old at startup and at the next
-  comparison.
+  comparison that involves such a file (a comparison between files on this PC does not delete them).
+  If fetching fails or is canceled, or the tool cannot be started, that comparison's temporary files
+  are deleted at once.
 - There is no default key. Run it from the menu or the command palette, or assign it in `[keybindings]`.
 - You can also specify it from *External apps > Diff tool* in the Settings dialog.
 
@@ -1805,14 +1890,21 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
   it is enclosed automatically).
 - You can also add, edit and reorder from *External apps > Open with* in the Settings dialog. The order
   is the order of matching, as it is.
-- **It does not apply to items in the cloud, inside archives, or in the Recycle Bin.** This is because
-  there is no Windows path that can be handed to an external app, and these open in a browser or Office
-  as before.
-- **A shortcut (`.lnk`) is matched by the shortcut's own name.** If the link target is a folder, it
-  moves to that folder, but a shortcut pointing to a file is handed to Windows as the shortcut (if not,
-  the arguments and working folder set on the shortcut would be lost). That means that even if you
-  write a `*.md` row, a shortcut to `report.md` opens with the association. If you want to assign
-  shortcuts themselves, write `*.lnk`.
+- **An archive file (such as a zip) is opened with these rules only with `X`.** `Enter` and a
+  double-click (and "Open" in the right-click menu) go inside the archive.
+- **It does not apply to items that are not on this PC or a network share.** This is because there is
+  no Windows path that can be handed to an external app:
+  - Items in cloud storage, WebDAV and Seafile open in a browser (Office documents in Office).
+  - Items inside archives and on SFTP, FTP, S3, MEGA and portable devices are fetched as a read-only
+    copy into a temporary folder and opened with the Windows association.
+  - Items in the Recycle Bin cannot be opened; restore them first.
+- **A shortcut (`.lnk`) on this PC is matched by the shortcut's own name.** If the link target is a
+  folder, it moves to that folder, but a shortcut pointing to a file is handed to Windows as the
+  shortcut (if not, the arguments and working folder set on the shortcut would be lost). That means
+  that even if you write a `*.md` row, a shortcut to `report.md` opens with the association. If you
+  want to assign shortcuts themselves, write `*.lnk`. A shortcut stored in the cloud or on SFTP and the
+  like that points to a file on this PC is different: it is matched by the name of the target file, and
+  the target is opened (without the shortcut's arguments and working folder).
 
 The `V` key ([Viewing app](#viewing-app-viewer)) and the `E` key ([Editing app](#editing-app-editor)) are
 separate settings. You can use different apps depending on which key you open the same file with.
@@ -1908,8 +2000,9 @@ confirm_threshold = 10
 
 - **Quotation marks are added by NextFiler.** If you write `"` yourself in `args`, it ends up doubled.
 - If you give `alias` a name in English words, you can run it by name from the command palette (`:`) or
-  [assign it to a key](keyboard.md#changing-key-bindings). If you do not give one, it is only in the
-  `Ctrl+U` list.
+  [assign it to a key](keyboard.md#changing-key-bindings). If you do not give one, it cannot be called
+  by name; it appears only in the `Ctrl+U` list and, if you write `context_menus`, in the right-click
+  menu.
 - If you write `patterns`, it appears in the list **only when the cursor is on a file with that name**.
   The way to write it is the same as [Open with](#open-with-assignment-by-extension) (write something
   like `*.png;*.jpg`, and `m/…/` regular expressions can also be used). If you do not write it, it
@@ -1935,7 +2028,9 @@ confirm_threshold = 10
     `content:` / `empty:` / `in:` / `exclude:`) cannot be used. If only those are written, it is
     treated as no narrowing.
   - When you run it by specifying a name with `alias`, it does not narrow, as with `patterns`.
-- If you write `context_menus`, it also appears at the end of the right-click menu. `"item"` is on an
+- If you write `context_menus`, it also appears in the right-click menu: at the end in the folder tree
+  and on a tab, and in the list after the built-in items (image rotation, archive items and the
+  shell's "More" submenu can still follow it). `"item"` is on an
   item of the list, `"background"` is a blank area of the list, `"tree"` is the folder tree on the left,
   and `"tab"` is a tab. If you write several side by side, it appears on all of them. In the Settings
   dialog under *External apps > User commands*, you can choose with check boxes. In the tree it appears
@@ -1946,7 +2041,10 @@ confirm_threshold = 10
   both that folder, `$MF` is just that one item, and `$O` is the folder of the opposite pane (the cursor
   position in the list is not used). For a tab, it is **the folder that the tab you pressed has open**,
   not the tab now in front. A heading such as Pinned, or a folder in the cloud, has no Windows path, so
-  if you choose it there, "Only local items can be passed to external commands" appears.
+  a registration that uses `$F` / `$N` / `$D` / `$MF` shows "Only local items can be passed to external
+  commands" if you choose it there. A registration that uses none of them (or only `$I` / `$~`) starts
+  as it is. The same message appears for the opposite-pane items (`$O` and the like) when the opposite
+  pane is not a local folder.
 - A registration with an `alias` also starts immediately when you **type that name in the address bar
   and press `Enter`** (type `win-merge` → WinMerge opens). It starts only when it is exactly the same as
   the registered name, and a string containing `\` or `:` or a string with capital letters is treated as
@@ -2009,8 +2107,9 @@ What can be loaded is a dictionary in **plain text format** (`migemo-dict`). The
 | [migemo-dict-latest](https://github.com/oguna/migemo-dict-latest) | GPL | About 160,000 readings / 5.0MB |
 | The dictionary bundled with [C/Migemo](https://github.com/koron/cmigemo) | GPL | — |
 
-In each, extracting the release's `migemo-dict.zip` gives a file named `migemo-dict`. Put it anywhere
-you like and specify its path.
+For the first two, extracting the release's `migemo-dict.zip` gives a file named `migemo-dict`. The
+C/Migemo dictionary comes with C/Migemo's own distribution instead. Put the file anywhere you like and
+specify its path.
 
 A guide to choosing:
 
@@ -2058,6 +2157,10 @@ changes (if there is no index, it scans folders as before). Places that Everythi
 automatically. The results found do not change; only the speed differs. A simple wildcard such as
 `*.docx` is answered from the index.
 
+The index is used only with **Everything 1.4.x**. With the 1.5 alpha, search scans folders as before
+(the results are the same). If the 1.5 alpha runs in the same instance as 1.4 (`alpha_instance=0`), the
+Settings dialog still shows it as running, but its index is not used.
+
 You can turn it on or off in *Search > Index* in the Settings dialog, and the version of the running
 Everything is shown. To turn it off in `config.toml`:
 
@@ -2104,13 +2207,16 @@ default).
   another app), the specified key combination calls it to the very front. If "Close and minimize to the
   taskbar tray" is enabled, pressing the same key while NextFiler is in front puts it away in the
   system tray (you can go back and forth between calling and putting away with the same key). If the
-  tray option is disabled, it only calls it. When you click the hotkey field and press a combination, it
-  is registered, and you can clear it with `Backspace`. It must be combined with `Ctrl` or `Alt`
+  tray option is disabled, it only calls it. When you click the hotkey field and press a combination,
+  the field shows whether it can be used, and you can clear it with `Backspace`. It is registered with
+  Windows when you press "OK" or "Apply"; if you save a combination that cannot be used, no hotkey is
+  set. It must be combined with `Ctrl` or `Alt`
   (`Shift` alone cannot be registered, because it would take text input away from other apps), and
   combinations such as `Ctrl+Shift+letter` (reserved for incremental search; if you changed the
   modifier key, the changed modifier + letter) and `Alt+F4`, the numeric keypad and symbol keys cannot
-  be used. If another app is already using the same combination, it cannot be registered, and you are
-  told in a notice.
+  be used. The exceptions are `\` `:` `^` `/` `=`, which can be used (written as in `Ctrl+\`; `/` and
+  `:` only together with `Ctrl`). If another app is already using the same combination, it cannot be
+  registered, and you are told in a notice.
 - Putting it in the tray works only while the tray icon can be shown. If the icon could not be shown,
   for example right after signing in, it closes normally with × and you are told in a notice.
 
@@ -2165,6 +2271,14 @@ this machine**, so they could not be used on another machine even if carried ove
 the trust in certificates are not included for the same reason. On the destination, enter these again
 at the first connection.
 
+The **registered connections themselves** (the SFTP / FTP / WebDAV / SMB / S3 / Seafile / MEGA
+connection targets, kept in `%APPDATA%\nextfiler\connections\`) are not included either. On a new
+machine, register the connections again, not only their passwords.
+
+**Starting when you sign in to Windows** is kept by Windows, not in `config.toml`, so it is not
+included, and importing does not change it. Turn it on again in the Settings dialog on the new machine
+(the tray and hotkey settings of `[resident]` are in `config.toml` and do carry over).
+
 **What to know when importing**
 
 - **Only the files contained in the archive** are replaced (for example, even if you import an archive
@@ -2180,10 +2294,19 @@ at the first connection.
 
 ## Items the app writes automatically
 
-The app rewrites the following items at every startup and exit. You do not need to edit them by hand.
+The app writes the following items itself. You do not need to edit them by hand. Most are written when
+you change them, or when the app exits (including when the window is put away in the tray and when
+Windows shuts down). At startup the app writes only the values decided at first launch, the time of
+the update check, and the move of `client_secret` described at the end of this list. A save that would
+change nothing does not rewrite the file.
 
 - The window position, size and maximized state
 - The tabs and folders that were open, and the split position of the panes
+- The display toggles and sizes of the window (all in `[window]`): showing the folder tree, toolbar,
+  folder bar and status bar (`show_tree_view` / `show_toolbar` / `show_folder_bar` /
+  `show_status_bar`), the width of the folder tree (`tree_splitter_pos`), showing the preview and its
+  width (`preview_visible` / `preview_width`), the tab of the side pane (`side_pane_tab`), dual pane
+  (`is_dual_pane`), and locked tabs
 - Per-folder view settings (view mode, sort order, column widths, showing hidden files)
   - For a folder whose display you changed so much that you cannot restore it, use
     **"Reset view settings for this folder"** in the View menu (only that folder's setting is erased;
@@ -2192,6 +2315,8 @@ The app rewrites the following items at every startup and exit. You do not need 
 - The history of navigation, and the input history of the address bar
 - The character encoding for reading Japanese file names inside archives (decided from the Windows
   settings at first launch)
+- The keyboard layout that decides the default key bindings (`keyboard_layout`, decided from the
+  Windows settings at first launch)
 - The colors and names given to tabs (`[[tab_decorations]]`)
 - Presets saved in batch rename (`[[batch_rename_presets]]`. Updated only when you save or delete in the
   batch rename dialog)
@@ -2208,18 +2333,24 @@ The app rewrites the following items at every startup and exit. You do not need 
   save
 - Together with the navigation history and input history above, the cursor position for each folder,
   the last folder for each drive, and the input history for exclude-and-copy / move (all in `[history]`)
+- A `client_secret` written in plain text in `[google_drive]` or `[box]` is moved at startup into
+  storage encrypted by Windows, and removed from `config.toml`
 
 ## What happens when the configuration file is broken
 
-In either of the following cases, NextFiler **starts with every setting at its default** and shows a
+In any of the following cases, NextFiler **starts with every setting at its default** and shows a
 notice.
 
 - It cannot be read as TOML (the syntax is broken).
 - It can be read as TOML but a value has the wrong type (for example, writing a string for a numeric
   item, as in `width = "wide"` of `[window]`).
+- The file exists but cannot be read (there is no permission to read it, another app has locked it, a
+  read error occurred, or it is not saved as UTF-8).
 
 In that case, the original file is left in the same folder as `config.toml.invalid`. **Even a single
 item whose value has the wrong type sends everything, including the other settings, back to the
-defaults.**
+defaults.** If the original file cannot even be copied (for example, because it cannot be read), no
+`config.toml.invalid` is made; instead, NextFiler writes nothing to `config.toml` until it exits, so the
+original file stays as it was.
 
 For what to do, see [Troubleshooting](troubleshooting.md#a-setting-i-changed-has-no-effect).
