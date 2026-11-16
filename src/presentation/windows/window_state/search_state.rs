@@ -26,6 +26,14 @@ pub struct SearchState {
     /// Instead the keystroke sequence is accumulated separately here, and it is used to evaluate
     /// again at the moment the dictionary arrives.
     typed: String,
+    /// A query that migemo left **undecided** when it was reset away (#3063).
+    ///
+    /// `ka` → `か` is over the candidate limit, so only ASCII was looked at; the reset to `a`
+    /// happens as before (it keeps `Shift+S` → `help` jumping at `h`), but `ka` is kept here and
+    /// the next character is tried on it first, so `kai` reaches `会議`. Set and consumed by
+    /// `keyboard/search.rs`; cleared whenever the query is replaced by
+    /// [`set_query`](Self::set_query) (a new search, `Backspace`) or the search ends.
+    undecided: Option<String>,
     /// The matcher built from `query`. Every decision goes through this.
     matcher: Arc<IncrementalMatcher>,
     /// The dictionary at the time [`matcher`](Self::matcher) was built. Held so that
@@ -65,6 +73,7 @@ impl Default for SearchState {
             is_searching: false,
             query: String::new(),
             typed: String::new(),
+            undecided: None,
             matcher: Arc::new(IncrementalMatcher::empty()),
             built_with: None,
             match_mode: IncrementalMatchMode::default(),
@@ -95,6 +104,7 @@ impl SearchState {
     pub fn set_query(&mut self, query: impl Into<String>, dict: Option<Arc<MigemoDictionary>>) {
         let query = query.into().to_lowercase();
         self.typed = query.clone();
+        self.undecided = None;
         self.assign(query, dict);
     }
 
@@ -246,6 +256,7 @@ impl SearchState {
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.typed.clear();
+        self.undecided = None;
         self.matcher = Arc::new(IncrementalMatcher::empty());
         self.built_with = None;
     }
@@ -271,16 +282,28 @@ impl SearchState {
         self.matcher.has_migemo_candidates()
     }
 
-    /// Whether the current query must be kept even though nothing matches it (#3063).
-    ///
-    /// The **single rule** the two "no hit → reset" places (extending the query, and re-evaluating
-    /// the keystroke sequence when the dictionary arrives) go through. A query migemo has not
-    /// decided yet ([`IncrementalMatcher::migemo_too_broad`], e.g. `ka` → `か` with 12,268
-    /// candidates) is not a miss: resetting it would throw away the syllable the next character
-    /// narrows down (`kai` → `会議`). Without a dictionary this is always `false`, so the ASCII
-    /// reset is unchanged.
-    pub fn keeps_unmatched_query(&self) -> bool {
+    /// Whether migemo left the current query undecided (#3063,
+    /// [`IncrementalMatcher::migemo_too_broad`]; e.g. `ka` → `か` with 12,268 candidates). A miss
+    /// on such a query is "only ASCII was looked at", so the query is remembered with
+    /// [`set_undecided`](Self::set_undecided) when it is reset away. Always `false` without a
+    /// dictionary.
+    pub fn migemo_undecided(&self) -> bool {
         self.matcher.migemo_too_broad()
+    }
+
+    /// Remembers an undecided query (the `undecided` field).
+    pub fn set_undecided(&mut self, query: String) {
+        self.undecided = Some(query);
+    }
+
+    /// Takes the remembered undecided query out, leaving none.
+    pub fn take_undecided(&mut self) -> Option<String> {
+        self.undecided.take()
+    }
+
+    /// Whether an undecided query is remembered.
+    pub fn has_undecided(&self) -> bool {
+        self.undecided.is_some()
     }
 }
 
