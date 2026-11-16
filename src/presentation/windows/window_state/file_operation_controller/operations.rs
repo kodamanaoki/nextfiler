@@ -21853,7 +21853,12 @@ mod dest_input_tests {
             r"\proj",
             "/proj",
         ];
-        for base in [r"D:\x", r"\\server\share\x", "https://contoso.sharepoint.com/x", ""] {
+        for base in [
+            r"D:\x",
+            r"\\server\share\x",
+            "https://contoso.sharepoint.com/x",
+            "",
+        ] {
             for raw in inputs {
                 if let Ok(VirtualPath::Physical(p)) = located(raw, base) {
                     assert!(p.is_absolute(), "{raw:?} over {base:?} gave {p:?}");
