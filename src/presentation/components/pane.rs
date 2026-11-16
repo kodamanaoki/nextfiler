@@ -333,6 +333,10 @@ impl Pane {
     /// properties #1113 / batch rename #935 were handled individually, and compress and the
     /// rename dialog were left out = #1274). No caller wants `..` as a target — "open" and "up"
     /// look at `NavigationController::get_focused_item`, not here, so they are unaffected.
+    ///
+    /// Whether a command is **enabled** follows the same rule (`CommandContext::has_target` does
+    /// not count `..` under the cursor, #3049), so a command that would receive nothing here is
+    /// dimmed rather than left to do nothing.
     pub fn get_selected_file_items(&self) -> Vec<crate::domain::FileItem> {
         // Check for emptiness **before** dropping `..` (if only `..` is marked and it falls back
         // to the cursor row, a result that used to be empty would change).

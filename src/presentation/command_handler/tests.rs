@@ -4835,6 +4835,167 @@ fn compress_uses_the_focused_file_when_nothing_is_checked() {
     );
 }
 
+// ---- `..` under the cursor is not a command target either (#3049) ----
+//
+// #1274 dropped `..` from what the handlers receive but left `has_target` true, so delete, copy
+// and the like stayed enabled in the menu, the command bar and the palette and then did nothing.
+// These pin the enabling side to the same rule, through the context the UI really builds.
+
+/// The commands that need a target and do nothing on `..`. One from each predicate family that
+/// reads `has_target`, so a regression in any of them shows up.
+const TARGET_COMMANDS_DEAD_ON_PARENT_DIR: &[(usize, &str)] = &[
+    (menu::IDM_EDIT_DELETE, "delete"),
+    (menu::IDM_EDIT_RENAME, "rename"),
+    (menu::IDM_EDIT_COPY, "copy"),
+    (menu::IDM_EDIT_MOVE, "move"),
+    (menu::IDM_FILE_COMPRESS, "compress"),
+    (menu::IDM_CLIPBOARD_COPY, "clipboard-copy"),
+    (menu::IDM_FILE_INFO, "information"),
+];
+
+/// Installs `items` in the active pane with the cursor on `focused` and `checked` marked, gives
+/// the list the focus, and returns the context the menu, the command bar and the palette read.
+fn list_context(
+    setup: &mut TestSetup,
+    items: Vec<FileItem>,
+    focused: i32,
+    checked: &[i32],
+) -> crate::presentation::command_registry::CommandContext {
+    use crate::presentation::windows::window_state::{FocusedPane, StatusUiController};
+
+    let view = crate::tests::mocks::MockListView::new();
+    view.set_model(Box::new(FileItemModel::new(items)));
+    *view.selected_index.lock().unwrap() = Some(focused);
+    *view.checked_indices.lock().unwrap() = checked.to_vec();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(view));
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    StatusUiController::command_context(&setup.state)
+}
+
+/// Whether the palette lists the built-in command `id` for an empty query.
+fn palette_lists(ctx: &crate::presentation::command_registry::CommandContext, id: usize) -> bool {
+    use crate::presentation::command_registry::{PaletteTarget, palette_candidates};
+    palette_candidates("", ctx, &[])
+        .iter()
+        .any(|c| matches!(c.target, PaletteTarget::Builtin(b) if b == id))
+}
+
+/// With only `..` under the cursor, the target commands are dimmed and not listed (the core of
+/// #3049). Goes red if `has_target` counts the focused row without looking at its kind.
+#[test]
+fn parent_dir_under_the_cursor_is_not_a_command_target() {
+    use crate::presentation::command_registry::enabled;
+
+    let mut setup = TestSetup::new();
+    let ctx = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+        &[],
+    );
+    assert!(!ctx.has_target, "`..` must not count as a target");
+    assert!(ctx.parent_dir_focused);
+    for &(id, name) in TARGET_COMMANDS_DEAD_ON_PARENT_DIR {
+        assert!(!enabled(id, &ctx), "{name} must be dimmed on `..`");
+        assert!(
+            !palette_lists(&ctx, id),
+            "{name} must not be listed on `..`"
+        );
+    }
+}
+
+/// Execute (`X`) still works on `..` — it moves up — so it stays enabled and listed. Goes red if
+/// the fix only flips `has_target` and leaves Execute on `needs_target` (the regression #1274 kept
+/// `has_target` true to avoid).
+#[test]
+fn execute_stays_enabled_on_the_parent_dir() {
+    use crate::presentation::command_registry::enabled;
+
+    let mut setup = TestSetup::new();
+    let ctx = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+        &[],
+    );
+    assert!(enabled(menu::IDM_FILE_EXECUTE, &ctx));
+    assert!(palette_lists(&ctx, menu::IDM_FILE_EXECUTE));
+}
+
+/// Control: an ordinary file under the cursor (nothing checked) is still the target. Goes red if
+/// the exclusion is too broad and also kills the fallback to the focused row.
+#[test]
+fn focused_file_is_still_a_command_target() {
+    use crate::presentation::command_registry::enabled;
+
+    let mut setup = TestSetup::new();
+    let ctx = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        1,
+        &[],
+    );
+    assert!(ctx.has_target);
+    assert!(!ctx.parent_dir_focused, "the cursor is not on `..`");
+    assert!(
+        ctx.target_writable,
+        "precondition: the test FS is writable, so delete can be enabled"
+    );
+    for &(id, name) in TARGET_COMMANDS_DEAD_ON_PARENT_DIR {
+        assert!(enabled(id, &ctx), "{name} must be enabled on a file");
+    }
+}
+
+/// Marks are the target wherever the cursor is: with `a.txt` marked and the cursor back on `..`
+/// the commands stay enabled. Goes red if the `..` test ignores the check set.
+#[test]
+fn marks_count_even_with_the_cursor_on_the_parent_dir() {
+    use crate::presentation::command_registry::enabled;
+
+    let mut setup = TestSetup::new();
+    let ctx = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+        &[1],
+    );
+    assert!(ctx.has_target, "the marked file is the target");
+    assert!(
+        !ctx.parent_dir_focused,
+        "with a mark the cursor row is not what the command receives"
+    );
+    assert!(enabled(menu::IDM_EDIT_DELETE, &ctx));
+}
+
+/// With the tree focused, the list's cursor on `..` says nothing about the target: the target is
+/// the tree node, so `parent_dir_focused` stays false. Goes red if the focus test is dropped and
+/// the list's `..` leaks into a tree-focused context (Execute would then be enabled from it).
+#[test]
+fn parent_dir_focus_is_ignored_while_the_tree_has_the_focus() {
+    use crate::presentation::windows::window_state::{FocusedPane, StatusUiController};
+
+    let mut setup = TestSetup::new();
+    let list = list_context(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        0,
+        &[],
+    );
+    assert!(
+        list.parent_dir_focused,
+        "precondition: the list cursor is on `..`"
+    );
+
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    let tree = StatusUiController::command_context(&setup.state);
+    assert!(
+        !tree.parent_dir_focused,
+        "the list's `..` must not count while the tree has the focus"
+    );
+}
+
 /// If the cursor is merely on `..`, the clipboard and shortcut creation are **silent no-ops**
 /// (#1274 review).
 ///

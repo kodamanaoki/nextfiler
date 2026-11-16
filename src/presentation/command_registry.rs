@@ -168,16 +168,23 @@ pub struct Command {
 /// the button can be pressed but nothing happens, or it cannot be pressed although the menu can
 /// run it.
 ///
-/// **The exception is when `..` (`ParentDir`) has the focus** (#1274). `get_selected_items` drops
-/// `..` (there is no target), but `has_target` stays true — "Open" (`X`) legitimately works on
-/// `..` as a move up, and its target comes not from here but from
-/// `NavigationController::get_focused_item`. Making it false here would leave Open gray, which
-/// goes against the policy of [`needs_target`] (being "unable to press although it could run" does
-/// more harm). Instead, a file operation on `..` is a no-op.
+/// **`..` (`ParentDir`) under the cursor is not a target** (#3049), the same as in
+/// `Pane::get_selected_file_items`, which drops it (#1274). Counting it left delete, copy and the
+/// like enabled in the menu, the command bar and the palette, and running one did nothing. The one
+/// command that legitimately acts on `..` — Execute (`X`), which moves up — takes its row from
+/// `NavigationController::get_focused_item` rather than from the selection, and is kept enabled
+/// through [`parent_dir_focused`](Self::parent_dir_focused) instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CommandContext {
-    /// There is an operation target (one or more items are checked, or there is a focused row).
+    /// There is an operation target: one or more items are checked, or the focused row is one
+    /// (`..` is not counted, #3049).
     pub has_target: bool,
+    /// The list has the focus, nothing is checked and the cursor is on `..` (#3049).
+    ///
+    /// [`has_target`](Self::has_target) is false in that state, because no file operation receives
+    /// `..`. This keeps the commands that act on the **cursor row itself** and do something
+    /// meaningful with `..` enabled — Execute (`X`) moves up from it.
+    pub parent_dir_focused: bool,
     /// The list has items.
     pub has_items: bool,
     /// The focus is on the **list** (not the tree).
@@ -488,6 +495,14 @@ pub fn always(_: &CommandContext) -> bool {
 /// legitimate operation (copying the contents of an archive out is the typical case).
 fn needs_target(ctx: &CommandContext) -> bool {
     ctx.has_target
+}
+/// Enabled when there is an operation target **or the cursor is on `..`** (execute, #3049).
+///
+/// For commands that take the cursor row itself (`NavigationController::get_focused_item`) and
+/// have something to do on `..`: Execute moves up from it, the same as activating the row. Every
+/// other target command does nothing on `..`, so it stays on [`needs_target`] and is dimmed there.
+fn needs_target_or_parent_dir(ctx: &CommandContext) -> bool {
+    ctx.has_target || ctx.parent_dir_focused
 }
 /// Enabled only when the current location is writable and has a **destination with a real
 /// entity** (new folder / new file, #2256).
@@ -2902,7 +2917,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_target_or_parent_dir,
         checked: None,
     },
     Command {
@@ -5884,6 +5899,9 @@ mod tests {
     fn full() -> CommandContext {
         CommandContext {
             has_target: true,
+            // Exclusive with `has_target` in a real state (it is only set when nothing is the
+            // target), so "all conditions hold" leaves it off; the tests of #3049 set it.
+            parent_dir_focused: false,
             has_items: true,
             // The state where the list has the focus (#1412). The tree-side branch is broken by a
             // dedicated test.
@@ -5990,6 +6008,7 @@ mod tests {
             // Filled by `command_context` (they are enabling conditions, or cheap and wanted by a
             // menu that is built from the hot-path context).
             has_target: _,
+            parent_dir_focused: _,
             has_items: _,
             list_focused: _,
             single_folder_target: _,
