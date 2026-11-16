@@ -26,7 +26,7 @@ use crate::domain::google_export::{
     DocumentFormat, DrawingFormat, ExportFormatChoice, PresentationFormat, SpreadsheetFormat,
 };
 use crate::infrastructure::auth::dpapi_secret_store::{
-    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET, legacy_secret_to_keep, load_or_legacy,
 };
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -219,11 +219,15 @@ pub fn create(
         .as_ref()
         .and_then(|c| c.client_id.clone())
         .unwrap_or_default();
-    let secret_init = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET)
-        .load()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // DPAPI first; the plain text left in config.toml when the move to DPAPI failed (#3107).
+    let secret_init = load_or_legacy(
+        &DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET),
+        config
+            .google_drive
+            .as_ref()
+            .and_then(|c| c.client_secret.as_deref()),
+    )
+    .unwrap_or_default();
 
     // Description (guidance on Bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
@@ -347,7 +351,12 @@ impl SettingsPanel for GoogleDrivePanel {
         let client_id = read_edit(self.client_id);
         let mut gd = config.google_drive.clone().unwrap_or_default();
         gd.client_id = client_id;
-        gd.client_secret = None; // no secret is left in the toml
+        // Keep the plain text only while the field is unedited; it is dropped from the toml once
+        // DPAPI holds a copy at the next startup (#3107). Side-effect free (no DPAPI access).
+        gd.client_secret = legacy_secret_to_keep(
+            read_edit(self.client_secret).as_deref(),
+            gd.client_secret.as_deref(),
+        );
         // The export formats (#1885). **Written out even when default** — if omitted, whether "it
         // was returned to the default" or "never touched" can no longer be read from the config
         // (the same convention as the icons' exclusion).
