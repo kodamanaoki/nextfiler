@@ -299,6 +299,13 @@ impl KeyboardHandler {
         if SearchController::find_matching_item_from(state, None).is_some() {
             state.ui.search_state.last_match_index = None;
             Self::perform_search_and_jump(state, false);
+        } else if state.ui.search_state.keeps_unmatched_query() {
+            // The keystroke sequence is undecided for migemo (`ka`, #3063) -- not a typo, so it
+            // is adopted as the query, by the same rule as `handle_search_input`. Nothing matches
+            // yet, so the cursor stays; the scan still runs so that the status bar and the
+            // highlight follow the new query.
+            state.ui.search_state.last_match_index = None;
+            Self::perform_search_and_jump(state, false);
         } else {
             state
                 .ui
@@ -489,8 +496,16 @@ impl KeyboardHandler {
         // `SearchState::typed`, so when the dictionary arrives late, it can simply be evaluated
         // again with that ([`on_migemo_dictionary_loaded`]).
         //
+        //
+        // The one exception is a query migemo has not decided yet (#3063): `ka` → `か` is over the
+        // candidate limit, so only ASCII was looked at, and resetting to `a` would throw away the
+        // `k` right before `i` narrows it down to `かい` (`会議`). Such a query is kept and the
+        // cursor stays put. Without a dictionary it never applies.
+        //
         // [`on_migemo_dictionary_loaded`]: Self::on_migemo_dictionary_loaded
-        if SearchController::find_matching_item_from(state, None).is_none() {
+        if SearchController::find_matching_item_from(state, None).is_none()
+            && !state.ui.search_state.keeps_unmatched_query()
+        {
             state
                 .ui
                 .search_state
@@ -883,6 +898,139 @@ mod migemo_wiring_tests {
             !state.ui.search_state.has_migemo_candidates(),
             "it has no candidate set"
         );
+    }
+
+    /// Types `Shift+<first>` and then `rest` without a modifier, through the normal key route.
+    fn type_keys(state: &mut WindowState, first: u8, rest: &[u8]) {
+        KeyboardHandler::handle_search(
+            state,
+            HWND::default(),
+            Chord {
+                key: first as u16,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+            true,
+        );
+        type_keys_without_shift(state, rest);
+    }
+
+    /// The folder of #3063 (found in #3026 C-40). `会議資料.txt` is index 2.
+    fn state_with_kaigi_folder() -> WindowState {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("kessan_memo.txt"),
+                item("readme.txt"),
+                item("会議資料.txt"),
+                item("決算報告.txt"),
+                item("請求書.txt"),
+            ],
+            10,
+        );
+        state
+    }
+
+    /// A dictionary in which the syllable `か` alone is over the candidate limit, as in
+    /// yet-another-migemo-dict (12,268 candidates), while `かい` is narrow.
+    fn dict_with_broad_ka() -> MigemoDictionary {
+        let mut text = String::from("かいぎ\t会議\nけっさん\t決算\nせいきゅう\t請求\n");
+        for i in 0..(crate::application::migemo::MAX_CANDIDATES + 10) {
+            text.push_str(&format!("か{i}\tダミー{i}\n"));
+        }
+        MigemoDictionary::parse(&text)
+    }
+
+    fn focused_index(state: &WindowState) -> Option<i32> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index())
+    }
+
+    /// #3063: a broad first syllable (`ka` → `か`, over the candidate limit) followed by a narrow
+    /// one (`kai` → `かい`) reaches `会議資料.txt`.
+    ///
+    /// Before the fix `ka` found no ASCII hit, was treated as a miss and reset to `a`, so `kai`
+    /// was never looked up and `kaigi` ended up as `gi` on an unrelated item.
+    #[test]
+    fn broad_first_syllable_then_narrow_reaches_kaigi() {
+        let mut state = state_with_kaigi_folder();
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+
+        type_keys(&mut state, b'K', b"A");
+        assert_eq!(
+            state.ui.search_state.query(),
+            "ka",
+            "an undecided query is kept, not reset to the last character"
+        );
+        assert_eq!(
+            focused_index(&state),
+            Some(0),
+            "nothing matches `ka` yet, so the cursor stays on `kessan_memo.txt`"
+        );
+
+        type_keys_without_shift(&mut state, b"IGI");
+        assert_eq!(state.ui.search_state.query(), "kaigi");
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "`kaigi` moves to `会議資料.txt`"
+        );
+    }
+
+    /// #3063 on the late-dictionary route: `ka` typed while the dictionary loads collapses to `a`
+    /// (as before); when the dictionary arrives the keystroke sequence `ka` is undecided rather
+    /// than a typo, so it is adopted and the next `i` reaches `会議資料.txt`.
+    #[test]
+    fn dictionary_arrival_adopts_an_undecided_typed_query() {
+        let mut state = state_with_kaigi_folder();
+        state.ui.migemo.set_loading_for_test();
+
+        type_keys(&mut state, b'K', b"A");
+        assert_eq!(
+            state.ui.search_state.query(),
+            "a",
+            "premise: during the loading the reset happens as before"
+        );
+
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+        assert_eq!(
+            state.ui.search_state.query(),
+            "ka",
+            "the undecided keystroke sequence is adopted as the query"
+        );
+
+        type_keys_without_shift(&mut state, b"I");
+        assert_eq!(state.ui.search_state.query(), "kai");
+        assert_eq!(state.ui.search_state.last_match_index, Some(2));
+    }
+
+    /// Types `keys` without a modifier during a search.
+    fn type_keys_without_shift(state: &mut WindowState, keys: &[u8]) {
+        for &key in keys {
+            KeyboardHandler::handle_search(
+                state,
+                HWND::default(),
+                Chord {
+                    key: key as u16,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                true,
+            );
+        }
     }
 }
 

@@ -270,6 +270,18 @@ impl SearchState {
     pub fn has_migemo_candidates(&self) -> bool {
         self.matcher.has_migemo_candidates()
     }
+
+    /// Whether the current query must be kept even though nothing matches it (#3063).
+    ///
+    /// The **single rule** the two "no hit → reset" places (extending the query, and re-evaluating
+    /// the keystroke sequence when the dictionary arrives) go through. A query migemo has not
+    /// decided yet ([`IncrementalMatcher::migemo_too_broad`], e.g. `ka` → `か` with 12,268
+    /// candidates) is not a miss: resetting it would throw away the syllable the next character
+    /// narrows down (`kai` → `会議`). Without a dictionary this is always `false`, so the ASCII
+    /// reset is unchanged.
+    pub fn keeps_unmatched_query(&self) -> bool {
+        self.matcher.migemo_too_broad()
+    }
 }
 
 #[cfg(test)]
