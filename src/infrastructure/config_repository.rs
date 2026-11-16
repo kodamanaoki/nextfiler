@@ -1550,6 +1550,441 @@ unknown_key_kept_by_hand = 42
         );
     }
 
+    /// One table of `config.toml.example` as it reads with every example uncommented in place
+    /// (#3042): the top level, a `[name]` table, or one element of a `[[name]]` array.
+    #[derive(Debug, Default)]
+    struct ExampleTable {
+        /// The header segments; empty for the top level.
+        path: Vec<String>,
+        /// For an element of `[[name]]`, which element it is.
+        array_index: Option<usize>,
+        /// 1-based line of the header (0 for the top level).
+        header_line: usize,
+        /// The key lines that land in this table, as (1-based line, key, TOML text). A value
+        /// written over several lines is one entry.
+        keys: Vec<(usize, String, String)>,
+    }
+
+    impl ExampleTable {
+        fn name(&self) -> String {
+            if self.path.is_empty() {
+                "the top level".to_string()
+            } else {
+                format!("[{}]", self.path.join("."))
+            }
+        }
+
+        /// The header line as TOML (empty for the top level).
+        fn header(&self) -> String {
+            match (self.path.is_empty(), self.array_index) {
+                (true, _) => String::new(),
+                (false, Some(_)) => format!("[[{}]]\n", self.path.join(".")),
+                (false, None) => format!("[{}]\n", self.path.join(".")),
+            }
+        }
+    }
+
+    /// The result of [`uncomment_example`].
+    #[derive(Debug, Default)]
+    struct UncommentedExample {
+        /// The tables in file order, each with the keys that land in it. Of a set of announced
+        /// alternatives only the first is kept.
+        tables: Vec<ExampleTable>,
+        /// What makes the uncommented file wrong regardless of `AppConfig`.
+        errors: Vec<String>,
+        /// The commented lines that start like a key line (`# name =` / `# "name" =`).
+        commented_key_lines: usize,
+        /// Of those, the lines that were taken as a key (placed, or an announced alternative of
+        /// one). Equal to `commented_key_lines` unless a line was left out unchecked.
+        commented_keys_taken: usize,
+    }
+
+    /// The key name when `body` starts like a TOML key line (`name =` or `"name" =`), whether or
+    /// not the rest is valid TOML. Deliberately looser than TOML, so that prose shaped like a key
+    /// line (`tray = true stores the window ...`) is reported instead of skipped.
+    fn example_key_name(body: &str) -> Option<String> {
+        let (name, rest) = if let Some(quoted) = body.strip_prefix('"') {
+            quoted.split_once('"')?
+        } else {
+            let end = body
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(body.len());
+            body.split_at(end)
+        };
+        let rest = rest.trim_start();
+        (!name.is_empty() && rest.starts_with('=') && !rest.starts_with("=="))
+            .then(|| name.to_string())
+    }
+
+    /// The table path and whether it is an array of tables, when `body` is exactly a header
+    /// (`[a.b]` / `[[a]]`, optionally followed by a comment). Prose that merely starts with a
+    /// header (`[[open_rules]] above. ...`) is not one.
+    fn example_header(body: &str) -> Option<(Vec<String>, bool)> {
+        let (inner, rest, is_array) = if let Some(after) = body.strip_prefix("[[") {
+            let (inner, rest) = after.split_once("]]")?;
+            (inner, rest, true)
+        } else {
+            let (inner, rest) = body.strip_prefix('[')?.split_once(']')?;
+            (inner, rest, false)
+        };
+        let rest = rest.trim_start();
+        if !(rest.is_empty() || rest.starts_with('#')) {
+            return None;
+        }
+        let segments: Vec<String> = inner.split('.').map(str::to_string).collect();
+        let bare = |s: &String| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        segments.iter().all(bare).then_some((segments, is_array))
+    }
+
+    /// Reads `example` the way a user who removes the leading `#` of every example line would
+    /// (#3042): each key line belongs to the nearest header above it, commented or not.
+    ///
+    /// Reported in `errors`: a table header that appears twice, a key written more than once in
+    /// one table unless the lines are announced as alternatives ("The two command lines below
+    /// are alternatives" between the section's `# ---` banner and the first of them), and a
+    /// commented line that starts like a key line but is not valid TOML.
+    fn uncomment_example(example: &str) -> UncommentedExample {
+        let lines: Vec<&str> = example.lines().collect();
+        // The text after the leading `#` and spaces, or `None` for an active line.
+        fn comment_body(line: &str) -> Option<&str> {
+            line.strip_prefix('#').map(str::trim_start)
+        }
+        let mut out = UncommentedExample::default();
+        out.tables.push(ExampleTable::default());
+        let mut headers: std::collections::HashMap<Vec<String>, usize> = Default::default();
+        let mut array_counts: std::collections::HashMap<Vec<String>, usize> = Default::default();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let line_no = i + 1;
+            i += 1;
+            let commented = line.starts_with('#');
+            let body = comment_body(line).unwrap_or(line.trim());
+            if body.is_empty() || (commented && body.starts_with('#')) {
+                continue;
+            }
+            if let Some((path, is_array)) = example_header(body) {
+                let array_index = if is_array {
+                    let count = array_counts.entry(path.clone()).or_insert(0);
+                    *count += 1;
+                    Some(*count - 1)
+                } else {
+                    if let Some(first) = headers.insert(path.clone(), line_no) {
+                        out.errors.push(format!(
+                            "L{line_no}: [{}] is opened a second time (first at L{first}); a \
+                             table header may appear only once in a file",
+                            path.join(".")
+                        ));
+                    }
+                    None
+                };
+                out.tables.push(ExampleTable {
+                    path,
+                    array_index,
+                    header_line: line_no,
+                    keys: Vec::new(),
+                });
+                continue;
+            }
+            let Some(key) = example_key_name(body) else {
+                if !commented {
+                    out.errors.push(format!(
+                        "L{line_no}: an active line that is neither a header nor a key line: {line}"
+                    ));
+                }
+                continue;
+            };
+            if commented {
+                out.commented_key_lines += 1;
+            }
+            // A value may go on over the following comment lines (an array written over several
+            // lines). Take them while the text does not parse yet, but never a line that starts
+            // a header or a key line of its own.
+            let mut text = body.to_string();
+            let parsed = loop {
+                match toml::from_str::<toml::Table>(&text) {
+                    Ok(parsed) => break Some(parsed),
+                    Err(_) => {
+                        let next = lines.get(i).copied().filter(|_| commented);
+                        let Some(next_body) = next.and_then(comment_body) else {
+                            break None;
+                        };
+                        if next_body.is_empty()
+                            || next_body.starts_with('#')
+                            || example_header(next_body).is_some()
+                            || example_key_name(next_body).is_some()
+                        {
+                            break None;
+                        }
+                        text.push('\n');
+                        text.push_str(next_body);
+                        i += 1;
+                    }
+                }
+            };
+            if !parsed.is_some_and(|parsed| parsed.len() == 1 && parsed.contains_key(&key)) {
+                out.errors.push(format!(
+                    "L{line_no}: starts like a key line but is not valid TOML when uncommented \
+                     (reword it if it is prose): {line}"
+                ));
+                continue;
+            }
+            if commented {
+                out.commented_keys_taken += 1;
+            }
+            let table = out
+                .tables
+                .last_mut()
+                .expect("the top level is always there");
+            table.keys.push((line_no, key, text));
+        }
+
+        // A key written more than once in one table: allowed only as announced alternatives,
+        // and then only the first goes on to the placement check.
+        for table in &mut out.tables {
+            let all = std::mem::take(&mut table.keys);
+            let mut kept: Vec<(usize, String, String)> = Vec::new();
+            for (line_no, key, text) in &all {
+                let Some(first) = kept.iter().find(|(_, k, _)| k == key).map(|(l, _, _)| *l) else {
+                    kept.push((*line_no, key.clone(), text.clone()));
+                    continue;
+                };
+                let total = all.iter().filter(|(_, k, _)| k == key).count();
+                let banner = lines[..first - 1]
+                    .iter()
+                    .rposition(|l| l.starts_with("# ---"))
+                    .unwrap_or(0);
+                let words = ["zero", "one", "two", "three", "four", "five"];
+                let announced = words.get(total).is_some_and(|word| {
+                    let announcement = format!("The {word} {key} lines below are alternatives");
+                    lines[banner..first - 1]
+                        .iter()
+                        .any(|l| l.contains(&announcement))
+                });
+                if !announced {
+                    out.errors.push(format!(
+                        "L{line_no}: {key} is written again in {} (first at L{first}); \
+                         uncommented together, the file cannot be read. If they are \
+                         alternatives, say \"The <n> {key} lines below are alternatives\" \
+                         above the section header",
+                        table.name()
+                    ));
+                }
+            }
+            table.keys = kept;
+        }
+        out
+    }
+
+    /// `text` read the way `ConfigRepository::load` reads a file, with the error kept instead of
+    /// falling back to the defaults.
+    fn read_like_load(text: &str) -> Result<AppConfig, String> {
+        let mut value = toml::from_str::<toml::Value>(text).map_err(|e| e.to_string())?;
+        let from = read_version(&value);
+        migrate(&mut value, from);
+        value.try_into::<AppConfig>().map_err(|e| e.to_string())
+    }
+
+    /// Uncomments every example of `example` in place and checks that each key lands where
+    /// `AppConfig` keeps it (#3042). Returns the problems and the [`UncommentedExample`] counts.
+    ///
+    /// Each table is read on its own (with the active `version` line), so that one wrong table
+    /// does not hide the others; then the whole file is read once more, which is what a user who
+    /// uncomments everything gets.
+    fn check_example_placement(example: &str) -> (Vec<String>, UncommentedExample) {
+        let mut uncommented = uncomment_example(example);
+        let mut errors = std::mem::take(&mut uncommented.errors);
+        let version = format!(
+            "version = {}\n",
+            crate::domain::config::CURRENT_CONFIG_VERSION
+        );
+        for table in &uncommented.tables {
+            if table.keys.is_empty() {
+                continue;
+            }
+            let mut text = if table.path.is_empty() {
+                String::new()
+            } else {
+                version.clone()
+            };
+            text.push_str(&table.header());
+            for (_, _, key_text) in &table.keys {
+                text.push_str(key_text);
+                text.push('\n');
+            }
+            let config = match read_like_load(&text) {
+                Ok(config) => config,
+                Err(e) => {
+                    errors.push(format!(
+                        "L{}: {} does not fit AppConfig when uncommented (the whole file would \
+                         fall back to the defaults): {e}",
+                        table.header_line,
+                        table.name()
+                    ));
+                    continue;
+                }
+            };
+            // serde drops a key it does not know, so a key that landed in the wrong table is
+            // missing from what AppConfig maps back to.
+            let kept = toml::Value::try_from(&config).expect("AppConfig maps to TOML");
+            let node = table
+                .path
+                .iter()
+                .try_fold(&kept, |node, segment| node.get(segment.as_str()))
+                .and_then(|node| match table.array_index {
+                    Some(_) => node.get(0),
+                    None => Some(node),
+                });
+            for (line_no, key, _) in &table.keys {
+                if node.and_then(|node| node.get(key.as_str())).is_none() {
+                    errors.push(format!(
+                        "L{line_no}: {key} lands in {} when uncommented, and AppConfig does not \
+                         keep it there (a top-level key must come before the first header)",
+                        table.name()
+                    ));
+                }
+            }
+        }
+        if errors.is_empty() {
+            let mut whole = String::new();
+            for table in &uncommented.tables {
+                whole.push_str(&table.header());
+                for (_, _, key_text) in &table.keys {
+                    whole.push_str(key_text);
+                    whole.push('\n');
+                }
+            }
+            if let Err(e) = read_like_load(&whole) {
+                errors.push(format!(
+                    "the file with every example uncommented cannot be read: {e}"
+                ));
+            }
+        }
+        // In file order, so that a reader can walk the file with the list (a message without a
+        // line number goes last).
+        errors.sort_by_key(|e| {
+            e.strip_prefix('L')
+                .and_then(|rest| rest.split_once(':'))
+                .and_then(|(n, _)| n.parse::<usize>().ok())
+                .unwrap_or(usize::MAX)
+        });
+        (errors, uncommented)
+    }
+
+    /// Every commented example of `config.toml.example` keeps its meaning when it is uncommented
+    /// where it stands (#3042).
+    ///
+    /// The file tells users to remove the leading `# ` of the lines they want, and a TOML line
+    /// belongs to the header above it. Before #3040, a top-level key written after `[window]`
+    /// landed in `[window]` and was dropped without a word, two `[file_operations]` headers and
+    /// several `command =` alternatives made the file unreadable, and prose such as
+    /// `tray = true stores the window ...` looked like a key line. The tests above read the file
+    /// as shipped (every example still commented), so none of them saw any of this.
+    ///
+    /// What this cannot see: a table whose keys are free (`[keybindings]` and its subtables,
+    /// `[mouse_gestures.bindings]`, `[file_colors.light]` and the like) keeps any key, so a key
+    /// that lands there by mistake is not reported. The spelling of those keys is checked by
+    /// `example_keybindings_resolve_to_real_commands` (keyboard/binding.rs) and the
+    /// `[file_colors]` example tests (itemviews/file_colors.rs).
+    ///
+    /// No line is excluded (the rule of `tests/user_docs_test.rs`): every commented line that
+    /// starts like a key line is either taken as a key or reported, and the count proves it.
+    #[test]
+    fn test_config_example_examples_land_in_their_tables_when_uncommented() {
+        let example = include_str!("../../config.toml.example");
+        let (errors, uncommented) = check_example_placement(example);
+        assert!(
+            errors.is_empty(),
+            "config.toml.example changes meaning when its examples are uncommented:\n{}",
+            errors.join("\n")
+        );
+        assert_eq!(
+            uncommented.commented_keys_taken, uncommented.commented_key_lines,
+            "a commented key line was neither checked nor reported"
+        );
+        // 170 when this was written. A much smaller number means the detection stopped seeing
+        // the examples (the comment style changed), and the assertions above pass vacuously.
+        assert!(
+            uncommented.commented_key_lines >= 150,
+            "only {} commented key lines were found in config.toml.example",
+            uncommented.commented_key_lines
+        );
+    }
+
+    /// The detector of [`check_example_placement`] is measured on its own, so that a check that
+    /// silently stopped reporting cannot keep the test above green (#3042).
+    fn placement_errors(example: &str) -> Vec<String> {
+        check_example_placement(example).0
+    }
+
+    #[test]
+    fn placement_check_reports_top_level_key_after_header() {
+        let errors = placement_errors(
+            "version = 2\n[box]\n# registered_folders = [\n#     { path = 'D:\\x' },\n# ]\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("L3: registered_folders lands in [box]")),
+            "{errors:?}"
+        );
+        // Before the first header it is kept.
+        let errors = placement_errors("version = 2\n# keyboard_layout = \"us\"\n[box]\n");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn placement_check_reports_duplicate_header() {
+        let errors = placement_errors(
+            "version = 2\n# [file_operations]\n# verify_after_copy = true\n\n# [file_operations]\n# parallel_transfers = true\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e
+                    .starts_with("L5: [file_operations] is opened a second time (first at L2)")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn placement_check_requires_announced_alternatives() {
+        let body = "# [viewer]\n# command = \"notepad.exe\"\n# command = \"wordpad.exe\"\n";
+        let errors = placement_errors(&format!("version = 2\n# --- Viewer ---\n{body}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("L5: command is written again in [viewer] (first at L4)")),
+            "{errors:?}"
+        );
+        let announced = format!(
+            "version = 2\n# --- Viewer ---\n# The two command lines below are alternatives.\n{body}"
+        );
+        assert!(placement_errors(&announced).is_empty());
+        // The number in the announcement has to match: a third line added later is reported.
+        let three = format!("{announced}# command = \"code.exe\"\n");
+        assert!(!placement_errors(&three).is_empty());
+    }
+
+    #[test]
+    fn placement_check_reports_key_shaped_prose() {
+        let example = "version = 2\n# [resident]\n# tray = true stores the window in the tray\n";
+        let (errors, uncommented) = check_example_placement(example);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("L3: starts like a key line but is not valid TOML")),
+            "{errors:?}"
+        );
+        // Reported, not taken: the count of the main test tells the two apart.
+        assert_eq!(uncommented.commented_key_lines, 1);
+        assert_eq!(uncommented.commented_keys_taken, 0);
+    }
+
     /// Checks that registered_folders is written out together as an array of inline tables and
     /// does not become an array of tables (`[[registered_folders]]`).
     #[test]
