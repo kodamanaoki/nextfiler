@@ -174,10 +174,13 @@ mod tests {
             SetUnhandledExceptionFilter(previous);
             previous
         };
+        let installed = installed.map(|f| f as usize);
         assert_eq!(
-            installed.map(|f| f as usize),
+            installed,
             Some(on_unhandled_exception as *const () as usize),
-            "the crash filter is not the process's unhandled-exception filter"
+            "the crash filter is not the process's unhandled-exception filter; the current one \
+             is at {}",
+            installed.map_or_else(|| "null".to_string(), describe_address)
         );
     }
 
