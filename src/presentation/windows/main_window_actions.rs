@@ -116,12 +116,17 @@ fn add_by_registry(
 /// An entry is held back in one of 2 ways, and they answer different questions:
 ///
 /// - **Not listed**: what the **place** structurally cannot do (a shortcut outside a local
-///   folder, extract outside an archive, paste into folder without a folder to paste into). The
-///   flags of [`ItemMenuSite`] decide it.
+///   folder, a link or unblock without an OS path, extract outside an archive). The flags of
+///   [`ItemMenuSite`] decide it.
 /// - **Grayed out**: what depends on the **target** or on writability. Every entry that needs a
 ///   target goes through [`add_by_registry`]. With only `..` under the cursor there is no target
-///   (#3049), so they all gray out together, and Open (which goes up) is the only one left
-///   enabled (#3106).
+///   (#3049), so all of them in this band gray out together (#3106); the directory tree copy,
+///   which works on the current folder, stays enabled.
+///
+/// Two entries are deliberate exceptions to the second rule: Paste into Folder (#1501) and Lift
+/// Contents (#1439) depend on the target, but they are situational offers that appear only when
+/// they apply, so they are not listed rather than grayed out. A new entry follows the 2 rules
+/// above unless it is the same kind of offer.
 ///
 /// `ctx` is the one context the caller fetched for the whole menu. Fetching it per entry would
 /// rerun the clipboard format query and could let the decisions drift apart within one menu.
@@ -2826,7 +2831,9 @@ mod tests {
 
     /// The reverse direction of the test above: on a file row of a writable local folder, the
     /// same entries are all enabled. It fails if an entry is grayed out by a condition other than
-    /// the missing target.
+    /// the missing target. (Marked items with the cursor on `..` reach the band as this same
+    /// context; that `has_target` counts the marks there is pinned on the `command_context` side,
+    /// `marks_count_even_with_the_cursor_on_the_parent_dir`.)
     #[test]
     fn item_menu_keeps_target_entries_enabled_on_a_file() {
         let builder = build_operation_band(&context_on_a_file_row(), EVERY_ENTRY_LISTED);
@@ -2838,20 +2845,38 @@ mod tests {
         }
     }
 
-    /// Marked items are the target even with the cursor on `..` (`has_target` counts the marks),
-    /// so the entries stay enabled there.
+    /// The Recycle Bin branch of the band: Restore and Delete Permanently go through the registry
+    /// too. Restore used to be added always enabled, so on `..` it did nothing when pressed.
     #[test]
-    fn item_menu_keeps_target_entries_enabled_with_marks_on_parent_dir() {
-        let ctx = crate::presentation::command_registry::CommandContext {
-            has_target: true,
-            parent_dir_focused: false,
-            ..context_on_parent_dir()
+    fn recycle_bin_entries_follow_the_target() {
+        let site = ItemMenuSite {
+            in_recycle_bin: true,
+            ..EVERY_ENTRY_LISTED
         };
-        let builder = build_operation_band(&ctx, EVERY_ENTRY_LISTED);
-        for &id in TARGET_ENTRIES {
+        let entries = [
+            menu::IDM_EDIT_RESTORE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_FILE_PROPERTIES,
+        ];
+        let in_bin = |ctx: crate::presentation::command_registry::CommandContext| {
+            crate::presentation::command_registry::CommandContext {
+                in_recycle_bin: true,
+                ..ctx
+            }
+        };
+
+        let on_parent_dir = build_operation_band(&in_bin(context_on_parent_dir()), site);
+        for id in entries {
             assert!(
-                !is_grayed(builder.h_menu, id),
-                "id {id} is grayed out although marked items are the target"
+                is_grayed(on_parent_dir.h_menu, id),
+                "id {id} is enabled on `..` in the Recycle Bin, where it has no target"
+            );
+        }
+        let on_a_file = build_operation_band(&in_bin(context_on_a_file_row()), site);
+        for id in entries {
+            assert!(
+                !is_grayed(on_a_file.h_menu, id),
+                "id {id} is grayed out on a Recycle Bin item"
             );
         }
     }
