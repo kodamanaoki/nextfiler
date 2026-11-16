@@ -62,7 +62,7 @@ Continuing to type `[A-Z]` keys during a search extends the query and updates th
 
 If no item matches the extended query, the query is reset to the 1 character that was typed, and a search with that 1 character is made. For example, when "C" is typed while the query is "AB" and nothing matches "ABC", the query is replaced with "C".
 
-The one exception is a query that [migemo](#migemo-searching-japanese-file-names-with-romaji) has too many candidates for (#3063): such a query is kept as it is and the cursor does not move, so that the next character can narrow it down (`ka` is kept, and `kai` then reaches `会議資料.txt`). Without a migemo dictionary this never happens.
+A query that [migemo](#migemo-searching-japanese-file-names-with-romaji) has too many candidates for is reset in the same way, but it is also remembered, and the next character is tried on the remembered query first (#3063). If that hits, it becomes the query: `ka` is reset to `a`, and `i` then makes `kai`, which reaches `会議資料.txt`. If it does not hit, the search goes on from the reset query as above (`sh` is reset to `h`, and `e` makes `he`). Without a migemo dictionary nothing is remembered.
 
 ### Next-item search
 
@@ -320,7 +320,8 @@ in yet-another-migemo-dict). Jumping with candidates that are not narrowed down 
 that look unrelated to the user, so migemo is not used for such input. It usually starts to work at the
 2nd character, and for a common first syllable at the 3rd (`kai`).
 
-Such a query is **undecided, not a miss** (#3063): when nothing matches it by ASCII, it is not reset to the
-last character (see [Extending the query](#extending-the-query)) — the query is kept, the cursor stays, and
-the next character narrows it down. When the dictionary arrives late and the keys typed during the loading
-form such a query, that query is adopted too.
+Such a query is **undecided, not a miss** (#3063): when nothing matches it by ASCII, it is reset to the last
+character as usual, but it is remembered, and the next character is tried on it first (see
+[Extending the query](#extending-the-query)). So `kaigi` reaches `会議資料.txt`, while `Shift+S` → `help`
+still jumps to `help.txt` at `h`. When the dictionary arrives late and the keys typed during the loading
+form such a query, it is remembered in the same way; the current query is not replaced.

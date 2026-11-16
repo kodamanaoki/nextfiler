@@ -204,9 +204,9 @@ impl IncrementalMatcher {
     /// [`MAX_CANDIDATES`](crate::application::migemo::MAX_CANDIDATES) (`ka` → `か`, #3063).
     ///
     /// A miss under such a matcher is not "nothing matches the query" -- it is "only ASCII was
-    /// looked at". The incremental search must not reset the query on it, or the syllable that
-    /// the next character would narrow down is thrown away. Always `false` without a dictionary, so
-    /// the ASCII-only behavior is unchanged.
+    /// looked at". The incremental search still resets the query on it, but remembers it and tries
+    /// the next character on it first, or the syllable that the next character would narrow down
+    /// is lost. Always `false` without a dictionary, so the ASCII-only behavior is unchanged.
     pub fn migemo_too_broad(&self) -> bool {
         self.too_broad
     }

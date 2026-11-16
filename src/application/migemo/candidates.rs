@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashSet};
 /// The limit does **not** guarantee that migemo takes effect from the second character: a whole
 /// syllable can be over it too (`か` has 12,268 candidates in yet-another-migemo-dict, #3063). Such
 /// a query is reported as [`NoCandidates::TooBroad`] -- "undecided", not "no match" -- so that the
-/// incremental search keeps it and lets the next character narrow it down.
+/// incremental search remembers it and tries the next character on it.
 pub const MAX_CANDIDATES: usize = 5000;
 
 /// Why [`build`] produced no candidate set (#3063).
@@ -32,7 +32,7 @@ pub const MAX_CANDIDATES: usize = 5000;
 /// The two cases mean opposite things to the caller: [`Empty`](Self::Empty) is a real absence
 /// (migemo has nothing to say about the query), while [`TooBroad`](Self::TooBroad) is a query that
 /// migemo **could** match but has not narrowed down yet. Treating the latter as "no match" makes
-/// the incremental search throw the query away right before the character that would narrow it.
+/// the incremental search forget the query right before the character that would narrow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoCandidates {
     /// The candidates exceeded [`MAX_CANDIDATES`].
