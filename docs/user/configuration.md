@@ -144,8 +144,13 @@ show_hidden = false
 
 Nothing in the app writes `[view_defaults]`: write it here by hand. The view of a folder is decided key
 by key: a key in that folder's `[folder_views."<folder>"]` wins, a key missing there is taken from
-`[view_defaults]`, and a key missing in both uses the built-in default. Only `column_widths` is laid
-over column by column. A value the app cannot read is ignored and the built-in default is used.
+`[view_defaults]`, and a key missing in both uses the built-in default. Two keys are exceptions:
+`column_widths` is laid over column by column, and `sort_then` is always taken from the same place as
+`sort_role` — a folder that has only `sort_role` gets no secondary keys from `[view_defaults]`, and a
+folder's `sort_then` is not used when its `sort_role` comes from `[view_defaults]`. An unknown word (such
+as `view_mode = "list"`) is ignored and the built-in default is used, but a value of the wrong type
+(such as `show_hidden = "false"`, a string instead of `true` / `false`) makes the whole file unreadable
+(see [What happens when the configuration file is broken](#what-happens-when-the-configuration-file-is-broken)).
 
 | Key | Values |
 | --- | --- |
