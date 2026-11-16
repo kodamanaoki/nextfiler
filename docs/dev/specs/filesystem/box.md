@@ -163,12 +163,13 @@ OAuth 2.0 app that they created in their own Box Developer Console.
 | Item | Stored in |
 | --- | --- |
 | `client_id` | `[box]` in `config.toml` (plain text, because it is a public identifier) |
-| `client_secret` | The DPAPI-encrypted file `<data_dir>/nextfiler/box_client_secret.dat` (**not written to config.toml**) |
+| `client_secret` | The DPAPI-encrypted file `<data_dir>/nextfiler/box_client_secret.dat` (removed from config.toml once stored here) |
 | Access token / refresh token | A DPAPI-encrypted file (`box_token.dat`) |
 
 > [!NOTE]
 > If an older version had written a plain-text `client_secret` in `[box]` of `config.toml`, it is automatically migrated to the
-> DPAPI store at startup and removed from `config.toml`
+> DPAPI store at startup and removed from `config.toml` once the store holds a copy. If the move fails,
+> it stays in `config.toml` and is retried at the next startup
 > (`dpapi_secret_store::resolve_or_migrate_box_secret`).
 
 When Box sign-in or navigation to `box://` is attempted while unregistered (`client_id` or `client_secret` is missing),

@@ -655,9 +655,10 @@ pass the same thing from every construction point).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct MyServiceConfig {
     pub client_id: Option<String>,      // Public identifier. Stored in plaintext in config.toml
-    /// Only for services that need BYO credentials. For DPAPI protection it is not
-    /// written out to config.toml (`skip_serializing`); plaintext in an old toml is accepted only when reading and migrated at startup.
-    #[serde(skip_serializing, default)]
+    /// Only for services that need BYO credentials. The value lives in DPAPI; this field only
+    /// carries a plaintext in an old toml, which is migrated at startup and cleared once DPAPI holds
+    /// a copy. It is serialized only while `Some`, so a failed migration is not lost by a save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,           // Left-pane display toggle (#639; unset means disabled)
@@ -707,27 +708,28 @@ and it appears in neither the tree nor the list unless the user edits `config.to
 > [!IMPORTANT]
 > **A service with BYO credentials (`client_secret` required) also needs DPAPI wiring dedicated to the secret.**
 > The `STORAGE_KEY_*` of Step 2 is for **tokens**, and `client_secret` is handled separately from it. If you neglect this,
-> either the secret cannot be obtained or it regresses to writing plaintext into `config.toml`. Google Drive / Box are real examples:
+> either the secret cannot be obtained or the plaintext in `config.toml` is lost or never removed. Google Drive / Box are real examples:
 >
 > - **`src/infrastructure/auth/dpapi_secret_store.rs`** — add the `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` constant, and
 >   `resolve_or_migrate_my_service_secret`, which at startup "prefers DPAPI, and if nothing is stored migrates the old plaintext secret in `config.toml` to DPAPI"
->   (modeled on `resolve_or_migrate_google_drive_secret`).
-> - **`src/main.rs`** — at startup, resolve the secret with `resolve_or_migrate_*` (if a migration occurred, resave the config to
->   remove the plaintext in the toml), and assemble `AuthConfig::for_my_service(client_id, secret)`.
+>   (modeled on `resolve_or_migrate_google_drive_secret`). It returns a `SecretResolution { secret, strip_legacy }`.
+> - **`src/main.rs`** — at startup, resolve the secret with `resolve_or_migrate_*` (only when `strip_legacy` is set, clear the plaintext and resave
+>   the config; if the DPAPI write failed, the plaintext stays in the toml and is retried at the next startup), and assemble `AuthConfig::for_my_service(client_id, secret)`.
 > - **`src/presentation/dialogs/settings_dialog/category/panel_my_service.rs`** — create a dedicated panel modeled on `panel_box.rs` /
->   `panel_google_drive.rs` (input fields for `client_id` and `client_secret`; the secret field is initialized from the DPAPI
->   store value) (separate from `panel_cloud.rs` with its `enabled` checkboxes).
+>   `panel_google_drive.rs` (input fields for `client_id` and `client_secret`; the secret field is initialized with `load_or_legacy`, DPAPI
+>   first and the plaintext in the toml as a fallback) (separate from `panel_cloud.rs` with its `enabled` checkboxes).
 > - **`src/presentation/dialogs/settings_dialog/category.rs`** — declare the panel above with `pub mod panel_my_service;`
 >   and add one entry with `parent: Some("cloud")` to `CATEGORIES`. **If you neglect this, the panel
 >   is compiled but does not appear in the tree, and credentials cannot be entered from the settings screen** (for details, see
 >   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md#31-overall-structure)).
 > - Saving the entered secret (`save` to `DpapiSecretStore`, or `clear` if empty) is done by this dedicated panel's
->   `write_to_config` (`panel_box.rs` / `panel_google_drive.rs` are real examples). `settings_dialog.rs` has no
+>   `after_save`; its `write_to_config` stays side-effect free and uses `legacy_secret_to_keep` so that an unmigrated
+>   plaintext is not dropped (`panel_box.rs` / `panel_google_drive.rs` are real examples). `settings_dialog.rs` has no
 >   `DpapiSecretStore` processing.
 > - **Reflecting it in the running `AuthService`** — `src/presentation/windows/main_window/app_messages.rs` is table-driven, and
 >   you add one `ByoCredentialsSpec` (`service` / `client_id_from_config` /
 >   `secret_key` / `make_config`) to the array of `byo_credentials_specs()` (also update the array length in the return value `[ByoCredentialsSpec; N]`).
->   After the settings are applied, `apply_byo_credentials` rereads `client_id` and the DPAPI secret and
+>   After the settings are applied, `apply_byo_credentials` rereads `client_id` and the secret (`load_or_legacy`) and
 >   calls `auth.update_config(...)`, reflecting the new credentials without a restart (Google Drive / Box are real examples).
 
 ### Step 5: Add the VirtualPath
@@ -824,13 +826,13 @@ bulk application are registry-driven, so unchanged).
 | 1 | `src/infrastructure/my_service_filesystem.rs` + `my_service_filesystem/` | Type alias + `provider.rs` (a `CloudProvider` or `GraphProvider` implementation) + models/reader/writer |
 | 1 | `src/infrastructure.rs` | Add `pub mod my_service_filesystem;` |
 | 2 | `src/application/navigator/scheme_provider.rs` | Add one `CloudSchemeProvider` to `build_scheme_providers` |
-| 3 | `src/domain/config.rs` | `MyServiceConfig` (`#[serde(skip_serializing, default)]` on `client_secret`, including `enabled`) + an `AppConfig` field + `my_service_enabled()` |
+| 3 | `src/domain/config.rs` | `MyServiceConfig` (`#[serde(default, skip_serializing_if = "Option::is_none")]` on `client_secret`, including `enabled`) + an `AppConfig` field + `my_service_enabled()` |
 | 3 | `src/presentation/dialogs/settings_dialog/category/panel_cloud.rs` | Extend `ID_CHECK_*` / the `CloudPanel` field / `create` / `write_to_config` / `ALL_IDS` / `ROW_Y` / the `ids` array of `reposition()` by one service (the UI of the enable toggle. It is applied by `write_to_config` writing `*Config.enabled` directly) |
 | 4 | `src/domain/auth.rs` | A `ServiceType` variant + `from_my_service_config` (`for_my_service` for BYO) + `*_SCOPES` (`is_ready()` for BYO) |
 | 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE` (for tokens) |
 | 4 | `src/main.rs` | Create the `AuthService` + `auth_services.insert(ServiceType::…)` + `try_restore_session()` (and `resolve_or_migrate_*` for the secret if BYO) |
 | 4 (BYO only) | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
-| 4 (BYO only) | `src/presentation/dialogs/settings_dialog/category/panel_my_service.rs` | A dedicated credentials panel (`client_id`/`client_secret`. The secret is initialized from the DPAPI store, and `write_to_config` does `save`, or `clear` if empty) |
+| 4 (BYO only) | `src/presentation/dialogs/settings_dialog/category/panel_my_service.rs` | A dedicated credentials panel (`client_id`/`client_secret`. The secret is initialized with `load_or_legacy`, `write_to_config` keeps an unedited plaintext with `legacy_secret_to_keep`, and `after_save` does `save`, or `clear` if empty) |
 | 4 (BYO only) | `src/presentation/dialogs/settings_dialog/category.rs` | The `pub mod` declaration of the panel above + one entry with `parent: Some("cloud")` in `CATEGORIES` (**it does not appear in the tree without it**) |
 | 4 (BYO only) | `src/presentation/windows/main_window/app_messages.rs` | Add one `ByoCredentialsSpec` to `byo_credentials_specs()` (also update the array length). After the settings are applied, `apply_byo_credentials` reflects it in the running service with `auth.update_config(for_my_service(...))` |
 | 5 | `src/domain/virtual_path.rs` | A variant + `is_my_service()` + arms of the discriminators of the exhaustive `match` (`is_cloud` / `is_connection` / `service_type` / `is_id_based`) |

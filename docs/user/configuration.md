@@ -2346,7 +2346,8 @@ the update check, and the move of `client_secret` described at the end of this l
 - Together with the navigation history and input history above, the cursor position for each folder,
   the last folder for each drive, and the input history for exclude-and-copy / move (all in `[history]`)
 - A `client_secret` written in plain text in `[google_drive]` or `[box]` is moved at startup into
-  storage encrypted by Windows, and removed from `config.toml`
+  storage encrypted by Windows, and removed from `config.toml` once that storage holds a copy. If the
+  move fails, the value stays in `config.toml` and is retried at the next startup
 
 ## What happens when the configuration file is broken
 

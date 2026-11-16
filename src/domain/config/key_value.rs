@@ -59,10 +59,10 @@ pub fn get<'a>(root: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
 /// Returns the [`AppConfig`] with `key` of `config` replaced by `value`. `None` removes the key
 /// (i.e. returns it to unset; the accessor decides the default value).
 ///
-/// The round trip goes through TOML, so **a field that is not written to TOML comes back as
-/// `None`** (`google_drive.client_secret` / `box.client_secret`, which are
-/// `#[serde(skip_serializing)]`; both are values held on the DPAPI side and never appear in the
-/// saved TOML to begin with). Be careful when using the return value for anything but saving.
+/// The round trip goes through TOML, so a field that serde does not write (`#[serde(skip)]`, or a
+/// `skip_serializing_if` that fires, such as `None`) comes back as its default. A set
+/// `google_drive.client_secret` / `box.client_secret` survives the round trip (it is written while
+/// the plain text is still kept in the toml, see `dpapi_secret_store`).
 ///
 /// Even if removing a key leaves an intermediate table empty, the table is kept — an empty
 /// `[network]` reads the same as a `None` section (each section's struct is `Default`), so it does

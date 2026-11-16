@@ -208,9 +208,9 @@ in [oauth.md](oauth.md)).
 
 ### `client_secret` of Bring-your-own credentials
 
-Google Drive and Box require a `client_secret` (see [oauth.md](oauth.md)). It is not written to
-`config.toml` in plain text; it is saved, DPAPI-encrypted, to a file separate from the token
-(`DpapiSecretStore`).
+Google Drive and Box require a `client_secret` (see [oauth.md](oauth.md)). It is saved,
+DPAPI-encrypted, to a file separate from the token (`DpapiSecretStore`), and is not kept in
+`config.toml` in plain text once the DPAPI store holds a copy.
 
 | Use | File |
 |---|---|
@@ -218,9 +218,18 @@ Google Drive and Box require a `client_secret` (see [oauth.md](oauth.md)). It is
 | Box `client_secret` | `%APPDATA%\nextfiler\box_client_secret.dat` |
 
 At startup, `resolve_or_migrate_google_drive_secret` / `resolve_or_migrate_box_secret` read the value
-in the DPAPI store first. If nothing is saved there and an old `config.toml` still has a plain-text
-`client_secret`, they migrate it to the DPAPI store and remove it from `config.toml`. `client_id` is
-a public identifier, so it is kept in `config.toml` in plain text.
+in the DPAPI store first, and return a `SecretResolution { secret, strip_legacy }`.
+
+- If DPAPI holds a value, it wins; a plain-text `client_secret` still in `config.toml` is ignored
+  and removed (`strip_legacy = true`).
+- If nothing is saved there and `config.toml` has a plain-text `client_secret`, it is written to
+  the DPAPI store, and removed from `config.toml` **only once the store holds a copy**.
+- If the write to DPAPI fails, the plain text stays in `config.toml`, is used for that session and
+  shown in the settings dialog (`load_or_legacy`), is not lost by a later save
+  (`legacy_secret_to_keep`), and the move is retried at the next startup.
+
+`main.rs` clears `client_secret` and resaves the config only when `strip_legacy` is set.
+`client_id` is a public identifier, so it is kept in `config.toml` in plain text.
 
 ### How the encryption works
 
