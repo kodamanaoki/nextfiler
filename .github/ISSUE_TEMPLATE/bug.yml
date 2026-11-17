@@ -82,6 +82,6 @@ body:
     id: notes
     attributes:
       label: Notes
-      description: If NextFiler closed by itself, paste the matching part of `logs\nextfiler.log` (in the folder that contains `nextfiler.exe`). Before you attach it, the operation log (`operation_log.jsonl`) or a configuration file, check that it does not contain anything you do not want to make public, such as file paths or server names.
+      description: If NextFiler closed by itself, paste the matching part of `logs\nextfiler.log` (in the folder that contains `nextfiler.exe`). Before you attach the log, the operation log (`operation_log.jsonl`) or a configuration file, check that none of them contains anything you do not want to make public, such as file paths or server names.
     validations:
       required: false

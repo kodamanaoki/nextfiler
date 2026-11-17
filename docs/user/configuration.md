@@ -72,7 +72,7 @@ open the Settings dialog and press "OK").
 | External apps > User commands | Registering the external commands called with `Ctrl+U` (they can be narrowed by target file name or condition), the threshold for confirmation when many are launched at once |
 | Customize > Key bindings | Checking, adding, deleting and resetting key bindings ([Changing key bindings](keyboard.md#changing-key-bindings)) |
 | Customize > Command bar | Adding, deleting and reordering the commands placed on the command bar, separators, reset ([Commands on the command bar](#commands-on-the-command-bar)) |
-| Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Arrays of tables (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here. Plain arrays and tables with free keys (such as `preview.excludes`, `mouse_gestures.bindings` or `file_colors.light`) are edited on one line as a TOML value (for example `["a", "b"]`) |
+| Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Arrays of tables (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here. Tables with free keys that have no dedicated item (`file_colors.light`, `navigation.double_click`, `mouse_gestures.bindings` and so on) are edited on one line as a TOML value (for example `{ image = "#136F2E" }`) |
 
 Pressing "OK" saves, and **many items take effect immediately without a restart** (the color scheme,
 font, language, dual pane, tree display, sorting, key bindings and so on).
@@ -463,9 +463,10 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
   [Registering external commands](#registering-external-commands) can also be written. `"separator"` is a
   separator line.
 - `primary` and `overflow` are decided separately. If you do not write one, that side uses the
-  default, minus any command placed in the other list (`primary` is decided first: writing
-  `new-folder` in `primary` removes it from the default "..." menu, and writing only `overflow` drops
-  from it the commands of the default `primary`). With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
+  default, but one command is never placed twice and `primary` is decided first: an unwritten
+  `overflow` is the default minus what you placed in `primary` (writing `new-folder` in `primary`
+  removes it from the default "..." menu), while an unwritten `primary` stays exactly the default, and a
+  command of the default `primary` written in `overflow` is ignored there. With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
   start of the band. If you empty `overflow`, "..." can no longer be pressed (it is shown in gray).
 - **Names that are ignored**: a name that does not exist, a command that does not appear in the
   command palette, and a command already placed (`primary` comes first, and across `primary` and
@@ -629,8 +630,8 @@ registered_folders = [
 ```
 
 In *Navigation > Bookmarks* in the Settings dialog, select a row from the list and enter the name in
-the "Alias:" field. When you leave the field, the list shows it after the path, separated by two spaces
-(`D:\Work\docs  /docs`); it is saved
+the "Alias:" field. When you leave the field, the list shows it after the label (or the path when there is no
+label), separated by two spaces (`D:\Work\docs  /docs`); it is saved
 and can be used once you press "OK" or "Apply", and "Cancel" discards it.
 
 For a bookmark with `cascade = true`, the folders under it expand as submenus in the menus of the
@@ -1307,13 +1308,13 @@ reachability_timeout_ms = 2500   # time to wait for a response (ms). 0 = do not 
 - You can specify a value in the range 100 to 10000 ms. **Do not make it shorter than 2000.** A server
   that is running but does not offer shares can be judged unreachable.
 - With `0`, no query is made and it waits for Windows' decision, as before.
-- For a server judged "cannot connect" once, the query is skipped for 10 seconds, and for a server
+- For a server judged unreachable once, the query is skipped for 10 seconds, and for a server
   judged "can connect", for 30 seconds.
 - Remote Desktop drives (`\\tsclient`), WSL (`\\wsl$`) and WebDAV (`\\server@SSL\...` and
   `\\server\DavWWWRoot\...`) are not subject to the query.
 - **If a place that is opened with any other spelling without going through the usual share port (TCP
   445)** — WebDAV over the internet, SMB over QUIC, an old device that has only NetBIOS (port 139) —
-  gets "cannot connect", set it to `0`.
+  is judged unreachable, set it to `0`.
 
 There is no dedicated item; you can edit it in *Advanced > All Settings*.
 

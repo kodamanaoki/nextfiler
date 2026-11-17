@@ -208,10 +208,10 @@ mode = "system"
 # [[open_rules]] above. If you do not write it, it always appears, as before (launching by
 # naming it with an alias or a key binding is not narrowed).
 #
-# Only when launched from the "tree", the target of the macros is the **node you right-clicked**,
-# not the list ($F and $D are both that folder, $MF is that one item, and $O is the current
-# folder of the opposite pane). Launched from a "tab", the target is the folder of the tab you
-# right-clicked, which is not necessarily the active tab.
+# When launched from the "tree" or a "tab", the target of the macros is the **folder you
+# right-clicked**, not the list ($F and $D are both that folder, $MF is that one item, and $O is
+# the current folder of the opposite pane). For a "tab", it is the folder that tab has open,
+# which is not necessarily the active tab.
 #
 # If you set per_item (optional, #1345) to true, it launches once for each checked item
 # (whereas $MF is "everything at once in a single run", this is "1 item = 1 process"). In each
