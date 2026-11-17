@@ -1609,21 +1609,7 @@ fn draw_rows(
                     // empty, so it uses the placeholder (already folded into data()).
                     let icon_key = model.stable_id(index).unwrap_or(index);
                     let icon_ref = effective_icon(&state.icon_overrides, icon_key, roles.icon);
-                    // CUSTOM_ICON_BASE and above is looked up in the list dedicated to custom (SVG)
-                    // icons, anything else in the system image list (a copied snapshot is not
-                    // used).
-                    let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
-                        match state.custom_image_list {
-                            Some(list) => ImageList_GetIcon(
-                                list,
-                                icon_ref.index - CUSTOM_ICON_BASE,
-                                ILD_TRANSPARENT,
-                            ),
-                            None => HICON::default(),
-                        }
-                    } else {
-                        ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
-                    };
+                    let icon = icon_handle(state, icon_ref, icon_w);
                     if !icon.is_invalid() {
                         // While being cut (#872), the icon is drawn as a translucent ghost (the
                         // background before drawing is noted and put back at 50% after drawing).
@@ -2032,6 +2018,40 @@ fn draw_grid_cell(
 ///
 /// The return value is **the rectangle actually drawn** (smaller than the frame). The caller uses
 /// it to overlay the shell's overlay at its bottom left. `None` if nothing could be drawn.
+/// The `HICON` an [`IconRef`](crate::application::item_model::IconRef) points at, **owned by the
+/// caller** (`DestroyIcon` after drawing); invalid if there is none.
+///
+/// Three bands: a remote (Drive API, #3067) slot is built by the shared cache at `px`, the size it
+/// is drawn at, so a Google kind icon is decoded from its 256 px source instead of being stretched
+/// from 16 px; `CUSTOM_ICON_BASE` and above is the view's own list of custom (SVG) icons; anything
+/// else is the system image list (a copied snapshot is not used). The remote band lies above the
+/// custom one, so it is checked first.
+unsafe fn icon_handle(
+    state: &ViewState,
+    icon_ref: crate::application::item_model::IconRef,
+    px: i32,
+) -> HICON {
+    if let Some(slot) = icon_ref.remote_slot() {
+        return crate::infrastructure::google_drive_icons::shared()
+            .icon_for(slot, px)
+            .unwrap_or_default();
+    }
+    // SAFETY: both lists are live image lists of this view (the system one is shared, the custom
+    // one is destroyed only on `WM_DESTROY`); `ImageList_GetIcon` returns a new icon.
+    unsafe {
+        if icon_ref.index >= CUSTOM_ICON_BASE {
+            match state.custom_image_list {
+                Some(list) => {
+                    ImageList_GetIcon(list, icon_ref.index - CUSTOM_ICON_BASE, ILD_TRANSPARENT)
+                }
+                None => HICON::default(),
+            }
+        } else {
+            ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
+        }
+    }
+}
+
 fn draw_grid_placeholder_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -2041,23 +2061,14 @@ fn draw_grid_placeholder_icon(
     thumb: i32,
 ) -> Option<Rect> {
     unsafe {
-        let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
-            match state.custom_image_list {
-                Some(list) => {
-                    ImageList_GetIcon(list, icon_ref.index - CUSTOM_ICON_BASE, ILD_TRANSPARENT)
-                }
-                None => HICON::default(),
-            }
-        } else {
-            ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
-        };
-        if icon.is_invalid() {
-            return None;
-        }
         // Enlarging a small icon (equivalent to 16px) to a large frame looks coarse, but it is a
         // temporary display until the real thumbnail is resolved. It is centered slightly smaller
         // than the frame (2/3 of the frame) to keep its "icon-likeness".
         let draw = (thumb * 2 / 3).max(1);
+        let icon = icon_handle(state, icon_ref, draw);
+        if icon.is_invalid() {
+            return None;
+        }
         let dx = box_x + (thumb - draw) / 2;
         let dy = box_y + (thumb - draw) / 2;
         let _ = DrawIconEx(hdc, dx, dy, icon, draw, draw, 0, None, DI_NORMAL);
