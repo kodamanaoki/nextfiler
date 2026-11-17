@@ -580,7 +580,7 @@ caller's side.
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `navigator.rs`                 | Navigation logic for moving between directories and to parent and child folders. The structure of `navigator/` is described later |
 | `job_manager.rs`               | `JobManager`, which materializes file operations as `FileJob`s (a job per operation), hands out a `JobId`, and runs and tracks them. It runs on a background thread separate from the UI thread, which avoids freezing the UI. Details: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
-| `history_manager.rs`           | Holds input history (dialogs, etc.) and **persists** navigation history (saving to and restoring from the settings). The stack operations during navigation themselves are held by `navigator/navigation_history.rs` |
+| `history_manager.rs`           | Holds the input history (address bar, dialogs), the exclusion-pattern history, the last folder per drive and the cursor memory, and **persists** them (`[history]`). The back / forward stack is not here: it is held per tab by `navigator/navigation_history.rs` and is not kept across a restart (#3059) |
 | `auth_service.rs` / `auth_services.rs` | The use case of the OAuth authentication flow and token acquisition/refresh, and the store mapping a service kind to its `AuthService` |
 | `item_model.rs` / `tree_item_model.rs` | Item models for the list/tree views (the data models supplied to the UI views)                                       |
 | `roles_updater.rs`             | Updates the resolution of roles (icons etc.) in the visible range                                                                     |
@@ -642,7 +642,7 @@ dispatch" already proven with `ArchiveProvider`, so adding a scheme is completed
 | `path_resolver.rs`       | Resolving and normalizing path strings                                                    |
 | `cloud_file_systems.rs`  | The slot store of created cloud file systems (`CloudFileSystems`). The dependencies needed to create pseudo-root file systems (bookmarks, Pinned, the settings store) are also injected at startup, and the router refers to them from here |
 | `ancestry.rs`            | Builds the sequence "topmost ancestor → … → itself" from a `VirtualPath` (#676). The tree's automatic expansion and the breadcrumbs use the same sequence |
-| `navigation_history.rs`  | The back/forward stack of navigation. Persistence and input history are the job of `history_manager.rs` and are not handled here |
+| `navigation_history.rs`  | The back/forward stack of navigation, held per tab and not persisted (#3059). Input history is the job of `history_manager.rs` |
 | `sharing_url_resolver.rs`| Resolves the sharing link URLs of SharePoint / OneDrive / Dropbox to canonical URLs through the FS (anything that is not a sharing link passes through. The decision is the single domain function `is_opaque_sharing_location()`) |
 | `item_location.rs`       | Turns one item of a list into a canonical URL usable for storing and matching (#657 / #1317). It also holds the decision `is_cross_fs_listing`, which tells whether a synthetic list whose items come from different file systems per item (`pinned://` / `sync://` / `tag://{id}`) |
 

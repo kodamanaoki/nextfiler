@@ -6911,9 +6911,10 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     deleted folders — what can be returned to the original place are only the items directly under the
     Recycle Bin, so lining up the contents too would mix in items that cannot be [restored](#restore) in the
     results. From the result list, [Restore](#restore) and [Delete Permanently](#delete-permanently) can be done just
-    as from the list. In the Recycle Bin, `content:`, `after:` and `empty:folders` cannot be specified
-    (because neither the contents of items nor the date modified can be obtained), and it does not move
-    and notifies that it is not supported.
+    as from the list. In the Recycle Bin, `content:` and `empty:folders` cannot be specified
+    (the contents of items cannot be read, and deleted folders are not descended into), and it does not
+    move and notifies that it is not supported. `after:` / `before:` can be specified: the date modified
+    is read from the shell (#1571).
 
 #### Find Empty Folders
 

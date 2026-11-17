@@ -18,7 +18,6 @@ const MAX_CURSOR_MEMORY: usize = 256;
 
 pub struct HistoryManager {
     input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
-    navigation_history: Mutex<(Vec<String>, usize)>, // Navigation stack for main window
     /// The input history of copy / move with exclusion (#1406). It is not mixed with the input
     /// history of paths (if `*.tmp` came up in a field where you pick paths with Up/Down it would
     /// be a nuisance). The head is the newest.
@@ -41,7 +40,6 @@ impl HistoryManager {
     pub fn new() -> Self {
         Self {
             input_history: Mutex::new(VecDeque::new()),
-            navigation_history: Mutex::new((Vec::new(), 0)),
             exclude_patterns: Mutex::new(Vec::new()),
             drive_dirs: Mutex::new(BTreeMap::new()),
             cursor_memory: Mutex::new(VecDeque::new()),
@@ -57,16 +55,6 @@ impl HistoryManager {
             .lock()
             .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
         Ok(f(&mut hist))
-    }
-
-    fn with_nav_lock<F, R>(&self, f: F) -> Result<R, AppError>
-    where
-        F: FnOnce(&mut (Vec<String>, usize)) -> R,
-    {
-        let mut nav = self.navigation_history.lock().map_err(|_| {
-            AppError::InternalError(ErrorDetail::key("error-mutex-poison-nav-history"))
-        })?;
-        Ok(f(&mut nav))
     }
 
     pub fn add_history(&self, path: String) -> Result<(), AppError> {
@@ -112,24 +100,6 @@ impl HistoryManager {
             .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
         Ok(f(&mut hist))
     }
-
-    pub fn save_navigation_history(
-        &self,
-        history: Vec<String>,
-        current_index: usize,
-    ) -> Result<(), AppError> {
-        self.with_nav_lock(|nav| {
-            *nav = (history, current_index);
-        })
-    }
-
-    pub fn get_navigation_history(&self) -> Result<(Vec<String>, usize), AppError> {
-        self.with_nav_lock(|nav| nav.clone())
-    }
-
-    // For dialog navigation
-    // We might need an iterator-like state, but usually the UI handles the index.
-    // The manager just provides the data.
 
     fn with_drive_dirs_lock<F, R>(&self, f: F) -> Result<R, AppError>
     where
@@ -281,10 +251,6 @@ impl HistoryManager {
             }
         })?;
 
-        self.with_nav_lock(|nav| {
-            *nav = (config.history.clone(), config.current_index);
-        })?;
-
         self.with_exclude_lock(|hist| {
             *hist = config.exclude_patterns.clone();
             hist.truncate(MAX_EXCLUDE_HISTORY);
@@ -323,7 +289,6 @@ impl HistoryManager {
     pub fn to_config(&self) -> Result<HistoryConfig, AppError> {
         let input_history =
             self.with_input_lock(|hist| hist.iter().cloned().collect::<Vec<_>>())?;
-        let (history, current_index) = self.with_nav_lock(|nav| nav.clone())?;
         let exclude_patterns = self.get_exclude_patterns()?;
 
         let drive_last_dirs = self.with_drive_dirs_lock(|dirs| {
@@ -338,8 +303,6 @@ impl HistoryManager {
         // tabs open at exit", and the caller inserts the result of `cursor_positions_for` into
         // `HistoryConfig::cursor_positions`.
         Ok(HistoryConfig {
-            history,
-            current_index,
             input_history,
             exclude_patterns,
             drive_last_dirs,
@@ -423,8 +386,6 @@ mod tests {
         let manager = HistoryManager::new();
         let config = HistoryConfig {
             input_history: vec!["path/1".to_string(), "path/2".to_string()],
-            history: vec!["nav/1".to_string()],
-            current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
             cursor_positions: Default::default(),
@@ -439,8 +400,6 @@ mod tests {
 
         let exported = manager.to_config().unwrap();
         assert_eq!(exported.input_history.len(), 2);
-        assert_eq!(exported.history.len(), 1);
-        assert_eq!(exported.history[0], "nav/1");
     }
 
     #[test]
@@ -451,8 +410,6 @@ mod tests {
 
         let first = HistoryConfig {
             input_history: vec!["old/1".to_string(), "old/2".to_string()],
-            history: vec!["nav/old".to_string()],
-            current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
             cursor_positions: Default::default(),
@@ -461,8 +418,6 @@ mod tests {
 
         let second = HistoryConfig {
             input_history: vec!["new/1".to_string()],
-            history: vec!["nav/new".to_string()],
-            current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
             cursor_positions: Default::default(),
@@ -488,8 +443,6 @@ mod tests {
                 "a/path".to_string(),
                 "m/path".to_string(),
             ],
-            history: vec![],
-            current_index: 0,
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
             cursor_positions: Default::default(),
@@ -501,23 +454,6 @@ mod tests {
         assert_eq!(history[0], "z/path");
         assert_eq!(history[1], "a/path");
         assert_eq!(history[2], "m/path");
-    }
-
-    #[test]
-    fn test_to_config_navigation_index_roundtrip() {
-        // Confirm that the index saved with save_navigation_history can be obtained correctly with
-        // to_config
-        let manager = HistoryManager::new();
-        let nav = vec![
-            "C:\\a".to_string(),
-            "C:\\b".to_string(),
-            "C:\\c".to_string(),
-        ];
-        manager.save_navigation_history(nav.clone(), 2).unwrap();
-
-        let config = manager.to_config().unwrap();
-        assert_eq!(config.history, nav);
-        assert_eq!(config.current_index, 2);
     }
 
     /// The exclusion pattern history (#1406) round-trips through `load_state` -> `to_config`.

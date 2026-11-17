@@ -1799,7 +1799,6 @@ overlay-state-untracked = 추적 안 됨
 error-serialize-failed = 데이터를 직렬화하지 못했습니다.
 error-mutex-poison-history = 기록 공유 데이터(Mutex)가 손상되었습니다.
 error-mutex-poison-registered = 책갈피 공유 데이터(Mutex)가 손상되었습니다.
-error-mutex-poison-nav-history = 탐색 기록 공유 데이터(Mutex)가 손상되었습니다.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = 실행 중인 NextFiler 인스턴스에 요청을 보내지 못했습니다.
 error-sp-login-title = SharePoint 로그인 오류

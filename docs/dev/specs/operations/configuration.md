@@ -26,7 +26,7 @@ application. It is serialized to and deserialized from TOML directly.
 | `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-read--write-flow)) |
 | `language` | `Option<String>` | The UI language tag (`"ja"`, `"en"`, `"zh-CN"`, …). `None` means it follows the Windows display languages. A value without a catalog shows English, and one that is not a language tag at all follows the Windows display languages; either is left as it is (it is not rewritten on save) |
 | `theme` | `Option<ThemeConfig>` | The theme (color mode) and font settings, the rendering effects (#1421), and the alternating row color (#1430) |
-| `history` | `Option<HistoryConfig>` | The navigation history and the address bar input history |
+| `history` | `Option<HistoryConfig>` | The address bar input history and the other remembered places (the back / forward history is not saved) |
 | `sharepoint` | `Option<SharePointConfig>` | The OAuth client information for SharePoint |
 | `onedrive` | `Option<OneDriveConfig>` | The OAuth client information for OneDrive |
 | `google_drive` | `Option<GoogleDriveConfig>` | The OAuth client information for Google Drive, and the export formats for native formats (#1885) |
@@ -144,8 +144,6 @@ system animation setting still takes effect. For details see the
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `history` | `Vec<String>` | The history of visited paths |
-| `current_index` | `usize` | The current position in the history |
 | `input_history` | `Vec<String>` | The input history of the address bar |
 | `exclude_patterns` | `Vec<String>` | The input history of copy / move with exclusion (`copy-excluding` / `move-excluding`, #1406). The newest is first, with at most 20 entries |
 | `drive_last_dirs` | `BTreeMap<String, String>` | The last visited directory of each drive (#1350). The key is a one-character uppercase drive letter (for example `"C"`), and the value is a path in display form (for example `"C:\\Windows"`). `HistoryManager` holds it while running and saves it to the config at exit. See [1.17](#117-default-navigation-behavior-navigation) |

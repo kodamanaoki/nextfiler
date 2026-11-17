@@ -191,8 +191,10 @@ automatically.
   `in:` cannot be used.
 - **The Recycle Bin can also be the start of a search.** From the result list you can restore as in
   the Recycle Bin list, and the search does not descend into deleted folders (because only the items
-  directly in the Recycle Bin can be returned to their original location). The contents and the
-  modified time of an item cannot be obtained, so `content:` `after:` `empty:folders` cannot be used.
+  directly in the Recycle Bin can be returned to their original location). The contents of an item
+  cannot be read and deleted folders are not descended into, so `content:` and `empty:folders` cannot
+  be used. The modified time is read from the shell (#1571), so `after:` / `before:` narrow the
+  results as elsewhere.
 - A search result view automatically shows a **Location column** that displays the folder where each
   item sits as a path relative to the start of the search (it appears for cloud starts too, not only
   local ones, #1303). The location is not derived by making the item's path relative; it is decided
@@ -481,8 +483,11 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
 - **Mouse gestures** (`[mouse_gestures]`): hold the right button on the blank area of the list or tree
   and move, and the sequence of directions at release (by default left = back, right = forward, up = up
   to the parent folder) runs a command.
-- Folder history is persisted
-- It can be consulted from the history drop-down of the address bar
+- The back / forward history belongs to each tab and lasts while the tab is open (a duplicated tab
+  and a reopened closed tab carry it). It is **not kept across a restart**: a restored tab starts
+  with only its location (#3059)
+- The address bar input history is persisted (`[history] input_history`) and can be consulted from
+  the history drop-down of the address bar
 - **Bookmarks** (`Q`) and **Pinned** (`^`) let you call up frequently used places from the tree or a
   dialog. A bookmark can also be put in the cascading destination menu where you choose the
   destination of a copy / move from a hierarchy ("Expand in hierarchical menu" per bookmark, #1359).
