@@ -1040,7 +1040,8 @@ clipboard_history_size = 15   # default
 ```
 
 The number of generations you can choose from in "Paste from Clipboard History". The target is only
-NextFiler's "Copy to Clipboard / cut", and it is cleared when you quit the app. With `0`, no history is
+NextFiler's "Copy to Clipboard / cut". Each window keeps its own history, and it is cleared when that
+window is closed. With `0`, no history is
 taken. The upper limit is 100.
 
 What the feature does and how to call it: [Feature guide](features.md#clipboard-history).

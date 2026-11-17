@@ -16,12 +16,21 @@ The aliases given with a command name are examples; some commands accept more.
   - [Search](#search)
   - [Go to place](#go-to-place)
 - [Organizing files](#organizing-files)
+  - [Basic file operations](#basic-file-operations)
+  - [Special copy and move](#special-copy-and-move)
+  - [Marking helpers](#marking-helpers)
   - [Batch rename](#batch-rename)
   - [Comparing folders and synchronizing them](#comparing-folders-and-synchronizing-them)
   - [Finding duplicate files](#finding-duplicate-files)
   - [Splitting and joining files](#splitting-and-joining-files)
   - [Verifying files and checksum files](#verifying-files-and-checksum-files)
 - [Other tools](#other-tools)
+- [Panes, tabs and drives](#panes-tabs-and-drives)
+  - [Tabs](#tabs)
+  - [Navigation sync](#navigation-sync)
+  - [Grouping the list](#grouping-the-list)
+  - [Preview](#preview)
+  - [Drives](#drives)
 - [Tags](#tags)
   - [Tagging files](#tagging-files)
 - [History and safety nets](#history-and-safety-nets)
@@ -54,8 +63,9 @@ command name (such as `batch-rename`), so you can type the command name without 
 
 **Good to know.**
 
-- A command that cannot run in the current situation (for example, nothing is selected) is not
-  listed.
+- A built-in command that cannot run in the current situation (for example, nothing is selected)
+  is not listed. User commands with an `alias` are always listed; when one cannot run here,
+  choosing it shows a message that says why.
 - When you type a command name or alias in full, that command always comes first.
 - The operations that have no default key are collected under
   [Operations with no default key](keyboard.md#operations-with-no-default-key). You can give any of
@@ -69,9 +79,10 @@ character at a time. Nothing on disk changes; clearing the filter brings every i
 
 **How to call it.** Press `/`. `Enter` keeps the filter and returns to the list, and `Esc` clears
 it. `Shift+Enter` holds the filter word so that the same filter keeps applying when you move to
-other folders (press it with the input empty to release the hold). The *View* menu also has
-*Filter by Preset...* (palette name `filter-preset`), which adds a ready-made condition to the
-input.
+other folders (press it with the input empty to release the hold). The *View > Filter* submenu
+also has *Filter by Preset...* (palette name `filter-preset`). Its built-in entries (such as modified today
+or 1 MB or larger) add a condition to the input; the saved filters listed below them replace the
+input with their own condition.
 
 **Good to know.**
 
@@ -144,13 +155,105 @@ menu bar.
   its name and its path.
 - Type to narrow. Standard folders can also be found by their English names, and a bookmark by its
   alias. `↑` / `↓` choose, `Enter` or a click moves there, and `Esc` closes the list.
-- A place that appears in more than one group is listed once, in the earlier group.
+- A folder that appears in more than one group is listed once, in the earlier group. Drive rows
+  are always listed, because choosing a drive goes to the place you last visited on it.
 - It always moves the pane you are operating, even when the folder tree has the focus.
 - It is a different feature from the neighbouring keys: `L` asks for a place you specify,
   `Ctrl+L` goes to the address bar for typing a path, and `Ctrl+B` opens the bookmark list, which
   is also where bookmarks are managed.
 
 ## Organizing files
+
+### Basic file operations
+
+**What it does.** Besides copy, move, delete and rename, three everyday operations have a key of
+their own: **duplicate** makes copies in the same folder, **change dates and times** sets the
+created, modified and accessed times, and **compress** / **extract** make and unpack archives.
+
+**How to call it.** `B` (`duplicate`), `T` (`timestamp`), `P` (`compress`) and `U` (`extract`),
+or the same names in the palette. They are not in the menu bar. In the folder tree, `T` changes the
+dates of the folder that has the focus.
+
+**Good to know.**
+
+- Duplicating one item asks for the new name and for the number of copies (1 to 999). Duplicating
+  several items makes one copy of each under a free name without asking for names; see
+  [Confirm before an operation](configuration.md#confirm-before-an-operation-and-what-happens-when-nothing-is-marked)
+  for the confirmation.
+- In the date dialog, tick the times to change, then either **Set to** a date and time or **Shift
+  by** an amount written as `Y:M:D H:M:S` (for example `-0:0:1 -1:0:0` is one day and one hour
+  earlier). Items whose time cannot be shifted are skipped and counted. A place that cannot change
+  dates says so before the dialog opens.
+- Compress creates ZIP, 7z, TAR or TAR with gzip, bzip2, xz or zstd, with a compression level, an
+  optional password (ZIP and 7z) and an option to make one archive per selected item. The archive
+  is made next to the items, so items from different folders cannot be compressed together.
+- Extract asks where to put the contents, and can skip the top folder when the archive holds only
+  one. Both compress and extract work on local folders and network shares, not in the cloud or on
+  servers.
+- Duplicate and the date change can be undone; compress and extract are recorded but cannot be
+  undone (see [Undo and the Undo history](#undo-and-the-undo-history)).
+
+### Special copy and move
+
+**What it does.** Variations of copy, move, delete and paste for cases the ordinary commands do
+not cover. The copies and moves send to the other pane's folder like an ordinary copy or move (in
+single-pane view they ask for the destination), except Copy As / Move As, which always ask.
+
+| Command | What it does |
+| :--- | :--- |
+| `copy-keep-folders` / `move-keep-folders` (*Copy / Move Keeping Folders*) | Recreates, at the destination, the subfolders that items in search results were found in. In an ordinary folder the result is the same as a plain copy or move |
+| `copy-flatten` / `move-flatten` (*Copy / Move Flattening Folders*) | Puts every file directly into the destination and adds its original folders to the front of its name, such as `2024_01_IMG_001.jpg`. A selected folder is descended into. See [Separator when carrying with folders flattened](configuration.md#separator-when-carrying-with-folders-flattened) for the details and for when it can be undone |
+| `copy-as` / `move-as` (*Copy As / Move As*) | Copies or moves one item under a new name. The destination dialog always opens, with a *Name* row filled in with the current name |
+| `copy-filtered` / `move-filtered` (*Copy / Move Filtered*) | Asks for one of your saved filters and carries only the files that match it. Inside a selected folder the matching files keep their subfolders |
+| `copy-excluding` / `move-excluding` (*Copy / Move excluding patterns*) | Asks for patterns to leave out, separated by `;`, such as `*.tmp;node_modules/` (a pattern ending in `/` matches folders only), and carries everything else. The patterns you typed are offered again next time |
+| `delete-filtered` (*Delete with Saved Filter*) | Asks for one of your saved filters, counts the matching files inside the selection, and always asks before deleting only those files, the same way as a normal delete (the Recycle Bin, or the Virtual Trash where there is none). Folders themselves are never deleted |
+| `paste-into-folder` (*Edit > Paste into Selected Folder*) | Pastes the clipboard into the one folder selected in the list instead of into the current folder. Also in the list's right-click menu when exactly one folder is selected |
+| `new-folder-with-selection` (*Directory > Move Selection to New Folder*) | Opens the new folder dialog with *Move the selected items into it* ticked, so the selection ends up inside the new folder. The same check box is in the ordinary new folder dialog (`K`) |
+
+**Good to know.**
+
+- None of these has a default key or a menu-bar entry except the last two; run them from the
+  palette or assign keys. Keys for the keep-folders and flatten commands work only while the list
+  has the focus.
+- Saved filters are registered under *Filter > Presets* in the Settings dialog. A saved filter is
+  refused before anything is sent when it uses `content:`, `empty:`, `tag:`, `in:` or `exclude:`,
+  when part of it cannot be read, or when it has no condition left.
+- The copies and moves go through the same confirmation, conflict handling and Undo as an ordinary
+  copy or move. `delete-filtered` always asks, whatever the delete confirmation setting says, and
+  can be undone like an ordinary delete.
+- **Smart paste.** When the clipboard holds no files but text or an image, *Paste* (`Ctrl+V`)
+  creates a new file from it in the current folder: text becomes a UTF-8 `.txt` and an image a
+  `.png` (text wins when both are present). It works only in local folders, and it can be undone.
+  The file name is set in
+  [Name of the file created by pasting](configuration.md#name-of-the-file-created-by-pasting-smart-paste).
+
+### Marking helpers
+
+**What it does.** The *Edit > Select and Mark* submenu collects ways to mark many items at once
+without picking them one by one.
+
+| Command | What it marks |
+| :--- | :--- |
+| `mark-pattern` (`G`) | The items whose names match a pattern you type |
+| `mark-pattern-preset` (*Mark by Preset...*) | The items that match a pattern you registered under *Marks > Presets* in the Settings dialog |
+| `mark-invert` (`Shift+Home`) | Everything that is not marked, and unmarks what was |
+| `mark-restore` (*Restore Marks*) | The marks you had before the last file operation, when you are still in the same place |
+| `mark-to-end` / `mark-to-start` | From the cursor to the end, or from the start to the cursor |
+| `mark-range-from-last` | From the item you marked last to the cursor |
+| `mark-same-extension` / `mark-same-basename` | The items with the same extension, or the same name without the extension, as the cursor item |
+| `mark-copy-to-other` / `mark-copy-from-other` | In the other pane (or in this one), the items with the same names as the marked items of the opposite pane |
+
+**Good to know.**
+
+- The submenu also has *Select All* and *Toggle Last Pattern Mark*; see
+  [Selecting and marking](keyboard.md#selecting-and-marking).
+- The commands from `mark-to-end` down add to the marks you already have. A pattern can also
+  unmark or invert instead of adding.
+- `mark-restore` keeps one set of marks per window, and only until that window is closed.
+- `mark-copy-to-other` and `mark-copy-from-other` need the dual-pane view and real folders on both
+  sides. Rows hidden by a filter are left alone.
+- Marking is not a file operation, so it is not in the Undo history.
+- [Mark by folder comparison](#comparing-folders-and-synchronizing-them) is in the same submenu.
 
 ### Batch rename
 
@@ -183,7 +286,8 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   such.
 - Rows that would collide with another new name or an existing file, or have an invalid name, turn
   red, and the run button stays disabled until they are resolved. An invalid regular expression or
-  an invalid token also blocks it.
+  a token whose format cannot be read (such as `{name:..x}` or a bad date format) also blocks it.
+  A name in braces that is not a token, such as `{bogus}`, is kept as plain text.
 - A whole set of settings can be saved under a name as a **preset** and called back from the
   "Preset" list at the top of the dialog. Saved presets stay even if you cancel the rename.
 - In a local folder the whole batch is **one Undo step** (`Ctrl+Z`). If it stopped partway, only
@@ -216,11 +320,13 @@ opens the same dialog. From the menu or the palette it opens even for a single i
 - Both need the **dual-pane view**. In single-pane view they only show a message. Both also refuse
   a pane that is not a real folder, such as search results, a tag list, a section heading like
   Pinned, a cloud's top level, the Recycle Bin or a Windows shell location like This PC.
-- In the condition dialog of the comparison you choose one of: items missing in the other pane,
+- The condition dialog of the comparison has six check boxes: items missing in the other pane,
   items newer than the other pane, items with a different size, items that also exist in the other
-  pane, files with the same name and size, or files with identical contents (this one reads the
-  files, so it runs as a job you can cancel). Canceling the dialog leaves the marks as they were,
-  and the new marks are added to the existing ones.
+  pane, files with the same name and size, and files with identical contents (this one reads the
+  files, so it runs as a job you can cancel). An item is marked when it meets any of the ticked
+  conditions. The first two are ticked at first, and your last choice is kept until you close
+  the window. Canceling the dialog leaves the marks as they were, and the new marks are added to
+  the existing ones.
 - When comparing, the active pane's items are limited to the rows its filter shows, while the other
   pane is compared in full, so an item hidden only by a filter there is not mistaken for a missing
   one.
@@ -228,12 +334,14 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   differs by more than a tolerance, so that file systems with coarse clocks do not look different
   forever; see [Tolerance for modified times](configuration.md#tolerance-for-modified-times).
 - The synchronization goes through three stages: scan, preview, run. The preview has two modes:
-  **Update** sends only what is missing at the destination or newer at the source (the default),
-  and **Mirror** makes the destination identical to the source, overwriting newer files and
+  **Update** (the default) sends what is missing at the destination, what is newer at the source,
+  and files that differ in size or contents, but never replaces a destination file that is newer
+  than the source. **Mirror** makes the destination identical to the source, overwriting newer files and
   deleting what exists only at the destination.
 - In the preview you can override single rows ("To right", "To left", "Exclude", "Default"; changed
   rows are marked with `*`), ignore dates, and compare file contents (which rescans). Files that
-  differ only in contents are found only with that last option.
+  differ only in contents are found only with that last option. With dates ignored, Update also
+  replaces a newer destination file when its size or contents differ.
 - Junctions and symbolic links are not entered and not synchronized; the preview counts them. The
   source and destination cannot be the same folder or one inside the other.
 - A synchronization is **not recorded for Undo**, because it mixes copies and deletions. Deletions
@@ -303,8 +411,9 @@ works only while the list has the focus.
   starts at `.001`, and if a part is missing it stops before writing anything and tells you which
   one is missing.
 - Join refuses an output name that already exists, so move the original away or pick another name.
-- Both work in local folders and in cloud or server places that can be written to, but not inside
-  an archive.
+- Both work in local folders, in cloud or server places that can be written to, and inside a ZIP
+  file on disk (which NextFiler can write to). They are refused inside other archive formats (7z,
+  RAR, tar and so on) and inside an archive that is itself inside another archive.
 - Neither can be undone. Both are recorded in the Undo history as operations that cannot be undone,
   so `Ctrl+Z` right after them stops there; see
   [Undo and the Undo history](#undo-and-the-undo-history).
@@ -351,8 +460,8 @@ None of them has a default key.
   cannot be read, nothing is written. If it fails partway, what it created is removed. A selection
   that contains links is refused as a whole.
 - Creating needs a place where a new file can be made without replacing an existing one: local
-  folders and most cloud and server places work, but FTP, archives, search results and tag lists
-  do not. Verify with Checksum File needs a real folder too, because it looks for the listed files
+  folders and most cloud and server places work, but FTP, phones and cameras connected over USB,
+  archives (a ZIP file included), search results and tag lists do not. Verify with Checksum File needs a real folder too, because it looks for the listed files
   next to the checksum file: from search results or a tag list, open the folder that holds the
   checksum file first. Verify Files works in any of these places.
 - Verify with Checksum File resolves the listed paths relative to the current folder, and lines
@@ -371,20 +480,112 @@ marked items, or the item under the cursor when nothing is marked.
 | Tool | How to call it | What it does |
 | :--- | :--- | :--- |
 | Find empty folders | *Tools > Folder Analysis > Find Empty Folders*, `find-empty-folders` (aliases `empty`, `cleanup`) | Scans below the current folder and lists the folders that are substantially empty as search results, which you can select and delete as usual. It is meant for local folders; elsewhere it may end with an error |
-| Folder size | *Tools > Folder Analysis > Calculate Folder Size*, `folder-size` (aliases `du`, `calc-size`) | Adds up the size of the selection, including everything inside folders. The total appears in the status bar and each item's size appears in the Size column until the next refresh. No progress dialog opens, and moving to another place stops the calculation. Junctions and links are not entered |
+| Folder size | *Tools > Folder Analysis > Calculate Folder Size*, `folder-size` (aliases `du`, `calc-size`) | Adds up the size of the selection, including everything inside folders. The total appears in the status bar and each item's size appears in the Size column, where it also counts for sorting. Folder sizes are remembered (in `folder_sizes.toml`), so after a refresh or a restart they come back dimmed with `≈` until the folder changes. No progress dialog opens, and moving to another place stops the calculation. A junction or link you selected yourself is measured, but links found inside are not entered; the total then says *partly unreadable*, as it does when a folder could not be read, and such a partial size is not remembered. When the held filter also applies to operations (see [Apply the held filter to copy / move too](configuration.md#apply-the-held-filter-to-copy--move-too)), only matching files are counted, the total appears in the status bar only, with "(mask …)", and nothing is remembered |
 | Size on disk | *Tools > Folder Analysis > Calculate Usage on Disk*, `folder-size-on-disk` (alias `disk-usage`) | Like folder size, but also shows the space the files really occupy on disk (affected by compression and similar), counting a hard link once. Slower, and for local folders only |
 | File type summary | *Tools > Folder Analysis > File Type Summary...*, `file-type-summary` (aliases `types`, `extensions`, `breakdown`) | Counts the visible items by extension and shows the count, total size and share of each in a read-only dialog. A check box limits it to the marked items. Folders are shown as one row without a size |
-| Export file list | *Tools > Folder Analysis > Export File List...*, `export-list` (aliases `csv`, `tsv`) | Writes the list (or the marked items) to a CSV or TSV file. You choose the columns and whether to include the contents of subfolders. A UTF-8 BOM is added by default so that Excel reads it correctly |
-| Convert text | *Tools > Modify Files > Convert Text Encoding / Line Endings...*, `convert-text` (aliases `chgtxt`, `encoding`) | Detects the character encoding and line endings of the selected text files, and rewrites them as UTF-8, UTF-8 with BOM, Shift_JIS or UTF-16LE, with CRLF, LF or unchanged line endings. The original is kept as a `.bak` file by default. A file that cannot be converted without loss is skipped. Local folders only; it cannot be undone, so use the `.bak` to go back |
-| Rotate image files | *Tools > Modify Files > Rotate Image File Left* and *Rotate Image File Right*, `rotate-image-left` and `rotate-image-right`; also in the right-click menu of images | Turns the pixels of JPEG, PNG and BMP files by 90 degrees and saves them. JPEG is rotated without quality loss where possible, and you are asked before any file would have to be re-encoded. Local folders only. A lossless rotation can be undone. This is different from the display-only rotation in the preview |
-| Sort into similar folders | *Tools > Sort into Similar Folders...*, `sort-similar` (aliases `similarcopy`, `auto-sort`) | Matches the selected items to folders with similar names (in the current folder and in the other pane), shows where each would go, and copies or moves them after you confirm. You can remove rows from the preview. Works from the list only. It runs as one transfer, so it is one Undo step |
-| Compare with diff tool | *Tools > Compare with Diff Tool*, `compare-files` (alias `external-diff`) | Hands two files, or two folders, to an external diff tool such as WinMerge. Two marked items in the active pane are used, or else the cursor item of each pane. Files in the cloud or in archives are fetched to a temporary read-only copy first. See [Diff tool](configuration.md#diff-tool) for the tool setting |
-| Create multiple files | *File > Create Multiple Files...* (also at the end of the *New* submenu of the list's right-click menu), `bulk-create` (aliases `new-files`, `bulk-new`) | Creates numbered files in the current folder from a prefix, suffix, start number, digit count (1 to 1000 files) and a template or an empty file. The preview shows every name, and you can only proceed when none collides. Local folders only. One Undo step |
-| Tab sets | `tab-set-save` and `tab-set-open` in the palette, or *Save Tab Set…* and *Open Tab Set…* in the right-click menu of the tab bar; `tab-set-append` and `tab-set-delete` in the palette only | Saves the tabs of both panes under a name, and later reopens them, either replacing the current tabs or adding to them. Cloud, server, search and shell-location tabs are not saved, and the toast tells you how many were skipped. Up to 64 sets can be saved |
-| Create link | *File > Create Link*, `create-link` (aliases `symlink`, `hardlink`, `junction`, `mklink`); also in the right-click menu | Creates a symbolic link, a hard link or a junction to the selected item in a folder you enter (the other pane's folder is suggested), with the same name. Symbolic links need Developer Mode or an administrator, and a hard link must stay on the same volume. Local folders only. One Undo step |
+| Export file list | *Tools > Folder Analysis > Export File List...*, `export-list` (aliases `csv`, `tsv`) | Writes the list (or the marked items) to a CSV or TSV file. You choose the columns and whether to include the contents of subfolders. That option is not offered for search results (it would list the matches twice), when no folder is listed, or when a listed folder's place cannot be reached. A UTF-8 BOM is added by default so that Excel reads it correctly |
+| Convert text | *Tools > Modify Files > Convert Text Encoding / Line Endings...*, `convert-text` (aliases `chgtxt`, `encoding`) | Detects the character encoding and line endings of the selected text files, and rewrites them as UTF-8, UTF-8 with BOM, Shift_JIS or UTF-16LE, with CRLF, LF or unchanged line endings. The original is kept as a `.bak` file by default. A file that cannot be converted without loss is skipped, and a selection that includes a link is refused. Local folders only; it cannot be undone, so use the `.bak` to go back |
+| Rotate image files | *Tools > Modify Files > Rotate Image File Left* and *Rotate Image File Right*, `rotate-image-left` and `rotate-image-right`; also in the right-click menu of images | Turns the pixels of JPEG, PNG and BMP files by 90 degrees and saves them. JPEG is rotated without quality loss where possible, and you are asked before any file would have to be re-encoded. A selection that includes a link is refused. Local folders only. A lossless rotation can be undone. This is different from the display-only rotation in the preview |
+| Sort into similar folders | *Tools > Sort into Similar Folders...*, `sort-similar` (aliases `similarcopy`, `auto-sort`) | Matches the selected items to folders with similar names in one place you pick under *Candidates:* (the current folder or the folder in the other pane), shows where each would go, and copies or moves them after you confirm. You can remove rows from the preview. Works from the list only, and not in search results, tag lists, combined lists such as Pinned, or Windows shell locations. It runs as one transfer, so it is one Undo step |
+| Compare with diff tool | *Tools > Compare with Diff Tool*, `compare-files` (alias `external-diff`) | Hands two files, or two folders, to an external diff tool such as WinMerge. Two marked items in the active pane are used, or else one item from each pane: its single marked item, or the cursor item when nothing is marked (three or more marks in the active pane, or two or more in the other pane, are refused). A file cannot be compared with a folder, and folders can be compared only when both are local. Files in the cloud or in archives are fetched to a temporary read-only copy first. See [Diff tool](configuration.md#diff-tool) for the tool setting |
+| Create multiple files | *File > Create Multiple Files...* (also at the end of the *New* submenu of the list's right-click menu), `bulk-create` (aliases `new-files`, `bulk-new`) | Creates numbered files in the current folder from a prefix, suffix, start number, digit count, count (1 to 1000 files) and extension, using a template or an empty file. The preview shows every name, and you can only proceed when none collides. Local folders only. One Undo step |
+| Tab sets | `tab-set-save` and `tab-set-open` in the palette, or *Save Tab Set…* and *Open Tab Set…* in the right-click menu of the tab bar; `tab-set-append` and `tab-set-delete` in the palette only | Saves the tabs of both panes under a name, and later reopens them, either replacing the current tabs or adding to them. Tabs on network shares (`\\server\share`), phones and cameras, cloud services, servers, search results and shell locations are not saved, and the toast tells you how many were skipped. A tab inside an archive is saved as the folder that holds the archive. Up to 64 sets can be saved |
+| Create link | *File > Create Link*, `create-link` (aliases `symlink`, `hardlink`, `junction`, `mklink`); also in the right-click menu | Creates a symbolic link, a hard link or a junction to the selected item in a folder you enter (the other pane's folder is suggested), with the same name. Symbolic links need Developer Mode or an administrator, and a hard link must stay on the same volume. A symbolic link can store its target as a relative path. Local folders only. One Undo step |
 | Create shortcut | *File > Create Shortcut*, `create-shortcut` (aliases `shortcut`, `lnk`); also in the right-click menu | Creates a Windows shortcut (`.lnk`) to each selected item in the current folder, named like `report.txt - Shortcut.lnk`. Local folders only. It can be undone |
-| Lift folder contents | Right-click a folder in the list and choose *Lift Folder Contents*, or `lift-contents` (aliases `lift`, `unnest`) | Moves everything directly inside the selected folders up into the current folder and deletes the folders that became empty. It always asks for confirmation. A folder that still has something left in it is kept. List selection only, and it can be undone |
+| Lift folder contents | Right-click a folder in the list and choose *Lift Folder Contents*, or `lift-contents` (aliases `lift`, `unnest`) | Moves everything directly inside the selected folders up into the current folder and deletes the folders that became empty. It always asks for confirmation. A folder that still has something left in it is kept. List selection only. It also works in cloud and server places, but it can be undone only in local folders |
 | Unblock | *Tools > Modify Files > Unblock*, `unblock` (aliases `zone`, `motw`); also in the right-click menu of local items | Removes the "downloaded from the Internet" mark (Mark of the Web) from the selected items, folders included, in one go. It asks for confirmation only when a folder is selected. Local files only, and it cannot be undone |
+
+## Panes, tabs and drives
+
+### Tabs
+
+**What it does.** Each pane holds several tabs. Besides opening, closing and switching them with the
+keys in [Tabs](keyboard.md#tabs), the right-click menu of a tab offers these helpers.
+
+| Right-click menu item | Palette name | What it does |
+| :--- | :--- | :--- |
+| *Duplicate Tab* | `duplicate-tab` | Opens a second tab at the same place, with the same cursor, marks, scroll position and history |
+| *Move Tab to Other Pane* / *Copy Tab to Other Pane* | `move-tab-to-other-pane` / `copy-tab-to-other-pane` | Moves or copies the tab into the other pane (dual-pane view only). The last tab of a pane cannot be moved away |
+| *Lock Tab* | `toggle-tab-lock` | Protects the tab: it cannot be closed, and going to another place from it opens a new tab instead, so the locked tab keeps its place |
+| *Rename Tab…* | `tab-rename` | Gives the tab's place a name of your own. Every tab showing that place, in any window, shows the name; leave it empty to show the folder name again |
+| *Close Other Tabs* / *Close Tabs to the Left* / *Close Tabs to the Right* | `close-other-tabs` / `close-left-tabs` / `close-right-tabs` | Closes several tabs at once. Locked tabs stay open |
+
+**Good to know.**
+
+- `tab-list` (`Ctrl+↓`) lists the open tabs and recently closed ones and switches by narrowing.
+- `move-tab-left` and `move-tab-right` reorder tabs; they have no menu entry or key.
+- Locks are kept with the open tabs, so locked tabs are still locked when NextFiler starts again.
+  Tab names and colors are saved in the configuration file (`[[tab_decorations]]`) and stay
+  until you remove them.
+- [Tab sets](#other-tools) save and reopen the tabs of both panes under a name.
+
+### Navigation sync
+
+**What it does.** Makes the other pane follow when you move in one pane. If both panes show the
+same place when you turn it on, the other pane goes to exactly where you go. If they show different
+places, it repeats the same steps there: going up two levels and into `src` in one pane does the
+same in the other.
+
+**How to call it.** *View > Navigation Sync*, or `toggle-nav-sync` in the palette (aliases
+`nav-sync`, `sync-lock`). It has no default key. Run it again to turn it off.
+
+**Good to know.**
+
+- It needs the dual-pane view. While it is on, the status bar shows *Synced*.
+- When the other pane cannot follow (there is no matching place, the folder does not exist, or its
+  tab is locked), a message says so once, and it stays where it is until following is possible
+  again.
+
+### Grouping the list
+
+**What it does.** Divides the list into groups with headings, such as Today / Yesterday / This
+week for dates or Small / Medium / Large for sizes, instead of one long list.
+
+**How to call it.** *View > Group By...* (`group-menu`) opens a menu of the twelve choices: No
+Grouping, name, type, modified, created, size, and date taken, dimensions, title, artist, album and
+page count. Each choice is also a palette command (`group-none`, `group-by-name`,
+`group-by-modified` and so on). None has a default key.
+
+**Good to know.**
+
+- `←` and `→` collapse and expand the group under the cursor; see
+  [Changing how things are displayed](keyboard.md#changing-how-things-are-displayed).
+- Folders form a group of their own when you group by size.
+- The choice is remembered for each folder like the other view settings, and `group_role` in
+  `[view_defaults]` sets it for folders you have not changed; see
+  [View defaults for every folder](configuration.md#view-defaults-for-every-folder).
+
+### Preview
+
+The preview pane (`F3`) and the separate preview window are described in
+[Keyboard Shortcuts](keyboard.md#changing-how-things-are-displayed), with the
+[operations inside the preview](keyboard.md#operations-inside-the-preview). Two commands are not
+covered there: *Reopen with Encoding…* (`preview-encoding`) shows a text file again with an
+encoding you choose, and *Load This File* (`preview-load-excluded`) shows a file that the
+preview skips by your settings (see
+[Preview advancing and the slideshow](configuration.md#preview-advancing-and-the-slideshow)).
+
+### Drives
+
+**What it does.** Five commands in *Tools > Drives* work on drive letters.
+
+| Menu item | Palette name | What it does |
+| :--- | :--- | :--- |
+| *Safely Remove Drive* | `eject-drive` | Prepares the removable drive of the active pane's current folder for removal. If it is in use, a message says so, naming the app when Windows reports it |
+| *Mount as Drive Letter...* | `mount-as-drive` | Gives the current local folder a drive letter of its own, chosen from the free letters (like `subst`). It stays after NextFiler quits |
+| *Unmount Drive* | `unmount-drive` | Removes such a drive letter. Tabs that were open on it move to the same place in the real folder |
+| *Map Network Drive...* | `map-network-drive` | Opens Windows' own dialog for mapping a network drive. When the current place is a network share, that share is filled in |
+| *Disconnect Network Drive* | `disconnect-network-drive` | Disconnects the network drive of the active pane's current location. If files are open on it, you are asked before it is disconnected by force. Tabs that were open on it move to the same place on the share |
+
+**Good to know.**
+
+- *Safely Remove Drive*, *Unmount Drive* and *Disconnect Network Drive* act on **the drive of the
+  place shown in the active pane**; they do not ask which drive. Run from a place that is not on a
+  drive letter, they only show a message. To work on another drive, right-click it in the drive
+  bar or in the *Drives* section of the folder tree: the menu there acts on the drive you
+  right-clicked. *Map Network Drive...* works from any place.
+- None of them has a default key, and none can be undone.
+- Mapping a network drive is separate from the connections NextFiler keeps for network shares.
 
 ## Tags
 
@@ -469,7 +670,10 @@ middle while keeping the newer ones.
   *Can undo*, *Cannot undo* or *Overlaps a newer operation*. You can select several rows.
 - An older operation can be undone alone only if no newer operation that you did not also select
   touched the same items. Otherwise the list tells you which newer operation to select too, and
-  the selected ones are undone newest first.
+  the selected ones are undone newest first. Two operations that both changed items outside local
+  folders (in the cloud, on a server or on a phone) always count as touching the same items.
+- An operation that cannot be undone blocks every older one: nothing older than it can be undone
+  from the list, and selecting it too does not help.
 - Undone operations can be redone with `Ctrl+Y`.
 - The history is kept only while NextFiler is running. For a record that survives restarts, see
   [Operation log](#operation-log).
@@ -490,7 +694,8 @@ The record is plain text in `operation_log.jsonl` beside NextFiler.
 - Type in the *Search* box to narrow the rows. Several words are all required. *Export...* saves
   the rows being shown as a text file.
 - Only operations that change items are recorded (copy, move, delete, rename, compress, extract,
-  synchronize and so on, including Undo and Redo). Read-only jobs such as verifying files or
+  synchronize and so on, including Undo and Redo). Restoring, deleting and emptying in the
+  Recycle Bin are recorded too. Read-only jobs such as verifying files or
   measuring folder sizes are not.
 - Operations done from Windows' own right-click menu, or by other apps, are not recorded.
 - For one operation, up to 1,000 items are kept in detail; the rest are only counted.
@@ -546,12 +751,12 @@ of the blank area of the list, or `clipboard-paste-history` in the palette (alia
 - The newest 15 generations are kept by default. The number is set in
   [Number of clipboard history generations](configuration.md#number-of-clipboard-history-generations)
   (`0` turns the history off; the most is 100).
-- The history is cleared when you quit NextFiler.
+- Each window keeps its own history, and it is lost when that window is closed.
 - The item is grayed out when there is nothing in the history, and in a place where files cannot
   be pasted (a read-only place or search results).
 - A cut generation is removed from the history once its move has been completed with a paste in
-  NextFiler. If you pasted it in Explorer instead, it stays, and choosing it again fails with "not
-  found".
+  the same NextFiler window. If you pasted it in another window or in Explorer instead, it stays,
+  and choosing it again fails with "not found".
 
 ### Virtual Trash
 
@@ -566,7 +771,8 @@ different thing: it opens the Windows Recycle Bin.)
 **Good to know.**
 
 - It applies to a normal delete (`D` or `Delete`) in network shares, network drives, removable
-  drives, SFTP and FTP connections, S3 and most WebDAV servers. Fixed local drives use the Windows
+  drives, phones and cameras connected over USB, SFTP and FTP connections, S3 and most WebDAV
+  servers (not Nextcloud or ownCloud, which have a trash of their own). Fixed local drives use the Windows
   Recycle Bin, and permanent deletion (`Ctrl+D` or `Shift+Delete`) never goes through either.
 - The quickest way back is `Ctrl+Z` right after the delete, which copies the items back from the
   Virtual Trash.
@@ -592,8 +798,10 @@ need it. Three independent options are available, all off by default: starting w
 Windows, closing the window to the system tray instead of quitting, and a global hotkey that
 brings NextFiler to the front from any app.
 
-**How to call it.** Turn the options on in the Settings dialog (*Settings > Open Settings...*), or
-in the `[resident]` section of the configuration file. Then use the tray icon (click it, or
+**How to call it.** Turn the options on in the Settings dialog (*Settings > Open Settings...*).
+The tray and the hotkey can also be set as `tray` and `hotkey` in the `[resident]` section of the
+configuration file; starting at sign-in is an entry in Windows' own startup list and is switched
+only in the Settings dialog. Then use the tray icon (click it, or
 right-click for *Open* and *New Window*) or your hotkey.
 
 **Good to know.**
