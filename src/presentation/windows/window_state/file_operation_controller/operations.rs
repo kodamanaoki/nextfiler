@@ -7205,7 +7205,6 @@ impl FileOperationController {
     }
 
     /// The merge point that places our own contents onto the OS clipboard (#872 / #874 / #1433).
-    /// Returns `true` on success.
     ///
     /// Both "Copy to Clipboard" / "Cut to Clipboard" and the re-placement of "Paste from Clipboard
     /// History" go through here. Placing, recording the submission (`mark_*`), attaching and
