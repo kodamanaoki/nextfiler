@@ -25,7 +25,7 @@ and responsive.
   open like a folder, and a command palette that runs commands by name.
 - **Drag and drop / clipboard**: Drag and drop in both directions with Explorer, and copy, cut and
   paste.
-- **Undo / Redo**: File operations can be undone several steps back.
+- **Undo / Redo**: File operations can be undone many steps back.
 - **Customizable display**: Details view and grid / icon views, a preview (which can also be shown
   in a separate window), and toggles for hidden files and columns. The settings are remembered for
   each folder.

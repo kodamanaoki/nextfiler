@@ -68,6 +68,8 @@ The app creates all of these in the same folder as the executable.
 | `config.toml` | The settings. The app reads and writes it. You can also edit it by hand |
 | `config.toml.bak` | One generation of the contents just before the first save in that launch (that is, the contents from before the launch) |
 | `config.toml.invalid` | The original configuration file, set aside when it could not be read |
+| `tags.toml.invalid` | The original tag file, set aside when it could not be read |
+| `tab_sets.toml.invalid` | The original tab set file, set aside when it could not be parsed |
 | `tags.toml` | The tags you attached to files |
 | `tab_sets.toml` | Saved tab sets |
 | `folder_sizes.toml` | The folder size cache |
@@ -81,9 +83,11 @@ items with comments, so copy it under the name `config.toml` and keep only the i
 change (you do not need to write all of them). The same file is also in the
 [repository](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example).
 
-The app never reads `config.toml.bak` or `config.toml.invalid`. They are for putting back into
-`config.toml` by hand when you have lost your settings. For details, see
-[Troubleshooting](troubleshooting.md#i-lost-my-settings).
+The app never reads `config.toml.bak` or the `.invalid` files. They are for putting back by hand,
+each into the file it came from: `config.toml.bak` and `config.toml.invalid` into `config.toml` when
+you have lost your settings (see [Troubleshooting](troubleshooting.md#i-lost-my-settings)),
+`tags.toml.invalid` into `tags.toml` and `tab_sets.toml.invalid` into `tab_sets.toml`. An `.invalid`
+file is one the app could not read, so correct its contents before you put it back.
 
 ### Stored on the PC (`%APPDATA%\nextfiler\`)
 
@@ -95,6 +99,7 @@ executable's folder**.
 | Registered connections (server name, user name, port, and so on) | SMB / SFTP / FTP / WebDAV / S3 / Seafile / MEGA |
 | Credentials such as passwords and keys | Those of the above for which you chose to save them |
 | Sign-in data (access tokens) | SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud |
+| Client secrets you registered in the Settings dialog (`google_drive_client_secret.dat`, `box_client_secret.dat`) | Google Drive / Box |
 | Records of the server identity accepted on the first connection | SFTP host keys, FTPS / WebDAV (HTTPS) certificates |
 
 Credentials and sign-in data are **encrypted and tied to your Windows account**, so they cannot be
