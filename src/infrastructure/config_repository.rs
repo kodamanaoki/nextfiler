@@ -477,7 +477,9 @@ input_history = [\"file:///C:/typed\"]
             "the unread key was written again:\n{saved}"
         );
         assert!(
-            !saved.lines().any(|line| line.trim_start().starts_with("history =")),
+            !saved
+                .lines()
+                .any(|line| line.trim_start().starts_with("history =")),
             "the unread key was written again:\n{saved}"
         );
         assert!(saved.contains("input_history"), "{saved}");
