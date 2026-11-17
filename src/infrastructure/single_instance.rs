@@ -1548,7 +1548,11 @@ mod tests {
     fn show_items_target_bare_server_opens_itself() {
         for raw in [r"\\HOST", r"\\HOST\"] {
             let (open, name) = show_items_target(Path::new(raw), no_archives);
-            assert_eq!(open, VirtualPath::from_physical(PathBuf::from(raw)), "{raw}");
+            assert_eq!(
+                open,
+                VirtualPath::from_physical(PathBuf::from(raw)),
+                "{raw}"
+            );
             assert_eq!(name, None, "{raw}");
         }
     }
