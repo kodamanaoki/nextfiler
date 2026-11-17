@@ -198,10 +198,10 @@ mode = "system"
 # command palette (:) shows the names of the commands it lists, but it lists only the commands
 # that can run where you are (see "Command names" under [keybindings] below).
 #
-# If you write context_menus (optional, #1440 / #1735), that registration also appears at the end
-# of the right-click menu. You can write "item" (on an item of the list), "background" (blank
-# space in the list) and "tree" (the folder tree), and if you write several side by side it
-# appears on all of them. If you do not write it, it is only in the Ctrl+U launcher, as before.
+# If you write context_menus (optional, #1440 / #1735 / #1734), that registration also appears at
+# the end of the right-click menu. You can write "item" (on an item of the list), "background"
+# (blank space in the list), "tree" (the folder tree) and "tab" (a tab), and if you write several
+# side by side it appears on all of them. If you do not write it, it is only in the Ctrl+U launcher, as before.
 #
 # If you write patterns (optional, #1358), that registration appears in the launcher and the
 # right-click menu only when it matches the target file name. How to write it is the same as
@@ -210,7 +210,8 @@ mode = "system"
 #
 # Only when launched from the "tree", the target of the macros is the **node you right-clicked**,
 # not the list ($F and $D are both that folder, $MF is that one item, and $O is the current
-# folder of the opposite pane).
+# folder of the opposite pane). Launched from a "tab", the target is the folder of the tab you
+# right-clicked, which is not necessarily the active tab.
 #
 # If you set per_item (optional, #1345) to true, it launches once for each checked item
 # (whereas $MF is "everything at once in a single run", this is "1 item = 1 process"). In each
@@ -403,7 +404,7 @@ mode = "system"
 # used, an item you delete is set aside in virtual-trash\ next to the exe, so that Undo can put
 # it back. virtual_trash_days is the number of days to keep set-aside items (default 7, max
 # 3650, 0 to not use it). virtual_trash_max_mb is the upper limit (MiB) on the total that can be
-# set aside in one deletion (default 1024). A deletion that exceeds it stops without deleting
+# set aside in one deletion (default 1024, 1 to 1048576; 0 is treated as 1). A deletion that exceeds it stops without deleting
 # anything and points you to Shift+Delete.
 # virtual_trash_days = 7
 # virtual_trash_max_mb = 1024
@@ -539,7 +540,7 @@ mode = "system"
 # --- Coloring by extension (#865) ------------------------------------------------------------
 # Changes the text color of the name in the list for each extension group, and shows items with
 # the hidden attribute dimmed. The color is applied to the name only, and the size and type
-# columns stay in the default color (only the Date Modified and Date Created columns can be
+# columns stay in the default color (only the Modified and Created columns can be
 # colored, on a separate axis; see age_colors / created_age_colors below).
 # If you do not write the section, coloring uses the built-in default palette (both are on by
 # default).
@@ -570,7 +571,7 @@ mode = "system"
 # suspicious_light = "#A3006E"
 # suspicious_dark  = "#FF82D1"
 #
-# Changes the text color of the "Date Modified" column by the time elapsed since the last update
+# Changes the text color of the "Modified" column by the time elapsed since the last update
 # (#1416). Newer ones are warmer and older ones are cooler. It is a different column from the
 # name color (coloring by extension), so both appear at the same time. Only this setting is off
 # by default (every file always falls into one of the bands, so turning it on changes the look
@@ -579,10 +580,10 @@ mode = "system"
 # below.
 # age_colors = true
 #
-# Applies the colors of the same bands to the "Date Created" column too (#1438). It can be
-# switched separately from Date Modified, and it uses the same colors as above, namely
+# Applies the colors of the same bands to the "Created" column too (#1438). It can be
+# switched separately from Modified, and it uses the same colors as above, namely
 # those of [file_colors.age_light] / [file_colors.age_dark] (so that the same "within 24 hours"
-# does not get a different color depending on the column). It is off by default, and the Date
+# does not get a different color depending on the column). It is off by default, and the
 # Created column itself is not shown by default, so until you show the column, enabling it does
 # not change the look.
 # created_age_colors = true
@@ -757,16 +758,20 @@ mode = "system"
 # OK.
 #
 # Format of a chord:
-#   - The modifiers are "Ctrl+" / "Alt+" / "Shift+" (case is ignored and the order is free).
+#   - The modifiers are "Ctrl+" (or "Control+") / "Alt+" / "Shift+" (case is ignored and the
+#     order is free).
 #   - Key names: letters A-Z / digits 0-9 / F1-F24 /
-#             Space, Delete(Del), Insert(Ins), Home, End, PageUp, PageDown /
-#             Enter, Tab, Esc, Backspace (these are reserved keys, so they cannot be used as the
+#             Space, Delete(Del), Insert(Ins), Home, End, PageUp(PgUp, Prior),
+#             PageDown(PgDn, Next) /
+#             Enter(Return), Tab, Esc(Escape), Backspace (these are reserved keys, so they cannot be used as the
 #             first stroke. In the second stroke of a two-stroke binding you can write
 #             Enter / Tab / Backspace) /
 #             Left, Right, Up, Down /
-#             the symbols \ : ^ / (you can also write Backslash, Colon, Caret, Slash).
-#   - The symbol keys (\ : ^) assume the legends of a Japanese (JIS) layout. On an English (ANSI)
-#     layout, the legend of the same physical key may differ.
+#             the symbols \ : ^ / = (you can also write Backslash, Colon, Caret, Slash,
+#             Equal(Equals)).
+#   - The symbol keys (\ : ^) assume the legends of a Japanese (JIS) layout, and = the legend of
+#     a US layout (the ; key on JIS). On an English (ANSI) layout, the legend of the same physical
+#     key may differ.
 #
 # Behavior:
 #   - When you write a chord, that chord is "redefined" in every focus context (the default
@@ -912,8 +917,8 @@ mode = "system"
 #
 # Even if you reorder the registrations in the Settings dialog, the same key keeps launching the
 # same registration (what the binding remembers is the alias, not the order). If you rewrite the
-# alias or delete the registration, that key tells you "The user command it is assigned to was
-# not found".
+# alias or delete the registration, that key tells you "The user command bound to this key no
+# longer exists".
 #
 # --- Per-context bindings (#1351) ---
 #

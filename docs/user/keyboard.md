@@ -28,7 +28,7 @@ For what each feature does and how to call it, see the [Feature guide](features.
 | `Ctrl+B` | Chooses from the list of bookmarks and moves there |
 | `F5` | Reloads the display to the latest state |
 | `Ctrl+Home` / `Ctrl+End` | Moves the cursor to the very top / bottom of the list (marks do not change; in the tree, to the first / last folder) |
-| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar (only while shown) → tree → left → right) |
+| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar → tree → left → right → preview, then back to the start; the command bar, folder bar, tree and preview only while shown) |
 | `F6` | Moves to the opposite pane (when in dual pane; it does not change the place, only the side being operated. It works even while typing in the address bar) |
 
 ### While typing a path in the address bar
@@ -47,8 +47,8 @@ of the name also appear). Only while the candidates are open, the following keys
 While the candidates are closed, `↑` fills in the history of places and `↓` the bookmarks, in order
 (as before). No candidates appear in Google Drive, Box or inside archives.
 
-In the input field, `Ctrl+Backspace` deletes one segment at a time back to the previous path
-separator (`\` or `/`).
+In the input field, `Ctrl+Backspace` deletes one segment at a time back to the previous
+separator (`\`, `/`, a space, a tab or `:`). When text is selected, it deletes only the selection.
 
 ### The same completion works in dialogs where you enter a destination
 
@@ -363,7 +363,7 @@ with the method described later. What each of these features does is explained i
 | Copy Folder Path (the folder you are viewing) | `copy-parent-path` |
 | Toggle Grid/Details View | `toggle-grid` |
 | Open in File Explorer | `open-in-explorer` |
-| Open Settings | `settings` |
+| Settings | `settings` |
 | Toggle last pattern mark (meaningful right after confirming with `G`) | `mark-pattern-toggle` |
 | Mark by folder comparison (in dual pane) | `compare-mark` |
 | Toggle Details Pane | `toggle-info-pane` |
@@ -407,7 +407,7 @@ with the method described later. What each of these features does is explained i
 
 In *Customize > Key bindings* in the Settings dialog, you can check the current bindings as a list
 and edit them as they are. You can narrow by command name or key, press the key you want to assign
-for real and have it captured with "Add...", remove with "Delete", and go back with "Reset" and
+for real and have it captured with "Add...", remove with "Remove", and go back with "Reset" and
 "Reset all". With "Applies in", you can choose both the list and the tree, the list only, or the tree
 only (list-only and tree-only commands cannot be chosen). "OK" cannot be pressed for a key that
 cannot be changed or a key that cannot be written in the settings. If you press a key already
@@ -442,7 +442,7 @@ after you restart NextFiler).
 
 ### How to write keys
 
-- The modifier keys are `Ctrl+` / `Alt+` / `Shift+` (case and order are free).
+- The modifier keys are `Ctrl+` (or `Control+`) / `Alt+` / `Shift+` (case and order are free).
 - Key names are the letters `A` to `Z`, the digits `0` to `9`, `F1` to `F24`,
   `Space` `Delete` `Insert` `Home` `End` `PageUp` `PageDown`,
   `Enter` `Tab` `Esc` `Backspace` (these 4 are "keys that cannot be changed", so even with a modifier
@@ -450,6 +450,9 @@ after you restart NextFiler).
   stroke of a two-stroke key. `Esc` is used for canceling, so it cannot be written as the second
   stroke either),
   `Left` `Right` `Up` `Down`, and the symbols `\` `:` `^` `/` `=`.
+- These other spellings are accepted too: `Del` `Ins` `PgUp` `Prior` (= `PageUp`), `PgDn` `Next`
+  (= `PageDown`), `Return` (= `Enter`), `Escape` (= `Esc`), and `Backslash` `Colon` `Caret` `Slash`
+  `Equal` `Equals` for the symbols.
 - You can assign the same operation to several keys.
 - A command name is the same as the name shown next to a candidate in the command palette (`:`).
   Case and the separators `-` and `_` are not distinguished. Short aliases (`cp`, `info` and so on)
