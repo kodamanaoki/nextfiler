@@ -3108,6 +3108,8 @@ differs in the following points.
   goes back to the location of the outermost archive that has an entity.
 - The substance is the same job as the ordinary [Copy](#copy), so the progress, the overwrite
   confirmation, [Undo](#undo) and the following of tags all work by the same rules as Copy.
+- **A destination folder that does not exist is created with its parents**, as for [Copy](#copy)
+  (#3098). Undo removes only the items taken out; the created folder stays.
 - The "Skip the top folder if the archive contains only one" checkbox **does not appear**. Since the user
   names the items, silently peeling the selected folder goes against the intent. If there is a hierarchy
   to remove, enter it and select again.
