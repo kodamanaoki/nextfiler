@@ -1777,3 +1777,113 @@ fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
         "the content of the existing item must not be lost"
     );
 }
+
+/// Runs one link creation on the real local FS in `HardOrJunction` mode and returns the result of
+/// the completion notification.
+fn create_links_on_local_fs(sources: Vec<PathBuf>, dest_dir: PathBuf) -> Result<(), String> {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let names = sources
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let items = TransferSource::all_from(sources, names, &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    mgr.request_create_links(
+        items,
+        dest_dir,
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    let completions = notifier.completions.lock().unwrap();
+    completions.last().expect("a completion").1.clone()
+}
+
+/// A link into a folder that does not exist creates the folder with its parents, as copy / move
+/// and extraction do (#3097). Before the fix the hard link failed with os error 3.
+#[test]
+fn a_link_into_a_missing_folder_creates_it_with_its_parents() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src = dir.path().join("a.txt");
+    std::fs::write(&src, b"source").unwrap();
+    let dest = dir.path().join("new").join("sub");
+
+    let result = create_links_on_local_fs(vec![src], dest.clone());
+
+    assert!(result.is_ok(), "the link creation must succeed: {result:?}");
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"source");
+}
+
+/// The same for a folder source, which becomes a junction: its container is made with
+/// `create_dir(link_path)`, which also fails without the parent (#3097).
+#[test]
+fn a_folder_link_into_a_missing_folder_creates_it_as_a_junction() {
+    use std::os::windows::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src = dir.path().join("d");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("inner.txt"), b"inner").unwrap();
+    let dest = dir.path().join("new").join("sub");
+
+    let result = create_links_on_local_fs(vec![src], dest.clone());
+
+    assert!(
+        result.is_ok(),
+        "the junction creation must succeed: {result:?}"
+    );
+    let link = dest.join("d");
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    assert_ne!(
+        std::fs::symlink_metadata(&link).unwrap().file_attributes() & 0x400,
+        0,
+        "the item at the destination is a reparse point"
+    );
+    assert_eq!(std::fs::read(link.join("inner.txt")).unwrap(), b"inner");
+}
+
+/// The folder is created right before the first link, not up front: a run that stops on its first
+/// source leaves no empty folder behind (#3097).
+#[test]
+fn a_first_source_failure_leaves_no_destination_folder() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let missing_src = dir.path().join("missing.txt");
+    let dest = dir.path().join("new");
+
+    let result = create_links_on_local_fs(vec![missing_src], dest.clone());
+
+    assert!(result.is_err(), "a missing source must fail");
+    assert!(!dest.exists(), "no destination folder is created");
+}
+
+/// An existing destination gets no `create_dir` call (#3097) — the creation is only for a
+/// destination that is certainly absent.
+#[test]
+fn an_existing_destination_is_not_created_again() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.dir_paths.lock().unwrap().push(PathBuf::from("C:\\dst"));
+    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+    let (mgr, notifier) = manager(OverwriteChoice::Cancel);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let calls = fs.get_calls();
+    assert_eq!(create_link_calls(&calls).len(), 1, "the link is created");
+    assert!(
+        !calls.iter().any(|c| matches!(c, CallLog::CreateDir(..))),
+        "no folder is created at an existing destination: {calls:?}"
+    );
+}

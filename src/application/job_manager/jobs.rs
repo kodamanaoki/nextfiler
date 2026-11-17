@@ -2063,6 +2063,30 @@ fn link_presence(
     }
 }
 
+/// Creates the link destination `dest_dir` with its parents when it is certainly absent (#3097).
+///
+/// Only [`AppError::PathNotFound`] ("certainly absent") leads to the creation. An existing item,
+/// or a lookup that cannot decide, is left to `create_link` as before, so an existing destination
+/// gets no extra write. A destination with no parent or no name (a drive root) is not created.
+fn ensure_link_dest_dir(
+    w: &dyn crate::domain::file_system::WritableFileSystem,
+    dest_fs: &dyn FileSystem,
+    dest_dir: &std::path::Path,
+) -> Result<(), AppError> {
+    if !matches!(dest_fs.get_item(dest_dir), Err(AppError::PathNotFound(_))) {
+        return Ok(());
+    }
+    let (Some(parent), Some(name)) = (dest_dir.parent(), dest_dir.file_name()) else {
+        return Ok(());
+    };
+    match w.create_dir(parent, &name.to_string_lossy(), None) {
+        Ok(_) => Ok(()),
+        // Another process created it between the lookup and the creation.
+        Err(AppError::AlreadyExists(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// A job that creates links (symbolic links / hard links / junctions) (#1342).
 ///
 /// The results are written **regardless of success or failure** (it relies on the contract that
@@ -2076,6 +2100,10 @@ fn link_presence(
 /// done by [`replace_existing_with_link`] in an **order that does not lose the existing item even
 /// if the creation fails**, and a request to replace the link target itself is refused with
 /// [`AppError::LinkReplacesSource`].
+///
+/// A destination folder that does not exist is created with its parents, as copy / move and
+/// extraction do and as the destination dialogs promise (#3097). Undo removes only the links; the
+/// created folder stays, as it does after undoing a copy into a new folder.
 pub struct CreateLinksJob {
     pub items: Vec<TransferSource>,
     pub dest_dir: PathBuf,
@@ -2122,6 +2150,10 @@ impl FileJob for CreateLinksJob {
         // The paths of the links whose replacement succeeded (#2380).
         let mut overwritten: Vec<PathBuf> = Vec::new();
         let mut error = None;
+        // Whether the destination folder has been checked (and created if missing) (#3097). It is
+        // done right before the first fresh link rather than up front, so that a run that stops on
+        // its first source, or is cancelled, leaves no empty folder behind.
+        let mut dest_ensured = false;
 
         for (i, item) in self.items.iter().enumerate() {
             if ctx
@@ -2200,17 +2232,27 @@ impl FileJob for CreateLinksJob {
 
             let kind = self.mode.kind_for(is_dir);
             let outcome = match placement {
-                LinkPlacement::Fresh(link_name) => w
-                    .create_link(&self.dest_dir, &link_name, &item.path, kind)
-                    .map(|link| {
-                        let identity = self
-                            .dest_fs
-                            .get_item(&link)
-                            .ok()
-                            .as_ref()
-                            .and_then(LinkIdentity::of);
-                        (link, identity)
-                    }),
+                LinkPlacement::Fresh(link_name) => {
+                    if !dest_ensured {
+                        if let Err(e) =
+                            ensure_link_dest_dir(w, self.dest_fs.as_ref(), &self.dest_dir)
+                        {
+                            error = Some(e);
+                            break;
+                        }
+                        dest_ensured = true;
+                    }
+                    w.create_link(&self.dest_dir, &link_name, &item.path, kind)
+                }
+                .map(|link| {
+                    let identity = self
+                        .dest_fs
+                        .get_item(&link)
+                        .ok()
+                        .as_ref()
+                        .and_then(LinkIdentity::of);
+                    (link, identity)
+                }),
                 LinkPlacement::Replace {
                     existing,
                     existing_is_plain_dir,
