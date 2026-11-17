@@ -1558,13 +1558,17 @@ mod tests {
     }
 
     /// #3057: argv normalization keeps a bare server UNC a server (`GetFullPathNameW` only turns the
-    /// slashes around), so the classification above sees the same shape.
+    /// slashes around), so the classification above sees the same shape. The spelling is compared
+    /// as a string: `PathBuf` equality goes by components, under which `//HOST`, `\\HOST` and
+    /// `\\HOST\` are all equal.
     #[test]
     fn normalize_args_keeps_bare_server_unc() {
         use std::ffi::OsString;
-        assert_eq!(
-            normalize_args(vec![OsString::from(r"\\HOST"), OsString::from("//HOST")]),
-            vec![PathBuf::from(r"\\HOST"), PathBuf::from(r"\\HOST")]
-        );
+        let normalized = normalize_args(vec![OsString::from(r"\\HOST"), OsString::from("//HOST")]);
+        let spelled: Vec<_> = normalized.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(spelled, [r"\\HOST", r"\\HOST"]);
+        for path in &normalized {
+            assert_eq!(unc_server_root(path).as_deref(), Some("HOST"), "{path:?}");
+        }
     }
 }
