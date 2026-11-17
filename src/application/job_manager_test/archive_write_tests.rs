@@ -5,7 +5,7 @@
 //! batch, these tests guarantee that the rewrite happens once no matter how many items are carried,
 //! and that the archive is left unchanged if the transfer fails.
 
-use super::super::{FileJob, JobContext, MoveJob, TransferSource, cross_fs_copy_items};
+use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferSource, cross_fs_copy_items};
 use crate::domain::archive_provider::ArchiveProvider;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileSystem, ProgressInfo};
@@ -14,7 +14,7 @@ use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::infrastructure::zip_edit::tests::replace_count;
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
-use crate::tests::mocks::FixedChoiceDelegate;
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, GetItemStep, MockFileSystem};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -396,4 +396,159 @@ fn self_move_across_two_instances_of_the_same_archive_keeps_the_entry() {
             ("b.txt".to_string(), b"BBB".to_vec())
         ]
     );
+}
+
+// --- A missing destination of a copy / move out of an archive (#3098) ---
+
+fn zip_sources(src_fs: &Arc<dyn FileSystem>, names: &[&str]) -> Vec<TransferSource> {
+    names
+        .iter()
+        .map(|n| TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            path: PathBuf::from(n),
+            name: n.to_string(),
+            fs: src_fs.clone(),
+            rel_dir: Vec::new(),
+        })
+        .collect()
+}
+
+/// Runs `CopyJob` once with an always-overwrite delegate.
+fn run_copy(
+    items: Vec<TransferSource>,
+    dest: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let job = CopyJob {
+        items,
+        dest,
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx)
+}
+
+/// Taking items out of an open archive into a folder that does not exist creates it with its
+/// parents and lands the items (#3098). Without the creation the streaming copy writes into a
+/// missing folder and fails with os error 3.
+#[test]
+fn copy_from_zip_into_a_missing_folder_creates_it_with_its_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("src.zip");
+    make_zip(&zip, &[("a.txt", b"AAA"), ("d/inner.txt", b"III")]);
+    let out = dir.path().join("new").join("sub");
+
+    let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let result = run_copy(
+        zip_sources(&src_fs, &["a.txt", "d"]),
+        out.clone(),
+        Arc::new(LocalFileSystem::new()),
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"AAA");
+    assert_eq!(
+        std::fs::read(out.join("d").join("inner.txt")).unwrap(),
+        b"III"
+    );
+}
+
+/// The same for a move out of a writable archive (#3098): the item lands in the created folder and
+/// leaves the archive.
+#[test]
+fn move_from_zip_into_a_missing_folder_creates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("src.zip");
+    make_zip(&zip, &[("a.txt", b"AAA"), ("c.txt", b"CCC")]);
+    let out = dir.path().join("new").join("sub");
+
+    let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let result = run_move(
+        vec![(PathBuf::from("a.txt"), src_fs)],
+        out.clone(),
+        Arc::new(LocalFileSystem::new()),
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"AAA");
+    assert_eq!(read_all(&zip), vec![("c.txt".to_string(), b"CCC".to_vec())]);
+}
+
+/// Runs a copy of `a.txt` out of a zip into `C:\dst` on a mock destination and returns the
+/// destination's `create_dir` calls. The test prepares how `get_item(C:\dst)` answers.
+fn copy_from_zip_into_mock_dst(dest: &Arc<MockFileSystem>) -> Vec<CallLog> {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("src.zip");
+    make_zip(&zip, &[("a.txt", b"AAA")]);
+    let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let _ = run_copy(
+        zip_sources(&src_fs, &["a.txt"]),
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+    );
+    dest.get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::CreateDir(..)))
+        .collect()
+}
+
+/// An existing destination (the mock answers `Ok` for `C:\dst`) gets no `create_dir` (#3098) —
+/// fails if the destination is created unconditionally.
+#[test]
+fn copy_from_zip_into_an_existing_folder_does_not_create_it_again() {
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    dest.dir_paths.lock().unwrap().push(PathBuf::from("C:\\dst"));
+
+    let calls = copy_from_zip_into_mock_dst(&dest);
+
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+/// A certainly absent destination (`PathNotFound`) is created exactly once on the mock (#3098).
+#[test]
+fn copy_from_zip_into_a_certainly_absent_folder_creates_it_once() {
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    dest.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+
+    let calls = copy_from_zip_into_mock_dst(&dest);
+
+    assert_eq!(
+        calls,
+        vec![CallLog::CreateDir(PathBuf::from("C:\\"), "dst".to_string())]
+    );
+}
+
+/// A lookup that cannot decide (an error other than `PathNotFound`) creates nothing and leaves the
+/// outcome to the write, as for links (#3097 / #3098) — fails if the check is widened to any error.
+#[test]
+fn an_undecided_destination_lookup_creates_nothing_before_the_copy() {
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    dest.script_get_item(
+        PathBuf::from("C:\\dst"),
+        vec![GetItemStep::Fail("lookup failed".to_string())],
+    );
+
+    let calls = copy_from_zip_into_mock_dst(&dest);
+
+    assert!(calls.is_empty(), "{calls:?}");
 }

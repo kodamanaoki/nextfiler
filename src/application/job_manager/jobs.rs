@@ -2063,23 +2063,32 @@ fn link_presence(
     }
 }
 
-/// Creates the link destination `dest_dir` with its parents when it is certainly absent (#3097).
+/// Creates the destination folder `dest_dir` with its parents when it is certainly absent — link
+/// creation (#3097) and the streaming arm of copy / move (#3098).
 ///
 /// Only [`AppError::PathNotFound`] ("certainly absent") leads to the creation. An existing item,
-/// or a lookup that cannot decide, is left to `create_link` as before, so an existing destination
-/// gets no extra write. A destination with no parent or no name (a drive root) is not created.
-fn ensure_link_dest_dir(
-    w: &dyn crate::domain::file_system::WritableFileSystem,
+/// or a lookup that cannot decide, is left to the write that follows as before, so an existing
+/// destination gets no extra write. A destination with no parent or no name (a drive root, the
+/// root of an archive) is not created, and neither is a folder inside an archive (the archive FS
+/// reports a missing entry as `ArchiveError`, not `PathNotFound`). The parents come from the FS's
+/// `create_dir` (the local FS creates them; `crud::create_dir`).
+///
+/// The native arm of copy / move does not come here: the local FS creates a missing destination
+/// itself before handing the transfer to the shell (`transfer::copy_items`).
+pub(super) fn ensure_dest_dir_if_absent(
     dest_fs: &dyn FileSystem,
     dest_dir: &std::path::Path,
 ) -> Result<(), AppError> {
     // Matched without `root_cause()` on purpose: only a measured absence counts, and a wrapped
-    // (`Unresolved`) lookup is not a measurement, so it is left to `create_link` as undecided.
+    // (`Unresolved`) lookup is not a measurement, so it is left to the write as undecided.
     if !matches!(dest_fs.get_item(dest_dir), Err(AppError::PathNotFound(_))) {
         return Ok(());
     }
     let (Some(parent), Some(name)) = (dest_dir.parent(), dest_dir.file_name()) else {
         return Ok(());
+    };
+    let Some(w) = dest_fs.as_writable() else {
+        return Err(unsupported_write_err());
     };
     match w.create_dir(parent, &name.to_string_lossy(), None) {
         Ok(_) => Ok(()),
@@ -2237,7 +2246,7 @@ impl FileJob for CreateLinksJob {
                 LinkPlacement::Fresh(link_name) => {
                     if !dest_ensured {
                         if let Err(e) =
-                            ensure_link_dest_dir(w, self.dest_fs.as_ref(), &self.dest_dir)
+                            ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest_dir)
                         {
                             error = Some(e);
                             break;
@@ -3482,6 +3491,8 @@ impl FileJob for CopyJob {
         // been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
+            // Whether the missing destination has been created for the streaming arm (#3098).
+            let mut dest_ensured = false;
             // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
@@ -3636,6 +3647,13 @@ impl FileJob for CopyJob {
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
+                    // The streaming copy writes into `dest` without creating it, so a missing
+                    // destination is created here, once per job (#3098; the native arm's FS
+                    // creates it itself). A copy out of an open archive comes here.
+                    if !dest_ensured {
+                        ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                        dest_ensured = true;
+                    }
                     let src_fs_for_undo = src_fs.clone();
                     let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
@@ -4171,6 +4189,9 @@ impl FileJob for MoveJob {
         // never been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
+            // Whether the missing destination has been created for the streaming arm (#3098; the
+            // same as Copy).
+            let mut dest_ensured = false;
             // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
@@ -4281,6 +4302,12 @@ impl FileJob for MoveJob {
                         &dest_names,
                         &dest,
                     )?;
+                    // A missing destination is created once per job (#3098; the same as Copy). It
+                    // stays after the self-move refusal above, which writes nothing.
+                    if !dest_ensured {
+                        ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                        dest_ensured = true;
+                    }
                     // Between different FSs, or within the same FS that does not support native
                     // transfer, copy first and then delete "only the successfully copied items"
                     // from the source FS (so that uncopied items are not deleted on a partial
