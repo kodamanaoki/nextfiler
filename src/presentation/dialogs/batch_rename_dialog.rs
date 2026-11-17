@@ -1412,6 +1412,7 @@ fn scan_items(
                 is_virtual,
                 thumb_size: 0,
                 entry_fs: None,
+                remote_icon_mime: None,
             };
             match resolver.resolve(&item, RoleKind::Metadata) {
                 Ok(RoleValue::Metadata(m)) => m,

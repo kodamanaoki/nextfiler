@@ -117,6 +117,18 @@ fn build_role_item_with(
         }
         _ => None,
     };
+    // Ask the registration once: registered -> the name carries the extension (#3066); unregistered
+    // -> the icon is taken from the Drive API by MIME (#3067).
+    let google_ext = item
+        .subkind
+        .and_then(crate::domain::file_system::ItemSubkind::google_icon_extension);
+    let ext_registered = google_ext.is_some_and(registered);
+    let remote_icon_mime = match (google_ext, ext_registered) {
+        (Some(_), false) => item
+            .subkind
+            .and_then(crate::domain::file_system::ItemSubkind::google_icon_mime),
+        _ => None,
+    };
     Some(crate::application::roles_updater::RoleItem {
         index: stable_id,
         path: item.path.clone(),
@@ -126,12 +138,13 @@ fn build_role_item_with(
         name: crate::infrastructure::system_icon::icon_lookup_name_with(
             &item.name,
             item.subkind,
-            registered,
+            |_| ext_registered,
         )
         .into_owned(),
         is_virtual,
         thumb_size,
         entry_fs,
+        remote_icon_mime,
     })
 }
 
@@ -1804,5 +1817,51 @@ mod tests {
         );
         let role = build_role_item(0, &plain, &current, 96, None).expect("role item");
         assert_eq!(role.name, "メモ");
+    }
+
+    /// The remote icon MIME is set only for a Google-native item whose extension is unregistered.
+    /// Fails if it is set when registered, missing when unregistered, or set for an ordinary file.
+    #[test]
+    fn build_role_item_sets_remote_mime_only_when_extension_unregistered() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::{FileType, ItemSubkind};
+        use crate::domain::google_export::GoogleNativeKind;
+
+        let current = VirtualPath::Physical(PathBuf::from("C:\\work"));
+        let doc = FileItem::new(
+            "メモ".to_string(),
+            PathBuf::from("gdrive://DOC"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+        .with_subkind(Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)));
+        let role = |registered: bool| {
+            build_role_item_with(0, &doc, &current, 96, None, |_| registered).expect("role item")
+        };
+        let registered = role(true);
+        assert_eq!(registered.remote_icon_mime, None);
+        assert_eq!(registered.name, "メモ.gdoc");
+        let unregistered = role(false);
+        assert_eq!(
+            unregistered.remote_icon_mime,
+            Some("application/vnd.google-apps.document")
+        );
+        assert_eq!(unregistered.name, "メモ");
+
+        let plain = FileItem::new(
+            "メモ".to_string(),
+            PathBuf::from("gdrive://DOC"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        for reg in [true, false] {
+            let r =
+                build_role_item_with(0, &plain, &current, 96, None, |_| reg).expect("role item");
+            assert_eq!(r.remote_icon_mime, None);
+        }
     }
 }

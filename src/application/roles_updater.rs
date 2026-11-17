@@ -122,6 +122,9 @@ pub struct RoleItem {
     /// items outside an archive. The reason for carrying per-view information in the per-item input
     /// is the same as for `thumb_size` (#1445).
     pub entry_fs: Option<RoleEntryFs>,
+    /// The Google-native MIME type whose icon is taken from the Drive API because no handler
+    /// registers its extension on this machine (#3067). `None` everywhere else.
+    pub remote_icon_mime: Option<&'static str>,
 }
 
 /// The contents of [`RoleItem::entry_fs`]. The FS handle for reading an entry inside an archive.
@@ -592,6 +595,7 @@ mod tests {
             is_virtual: false,
             thumb_size: 0,
             entry_fs: None,
+            remote_icon_mime: None,
         }
     }
 

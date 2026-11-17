@@ -657,6 +657,7 @@ mod tests {
                 is_virtual: true,
                 thumb_size: 96,
                 entry_fs: Some(RoleEntryFs(held.clone())),
+                remote_icon_mime: None,
             }],
             |_| {},
         );

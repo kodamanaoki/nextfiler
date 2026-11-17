@@ -1729,6 +1729,7 @@ impl TreeController {
                 // requested size is needed.
                 thumb_size: 0,
                 entry_fs: None,
+                remote_icon_mime: None,
             };
             let job_id = jm.request_role_resolve(
                 crate::application::roles_updater::TREE_VIEW_ID,

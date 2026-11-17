@@ -626,6 +626,7 @@ mod tests {
             is_virtual: false,
             thumb_size,
             entry_fs: None,
+            remote_icon_mime: None,
         }
     }
 
@@ -790,6 +791,7 @@ mod tests {
             is_virtual: true,
             thumb_size: 0,
             entry_fs: None,
+            remote_icon_mime: None,
         };
         let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
         assert!(
@@ -813,6 +815,7 @@ mod tests {
             is_virtual: true,
             thumb_size: 96,
             entry_fs: Some(EntryFs(fs)),
+            remote_icon_mime: None,
         }
     }
 
