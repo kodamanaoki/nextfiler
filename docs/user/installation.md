@@ -83,9 +83,11 @@ items with comments, so copy it under the name `config.toml` and keep only the i
 change (you do not need to write all of them). The same file is also in the
 [repository](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example).
 
-The app never reads `config.toml.bak` or the `.invalid` files. They are for putting back into
-`config.toml` by hand when you have lost your settings. For details, see
-[Troubleshooting](troubleshooting.md#i-lost-my-settings).
+The app never reads `config.toml.bak` or the `.invalid` files. They are for putting back by hand,
+each into the file it came from: `config.toml.bak` and `config.toml.invalid` into `config.toml` when
+you have lost your settings (see [Troubleshooting](troubleshooting.md#i-lost-my-settings)),
+`tags.toml.invalid` into `tags.toml` and `tab_sets.toml.invalid` into `tab_sets.toml`. An `.invalid`
+file is one the app could not read, so correct its contents before you put it back.
 
 ### Stored on the PC (`%APPDATA%\nextfiler\`)
 
