@@ -1,7 +1,9 @@
 use crate::domain::virtual_path::VirtualPath;
 
 /// Manages the back/forward stack of navigation.
-/// Input history and persistence are the job of `HistoryManager` and are not handled here.
+/// Input history is the job of `HistoryManager`. The stack itself is not persisted: it lives as
+/// long as its tab (a duplicated or reopened tab carries a copy) and is not kept across a restart
+/// (#3059).
 pub struct NavigationHistory {
     stack: Vec<VirtualPath>,
     index: usize,
@@ -117,7 +119,8 @@ impl NavigationHistory {
         self.index < self.stack.len() - 1
     }
 
-    /// Returns the whole stack and the index (for persistence).
+    /// Returns the whole stack and the index (for the history list, copying the stack to another
+    /// tab, and planning where a back / forward lands).
     pub fn as_slice_with_index(&self) -> (&[VirtualPath], usize) {
         (&self.stack, self.index)
     }

@@ -642,7 +642,7 @@ dispatch" already proven with `ArchiveProvider`, so adding a scheme is completed
 | `path_resolver.rs`       | Resolving and normalizing path strings                                                    |
 | `cloud_file_systems.rs`  | The slot store of created cloud file systems (`CloudFileSystems`). The dependencies needed to create pseudo-root file systems (bookmarks, Pinned, the settings store) are also injected at startup, and the router refers to them from here |
 | `ancestry.rs`            | Builds the sequence "topmost ancestor → … → itself" from a `VirtualPath` (#676). The tree's automatic expansion and the breadcrumbs use the same sequence |
-| `navigation_history.rs`  | The back/forward stack of navigation. Persistence and input history are the job of `history_manager.rs` and are not handled here |
+| `navigation_history.rs`  | The back/forward stack of navigation, held per tab and not persisted (#3059). Input history is the job of `history_manager.rs` |
 | `sharing_url_resolver.rs`| Resolves the sharing link URLs of SharePoint / OneDrive / Dropbox to canonical URLs through the FS (anything that is not a sharing link passes through. The decision is the single domain function `is_opaque_sharing_location()`) |
 | `item_location.rs`       | Turns one item of a list into a canonical URL usable for storing and matching (#657 / #1317). It also holds the decision `is_cross_fs_listing`, which tells whether a synthetic list whose items come from different file systems per item (`pinned://` / `sync://` / `tag://{id}`) |
 

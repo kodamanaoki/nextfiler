@@ -75,7 +75,9 @@ pub const MIGRATIONS: &[Migration] = &[
 ///   identical through the conversion are folded here (the first one — the newer one — is kept).
 ///
 /// `history.history` / `history.current_index` are not targets: nothing reads them, and loading
-/// drops them (#3059). `pinned_folders` is not a target. `PinnedFolderManager::load_state` normalizes with
+/// drops them (#3059).
+///
+/// `pinned_folders` is not a target. `PinnedFolderManager::load_state` normalizes with
 /// `from_string().to_canonical_url()` on load, so even if the old spelling is read it is aligned
 /// to the new one and written back on the next save. Pane paths and tabs are only resolved with
 /// `from_string` and are not used as equality keys, so they need no conversion either.
