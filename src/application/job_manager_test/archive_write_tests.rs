@@ -517,7 +517,10 @@ fn copy_from_zip_into_mock_dst(dest: &Arc<MockFileSystem>) -> Vec<CallLog> {
 #[test]
 fn copy_from_zip_into_an_existing_folder_does_not_create_it_again() {
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    dest.dir_paths.lock().unwrap().push(PathBuf::from("C:\\dst"));
+    dest.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\dst"));
 
     let calls = copy_from_zip_into_mock_dst(&dest);
 
