@@ -202,7 +202,7 @@ How deletion is handled differs by service.
 | pCloud | Goes into the service's trash | **Cannot be undone** |
 | MEGA | **Deleted permanently** (a normal delete goes into MEGA's trash) | Can be undone (for a normal delete) |
 
-- On OneDrive, SharePoint, Dropbox, Box and pCloud, pressing `Shift+Delete` runs a normal delete.
+- On OneDrive, SharePoint, Dropbox, Box, pCloud and Seafile, pressing `Shift+Delete` runs a normal delete.
   This is so that an item that can be restored from the service's trash is not described as
   "cannot be restored".
 - For deletions that Undo cannot restore (pCloud, a Dropbox folder with more than 100 items inside,
@@ -254,7 +254,7 @@ LZH / LHA is a format that cannot carry encoding information, so it is **read as
 (regardless of the setting, because most LZH files were made with Japanese tools).
 
 **To fix just that one archive**, select the archive or open it, then choose "Archive File Name
-Encoding..." from the *View* menu or the right-click menu. When you choose again from the
+Encoding…" from *View > Archive* or the right-click menu. When you choose again from the
 candidates, both the list display and the extracted file names switch on the spot. This is the easy
 way when, for example, you open a Chinese or Korean ZIP in a Japanese environment. **LZH / LHA can
 be chosen again the same way** (here it applies only to viewing the contents; extracting LZH itself
@@ -280,7 +280,7 @@ if you open it again, you are asked again.
 
 **When the list appears but the preview stops at "… is password protected. Enter the password from
 View › Archive › "Enter Archive Password" to read it"** (a ZIP / 7z / RAR with only the contents encrypted),
-open the inside of the archive and choose "Enter Archive Password..." from *View > Archive* or the
+open the inside of the archive and choose "Enter Archive Password…" from *View > Archive* or the
 right-click menu, and store the password. When you store it, the preview is read again on the spot.
 You can also store it by selecting one archive in an ordinary folder and running it (in that case, or
 when the preview is collapsed, only "Password for … stored for this session" appears and the screen
@@ -310,7 +310,7 @@ Notes:
   inner archive's name is unusual and "Archive name too unusual for a password" appears, take it
   out and then open it).
 - tar-family / LZH / CAB / ISO are formats with no encryption. For these, "Enter Archive Password"
-  does not appear in the right-click menu, and if you choose it from the *View* menu, "This format
+  does not appear in the right-click menu, and if you choose it from *View > Archive*, "This format
   does not take a password" appears.
 
 ## Romaji search (migemo) does not work
@@ -382,7 +382,7 @@ following.
   network, device)
 - What you did and what happened
 - If the app closed by itself, the matching part of `logs\nextfiler.log`
-  ([The app closed unexpectedly](#the-app-closed-unexpectedly))
+  ([The app closed unexpectedly](#the-app-closed-unexpectedly)); write it in the "Notes" field
 
 Do not post security problems in a public Issue; report them by the method in
 [SECURITY.md](https://github.com/kodamanaoki/nextfiler/blob/main/SECURITY.md).

@@ -274,9 +274,10 @@ dialog opens again with a message asking for the code.)
 - Deleting a connection also closes the session on the server (a MEGA session is separate for each
   connection and does not affect sign-ins of other apps or browsers).
 
-A connection target you have connected to once is saved, and from "Manage Connections..." (for SMB,
-"Manage SMB Connections...") you can list, edit, disconnect and delete it. When you disconnect or
-delete it, the tabs that had that connection target open (including background tabs) go back to
+A connection target you have connected to once is saved, and from "Manage Connections..." you can list,
+edit, disconnect and delete it. For SMB, "Manage SMB Connections..." has "New Connection...",
+"Reconnect" and "Disconnect & Remove" (there is no edit). When you disconnect or delete it, the
+tabs that had that connection target open (including background tabs) go back to
 Home. The same happens when you sign out of a cloud service.
 
 ## Connecting a phone or camera (USB)

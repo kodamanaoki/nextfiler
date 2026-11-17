@@ -268,7 +268,7 @@ in this order, and a later stage sees the result of the earlier one:
 2. **Replace** - replaces a search string by plain text, by a wildcard, or by a regular
    expression, with or without matching case.
 3. **Pad** - zero-pads the numbers in names so that they have the same number of digits.
-4. **Case** - unchanged, UPPERCASE, lowercase or Title Case.
+4. **Convert** - Unchanged, UPPERCASE, lowercase or Title Case.
 
 **How to call it.** *File > Batch Rename...*, or `batch-rename` in the command palette (aliases
 `bulk-rename` and `bulk`). It has no key of its own, but `R` (and `F2`) with several items selected
@@ -850,8 +850,8 @@ and the rest are in the "..." menu at the right end. You choose which commands g
 
 **Good to know.**
 
-- The default buttons are Back, Forward, Up, Copy, Move, Rename and Delete. New Folder, Grid view,
-  Hidden files, Select All and Attributes are in the "..." menu.
+- The default buttons are Back, Forward, Up, Copy, Move, Rename and Delete. New Folder, Toggle
+  Grid/Details View, Toggle Hidden Files, Select All and Change Attributes are in the "..." menu.
 - A button is dimmed when its command cannot run in the current situation, for example when
   nothing is selected. The same rules apply to the menu and the palette.
 - You can place any command from the palette, a command you registered yourself, or a separator
