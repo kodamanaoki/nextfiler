@@ -1915,7 +1915,6 @@ overlay-state-untracked = 未追跡
 error-serialize-failed = シリアライズに失敗しました。
 error-mutex-poison-history = 履歴の共有データ(Mutex)が破損しています。
 error-mutex-poison-registered = 登録フォルダーの共有データ(Mutex)が破損しています。
-error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
 
 # シングルインスタンス IPC の転送失敗ダイアログ（#487）
 ipc-forward-failed-title = NextFiler

@@ -743,24 +743,6 @@ impl LayoutController {
                     Some(TreeController::collect_expanded_nodes(state));
             }
 
-            // Save navigation history from active pane
-            if !state.ui.pane_manager.panes.is_empty() {
-                // Determine active pane and tab
-                let pane_index = state.ui.pane_manager.active_pane_index();
-                if pane_index < state.ui.pane_manager.panes.len() {
-                    let pane = &state.ui.pane_manager.panes[pane_index];
-                    let tab = pane.active_tab();
-                    let (history, index) = tab.navigator.get_history();
-                    let history_strings: Vec<String> =
-                        history.iter().map(|p| p.to_canonical_url()).collect();
-                    state
-                        .services
-                        .history_manager
-                        .save_navigation_history(history_strings, index)
-                        .ok();
-                }
-            }
-
             // Save pane paths (non-local paths such as SharePoint are excluded)
             if !state.ui.pane_manager.panes.is_empty() {
                 let panes = &state.ui.pane_manager.panes;
@@ -1707,8 +1689,6 @@ mod tests {
             .services
             .history_manager
             .load_state(&HistoryConfig {
-                history: Vec::new(),
-                current_index: 0,
                 input_history: vec!["old-input".to_string()],
                 exclude_patterns: Vec::new(),
                 drive_last_dirs: Default::default(),
@@ -1725,8 +1705,6 @@ mod tests {
             registered_folders: Some(vec![RegisteredFolder::new("D:\\imported".to_string())]),
             pinned_folders: Some(vec!["file:///D:/imported".to_string()]),
             history: Some(HistoryConfig {
-                history: Vec::new(),
-                current_index: 0,
                 input_history: vec!["imported-input".to_string()],
                 exclude_patterns: Vec::new(),
                 drive_last_dirs: Default::default(),

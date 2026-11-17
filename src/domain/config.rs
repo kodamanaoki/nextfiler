@@ -2125,16 +2125,19 @@ pub struct SavedCursorPosition {
     pub scroll_offset: Option<i32>,
 }
 
-/// The navigation history and the address bar's input history (the `[history]` section).
+/// The address bar's input history and the other remembered places (the `[history]` section).
 ///
 /// `#[serde(default)]` is there so that writing the section only partially just makes the other
-/// fields take the default (#1289). Even a settings file that writes only `history` and omits
-/// `current_index` does not drop the whole `AppConfig` to the default.
+/// fields take the default (#1289). Even a settings file that writes only `input_history` does not
+/// drop the whole `AppConfig` to the default.
+///
+/// The back / forward stack is not here: it lives in each tab's `Navigator` and is not kept across
+/// a restart. Files written before #3059 still carry `history` / `current_index` (the active tab's
+/// stack, written at exit and never read back since tab restoration replaced it); serde skips those
+/// unknown keys on load and the next save drops them.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
 pub struct HistoryConfig {
-    pub history: Vec<String>,
-    pub current_index: usize,
     pub input_history: Vec<String>,
     /// The input history of copy / move with exclusion (#1406). The newest is first, up to 20
     /// entries (`FileOperationController::push_exclude_history`).
@@ -5664,15 +5667,13 @@ alternating_row_light = "#F0F0F0"
     #[test]
     fn test_history_config_default() {
         let config = HistoryConfig::default();
-        assert!(config.history.is_empty());
+        assert!(config.input_history.is_empty());
     }
 
     #[test]
     fn test_app_config_with_history() {
         let mut config = AppConfig::default();
         let history_config = HistoryConfig {
-            history: vec!["C:\\test1".to_string(), "C:\\test2".to_string()],
-            current_index: 1,
             input_history: vec!["C:\\input".to_string()],
             exclude_patterns: Vec::new(),
             drive_last_dirs: Default::default(),
@@ -5684,9 +5685,6 @@ alternating_row_light = "#F0F0F0"
         let loaded = roundtrip(config);
 
         let history = loaded.history.expect("History should be present");
-        assert_eq!(history.history.len(), 2);
-        assert_eq!(history.history[0], "C:\\test1");
-        assert_eq!(history.current_index, 1);
         assert_eq!(history.input_history.len(), 1);
         assert_eq!(history.input_history[0], "C:\\input");
         let folders = loaded
@@ -9836,14 +9834,14 @@ primary = ["copy", "no-such", "Separator"]
     fn test_history_without_drive_last_dirs_falls_back_to_empty() {
         let toml_str = r#"
 [history]
-history = ["C:\\old"]
+history = ["C:\\nav"]
 current_index = 0
-input_history = []
+input_history = ["C:\\old"]
 "#;
         let loaded: AppConfig = toml::from_str(toml_str)
             .expect("an existing config without drive_last_dirs should be readable");
         let history = loaded.history.expect("history should be present");
-        assert_eq!(history.history, vec!["C:\\old".to_string()]);
+        assert_eq!(history.input_history, vec!["C:\\old".to_string()]);
         assert!(history.drive_last_dirs.is_empty());
     }
 
@@ -9944,14 +9942,14 @@ color = "blue"
     fn history_without_cursor_positions_is_readable() {
         let toml_str = r#"
 [history]
-history = ["C:\\old"]
+history = ["C:\\nav"]
 current_index = 0
-input_history = []
+input_history = ["C:\\old"]
 "#;
         let loaded: AppConfig = toml::from_str(toml_str)
             .expect("an existing config without cursor_positions should be readable");
         let history = loaded.history.expect("history should be present");
-        assert_eq!(history.history, vec!["C:\\old".to_string()]);
+        assert_eq!(history.input_history, vec!["C:\\old".to_string()]);
         assert!(history.cursor_positions.is_empty());
     }
 

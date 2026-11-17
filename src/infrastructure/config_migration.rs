@@ -68,16 +68,14 @@ pub const MIGRATIONS: &[Migration] = &[
 ///   be orphaned)
 /// - `registered_folders[].path` (toggling / removing a registered folder compares `path` by
 ///   equality)
-/// - `history.input_history` / `history.history` (both are lists of `to_canonical_url()` strings
-///   as they are). In particular `HistoryManager::add_history` deduplicates `input_history` by
-///   `==` on the stored string, so if the old spelling remained, navigating to the same place
-///   would push the new spelling as a separate item, leaving two items that look identical in
-///   the address bar history. Items that became identical through the conversion are folded here
-///   (the first one — the newer one — is kept). `history` only has its spelling aligned,
-///   without changing the element count, so as not to break the position `current_index` points
-///   at.
+/// - `history.input_history` (a list of `to_canonical_url()` strings as they are).
+///   `HistoryManager::add_history` deduplicates it by `==` on the stored string, so if the old
+///   spelling remained, navigating to the same place would push the new spelling as a separate
+///   item, leaving two items that look identical in the address bar history. Items that became
+///   identical through the conversion are folded here (the first one — the newer one — is kept).
 ///
-/// `pinned_folders` is not a target. `PinnedFolderManager::load_state` normalizes with
+/// `history.history` / `history.current_index` are not targets: nothing reads them, and loading
+/// drops them (#3059). `pinned_folders` is not a target. `PinnedFolderManager::load_state` normalizes with
 /// `from_string().to_canonical_url()` on load, so even if the old spelling is read it is aligned
 /// to the new one and written back on the next save. Pane paths and tabs are only resolved with
 /// `from_string` and are not used as equality keys, so they need no conversion either.
@@ -144,16 +142,6 @@ fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
             converted.push(toml::Value::String(url));
         }
         *array = converted;
-    }
-
-    // The Back / Forward history. `current_index` points at a position, so no element is dropped.
-    if let Some(array) = history_array(value, "history") {
-        for entry in array.iter_mut() {
-            let Some(new) = entry.as_str().and_then(strip_empty_sftp_user) else {
-                continue;
-            };
-            *entry = toml::Value::String(new);
-        }
     }
 }
 
@@ -433,38 +421,6 @@ mod tests {
         let input = value["history"]["input_history"].as_array().unwrap();
         let urls: Vec<&str> = input.iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(urls, vec!["sftp://example.com:22/home", "file:///C:/work"]);
-    }
-
-    /// The Back / Forward history has `current_index` pointing at a position, so only the
-    /// spelling is aligned and no element is dropped (folding would make the index point at a
-    /// different place).
-    #[test]
-    fn test_migrate_v1_to_v2_keeps_navigation_history_positions() {
-        let mut value: toml::Value = toml::from_str(
-            "version = 1\n\
-             [history]\n\
-             current_index = 2\n\
-             input_history = []\n\
-             history = [\n\
-             \"sftp://@example.com:22/home\",\n\
-             \"file:///C:/work\",\n\
-             \"sftp://@example.com:22/home\",\n\
-             ]\n",
-        )
-        .unwrap();
-        migrate(&mut value, 1);
-
-        let history = value["history"]["history"].as_array().unwrap();
-        let urls: Vec<&str> = history.iter().filter_map(|v| v.as_str()).collect();
-        assert_eq!(
-            urls,
-            vec![
-                "sftp://example.com:22/home",
-                "file:///C:/work",
-                "sftp://example.com:22/home",
-            ]
-        );
-        assert_eq!(value["history"]["current_index"].as_integer(), Some(2));
     }
 
     /// A versionless (v0) config also walks the chain v0→v1→v2, and the v1→v2 conversion is

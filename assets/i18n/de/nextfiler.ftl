@@ -1918,7 +1918,6 @@ overlay-state-untracked = Nicht verfolgt
 error-serialize-failed = Die Daten konnten nicht serialisiert werden.
 error-mutex-poison-history = Die gemeinsam genutzten Verlaufsdaten (Mutex) sind vergiftet.
 error-mutex-poison-registered = Die gemeinsam genutzten Lesezeichendaten (Mutex) sind vergiftet.
-error-mutex-poison-nav-history = Die gemeinsam genutzten Navigationsverlaufsdaten (Mutex) sind vergiftet.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = Die Anforderung konnte nicht an die laufende NextFiler-Instanz gesendet werden.
 error-sp-login-title = SharePoint-Anmeldefehler

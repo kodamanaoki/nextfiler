@@ -1971,7 +1971,6 @@ overlay-state-untracked = Untracked
 error-serialize-failed = Failed to serialize data.
 error-mutex-poison-history = History shared data (Mutex) is poisoned.
 error-mutex-poison-registered = Bookmark shared data (Mutex) is poisoned.
-error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
 
 # Single-instance IPC forward failure dialog (#487)
 ipc-forward-failed-title = NextFiler

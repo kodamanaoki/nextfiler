@@ -441,6 +441,48 @@ mod tests {
         assert_eq!(loaded_config.window.splitter_pos, Some(0.7));
     }
 
+    /// A config written before #3059 carries `[history] history` / `current_index` (the back /
+    /// forward stack of the active tab, written at exit and never read back). Loading must skip
+    /// them without falling back to the defaults, and the next save must not write them again.
+    ///
+    /// Failure condition: the fields come back to `HistoryConfig` (the save writes them again),
+    /// or `deny_unknown_fields` is added (the whole file falls back to the defaults and the
+    /// input history is lost).
+    #[test]
+    fn legacy_navigation_history_keys_are_ignored() {
+        let (temp_file, repo) = setup_temp_config();
+        fs::write(
+            temp_file.path(),
+            "\
+[window]
+width = 1280
+
+[history]
+current_index = 2
+history = [\"file:///C:/a\", \"file:///C:/b\", \"file:///C:/c\"]
+input_history = [\"file:///C:/typed\"]
+",
+        )
+        .expect("failed to write the test TOML");
+
+        let config = repo.load();
+        assert_eq!(config.window.width, 1280, "fell back to the defaults");
+        let history = config.history.as_ref().expect("history should be present");
+        assert_eq!(history.input_history, vec!["file:///C:/typed"]);
+
+        repo.save(&config).expect("failed to save the settings");
+        let saved = fs::read_to_string(temp_file.path()).expect("cannot read the saved config");
+        assert!(
+            !saved.contains("current_index"),
+            "the unread key was written again:\n{saved}"
+        );
+        assert!(
+            !saved.lines().any(|line| line.trim_start().starts_with("history =")),
+            "the unread key was written again:\n{saved}"
+        );
+        assert!(saved.contains("input_history"), "{saved}");
+    }
+
     #[test]
     fn test_load_nonexistent_file_returns_default() {
         let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
@@ -576,10 +618,9 @@ sort_descending = true
             .expect("registered_folders should be present");
         assert_eq!(folders[0].path, "sftp://example.com:22/srv");
         assert_eq!(folders[0].label, Some("配布".to_string()));
-        // The history is also aligned to the new spelling (if the old spelling remained, the
-        // same place would be pushed twice).
+        // The input history is also aligned to the new spelling (if the old spelling remained,
+        // the same place would be pushed twice).
         let history = config.history.expect("history should be present");
-        assert_eq!(history.history, vec!["sftp://example.com:22/home"]);
         assert_eq!(
             history.input_history,
             vec!["sftp://example.com:22/home", "file:///C:/work"]
@@ -714,16 +755,15 @@ width = 1600
             },
         },
         PartialCase {
-            name: "only history in [history] (current_index / input_history omitted)",
+            name: "only input_history in [history] (the other keys omitted)",
             toml: "\
 [history]
-history = [\"file:///C:/work\"]
+input_history = [\"C:\\\\typed\"]
 ",
             check: |config| {
                 let history = config.history.as_ref().expect("history could not be read");
-                assert_eq!(history.history, vec!["file:///C:/work"]);
-                assert_eq!(history.current_index, 0);
-                assert!(history.input_history.is_empty());
+                assert_eq!(history.input_history, vec!["C:\\typed"]);
+                assert!(history.drive_last_dirs.is_empty());
                 assert!(
                     history.exclude_patterns.is_empty(),
                     "settings that omit exclude_patterns can still be read, with the default empty array (#1406)"
@@ -734,13 +774,13 @@ history = [\"file:///C:/work\"]
             name: "other keys are kept even without exclude_patterns in [history] (#1406)",
             toml: "\
 [history]
-history = [\"file:///C:/work\"]
 input_history = [\"C:\\\\typed\"]
+drive_last_dirs = { C = \"C:\\\\Windows\" }
 ",
             check: |config| {
                 let history = config.history.as_ref().expect("history could not be read");
-                assert_eq!(history.history, vec!["file:///C:/work"]);
                 assert_eq!(history.input_history, vec!["C:\\typed"]);
+                assert_eq!(history.drive_last_dirs["C"], "C:\\Windows");
                 assert!(history.exclude_patterns.is_empty());
             },
         },

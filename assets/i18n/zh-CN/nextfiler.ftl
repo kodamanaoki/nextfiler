@@ -1764,7 +1764,6 @@ overlay-state-untracked = 未跟踪
 error-serialize-failed = 无法序列化数据。
 error-mutex-poison-history = 历史记录的共享数据 (Mutex) 已损坏。
 error-mutex-poison-registered = 书签的共享数据 (Mutex) 已损坏。
-error-mutex-poison-nav-history = 导航历史记录的共享数据 (Mutex) 已损坏。
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = 无法将请求发送到正在运行的 NextFiler 实例。
 error-sp-login-title = SharePoint 登录错误
