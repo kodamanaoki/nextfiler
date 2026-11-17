@@ -104,11 +104,7 @@ impl KeyHandler for ListViewKeyHandler {
         // the native ListView era this suppressed the built-in type-to-select, but the list since
         // #480 has no first-character jump at all (#2348). The tree side passes it through, but
         // it is the same in that nothing happens where it arrives.
-        if is_alpha {
-            return true;
-        }
-
-        false
+        is_alpha
     }
 }
 
