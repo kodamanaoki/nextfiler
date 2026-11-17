@@ -300,10 +300,18 @@ impl KeyboardHandler {
             state.ui.search_state.last_match_index = None;
             Self::perform_search_and_jump(state, false);
         } else {
+            // A keystroke sequence migemo leaves undecided (`ka`, #3063) is not a typo, but it
+            // does not replace the current query either (that may be a hit, `h` on `help.txt`).
+            // It is remembered like an undecided query reset in `handle_search_input`, so the
+            // next character is tried on it first (`kai` → `会議`).
+            let undecided = state.ui.search_state.migemo_undecided();
             state
                 .ui
                 .search_state
                 .reset_query_keeping_typed(fallback, dict);
+            if undecided {
+                state.ui.search_state.set_undecided(typed);
+            }
             // The only branch that does not redo the scan (it merely put the query back). As in
             // the other 3 places, since the matcher may have changed, the highlight is made to
             // follow here too (#1469 M2).
@@ -477,6 +485,32 @@ impl KeyboardHandler {
         // Take the dictionary out as an `Arc` and then pass it (so that it can coexist with the
         // mutable borrow of `search_state`).
         let dict = state.ui.migemo.dictionary();
+
+        // A query that migemo left undecided before the last reset (#3063) gets the first try:
+        // `ka` (`か`, over the candidate limit) was reset to `a`, and `kai` (`かい` → `会議`) is
+        // what the user is spelling. If the retry hits, it becomes the query.
+        if let Some(mut retry) = state.ui.search_state.take_undecided() {
+            retry.push(c_lower);
+            let visible = state.ui.search_state.query().to_string();
+            state
+                .ui
+                .search_state
+                .reset_query_keeping_typed(retry.clone(), dict.clone());
+            if SearchController::find_matching_item_from(state, None).is_some() {
+                Self::finish_search_input(state);
+                return;
+            }
+            // Still undecided (`shi`): keep it for the next character. A miss that migemo did
+            // decide drops it. Either way the visible query goes on as before.
+            if state.ui.search_state.migemo_undecided() {
+                state.ui.search_state.set_undecided(retry);
+            }
+            state
+                .ui
+                .search_state
+                .reset_query_keeping_typed(visible, dict.clone());
+        }
+
         state.ui.search_state.extend_query(c_lower, dict.clone());
 
         // If the extended query has no hit, replace it with a query of only the 1 character just
@@ -489,13 +523,28 @@ impl KeyboardHandler {
         // `SearchState::typed`, so when the dictionary arrives late, it can simply be evaluated
         // again with that ([`on_migemo_dictionary_loaded`]).
         //
+        // A query migemo left undecided (#3063; `ka`, `sh`: over the candidate limit, so only
+        // ASCII was looked at) is reset too -- keeping it would stop `Shift+S` → `help` from
+        // jumping to `help.txt` at `h` -- but it is remembered, and the next character is tried
+        // on it first (above).
+        //
         // [`on_migemo_dictionary_loaded`]: Self::on_migemo_dictionary_loaded
         if SearchController::find_matching_item_from(state, None).is_none() {
+            if state.ui.search_state.migemo_undecided() && !state.ui.search_state.has_undecided() {
+                let undecided = state.ui.search_state.query().to_string();
+                state.ui.search_state.set_undecided(undecided);
+            }
             state
                 .ui
                 .search_state
                 .reset_query_keeping_typed(c_lower.to_string(), dict);
         }
+        Self::finish_search_input(state);
+    }
+
+    /// The common tail of [`handle_search_input`](Self::handle_search_input): stamps the input
+    /// time and jumps to the first hit of the query that was settled on.
+    fn finish_search_input(state: &mut WindowState) {
         state.ui.search_state.last_input = std::time::Instant::now();
         state.ui.search_state.last_match_index = None;
         Self::perform_search_and_jump(state, false);
@@ -883,6 +932,199 @@ mod migemo_wiring_tests {
             !state.ui.search_state.has_migemo_candidates(),
             "it has no candidate set"
         );
+    }
+
+    /// Types `Shift+<first>` and then `rest` without a modifier, through the normal key route.
+    fn type_keys(state: &mut WindowState, first: u8, rest: &[u8]) {
+        KeyboardHandler::handle_search(
+            state,
+            HWND::default(),
+            Chord {
+                key: first as u16,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+            true,
+        );
+        type_keys_without_shift(state, rest);
+    }
+
+    /// The folder of #3063 (found in #3026 C-40). `会議資料.txt` is index 2.
+    fn state_with_kaigi_folder() -> WindowState {
+        let mut state = create_test_state();
+        seed_list_with_viewport(
+            &mut state,
+            vec![
+                item("kessan_memo.txt"),
+                item("readme.txt"),
+                item("会議資料.txt"),
+                item("決算報告.txt"),
+                item("請求書.txt"),
+            ],
+            10,
+        );
+        state
+    }
+
+    /// A dictionary in which the syllable `か` alone is over the candidate limit, as in
+    /// yet-another-migemo-dict (12,268 candidates), while `かい` is narrow.
+    fn dict_with_broad_ka() -> MigemoDictionary {
+        let mut text = String::from("かいぎ\t会議\nけっさん\t決算\nせいきゅう\t請求\n");
+        for i in 0..(crate::application::migemo::MAX_CANDIDATES + 10) {
+            // `し` is over the limit as well, so `sh` is undecided too (as in the real dictionary).
+            text.push_str(&format!("か{i}\tダミー{i}\nし{i}\tダミー{i}\n"));
+        }
+        MigemoDictionary::parse(&text)
+    }
+
+    fn focused_index(state: &WindowState) -> Option<i32> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index())
+    }
+
+    /// #3063: a broad first syllable (`ka` → `か`, over the candidate limit) followed by a narrow
+    /// one (`kai` → `かい`) reaches `会議資料.txt`.
+    ///
+    /// Before the fix `ka` found no ASCII hit, was reset to `a` and forgotten, so `kai` was never
+    /// looked up and `kaigi` ended up as `gi` on an unrelated item. Now `ka` is still reset (as
+    /// before) but remembered, and `i` is tried on it first.
+    #[test]
+    fn broad_first_syllable_then_narrow_reaches_kaigi() {
+        let mut state = state_with_kaigi_folder();
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+
+        type_keys(&mut state, b'K', b"A");
+        assert_eq!(
+            state.ui.search_state.query(),
+            "a",
+            "the reset to the last character happens as before"
+        );
+        assert_eq!(
+            focused_index(&state),
+            Some(0),
+            "nothing matches `a`, so the cursor stays on `kessan_memo.txt`"
+        );
+
+        type_keys_without_shift(&mut state, b"I");
+        assert_eq!(
+            state.ui.search_state.query(),
+            "kai",
+            "the remembered `ka` is tried first and `kai` hits"
+        );
+        assert_eq!(state.ui.search_state.last_match_index, Some(2));
+
+        type_keys_without_shift(&mut state, b"GI");
+        assert_eq!(state.ui.search_state.query(), "kaigi");
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(2),
+            "`kaigi` moves to `会議資料.txt`"
+        );
+    }
+
+    /// The other side of #3063 (a review finding on the first fix): with a dictionary, an
+    /// undecided query (`sh` → `し`) is still reset, so the ASCII restart `Shift+S` → `help`
+    /// reaches `help.txt` exactly as without a dictionary.
+    #[test]
+    fn undecided_query_still_resets_for_the_ascii_restart() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("setup.exe"), item("help.txt")], 10);
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+
+        type_keys(&mut state, b'S', b"H");
+        assert_eq!(state.ui.search_state.query(), "h");
+        assert_eq!(state.ui.search_state.last_match_index, Some(1));
+
+        type_keys_without_shift(&mut state, b"ELP");
+        assert_eq!(state.ui.search_state.query(), "help");
+        assert_eq!(
+            state.ui.search_state.last_match_index,
+            Some(1),
+            "`help` stays on `help.txt`"
+        );
+    }
+
+    /// #3063 on the late-dictionary route: `ka` typed while the dictionary loads collapses to `a`
+    /// (as before); when the dictionary arrives the keystroke sequence `ka` is undecided rather
+    /// than a typo, so it is remembered and the next `i` reaches `会議資料.txt`.
+    #[test]
+    fn dictionary_arrival_remembers_an_undecided_typed_query() {
+        let mut state = state_with_kaigi_folder();
+        state.ui.migemo.set_loading_for_test();
+
+        type_keys(&mut state, b'K', b"A");
+        assert_eq!(
+            state.ui.search_state.query(),
+            "a",
+            "premise: during the loading the reset happens as before"
+        );
+
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+
+        type_keys_without_shift(&mut state, b"I");
+        assert_eq!(state.ui.search_state.query(), "kai");
+        assert_eq!(state.ui.search_state.last_match_index, Some(2));
+    }
+
+    /// The arrival of the dictionary does not replace a query that hits with an undecided
+    /// keystroke sequence (a review finding on the first fix): `h` on `help.txt` stays `h`, and
+    /// `e` goes on to `he`.
+    #[test]
+    fn dictionary_arrival_keeps_a_hitting_query_over_an_undecided_one() {
+        let mut state = create_test_state();
+        seed_list_with_viewport(&mut state, vec![item("setup.exe"), item("help.txt")], 10);
+        state.ui.migemo.set_loading_for_test();
+
+        type_keys(&mut state, b'S', b"H");
+        assert_eq!(state.ui.search_state.query(), "h", "premise");
+        assert_eq!(state.ui.search_state.last_match_index, Some(1), "premise");
+
+        state
+            .ui
+            .migemo
+            .set_dictionary_for_test(dict_with_broad_ka());
+        KeyboardHandler::on_migemo_dictionary_loaded(&mut state);
+        assert_eq!(
+            state.ui.search_state.query(),
+            "h",
+            "the query that hits is not replaced by `sh`"
+        );
+        assert_eq!(focused_index(&state), Some(1));
+
+        type_keys_without_shift(&mut state, b"E");
+        assert_eq!(state.ui.search_state.query(), "he");
+        assert_eq!(state.ui.search_state.last_match_index, Some(1));
+    }
+
+    /// Types `keys` without a modifier during a search.
+    fn type_keys_without_shift(state: &mut WindowState, keys: &[u8]) {
+        for &key in keys {
+            KeyboardHandler::handle_search(
+                state,
+                HWND::default(),
+                Chord {
+                    key: key as u16,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                true,
+            );
+        }
     }
 }
 

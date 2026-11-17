@@ -62,6 +62,8 @@ Continuing to type `[A-Z]` keys during a search extends the query and updates th
 
 If no item matches the extended query, the query is reset to the 1 character that was typed, and a search with that 1 character is made. For example, when "C" is typed while the query is "AB" and nothing matches "ABC", the query is replaced with "C".
 
+A query that [migemo](#migemo-searching-japanese-file-names-with-romaji) has too many candidates for is reset in the same way, but it is also remembered, and the next character is tried on the remembered query first (#3063). If that hits, it becomes the query: `ka` is reset to `a`, and `i` then makes `kai`, which reaches `会議資料.txt`. If it does not hit, the search goes on from the reset query as above (`sh` is reset to `h`, and `e` makes `he`). Without a migemo dictionary nothing is remembered.
+
 ### Next-item search
 
 When all of the following 2 conditions are met, the cursor moves to the item that matches after the item where the cursor currently is:
@@ -312,7 +314,14 @@ The candidate match of migemo is **added to** the ASCII match (whichever of pref
 set). Names that matched until now keep matching even with a dictionary. When there is no dictionary, it
 is disabled, it is loading, or there are too many candidates, only the ASCII match applies.
 
-Too many candidates means an input whose reading spreads over a whole row, such as a single consonant
-(over 14,000 entries in the real dictionary). Jumping with candidates that are not narrowed down moves the
-cursor to items that look unrelated to the user, so migemo is not used for such input. In practice it
-starts to work when the 2nd character is typed.
+Too many candidates (over 5,000) means an input whose reading spreads over a whole row, such as a single
+consonant (over 14,000 entries in the real dictionary), or a single common syllable (`ka` → `か` has 12,268
+in yet-another-migemo-dict). Jumping with candidates that are not narrowed down moves the cursor to items
+that look unrelated to the user, so migemo is not used for such input. It usually starts to work at the
+2nd character, and for a common first syllable at the 3rd (`kai`).
+
+Such a query is **undecided, not a miss** (#3063): when nothing matches it by ASCII, it is reset to the last
+character as usual, but it is remembered, and the next character is tried on it first (see
+[Extending the query](#extending-the-query)). So `kaigi` reaches `会議資料.txt`, while `Shift+S` → `help`
+still jumps to `help.txt` at `h`. When the dictionary arrives late and the keys typed during the loading
+form such a query, it is remembered in the same way; the current query is not replaced.

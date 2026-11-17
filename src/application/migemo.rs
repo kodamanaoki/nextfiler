@@ -12,7 +12,7 @@
 pub mod candidates;
 pub mod dictionary;
 
-pub use candidates::{CandidateSet, MAX_CANDIDATES};
+pub use candidates::{CandidateSet, MAX_CANDIDATES, NoCandidates};
 pub use dictionary::MigemoDictionary;
 
 /// Aligns to the normal form used for matching (lowercasing + NFC composition).

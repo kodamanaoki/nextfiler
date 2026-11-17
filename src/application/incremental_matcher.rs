@@ -22,7 +22,7 @@
 //! a match anywhere in the name as a hit.
 
 use crate::application::migemo::{
-    CandidateSet, MigemoDictionary, candidates, normalize_for_match, source_span,
+    CandidateSet, MigemoDictionary, NoCandidates, candidates, normalize_for_match, source_span,
 };
 use crate::domain::config::IncrementalSearchConfig;
 use std::ops::Range;
@@ -71,6 +71,9 @@ pub struct IncrementalMatcher {
     /// The migemo candidate set. `None` when there is no dictionary or there are too many
     /// candidates.
     candidates: Option<CandidateSet>,
+    /// Whether migemo had a dictionary but the query was too broad to build a candidate set from
+    /// (#3063). See [`migemo_too_broad`](Self::migemo_too_broad).
+    too_broad: bool,
     /// The method of deciding a hit.
     mode: IncrementalMatchMode,
 }
@@ -82,10 +85,13 @@ impl IncrementalMatcher {
         // is effectively just lowercasing, but not building the two things being compared with
         // different functions keeps them from diverging later).
         let query_lower = normalize_for_match(query);
-        let candidates = dict.and_then(|dict| candidates::build(&query_lower, dict));
+        let built = dict.map(|dict| candidates::build(&query_lower, dict));
+        let too_broad = matches!(built, Some(Err(NoCandidates::TooBroad)));
+        let candidates = built.and_then(Result::ok);
         Self {
             query_lower,
             candidates,
+            too_broad,
             mode,
         }
     }
@@ -95,6 +101,7 @@ impl IncrementalMatcher {
         Self {
             query_lower: String::new(),
             candidates: None,
+            too_broad: false,
             mode: IncrementalMatchMode::Prefix,
         }
     }
@@ -192,6 +199,18 @@ impl IncrementalMatcher {
         self.candidates.is_some()
     }
 
+    /// Whether migemo has **not decided yet** for this query: a dictionary is loaded, but the
+    /// reading is so broad that its candidates exceed
+    /// [`MAX_CANDIDATES`](crate::application::migemo::MAX_CANDIDATES) (`ka` → `か`, #3063).
+    ///
+    /// A miss under such a matcher is not "nothing matches the query" -- it is "only ASCII was
+    /// looked at". The incremental search still resets the query on it, but remembers it and tries
+    /// the next character on it first, or the syllable that the next character would narrow down
+    /// is lost. Always `false` without a dictionary, so the ASCII-only behavior is unchanged.
+    pub fn migemo_too_broad(&self) -> bool {
+        self.too_broad
+    }
+
     /// Whether it has a query (is non-empty).
     pub fn has_query(&self) -> bool {
         !self.query_lower.is_empty()
@@ -222,6 +241,43 @@ mod tests {
         assert!(matcher.matches("report.txt"));
         assert!(!matcher.matches("決算資料.xlsx"));
         assert!(!matcher.has_migemo_candidates());
+    }
+
+    /// A dictionary in which the syllable `か` alone is over the candidate limit, as in the real
+    /// yet-another-migemo-dict (12,268 candidates, #3063), while `かい` is narrow.
+    fn dict_with_broad_ka() -> MigemoDictionary {
+        let mut text = String::from("かいぎ\t会議\n");
+        for i in 0..(crate::application::migemo::MAX_CANDIDATES + 10) {
+            text.push_str(&format!("か{i}\tダミー{i}\n"));
+        }
+        MigemoDictionary::parse(&text)
+    }
+
+    #[test]
+    fn too_broad_query_is_reported_as_undecided() {
+        let dict = dict_with_broad_ka();
+
+        let ka = IncrementalMatcher::new("ka", Some(&dict), IncrementalMatchMode::Prefix);
+        assert!(
+            !ka.has_migemo_candidates(),
+            "premise: `か` is over the limit"
+        );
+        assert!(
+            ka.migemo_too_broad(),
+            "a query over the limit is undecided, not a plain miss"
+        );
+
+        let kai = IncrementalMatcher::new("kai", Some(&dict), IncrementalMatchMode::Prefix);
+        assert!(!kai.migemo_too_broad(), "`かい` is narrow enough");
+        assert!(kai.matches("会議資料.txt"));
+
+        // A query with no reading at all is a real miss, not undecided.
+        let empty = IncrementalMatcher::new("q", Some(&dict), IncrementalMatchMode::Prefix);
+        assert!(!empty.migemo_too_broad());
+
+        // Without a dictionary nothing is ever undecided (the ASCII-only behavior is unchanged).
+        let no_dict = IncrementalMatcher::new("ka", None, IncrementalMatchMode::Prefix);
+        assert!(!no_dict.migemo_too_broad());
     }
 
     #[test]
