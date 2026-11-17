@@ -2073,6 +2073,10 @@ fn link_presence(
 /// reports a missing entry as `ArchiveError`, not `PathNotFound`). The parents come from the FS's
 /// `create_dir` (the local FS creates them; `crud::create_dir`).
 ///
+/// The path `create_dir` returns is not used: the caller goes on writing to `dest_dir` as given,
+/// which assumes a path-based FS. On an ID-based FS a typed path that does not exist has no id to
+/// write under in the first place, so the write after this fails as it did before.
+///
 /// The native arm of copy / move does not come here: the local FS creates a missing destination
 /// itself before handing the transfer to the shell (`transfer::copy_items`).
 pub(super) fn ensure_dest_dir_if_absent(
@@ -3491,8 +3495,16 @@ impl FileJob for CopyJob {
         // been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
-            // Whether the missing destination has been created for the streaming arm (#3098).
+            // Whether the missing destination has been created (#3098). The streaming arm writes
+            // into it without creating it (the native arm's FS creates it itself), so it is
+            // created once per job before the first streaming group or `ensure_dirs` container —
+            // **before `reached` counts the group**, so that a failure to create it lists the
+            // group as not attempted (#2638), and before the subfolders that are made under it.
             let mut dest_ensured = false;
+            if !ensure_dirs.is_empty() {
+                ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                dest_ensured = true;
+            }
             // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
@@ -3502,6 +3514,10 @@ impl FileJob for CopyJob {
             for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
+                if !dest_ensured && !use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                    ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                    dest_ensured = true;
+                }
                 // The real destination of this group. If the relative hierarchy is empty it is
                 // `self.dest` itself (the conventional route).
                 let dest = ensure_dest_subdir(
@@ -3647,13 +3663,6 @@ impl FileJob for CopyJob {
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
-                    // The streaming copy writes into `dest` without creating it, so a missing
-                    // destination is created here, once per job (#3098; the native arm's FS
-                    // creates it itself). A copy out of an open archive comes here.
-                    if !dest_ensured {
-                        ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
-                        dest_ensured = true;
-                    }
                     let src_fs_for_undo = src_fs.clone();
                     let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
@@ -4189,9 +4198,13 @@ impl FileJob for MoveJob {
         // never been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
-            // Whether the missing destination has been created for the streaming arm (#3098; the
-            // same as Copy).
+            // Whether the missing destination has been created (#3098; the same placement and
+            // reasons as Copy — before `reached` counts the group).
             let mut dest_ensured = false;
+            if !ensure_dirs.is_empty() {
+                ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                dest_ensured = true;
+            }
             // A folder whose contents were all excluded by the exclusion expansion (#1406) has no
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
@@ -4201,6 +4214,11 @@ impl FileJob for MoveJob {
             for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
+                let native = use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref());
+                if !dest_ensured && !native {
+                    ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
+                    dest_ensured = true;
+                }
                 let dest = ensure_dest_subdir(
                     self.dest_fs.as_ref(),
                     &self.dest,
@@ -4209,7 +4227,6 @@ impl FileJob for MoveJob {
                 )?;
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
-                let native = use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref());
                 if native && self.rewrites_on_native_move(&src_fs, &paths, &dest) {
                     // A native move across volumes has the shell do the copy and the deletion in one
                     // go, and a comparison cannot be inserted in between. If verification is on,
@@ -4302,12 +4319,6 @@ impl FileJob for MoveJob {
                         &dest_names,
                         &dest,
                     )?;
-                    // A missing destination is created once per job (#3098; the same as Copy). It
-                    // stays after the self-move refusal above, which writes nothing.
-                    if !dest_ensured {
-                        ensure_dest_dir_if_absent(self.dest_fs.as_ref(), &self.dest)?;
-                        dest_ensured = true;
-                    }
                     // Between different FSs, or within the same FS that does not support native
                     // transfer, copy first and then delete "only the successfully copied items"
                     // from the source FS (so that uncopied items are not deleted on a partial

@@ -421,6 +421,18 @@ fn run_copy(
     dest: PathBuf,
     dest_fs: Arc<dyn FileSystem>,
 ) -> Result<(), AppError> {
+    run_copy_with_report(items, dest, dest_fs).0
+}
+
+/// [`run_copy`] that also returns the transfer report the job wrote.
+fn run_copy_with_report(
+    items: Vec<TransferSource>,
+    dest: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> (
+    Result<(), AppError>,
+    Option<crate::application::job_manager::TransferReport>,
+) {
     let job = CopyJob {
         items,
         dest,
@@ -444,7 +456,8 @@ fn run_copy(
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
-    job.execute(&ctx)
+    let result = job.execute(&ctx);
+    (result, ctx.transfer_report.take())
 }
 
 /// Taking items out of an open archive into a folder that does not exist creates it with its
@@ -493,23 +506,37 @@ fn move_from_zip_into_a_missing_folder_creates_it() {
     assert_eq!(read_all(&zip), vec![("c.txt".to_string(), b"CCC".to_vec())]);
 }
 
-/// Runs a copy of `a.txt` out of a zip into `C:\dst` on a mock destination and returns the
-/// destination's `create_dir` calls. The test prepares how `get_item(C:\dst)` answers.
-fn copy_from_zip_into_mock_dst(dest: &Arc<MockFileSystem>) -> Vec<CallLog> {
+/// Runs one copy of `a.txt` out of one zip and `b.txt` out of another (two streaming groups) into
+/// `C:\dst` on a mock destination. Returns the destination's `create_dir` calls, the result and the
+/// transfer report. The test prepares how `get_item(C:\dst)` and `create_dir` answer.
+fn copy_from_zips_into_mock_dst(
+    dest: &Arc<MockFileSystem>,
+) -> (
+    Vec<CallLog>,
+    Result<(), AppError>,
+    Option<crate::application::job_manager::TransferReport>,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let zip = dir.path().join("src.zip");
-    make_zip(&zip, &[("a.txt", b"AAA")]);
-    let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let zip_a = dir.path().join("a.zip");
+    let zip_b = dir.path().join("b.zip");
+    make_zip(&zip_a, &[("a.txt", b"AAA")]);
+    make_zip(&zip_b, &[("b.txt", b"BBB")]);
+    let fs_a: Arc<dyn FileSystem> = archive_fs(&zip_a);
+    let fs_b: Arc<dyn FileSystem> = archive_fs(&zip_b);
+    let mut items = zip_sources(&fs_a, &["a.txt"]);
+    items.extend(zip_sources(&fs_b, &["b.txt"]));
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
-    let _ = run_copy(
-        zip_sources(&src_fs, &["a.txt"]),
-        PathBuf::from("C:\\dst"),
-        dest_fs,
-    );
-    dest.get_calls()
+    let (result, report) = run_copy_with_report(items, PathBuf::from("C:\\dst"), dest_fs);
+    let calls = dest
+        .get_calls()
         .into_iter()
         .filter(|c| matches!(c, CallLog::CreateDir(..)))
-        .collect()
+        .collect();
+    (calls, result, report)
+}
+
+fn copy_from_zip_into_mock_dst(dest: &Arc<MockFileSystem>) -> Vec<CallLog> {
+    copy_from_zips_into_mock_dst(dest).0
 }
 
 /// An existing destination (the mock answers `Ok` for `C:\dst`) gets no `create_dir` (#3098) —
@@ -527,11 +554,16 @@ fn copy_from_zip_into_an_existing_folder_does_not_create_it_again() {
     assert!(calls.is_empty(), "{calls:?}");
 }
 
-/// A certainly absent destination (`PathNotFound`) is created exactly once on the mock (#3098).
+/// A certainly absent destination (`PathNotFound`) is created exactly once per job, even for two
+/// streaming groups (#3098). The lookup is scripted to say "absent" twice, so it fails if each
+/// group checks and creates again.
 #[test]
 fn copy_from_zip_into_a_certainly_absent_folder_creates_it_once() {
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    dest.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+    dest.script_get_item(
+        PathBuf::from("C:\\dst"),
+        vec![GetItemStep::NotFound, GetItemStep::NotFound],
+    );
 
     let calls = copy_from_zip_into_mock_dst(&dest);
 
@@ -554,4 +586,41 @@ fn an_undecided_destination_lookup_creates_nothing_before_the_copy() {
     let calls = copy_from_zip_into_mock_dst(&dest);
 
     assert!(calls.is_empty(), "{calls:?}");
+}
+
+/// A failure to create the missing destination stops the job and lists every item as not
+/// attempted, so the completion list still offers the retry (#2638 / #3098) — fails if the
+/// creation sits after the point where the group is counted as started (its items would vanish
+/// from the report).
+#[test]
+fn a_failure_to_create_the_destination_lists_the_items_as_not_attempted() {
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    dest.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+    dest.create_dir_errors
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\dst"), || {
+            AppError::Unknown("access denied".to_string().into())
+        });
+
+    let (calls, result, report) = copy_from_zips_into_mock_dst(&dest);
+
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(result.is_err(), "the job stops on the creation failure");
+    let report = report.expect("the report is written on failure too");
+    let mut rows: Vec<(&str, bool)> = report
+        .unfinished
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                matches!(
+                    r.kind,
+                    crate::domain::file_system::UnfinishedKind::NotAttempted
+                ),
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(rows, vec![("a.txt", true), ("b.txt", true)]);
 }
