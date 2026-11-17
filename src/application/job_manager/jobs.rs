@@ -2073,6 +2073,8 @@ fn ensure_link_dest_dir(
     dest_fs: &dyn FileSystem,
     dest_dir: &std::path::Path,
 ) -> Result<(), AppError> {
+    // Matched without `root_cause()` on purpose: only a measured absence counts, and a wrapped
+    // (`Unresolved`) lookup is not a measurement, so it is left to `create_link` as undecided.
     if !matches!(dest_fs.get_item(dest_dir), Err(AppError::PathNotFound(_))) {
         return Ok(());
     }

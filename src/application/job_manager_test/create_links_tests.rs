@@ -9,6 +9,7 @@ use super::super::*;
 use crate::domain::job_ui::OverwriteChoice;
 use crate::domain::link::{LinkKind, LinkMode};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
+use crate::tests::mocks::file_system_mock::GetItemStep;
 use crate::tests::mocks::{
     CallLog, CapturingFileOperationNotifier, FixedChoiceDelegate, MockFileSystem,
 };
@@ -1860,14 +1861,14 @@ fn a_first_source_failure_leaves_no_destination_folder() {
     assert!(!dest.exists(), "no destination folder is created");
 }
 
-/// An existing destination gets no `create_dir` call (#3097) — the creation is only for a
-/// destination that is certainly absent.
-#[test]
-fn an_existing_destination_is_not_created_again() {
-    let fs = Arc::new(MockFileSystem::new(vec![]));
-    fs.dir_paths.lock().unwrap().push(PathBuf::from("C:\\dst"));
-    let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
-
+/// Runs one link creation of `a.txt` and `b.txt` into `C:\dst` on the mock and returns its calls
+/// and the result of the completion notification. The test prepares how `get_item(C:\dst)` and
+/// `create_dir(C:\, dst)` answer beforehand.
+fn create_links_into_mock_dst(fs: &Arc<MockFileSystem>) -> (Vec<CallLog>, Result<(), String>) {
+    let items = sources(
+        fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
     let (mgr, notifier) = manager(OverwriteChoice::Cancel);
     let dest_fs: Arc<dyn FileSystem> = fs.clone();
     mgr.request_create_links(
@@ -1879,11 +1880,125 @@ fn an_existing_destination_is_not_created_again() {
         TimestampTolerance::default(),
     );
     notifier.wait_for_completion(file_op::CREATE_LINKS);
+    let result = notifier
+        .completions
+        .lock()
+        .unwrap()
+        .last()
+        .expect("a completion")
+        .1
+        .clone();
+    (fs.get_calls(), result)
+}
 
-    let calls = fs.get_calls();
-    assert_eq!(create_link_calls(&calls).len(), 1, "the link is created");
+fn create_dir_calls(calls: &[CallLog]) -> Vec<&CallLog> {
+    calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::CreateDir(..)))
+        .collect()
+}
+
+/// A destination whose lookup succeeds (the mock answers `Ok` for `C:\dst`) gets no `create_dir`
+/// call (#3097) — an existing destination gets no extra write.
+#[test]
+fn an_existing_destination_is_not_created_again() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.dir_paths.lock().unwrap().push(PathBuf::from("C:\\dst"));
+
+    let (calls, result) = create_links_into_mock_dst(&fs);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(create_link_calls(&calls).len(), 2, "both links are created");
     assert!(
-        !calls.iter().any(|c| matches!(c, CallLog::CreateDir(..))),
+        create_dir_calls(&calls).is_empty(),
         "no folder is created at an existing destination: {calls:?}"
     );
+}
+
+/// A certainly absent destination (`PathNotFound`) is created exactly once, before the first link,
+/// even for several items (#3097).
+#[test]
+fn a_certainly_absent_destination_is_created_once_before_the_first_link() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+
+    let (calls, result) = create_links_into_mock_dst(&fs);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        create_dir_calls(&calls),
+        vec![&CallLog::CreateDir(
+            PathBuf::from("C:\\"),
+            "dst".to_string()
+        )],
+        "the destination is created once: {calls:?}"
+    );
+    let mkdir_at = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::CreateDir(..)))
+        .unwrap();
+    let first_link_at = calls
+        .iter()
+        .position(|c| matches!(c, CallLog::CreateLink(..)))
+        .expect("a link is created");
+    assert!(mkdir_at < first_link_at, "created before the first link");
+    assert_eq!(create_link_calls(&calls).len(), 2);
+}
+
+/// A lookup that cannot decide (an error other than `PathNotFound`) does not create anything and
+/// leaves the outcome to `create_link`, as before (#3097). Widening the check to any error would
+/// write a folder on a lookup that merely failed.
+#[test]
+fn an_undecided_destination_lookup_creates_nothing() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.script_get_item(
+        PathBuf::from("C:\\dst"),
+        vec![GetItemStep::Fail("lookup failed".to_string())],
+    );
+
+    let (calls, _) = create_links_into_mock_dst(&fs);
+
+    assert!(create_dir_calls(&calls).is_empty(), "{calls:?}");
+    assert_eq!(
+        create_link_calls(&calls).len(),
+        2,
+        "the links are attempted"
+    );
+}
+
+/// A destination created by someone else between the lookup and the creation (`AlreadyExists`) is
+/// not a failure (#3097).
+#[test]
+fn a_destination_created_meanwhile_is_not_a_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+    fs.create_dir_errors
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\dst"), || {
+            AppError::AlreadyExists("dst".to_string())
+        });
+
+    let (calls, result) = create_links_into_mock_dst(&fs);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(create_link_calls(&calls).len(), 2);
+}
+
+/// A failure to create the destination stops the job with that error before any link (#3097).
+#[test]
+fn a_failure_to_create_the_destination_stops_before_any_link() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.script_get_item(PathBuf::from("C:\\dst"), vec![GetItemStep::NotFound]);
+    fs.create_dir_errors
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\dst"), || {
+            AppError::Unknown("mkdir failed".to_string().into())
+        });
+
+    let (calls, result) = create_links_into_mock_dst(&fs);
+
+    assert!(result.is_err(), "the job fails");
+    assert!(create_link_calls(&calls).is_empty(), "{calls:?}");
 }
