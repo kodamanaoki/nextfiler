@@ -15,7 +15,7 @@ pub mod protocol;
 pub use pipe::{InstanceRole, PipeServer, acquire, pipe_name, send_command};
 pub use protocol::IpcCommand;
 
-use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
+use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path, unc_server_root};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows::core::PCWSTR;
@@ -38,6 +38,9 @@ use windows::core::PCWSTR;
 /// they are "places that can be opened", not "targets to open the parent of and select", so they go
 /// to the `ShowFolders` side. If this is neglected, when they are passed together with real
 /// directories, even the real directories fall into `ShowItems`.
+///
+/// A bare server UNC (`\\HOST`, a server's share list) is a place as well, recognized by its shape
+/// ([`unc_server_root`]) before `is_dir` is asked (#3057).
 ///
 /// A remote directory check cannot be known without communicating, so arguments that are not
 /// physical paths are uniformly treated as "places that can be opened" regardless of kind (the
@@ -108,7 +111,13 @@ where
     if paths.is_empty() {
         return IpcCommand::Activate;
     }
-    if paths.iter().all(|p| is_dir(p) || is_non_physical_arg(p)) {
+    // A bare server UNC (`\\HOST`) is decided by its shape before `is_dir` (#3057): `is_dir` is
+    // false for it even when the server is up (it is no directory), and asking would also run the
+    // network reachability probe. Letting it fall to `ShowItems` opened `\` = the current drive.
+    if paths
+        .iter()
+        .all(|p| is_non_physical_arg(p) || unc_server_root(p).is_some() || is_dir(p))
+    {
         IpcCommand::ShowFolders(paths)
     } else {
         IpcCommand::ShowItems(paths)
@@ -391,6 +400,12 @@ where
     F: Fn(&VirtualPath) -> bool,
 {
     match virtual_path_from_arg(path, is_archive_file) {
+        // A bare server UNC (`\\HOST`) is a root location, like a drive root (#3057).
+        // `Path::parent()` returns `\` for it, which would open the root of the current drive and
+        // look for an item named `HOST` there.
+        VirtualPath::Physical(physical) if unc_server_root(&physical).is_some() => {
+            (VirtualPath::from_physical(physical), None)
+        }
         VirtualPath::Physical(physical) => {
             // Fold the borrow from `parent()` here (because the no-parent branch moves physical).
             let parent = physical
@@ -1502,6 +1517,50 @@ mod tests {
         assert_eq!(
             classify_paths(paths.clone(), |_| false),
             IpcCommand::ShowItems(paths)
+        );
+    }
+
+    /// #3057: a bare server UNC is a place to open (its share list), decided by its shape alone.
+    /// `is_dir` must not even be asked — it is false for `\\HOST`, and in production it would also
+    /// probe the network.
+    #[test]
+    fn classify_paths_sends_bare_server_unc_to_show_folders() {
+        for raw in [r"\\HOST", r"\\HOST\", "//HOST"] {
+            let paths = vec![PathBuf::from(raw)];
+            assert_eq!(
+                classify_paths(paths.clone(), |p| panic!("is_dir asked for {p:?}")),
+                IpcCommand::ShowFolders(paths),
+                "{raw}"
+            );
+        }
+        // Mixed with a real directory it still stays on the folder side.
+        let dir = PathBuf::from(r"C:\dir");
+        let paths = vec![PathBuf::from(r"\\HOST"), dir.clone()];
+        assert_eq!(
+            classify_paths(paths.clone(), move |p| *p == dir),
+            IpcCommand::ShowFolders(paths)
+        );
+    }
+
+    /// #3057: when a bare server UNC is mixed with a file (so the whole command is `ShowItems`), it
+    /// opens itself instead of `\` (the parent `Path::parent()` gives) with `HOST` selected.
+    #[test]
+    fn show_items_target_bare_server_opens_itself() {
+        for raw in [r"\\HOST", r"\\HOST\"] {
+            let (open, name) = show_items_target(Path::new(raw), no_archives);
+            assert_eq!(open, VirtualPath::from_physical(PathBuf::from(raw)), "{raw}");
+            assert_eq!(name, None, "{raw}");
+        }
+    }
+
+    /// #3057: argv normalization keeps a bare server UNC a server (`GetFullPathNameW` only turns the
+    /// slashes around), so the classification above sees the same shape.
+    #[test]
+    fn normalize_args_keeps_bare_server_unc() {
+        use std::ffi::OsString;
+        assert_eq!(
+            normalize_args(vec![OsString::from(r"\\HOST"), OsString::from("//HOST")]),
+            vec![PathBuf::from(r"\\HOST"), PathBuf::from(r"\\HOST")]
         );
     }
 }
