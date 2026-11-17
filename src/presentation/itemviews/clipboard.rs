@@ -69,32 +69,34 @@ use super::virtual_data_object::{
 };
 
 /// Places the selected local paths on the clipboard as a shell-made `IDataObject`. When `cut`,
-/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` is assigned. `true` on success, `false` on
-/// failure.
+/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` is assigned. Returns the placed data object on
+/// success, `None` on failure.
+///
+/// The returned object is the very one the clipboard now holds, so a paste of what we just placed
+/// can use it (for the move's completion report) without reading the clipboard back (#3053).
 ///
 /// # Safety preconditions
 ///
 /// Call it from a UI thread on which COM/OLE is initialized (this app's main window has had
 /// `OleInitialize` done). `shell_data_object_of` / `OleSetClipboard` require STA COM.
-pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
+pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> Option<IDataObject> {
     if paths.is_empty() {
-        return false;
+        return None;
     }
     // Use the absolute PIDL route, which does not need the parent folders to be aligned. The pins
     // of a `pinned://` listing can have different parents, so there are selections that cannot be
     // made with `shell_ui_object_of` (shared with the drag source), which assumes a single parent.
-    let Some(data) = (unsafe { super::shell_binding::shell_data_object_of(paths) }) else {
-        return false;
-    };
+    let data = unsafe { super::shell_binding::shell_data_object_of(paths) }?;
     if cut && !set_preferred_drop_effect(&data, DROPEFFECT_MOVE) {
         // If the cut instruction cannot be stacked, placing on the clipboard itself is aborted,
         // to avoid the malfunction of what was meant as a move being pasted as a mere copy.
-        return false;
+        return None;
     }
     // OleSetClipboard keeps a reference to the data object internally, so even if this `data` is
     // released after placing, the clipboard content stays alive (the cut display is tracked by
     // the sequence number).
-    unsafe { OleSetClipboard(&data) }.is_ok()
+    unsafe { OleSetClipboard(&data) }.ok()?;
+    Some(data)
 }
 
 /// Places the selected non-local (cloud / archive) entries on the clipboard as a

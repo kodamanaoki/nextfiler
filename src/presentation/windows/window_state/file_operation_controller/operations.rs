@@ -501,6 +501,26 @@ impl Drop for PasteFollowUp {
     }
 }
 
+/// What [`place_on_clipboard`](FileOperationController::place_on_clipboard) put on the OS
+/// clipboard (#3053).
+enum Placed {
+    /// Local paths: the shell-made data object the clipboard now holds.
+    Local(windows::Win32::System::Com::IDataObject),
+    /// Virtual data (cloud / archive, #874).
+    Virtual,
+}
+
+/// The paste of a history generation, built from the generation itself rather than from the
+/// clipboard (#3053).
+enum HistoryPaste {
+    /// Local paths, the same shape [`get_clipboard_transfer`] returns.
+    ///
+    /// [`get_clipboard_transfer`]: crate::presentation::itemviews::clipboard::get_clipboard_transfer
+    Hdrop(crate::presentation::itemviews::clipboard::ClipboardPaste),
+    /// Our own virtual data.
+    Virtual(crate::presentation::itemviews::clipboard::VirtualClipboardSource),
+}
+
 /// A reorder drop within the Pinned section (#1899).
 ///
 /// `slot` is the insertion position counted in the **current order** of
@@ -7196,7 +7216,15 @@ impl FileOperationController {
     /// The descriptor set of the virtual data (`EntrySet`) is built from the top-level items here
     /// every time. When re-placing from the history, the previous set has had its collection cut
     /// off at the moment the clipboard was replaced.
-    fn place_on_clipboard(state: &mut WindowState, window: HWND, payload: HistoryPayload) -> bool {
+    ///
+    /// Returns what was placed (`None` on failure). For local paths that is the data object the
+    /// clipboard now holds, which the history paste uses instead of reading the clipboard back
+    /// (#3053).
+    fn place_on_clipboard(
+        state: &mut WindowState,
+        window: HWND,
+        payload: HistoryPayload,
+    ) -> Option<Placed> {
         use crate::presentation::itemviews::clipboard;
 
         // Always clear the previous cut display (because a different set is being copied / cut).
@@ -7204,16 +7232,19 @@ impl FileOperationController {
         // for a copy.
         let had_prev_cut = state.ui.clipboard.clear_cut();
         let placed = match &payload {
-            HistoryPayload::Local { paths, cut } => clipboard::set_clipboard_paths(paths, *cut),
+            HistoryPayload::Local { paths, cut } => {
+                clipboard::set_clipboard_paths(paths, *cut).map(Placed::Local)
+            }
             HistoryPayload::Virtual(v) => {
                 let entries = Self::entry_set_for(&v.source.fs, v.top.clone(), window);
                 clipboard::set_clipboard_virtual(v.source.fs.clone(), entries)
+                    .then_some(Placed::Virtual)
             }
         };
-        if !placed {
+        let Some(placed) = placed else {
             Self::warn_clipboard_set_failed(state, had_prev_cut);
-            return false;
-        }
+            return None;
+        };
 
         // Record the sequence number right after OleSetClipboard succeeds (the value after our own
         // placement). Both the flush decision at exit (`flush_if_owned`) and the decision to clear
@@ -7245,7 +7276,7 @@ impl FileOperationController {
             .clipboard
             .history_mut()
             .push(payload, chrono::Local::now(), limit);
-        true
+        Some(placed)
     }
 
     /// The warning toast for when placing onto the clipboard fails, and the redraw of the already
@@ -7523,12 +7554,18 @@ impl FileOperationController {
     /// into the active pane's current folder.
     ///
     /// The re-placement goes through the same merge point as "Copy to Clipboard" / "Cut to
-    /// Clipboard" ([`place_on_clipboard`](Self::place_on_clipboard)), and the paste goes through
-    /// the same [`paste_to`](Self::paste_to) as
-    /// [`handle_clipboard_paste`](Self::handle_clipboard_paste). So a cut generation becomes a move
-    /// and reports its completion, a virtual-data generation enters our own efficient route, and
-    /// the chosen generation moves to the head of the history. The chosen generation remains as the
-    /// clipboard contents (it can also be pasted into Explorer).
+    /// Clipboard" ([`place_on_clipboard`](Self::place_on_clipboard)), so the chosen generation
+    /// moves to the head of the history and remains as the clipboard contents (it can also be
+    /// pasted into Explorer).
+    ///
+    /// **The paste does not read the clipboard back** (#3053). It used to go through
+    /// [`paste_to`](Self::paste_to), whose read right after our own `OleSetClipboard` usually came
+    /// back empty although `CF_HDROP` was available (3 of 4 launches in #3026), and the paste ended
+    /// with "could not get the data to paste". The generation is already in hand,
+    /// so it is handed straight to the same routes `paste_to` dispatches to: local paths to
+    /// [`paste_hdrop`](Self::paste_hdrop) (a cut generation becomes a move and reports its
+    /// completion through the data object just placed), virtual data to
+    /// [`paste_virtual_source`](Self::paste_virtual_source).
     ///
     /// If the destination is not writable, refuse **before re-placing** — having the clipboard
     /// contents swapped merely by choosing in a place where it cannot be pasted would be a side
@@ -7538,10 +7575,39 @@ impl FileOperationController {
         let Some((payload, dest)) = Self::history_paste_plan(state, id) else {
             return;
         };
-        if !Self::place_on_clipboard(state, window, payload) {
+        let Some(placed) = Self::place_on_clipboard(state, window, payload.clone()) else {
             return;
+        };
+        // The destination's writability (and that it is not a synthetic view) was checked by
+        // `history_paste_plan` before the re-placement.
+        match Self::history_paste_source(payload, placed) {
+            Some(HistoryPaste::Hdrop(paste)) => Self::paste_hdrop(state, window, dest, paste),
+            Some(HistoryPaste::Virtual(source)) => {
+                Self::paste_virtual_source(state, window, dest, source);
+            }
+            None => log::warn!(
+                "clipboard history: the placed data does not match the generation; paste abandoned"
+            ),
         }
-        Self::paste_to(state, window, dest);
+    }
+
+    /// Builds the paste of a history generation from the generation itself and what was placed
+    /// for it (#3053). `None` only when the two disagree in kind, which `place_on_clipboard` does
+    /// not produce.
+    fn history_paste_source(payload: HistoryPayload, placed: Placed) -> Option<HistoryPaste> {
+        use crate::presentation::itemviews::clipboard::ClipboardPaste;
+
+        match (payload, placed) {
+            (HistoryPayload::Local { paths, cut }, Placed::Local(data)) => {
+                Some(HistoryPaste::Hdrop(ClipboardPaste {
+                    paths,
+                    is_move: cut,
+                    data,
+                }))
+            }
+            (HistoryPayload::Virtual(v), Placed::Virtual) => Some(HistoryPaste::Virtual(v.source)),
+            _ => None,
+        }
     }
 
     /// Decides the generation to paste from the history and the destination (the front stage of
@@ -7930,6 +7996,18 @@ impl FileOperationController {
         let Some(source) = state.ui.clipboard.own_virtual_source().cloned() else {
             return;
         };
+        Self::paste_virtual_source(state, window, dest, source);
+    }
+
+    /// Submits the copy of virtual data from its recorded source (the body of
+    /// [`paste_own_virtual`](Self::paste_own_virtual); the history paste hands its generation here
+    /// directly, #3053).
+    fn paste_virtual_source(
+        state: &mut WindowState,
+        window: HWND,
+        dest: PasteDest,
+        source: crate::presentation::itemviews::clipboard::VirtualClipboardSource,
+    ) {
         let paths: Vec<PathBuf> = source.items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = source.items.iter().map(|(_, n)| n.clone()).collect();
 
@@ -22100,6 +22178,85 @@ mod clipboard_history_tests {
         assert!(
             history.get(other).is_some(),
             "the cut generation of another set stays"
+        );
+    }
+
+    /// A local generation is pasted from the generation itself and the data object just placed,
+    /// not from a read of the clipboard (#3053).
+    ///
+    /// **Fails when**: the cut flag or the item list is taken from somewhere other than the
+    /// generation (a cut generation pasted as a copy leaves the original behind; a dropped item is
+    /// silently not pasted), or the move's completion report is pointed at another data object
+    /// than the one placed. The copy generation is the control for `is_move`.
+    #[test]
+    fn history_paste_source_keeps_paths_and_cut_from_the_generation() {
+        use crate::presentation::itemviews::shell_binding::tests::HdropDataObject;
+        use windows::Win32::System::Com::IDataObject;
+        use windows::core::Interface;
+
+        let paths = vec![
+            PathBuf::from(r"C:\src\a.txt"),
+            PathBuf::from(r"C:\src\b.txt"),
+        ];
+        for cut in [true, false] {
+            let data: IDataObject = HdropDataObject {
+                paths: Some(vec![r"C:\src\a.txt".into(), r"C:\src\b.txt".into()]),
+            }
+            .into();
+            let payload = HistoryPayload::Local {
+                paths: paths.clone(),
+                cut,
+            };
+            let Some(HistoryPaste::Hdrop(paste)) =
+                FileOperationController::history_paste_source(payload, Placed::Local(data.clone()))
+            else {
+                panic!("a local generation becomes a CF_HDROP paste (cut = {cut})");
+            };
+            assert_eq!(paste.paths, paths);
+            assert_eq!(paste.is_move, cut);
+            assert_eq!(
+                paste.data.as_raw(),
+                data.as_raw(),
+                "the completion report goes to the placed data object"
+            );
+        }
+    }
+
+    /// A virtual-data generation is pasted from its recorded source (#3053).
+    ///
+    /// **Fails when**: the virtual route takes its source from anywhere but the generation (for
+    /// example the app-side record of the last placement, which only matches while the sequence
+    /// number does), or a kind mismatch between the generation and what was placed is pasted
+    /// anyway.
+    #[test]
+    fn history_paste_source_takes_the_virtual_source_from_the_generation() {
+        use crate::application::tag_follow::TagSourceKeys;
+        use crate::presentation::itemviews::clipboard::VirtualClipboardSource;
+        use crate::presentation::itemviews::shell_binding::tests::HdropDataObject;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let items = vec![(PathBuf::from("/arc/a.txt"), "a.txt".to_string())];
+        let payload = HistoryPayload::Virtual(VirtualHistorySource {
+            source: VirtualClipboardSource {
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                items: items.clone(),
+                tag_keys: TagSourceKeys::default(),
+            },
+            top: Vec::new(),
+        });
+
+        let Some(HistoryPaste::Virtual(source)) =
+            FileOperationController::history_paste_source(payload.clone(), Placed::Virtual)
+        else {
+            panic!("a virtual generation becomes a virtual paste");
+        };
+        assert_eq!(source.items, items);
+
+        // A kind mismatch is not pasted.
+        let data = HdropDataObject { paths: None }.into();
+        assert!(
+            FileOperationController::history_paste_source(payload, Placed::Local(data)).is_none()
         );
     }
 }
