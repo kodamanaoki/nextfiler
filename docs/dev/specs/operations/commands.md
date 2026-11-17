@@ -4756,6 +4756,9 @@ local side is passed as it is.
     opposite pane (the own current folder for 1 pane), and it has the same input field, history and
     bookmarked-folder completion as the destination input of [Copy](#copy). It does not follow
     `[confirmations] ask_transfer_destination` — because there is a row to choose the type.
+  - **A destination folder that does not exist is created with its parents**, as for [Copy](#copy)
+    (#3097). It is created right before the first link, so a run that fails on its first item leaves
+    no empty folder. Undo removes only the links; the created folder stays.
   - The "Type" of the dialog has 2 choices:
     - **Symbolic link** — Can be created for both files and folders. On Windows, creation requires a
       privilege, and fails unless Developer Mode is enabled or the user is an administrator (the reason is
