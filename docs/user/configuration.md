@@ -6,7 +6,7 @@ There are three ways to change settings.
 | --- | --- |
 | **The Settings dialog** (*Settings > Open Settings...* in the menu) | Choosing frequently used items on screen |
 | **The Settings dialog's *Advanced > All Settings*** | Finding settings that have no dedicated item by key name and changing them one at a time |
-| **Editing `config.toml` directly** | Changing settings that do not appear in the list (array settings, and items the app writes automatically) |
+| **Editing `config.toml` directly** | Changing settings that All Settings cannot edit (arrays of tables such as `[[open_rules]]` or `[[file_colors.attribute_rules]]`, and items the app writes automatically) |
 
 ## Location of the configuration file
 
@@ -35,7 +35,7 @@ open the Settings dialog and press "OK").
 | Category | What you can change |
 | --- | --- |
 | General > Language | The display language (Japanese / English / Simplified Chinese / Korean / German / Spanish / Brazilian Portuguese / French) |
-| General > Startup | The place to open at startup (continue from last time / a fixed folder / Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
+| General > Startup | The place to open at startup (Restore the previous session / Open a fixed folder / Open Home), starting when you sign in to Windows, minimizing or closing to the system tray, the global hotkey that brings the window to the front |
 | General > Explorer integration | Add "Open with NextFiler" to the File Explorer context menu |
 | General > Backup | Exporting and restoring the whole set of settings ([Moving and restoring settings](#moving-and-restoring-settings)) |
 | View > Layout | Dual pane, showing the folder tree, showing the toolbar, showing the status bar, showing the folder bar, the sections shown in the folder tree |
@@ -72,7 +72,7 @@ open the Settings dialog and press "OK").
 | External apps > User commands | Registering the external commands called with `Ctrl+U` (they can be narrowed by target file name or condition), the threshold for confirmation when many are launched at once |
 | Customize > Key bindings | Checking, adding, deleting and resetting key bindings ([Changing key bindings](keyboard.md#changing-key-bindings)) |
 | Customize > Command bar | Adding, deleting and reordering the commands placed on the command bar, separators, reset ([Commands on the command bar](#commands-on-the-command-bar)) |
-| Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Array settings (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here |
+| Advanced > All Settings | Settings that have no dedicated item (keys of `config.toml`) can be narrowed by key name and checked, edited and reset one at a time. Settings that have a dedicated item are read-only, and "Open panel" takes you to that item. Arrays of tables (`batch_rename_presets`, `tab_decorations`, `file_colors.attribute_rules` and so on) show only a count and cannot be edited here. Plain arrays and tables with free keys (such as `preview.excludes`, `mouse_gestures.bindings` or `file_colors.light`) are edited on one line as a TOML value (for example `["a", "b"]`) |
 
 Pressing "OK" saves, and **many items take effect immediately without a restart** (the color scheme,
 font, language, dual pane, tree display, sorting, key bindings and so on).
@@ -204,8 +204,9 @@ excludes = ['\\*', 'L:\*', '*.pdf']    # files not loaded automatically even whe
   value out of range is rounded into the range 1 to 3600. If not written, it is 5 seconds.
 - **`excludes`** … Patterns of files not loaded automatically even when selected. `\\*` for
   everything on the network, `L:\*` for a whole drive, `*.pdf` for an extension. An element that
-  contains a separator (`\`) or a drive `:` is treated as a location (that folder itself and
-  everything under it), and an element that does not is treated as a name. If not written, nothing is
+  contains a separator (`\` or `/`) or a `:` (as in a drive or a URL) is treated as a location (that
+  folder itself and everything under it), so places such as `sftp://*@nas.local:*` can be written too;
+  an element that contains none of them is treated as a name. If not written, nothing is
   excluded. Enclose paths in `' '` (single quotes).
 
 You can also change it from *View > Preview* in the Settings dialog.
@@ -461,8 +462,10 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
   used as they are (`-` / `_` and case are not distinguished), and aliases given in
   [Registering external commands](#registering-external-commands) can also be written. `"separator"` is a
   separator line.
-- `primary` and `overflow` are decided separately. If you do not write one, that side stays at the
-  default. With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
+- `primary` and `overflow` are decided separately. If you do not write one, that side uses the
+  default, minus any command placed in the other list (`primary` is decided first: writing
+  `new-folder` in `primary` removes it from the default "..." menu, and writing only `overflow` drops
+  from it the commands of the default `primary`). With `[]` (empty), nothing is placed. Even with no buttons at all, "..." appears at the
   start of the band. If you empty `overflow`, "..." can no longer be pressed (it is shown in gray).
 - **Names that are ignored**: a name that does not exist, a command that does not appear in the
   command palette, and a command already placed (`primary` comes first, and across `primary` and
@@ -476,8 +479,9 @@ overflow = ["new-folder", "toggle-grid", "toggle-hidden", "select-all", "attribu
 - When you press **OK** in the Settings dialog, it takes effect immediately (no restart needed). You
   can also edit this setting in *Customize > Command bar* in the Settings dialog (add, delete,
   reorder, insert a separator, reset). If you change the arrangement on screen and press OK,
-  `primary` / `overflow` are rewritten with canonical names, and ignored names disappear. If you
-  change nothing, `config.toml` is not touched.
+  `primary` / `overflow` are rewritten with canonical names, and ignored names disappear. If the
+  result is the same as the default (for example after "Reset to default"), the `[command_bar]` section is
+  removed instead. If you change nothing, `config.toml` is not touched.
 
 What the feature does and how to call it: [Feature guide](features.md#command-bar).
 
@@ -540,11 +544,11 @@ You can choose where to open at startup.
 | `"folder"` | Opens only the one folder written in `startup_folder` |
 | `"home"` | Opens Home (the screen where cards for drives and Pinned are lined up) |
 
-**The default is "continue from last time"**, which is the same behavior as before. Change it only if
+**The default is "Restore the previous session"**, which is the same behavior as before. Change it only if
 you want to start from a fixed place. You can choose it from *General > Startup* in the Settings
 dialog (`startup_folder` can be chosen with "Browse...").
 
-- "Fixed folder" and "Home" open **the same place in both panes when in dual pane**. Dual pane itself,
+- "Open a fixed folder" and "Open Home" open **the same place in both panes when in dual pane**. Dual pane itself,
   and the display of the tree and toolbar, are restored as last time under any setting.
 - If `startup_folder` is not written or is blank, it opens as with `"restore"`.
 - If the written folder is on this PC and cannot be found, `C:\` is opened. A folder on a network share
@@ -552,8 +556,8 @@ dialog (`startup_folder` can be chosen with "Browse...").
   reported as for any folder that cannot be opened.
 - If you write an archive, its **contents** are opened (the same as when you write it in the address
   bar).
-- Under any setting, the tabs at exit continue to be recorded. If you go back to "continue from last
-  time", you can resume from there.
+- Under any setting, the tabs at exit continue to be recorded. If you go back to "Restore the
+  previous session", you can resume from there.
 - When you start NextFiler with a folder specified (such as Explorer's "open here"), that place takes
   priority.
 
@@ -614,7 +618,7 @@ Items you do not write, and unknown spellings, are read as the default. You can 
 ### Folder aliases
 
 If you give a bookmark a short name (alias), you can move to that folder just by typing `/name` in the
-address bar or the move-to dialog (`L`). It can also be used as the destination of copy / move and the
+address bar or the "Go to Location" dialog (`L`). It can also be used as the destination of copy / move and the
 like.
 
 ```toml
@@ -625,7 +629,8 @@ registered_folders = [
 ```
 
 In *Navigation > Bookmarks* in the Settings dialog, select a row from the list and enter the name in
-the "Alias:" field. When you leave the field, the list shows it with ` /docs` appended; it is saved
+the "Alias:" field. When you leave the field, the list shows it after the path, separated by two spaces
+(`D:\Work\docs  /docs`); it is saved
 and can be used once you press "OK" or "Apply", and "Cancel" discards it.
 
 For a bookmark with `cascade = true`, the folders under it expand as submenus in the menus of the
@@ -662,7 +667,7 @@ cascading menu" on the same page of the Settings dialog.
   until it starts spinning.
 - For the alias of a cloud bookmark such as Google Drive or Box, you can use it up to `/name`, but you
   cannot follow it with `\` to specify a folder below (a message appears).
-- It can be used when you type in the address bar and press `Enter`, in the move-to dialog (`L`), and
+- It can be used when you type in the address bar and press `Enter`, in the "Go to Location" dialog (`L`), and
   in the destination dialogs of copy / move, extract and link creation. In all of them, if you type
   up to `/docs\`, candidates for the folder names under it also appear (candidates for `/$label` do
   not appear).
@@ -1292,7 +1297,7 @@ tree and the list are fetched again on the spot.
 
 If a file server or NAS is powered off or off the network, Windows can wait 20 seconds or more trying
 to open that share. Before opening a share, NextFiler briefly queries the server, and if there is no
-response it immediately reports "Cannot connect to the server". **The defaults are fine.**
+response it immediately reports "Cannot reach server ... (no response)". **The defaults are fine.**
 
 ```toml
 [network]
@@ -1300,7 +1305,7 @@ reachability_timeout_ms = 2500   # time to wait for a response (ms). 0 = do not 
 ```
 
 - You can specify a value in the range 100 to 10000 ms. **Do not make it shorter than 2000.** A server
-  that is running but does not offer shares can be judged "cannot connect".
+  that is running but does not offer shares can be judged unreachable.
 - With `0`, no query is made and it waits for Windows' decision, as before.
 - For a server judged "cannot connect" once, the query is skipped for 10 seconds, and for a server
   judged "can connect", for 30 seconds.
@@ -1472,7 +1477,7 @@ made**, such as opening, deleting or overwriting a file.
 
 ### Coloring by how recent the modified time is
 
-Based on the time elapsed since the last update, this changes the text color of the **"Date Modified"
+Based on the time elapsed since the last update, this changes the text color of the **"Modified"
 column**. Newer ones are warmer and older ones are cooler, so you can see at a glance the files you
 touched recently. **The default is off.**
 
@@ -1505,8 +1510,8 @@ It is a **separate column** from the name color (coloring by kind and the warnin
 both at once. `age_colors` works separately from `enabled`, so you can also use only this one while
 leaving coloring by kind turned off.
 
-The color appears **only in the "Date Modified" column of details view**. To show the same colors in the
-"Date Created" column, turn on the next setting separately. Grid view has no such column, so nothing
+The color appears **only in the "Modified" column of details view**. To show the same colors in the
+"Created" column, turn on the next setting separately. Grid view has no such column, so nothing
 appears. It is also not applied to files whose modified time is unknown (those whose column is `----`)
 or to `..`. Under high contrast display, no color is applied regardless of this setting.
 
@@ -1515,7 +1520,7 @@ open, the colors do not change on their own at that moment.
 
 ### Coloring by how recent the created time is
 
-The same bands and the same colors are also shown in the **"Date Created" column**. **The default is
+The same bands and the same colors are also shown in the **"Created" column**. **The default is
 off.**
 
 ```toml
@@ -1523,14 +1528,14 @@ off.**
 created_age_colors = true     # use coloring by created time
 ```
 
-The colors **share** `[file_colors.age_light]` / `[file_colors.age_dark]` above with the "Date Modified"
+The colors **share** `[file_colors.age_light]` / `[file_colors.age_dark]` above with the "Modified"
 column. This is because if the same "within 24 hours" had a different color in each column, the meaning
 of the colors could not be read.
 
-The switch is separate from the "Date Modified" column. You can use just one, or both (it is normal for
+The switch is separate from the "Modified" column. You can use just one, or both (it is normal for
 the modified and created bands of the same row to differ, so each column gets its own color).
 
-The "Date Created" column is not shown by default, so until you show the column, turning it on does not
+The "Created" column is not shown by default, so until you show the column, turning it on does not
 change the look (you can show it from the right-click menu of the column header). In places that have no
 created time (S3, Seafile, SFTP / FTP, inside archives, Dropbox), the column stays `----` and no color
 is applied.
@@ -1628,7 +1633,8 @@ then open it, you can attach or remove for all of them at once — pressing a ta
 files have removes it, and otherwise it is attached to all. With "Remove All Tags" you can clear the
 tags of the selected files at once.
 
-If you want to bring up the same popup without the mouse, type `tag-items` in the command palette (`:`),
+If you want to bring up almost the same popup without the mouse (everything but "Sweep Missing
+Assignments..."), type `tag-items` in the command palette (`:`),
 or assign it to any key in `[keybindings]` of `config.toml`
 ([Keyboard shortcuts](keyboard.md#operations-with-no-default-key)).
 
@@ -1679,7 +1685,8 @@ What the feature does and how to call it: [Feature guide](features.md#tagging-fi
 #### Attaching automatically to what matches a condition
 
 With "Tags" > "Auto-Tagging Rules...", you can automatically attach a tag to items that match a name or
-a condition. One rule is a set of "Tag to apply", "Condition" and "Location", and the condition is
+a condition. One rule is a set of "Tag to apply", "Condition (e.g. ...)" and "Location (this folder and
+below)", and the condition is
 written the same way as in search.
 
 | How to write | Meaning |
@@ -1762,7 +1769,7 @@ file.
 
 ### Diff tool
 
-"Compare with diff tool" (in the *Tools* menu, or `compare-files` in the command palette) specifies the
+"Compare with Diff Tool" (in the *Tools* menu, or `compare-files` in the command palette) specifies the
 external tool that receives 2 files (or 2 folders).
 
 ```toml
@@ -2060,9 +2067,10 @@ confirm_threshold = 10
   as it is. The same message appears for the opposite-pane items (`$O` and the like) when the opposite
   pane is not a local folder.
 - A registration with an `alias` also starts immediately when you **type that name in the address bar
-  and press `Enter`** (type `win-merge` → WinMerge opens). It starts only when it is exactly the same as
-  the registered name, and a string containing `\` or `:` or a string with capital letters is treated as
-  a path, as before.
+  and press `Enter`** (type `win-merge` → WinMerge opens). It starts only when it matches the registered name,
+  ignoring hyphens (`winmerge` also starts `win-merge`); a string containing anything other than
+  lowercase letters, digits and `-` (such as `\`, `:`, `_` or capital letters) is treated as a path, as
+  before.
 - A registration with an empty name, and a registration that has neither an executable nor steps
   (`steps`) or has both, do not appear in the list.
 
@@ -2209,17 +2217,17 @@ From *General > Startup* in the Settings dialog, you can enable the following 3 
 default).
 
 - **Start NextFiler when I sign in to Windows**: When checked, NextFiler starts automatically each time
-  you sign in. If "Close and minimize to the taskbar tray" is also enabled, it starts quietly at startup
+  you sign in. If "Close and minimize to the taskbar tray (shows a tray icon)" is also enabled, it starts quietly at startup
   with the window not shown and tucked away in the system tray (you can bring it on screen by clicking
   the tray icon, pressing the global hotkey, or right-clicking the icon and choosing "Open"). If the
   tray option is disabled, it starts with the window open, as before.
-- **Close and minimize to the taskbar tray**: When checked, the window is not closed by the × button,
+- **Close and minimize to the taskbar tray (shows a tray icon)**: When checked, the window is not closed by the × button,
   `Alt+F4`, minimizing, or the quit confirmation of `Esc`; it is put away in the system tray (the app
   keeps running). You can bring it back on screen by clicking the tray icon, pressing the global hotkey
   described below, or right-clicking the icon and choosing "Open".
 - **Global hotkey to bring NextFiler to the front**: Wherever NextFiler is (even while you are using
   another app), the specified key combination calls it to the very front. If "Close and minimize to the
-  taskbar tray" is enabled, pressing the same key while NextFiler is in front puts it away in the
+  taskbar tray (shows a tray icon)" is enabled, pressing the same key while NextFiler is in front puts it away in the
   system tray (you can go back and forth between calling and putting away with the same key). If the
   tray option is disabled, it only calls it. When you click the hotkey field and press a combination,
   the field shows whether it can be used, and you can clear it with `Backspace`. It is registered with
@@ -2274,7 +2282,7 @@ machines.
 
 - `config.toml` (key bindings, color schemes, bookmarks, the viewer, user commands and so on —
   everything in the settings that appear in this document)
-- `tags.toml` ([File tags](#file-tags))
+- `tags.toml` ([File tags](#file-tags). Not included in an environment that does not have it)
 - `tab_sets.toml` (tab sets. Not included in an environment that does not have it)
 
 **What is not included**
