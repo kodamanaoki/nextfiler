@@ -29,7 +29,7 @@ For what each feature does and how to call it, see the [Feature guide](features.
 | `Ctrl+B` | Chooses from the list of bookmarks and moves there |
 | `F5` | Reloads the display to the latest state |
 | `Ctrl+Home` / `Ctrl+End` | Moves the cursor to the very top / bottom of the list (marks do not change; in the tree, to the first / last folder) |
-| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar → tree → left → right → preview, then back to the start; the command bar, folder bar, tree and preview only while shown). While you are typing in a filter, a search, the command palette, the tab list or "Go to place", `Tab` does not cycle: it returns to the list or tree you came from |
+| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar → tree → left → right → preview, then back to the start; the command bar, folder bar, tree and preview only while shown). While you are typing in a filter (`/`), the search bar (`S`), mark by pattern (`G`), the command palette, the tab list or "Go to place", `Tab` does not cycle: it returns to the list or tree you came from |
 | `F6` | Moves to the opposite pane (when in dual pane; it does not change the place, only the side being operated. It works even while typing in the address bar) |
 
 ### While typing a path in the address bar
@@ -50,15 +50,15 @@ While the candidates are closed, `↑` fills in the history of places and `↓` 
 
 Folder candidates appear only for places where a typed name leads somewhere: drives, network shares
 written with the share name (`\\server\share\`), and SFTP / FTP / WebDAV / S3 servers and the inside
-of a Seafile library. **No candidates appear** in Google Drive, Box, MEGA, OneDrive, Dropbox, pCloud
+of a Seafile library (a folder alias such as `~\` is expanded first). **No candidates appear** in Google Drive, Box, MEGA, OneDrive, Dropbox, pCloud
 and the other cloud services, inside archives, in shell locations (such as This PC), in search
 results, in the Seafile library list, or for a network path that stops at the server
 (`\\server\`).
 
-While the input has no `\` or `/` yet, the candidates are connection types instead (`sftp://`,
-`ftp://`, `ftps://`, `webdav://`, `davs://`, `s3://`, `s3http://`, `seafile://`, `seafilehttp://`,
-`mega://`): typing letters narrows them, and `Tab` or `Enter` on a chosen one fills it in without
-moving.
+When the input is empty or is the start of a connection type's name (such as `s` or `sf`), the
+candidates are connection types instead (`sftp://`, `ftp://`, `ftps://`, `webdav://`, `davs://`,
+`s3://`, `s3http://`, `seafile://`, `seafilehttp://`, `mega://`): typing letters narrows them, and
+`Tab` or `Enter` on a chosen one fills it in without moving.
 
 In the input field, `Ctrl+Backspace` deletes one segment at a time back to the previous
 separator (`\`, `/`, a space, a tab or `:`). When text is selected, it deletes only the selection.
@@ -111,7 +111,7 @@ When you operate on several files at once, mark them first.
 | `M` | Move |
 | `Ctrl+K` / `Ctrl+M` | Choose a destination from the bookmarks and copy / move |
 | `B` | Duplicate in the same place |
-| `D` or `Delete` | Delete. Where the items go depends on the place: the Recycle Bin on a local fixed drive; the [Virtual Trash](features.md#virtual-trash) on network shares, removable drives and SFTP / FTP / WebDAV / S3 servers; the service's own trash on cloud storage. On phones and cameras (MTP) and inside a ZIP file the deletion is permanent. Whether Undo can bring the items back also depends on the place — see the table in [Deleting files on cloud storage does not go well](troubleshooting.md#deleting-files-on-cloud-storage-does-not-go-well) |
+| `D` or `Delete` | Delete. Where the items go depends on the place: the Recycle Bin on a local fixed drive; the [Virtual Trash](features.md#virtual-trash) on network shares, removable drives and SFTP / FTP / WebDAV / S3 servers; the service's own trash on cloud storage. Inside a ZIP file the deletion is permanent. Whether Undo can bring the items back also depends on the place — see the table in [Deleting files on cloud storage does not go well](troubleshooting.md#deleting-files-on-cloud-storage-does-not-go-well) |
 | `Ctrl+D` or `Shift+Delete` | Permanently delete (does not go through the Recycle Bin. It cannot be undone) |
 | `R` | Rename (batch rename when several are selected) |
 | `F2` | Rename in place inside the list |
@@ -185,8 +185,8 @@ When the list is displayed in groups, a group's heading can take the cursor:
 - In details view, `←` on an item collapses its group and puts the cursor on the heading.
 - In grid view, `←` / `→` on an item move sideways; `↑` / `↓` stop on the headings on the way.
 - On a heading, `Enter` collapses / expands the group, `←` collapses an expanded group, and `→`
-  moves to the group's first item (expanding the group if it is collapsed). `Space` does nothing
-  on a heading.
+  moves to the group's first item (expanding the group if it is collapsed). Use `Enter`, not
+  `Space`, on a heading: `Space` is the mark key and does not collapse a group.
 
 ### Details pane
 
@@ -561,7 +561,7 @@ The following keys have nothing assigned by default and can be used as they are.
 | Digits | `0` `4` `5` `6` `7` `8` `9` (also with `Shift`) |
 | Function | `F4` `F7` `F8` `F9` `F10` `F11` `F12` (also with `Shift`. However, `Shift+F4` is used to open a terminal. `F6` is the key that moves to the opposite pane) |
 | Symbols | `=` (also with `Shift`. On a Japanese (JIS) layout, the `;` key) |
-| Editing keys | `Insert` (also with `Shift`). `End` has no command, but it moves to the last item and `Shift+End` marks to the end. If you assign `End`, both of these are lost, because `Shift+End` then runs the command of `End` (see below) |
+| Editing keys | `Insert` (also with `Shift`). `End` has no command, but it moves to the last item and `Shift+End` marks to the end. If you assign `End`, both of these are lost, because `Shift+End` then runs the command of `End` (see the paragraph after this table) |
 | Arrows | `←` `→` `↑` `↓` (alone and with `Shift`. If you assign one with `Shift`, range selection in that direction stops working. `Ctrl+←` `Ctrl+→` (cycling drives), `Ctrl+↓` (tab list), and `Alt+←` `Alt+→` `Alt+↓` (history) are in use) |
 | Page | `PageUp` `PageDown` (also with `Shift`. With `Ctrl` they switch tabs) |
 
