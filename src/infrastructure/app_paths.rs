@@ -50,6 +50,13 @@ pub fn virtual_trash_dir() -> PathBuf {
     data_dir().join("virtual-trash")
 }
 
+/// The disk copy of the kind icons of Google-native files taken from Drive (`cache\gdrive-icons`,
+/// #3067). Created only on a machine without Google Drive for desktop; deleting it only makes the
+/// next run fetch the icons again.
+pub fn gdrive_icon_cache_dir() -> PathBuf {
+    data_dir().join("cache").join("gdrive-icons")
+}
+
 /// The folder of the log file (`logs`).
 ///
 /// **Not relative to the current directory** (#1398): Explorer starts a verb on a drive with

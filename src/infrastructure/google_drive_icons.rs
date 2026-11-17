@@ -32,9 +32,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) const FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// The age past which the disk copy is fetched again (it stays in use if that fetch fails).
 pub(crate) const DISK_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// The icon size requested from Drive (see the module documentation).
-const FETCH_SIZE: u32 = 256;
-/// The default icon host, followed by the MIME type.
+/// The default icon host with the requested size (256, see the module documentation), followed by
+/// the MIME type.
 const DEFAULT_BASE_URL: &str = "https://drive-thirdparty.googleusercontent.com/256/type/";
 /// A body larger than this is not an icon.
 const MAX_ICON_BYTES: usize = 1024 * 1024;
@@ -248,7 +247,6 @@ impl HttpIconSource {
 
 impl IconSource for HttpIconSource {
     fn fetch(&self, mime: &str) -> Option<Vec<u8>> {
-        debug_assert_eq!(FETCH_SIZE, 256, "DEFAULT_BASE_URL carries the size");
         let url = format!("{}{mime}", self.base_url);
         let client = crate::infrastructure::http_client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -329,9 +327,7 @@ pub(crate) fn shared() -> &'static RemoteIconCache {
         RemoteIconCache::new(
             Box::new(HttpIconSource::from_env()),
             Box::new(DiskIconStore {
-                dir: crate::infrastructure::app_paths::data_dir()
-                    .join("cache")
-                    .join("gdrive-icons"),
+                dir: crate::infrastructure::app_paths::gdrive_icon_cache_dir(),
             }),
             decodes_as_image,
         )
@@ -504,6 +500,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_disk_cache_used_without_fetching_during_backoff() {
+        let source = FakeSource::answering(None);
+        let store = FakeStore::default();
+        let written = SystemTime::now() - DISK_MAX_AGE - Duration::from_secs(60);
+        store
+            .files
+            .lock()
+            .unwrap()
+            .insert(SHEET.to_string(), (png(6), written));
+        let cache = cache(&source, &store);
+        let (t0, wall) = (Instant::now(), SystemTime::now());
+        assert_eq!(cache.slot_for_mime_at(DOC, t0, wall), None);
+        assert_eq!(source.calls(), 1);
+        let slot = cache
+            .slot_for_mime_at(SHEET, t0 + Duration::from_secs(1), wall)
+            .expect("the stale copy is used while fetching is blocked");
+        assert_eq!(source.calls(), 1, "no fetch during the backoff");
+        assert_eq!(body_of(&cache, slot), png(6));
+    }
+
+    #[test]
     fn stale_disk_cache_replaced_when_refresh_succeeds() {
         let source = FakeSource::answering(Some(png(5)));
         let store = FakeStore::default();
@@ -570,8 +587,35 @@ mod tests {
         );
     }
 
-    /// A 2×2 opaque red RGBA PNG (generated once; the IDAT is a stored zlib block).
+    /// Half of a 2×2 image is opaque red and half fully transparent black, as the transparent
+    /// pixels of an icon PNG usually are. Decoded down to 1 px, the icon pixel must stay full red
+    /// at half coverage: a naive straight-alpha interpolation would give half-intensity red (the
+    /// black bleeding into the edge). The icon's straight-alpha bitmap depends on this.
+    #[test]
+    fn scaled_edge_keeps_its_color() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let row = [0u8, 0xFF, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        let pixels =
+            crate::infrastructure::wic_image::decode_image_to_bgra(&png_2x2(&row.repeat(2)), 1)
+                .unwrap_or_else(|_| panic!("decode must succeed"));
+        let (b, g, r, a) = (pixels[0], pixels[1], pixels[2], pixels[3]);
+        assert!((120..=135).contains(&a), "half coverage, got alpha {a}");
+        assert!(
+            r >= 250 && g <= 5 && b <= 5,
+            "the edge must stay red, got {r},{g},{b}"
+        );
+    }
+
+    /// A 2×2 opaque red RGBA PNG.
     fn tiny_png() -> Vec<u8> {
+        // Each row: the filter byte (none) and two RGBA pixels.
+        let row = [0u8, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF];
+        png_2x2(&row.repeat(2))
+    }
+
+    /// A 2×2 8-bit RGBA PNG of the given raw scanlines (each a filter byte and two pixels; the
+    /// IDAT is a stored zlib block).
+    fn png_2x2(raw: &[u8]) -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
             for &b in data {
@@ -601,14 +645,11 @@ mod tests {
             out.extend_from_slice(&body);
             out.extend_from_slice(&crc32(&body).to_be_bytes());
         }
-        // Each row: the filter byte (none) and two RGBA pixels.
-        let row = [0u8, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF];
-        let raw = row.repeat(2);
         let mut zlib = vec![0x78, 0x01, 0x01];
         zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
         zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
-        zlib.extend_from_slice(&raw);
-        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        zlib.extend_from_slice(raw);
+        zlib.extend_from_slice(&adler32(raw).to_be_bytes());
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(&2u32.to_be_bytes());
         ihdr.extend_from_slice(&2u32.to_be_bytes());

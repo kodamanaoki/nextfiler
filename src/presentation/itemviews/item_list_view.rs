@@ -176,6 +176,10 @@ const RUBBER_BAND_FILL_ALPHA: u8 = 48;
 /// `custom_image_list`. It is large enough not to collide with the real indexes of the system list
 /// (a few thousand at most).
 ///
+/// `IconRef::REMOTE_ICON_BASE` (1 << 25) and above is the remote band: it points not at
+/// `custom_image_list` but at a slot of the shared cache in `google_drive_icons`, and the renderer
+/// (`icon_handle`) tests for remote first.
+///
 /// The raw `iIcon` that the shell returns with `SHGFI_OVERLAYINDEX` carries the overlay index in
 /// its upper 8 bits and so overlaps this value; the overlay is therefore carried around separately
 /// from the index, as an [`IconRef`](crate::application::item_model::IconRef) (#898).

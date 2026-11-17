@@ -227,6 +227,35 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 > The `path` of each item returned from a listing is in the `gdrive://{id}` form (ID only). Copy/delete/rename receive this form
 > as is, so before an API call `extract_file_id` strips the scheme to get the ID.
 
+### 4.2.1 Icons of Google-native files without Drive for desktop (#3067)
+
+Where Google Drive for desktop registers `.gdoc` and the like, the shell supplies the icon (#3066).
+Without it nothing is registered, so the app fetches the icon of each kind itself
+(`src/infrastructure/google_drive_icons.rs`). `system_icon::resolve_role_icon` is the entry: only a
+row that carries a remote icon MIME type gets a Drive icon, and every other row goes through
+`resolve_icon` as before.
+
+- **Host**: `https://drive-thirdparty.googleusercontent.com/256/type/<mime>`. It is the host that
+  Drive's `iconLink` field points at, and it answers **without authentication** (no token is sent).
+- **Size**: only 256 px is requested. The size segment is undocumented and only 16 / 32 / 48 / 64 /
+  128 / 256 answer; other sizes such as 20, 24 and 40 return 404 (measured 2026-11-17). One
+  256 px PNG (about 3.6 KB) is decoded down to the size a view needs. An unknown MIME type answers
+  200 with a generic picture, so only the kinds of `GOOGLE_FILE_TYPES` are requested, and a body
+  that is not a PNG counts as a failure.
+- **Timing**: once per kind per process, on the icon resolver's worker thread, never the UI
+  thread. The rows are listed with the generic icon first, and the icon is swapped in when the
+  fetch ends.
+- **Disk cache**: `cache\gdrive-icons\<kind>.png` next to the executable. A copy older than 30
+  days is fetched again, and the old one stays in use if that fails.
+- **Backoff and offline**: one failure stops every fetch for 5 minutes, and the rows keep the
+  generic icon. The listing is not slowed down.
+- **With Drive for desktop**: when the extension is registered, nothing is fetched and the #3066
+  route is used as is.
+- **Checking on a real machine** (debug builds only): set `NEXTFILER_DEBUG_GOOGLE_ICONS_UNREGISTERED`
+  (any value) to make the app treat the extensions as unregistered even on a PC that has Drive for
+  desktop. Set `NEXTFILER_DEBUG_GOOGLE_ICON_BASE_URL` to replace the icon host, for example with a
+  local server (or an unreachable address to see the offline behaviour).
+
 ### 4.3 Pagination
 
 While `nextPageToken` is returned, additional requests are made in a loop, and all items are collected before being returned.

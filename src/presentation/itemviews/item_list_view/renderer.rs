@@ -2011,13 +2011,6 @@ fn draw_grid_cell(
     }
 }
 
-/// Draws the large icon scaled to the frame as a placeholder when the thumbnail is unresolved
-/// (#535). The caller decides which icon to look up (the resolved override or the model's
-/// provisional icon) = it uses the same [`IconRef`] as the side that overlays the shell's overlay
-/// (#898).
-///
-/// The return value is **the rectangle actually drawn** (smaller than the frame). The caller uses
-/// it to overlay the shell's overlay at its bottom left. `None` if nothing could be drawn.
 /// The `HICON` an [`IconRef`](crate::application::item_model::IconRef) points at, **owned by the
 /// caller** (`DestroyIcon` after drawing); invalid if there is none.
 ///
@@ -2026,7 +2019,7 @@ fn draw_grid_cell(
 /// from 16 px; `CUSTOM_ICON_BASE` and above is the view's own list of custom (SVG) icons; anything
 /// else is the system image list (a copied snapshot is not used). The remote band lies above the
 /// custom one, so it is checked first.
-unsafe fn icon_handle(
+fn icon_handle(
     state: &ViewState,
     icon_ref: crate::application::item_model::IconRef,
     px: i32,
@@ -2052,6 +2045,13 @@ unsafe fn icon_handle(
     }
 }
 
+/// Draws the large icon scaled to the frame as a placeholder when the thumbnail is unresolved
+/// (#535). The caller decides which icon to look up (the resolved override or the model's
+/// provisional icon) = it uses the same [`IconRef`] as the side that overlays the shell's overlay
+/// (#898).
+///
+/// The return value is **the rectangle actually drawn** (smaller than the frame). The caller uses
+/// it to overlay the shell's overlay at its bottom left. `None` if nothing could be drawn.
 fn draw_grid_placeholder_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,

@@ -21,7 +21,7 @@ use crate::application::roles_updater::{
 };
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
-use crate::infrastructure::system_icon::resolve_role_icon;
+use crate::infrastructure::system_icon::resolve_icon;
 use crate::infrastructure::wic_image;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
@@ -519,8 +519,12 @@ impl ThumbnailResolver {
     }
 
     /// Returns the fallback value to the icon index. The decision and the acquisition are left to
-    /// [`resolve_role_icon`] (#1374. The icon acquisition tuning applies to the fallback after a
-    /// thumbnail generation failure too; so does the Drive API icon of #3067).
+    /// [`resolve_icon`] (#1374. The icon acquisition tuning applies to the fallback after a
+    /// thumbnail generation failure too).
+    ///
+    /// Not [`resolve_role_icon`](crate::infrastructure::system_icon::resolve_role_icon): the view
+    /// discards an icon that answers a thumbnail request, so the Drive API icon of #3067 would
+    /// never be shown here, yet its fetch would hold the thumbnail lane for the network timeout.
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
         // The chip variant (#1435) reads the icon as "no picture" and throws it away, so it does
         // not go to the shell for it (over a network, an individual `SHGetFileInfoW` would be
@@ -528,7 +532,13 @@ impl ThumbnailResolver {
         if self.thumbnail_only {
             return RoleValue::Icon(crate::application::item_model::IconRef::default());
         }
-        RoleValue::Icon(resolve_role_icon(item, &self.tuning))
+        RoleValue::Icon(resolve_icon(
+            &item.path,
+            item.file_type,
+            &item.name,
+            item.is_virtual,
+            &self.tuning,
+        ))
     }
 }
 

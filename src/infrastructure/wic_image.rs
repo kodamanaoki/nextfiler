@@ -254,9 +254,9 @@ pub(crate) fn decode_image_to_dib(
 /// initialized on the calling thread.
 pub(crate) fn decode_image_to_bgra(bytes: &[u8], size: u32) -> Result<Vec<u8>, ImageDecodeError> {
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
-        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+        IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -286,12 +286,39 @@ pub(crate) fn decode_image_to_bgra(bytes: &[u8], size: u32) -> Result<Vec<u8>, I
         if (src_w as u64) * (src_h as u64) > MAX_IMAGE_PIXELS {
             return Err(ImageDecodeError::TooLarge);
         }
-        let converter = factory
+        // Scale in premultiplied alpha, then convert to straight, so the color of the transparent
+        // pixels (usually black) cannot bleed into the edge. WIC's Fant scaler was measured to keep
+        // the edge on straight BGRA as well (2026-11-17); this order does not depend on that.
+        let premultiplied = factory
             .CreateFormatConverter()
             .map_err(|_| ImageDecodeError::Failed)?;
-        converter
+        premultiplied
             .Initialize(
                 &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|_| ImageDecodeError::Failed)?;
+        let scaled: IWICBitmapSource = if (src_w, src_h) != (size, size) {
+            let scaler = factory
+                .CreateBitmapScaler()
+                .map_err(|_| ImageDecodeError::Failed)?;
+            scaler
+                .Initialize(&premultiplied, size, size, WICBitmapInterpolationModeFant)
+                .map_err(|_| ImageDecodeError::Failed)?;
+            scaler.cast().map_err(|_| ImageDecodeError::Failed)?
+        } else {
+            premultiplied.cast().map_err(|_| ImageDecodeError::Failed)?
+        };
+        let straight = factory
+            .CreateFormatConverter()
+            .map_err(|_| ImageDecodeError::Failed)?;
+        straight
+            .Initialize(
+                &scaled,
                 &GUID_WICPixelFormat32bppBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -299,17 +326,7 @@ pub(crate) fn decode_image_to_bgra(bytes: &[u8], size: u32) -> Result<Vec<u8>, I
                 WICBitmapPaletteTypeCustom,
             )
             .map_err(|_| ImageDecodeError::Failed)?;
-        let source: IWICBitmapSource = if (src_w, src_h) != (size, size) {
-            let scaler = factory
-                .CreateBitmapScaler()
-                .map_err(|_| ImageDecodeError::Failed)?;
-            scaler
-                .Initialize(&converter, size, size, WICBitmapInterpolationModeFant)
-                .map_err(|_| ImageDecodeError::Failed)?;
-            scaler.cast().map_err(|_| ImageDecodeError::Failed)?
-        } else {
-            converter.cast().map_err(|_| ImageDecodeError::Failed)?
-        };
+        let source: IWICBitmapSource = straight.cast().map_err(|_| ImageDecodeError::Failed)?;
         let stride = size as usize * 4;
         let mut pixels = vec![0u8; stride * size as usize];
         source

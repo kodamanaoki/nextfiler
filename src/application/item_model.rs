@@ -291,7 +291,8 @@ impl SortSpec {
 /// (the two can coexist).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconRef {
-    /// The icon index (`iIcon`) of the system/custom image list.
+    /// The icon index (`iIcon`) of the system/custom image list, or in the remote band
+    /// (`REMOTE_ICON_BASE` and above) a slot of the shared `google_drive_icons` cache.
     pub index: i32,
     /// The shell's overlay index (1..=15). 0 means no overlay.
     pub overlay: u8,

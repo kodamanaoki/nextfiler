@@ -217,7 +217,9 @@ fn get_file_icon(path: &Path) -> IconRef {
     }
 }
 
-/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374).
+/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374), with one
+/// exception: the remote band of [`resolve_role_icon`] (#3067) takes the icon of a Google-native
+/// kind from Drive's icon host instead.
 ///
 /// `is_virtual` comes from the nature of the path: "a real path cannot / must not be passed to the
 /// shell" (cloud URL, WSL share root, inside an archive; decided by [`resolves_as_virtual`]), and
@@ -247,8 +249,9 @@ pub fn resolve_icon(
     icon
 }
 
-/// The icon of a resolution request ([`RoleItem`]): the single merge point of the icon resolver
-/// and the thumbnail resolver's icon fallback.
+/// The icon of a resolution request ([`RoleItem`]) for [`RoleKind::Icon`]. The thumbnail
+/// resolver's icon fallback stays on [`resolve_icon`]: the view discards an icon answering a
+/// thumbnail request, so a fetch there would only hold the thumbnail lane.
 ///
 /// A Google-native row whose extension no handler registers (`remote_icon_mime`, #3067) takes its
 /// kind icon from Drive's icon host, which may fetch over the network once per kind. This runs on
