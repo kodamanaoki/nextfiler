@@ -291,7 +291,8 @@ impl SortSpec {
 /// (the two can coexist).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconRef {
-    /// The icon index (`iIcon`) of the system/custom image list.
+    /// The icon index (`iIcon`) of the system/custom image list, or in the remote band
+    /// (`REMOTE_ICON_BASE` and above) a slot of the shared `google_drive_icons` cache.
     pub index: i32,
     /// The shell's overlay index (1..=15). 0 means no overlay.
     pub overlay: u8,
@@ -302,6 +303,21 @@ impl IconRef {
     /// in the first place, such as custom (SVG) icons and placeholder icons.
     pub const fn plain(index: i32) -> Self {
         Self { index, overlay: 0 }
+    }
+
+    /// The mark of the remote (Drive API) icon band. Above the view's `CUSTOM_ICON_BASE`
+    /// (`1 << 24`), and the drawing side checks it first. `index - REMOTE_ICON_BASE` is the slot
+    /// of the shared cache.
+    pub const REMOTE_ICON_BASE: i32 = 1 << 25;
+
+    /// A remote icon reference for a slot of the shared cache, with no overlay.
+    pub const fn remote(slot: u32) -> Self {
+        Self::plain(Self::REMOTE_ICON_BASE + slot as i32)
+    }
+
+    /// The cache slot if this is a remote icon reference.
+    pub fn remote_slot(self) -> Option<u32> {
+        (self.index >= Self::REMOTE_ICON_BASE).then(|| (self.index - Self::REMOTE_ICON_BASE) as u32)
     }
 }
 
@@ -2213,6 +2229,15 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
+
+    /// A remote icon reference round-trips its slot and sits above the custom icon band; a plain
+    /// index at the custom base is not remote.
+    #[test]
+    fn remote_icon_ref_round_trips_and_sits_above_custom_base() {
+        assert_eq!(IconRef::remote(3).remote_slot(), Some(3));
+        assert_eq!(IconRef::plain(1 << 24).remote_slot(), None);
+        assert!(IconRef::remote(0).index > (1 << 24));
+    }
 
     /// The created time (#1500) is assigned in the **opposite direction to the modified time**. An
     /// implementation that mixes up the two (reading `last_modified` for `CreatedTime`, etc.) fails

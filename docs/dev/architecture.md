@@ -266,6 +266,7 @@ src/
 │   ├── replace_file.rs            # Atomically replaces an existing file with the contents of a temporary file (ReplaceFileW. Archive editing and image rotation)
 │   ├── thumbnail.rs               # Thumbnail generation (IShellItemImageFactory)
 │   ├── system_icon.rs             # Resolving icon indexes of the system image list
+│   ├── google_drive_icons.rs      # Icons of Google-native Drive files fetched from Drive's icon host, with a disk cache (#3067)
 │   ├── item_metadata.rs           # Reading item metadata (EXIF, audio tags, etc.) and its resolution backend (#1385)
 │   ├── sync_status.rs             # Resolution backend of cloud sync state (#1105)
 │   ├── overlay.rs / overlay/      # Concrete implementations of the providers of item state overlays (#479. + git_status)
@@ -742,6 +743,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `async_utils.rs`                            | Bridges the asynchronous HTTP of cloud file systems to the synchronous `FileSystem` contract (`block_on_async`) |
 | `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | Assertion of the path convention at FS boundaries (#963), common handling of cross-FS transfers, and handling that writes the contents of a virtual FS item to a temporary file (#849 / #1062) |
 | `preview_resolver.rs` / `thumbnail.rs` / `system_icon.rs` | Preview resolution (WIC / `IPreviewHandler`, #795 / #849), thumbnail generation (`IShellItemImageFactory`, #534), and icon index resolution |
+| `google_drive_icons.rs` | The icons of Google-native Drive files on a PC without Google Drive for desktop: one 256 px PNG per kind from Drive's icon host, a disk copy under `cache\gdrive-icons\`, and a shared cache that `IconRef`'s remote band points at (#3067) |
 | `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | Resolving the targets of `.lnk` / `.url`, enumerating and generating "New" templates (#884), and opening a URI in an external app / the default browser (#857) |
 | `terminal_launch.rs`                        | Launching a terminal with the current folder as the working directory. It falls back in the order Windows Terminal → `pwsh` → `powershell` (#877). When something other than Windows Terminal has been **explicitly chosen** as the OS "Default terminal application", it skips the first candidate and leaves the choice of host to the OS console handoff (#1503) |
 | `registry.rs` / `com_scope.rs`              | The shared wrapper for reading the Windows registry (#1071) and the RAII guard for COM apartment initialization |

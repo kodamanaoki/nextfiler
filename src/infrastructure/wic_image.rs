@@ -245,6 +245,97 @@ pub(crate) fn decode_image_to_dib(
     }
 }
 
+/// Decodes bytes with WIC into **straight-alpha** 32bpp BGRA pixels scaled to exactly
+/// `size`×`size` (Fant interpolation), top-down, `size * size * 4` bytes (#3067).
+///
+/// For building an `HICON`: a 32bpp icon's color bitmap carries straight alpha, so the
+/// premultiplied output of [`decode_image_to_dib`] would darken the anti-aliased edges. The source
+/// is expected to be square (an icon); a non-square one is stretched. COM is assumed to be
+/// initialized on the calling thread.
+pub(crate) fn decode_image_to_bgra(bytes: &[u8], size: u32) -> Result<Vec<u8>, ImageDecodeError> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+        IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::core::Interface;
+
+    if size == 0 || size > 1024 {
+        return Err(ImageDecodeError::Failed);
+    }
+    // SAFETY: COM calls only, each object released by RAII. `CopyPixels` writes into a `Vec` of
+    // exactly `size * size * 4` bytes with a stride of `size * 4`.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| ImageDecodeError::Failed)?;
+        let stream = SHCreateMemStream(Some(bytes)).ok_or(ImageDecodeError::Failed)?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .map_err(|_| ImageDecodeError::Failed)?;
+        let frame = decoder.GetFrame(0).map_err(|_| ImageDecodeError::Failed)?;
+        let (mut src_w, mut src_h) = (0u32, 0u32);
+        frame
+            .GetSize(&mut src_w, &mut src_h)
+            .map_err(|_| ImageDecodeError::Failed)?;
+        if src_w == 0 || src_h == 0 {
+            return Err(ImageDecodeError::Failed);
+        }
+        if (src_w as u64) * (src_h as u64) > MAX_IMAGE_PIXELS {
+            return Err(ImageDecodeError::TooLarge);
+        }
+        // Scale in premultiplied alpha, then convert to straight, so the color of the transparent
+        // pixels (usually black) cannot bleed into the edge. WIC's Fant scaler was measured to keep
+        // the edge on straight BGRA as well (2026-11-17); this order does not depend on that.
+        let premultiplied = factory
+            .CreateFormatConverter()
+            .map_err(|_| ImageDecodeError::Failed)?;
+        premultiplied
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|_| ImageDecodeError::Failed)?;
+        let scaled: IWICBitmapSource = if (src_w, src_h) != (size, size) {
+            let scaler = factory
+                .CreateBitmapScaler()
+                .map_err(|_| ImageDecodeError::Failed)?;
+            scaler
+                .Initialize(&premultiplied, size, size, WICBitmapInterpolationModeFant)
+                .map_err(|_| ImageDecodeError::Failed)?;
+            scaler.cast().map_err(|_| ImageDecodeError::Failed)?
+        } else {
+            premultiplied.cast().map_err(|_| ImageDecodeError::Failed)?
+        };
+        let straight = factory
+            .CreateFormatConverter()
+            .map_err(|_| ImageDecodeError::Failed)?;
+        straight
+            .Initialize(
+                &scaled,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|_| ImageDecodeError::Failed)?;
+        let source: IWICBitmapSource = straight.cast().map_err(|_| ImageDecodeError::Failed)?;
+        let stride = size as usize * 4;
+        let mut pixels = vec![0u8; stride * size as usize];
+        source
+            .CopyPixels(std::ptr::null(), stride as u32, &mut pixels)
+            .map_err(|_| ImageDecodeError::Failed)?;
+        Ok(pixels)
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -302,6 +393,24 @@ mod tests {
     fn fit_never_upscales() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
         assert_eq!(decode(8, 8, Some(96)), (8, 8));
+    }
+
+    #[test]
+    fn bgra_decode_scales_to_the_exact_square() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        for size in [16u32, 24, 32] {
+            let pixels = decode_image_to_bgra(&make_bmp(64, 64), size)
+                .unwrap_or_else(|_| panic!("decode to {size} must succeed"));
+            assert_eq!(pixels.len(), (size * size * 4) as usize);
+            // The source is opaque blue (BGR = FF 00 00): straight alpha keeps it exact.
+            assert_eq!(&pixels[..4], &[0xFF, 0x00, 0x00, 0xFF]);
+        }
+    }
+
+    #[test]
+    fn bgra_decode_rejects_non_images() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        assert!(decode_image_to_bgra(b"<html>not an image</html>", 16).is_err());
     }
 
     #[test]

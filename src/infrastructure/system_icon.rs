@@ -126,6 +126,12 @@ pub fn extension_has_own_icon(ext: &'static str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    // Debug builds can pretend Drive for desktop is absent, to see the Drive API icons of #3067
+    // on a machine that has it (its registration cannot be undone without touching HKLM).
+    #[cfg(debug_assertions)]
+    if std::env::var_os("NEXTFILER_DEBUG_GOOGLE_ICONS_UNREGISTERED").is_some() {
+        return false;
+    }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&known) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ext) {
         return known;
@@ -211,7 +217,9 @@ fn get_file_icon(path: &Path) -> IconRef {
     }
 }
 
-/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374).
+/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374), with one
+/// exception: the remote band of [`resolve_role_icon`] (#3067) takes the icon of a Google-native
+/// kind from Drive's icon host instead.
 ///
 /// `is_virtual` comes from the nature of the path: "a real path cannot / must not be passed to the
 /// shell" (cloud URL, WSL share root, inside an archive; decided by [`resolves_as_virtual`]), and
@@ -241,6 +249,38 @@ pub fn resolve_icon(
     icon
 }
 
+/// The icon of a resolution request ([`RoleItem`]) for [`RoleKind::Icon`]. The thumbnail
+/// resolver's icon fallback stays on [`resolve_icon`]: the view discards an icon answering a
+/// thumbnail request, so a fetch there would only hold the thumbnail lane.
+///
+/// A Google-native row whose extension no handler registers (`remote_icon_mime`, #3067) takes its
+/// kind icon from Drive's icon host, which may fetch over the network once per kind. This runs on
+/// the resolver's worker thread, never on the UI thread. When that icon cannot be had (offline, a
+/// failed fetch), the row falls back to [`resolve_icon`], i.e. the generic icon as before.
+pub fn resolve_role_icon(item: &RoleItem, tuning: &IconTuning) -> IconRef {
+    resolve_role_icon_with(item, tuning, |mime| {
+        crate::infrastructure::google_drive_icons::shared().slot_for_mime(mime)
+    })
+}
+
+/// [`resolve_role_icon`] with the remote icon lookup passed in, so a test needs no network.
+fn resolve_role_icon_with(
+    item: &RoleItem,
+    tuning: &IconTuning,
+    remote_slot: impl FnOnce(&str) -> Option<u32>,
+) -> IconRef {
+    if let Some(slot) = item.remote_icon_mime.and_then(remote_slot) {
+        return IconRef::remote(slot);
+    }
+    resolve_icon(
+        &item.path,
+        item.file_type,
+        &item.name,
+        item.is_virtual,
+        tuning,
+    )
+}
+
 /// The default [`RoleResolver`]. A Win32 backend that resolves the icon index using
 /// `SHGetFileInfoW`. It is called from `RoleResolveJob`, and the notification to the UI thread goes
 /// through another route (`RoleResolvedNotifier`). When `RoleKind::Thumbnail` etc. are added in the
@@ -263,13 +303,7 @@ impl DefaultRoleResolver {
 
 impl RoleResolver for DefaultRoleResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
-        let icon = resolve_icon(
-            &item.path,
-            item.file_type,
-            &item.name,
-            item.is_virtual,
-            &self.tuning,
-        );
+        let icon = resolve_role_icon(item, &self.tuning);
         match kind {
             RoleKind::Icon => Ok(RoleValue::Icon(icon)),
             // The default resolver is dedicated to the icon index. Thumbnail generation is handled
@@ -320,6 +354,40 @@ mod tests {
             "a"
         );
         assert_eq!(icon_lookup_name_with("a", None, |_| true), "a");
+    }
+
+    fn role_item(remote_icon_mime: Option<&'static str>) -> RoleItem {
+        RoleItem {
+            index: 0,
+            path: std::path::PathBuf::from("gdrive://DOC"),
+            file_type: FileType::File,
+            name: "memo".to_string(),
+            is_virtual: true,
+            thumb_size: 0,
+            entry_fs: None,
+            remote_icon_mime,
+        }
+    }
+
+    /// A row with a remote MIME takes the remote slot; when the slot cannot be had, or the row has
+    /// no remote MIME (then the lookup must not even be asked), it falls back to the shell's icon.
+    #[test]
+    fn resolve_role_icon_uses_remote_slot_then_shell_fallback() {
+        let tuning = IconTuning::default();
+        let doc = "application/vnd.google-apps.document";
+        let remote = resolve_role_icon_with(&role_item(Some(doc)), &tuning, |mime| {
+            assert_eq!(mime, doc);
+            Some(4)
+        });
+        assert_eq!(remote, IconRef::remote(4));
+
+        let shell = IconRef::plain(get_file_icon_index_virtual(&FileType::File, "memo"));
+        let failed = resolve_role_icon_with(&role_item(Some(doc)), &tuning, |_| None);
+        assert_eq!(failed, shell);
+        let plain = resolve_role_icon_with(&role_item(None), &tuning, |_| {
+            panic!("a row without a remote MIME must not look one up")
+        });
+        assert_eq!(plain, shell);
     }
 
     #[test]

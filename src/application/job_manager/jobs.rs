@@ -9347,6 +9347,7 @@ mod role_resolve_job_tests {
                 is_virtual: false,
                 thumb_size: 0,
                 entry_fs: None,
+                remote_icon_mime: None,
             },
             kind: RoleKind::SyncStatus,
             resolver: resolver.clone(),

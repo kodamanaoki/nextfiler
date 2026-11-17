@@ -502,6 +502,7 @@ mod tests {
             is_virtual,
             thumb_size: 0,
             entry_fs: None,
+            remote_icon_mime: None,
         }
     }
 

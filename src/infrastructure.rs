@@ -42,6 +42,7 @@ pub(crate) mod fs_boundary;
 pub mod ftp_filesystem;
 pub mod github_release_source;
 pub mod google_drive_filesystem;
+pub(crate) mod google_drive_icons;
 pub(crate) mod graph_api_utils;
 pub mod graph_filesystem;
 pub mod gz_provider;

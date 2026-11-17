@@ -64,6 +64,7 @@ fn target(stable_id: usize, name: &str) -> MetadataScanTarget {
             is_virtual: false,
             thumb_size: 0,
             entry_fs: None,
+            remote_icon_mime: None,
         },
         modified: None,
     }

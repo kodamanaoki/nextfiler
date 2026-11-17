@@ -1362,6 +1362,7 @@ impl DirWatcherController {
                 // view would get a low-resolution thumbnail.
                 thumb_size: super::roles_controller::thumb_size_for_pane(state, pane_index),
                 entry_fs: None,
+                remote_icon_mime: None,
             };
             state
                 .ui

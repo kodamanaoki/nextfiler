@@ -521,6 +521,10 @@ impl ThumbnailResolver {
     /// Returns the fallback value to the icon index. The decision and the acquisition are left to
     /// [`resolve_icon`] (#1374. The icon acquisition tuning applies to the fallback after a
     /// thumbnail generation failure too).
+    ///
+    /// Not [`resolve_role_icon`](crate::infrastructure::system_icon::resolve_role_icon): the view
+    /// discards an icon that answers a thumbnail request, so the Drive API icon of #3067 would
+    /// never be shown here, yet its fetch would hold the thumbnail lane for the network timeout.
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
         // The chip variant (#1435) reads the icon as "no picture" and throws it away, so it does
         // not go to the shell for it (over a network, an individual `SHGetFileInfoW` would be
@@ -626,6 +630,7 @@ mod tests {
             is_virtual: false,
             thumb_size,
             entry_fs: None,
+            remote_icon_mime: None,
         }
     }
 
@@ -790,6 +795,7 @@ mod tests {
             is_virtual: true,
             thumb_size: 0,
             entry_fs: None,
+            remote_icon_mime: None,
         };
         let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
         assert!(
@@ -813,6 +819,7 @@ mod tests {
             is_virtual: true,
             thumb_size: 96,
             entry_fs: Some(EntryFs(fs)),
+            remote_icon_mime: None,
         }
     }
 

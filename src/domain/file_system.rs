@@ -94,6 +94,16 @@ impl ItemSubkind {
             .find(|(_, subkind, _)| *subkind == self)
             .and_then(|(_, _, ext)| *ext)
     }
+
+    /// The Google-native MIME type of this subkind whose icon can be taken from the Drive API
+    /// (#3067), from [`GOOGLE_FILE_TYPES`](crate::domain::google_export::GOOGLE_FILE_TYPES). `None`
+    /// for rows without an icon extension (Google Drive video) and for [`Bookmark`](Self::Bookmark).
+    pub fn google_icon_mime(self) -> Option<&'static str> {
+        GOOGLE_FILE_TYPES
+            .iter()
+            .find(|(_, subkind, ext)| *subkind == self && ext.is_some())
+            .map(|(mime, _, _)| *mime)
+    }
 }
 
 /// The destination name and the requested format once it is decided that "this item is converted
@@ -4083,6 +4093,26 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// `google_icon_mime` follows the `GOOGLE_FILE_TYPES` table: rows with an icon extension give
+    /// their MIME, Google Drive video (no extension) and Bookmark give `None`. Fails if the correspondence breaks.
+    #[test]
+    fn google_icon_mime_follows_the_table() {
+        use crate::domain::google_export::{GoogleAppKind, GoogleNativeKind};
+        assert_eq!(
+            ItemSubkind::GoogleNative(GoogleNativeKind::Document).google_icon_mime(),
+            Some("application/vnd.google-apps.document")
+        );
+        assert_eq!(
+            ItemSubkind::GoogleApp(GoogleAppKind::Form).google_icon_mime(),
+            Some("application/vnd.google-apps.form")
+        );
+        assert_eq!(
+            ItemSubkind::GoogleNative(GoogleNativeKind::Video).google_icon_mime(),
+            None
+        );
+        assert_eq!(ItemSubkind::Bookmark.google_icon_mime(), None);
+    }
 
     // ---- is_link_reparse_point (#1481) ----
 
