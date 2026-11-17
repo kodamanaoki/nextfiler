@@ -483,8 +483,11 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
 - **Mouse gestures** (`[mouse_gestures]`): hold the right button on the blank area of the list or tree
   and move, and the sequence of directions at release (by default left = back, right = forward, up = up
   to the parent folder) runs a command.
-- Folder history is persisted
-- It can be consulted from the history drop-down of the address bar
+- The back / forward history belongs to each tab and lasts while the tab is open (a duplicated tab
+  and a reopened closed tab carry it). It is **not kept across a restart**: a restored tab starts
+  with only its location (#3059)
+- The address bar input history is persisted (`[history] input_history`) and can be consulted from
+  the history drop-down of the address bar
 - **Bookmarks** (`Q`) and **Pinned** (`^`) let you call up frequently used places from the tree or a
   dialog. A bookmark can also be put in the cascading destination menu where you choose the
   destination of a copy / move from a hierarchy ("Expand in hierarchical menu" per bookmark, #1359).

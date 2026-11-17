@@ -2325,7 +2325,8 @@ the update check, and the move of `client_secret` described at the end of this l
     **"Reset view settings for this folder"** in the View menu (only that folder's setting is erased;
     other folders do not change).
 - Bookmarks and Pinned
-- The history of navigation, and the input history of the address bar
+- The input history of the address bar (the back / forward history of a tab is not saved: after a
+  restart each tab starts with only its location)
 - The character encoding for reading Japanese file names inside archives (decided from the Windows
   settings at first launch)
 - The keyboard layout that decides the default key bindings (`keyboard_layout`, decided from the
@@ -2344,7 +2345,7 @@ the update check, and the move of `client_secret` described at the end of this l
   (`collapsed_tree_sections`)
 - The version of the configuration file (`version`). It is rewritten to the current version at every
   save
-- Together with the navigation history and input history above, the cursor position for each folder,
+- Together with the input history above, the cursor position for each folder,
   the last folder for each drive, and the input history for exclude-and-copy / move (all in `[history]`)
 - A `client_secret` written in plain text in `[google_drive]` or `[box]` is moved at startup into
   storage encrypted by Windows, and removed from `config.toml` once that storage holds a copy. If the
