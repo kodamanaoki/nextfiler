@@ -2775,6 +2775,74 @@ fn attach_checked_items(setup: &mut TestSetup, items: Vec<FileItem>, checked: &[
         .list_view = Some(Box::new(view));
 }
 
+/// Installs a list of three files with the cursor on row 0 and, if `heading` is `Some`, a group
+/// heading holding the keyboard focus (#3122), and returns the view's call log.
+fn attach_space_view(setup: &mut TestSetup, heading: Option<usize>) -> Arc<Mutex<Vec<String>>> {
+    let view = crate::tests::mocks::MockListView::new();
+    view.set_model(Box::new(FileItemModel::new(vec![
+        verify_file("w.txt", 1),
+        verify_file("x.txt", 1),
+        verify_file("y.txt", 1),
+    ])));
+    *view.item_count.lock().unwrap() = 3;
+    *view.selected_index.lock().unwrap() = Some(0);
+    *view.focused_group.lock().unwrap() = heading;
+    let calls = Arc::clone(&view.calls);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(view));
+    calls
+}
+
+/// #3122: `Space` on a focused group heading collapses / expands the group and leaves the marks
+/// and the cursor alone. In the grid ↑ / ↓ onto a heading keep the item the cursor left as the
+/// current row, so a toggle that looks only at the current row marks that item behind the heading
+/// and advances past it.
+#[test]
+fn select_toggle_on_a_focused_heading_toggles_the_group_without_marking() {
+    let mut setup = TestSetup::new();
+    let calls = attach_space_view(&mut setup, Some(2));
+
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_SELECT_TOGGLE as u32)
+    });
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&"toggle_focused_group(2)".to_string()),
+        "the focused heading's group should be toggled: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("toggle_selection(") || c.starts_with("set_selected_item(")),
+        "the item behind the heading should be neither marked nor left: {calls:?}"
+    );
+    assert!(!is_checked(&setup, 0, 0), "row 0 should stay unmarked");
+}
+
+/// Control for #3122: with no heading focused, `Space` still marks the cursor row and advances.
+/// Fails if the heading branch swallows the item case.
+#[test]
+fn select_toggle_on_an_item_still_marks_and_advances() {
+    let mut setup = TestSetup::new();
+    let calls = attach_space_view(&mut setup, None);
+
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_SELECT_TOGGLE as u32)
+    });
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&"toggle_selection(0)".to_string())
+            && calls.contains(&"set_selected_item(1)".to_string()),
+        "the cursor row should be marked and the cursor advanced: {calls:?}"
+    );
+    assert!(is_checked(&setup, 0, 0), "row 0 should be marked");
+}
+
 fn verify_file(name: &str, size: u64) -> FileItem {
     FileItem::new(
         name.to_string(),

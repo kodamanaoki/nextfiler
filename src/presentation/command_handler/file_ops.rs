@@ -908,10 +908,26 @@ impl FileOpsHandler {
     }
 
     /// `Space` ([`menu::IDM_SELECT_TOGGLE`]): toggles the selection of the focused item and
-    /// advances the focus to the next item. The parent directory (`..`) is not toggled.
+    /// advances the focus to the next item. The parent directory (`..`) is not toggled. On a
+    /// focused group heading it collapses / expands that group instead (#3122).
     fn toggle_selection_and_advance(state: &mut WindowState) {
         use crate::domain::file_system::FileType;
         let active_idx = state.ui.pane_manager.active_pane_index();
+        // On a group heading `Space` collapses / expands the group, as `Enter` does (#3122). In
+        // the grid, ↑ / ↓ onto a heading keep the item the cursor left as the current row, so
+        // without this the item behind the heading would be marked and the cursor would advance.
+        let toggled_group = state.ui.pane_manager.panes[active_idx]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .is_some_and(|lv| lv.toggle_focused_group());
+        if toggled_group {
+            // The view does not send `ILVN_GROUP_CHANGED` from this route (the borrow of
+            // `WindowState` is held), so do here what that notification does: the visible set
+            // and its order changed.
+            RolesController::resync_role_items_for_pane(state, active_idx);
+            return;
+        }
         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
             .active_tab()
             .list_view

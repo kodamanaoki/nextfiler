@@ -182,6 +182,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
             self.toggle_selection(index as usize);
         }
     }
+    fn toggle_focused_group(&self) -> bool {
+        self.toggle_focused_group()
+    }
     fn select_all(&self, select: bool) {
         self.select_all(select);
     }

@@ -40,6 +40,10 @@ pub struct MockListView {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub item_count: Arc<Mutex<i32>>,
     pub selected_index: Arc<Mutex<Option<i32>>>,
+    /// The group heading that holds the keyboard focus (#3122). While `Some`, `toggle_focused_group`
+    /// toggles it (recorded in `calls`) and returns `true`, as the real view does; the trait default
+    /// `false` would keep the heading branch of `Space` untested.
+    pub focused_group: Arc<Mutex<Option<usize>>>,
     pub checked_indices: Arc<Mutex<Vec<i32>>>,
     pub visible: Arc<Mutex<bool>>,
     /// The state of the in-view placeholder set by `set_placeholder` (#897). Like the real view,
@@ -183,6 +187,7 @@ impl MockListView {
             calls: Arc::new(Mutex::new(Vec::new())),
             item_count: Arc::new(Mutex::new(0)),
             selected_index: Arc::new(Mutex::new(None)),
+            focused_group: Arc::new(Mutex::new(None)),
             checked_indices: Arc::new(Mutex::new(Vec::new())),
             visible: Arc::new(Mutex::new(true)),
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
@@ -898,6 +903,16 @@ impl ListViewOperation for MockListView {
     }
     fn is_selected(&self, index: i32) -> bool {
         self.checked_indices.lock().unwrap().contains(&index)
+    }
+    fn toggle_focused_group(&self) -> bool {
+        let Some(g) = *self.focused_group.lock().unwrap() else {
+            return false;
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("toggle_focused_group({g})"));
+        true
     }
     fn toggle_selection(&self, index: i32) {
         self.calls

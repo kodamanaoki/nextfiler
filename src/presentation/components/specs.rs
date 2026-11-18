@@ -336,6 +336,18 @@ pub trait ListViewOperation {
     fn get_item_count(&self) -> i32;
     fn is_selected(&self, index: i32) -> bool;
     fn toggle_selection(&self, index: i32);
+    /// When a group heading has the keyboard focus, collapses / expands that group and returns
+    /// `true` (`Space` on a heading, #3122); otherwise does nothing and returns `false`. The
+    /// default is `false` (a view without group headings).
+    ///
+    /// **The view does not send `ILVN_GROUP_CHANGED` to the parent**, for the same reason as
+    /// [`ensure_visible`](Self::ensure_visible): the caller holds `&mut WindowState`. After
+    /// releasing its borrow of the view, the caller must call
+    /// [`RolesController::resync_role_items_for_pane`](crate::presentation::windows::window_state::RolesController::resync_role_items_for_pane),
+    /// which is what the notification would have done — the visible set and its order changed.
+    fn toggle_focused_group(&self) -> bool {
+        false
+    }
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
