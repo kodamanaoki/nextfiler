@@ -8476,9 +8476,8 @@ impl FileOperationController {
         }
 
         // Is a list pane the target?
-        let pane_count = state.ui.pane_manager.panes.len();
-        for idx in 0..pane_count {
-            let handle = state.ui.pane_manager.panes[idx]
+        for pane in &state.ui.pane_manager.panes {
+            let handle = pane
                 .active_tab()
                 .list_view
                 .as_ref()
@@ -8486,13 +8485,12 @@ impl FileOperationController {
             if handle != Some(target) {
                 continue;
             }
-            let folder_idx = state.ui.pane_manager.panes[idx]
+            let folder_idx = pane
                 .active_tab()
                 .list_view
                 .as_ref()
                 .and_then(|lv| lv.folder_index_at(x, y));
-            let dest_fs = state.ui.pane_manager.panes[idx].get_current_fs();
-            let pane = &state.ui.pane_manager.panes[idx];
+            let dest_fs = pane.get_current_fs();
             let dest = match folder_idx {
                 Some(i) => {
                     let item = pane.active_tab().list_view.as_ref()?.item_at(i)?;
