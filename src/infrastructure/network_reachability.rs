@@ -306,6 +306,24 @@ pub fn unreachable_host(path: &Path) -> Option<String> {
     }
 }
 
+/// Records that `host` was found unreachable by **another process** (#3055).
+///
+/// The cache is per process, so when a second instance has already spent the budget deciding that
+/// the host of an argv path is unreachable, the first instance that receives the forwarded command
+/// would spend the same budget again before showing the failure (twice the configured timeout in
+/// total). The second instance hands its verdict over the IPC pipe, and the first instance records
+/// it here so that the enumeration fails at once. It is kept for the usual unreachable TTL, and it
+/// has no effect while the probe is disabled (`check_with` returns `Unknown` before the cache).
+pub fn note_unreachable(host: &str) {
+    note_with(&CACHE, host, Instant::now());
+}
+
+fn note_with(cache: &Mutex<ReachabilityCache>, host: &str, now: Instant) {
+    if let Ok(mut c) = cache.lock() {
+        c.put(host, Reachability::Unreachable, now);
+    }
+}
+
 fn verdict(path: &Path) -> (Reachability, Option<String>) {
     #[cfg(test)]
     if let Some(r) = PROBE_OVERRIDE.with(|o| o.borrow().as_ref().map(|f| f(path))) {
@@ -568,6 +586,42 @@ mod tests {
             Reachability::Unreachable
         );
         assert!(!called.get());
+    }
+
+    /// A verdict handed over from another process is used without probing again (#3055). The host
+    /// is matched case-insensitively, as the probe's own results are.
+    #[test]
+    fn noted_unreachable_host_skips_the_probe() {
+        let cache = Mutex::default();
+        let now = Instant::now();
+        note_with(&cache, "SRV", now);
+        let prober = |_: &str, _: Duration| -> Reachability {
+            panic!("a noted host must not be probed again")
+        };
+        assert_eq!(
+            check_with(Path::new(r"\\srv\share\a"), 100, none, prober, &cache, now),
+            (Reachability::Unreachable, Some("srv".to_string()))
+        );
+        // It expires with the usual unreachable TTL, after which the host is probed again.
+        let later = now + UNREACHABLE_TTL;
+        let probed = |_: &str, _: Duration| Reachability::Reachable;
+        assert_eq!(
+            check_with(Path::new(r"\\srv\share"), 100, none, probed, &cache, later).0,
+            Reachability::Reachable
+        );
+    }
+
+    /// A handed-over verdict does not turn a disabled probe back on.
+    #[test]
+    fn noted_host_is_ignored_when_probe_disabled() {
+        let cache = Mutex::default();
+        let now = Instant::now();
+        note_with(&cache, "srv", now);
+        let prober = |_: &str, _: Duration| -> Reachability { panic!("disabled") };
+        assert_eq!(
+            check_with(Path::new(r"\\srv\share"), 0, none, prober, &cache, now).0,
+            Reachability::Unknown
+        );
     }
 
     /// Depends on the real network (aimed at a black hole). Run manually with
