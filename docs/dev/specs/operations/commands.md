@@ -4508,9 +4508,11 @@ local side is passed as it is.
   - It keeps `[file_operations] clipboard_history_size` generations from the newest (default 15; 0 means
     do not record; upper limit 100). Putting the same set back on moves it to the head, and the kind (copy
     / cut) becomes that of the latest operation.
-  - When one is chosen, that generation is put back on the clipboard, and from then on it goes through the
-    same route as [Paste from Clipboard](#paste-from-clipboard). The chosen generation remains on
-    the clipboard, so it can also be pasted into Explorer.
+  - When one is chosen, that generation is put back on the clipboard and then pasted **from the
+    generation itself, without reading the clipboard back** (#3053; a read right after placing usually
+    failed). The transfer is the same as [Paste from Clipboard](#paste-from-clipboard): a cut generation
+    becomes a move, a cloud / archive generation is copied directly from its source. The chosen generation
+    remains on the clipboard, so it can also be pasted into Explorer.
   - A cut generation disappears from the history when the move is completed by a paste in NextFiler. A
     generation that was pasted into another application such as Explorer and moved remains, and choosing
     it makes the transfer fail with "not found".
