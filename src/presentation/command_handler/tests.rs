@@ -2802,6 +2802,11 @@ fn attach_space_view(setup: &mut TestSetup, heading: Option<usize>) -> Arc<Mutex
 fn select_toggle_on_a_focused_heading_toggles_the_group_without_marking() {
     let mut setup = TestSetup::new();
     let calls = attach_space_view(&mut setup, Some(2));
+    let view_id = setup.state.ui.pane_manager.panes[0].active_tab().view_id;
+    assert!(
+        !setup.state.ui.roles_updater.has_view(view_id),
+        "premise: the resolution layer has no items for the view yet"
+    );
 
     let res = with_modal_pump(&mut setup.state, |s, w| {
         FileOpsHandler::handle(w, s, menu::IDM_SELECT_TOGGLE as u32)
@@ -2820,6 +2825,12 @@ fn select_toggle_on_a_focused_heading_toggles_the_group_without_marking() {
         "the item behind the heading should be neither marked nor left: {calls:?}"
     );
     assert!(!is_checked(&setup, 0, 0), "row 0 should stay unmarked");
+    // This route sends no `ILVN_GROUP_CHANGED`, so the command's own resync is the only thing
+    // that hands the changed visible set to the resolution layer.
+    assert!(
+        setup.state.ui.roles_updater.has_view(view_id),
+        "the visible items should be resynced to the resolution layer"
+    );
 }
 
 /// Control for #3122: with no heading focused, `Space` still marks the cursor row and advances.

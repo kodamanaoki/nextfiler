@@ -380,10 +380,11 @@ pub(super) fn handle_keydown(hwnd: HWND, vk: u16) -> bool {
 /// Collapses / expands the group whose heading has the focus, as `Space` on that heading does
 /// (#3122). Returns `false`, doing nothing, when no heading has the focus.
 ///
-/// `Space` never reaches [`handle_keydown`]: it is bound to `IDM_SELECT_TOGGLE`, and the list key
-/// filter forwards it to the main window before this control's `WM_KEYDOWN`. The command calls
-/// this first, so that `Space` on a heading opens / closes the group instead of marking the item
-/// the cursor left (in the grid, ↑ / ↓ onto a heading keep `selection.current`).
+/// With the default bindings `Space` never reaches [`handle_keydown`]: it is bound to
+/// `IDM_SELECT_TOGGLE`, and the list key filter forwards it to the main window before this
+/// control's `WM_KEYDOWN`. The meaning on a heading therefore belongs to the command, whatever key
+/// it is bound to: the command calls this first, so that it opens / closes the group instead of
+/// marking the item the cursor left (in the grid, ↑ / ↓ onto a heading keep `selection.current`).
 ///
 /// **The parent is not notified (`ILVN_GROUP_CHANGED`).** The caller is a command handler that
 /// holds `&mut WindowState`, and a synchronous notification would re-enter the parent's window
