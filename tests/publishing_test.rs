@@ -463,6 +463,7 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         "MIT OR Apache-2.0 OR LGPL-2.1-or-later", // r-efi
         "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT", // rustix
         "(Apache-2.0 OR MIT) AND BSD-3-Clause",   // encoding_rs
+        "BSD-3-Clause AND BSD-2-Clause",          // zstd-sys
         "(MIT OR Apache-2.0) AND Unicode-3.0",    // unicode-ident
         "Apache-2.0 AND ISC",                     // ring
         "CC0-1.0 OR MIT-0",                       // ppmd-rust

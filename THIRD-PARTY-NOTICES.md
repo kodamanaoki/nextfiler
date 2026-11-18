@@ -17,7 +17,7 @@ choice is always MIT or Apache-2.0.
 ## Overview of the dependencies
 
 As of 2026-11-18, the dependencies that go into the build (regular dependencies, excluding
-`dev-dependencies` and `build-dependencies`) come to 450 runtime crates. You can recount them with
+`dev-dependencies` and `build-dependencies`) come to 446 runtime crates. You can recount them with
 the following command.
 
 ```bash
@@ -31,22 +31,23 @@ add it to the table. It goes red in the same way when you add a dependency and t
 
 | License | Crates | How this document treats it |
 | --- | ---: | --- |
-| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 411 | The list is in `THIRD-PARTY-LICENSES.md` |
+| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 407 | The list is in `THIRD-PARTY-LICENSES.md` |
 | `Unicode-3.0` | 18 | [Full text included](#unicode-30-icu4x) |
-| `BSD-3-Clause` alone | 8 | [See below](#bsd-3-clause--bsd-2-clause) |
+| `BSD-3-Clause` alone | 7 | [See below](#bsd-3-clause--bsd-2-clause) |
 | `ISC` alone | 2 | `rustls-webpki` / `untrusted`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-whatwg-data) |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`. The [Unicode-3.0](#unicode-30-icu4x) notice is also needed |
 | `Apache-2.0 AND ISC` | 1 | `ring`. Both notices are needed (listed in `THIRD-PARTY-LICENSES.md`) |
 | `BSD-2-Clause` alone | 1 | `arrayref`. [See below](#bsd-3-clause--bsd-2-clause) |
+| `BSD-3-Clause AND BSD-2-Clause` | 1 | `zstd-sys`. [See below](#bsd-3-clause--bsd-2-clause) |
 | `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`. MIT-0 is chosen (no notice needed) |
 | `CDLA-Permissive-2.0` | 1 | [Full text included](#cdla-permissive-20-webpki-root-certs) |
 | `MPL-2.0` | 1 | [See below](#mpl-20-option-ext) |
 | `Zlib` alone | 3 | `foldhash` / `slotmap` / `zlib-rs`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
 | `bzip2-1.0.6` | 1 | [Full text included](#bzip2-106-libbz2-rs-sys) |
-| **Total** | **450** | |
+| **Total** | **446** | |
 
-The 411 crates folded into the first row include some whose `OR` choices **contain a copyleft
+The 407 crates folded into the first row include some whose `OR` choices **contain a copyleft
 license** — `self_cell` (`Apache-2.0 OR GPL-2.0-only`) and `r-efi`
 (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Both choose the permissive option, so no obligation
 arises. **There is not a single copyleft crate that has no alternative.**
@@ -344,8 +345,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## BSD-3-Clause / BSD-2-Clause
 
 In addition to the above, `curve25519-dalek` / `ed25519-dalek` / `subtle` / `tiny-skia` /
-`tiny-skia-path` / `zstd` / `zstd-safe` / `zstd-sys` (BSD-3-Clause; the `zstd` crates moved in 0.14
-from MIT / Apache-2.0 to the same terms as the bundled C zstd — #2767) and `arrayref`
-(BSD-2-Clause) come in. All of them are covered by the same kind of notice, which requires
-reproducing the copyright notice and the terms, so the notice for each copyright holder is listed in
-`THIRD-PARTY-LICENSES.md`.
+`tiny-skia-path` / `zstd` / `zstd-safe` (BSD-3-Clause; the `zstd` crates moved in 0.14 from MIT /
+Apache-2.0 to the same terms as the bundled C zstd — #2767), `arrayref` (BSD-2-Clause) and
+`zstd-sys` (BSD-3-Clause AND BSD-2-Clause: its own author's notice and the bundled C zstd's
+BSD-3-Clause, plus BSD-2-Clause for the legacy decoders in `zstd/lib/legacy/`) come in. All of them
+are covered by the same kind of notice, which requires reproducing the copyright notice and the
+terms, so the notice for each copyright holder is listed in `THIRD-PARTY-LICENSES.md`.

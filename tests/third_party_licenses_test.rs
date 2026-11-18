@@ -55,6 +55,10 @@ fn the_chosen_license_is_settled_for_the_expressions_in_the_tree() {
             vec!["MIT"],
         ), // rustix
         (
+            "BSD-3-Clause AND BSD-2-Clause",
+            vec!["BSD-3-Clause", "BSD-2-Clause"],
+        ), // zstd-sys
+        (
             "(Apache-2.0 OR MIT) AND BSD-3-Clause",
             vec!["MIT", "BSD-3-Clause"],
         ), // encoding_rs
@@ -214,6 +218,26 @@ fn licenses_joined_by_and_each_get_a_text() {
     assert!(
         checked > 0,
         "not a single crate follows 2 or more licenses by `AND`. The tree has changed, or the scan has become a no-op"
+    );
+}
+
+/// #3125 — the author's unnamed `LICENSE` and the vendored zstd's `LICENSE.BSD-3-Clause` (Meta) /
+/// `LICENSE.BSD-2-Clause` (legacy decoders) are all notices the crate is bound by. Up to #3125 only
+/// `LICENSE` reached the notice, and Meta's text was missing even with zstd-sys 2.1.2.
+#[test]
+fn zstd_sys_ships_every_text_it_bundles() {
+    let notices =
+        collect(&repo_root()).unwrap_or_else(|why| panic!("cannot collect the notices: {why}"));
+    let notice = notices
+        .iter()
+        .find(|notice| notice.package.name == "zstd-sys")
+        .expect("zstd-sys is no longer in the tree, so this check has become vacuous");
+
+    let mut labels: Vec<&str> = notice.texts.iter().map(|t| t.label.as_str()).collect();
+    labels.sort_unstable();
+    assert_eq!(
+        labels,
+        ["LICENSE", "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause"]
     );
 }
 
