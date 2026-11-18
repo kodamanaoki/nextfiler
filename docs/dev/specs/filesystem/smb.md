@@ -501,6 +501,8 @@ also skips `\\HOST`).
   `virtual_path::unc_server_root` as the single source, and the router (`ServerSharesSchemeProvider`, before Local),
   the tree-expansion fallback, normalization (`normalize_path_buf` does not fold it into `\server`), and root-relative joining
   (`PathResolver::normalize`) all look at it.
+  The argv / IPC entry points (`classify_paths_with` / `show_items_target` in `single_instance`) look at it too, before `is_dir`:
+  `\\HOST` on the command line opens the share list itself, not "the item `HOST` in the parent `\`" (the current drive root) (#3057).
 - Parent / child: the parent of `\\HOST\share` is `\\HOST`, and the parent of `\\HOST` is the Network node (this revises the "a share root has no parent" of #2107).
   The parent of a WSL share root is `wsl://` as before.
 
