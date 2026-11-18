@@ -50,7 +50,7 @@ Infrastructure
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `suppaftp` | 12.2.1 | FTP client, synchronous API, `rustls-ring` feature for TLS |
+| `suppaftp` | 13.0.0 | FTP client, synchronous API, `rustls-ring` feature for TLS |
 | `rustls` | (through `suppaftp`) | TLS for the control and data connections |
 
 `suppaftp` is pure Rust and its TLS reuses the `ring` already in the dependency tree, so FTP adds no
@@ -379,7 +379,7 @@ incomplete.
   and checks the cancel flag before each write.
 - Cancel, an I/O error, or a reader dropped before the end **discard** the transfer (`discard`):
   both the data and the control socket are shut down before the stream is dropped, and the session
-  is poisoned. Without the shutdown, `suppaftp` 12 would wait in `drop` for the closing reply —
+  is poisoned. Without the shutdown, `suppaftp` 13 would wait in `drop` for the closing reply —
   up to the 30 s operation timeout on a server that never sends one (#2767). A cancel returns
   `ErrorKind::Other`: `Interrupted` would make `write_all` retry forever, and a disconnect kind
   would trigger a reconnection.
@@ -428,7 +428,7 @@ empty one**. FTP has no "create only if absent", so `supports_exclusive_create` 
 
 **Every upload ends through `finish_upload`** (`transfer.rs`) — `create_file` (`put_with_stream`
 with nothing written) and `FtpWriter`'s flush or drop alike — which writes an empty buffer before
-`TransferStream::finish` (#2901). Before closing a TLS data connection, suppaftp 12.2.1 half-closes
+`TransferStream::finish` (#2901). Before closing a TLS data connection, suppaftp 13.0.0 half-closes
 it and reads until the server closes its side (the drain), but only once something was written. A
 `STOR` that sent no data still finished the handshake and sent `close_notify` when the stream was
 dropped, but then closed the socket with the server's session tickets unread, so the OS answered

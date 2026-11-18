@@ -50,7 +50,7 @@ Infrastructure
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `russh` | 0.64.1 | SSH transport, key exchange, authentication, agent client |
+| `russh` | 0.65.2 | SSH transport, key exchange, authentication, agent client |
 | `russh-sftp` | 3.0.1 | SFTP v3 client over an SSH channel |
 
 Both are pure Rust and reuse the `ring` already in the dependency tree, so SFTP adds no C
@@ -151,7 +151,7 @@ empty result is an error.
 For a private key file:
 
 - The dialog's `collect_result` turns an empty passphrase into `None`.
-- The russh 0.64.1 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
+- The russh 0.65.2 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
   RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not
   measured).
 - A load failure is `AuthenticationError` with `error-detail-private-key-load-failed`.

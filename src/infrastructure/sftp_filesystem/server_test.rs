@@ -239,10 +239,12 @@ impl russh::server::Handler for SshHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        public_key: &PublicKey,
+        public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.publickey_attempts.fetch_add(1, Ordering::SeqCst);
-        if self.authorized_key.as_ref().map(|k| k.key_data()) == Some(public_key.key_data()) {
+        if self.authorized_key.as_ref().map(|k| k.key_data())
+            == Some(public_key.public_key.key_data())
+        {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {

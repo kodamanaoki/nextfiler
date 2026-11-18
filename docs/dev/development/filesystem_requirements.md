@@ -575,7 +575,7 @@ authentication, host key TOFU, where it is stored, timeouts and the handling of 
 
 | Element | Implementation |
 |------|----------|
-| Crate | `russh` 0.64.1 + `russh-sftp` 3.0.1 (pure Rust, async, reuses the existing `ring`, no new C dependency) |
+| Crate | `russh` 0.65.2 + `russh-sftp` 3.0.1 (pure Rust, async, reuses the existing `ring`, no new C dependency) |
 | `Session` | The SSH connection handle + the opened `SftpSession` subsystem |
 | `connect` | Authenticates with `Credential::PrivateKey` (key + passphrase) / `UsernamePassword` / `SshAgent` (#949). The host key is verified with TOFU against known_hosts. Applies `timeout` to connection establishment (the SSH transport layer is capped by keepalive) |
 | Agent authentication (#949) | `sftp_filesystem::agent` connects in the order `SSH_AUTH_SOCK` → OpenSSH's default pipe `\\.\pipe\openssh-ssh-agent` → Pageant. `AgentClient` is russh's `Signer` implementation, so it is passed as is to `authenticate_publickey_with`. Which key the server will accept is not known in advance, so, as with `ssh`, they are tried one at a time in the order the agent returns them. The private key does not enter the process (signing is on the agent side) |
@@ -595,7 +595,7 @@ so runtime borrows do not conflict).
 
 | Element | Implementation |
 |------|----------|
-| Crate | `suppaftp` 12 (pure Rust, synchronous, reuses the existing `ring` via the `rustls-ring` feature, no new C dependency) |
+| Crate | `suppaftp` 13 (pure Rust, synchronous, reuses the existing `ring` via the `rustls-ring` feature, no new C dependency) |
 | `Session` | One control connection (`RustlsFtpStream`). It handles `ftp://` (plaintext) and `ftps://` (Explicit TLS) with a **single type** (if `into_secure` is not called, it works in plaintext through the internal `DataStream::Tcp`). A data connection is opened for each data transfer (**two channels**). The default is **EPSV** (extended passive; single port, IPv6-capable, stable across NAT) |
 | `connect` | `Credential::UsernamePassword` (anonymous is user = `anonymous`). `ftps://` upgrades with AUTH TLS and verifies the server certificate by **fingerprint TOFU** (`infrastructure::cert_tofu`; it matches the SHA256 fingerprint against the trust store rather than verifying a public CA chain. It can connect to self-signed and in-house CA servers too) |
 | `list_dir` / `stat` | Parses `LIST` with `suppaftp::list::ListParser` (POSIX → DOS fallback). There is no single stat command, so `stat` does a LIST of the parent and looks up by name match. When the name is absent, if even one line could not be parsed it is not collapsed into `PathNotFound` but is `Io` ("unknown"), and only when all lines could be parsed is it `PathNotFound` (blank lines are ignored. The leading `ls -l` summary `total N` is excluded only when the same listing has POSIX lines, and otherwise it cannot be told from a bare name `total 12`, so it is `Io`. #2162) |
