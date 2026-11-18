@@ -118,6 +118,10 @@ fn license_ids_are_read_from_file_names() {
         ("LICENSE-MIT0", Some("MIT-0")),
         ("LICENSE-0BSD", Some("0BSD")),
         ("LICENSE-BSD", Some("BSD")),
+        // The numbered BSD spellings name the exact identifier (#3125, zstd-sys / fiat-crypto).
+        ("LICENSE.BSD-3-Clause", Some("BSD-3-Clause")),
+        ("LICENSE.BSD-2-Clause", Some("BSD-2-Clause")),
+        ("LICENSE-BSD-1", Some("BSD-1-Clause")),
         // Spellings needed to drop the text that was not chosen.
         ("LICENSE-GPLv2", Some("GPL")),
         ("COPYING.LESSER-LGPL", Some("LGPL")),
