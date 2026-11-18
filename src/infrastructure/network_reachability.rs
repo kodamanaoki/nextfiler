@@ -314,6 +314,9 @@ pub fn unreachable_host(path: &Path) -> Option<String> {
 /// total). The second instance hands its verdict over the IPC pipe, and the first instance records
 /// it here so that the enumeration fails at once. It is kept for the usual unreachable TTL, and it
 /// has no effect while the probe is disabled (`check_with` returns `Unknown` before the cache).
+/// It replaces any verdict this process already holds for the host, including a cached
+/// `Reachable`: the other process has just watched the host stay silent for the whole budget, so
+/// the newer observation wins.
 pub fn note_unreachable(host: &str) {
     note_with(&CACHE, host, Instant::now());
 }

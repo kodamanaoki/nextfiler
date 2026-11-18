@@ -157,16 +157,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Hand over the unreachable verdicts first so the primary does not spend
                         // the probe budget again (#3055). Primary/Undetermined ignore the hosts:
                         // the same process's cache already holds the verdict. A failure only
-                        // costs the duplicate probe.
-                        if !unreachable_hosts.is_empty()
-                            && let Err(e) = single_instance::send_hint(
+                        // costs the duplicate probe. A delivered hint may hold the primary's single
+                        // pipe instance until its receive loop starts, so the command then waits
+                        // for a busy pipe instead of giving up after the usual retries.
+                        let hinted = !unreachable_hosts.is_empty()
+                            && match single_instance::send_hint(
                                 &ipc_pipe_name,
                                 &single_instance::IpcHint::UnreachableHosts(unreachable_hosts),
-                            )
-                        {
-                            log::warn!("Failed to send the unreachable-host hint: {e}");
-                        }
-                        match single_instance::send_command(&ipc_pipe_name, &command) {
+                            ) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    log::warn!("Failed to send the unreachable-host hint: {e}");
+                                    false
+                                }
+                            };
+                        let sent = if hinted {
+                            single_instance::send_command_after_hint(&ipc_pipe_name, &command)
+                        } else {
+                            single_instance::send_command(&ipc_pipe_name, &command)
+                        };
+                        match sent {
                             Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
                             Err(e) => {
                                 // The existing instance is confirmed. Launching standalone here
