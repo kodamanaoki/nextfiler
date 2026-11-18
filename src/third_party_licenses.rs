@@ -202,7 +202,7 @@ pub struct LicenseVerdict {
     /// included even if `chosen` exists (`MIT OR CECILL-2.1` passes because MIT can be chosen,
     /// but the unfamiliar spelling is recorded).
     pub unknown: Vec<String>,
-    /// Whether the expression offered more than one alternative (an `OR` that was not folded away).
+    /// Whether the expression expanded to more than one alternative (any `OR`, even `MIT OR MIT`).
     /// Without a choice, every text the crate ships belongs to what it follows, so the assignment
     /// keeps the files whose name does not tell (rule 2 of [`texts_for`]).
     pub choice_offered: bool,
@@ -482,10 +482,10 @@ const LICENSE_FILE_PREFIXES: &[&str] = &["LICENCE", "LICENSE", "COPYING", "NOTIC
 /// The license identifiers that can be read from file names. **Longer spellings are placed
 /// first.**
 ///
-/// Unless `MIT0` is placed before `MIT` and `0BSD` / `BSD3` before `BSD`, the shorter one matches first and
-/// is counted as a different license. Names not listed here (`LICENSE` / `LICENSE-WHATWG` and the
-/// like) are treated as "the name does not tell which license the text is of", and are included
-/// rather than thrown away.
+/// Unless `MIT0` is placed before `MIT` and `0BSD` / `BSD3` before `BSD`, the shorter one matches
+/// first and is counted as a different license. Names not listed here (`LICENSE` /
+/// `LICENSE-WHATWG` and the like) are treated as "the name does not tell which license the text is
+/// of", and are included rather than thrown away.
 ///
 /// The copyleft spellings (`GPL` / `LGPL`) are held so as **not to drop them into the "files
 /// whose name does not tell"**. `self_cell` ships `LICENSE-APACHE` and `LICENSE-GPLv2`, and now
@@ -1012,8 +1012,30 @@ mod tests {
         labels
     }
 
-    /// Without a choice, the unnamed `LICENSE` (the crate author's notice) is kept next to the files
-    /// matched by name (#3125, the layout of `zstd-sys` 2.1.3).
+    /// Whether a choice was offered is settled per expression. Rule 2 of `texts_for` branches on it,
+    /// so a rewrite of the parser that turned `AND` into anything but a Cartesian product would
+    /// otherwise change which unnamed files ship without a single test noticing the cause.
+    #[test]
+    fn a_choice_is_offered_only_by_an_or() {
+        for (expression, want) in [
+            ("MIT", false),
+            ("BSD-3-Clause AND BSD-2-Clause", false), // zstd-sys
+            ("Apache-2.0 AND ISC", false),            // ring
+            ("MIT OR Apache-2.0", true),
+            ("MIT/Apache-2.0", true),
+            ("(Apache-2.0 OR MIT) AND BSD-3-Clause", true), // encoding_rs
+            ("MIT OR MIT", true),
+        ] {
+            let verdict = read_license(expression).expect("the expression should be readable");
+            assert_eq!(
+                verdict.choice_offered, want,
+                "whether `{expression}` offers a choice has changed"
+            );
+        }
+    }
+
+    /// Without a choice, the unnamed `LICENSE` (the crate author's notice) is kept next to the
+    /// files matched by name (#3125, the layout of `zstd-sys` 2.1.3).
     ///
     /// It goes red both when the numbered BSD spellings stop matching (the 2 named files drop) and
     /// when rule 2 drops the unnamed file once every identifier is covered (`LICENSE` drops).
