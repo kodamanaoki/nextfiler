@@ -15,12 +15,13 @@ For what each feature does and how to call it, see the [Feature guide](features.
 
 | Key | What it does |
 | :--- | :--- |
-| `↑` `↓` | Moves the cursor up and down (a setting can make it wrap from one end to the other) |
+| `↑` `↓` | Moves the cursor up and down (a setting can make it wrap from one end to the other). In grid view, `←` `→` move it sideways |
+| `PageUp` / `PageDown` / `End` | Moves the cursor one page up / one page down / to the last item (in the tree too). `Home` is not "to the top" in the list — it marks all ([Selecting and marking](#selecting-and-marking)); use `Ctrl+Home` |
 | `Enter` | Opens (enters a folder; runs a file) |
-| `Backspace` | Goes back to the parent folder (a setting can make it move to the list of drives from a place where you cannot go up any further) |
+| `Backspace` | Goes back to the parent folder (a setting can make it move to the list of drives from a place where you cannot go up any further). With the setting ["Up" during a filter](configuration.md#up-during-a-filter) turned on, the first press while a filter is applied only clears the filter |
 | `←` / `→` | With the setting turned on, goes up to the parent folder with `←` in the left pane and `→` in the right pane (in details view when groups are not shown) |
 | `\` | To the top of the current drive |
-| `Ctrl+←` / `Ctrl+→` | Moves to the adjacent drive (in drive letter order; going past the end wraps to the other end) |
+| `Ctrl+←` / `Ctrl+→` | Moves to the adjacent drive (in drive letter order; going past the end wraps to the other end). By default it goes to the place you last had open on that drive. When the next drive cannot be opened (such as a disc drive with no disc), a message appears and you stay where you are |
 | `Alt+←` / `Alt+→` | Goes back / forward in the history of places shown (the same as the mouse back / forward buttons) |
 | `Alt+↓` | Opens the history of places shown as a list and moves directly to the one you choose (decide instantly with the `1` to `9` keys; the current place has a check mark) |
 | `L` | Moves to a place you specify |
@@ -28,7 +29,7 @@ For what each feature does and how to call it, see the [Feature guide](features.
 | `Ctrl+B` | Chooses from the list of bookmarks and moves there |
 | `F5` | Reloads the display to the latest state |
 | `Ctrl+Home` / `Ctrl+End` | Moves the cursor to the very top / bottom of the list (marks do not change; in the tree, to the first / last folder) |
-| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar → tree → left → right → preview, then back to the start; the command bar, folder bar, tree and preview only while shown) |
+| `Tab` / `Shift+Tab` | Switches the place being operated in order (address bar → command bar → folder bar → tree → left → right → preview, then back to the start; the command bar, folder bar, tree and preview only while shown). While you are typing in a filter (`/`), the search bar (`S`), mark by pattern (`G`), the command palette, the tab list or "Go to place", `Tab` does not cycle: it returns to the list or tree you came from |
 | `F6` | Moves to the opposite pane (when in dual pane; it does not change the place, only the side being operated. It works even while typing in the address bar) |
 
 ### While typing a path in the address bar
@@ -45,7 +46,19 @@ of the name also appear). Only while the candidates are open, the following keys
 | `Esc` | Closes only the candidates (press again to leave the input) |
 
 While the candidates are closed, `↑` fills in the history of places and `↓` the bookmarks, in order
-(as before). No candidates appear in Google Drive, Box or inside archives.
+(as before).
+
+Folder candidates appear only for places where a typed name leads somewhere: drives, network shares
+written with the share name (`\\server\share\`), and SFTP / FTP / WebDAV / S3 servers and the inside
+of a Seafile library (a folder alias such as `~\` is expanded first). **No candidates appear** in Google Drive, Box, MEGA, OneDrive, Dropbox, pCloud
+and the other cloud services, inside archives, in shell locations (such as This PC), in search
+results, in the Seafile library list, or for a network path that stops at the server
+(`\\server\`).
+
+When the input is empty or is the start of a connection type's name (such as `s` or `sf`), the
+candidates are connection types instead (`sftp://`, `ftp://`, `ftps://`, `webdav://`, `davs://`,
+`s3://`, `s3http://`, `seafile://`, `seafilehttp://`, `mega://`): typing letters narrows them, and
+`Tab` or `Enter` on a chosen one fills it in without moving.
 
 In the input field, `Ctrl+Backspace` deletes one segment at a time back to the previous
 separator (`\`, `/`, a space, a tab or `:`). When text is selected, it deletes only the selection.
@@ -53,15 +66,15 @@ separator (`\`, `/`, a space, a tab or `:`). When text is selected, it deletes o
 ### The same completion works in dialogs where you enter a destination
 
 The same completion can be used in the "move to a place you specify" dialog (`L`) and in the dialogs
-where you type the destination of a copy, move, extract or link creation. The keys behave almost the
-same, with only these two differences.
+where you type the destination of a copy, move, extract (including taking items out of an archive)
+or link creation. The keys behave almost the same, with only these two differences (and the
+connection-type candidates appear only in the address bar).
 
 - `Enter` confirms the dialog right away with the place of the chosen candidate (the same as pressing
   OK).
 - `Esc` first closes only the candidates. Press it again to close the dialog itself.
 
-The exceptions (no candidates in Google Drive, Box or inside archives) are the same as in the address
-bar.
+The places where no candidates appear are the same as in the address bar.
 
 ## Searching
 
@@ -72,7 +85,7 @@ bar.
 | `S` / `Ctrl+F` | Searches. The results can be opened and operated like a folder |
 | `:` | Command palette. Finds an operation by name and runs it |
 | `F1` | Opens the list of shortcuts inside the app (close it with `Esc`. It shows the bindings actually in use) |
-| `Shift` + letter | Jumps to the item that starts with the typed letter (press the same key repeatedly to go to the next item). `Shift` can be changed to another modifier key ([Changing the modifier key of jump-to-item search](#changing-the-modifier-key-of-jump-to-item-search)). The keys you can use during a search are in [What you can do during jump-to-item search](#what-you-can-do-during-jump-to-item-search) |
+| `Shift` + letter | Jumps to the item that starts with the typed letter (press the same key repeatedly to go to the next item). Once the search has started, letters typed without `Shift` add to the search term. `Shift` can be changed to another modifier key ([Changing the modifier key of jump-to-item search](#changing-the-modifier-key-of-jump-to-item-search)). The keys you can use during a search are in [What you can do during jump-to-item search](#what-you-can-do-during-jump-to-item-search) |
 | `Ctrl+Shift` + letter | Same as above. Goes back to the previous item |
 
 ## Selecting and marking
@@ -81,7 +94,7 @@ When you operate on several files at once, mark them first.
 
 | Key | What it does |
 | :--- | :--- |
-| `Space` | Marks / unmarks the item at the cursor |
+| `Space` | Marks / unmarks the item at the cursor and moves the cursor to the next item (on the last item it stays). `..` cannot be marked, and nothing happens on it |
 | `Shift+↑` / `↓` / `End` / `PageUp` / `PageDown` | Moves the cursor while marking the range it passes. Marks you had before you started pressing stay, and when you turn back, items that left the range return to their state from before you started pressing (in grid view, `Shift+←` / `→` do the same) |
 | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Moves the cursor to the very top / bottom while marking the range it passes (marked the same way as the row above) |
 | `Home` | Marks all / unmarks all |
@@ -98,7 +111,7 @@ When you operate on several files at once, mark them first.
 | `M` | Move |
 | `Ctrl+K` / `Ctrl+M` | Choose a destination from the bookmarks and copy / move |
 | `B` | Duplicate in the same place |
-| `D` or `Delete` | Delete (sends to the Recycle Bin. It can be restored with Undo) |
+| `D` or `Delete` | Delete. Where the items go depends on the place: the Recycle Bin on a local fixed drive; the [Virtual Trash](features.md#virtual-trash) on network shares, removable drives and SFTP / FTP / WebDAV / S3 servers; the service's own trash on cloud storage. Inside a ZIP file the deletion is permanent. Whether Undo can bring the items back also depends on the place — see the table in [Deleting files on cloud storage does not go well](troubleshooting.md#deleting-files-on-cloud-storage-does-not-go-well) |
 | `Ctrl+D` or `Shift+Delete` | Permanently delete (does not go through the Recycle Bin. It cannot be undone) |
 | `R` | Rename (batch rename when several are selected) |
 | `F2` | Rename in place inside the list |
@@ -150,7 +163,7 @@ extension. Every operation can be undone with `Ctrl+Z`.
 | `Enter` | Opens with the associated app |
 | `E` | Opens with the app for editing |
 | `V` | Opens with the viewer app registered in the settings ([Settings](configuration.md#viewing-app-viewer)) |
-| `X` | Runs after you type a file name |
+| `X` | Runs the item at the cursor: enters a folder, goes up on `..`, and opens a file with its associated app. Unlike `Enter`, an archive is opened with its associated app instead of being entered |
 | `Ctrl+U` | Chooses and runs an external command registered in the settings ([Settings](configuration.md#registering-external-commands)) |
 | `Shift+F4` | Opens a terminal in the folder you are viewing (local folders only) |
 
@@ -165,7 +178,15 @@ extension. Every operation can be undone with `Ctrl+Z`.
 | `Ctrl` + mouse wheel | Changes the icon size in steps (details → medium → large → extra large) |
 | `O` | Makes the opposite pane the same place as the one you are viewing (in dual pane) |
 | `Ctrl+O` | Makes the pane you are viewing the same place as the opposite one (in dual pane) |
-| `←` / `→` | Collapses / expands a group (when the list is displayed in groups) |
+| `←` / `→` | Collapses / expands a group (when the list is displayed in groups; see below) |
+
+When the list is displayed in groups, a group's heading can take the cursor:
+
+- In details view, `←` on an item collapses its group and puts the cursor on the heading.
+- In grid view, `←` / `→` on an item move sideways; `↑` / `↓` stop on the headings on the way.
+- On a heading, `Enter` collapses / expands the group, `←` collapses an expanded group, and `→`
+  moves to the group's first item (expanding the group if it is collapsed). Use `Enter`, not
+  `Space`, on a heading: `Space` is the mark key and does not collapse a group.
 
 ### Details pane
 
@@ -187,8 +208,9 @@ selected tag gets a thick frame.
 
 There is also a command `switch-side-pane-tab` that switches between the *Details* and *Preview*
 tabs without closing the pane. It has no default key (run it from the command palette, or assign it
-in `[keybindings]`). `F3` and `toggle-info-pane` close the pane when pressed on the tab currently
-shown.
+in `[keybindings]`). It works only while the pane is open: when the pane is closed, the key does
+nothing and the command does not appear in the palette. `F3` and `toggle-info-pane` close the pane
+when pressed on the tab currently shown.
 
 ### Showing the preview in a separate window
 
@@ -197,7 +219,8 @@ Window*, the command `toggle-preview-window`; there is no default key). The Prev
 moving to the next file, the slideshow, search and image operations are the same contents as the
 right dock, moved to the separate window as they are. The separate window is always on top by default
 (switch with `toggle-preview-window-topmost`). Showing it leaves focus in the list, and the position,
-the size and whether it is a separate window are saved.
+the size and whether it is a separate window are saved. Running `toggle-preview-window` again
+closes the separate window and puts the pane back in the right dock.
 
 The keys while the separate window is active are as follows.
 
@@ -222,7 +245,8 @@ You can use these after moving focus to the preview with `Tab`, or after clickin
 | `Alt+Shift+Home` / `End` | Extends the rectangular range to the start / end of the line |
 | `Esc` | Stops block selection (if you are typing a search, stops the search first) |
 | `Ctrl+A` | Selects the whole body |
-| `PageUp` / `PageDown` / `Home` / `End` | Scrolls the body |
+| `PageUp` / `PageDown` | Scrolls the body one page (the cursor moves with it) |
+| `Home` / `End` | Moves the cursor to the start / end of the line (the body does not scroll) |
 | `Ctrl` + mouse wheel | Zooms the image in / out (the mouse position is the center) |
 | Double-click | Switches the image between "fit to screen" and "actual size" |
 | `[` / `]` | Rotates the image 90 degrees to the left / right (when an image is shown) |
@@ -262,7 +286,9 @@ even for that is opened with `V` (the viewer).
 | `Ctrl+↓` | Opens the list of open tabs and switches by narrowing with a name or path (recently closed tabs can also be chosen and reopened. Press Enter without typing anything to go to the previous tab) |
 
 `Ctrl+T` / `Ctrl+W` work while you are operating the list or the tree. While you are in the address
-bar or the preview, use `Ctrl+Insert` / `Ctrl+F4`.
+bar or the preview, use `Ctrl+Insert` / `Ctrl+F4`. While you are renaming in place (`F2`) or typing
+in the search bar of the preview, none of these tab keys reach the app; finish or cancel the input
+first.
 
 ## Registering (bookmarks and Pinned)
 
@@ -300,6 +326,8 @@ While you are operating the tree, the following keys work for the tree.
 The file operation keys (`C` `M` `K` `D` `R` and so on) and `Ctrl+C` / `Ctrl+X` / `Ctrl+V` can be
 used in the tree as they are (the target of `Ctrl+C` / `Ctrl+X` is the folder selected in the tree,
 and the paste destination of `Ctrl+V` is the current place of the pane being operated).
+`I` / `A` / `T` in the tree run the folder versions of properties, attributes and dates and times
+(`folder-information` / `folder-attributes` / `folder-timestamp`) for the selected folder.
 However, list-only operations (`E` edit, `P` compress, `U` extract, `Space` mark, `Ctrl+A` select all,
 `G` mark by pattern, `Home` / `Shift+Home` toggle / invert all marks, `Ctrl+K` / `Ctrl+M` copy / move
 to a bookmark, and so on) do nothing in the tree.
@@ -316,7 +344,8 @@ from the menu shown when you right-click on a folder row.
 
 Because the policy is to put only frequently used operations on keys, the following operations have
 no default key. Run them from a menu or from the command palette (`:`), or assign them to any key
-with the method described later. What each of these features does is explained in the
+with the method described later. Some of them (batch rename, split / join, the diff tool, tags,
+the Undo history, Go to place, the Job List and others) are explained in more detail in the
 [Feature guide](features.md).
 
 | Operation | Name to type in the command palette |
@@ -413,7 +442,7 @@ only (list-only and tree-only commands cannot be chosen). "OK" cannot be pressed
 cannot be changed or a key that cannot be written in the settings. If you press a key already
 assigned to another command, that command's name is shown, and "OK" replaces it.
 
-When you press "OK", **it takes effect immediately without a restart**.
+When you press "OK" or "Apply", **it takes effect immediately without a restart**.
 
 User commands that have an alias are also listed here. However, the list is built from the
 registrations at the time you opened the Settings dialog, so for a registration whose alias you added
@@ -421,10 +450,12 @@ or changed in "User commands" in the same dialog, close the dialog with "OK" onc
 before you assign it.
 
 > **If you change keys in the dialog, `[keybindings]` is rewritten.** If you press "OK" without
-> changing anything, `[keybindings]` in `config.toml` is not touched. If you change even one, it is
-> rewritten from the differences from the defaults, so hand-written lines that were not taking effect
-> to begin with (a command name that does not exist, a binding to a key that cannot be changed,
-> and so on) and comments are erased.
+> changing any key, the bindings stay as they are. If you change even one, it is rewritten from the
+> differences from the defaults, so hand-written lines that were not taking effect to begin with (a
+> command name that does not exist, a binding to a key that cannot be changed, and so on) are
+> erased. Note that every save rewrites the whole `config.toml`, so comments you wrote by hand are
+> not kept, and the entries may be reordered and their quoting changed (`"Delete" = ""` becomes
+> `Delete = ""`).
 
 You can also make the same bindings by writing `[keybindings]` directly in `config.toml`. The
 format is `"key" = "command name"`. **Content you rewrote directly takes effect when you open the
@@ -491,8 +522,8 @@ the second" (up to two).
 "J N" = "new-folder"       # press J, then N for a new folder
 ```
 
-- When you press the first key, "waiting for the next key (Esc to cancel)" appears at the left end of
-  the status bar. You can cancel with `Esc`. There is no timeout.
+- When you press the first key, "waiting for the next key (Esc to cancel)" appears in the status
+  bar. You can cancel with `Esc`. There is no timeout.
 - If you press a key with no binding as the second, "… is not assigned to anything" is shown and
   it ends. The second key never acts as a binding of its own.
 - The wait is also released if you operate something other than the list or tree such as the address
@@ -530,11 +561,22 @@ The following keys have nothing assigned by default and can be used as they are.
 | Digits | `0` `4` `5` `6` `7` `8` `9` (also with `Shift`) |
 | Function | `F4` `F7` `F8` `F9` `F10` `F11` `F12` (also with `Shift`. However, `Shift+F4` is used to open a terminal. `F6` is the key that moves to the opposite pane) |
 | Symbols | `=` (also with `Shift`. On a Japanese (JIS) layout, the `;` key) |
-| Editing keys | `Insert` `End` (also with `Shift`) |
+| Editing keys | `Insert` (also with `Shift`). `End` has no command, but it moves to the last item and `Shift+End` marks to the end. If you assign `End`, both of these are lost, because `Shift+End` then runs the command of `End` (see the paragraph after this table) |
 | Arrows | `←` `→` `↑` `↓` (alone and with `Shift`. If you assign one with `Shift`, range selection in that direction stops working. `Ctrl+←` `Ctrl+→` (cycling drives), `Ctrl+↓` (tab list), and `Alt+←` `Alt+→` `Alt+↓` (history) are in use) |
 | Page | `PageUp` `PageDown` (also with `Shift`. With `Ctrl` they switch tabs) |
 
 Among the symbol keys, apart from `=` (`\` `:` `^` `/`) there are no free ones.
+
+**Why many `Shift` / `Ctrl` combinations are not listed as free:** when a combination has no binding
+of its own, NextFiler drops the modifiers in the order `Shift`, then `Ctrl`, then both, and runs the
+command of the first combination that has one. So `Shift+1` / `Shift+2` / `Shift+3`, `Shift+F1`,
+`Shift+F5`, `Shift+Space` / `Ctrl+Space` and `Ctrl+Delete` run the same command as the key without
+the modifier. A combination you bind yourself always wins. The exceptions:
+
+- `Alt` is never dropped.
+- `Ctrl` + letter is never dropped to the bare letter (an unassigned `Ctrl+R` does nothing).
+- The arrow keys, `PageUp` / `PageDown` and `F10` work only as written
+  ([below](#arrow-keys-page-keys-and-f10-work-only-as-written)).
 
 The defaults of the symbol keys change in part depending on the keyboard layout. On first launch,
 NextFiler checks whether the keyboard you use is a Japanese (JIS) or an English (US) layout, writes
@@ -642,6 +684,9 @@ search.
 | `Tab` | Switches between matching only the start of the name and matching in the middle too |
 | `Shift+Space` | Limits the search to the marked items only (press again to return) |
 
+- When nothing matches, `Ctrl+Space` only shows "No matching items". When nothing is marked,
+  `Shift+Space` only shows "No marked items" and the search is not limited. The search continues
+  in both cases.
 - The switch lasts only for that search. When the search ends, it goes back.
 - The behavior of `Tab`, `Space` and the cursor keys when not searching does not change.
 
