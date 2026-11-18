@@ -50,7 +50,7 @@ impl client::Handler for ClientHandler {
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // A host certificate comes only when the client offers certificate algorithms through
-        // `Preferred::host_key_certificates` (the default of russh 0.64 is empty, and this code
+        // `Preferred::host_key_certificates` (the default of russh 0.64 and later is empty, and this code
         // does not set it either). There is no trusted-CA mechanism, so even if one arrives it is
         // not accepted (TOFU is done with the fingerprint of the plain key).
         let server_public_key = match server_key {

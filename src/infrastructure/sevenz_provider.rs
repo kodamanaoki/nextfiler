@@ -384,10 +384,13 @@ impl ArchiveProvider for SevenZArchiveProvider {
 ///
 /// Calls `on_entry` exactly once for each index. Decodes only the blocks that contain the needed
 /// entries, in ascending block-number order (unneeded blocks are not decoded), and within a block
-/// cuts off at the point where the last needed entry has been processed. The crate's
-/// `BlockDecoder::for_each_entries` does not discard what is left unread, so when needed entries
-/// remain after it, the part beyond the limit and the unneeded entries are read and discarded into
-/// a `sink` to align the position. An empty file (no stream) is delivered empty without decoding.
+/// cuts off at the point where the last needed entry has been processed. Up to sevenz-rust2 0.24 the
+/// crate's `BlockDecoder::for_each_entries` did not discard what was left unread, so when needed
+/// entries remain after it, the part beyond the limit and the unneeded entries are read and
+/// discarded into a `sink` to align the position. Since 0.25 the crate drains (and checks) the
+/// remainder itself after a `true`; the explicit drain stays so the position does not depend on
+/// the crate's version, at the cost of nothing (the crate then finds nothing left). An empty file
+/// (no stream) is delivered empty without decoding.
 ///
 /// A failure of the whole archive (cannot open, header cannot be read, a failure of the reader,
 /// cancellation) is delivered with the same classification to all indices not yet delivered, and
@@ -1225,9 +1228,11 @@ mod tests {
     /// A requested entry right after a requested entry that exceeds `limit` is returned without a
     /// position shift (#2636).
     ///
-    /// `BlockDecoder::for_each_entries` does not discard what is left unread, so unless the part
-    /// beyond the limit is read and discarded, the start of the next entry is off and different
-    /// bytes are returned without an error (or it fails at the CRC).
+    /// Up to sevenz-rust2 0.24, `BlockDecoder::for_each_entries` did not discard what was left
+    /// unread, so unless the part beyond the limit was read and discarded, the start of the next
+    /// entry was off and different bytes were returned without an error (or it failed at the CRC).
+    /// Since 0.25 the crate drains the remainder itself, so this no longer fails when the explicit
+    /// drain in `read_wanted_entries` is removed; it keeps pinning the delivered bytes.
     #[test]
     fn read_entries_bounded_drains_over_limit_entry_before_next_wanted() {
         let temp_dir = tempfile::tempdir().unwrap();

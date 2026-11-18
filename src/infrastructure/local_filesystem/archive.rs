@@ -1339,14 +1339,15 @@ impl<'a> ExtractRequest<'a> {
 
 /// Walks every entry of a 7z, and **ends the whole walk** when `each` returns `false` (#3123).
 ///
-/// This is the only way the archive-wide walks below may iterate. Since sevenz-rust2 0.25,
-/// `ArchiveReader::for_each_entries` reads `false` as `EntryDecision::SkipBlock` — "drop the rest
-/// of this block and go on with the next one" — where 0.24 stopped. A 7z written by this
-/// application puts every file in a block of its own, so through `for_each_entries` a stop after
-/// the first entry would still visit every later file (and then every empty one): an extraction
-/// that failed on its first file kept writing the rest, and the reported error became the last
-/// one instead of the first. The compiler cannot see the change (the signature is the same), so
-/// the stop is spelled out here as `EntryDecision::Stop`.
+/// This is the only way the archive-wide walks below may iterate.
+/// `ArchiveReader::for_each_entries` never ended the walk on `false`: up to sevenz-rust2 0.24 it
+/// dropped each block's answer and went on with the next block, and 0.25 spells the same thing as
+/// `EntryDecision::SkipBlock` — "drop the rest of this block and go on with the next one". A 7z
+/// written by this application puts every file in a block of its own, so through
+/// `for_each_entries` a stop after the first entry still visited every later file (and then every
+/// empty one): an extraction that failed on its first file kept writing the rest, and the reported
+/// error became the last one instead of the first. Only 0.25's `EntryDecision::Stop` ends the walk,
+/// so it is spelled out here.
 ///
 /// `BlockDecoder::for_each_entries` (`sevenz_provider`) is not routed through here: it walks one
 /// block, where skipping the rest of that block is exactly what its `false` means.
@@ -6699,9 +6700,9 @@ mod tests {
 
     /// **`false` from the callback ends the whole walk**, not just the current block (#3123).
     ///
-    /// sevenz-rust2 0.25 turned `for_each_entries`' `false` into "skip the rest of this block". In
-    /// an archive with one block per file that skips nothing, so walking through it would call the
-    /// callback for all three entries.
+    /// `ArchiveReader::for_each_entries` reads `false` as "skip the rest of this block" (0.24 did
+    /// the same without naming it). In an archive with one block per file that skips nothing, so
+    /// walking through it would call the callback for all three entries.
     #[test]
     fn walk_7z_entries_ends_the_walk_at_the_first_false() {
         let temp = tempfile::tempdir().unwrap();
@@ -6731,7 +6732,7 @@ mod tests {
     /// The first file cannot be written because a non-empty folder of the same name is in the way.
     /// If the walk only skipped the rest of the block, the next blocks would still be extracted —
     /// `b.txt` and `c.txt` would appear — and the stored failure would be overwritten by whatever
-    /// came last.
+    /// came last. That was the behavior before #3123, with sevenz-rust2 0.24 as well.
     #[test]
     fn a_7z_extraction_stops_at_the_first_failing_file_across_blocks() {
         let temp = tempfile::tempdir().unwrap();

@@ -169,8 +169,11 @@ tar = "0.4.46"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
-# Held at 0.14.3 (zstd-sys 2.1.2 in Cargo.lock): 0.14.4 needs zstd-sys 2.1.3, whose
-# `BSD-3-Clause AND BSD-2-Clause` the license notice collector cannot fill yet (#3125).
+# Held below zstd-sys 2.1.3, whose `BSD-3-Clause AND BSD-2-Clause` the license notice collector
+# cannot fill yet (#3125). The hold lives in Cargo.lock (zstd-safe 8.2.0, zstd-sys 2.1.2):
+# 0.14.3 still admits zstd-sys 2.1.3, so a plain `cargo update` brings it back and
+# `licenses_joined_by_and_each_get_a_text` goes red. Run
+# `cargo update -p zstd-sys --precise 2.1.2+zstd.1.5.7` (and zstd-safe 8.2.0) after it.
 zstd = "0.14.3"
 lz4_flex = "0.14"
 cab = "0.6.0"
