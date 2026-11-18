@@ -1337,6 +1337,36 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
+/// Walks every entry of a 7z, and **ends the whole walk** when `each` returns `false` (#3123).
+///
+/// This is the only way the archive-wide walks below may iterate.
+/// `ArchiveReader::for_each_entries` never ended the walk on `false`: up to sevenz-rust2 0.24 it
+/// dropped each block's answer and went on with the next block, and 0.25 spells the same thing as
+/// `EntryDecision::SkipBlock` — "drop the rest of this block and go on with the next one". A 7z
+/// written by this application puts every file in a block of its own, so through
+/// `for_each_entries` a stop after the first entry still visited every later file (and then every
+/// empty one): an extraction that failed on its first file kept writing the rest, and the reported
+/// error became the last one instead of the first. Only 0.25's `EntryDecision::Stop` ends the walk,
+/// so it is spelled out here.
+///
+/// `BlockDecoder::for_each_entries` (`sevenz_provider`) is not routed through here: it walks one
+/// block, where skipping the rest of that block is exactly what its `false` means.
+fn walk_7z_entries<R: Read + std::io::Seek>(
+    reader: &mut sevenz_rust2::ArchiveReader<R>,
+    mut each: impl FnMut(
+        &sevenz_rust2::ArchiveEntry,
+        &mut dyn Read,
+    ) -> Result<bool, sevenz_rust2::Error>,
+) -> Result<(), sevenz_rust2::Error> {
+    reader.for_each_entries_with_decision(|entry, body| {
+        Ok(if each(entry, body)? {
+            sevenz_rust2::EntryDecision::Continue
+        } else {
+            sevenz_rust2::EntryDecision::Stop
+        })
+    })
+}
+
 /// Tries the decryption through to the end **before writing**, to confirm that the key works
 /// (#1397).
 ///
@@ -1419,10 +1449,11 @@ fn verify_7z_password(
         .map_err(|e| sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, !asked_again)))?;
 
     // The check alone decrypts a whole archive, so make it stoppable midway (the same convention as
-    // the extraction loop).
+    // the extraction loop). The first stop ends the walk ([`walk_7z_entries`]).
     let mut stopped: Option<VerifyStop> = None;
-    let walked = reader.for_each_entries(
-        &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+    let walked = walk_7z_entries(
+        &mut reader,
+        |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
             if entry.is_directory() {
                 return Ok(true);
             }
@@ -1893,12 +1924,13 @@ fn extract_7z(
         extract_entry(&ctx, &mut processed, name, 0, EntryBody::Directory)?;
     }
 
-    // `for_each_entries` runs per block, so the callback cannot exit with an error (the return
-    // value is only a bool for "continue or not"). The reason for stopping is carried outside and
-    // judged after the call.
+    // The walk runs per block, so the callback cannot exit with an error (the return value is only
+    // a bool for "continue or not"). The reason for stopping is carried outside and judged after
+    // the call; the first stop ends the walk ([`walk_7z_entries`]), so it is the first failure.
     let mut failure: Option<AppError> = None;
-    let walked = reader.for_each_entries(
-        &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+    let walked = walk_7z_entries(
+        &mut reader,
+        |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
             // Directories were already created above. Do not count them twice.
             if entry.is_directory() {
                 return Ok(true);
@@ -4737,6 +4769,13 @@ mod tests {
     /// with probability 1/256 (in the measurement it hit on the 129th try). **Material that is
     /// created on the spot cannot serve as a gatekeeper**, so the one that hit is baked in as it is
     /// and used to probe deterministically. The byte string must not be replaced.
+    ///
+    /// Since sevenz-rust2 0.25 the crate itself compares the decoded length with the declared one
+    /// and reports this early end as `MaybeBadPassword` (`UnexpectedEof`), so the wrong key is now
+    /// stopped by the crate before our own comparison sees it (#3123). The material stays: the
+    /// tests below check the end-to-end behavior, which must hold whichever layer catches it, and
+    /// our own comparison is pinned without an archive by
+    /// `a_stream_that_ends_before_its_declared_size_is_a_content_failure`.
     const EARLY_EOF_7Z: &[u8] = &[
         0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x82, 0xdf, 0x5d, 0x70, 0x10, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x05,
@@ -4769,17 +4808,20 @@ mod tests {
             "the material does not have a plaintext header (a wrong key would be rejected at open)"
         );
 
-        // **Confirm even the essential property.** That reading with the wrong key `wrong` gives
-        // "0 bytes without an error" is the reason this material exists, and if it breaks, the test
-        // stays green while protecting nothing (this can happen if an update of the decoder changes
-        // the interpretation of the stream end).
+        // **Confirm even the essential property.** That the wrong key `wrong` decodes to an early
+        // end — 0 bytes — is the reason this material exists, and if it breaks, the tests stay
+        // green while protecting nothing (this can happen if an update of the decoder changes the
+        // interpretation of the stream end). Two forms count: the end passes silently (up to
+        // sevenz-rust2 0.24; our own length comparison is what rejects it) or the crate reports it
+        // as `MaybeBadPassword` (0.25 and later).
         let mut reader =
             sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::new("wrong"))
                 .expect("the header is plaintext, so it should open even with a wrong key");
         let mut drained = 0u64;
         let mut errored = false;
-        let walked = reader.for_each_entries(
-            &mut |_entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn std::io::Read| {
+        let walked = walk_7z_entries(
+            &mut reader,
+            |_entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn std::io::Read| {
                 let mut buffer = [0u8; 8192];
                 loop {
                     match body.read(&mut buffer) {
@@ -4794,12 +4836,13 @@ mod tests {
                 Ok(true)
             },
         );
+        let silent_early_end = walked.is_ok() && !errored;
+        let reported_early_end = matches!(walked, Err(sevenz_rust2::Error::MaybeBadPassword(_)));
         assert!(
-            walked.is_ok() && !errored && drained == 0,
-            "the material no longer turns a wrong key into \"0 bytes without an error\" \
-             (walked_ok={} errored={errored} drained={drained}). \
+            drained == 0 && (silent_early_end || reported_early_end),
+            "the material no longer turns a wrong key into an early end of 0 bytes \
+             (walked={walked:?} errored={errored} drained={drained}). \
              This property can be produced only with probability 1/256, so the byte string must not be recreated and replaced",
-            walked.is_ok()
         );
 
         (archive_path, dest)
@@ -4808,11 +4851,11 @@ mod tests {
     /// **Even if the decryption result of a wrong key turns into an "immediate EOF", it is not
     /// treated as having passed** (#1691).
     ///
-    /// [`EARLY_EOF_7Z`] finishes reading with 0 bytes and no error under the wrong key `wrong`. If
-    /// the verification decides by "did no error occur", **the wrong key simply passes, an empty
-    /// file is written and success is returned, and that key is even remembered as "a key that
-    /// worked"**. Only by comparing the amount read with the declared size does it turn out to be a
-    /// wrong key.
+    /// [`EARLY_EOF_7Z`] decodes to 0 bytes under the wrong key `wrong`. If nothing compared the
+    /// amount read with the declared size, **the wrong key would simply pass, an empty file would
+    /// be written and success returned, and that key would even be remembered as "a key that
+    /// worked"**. The comparison is made by the crate since sevenz-rust2 0.25 and by
+    /// [`drain_for_verification`] regardless.
     #[test]
     fn a_wrong_password_that_decodes_to_an_early_eof_is_asked_again() {
         let temp = tempfile::tempdir().unwrap();
@@ -6627,6 +6670,94 @@ mod tests {
             drain_for_verification(&mut reader, 10, None, &failure),
             Err(VerifyStop::Content)
         ));
+    }
+
+    /// Writes a 7z holding `names` (each with the content `content of <name>`) **one block per
+    /// file** — the shape [`write_7z`] produces — and confirms that shape, which the tests that use
+    /// it rely on (#3123).
+    fn write_one_block_per_file_7z(path: &Path, names: &[&str]) {
+        let mut writer = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+        for name in names {
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::new_file(name),
+                    Some(std::io::Cursor::new(
+                        format!("content of {name}").into_bytes(),
+                    )),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let reader =
+            sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()).unwrap();
+        assert_eq!(
+            reader.archive().blocks.len(),
+            names.len(),
+            "the material does not put every file in a block of its own"
+        );
+    }
+
+    /// **`false` from the callback ends the whole walk**, not just the current block (#3123).
+    ///
+    /// `ArchiveReader::for_each_entries` reads `false` as "skip the rest of this block" (0.24 did
+    /// the same without naming it). In an archive with one block per file that skips nothing, so
+    /// walking through it would call the callback for all three entries.
+    #[test]
+    fn walk_7z_entries_ends_the_walk_at_the_first_false() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("three.7z");
+        write_one_block_per_file_7z(&archive_path, &["a.txt", "b.txt", "c.txt"]);
+
+        let mut reader =
+            sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::empty())
+                .unwrap();
+        let mut visited = Vec::new();
+        walk_7z_entries(&mut reader, |entry, _body| {
+            visited.push(entry.name().to_string());
+            Ok(false)
+        })
+        .unwrap();
+
+        assert_eq!(
+            visited,
+            vec!["a.txt".to_string()],
+            "the walk went on past the entry that asked to stop"
+        );
+    }
+
+    /// **An extraction that fails on a file writes no later file, and reports that first
+    /// failure** (#3123).
+    ///
+    /// The first file cannot be written because a non-empty folder of the same name is in the way.
+    /// If the walk only skipped the rest of the block, the next blocks would still be extracted —
+    /// `b.txt` and `c.txt` would appear — and the stored failure would be overwritten by whatever
+    /// came last. That was the behavior before #3123, with sevenz-rust2 0.24 as well.
+    #[test]
+    fn a_7z_extraction_stops_at_the_first_failing_file_across_blocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("three.7z");
+        write_one_block_per_file_7z(&archive_path, &["a.txt", "b.txt", "c.txt"]);
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(dest.join("a.txt")).unwrap();
+        fs::write(dest.join("a.txt").join("keep.txt"), b"keep").unwrap();
+
+        let result = extract_with_defaults(&archive_path, &dest, None, CP_UTF8, None, None, None);
+
+        assert!(
+            result.is_err(),
+            "the extraction succeeded although a.txt could not be written"
+        );
+        assert!(
+            !dest.join("b.txt").exists() && !dest.join("c.txt").exists(),
+            "files after the failing one were extracted: {:?}",
+            extracted_relative_paths(&dest)
+        );
+        assert_eq!(
+            fs::read(dest.join("a.txt").join("keep.txt")).unwrap(),
+            b"keep",
+            "the folder in the way was touched"
+        );
     }
 
     /// A deterministic `Read` that sets cancellation after the first `read`.

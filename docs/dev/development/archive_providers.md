@@ -667,7 +667,7 @@ they have no classification that needs the distinction of origin, so the result 
   It does not use `ArchiveReader::for_each_entries`, which decodes every block in order; it performs `Archive::read` just once,
   looks up the block of the needed entry with `stream_map.file_block_index`, and decodes it one block at a time with `BlockDecoder`.
   The entry is looked up by identity within `archive.files` (`ptr::eq`) from the `&ArchiveEntry` that the callback passes.
-  **`BlockDecoder::for_each_entries` does not discard the unread remainder**, so if there is still a needed entry
+  **Up to sevenz-rust2 0.24, `BlockDecoder::for_each_entries` did not discard the unread remainder** (0.25 drains it itself; the explicit drain is kept so the position does not depend on the crate's version), so if there is still a needed entry
   later in the same block, it reads and discards the over-limit part and the unneeded entries into `io::sink()` before moving on (if it did not discard them, the following
   entries would not error but would be returned as a shifted byte string). Once the last needed entry has been read, it cuts that block short.
 

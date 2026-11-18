@@ -56,8 +56,9 @@ fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLea
 /// Closes the data connection of an upload and reads the completion reply (226). No wait occurs
 /// even for 0 bytes (#2901).
 ///
-/// Before closing a TLS data connection, `TransferStream::finish` of suppaftp 12.2.1 does a drain
-/// that reads away and discards the remainder of the receive (the TLS 1.3 session ticket)
+/// Before closing a TLS data connection, `TransferStream::finish` of suppaftp 13.0.0 (unchanged
+/// since 12.2.1) does a drain that reads away and discards the remainder of the receive (the TLS
+/// 1.3 session ticket)
 /// **only when `write` has been called at least once**. If not a single byte is written, the drain
 /// is skipped, and the connection is closed still holding the receive remainder of the handshake
 /// that the `flush` at drop would have taken care of, so the OS sends an RST. With this RST,
@@ -396,8 +397,8 @@ mod tests {
 
     /// Dropping a download that was read partway does not wait for the completion reply (#2767).
     ///
-    /// The `TransferStream` of suppaftp 12 reads the reply on drop, so dropping it without going
-    /// through [`discard`] stalls for `OP_TIMEOUT` (20 seconds) and this test fails.
+    /// The `TransferStream` of suppaftp 12 and later reads the reply on drop, so dropping it
+    /// without going through [`discard`] stalls for `OP_TIMEOUT` (20 seconds) and this test fails.
     #[test]
     fn dropping_a_partial_download_does_not_wait_for_the_reply() {
         let (port, stop, server) = silent_server();
