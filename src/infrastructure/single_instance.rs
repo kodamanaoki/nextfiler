@@ -12,8 +12,8 @@
 pub mod pipe;
 pub mod protocol;
 
-pub use pipe::{InstanceRole, PipeServer, acquire, pipe_name, send_command};
-pub use protocol::IpcCommand;
+pub use pipe::{InstanceRole, PipeServer, acquire, pipe_name, send_command, send_hint};
+pub use protocol::{IpcCommand, IpcHint};
 
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path, unc_server_root};
 use std::path::{Path, PathBuf};
@@ -492,24 +492,57 @@ pub fn first_window_starts_hidden(
 
 /// Classifies the command-line arguments, excluding the executable name, into an [`IpcCommand`]
 /// (for production). It also returns the stripped switches — `--tray` changes not the
-/// classification but the form of startup (whether to hide, whether to forward).
-pub fn command_from_args() -> (IpcCommand, LaunchSwitches) {
+/// classification but the form of startup (whether to hide, whether to forward). The third value
+/// is the hosts found unreachable during classification, deduplicated case-insensitively (#3055):
+/// a second instance hands them to the first instance so it does not probe them again.
+pub fn command_from_args() -> (IpcCommand, LaunchSwitches, Vec<String>) {
     let (switches, args) = split_switches(std::env::args_os().skip(1));
-    (
-        classify_paths_with(
-            normalize_args(args),
-            |p| {
-                arg_is_dir(
-                    p,
-                    crate::infrastructure::network_path::is_network_path(p),
-                    crate::infrastructure::network_reachability::check_path,
-                    Path::is_dir,
-                )
-            },
-            switches,
-        ),
+    let (command, hosts) = classify_args_with(
+        normalize_args(args),
         switches,
-    )
+        crate::infrastructure::network_path::is_network_path,
+        crate::infrastructure::network_reachability::unreachable_host,
+        Path::is_dir,
+    );
+    (command, switches, hosts)
+}
+
+/// The testable body of [`command_from_args`]. `unreachable_host` is asked only for network paths
+/// (the decision and the host name come from one resolution); a `Some(host)` is recorded and
+/// treated as `Reachability::Unreachable` by [`arg_is_dir`].
+fn classify_args_with(
+    paths: Vec<PathBuf>,
+    switches: LaunchSwitches,
+    is_network: impl Fn(&Path) -> bool,
+    unreachable_host: impl Fn(&Path) -> Option<String>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> (IpcCommand, Vec<String>) {
+    use crate::infrastructure::network_reachability::Reachability;
+    let hosts = std::cell::RefCell::new(Vec::<String>::new());
+    let command = classify_paths_with(
+        paths,
+        |p| {
+            arg_is_dir(
+                p,
+                is_network(p),
+                |p| match unreachable_host(p) {
+                    Some(host) => {
+                        let mut hosts = hosts.borrow_mut();
+                        // An empty host (the mapping came off mid-probe) carries nothing to seed.
+                        if !host.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
+                        {
+                            hosts.push(host);
+                        }
+                        Reachability::Unreachable
+                    }
+                    None => Reachability::Unknown,
+                },
+                &is_dir,
+            )
+        },
+        switches,
+    );
+    (command, hosts.into_inner())
 }
 
 /// Whether to treat an argv path as a folder (#1376).
@@ -568,6 +601,52 @@ mod tests {
     /// verify the behavior from before #1199 as is pass this.
     fn no_archives(_: &VirtualPath) -> bool {
         false
+    }
+
+    /// Hosts found unreachable are collected (deduplicated case-insensitively) and the command is
+    /// classified as before; the host lookup never runs for a non-network path (#3055).
+    #[test]
+    fn classify_collects_unreachable_hosts() {
+        let paths = vec![
+            PathBuf::from(r"\\srv\a"),
+            PathBuf::from(r"\\SRV\b"),
+            PathBuf::from(r"\\ok\c"),
+            PathBuf::from(r"\\other\e"),
+            PathBuf::from(r"C:\local"),
+        ];
+        let (cmd, hosts) = classify_args_with(
+            paths.clone(),
+            LaunchSwitches::default(),
+            |p| p.to_string_lossy().starts_with(r"\\"),
+            |p| {
+                let s = p.to_string_lossy().to_string();
+                assert!(
+                    s.starts_with(r"\\"),
+                    "host lookup for a non-network path: {s}"
+                );
+                let host = s
+                    .trim_start_matches('\\')
+                    .split('\\')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                matches!(host.to_ascii_lowercase().as_str(), "srv" | "other").then_some(host)
+            },
+            |p| p.to_string_lossy().starts_with("C:") || p.to_string_lossy().contains(r"\\ok\"),
+        );
+        assert_eq!(hosts, vec!["srv".to_string(), "other".to_string()]);
+        assert_eq!(cmd, IpcCommand::ShowFolders(paths));
+
+        // A reachable/unknown network arg that is not a directory still makes ShowItems.
+        let (cmd, hosts) = classify_args_with(
+            vec![PathBuf::from(r"\\ok\f.txt")],
+            LaunchSwitches::default(),
+            |_| true,
+            |_| None,
+            |_| false,
+        );
+        assert!(hosts.is_empty());
+        assert!(matches!(cmd, IpcCommand::ShowItems(_)));
     }
 
     /// An unreachable network argument is treated as a folder without touching `is_dir`.

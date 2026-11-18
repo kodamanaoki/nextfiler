@@ -16,7 +16,7 @@
 //! `ConnectNamedPipe` → read until EOF → `DisconnectNamedPipe` serially on a single handle. Since
 //! the use is low-frequency, it does not create multiple instances; one pipe is enough.
 
-use super::protocol::IpcCommand;
+use super::protocol::{IpcCommand, IpcHint};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::io::Write;
 use windows::Win32::Foundation::{
@@ -39,6 +39,13 @@ const READ_CHUNK: usize = 4096;
 /// the server starts in which the pipe is not yet created).
 const CLIENT_RETRIES: u32 = 20;
 const CLIENT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// One message read from a connection: a command, or a hint sent ahead of it (#3055).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Incoming {
+    Command(IpcCommand),
+    Hint(IpcHint),
+}
 
 /// Builds the pipe name for the current user (`\\.\pipe\nextfiler-<user>`).
 ///
@@ -144,9 +151,9 @@ impl PipeServer {
     /// treated as success and always read (#487 review P1: do not miss a request made right after
     /// startup). Any other error is regarded as no connection and the read is skipped.
     ///
-    /// The return value is the restored command (`None` when there was no connection or a parse
-    /// error).
-    pub fn accept_one(&self) -> Option<IpcCommand> {
+    /// The return value is the restored message, a command or a hint (`None` when there was no
+    /// connection or a parse error).
+    pub(crate) fn accept_one(&self) -> Option<Incoming> {
         // SAFETY: self.handle is a valid pipe handle created by acquire().
         let proceed = if unsafe { ConnectNamedPipe(self.handle, None) }.is_ok() {
             true
@@ -169,12 +176,19 @@ impl PipeServer {
     }
 
     /// The receive loop (blocking). Call it from a background thread. It reads one command per
-    /// connection and passes the restored [`IpcCommand`] to `on_command`. The handle is not
-    /// released until the process exits.
+    /// connection and passes the restored [`IpcCommand`] to `on_command`. A hint
+    /// ([`IpcHint::UnreachableHosts`], #3055) seeds the reachability cache instead and does not
+    /// reach `on_command`. The handle is not released until the process exits.
     pub fn serve<F: FnMut(IpcCommand)>(&self, mut on_command: F) {
         loop {
             match self.accept_one() {
-                Some(cmd) => on_command(cmd),
+                Some(Incoming::Command(cmd)) => on_command(cmd),
+                Some(Incoming::Hint(IpcHint::UnreachableHosts(hosts))) => {
+                    log::info!("IPC hint: unreachable hosts {hosts:?}");
+                    for host in &hosts {
+                        crate::infrastructure::network_reachability::note_unreachable(host);
+                    }
+                }
                 // Wait briefly so an unexpected not-connected error does not spin the loop at once
                 // (normally ConnectNamedPipe blocks until a connection, so an idle pass is rare).
                 None => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -190,8 +204,9 @@ impl Drop for PipeServer {
     }
 }
 
-/// Reads from a connected pipe until EOF and restores the JSON into an [`IpcCommand`].
-fn read_command(handle: HANDLE) -> Option<IpcCommand> {
+/// Reads from a connected pipe until EOF and restores the JSON into an [`Incoming`]. It is parsed
+/// as an [`IpcCommand`] first, then as an [`IpcHint`].
+fn read_command(handle: HANDLE) -> Option<Incoming> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
     loop {
@@ -210,11 +225,14 @@ fn read_command(handle: HANDLE) -> Option<IpcCommand> {
     }
     let text = String::from_utf8_lossy(&buf);
     match IpcCommand::deserialize(&text) {
-        Ok(cmd) => Some(cmd),
-        Err(e) => {
-            log::warn!("Failed to parse IPC command: {e} (raw: {text:?})");
-            None
-        }
+        Ok(cmd) => Some(Incoming::Command(cmd)),
+        Err(e) => match IpcHint::deserialize(&text) {
+            Ok(hint) => Some(Incoming::Hint(hint)),
+            Err(_) => {
+                log::warn!("Failed to parse IPC command: {e} (raw: {text:?})");
+                None
+            }
+        },
     }
 }
 
@@ -230,7 +248,23 @@ pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
             format!("IPC command: {e}"),
         ))
     })?;
+    send_json(pipe_name, &json)
+}
 
+/// Sends a hint ahead of the command from the second instance to the first instance (#3055). It
+/// is a separate pipe connection, so [`IpcCommand`]'s wire shape stays unchanged.
+pub fn send_hint(pipe_name: &str, hint: &IpcHint) -> Result<(), AppError> {
+    let json = hint.serialize().map_err(|e| {
+        AppError::Unknown(ErrorDetail::with_diagnostic(
+            "error-detail-unexpected-state",
+            format!("IPC hint: {e}"),
+        ))
+    })?;
+    send_json(pipe_name, &json)
+}
+
+/// Writes one JSON message over one pipe connection, retrying while the pipe is not yet available.
+fn send_json(pipe_name: &str, json: &str) -> Result<(), AppError> {
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..CLIENT_RETRIES {
         match std::fs::OpenOptions::new()
@@ -300,7 +334,32 @@ mod tests {
         // writing).
         send_command(&name, &cmd).expect("client send should succeed");
         let received = server.accept_one();
-        assert_eq!(received, Some(cmd));
+        assert_eq!(received, Some(Incoming::Command(cmd)));
+    }
+
+    /// A hint sent before a command arrives first as a hint, then the command (#3055).
+    #[test]
+    fn hint_then_command_are_received_in_order() {
+        let name = test_pipe_name("hint");
+        let server = match acquire(&name) {
+            InstanceRole::Primary(s) => s,
+            other => panic!("expected Primary, got {:?}", role_label(&other)),
+        };
+        let hint = IpcHint::UnreachableHosts(vec!["srv".to_string()]);
+        let cmd = IpcCommand::ShowFolders(vec![PathBuf::from(r"\\srv\share")]);
+        send_hint(&name, &hint).expect("hint send should succeed");
+        assert_eq!(server.accept_one(), Some(Incoming::Hint(hint)));
+        // After the first connection is disconnected the pipe is busy until the server waits
+        // again, so the second send retries on a thread while `accept_one` waits.
+        let sender = {
+            let (name, cmd) = (name.clone(), cmd.clone());
+            std::thread::spawn(move || send_command(&name, &cmd))
+        };
+        assert_eq!(server.accept_one(), Some(Incoming::Command(cmd)));
+        sender
+            .join()
+            .expect("sender thread")
+            .expect("command send should succeed");
     }
 
     fn role_label(r: &InstanceRole) -> &'static str {
