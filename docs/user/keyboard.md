@@ -184,9 +184,9 @@ When the list is displayed in groups, a group's heading can take the cursor:
 
 - In details view, `←` on an item collapses its group and puts the cursor on the heading.
 - In grid view, `←` / `→` on an item move sideways; `↑` / `↓` stop on the headings on the way.
-- On a heading, `Enter` collapses / expands the group, `←` collapses an expanded group, and `→`
-  moves to the group's first item (expanding the group if it is collapsed). Use `Enter`, not
-  `Space`, on a heading: `Space` is the mark key and does not collapse a group.
+- On a heading, `Enter` or `Space` collapses / expands the group, `←` collapses an expanded group,
+  and `→` moves to the group's first item (expanding the group if it is collapsed). `Space` on a
+  heading marks nothing.
 
 ### Details pane
 

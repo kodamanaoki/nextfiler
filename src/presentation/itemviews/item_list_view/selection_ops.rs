@@ -356,6 +356,13 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// Collapses / expands the group whose heading has the keyboard focus (`Space` on a heading,
+    /// #3122). `false` when no heading has the focus. Does not notify the parent: see
+    /// [`group_focus::toggle_focused_header`].
+    pub fn toggle_focused_group(&self) -> bool {
+        group_focus::toggle_focused_header(self.handle)
+    }
+
     /// Clears all of the highlighted selection and the focus (the checks are kept).
     pub fn clear_selection_and_focus(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {

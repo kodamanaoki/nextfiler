@@ -7028,6 +7028,67 @@ mod tests {
         }
     }
 
+    /// #3122: after ↑ from a group's first item onto its heading in the grid, the `Space` command
+    /// (`toggle_focused_group`) collapses that group, marks nothing and keeps the focus on the
+    /// heading; a second call expands it and focuses the group's first item. Fails if the toggle
+    /// looks at `selection.current` (the item ↑ left, still current in the grid) instead of the
+    /// heading focus, or if it decides but does not apply the action.
+    #[test]
+    fn toggle_focused_group_opens_and_closes_the_heading_reached_in_grid() {
+        use crate::presentation::itemviews::item_list_view::group_focus::{FocusSpot, spot};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (host, view) = wrap_test_view(
+            &["a1.txt", "a2.txt", "b1.txt", "b2.txt"],
+            Some(ViewMode::Grid),
+            true,
+        );
+        let state = |view: &ItemListView| unsafe { state_mut(view.handle) }.expect("state");
+        let collapsed = |view: &ItemListView| {
+            state(view).model.as_deref().expect("model").group_spans()[1].collapsed
+        };
+        state(&view).selection.select_single(2);
+        press(&view, VK_UP);
+        assert_eq!(
+            spot(state(&view)),
+            FocusSpot::Header(1),
+            "premise: ↑ on b1.txt lands on the heading of its group"
+        );
+        assert_eq!(
+            state(&view).selection.current(),
+            Some(2),
+            "premise: the item ↑ left stays current in the grid"
+        );
+
+        assert!(view.toggle_focused_group(), "a heading has the focus");
+        assert!(collapsed(&view), "the focused heading's group collapses");
+        assert!(!view.has_any_checked(), "nothing is marked");
+        assert_eq!(
+            spot(state(&view)),
+            FocusSpot::Header(1),
+            "the focus stays on the collapsed heading"
+        );
+
+        assert!(
+            view.toggle_focused_group(),
+            "the heading still has the focus"
+        );
+        assert!(!collapsed(&view), "a second toggle expands the group");
+        assert_eq!(
+            spot(state(&view)),
+            FocusSpot::Item(2),
+            "expanding focuses the group's first item"
+        );
+        assert!(
+            !view.toggle_focused_group(),
+            "with an item focused there is no heading to toggle"
+        );
+        assert!(!view.has_any_checked(), "nothing is marked");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
     /// In a grouped grid, ↑ on the first item lands on the heading (it does not wrap to an item),
     /// a further ↑ from the heading wraps to the last item, and ↓ on the last wraps to the first
     /// item. Fails on any of: swapping the order of the grid_group branch and `wrap_target` in
