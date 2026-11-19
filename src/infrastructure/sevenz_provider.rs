@@ -111,11 +111,22 @@ pub(crate) fn sevenz_failure_or_io(
 /// "Incorrect password" in the preview and as a raw library message when opened. The reader's own
 /// failures are taken out before this (`sevenz_failure_or_io`), so what remains is the decoded
 /// data's.
+///
+/// **Only a block that is actually encrypted can blame the key** (PR#3132 review P2). The wrapping
+/// looks only at whether a key was passed, not at the block's coders, so in an archive that mixes
+/// encrypted and plain blocks a damaged plain block would otherwise read as "Incorrect password"
+/// — a prompt that re-entering cannot satisfy. `content_encrypted` is whether the failing block
+/// has the AES coder (`Archive::is_file_encrypted`).
+///
+/// `header_authenticated` is asked only when the failure would otherwise be a wrong key, and it
+/// reopens the archive ([`header_authenticates_key`]), so a caller that classifies several
+/// failures of one archive caches the answer (PR#3132 review P2).
 fn content_failure(
     error: sevenz_rust2::Error,
     archive_path: &Path,
     key_held: bool,
-    cancel: Option<&AtomicBool>,
+    content_encrypted: bool,
+    header_authenticated: impl FnOnce() -> bool,
 ) -> AppError {
     let error = match error {
         sevenz_rust2::Error::Io(e, context) if key_held && context.is_empty() => {
@@ -125,7 +136,7 @@ fn content_failure(
     };
     match password_error(error, archive_path) {
         AppError::ArchivePasswordIncorrect(name)
-            if header_authenticates_key(archive_path, cancel) =>
+            if !content_encrypted || header_authenticated() =>
         {
             AppError::ArchiveIntegrityFailed(name)
         }
@@ -140,6 +151,8 @@ fn content_failure(
 /// A failure on the environment's side while finding out cannot answer the question, so it
 /// answers `false` and the failure keeps the classification that does not end the asking.
 fn header_authenticates_key(archive_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    #[cfg(test)]
+    tests::HEADER_CHECKS.with(|n| n.set(n.get() + 1));
     let Ok(source) = ArchiveSource::open(archive_path, cancel) else {
         return false;
     };
@@ -372,9 +385,17 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let original_name = find_original_name(&reader, &path_str)?;
 
         let key_held = self.password.password_for(archive_path).is_some();
+        let archive = reader.archive();
+        let content_encrypted = archive
+            .files
+            .iter()
+            .position(|e| e.name() == original_name)
+            .is_some_and(|index| archive.is_file_encrypted(index));
         reader.read_file(&original_name).map_err(|e| {
             sevenz_failure_or_io(&failure, e, |e| {
-                content_failure(e, archive_path, key_held, cancel)
+                content_failure(e, archive_path, key_held, content_encrypted, || {
+                    header_authenticates_key(archive_path, cancel)
+                })
             })
         })
     }
@@ -533,6 +554,10 @@ fn read_wanted_entries(
     }
 
     let thread_count = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    // Whether the header authenticated the key, asked at most once per call (PR#3132 review P2):
+    // with a wrong key every encrypted block fails, and reopening the header per block would cost
+    // a header read per failed block on a large archive or a NAS.
+    let mut header_authenticated: Option<bool> = None;
 
     for (block_index, wanted) in blocks {
         if is_cancelled() {
@@ -602,7 +627,13 @@ fn read_wanted_entries(
                 return;
             }
             // `BlockDecoder` already wraps a decoding failure under a key (`key_held = false`).
-            let error = content_failure(e, archive_path, false, cancel);
+            // All files of one block share its coders, so any wanted file tells the block's
+            // encryption. The header check is made once per call and reused for later blocks.
+            let content_encrypted = wanted.keys().any(|&f| archive.is_file_encrypted(f));
+            let error = content_failure(e, archive_path, false, content_encrypted, || {
+                *header_authenticated
+                    .get_or_insert_with(|| header_authenticates_key(archive_path, cancel))
+            });
             fail_undelivered(on_entry, &mut delivered, &block_indices, error);
         }
     }
@@ -1296,6 +1327,125 @@ mod tests {
             matches!(bounded, AppError::ArchiveIntegrityFailed(_)),
             "read_entry_bounded: {bounded:?}"
         );
+    }
+
+    thread_local! {
+        /// How many times [`header_authenticates_key`] reopened an archive on this thread.
+        pub(super) static HEADER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Writes a non-solid 7z with a plain header: each `(name, data, encrypted)` becomes its own
+    /// block, AES + COPY when `encrypted` (key `hunter2`), plain COPY otherwise.
+    fn make_mixed_7z(path: &Path, entries: &[(&str, Vec<u8>, bool)]) {
+        use sevenz_rust2::EncoderMethod;
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+
+        let mut writer = ArchiveWriter::create(path).unwrap();
+        writer.set_encrypt_header(false);
+        for (name, data, encrypted) in entries {
+            if *encrypted {
+                writer.set_content_methods(vec![
+                    AesEncoderOptions::new(Password::new("hunter2")).into(),
+                    EncoderMethod::COPY.into(),
+                ]);
+            } else {
+                writer.set_content_methods(vec![EncoderMethod::COPY.into()]);
+            }
+            writer
+                .push_archive_entry(SzEntry::new_file(name), Some(Cursor::new(data.clone())))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn provider_with_key(archive_path: &Path, key: &str) -> SevenZArchiveProvider {
+        let store = Arc::new(ArchivePassword::new());
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.to_path_buf()),
+            Some(key.to_string()),
+        );
+        SevenZArchiveProvider::new(store)
+    }
+
+    /// **Damage in a plain block is not blamed on the key, even with a key held for the encrypted
+    /// ones** (PR#3132 review P2). The decoder wraps any failure under a non-empty key into
+    /// `MaybeBadPassword` regardless of the block's coders; with a plain header that read as
+    /// "Incorrect password" — a prompt re-entering the right key never satisfies.
+    #[test]
+    fn damage_in_a_plain_block_is_not_blamed_on_a_held_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("mixed.7z");
+        make_mixed_7z(
+            &archive_path,
+            &[
+                ("secret.txt", b"Top Secret".to_vec(), true),
+                ("plain.txt", vec![b'x'; 64 * 1024], false),
+            ],
+        );
+        // The pack area follows the 32-byte signature header: the encrypted block (one AES unit
+        // of 16 bytes) comes first, so 1024 bytes in lands inside the plain block.
+        let mut bytes = std::fs::read(&archive_path).unwrap();
+        bytes[32 + 1024] ^= 0xFF;
+        std::fs::write(&archive_path, &bytes).unwrap();
+        let provider = provider_with_key(&archive_path, "hunter2");
+
+        // Premise: the key is right (the encrypted block reads) and the archive mixes the two.
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("secret.txt"), None)
+                .expect("the encrypted entry should read with the right key"),
+            b"Top Secret"
+        );
+
+        for (label, result) in [
+            (
+                "read_entry",
+                provider.read_entry(&archive_path, Path::new("plain.txt"), None),
+            ),
+            (
+                "read_entry_bounded",
+                provider.read_entry_bounded(
+                    &archive_path,
+                    Path::new("plain.txt"),
+                    128 * 1024,
+                    None,
+                ),
+            ),
+        ] {
+            let err = result.expect_err("damaged contents were read");
+            assert!(
+                matches!(err, AppError::ArchiveIntegrityFailed(_)),
+                "{label}: {err:?}"
+            );
+        }
+    }
+
+    /// **One batch read checks the header at most once** (PR#3132 review P2). With a wrong key
+    /// every encrypted block fails; reopening the header per failed block would cost a header read
+    /// per block on a large archive or a NAS.
+    #[test]
+    fn a_batch_read_checks_the_header_once_for_all_failed_blocks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("many.7z");
+        make_mixed_7z(
+            &archive_path,
+            &[
+                ("a.txt", b"aaaa".to_vec(), true),
+                ("b.txt", b"bbbb".to_vec(), true),
+                ("c.txt", b"cccc".to_vec(), true),
+            ],
+        );
+        let provider = provider_with_key(&archive_path, "wrong");
+
+        HEADER_CHECKS.with(|n| n.set(0));
+        let got = collect_entries(&provider, &archive_path, &["a.txt", "b.txt", "c.txt"], 1024);
+        for (i, result) in got.iter().enumerate() {
+            assert!(
+                matches!(result, Err(AppError::ArchivePasswordIncorrect(_))),
+                "#{i}: {result:?}"
+            );
+        }
+        assert_eq!(HEADER_CHECKS.with(|n| n.get()), 1);
     }
 
     /// **With a plain header a wrong key is still a wrong key** (#3051 self-review) — the boundary
