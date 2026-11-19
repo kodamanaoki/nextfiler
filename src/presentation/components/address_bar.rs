@@ -119,7 +119,9 @@ impl AddressBar {
     /// selection it rewrote (#1377 / #3045). The COMBOBOX copies the prefix-matching row into the
     /// EDIT both when the list opens and when it closes up. The string goes back through
     /// `set_path`, so the note `edit_changed_by_user` matches against is taken as for any
-    /// programmatic rewrite; it is written only when the string actually changed.
+    /// programmatic rewrite; it is written only when the string actually changed. When no
+    /// `CBN_EDITCHANGE` follows the rewrite, the note waits for the next keystroke, which changes
+    /// the string and so is still read as the user's edit.
     fn keep_text_across(&self, operate: impl FnOnce()) {
         use crate::presentation::components::specs::AddressBarOperation;
         use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
@@ -931,12 +933,17 @@ mod combo_tests {
     fn close_dropdown_keeps_text_rewritten_while_open() {
         let combo = Combo::new();
         combo.open_on(r"C:\x\");
-        unsafe {
-            let _ = SetWindowTextW(combo.ab.handle, w!(r"C:\"));
-        }
+        combo.ab.delete_word_backwards();
+        assert_eq!(combo.ab.get_path(), r"C:\");
+        assert_eq!(combo.selection(), (3, 3));
 
         combo.ab.close_dropdown();
         assert!(!combo.ab.is_dropdown_open());
         assert_eq!(combo.ab.get_path(), r"C:\", "the shortened text stays");
+        assert_eq!(
+            combo.selection(),
+            (3, 3),
+            "the caret stays where the deletion put it"
+        );
     }
 }
