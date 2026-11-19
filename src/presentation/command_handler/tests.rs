@@ -469,6 +469,38 @@ fn an_out_of_range_tree_width_is_clamped_on_startup() {
     );
 }
 
+/// The tabs restored at startup other than the active one defer their first listing (#3054), so
+/// that listing is a `Settle` that restores the remembered cursor instead of a `Replace` landing on
+/// `..`.
+///
+/// The test goes through `WindowState::new` because the fix is the call in the startup pane
+/// builder: a test of the marking helper alone stays green when that call is dropped.
+#[test]
+fn restored_background_tabs_defer_their_first_listing_at_startup() {
+    let mut config = AppConfig::default();
+    config.window.left_tabs = Some(vec![
+        "C:\\test_dir".to_string(),
+        "C:\\other_dir".to_string(),
+        "C:\\".to_string(),
+    ]);
+    config.window.left_active_tab_index = Some(1);
+
+    let setup = TestSetup::with_config(config);
+
+    let pane = &setup.state.ui.pane_manager.panes[0];
+    assert_eq!(
+        pane.active_tab_index(),
+        1,
+        "precondition: tabs[1] is active"
+    );
+    let marks: Vec<bool> = pane.tabs.iter().map(|t| t.deferred_settle).collect();
+    assert_eq!(
+        marks,
+        vec![true, false, true],
+        "only the restored background tabs should defer their first listing"
+    );
+}
+
 /// "New Window" (#798) does not build the window but ends by posting `AppMessage::OpenWindow`.
 /// In a test where the HWND it posts to is null, it finishes right here — if it went back to
 /// calling `CreateWindowExW` while holding `&mut WindowState` (the `WM_CREATE` of the new window

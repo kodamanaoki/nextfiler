@@ -558,6 +558,14 @@ fn startup_path_probe(
 /// mark it is a `NavKind::Settle`, the same as a middle-click background tab (#1418 / #2054) or a
 /// tab set (#1396), and the completion looks the memory up.
 ///
+/// A `Settle` brings the rest of that first listing along, and that is intended: the request is
+/// built by `prepare_settle` (the path is normalized, as for any other place entered), and the
+/// completion registers the place in the address history and the jump list
+/// (`register_visited_location`). A restored tab is then treated exactly like a tab opened in the
+/// background or by a tab set, which already do this when first shown. The SharePoint registration
+/// on the same path cannot fire here — only local physical tabs and tag lists are restored
+/// (`layout_controller::is_kept`).
+///
 /// **The active tab must stay unmarked**: it is listed synchronously at startup, which does not
 /// clear the mark, so a marked active tab would turn its next refresh (`F5`) into a `Settle`.
 fn defer_background_first_listings(pane: &mut Pane) {

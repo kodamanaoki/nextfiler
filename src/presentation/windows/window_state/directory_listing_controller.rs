@@ -7736,6 +7736,62 @@ mod tests {
             assert_eq!(focused_name(&state), "b.txt");
         }
 
+        /// The same first listing still restores the remembered cursor when its completion lands
+        /// on a tab that is hidden again (switched to, then away before the listing finished)
+        /// (#3054). The hidden-tab branch applies the memory separately from the visible one.
+        #[test]
+        fn settled_first_listing_restores_remembered_cursor_on_a_hidden_tab() {
+            let mut state = create_test_state();
+            let dest = physical("C:\\ca");
+            remember(&state, &dest, "b.txt", None);
+            let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
+            assert_ne!(
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                hidden,
+                "premise: the restored tab is hidden"
+            );
+            let job = JobId::from_raw(1);
+            {
+                let tab = &mut state.ui.pane_manager.panes[0].tabs[hidden];
+                tab.list_view = Some(Box::new(crate::tests::mocks::MockListView::new()));
+                tab.deferred_settle = true;
+                tab.in_flight_listing = Some(job);
+            }
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let lv = state.ui.pane_manager.panes[0].tabs[hidden]
+                .list_view
+                .as_ref()
+                .expect("hidden tab keeps its list_view");
+            let index = lv
+                .get_focused_item_index()
+                .expect("hidden tab should resolve a selection too");
+            assert_eq!(
+                lv.item_at(index as usize)
+                    .expect("index should resolve")
+                    .name,
+                "b.txt"
+            );
+        }
+
         /// The synchronous first listing at startup (`apply_initial_listing`) also returns to the
         /// remembered cursor.
         #[test]
