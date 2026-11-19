@@ -132,7 +132,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The classification of argv uses a reachability probe, so the budget is set at this point,
     // right after the config is read (#1376).
     infrastructure::network_reachability::set_timeout_ms(config.network_reachability_timeout_ms());
-    let (startup_command, launch_switches) = single_instance::command_from_args();
+    // `unreachable_hosts` are the hosts this process already found unreachable while classifying;
+    // only a forwarding Secondary needs them (Primary/Undetermined share the process-local cache).
+    let (startup_command, launch_switches, unreachable_hosts) =
+        single_instance::command_from_args();
     // The first instance holds the server. Falling back to a standalone launch is done only for
     // Undetermined (it is unknown whether an existing instance exists). Secondary (an existing
     // instance is confirmed) does not start a second one (keeping the single-instance guarantee,
@@ -151,7 +154,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match single_instance::command_to_forward(startup_command, launch_switches) {
                     None => log::info!("Tray launch while an instance is running; exiting"),
                     Some(command) => {
-                        match single_instance::send_command(&ipc_pipe_name, &command) {
+                        // Hand over the unreachable verdicts first so the primary does not spend
+                        // the probe budget again (#3055). Primary/Undetermined ignore the hosts:
+                        // the same process's cache already holds the verdict. A failure only
+                        // costs the duplicate probe. A delivered hint may hold the primary's single
+                        // pipe instance until its receive loop starts, so the command then waits
+                        // for a busy pipe instead of giving up after the usual retries.
+                        let hinted = !unreachable_hosts.is_empty()
+                            && match single_instance::send_hint(
+                                &ipc_pipe_name,
+                                &single_instance::IpcHint::UnreachableHosts(unreachable_hosts),
+                            ) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    log::warn!("Failed to send the unreachable-host hint: {e}");
+                                    false
+                                }
+                            };
+                        let sent = if hinted {
+                            single_instance::send_command_after_hint(&ipc_pipe_name, &command)
+                        } else {
+                            single_instance::send_command(&ipc_pipe_name, &command)
+                        };
+                        match sent {
                             Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
                             Err(e) => {
                                 // The existing instance is confirmed. Launching standalone here

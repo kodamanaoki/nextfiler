@@ -45,9 +45,48 @@ impl IpcCommand {
     }
 }
 
+/// A side-channel message that a second instance sends to the first instance **before** the
+/// command (#3055).
+///
+/// The reachability cache is per process, so when the second instance has already spent the
+/// `reachability_timeout_ms` budget deciding that a host is unreachable, the first instance would
+/// spend the same budget again while handling the forwarded command. The hint hands over that
+/// verdict so the first instance can seed its cache.
+///
+/// Compatibility: [`IpcCommand`]'s wire shape is unchanged and the hint travels on its own pipe
+/// connection. An old receiver fails to parse it as an `IpcCommand` (logs a warning and drops it)
+/// and then handles the following bare command normally; an old sender never sends a hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpcHint {
+    /// Hosts that the sender found unreachable while classifying its arguments.
+    UnreachableHosts(Vec<String>),
+}
+
+impl IpcHint {
+    /// Serializes an `IpcHint` into a JSON string.
+    pub fn serialize(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Restores an `IpcHint` from a JSON string.
+    pub fn deserialize(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `IpcHint` round-trips through JSON, and the same JSON is rejected as an `IpcCommand`
+    /// (which is why an old receiver drops it harmlessly, #3055).
+    #[test]
+    fn hint_round_trip_and_rejected_as_command() {
+        let hint = IpcHint::UnreachableHosts(vec!["srv".to_string(), "192.0.2.1".to_string()]);
+        let json = hint.serialize().expect("serialize");
+        assert_eq!(IpcHint::deserialize(&json).expect("deserialize"), hint);
+        assert!(IpcCommand::deserialize(&json).is_err());
+    }
 
     /// Guarantees that every variant returns to an equal value through a JSON round trip.
     #[test]
