@@ -223,6 +223,27 @@ fn broadcast_targets(all: Vec<HWND>, origin: HWND) -> Vec<HWND> {
     all.into_iter().filter(|&hwnd| hwnd != origin).collect()
 }
 
+/// The open main windows. Tests have no real windows, so they stand in a list of their own (the
+/// ledger is process-wide and shared by the tests running in parallel).
+fn open_windows() -> Vec<HWND> {
+    #[cfg(not(test))]
+    return crate::presentation::windows::window_registry::all();
+    #[cfg(test)]
+    return tests::OPEN_WINDOWS.with(|windows| windows.borrow().clone());
+}
+
+/// Posts `message` to `hwnd`. Tests keep it instead — a test handle is not a window of this
+/// process — and deliver it to a second `WindowState` themselves.
+fn deliver(
+    hwnd: HWND,
+    message: crate::presentation::windows::main_window::app_message::AppMessage,
+) {
+    #[cfg(not(test))]
+    crate::presentation::windows::main_window::app_message::post_app_message(hwnd, message);
+    #[cfg(test)]
+    tests::POSTED.with(|posted| posted.borrow_mut().push((hwnd, message)));
+}
+
 pub struct FsInvalidationController;
 
 impl FsInvalidationController {
@@ -261,16 +282,9 @@ impl FsInvalidationController {
 
     /// Posts `change` to every window other than `origin`.
     fn post_to_other_windows(origin: HWND, change: &HeldFsChange) {
-        use crate::presentation::windows::main_window::app_message::{
-            AppMessage, post_app_message,
-        };
-        // Tests have no registered windows; they read what would have been posted from here and
-        // deliver it to a second `WindowState` themselves.
-        #[cfg(test)]
-        tests::POSTED.with(|posted| posted.borrow_mut().push(change.clone()));
-        for other in broadcast_targets(crate::presentation::windows::window_registry::all(), origin)
-        {
-            post_app_message(
+        use crate::presentation::windows::main_window::app_message::AppMessage;
+        for other in broadcast_targets(open_windows(), origin) {
+            deliver(
                 other,
                 AppMessage::HeldFsChanged {
                     change: change.clone(),
@@ -745,21 +759,36 @@ mod tests {
     use crate::tests::mocks::MockFileSystem;
     use std::sync::Arc;
 
+    use crate::presentation::windows::main_window::app_message::AppMessage;
+
+    /// The window where the operation happens and a second window of the same process.
+    const ORIGIN: HWND = HWND(1 as _);
+    const OTHER: HWND = HWND(2 as _);
+
     thread_local! {
-        /// What [`FsInvalidationController::post_to_other_windows`] would have posted (#3058).
-        pub(super) static POSTED: std::cell::RefCell<Vec<HeldFsChange>> =
+        /// The open windows that [`open_windows`] reports to the code under test.
+        pub(super) static OPEN_WINDOWS: std::cell::RefCell<Vec<HWND>> =
+            std::cell::RefCell::new(vec![ORIGIN, OTHER]);
+        /// What [`deliver`] would have posted, with its destination (#3058).
+        pub(super) static POSTED: std::cell::RefCell<Vec<(HWND, AppMessage)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// Takes what the window where an operation happened would have posted to the others.
-    fn take_posted() -> Vec<HeldFsChange> {
+    /// Takes what was posted so far.
+    fn take_posted() -> Vec<(HWND, AppMessage)> {
         POSTED.with(|posted| std::mem::take(&mut *posted.borrow_mut()))
     }
 
-    /// Delivers what was posted to `other` (a second window) as its message loop would.
+    /// Delivers what was posted to `OTHER` to `other` as its message loop would (the receiving
+    /// arm of `main_window::app_messages`). Nothing may be addressed to the origin, which has
+    /// applied the change itself.
     fn deliver_posted(other: &mut WindowState) {
-        for change in take_posted() {
-            FsInvalidationController::apply(other, HWND::default(), &change);
+        for (hwnd, message) in take_posted() {
+            assert_eq!(hwnd, OTHER, "only the other window is posted to");
+            let AppMessage::HeldFsChanged { change } = message else {
+                panic!("only HeldFsChanged is posted");
+            };
+            FsInvalidationController::apply(other, OTHER, &change);
         }
     }
 
@@ -786,7 +815,7 @@ mod tests {
 
         FsInvalidationController::invalidate_connections(
             &mut origin,
-            HWND::default(),
+            ORIGIN,
             vec![sftp_profile("nas.local", 22)],
         );
         deliver_posted(&mut other);
@@ -819,7 +848,7 @@ mod tests {
 
         FsInvalidationController::invalidate_logged_out(
             &mut origin,
-            HWND::default(),
+            ORIGIN,
             ServiceType::SharePoint,
         );
         deliver_posted(&mut other);
@@ -853,7 +882,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut origin,
-            HWND::default(),
+            ORIGIN,
             &[sftp_profile_as("nas.local", "bob")],
         );
         deliver_posted(&mut other);

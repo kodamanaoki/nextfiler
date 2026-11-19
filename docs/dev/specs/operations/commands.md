@@ -7181,12 +7181,13 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     handed out (in particular, for WebDAV / S3 the HTTP client would remain holding the credentials). The
     I/O in progress may run to completion, but after that the same connection is never reused (for SFTP /
     FTP, the connection that a transfer returned is also closed without being returned to the pool).
-  - **A cloud sign-out is reflected to the tabs by the same mechanism** (each sign-out of the Network menu,
-    not [Manage Cloud Connections](#manage-cloud-connections)), again in every window. Invalidating on the file system side is needed
-    only for the connection types; for the cloud, the credentials are held by the authentication service,
-    so at the point the token is erased by the sign-out, nothing can be done from the old file system. Note
-    that when only a background token refresh has failed, the tabs are not moved (because it is not the
-    user's intention and can occur from a temporary fault).
+  - **A cloud sign-out is reflected to the tabs by the same mechanism** (each sign-out of the
+    Network menu, not [Manage Cloud Connections](#manage-cloud-connections)), again in every window.
+    Invalidating on the file system side is needed only for the connection types; for the cloud, the
+    credentials are held by the authentication service, so at the point the token is erased by the
+    sign-out, nothing can be done from the old file system. Note that when only a background token
+    refresh has failed, the tabs are not moved (because it is not the user's intention and can occur
+    from a temporary fault).
   - When the check of "Save credentials" is **removed** and saved again, the previously saved credentials
     are deleted ("do not save" is a declaration of state, and old credentials are not left behind).
   - **No "Reconnect" button is provided.** Connection-type FSs are lazily connected, so pressing it would
