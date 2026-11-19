@@ -202,6 +202,10 @@ pub struct LicenseVerdict {
     /// included even if `chosen` exists (`MIT OR CECILL-2.1` passes because MIT can be chosen,
     /// but the unfamiliar spelling is recorded).
     pub unknown: Vec<String>,
+    /// Whether the expression expanded to more than one alternative (any `OR`, even `MIT OR MIT`).
+    /// Without a choice, every text the crate ships belongs to what it follows, so the assignment
+    /// keeps the files whose name does not tell (rule 2 of [`texts_for`]).
+    pub choice_offered: bool,
 }
 
 impl LicenseVerdict {
@@ -233,6 +237,7 @@ pub fn read_license(expression: &str) -> Result<LicenseVerdict, String> {
     Ok(LicenseVerdict {
         chosen: choose(&alternatives),
         unknown,
+        choice_offered: alternatives.len() > 1,
     })
 }
 
@@ -477,10 +482,10 @@ const LICENSE_FILE_PREFIXES: &[&str] = &["LICENCE", "LICENSE", "COPYING", "NOTIC
 /// The license identifiers that can be read from file names. **Longer spellings are placed
 /// first.**
 ///
-/// Unless `MIT0` is placed before `MIT` and `0BSD` before `BSD`, the shorter one matches first and
-/// is counted as a different license. Names not listed here (`LICENSE` / `LICENSE-WHATWG` and the
-/// like) are treated as "the name does not tell which license the text is of", and are included
-/// rather than thrown away.
+/// Unless `MIT0` is placed before `MIT` and `0BSD` / `BSD3` before `BSD`, the shorter one matches
+/// first and is counted as a different license. Names not listed here (`LICENSE` /
+/// `LICENSE-WHATWG` and the like) are treated as "the name does not tell which license the text is
+/// of", and are included rather than thrown away.
 ///
 /// The copyleft spellings (`GPL` / `LGPL`) are held so as **not to drop them into the "files
 /// whose name does not tell"**. `self_cell` ships `LICENSE-APACHE` and `LICENSE-GPLv2`, and now
@@ -504,6 +509,16 @@ const FILE_NAME_LICENSES: &[(&str, &str)] = &[
     ("MPL", "MPL-2.0"),
     ("MOZILLA", "MPL-2.0"),
     ("0BSD", "0BSD"),
+    // The numbered BSD spellings must be read as the exact identifier, or a crate that ships
+    // `LICENSE.BSD-3-Clause` for a chosen `BSD-3-Clause` never matches by name (#3125: zstd-sys
+    // ships `LICENSE.BSD-3-Clause` / `LICENSE.BSD-2-Clause`, and both were dropped as the generic
+    // `BSD`). The squashed stem of `BSD-3-Clause` is `BSD3CLAUSE`, so the prefix is enough.
+    ("BSD3", "BSD-3-Clause"),
+    ("BSD2", "BSD-2-Clause"),
+    ("BSD1", "BSD-1-Clause"),
+    // The bare `BSD` (`zerocopy`'s `LICENSE-BSD`) does not say which clause count it is, so it
+    // stays a label no chosen identifier equals — it is still kept out of the "files whose name
+    // does not tell", which would otherwise ship it next to the chosen MIT.
     ("BSD", "BSD"),
     ("CC0", "CC0-1.0"),
     // `Unlicense` is not needed here. The file name is `UNLICENSE` itself, and the remainder is
@@ -624,9 +639,10 @@ fn license_files(source_dir: &Path) -> Vec<(String, PathBuf)> {
 /// # Assignment rules
 ///
 /// 1. If there is a file whose **name matches** a chosen identifier, use it.
-/// 2. If even one identifier whose name does not match remains, add all the files **whose name
-///    does not tell which license they are** (`LICENSE` / `LICENSE-WHATWG` and the like). `ring`'s
-///    `LICENSE` / `LICENSE-BoringSSL` / `LICENSE-other-bits` are this, and all 3 are needed.
+/// 2. If even one identifier whose name does not match remains, **or the expression offered no
+///    choice**, add all the files **whose name does not tell which license they are** (`LICENSE` /
+///    `LICENSE-WHATWG` and the like). `ring`'s `LICENSE` / `LICENSE-BoringSSL` /
+///    `LICENSE-other-bits` are this, and all 3 are needed.
 /// 3. If there are no files whose name does not tell either, fill in with [`SPDX_TEXTS`] (25
 ///    crates fall under this).
 ///
@@ -637,7 +653,22 @@ fn license_files(source_dir: &Path) -> Vec<(String, PathBuf)> {
 ///
 /// **The files of identifiers that were not chosen are dropped.** Distributing `self_cell`'s
 /// `LICENSE-GPLv2` would make the decision that Apache-2.0 was chosen unreadable.
-fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<LicenseText>, String> {
+///
+/// # Why "no choice" keeps the unnamed files (#3125)
+///
+/// When a choice was made, the unnamed files are dropped once every chosen identifier is covered
+/// by name, because there they are pointers (`aho-corasick`'s `COPYING`: "dual-licensed under the
+/// Unlicense and MIT") or the text of what was not chosen (`UNLICENSE`). Without a choice there is
+/// nothing that was not chosen, and an unnamed file is a notice the crate is bound by — `zstd-sys`
+/// (`BSD-3-Clause AND BSD-2-Clause`) ships its author's notice as `LICENSE` and the vendored zstd's
+/// as `LICENSE.BSD-3-Clause` / `LICENSE.BSD-2-Clause`. Dropping `LICENSE` once both identifiers
+/// matched by name would trade the author's copyright for Meta's. The files whose **name** says an
+/// identifier that was not chosen are still dropped either way.
+fn texts_for(
+    package: &RuntimeCrate,
+    chosen: &[&'static str],
+    choice_offered: bool,
+) -> Result<Vec<LicenseText>, String> {
     let files = license_files(&package.source_dir);
     let mut texts = Vec::new();
     let mut uncovered: Vec<&'static str> = Vec::new();
@@ -659,7 +690,7 @@ fn texts_for(package: &RuntimeCrate, chosen: &[&'static str]) -> Result<Vec<Lice
         }
     }
 
-    if !uncovered.is_empty() {
+    if !uncovered.is_empty() || !choice_offered {
         let unlabeled: Vec<&(String, PathBuf)> = files
             .iter()
             .filter(|(name, _)| license_id_from_file_name(name).is_none())
@@ -768,7 +799,7 @@ pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
                 package.name, package.version
             )
         })?;
-        let texts = texts_for(&package, &chosen)?;
+        let texts = texts_for(&package, &chosen, verdict.choice_offered)?;
         notices.push(CrateNotice {
             package,
             chosen,
@@ -940,4 +971,109 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
 /// A string to put into a table cell. A `|` in it splits the column.
 fn escape_cell(value: &str) -> String {
     value.replace('|', "\\|")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crate whose source directory holds the given license files.
+    fn crate_with(files: &[&str]) -> (tempfile::TempDir, RuntimeCrate) {
+        let dir = tempfile::tempdir().expect("cannot create a temporary directory");
+        for name in files {
+            fs::write(dir.path().join(name), format!("the text of {name}"))
+                .expect("cannot write a license file");
+        }
+        let package = RuntimeCrate {
+            name: "fixture".to_string(),
+            version: "1.0.0".to_string(),
+            license: None,
+            authors: vec!["Someone".to_string()],
+            repository: None,
+            source_dir: dir.path().to_path_buf(),
+        };
+        (dir, package)
+    }
+
+    /// The labels of the texts decided for `expression`, in name order.
+    fn labels_for(files: &[&str], expression: &str) -> Vec<String> {
+        let (_dir, package) = crate_with(files);
+        let verdict = read_license(expression).expect("the expression should be readable");
+        let choice_offered = verdict.choice_offered;
+        let chosen = verdict
+            .chosen
+            .expect("a permissive alternative should exist");
+        let mut labels: Vec<String> = texts_for(&package, &chosen, choice_offered)
+            .expect("texts should be decided")
+            .into_iter()
+            .map(|text| text.label)
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// Whether a choice was offered is settled per expression. Rule 2 of `texts_for` branches on it,
+    /// so a rewrite of the parser that turned `AND` into anything but a Cartesian product would
+    /// otherwise change which unnamed files ship without a single test noticing the cause.
+    #[test]
+    fn a_choice_is_offered_only_by_an_or() {
+        for (expression, want) in [
+            ("MIT", false),
+            ("BSD-3-Clause AND BSD-2-Clause", false), // zstd-sys
+            ("Apache-2.0 AND ISC", false),            // ring
+            ("MIT OR Apache-2.0", true),
+            ("MIT/Apache-2.0", true),
+            ("(Apache-2.0 OR MIT) AND BSD-3-Clause", true), // encoding_rs
+            ("MIT OR MIT", true),
+        ] {
+            let verdict = read_license(expression).expect("the expression should be readable");
+            assert_eq!(
+                verdict.choice_offered, want,
+                "whether `{expression}` offers a choice has changed"
+            );
+        }
+    }
+
+    /// Without a choice, the unnamed `LICENSE` (the crate author's notice) is kept next to the
+    /// files matched by name (#3125, the layout of `zstd-sys` 2.1.3).
+    ///
+    /// It goes red both when the numbered BSD spellings stop matching (the 2 named files drop) and
+    /// when rule 2 drops the unnamed file once every identifier is covered (`LICENSE` drops).
+    #[test]
+    fn an_unlabeled_notice_is_kept_when_there_is_no_choice() {
+        assert_eq!(
+            labels_for(
+                &["LICENSE", "LICENSE.BSD-3-Clause", "LICENSE.BSD-2-Clause"],
+                "BSD-3-Clause AND BSD-2-Clause",
+            ),
+            vec!["LICENSE", "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause"]
+        );
+    }
+
+    /// When a choice was made and the chosen identifier matched by name, the unnamed files are
+    /// pointers or the text of what was not chosen, and are dropped (`aho-corasick`'s layout).
+    ///
+    /// It goes red if the unnamed files are kept regardless of the choice.
+    #[test]
+    fn an_unlabeled_pointer_is_dropped_when_a_choice_was_made() {
+        assert_eq!(
+            labels_for(&["COPYING", "LICENSE-MIT", "UNLICENSE"], "Unlicense OR MIT"),
+            vec!["LICENSE-MIT"]
+        );
+    }
+
+    /// A file whose name says an identifier that was not chosen is dropped even without a choice.
+    ///
+    /// It goes red if "no choice" is widened to "keep every license file".
+    #[test]
+    fn an_unchosen_labeled_file_is_dropped_even_without_a_choice() {
+        assert_eq!(
+            labels_for(&["LICENSE-APACHE", "LICENSE-MIT"], "MIT"),
+            vec!["LICENSE-MIT"]
+        );
+        assert_eq!(
+            labels_for(&["LICENSE", "LICENSE-GPLv2"], "MIT"),
+            vec!["LICENSE"]
+        );
+    }
 }
