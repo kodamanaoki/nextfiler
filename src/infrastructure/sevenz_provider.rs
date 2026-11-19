@@ -312,11 +312,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
 
-        reader.read_file(&original_name).map_err(|e| {
-            sevenz_failure_or_io(&failure, e, |e| {
-                AppError::ArchiveError(e.to_string().into())
-            })
-        })
+        // A content-only encrypted 7z lists without a key and asks for one only here, when the
+        // decoder is built (#3051). Stringifying the library error would hide that from
+        // `open_read_with_password`, which then never asks and shows the raw enum name.
+        reader
+            .read_file(&original_name)
+            .map_err(|e| sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path)))
     }
 
     /// Decodes only the block that contains the needed entry and takes the first `limit` bytes of
@@ -539,7 +540,10 @@ fn read_wanted_entries(
                 fail_undelivered(on_entry, &mut delivered, &all, AppError::Io(recorded));
                 return;
             }
-            let error = AppError::ArchiveError(e.to_string().into());
+            // Key problems keep their type (#3051): a content-only encrypted 7z reports a missing
+            // key only when the block decoder is built, and the preview turns that into the
+            // guidance to the key entry point only if it is not folded into `ArchiveError`.
+            let error = password_error(e, archive_path);
             fail_undelivered(on_entry, &mut delivered, &block_indices, error);
         }
     }
@@ -1061,6 +1065,115 @@ mod tests {
                 .is_err(),
             "the contents could be read without a key"
         );
+    }
+
+    /// **Reading the contents of a content-only encrypted 7z without a key comes back as "a key is
+    /// needed"** (#3051), not as a generic `ArchiveError` carrying the library's enum name — the
+    /// route that opens or copies the entry asks for the key only on the typed error.
+    #[test]
+    fn reading_a_content_only_encrypted_7z_without_a_key_reports_password_required() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "hunter2", false);
+
+        let err = SevenZArchiveProvider::default()
+            .read_entry(&archive_path, Path::new("secret.txt"), None)
+            .expect_err("the contents could be read without a key");
+        assert!(
+            matches!(&err, AppError::ArchivePasswordRequired(name) if name == "secret.7z"),
+            "returned something other than ArchivePasswordRequired: {err:?}"
+        );
+    }
+
+    /// **The bounded read (preview) keeps the same classification** (#3051). It decodes through
+    /// `BlockDecoder`, a separate failure point from `read_file`; folded into `ArchiveError`, the
+    /// preview shows "could not be read" instead of the guidance to the key entry point.
+    #[test]
+    fn a_bounded_read_of_a_content_only_encrypted_7z_without_a_key_reports_password_required() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "hunter2", false);
+
+        let err = SevenZArchiveProvider::default()
+            .read_entry_bounded(&archive_path, Path::new("secret.txt"), 1024, None)
+            .expect_err("the contents could be read without a key");
+        assert!(
+            matches!(&err, AppError::ArchivePasswordRequired(name) if name == "secret.7z"),
+            "returned something other than ArchivePasswordRequired: {err:?}"
+        );
+    }
+
+    /// A source of keys that returns the prepared answers in order and records the `retry` it was
+    /// asked with.
+    struct AnswerSource {
+        answers: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+        asked: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl AnswerSource {
+        fn new(answers: &[&'static str]) -> Self {
+            Self {
+                answers: std::sync::Mutex::new(answers.iter().copied().collect()),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::domain::file_system::ArchivePasswordSource for AnswerSource {
+        fn password(&self, _: &Path, retry: bool) -> Option<String> {
+            self.asked.lock().unwrap().push(retry);
+            self.answers.lock().unwrap().pop_front().map(str::to_string)
+        }
+
+        fn accept(&self, _: &Path, _: &str) {}
+    }
+
+    /// Opens `secret.txt` of a content-only encrypted 7z through the route that asks for the key
+    /// (opening / copying out, `open_read_with_password`), with the real provider and custodian.
+    fn open_with_answers(answers: &[&'static str]) -> (Result<Vec<u8>, AppError>, Vec<bool>) {
+        use crate::domain::file_system::FileSystem;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "hunter2", false);
+        let store = Arc::new(ArchivePassword::new());
+        let fs = crate::infrastructure::archive_filesystem::ArchiveFileSystem::new(
+            archive_path,
+            Arc::new(SevenZArchiveProvider::new(store.clone())),
+        )
+        .with_password_store(store);
+        let source = AnswerSource::new(answers);
+
+        let result = fs
+            .open_read_with_password(Path::new("secret.txt"), Some(&source))
+            .map(|mut reader| {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).unwrap();
+                buf
+            });
+        let asked = source.asked.lock().unwrap().clone();
+        (result, asked)
+    }
+
+    /// **Opening an entry of a content-only encrypted 7z asks for the key once and reads it**
+    /// (#3051). With the error stringified, the route ended without ever asking and showed
+    /// "PasswordRequired".
+    #[test]
+    fn opening_a_content_only_encrypted_7z_asks_for_the_key_and_reads_it() {
+        let (result, asked) = open_with_answers(&["hunter2"]);
+        assert_eq!(result.expect("it should be readable"), b"Top Secret");
+        assert_eq!(asked, vec![false]);
+    }
+
+    /// **A wrong key is asked again (`retry = true`), and the right one then reads** (#3051).
+    #[test]
+    fn a_wrong_key_on_a_content_only_7z_is_asked_again() {
+        let (result, asked) = open_with_answers(&["wrong", "hunter2"]);
+        assert_eq!(
+            result.expect("it should be readable the second time"),
+            b"Top Secret"
+        );
+        assert_eq!(asked, vec![false, true]);
     }
 
     /// **For 7z too, failures of reading the header and building the decoder look at the reader's
