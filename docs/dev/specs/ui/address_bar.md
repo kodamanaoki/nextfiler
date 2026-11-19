@@ -77,7 +77,7 @@ The methods that were added later by the Omnibar conversion have a **default imp
 | `get_selected_history()` | Returns the **destination** of the selected item. If the itemdata has `nav` it returns that, and otherwise falls back to the item text |
 | `get_cur_sel()` | The current selection index (`None` if unselected). Used to decide the command to execute in `Command` mode |
 | `show_dropdown()` | Opens the drop-down (showing the #42 command candidates) |
-| `close_dropdown()` | Closes the drop-down. During `Filter` / `TreeFilter` / `Search` / `Mark`, it is suppressed because showing the history would semantically collide with typing a matching word |
+| `close_dropdown()` | Closes the drop-down. During `Filter` / `TreeFilter` / `Search` / `Mark`, it is suppressed because showing the history would semantically collide with typing a matching word. **The EDIT string and selection stay as they were** (#3045): on close-up the COMBOBOX also copies the row that prefix-matches the EDIT into it (measured: `C:\x\col` became `C:\x\colors`, and `C:\` became the first row), so the string and the selection saved with `EM_GETSEL` are put back afterwards. Every caller closes the list to get it out of the way, never to pick a row |
 | `show_dropdown_keeping_text()` | Opens the drop-down while keeping the EDIT string (subfolder completion, §11 / #1377). At the moment of opening, `CB_SHOWDROPDOWN` selects the row that prefix-matches the EDIT string and overwrites the EDIT with the string of that row, so after removing the automatic selection with `CB_SETCURSEL(-1)`, it restores the string from before opening and the selection saved with `EM_GETSEL`. The default implementation is `show_dropdown()` itself |
 | `is_dropdown_open()` | Whether the drop-down is open (`CB_GETDROPPEDSTATE`). Default `false` |
 | `edit_changed_by_user()` | Whether the immediately preceding `CBN_EDITCHANGE` was caused by the user's keystroke (`true`) or by a programmatic rewrite (cycling through history / bookmarks, restoring by `Esc`) (`false`). It compares the unmatched record `pending_set_text` written by `set_path()` with the current string, and the record is used up by one match (it compares by string and not by the presence of a notification, so it does not depend on whether `SetWindowTextW` emits a notification. If it were not used up, even the case where the user happened to return to the same string by keystrokes would be mistaken for a rewrite). Default `true` |
@@ -119,7 +119,7 @@ The calculation of the range is held by the pure function `word_delete_range(tex
 
 ### 4.3 Destination (forwarding to the EDIT child)
 
-`EM_GETSEL` / `EM_SETSEL` are messages for EDIT, and the COMBOBOX itself does not receive them. The acquisition of the EDIT child (`hwndItem`) is concentrated in the private helper `AddressBar::edit_child()` (`GetComboBoxInfo`), shared by the 3 places `set_cue_banner()` / `delete_word_backwards()` / `select_all()`. If the acquisition fails, it does nothing.
+`EM_GETSEL` / `EM_SETSEL` are messages for EDIT, and the COMBOBOX itself does not receive them. The acquisition of the EDIT child (`hwndItem`) is concentrated in the private helper `AddressBar::edit_child()` (`GetComboBoxInfo`), shared by `set_cue_banner()` / `delete_word_backwards()` / `select_all()` and the private helper `keep_text_across()` behind `close_dropdown()` / `show_dropdown_keeping_text()`. If the acquisition fails, it does nothing.
 
 `select_all()` is included here because of the fix of #1547. Previously it passed `LPARAM(-1)` to `CB_SETEDITSEL` on the COMBOBOX itself, but this message uses LOWORD = start position and HIWORD = end position, and **when LOWORD is `-1` the selection is released**. `LPARAM(-1)` has both words as `0xFFFF`, so it went the opposite way from the intent: even on entering edit mode nothing was selected (`EM_GETSEL` returned the caret at the end like `10..10`), and typing as it was appended to the current path. `EM_SETSEL` has 32-bit positions and `-1` unambiguously means the end.
 
@@ -144,7 +144,7 @@ Only the write-back of the text is done, the same as `set_path()`, by `SetWindow
 | `CB_SHOWDROPDOWN` | Opening and closing the drop-down (`show_dropdown` / `close_dropdown` / `show_dropdown_keeping_text`) |
 | `CB_GETDROPPEDSTATE` | Whether the drop-down is open (`is_dropdown_open`. Used for the judgment of opening and closing the candidates in §11) |
 | `EM_SETCUEBANNER` | Setting the placeholder. Sent not to the COMBOBOX but to the EDIT child (`hwndItem`) |
-| `EM_GETSEL` / `EM_SETSEL` | Getting the selection range and repositioning the caret for word deletion (§4), select all (`select_all` = `EM_SETSEL(0, -1)`), and restoring the selection when the completion candidates are opened (`show_dropdown_keeping_text`, §11). All are sent to the EDIT child (`hwndItem`) |
+| `EM_GETSEL` / `EM_SETSEL` | Getting the selection range and repositioning the caret for word deletion (§4), select all (`select_all` = `EM_SETSEL(0, -1)`), and restoring the selection when the drop-down is opened for the completion candidates or closed (`show_dropdown_keeping_text` / `close_dropdown`, §11). All are sent to the EDIT child (`hwndItem`) |
 | `WM_SETFONT` | Applying the font |
 | `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | Received in the subclass, and returns the brush and text color of the colors passed by `apply_field_theme` (light / dark. Not held in high contrast) (#833, §8) |
 | `WM_NCDESTROY` | Removes the subclass (`RemoveWindowSubclass`) |
@@ -489,6 +489,11 @@ while holding `&WindowState`).
 
 When opening the candidates (`show_dropdown_keeping_text`), it removes the automatic selection at the moment of opening with `CB_SETCURSEL(-1)` and
 then restores the string and the selection. If the selection remained, the first `↓` would advance to the 2nd row and skip the first candidate.
+
+Closing (`close_dropdown`) is protected the same way (#3045). On close-up the COMBOBOX copies the row that prefix-matches the EDIT into it,
+so without the protection `Esc` replaced `…\col` with the candidate `…\colors`, and `Ctrl+Backspace` — whose shortened text (`…\nf3026\`) is a prefix of every row
+under the old parent, and whose change of parent closes the candidates — replaced it with the first row. Both routes reach the one `close_dropdown`
+(`hide_path_candidates`), which puts the string and the selection back. Only the bounds of the selection come back: once the COMBOBOX has rewritten the EDIT, a selection made leftward with `Shift+←` returns with the caret on its upper end, because `EM_SETSEL` cannot make a leftward selection (measured: `EM_SETSEL(8, 5)` leaves the caret at 8). When the close-up leaves the EDIT alone, the selection is kept as it is, direction included. Close-ups the COMBOBOX makes on its own — for example `F4`, `Alt+↑` / `Alt+↓` or the arrow button — do not go through it and are not covered.
 
 All the routes that leave `Edit` mode (confirmation, `Esc`, loss of focus, transition to another mode) pass through the one place
 `OmnibarController::set_mode`, so calling `cancel_path_completion` here

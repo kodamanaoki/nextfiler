@@ -115,6 +115,42 @@ impl AddressBar {
         }
     }
 
+    /// Runs `operate` (opening or closing the drop-down) and then puts back the EDIT string and
+    /// selection it rewrote (#1377 / #3045). The COMBOBOX copies the prefix-matching row into the
+    /// EDIT both when the list opens and when it closes up. The string goes back through
+    /// `set_path`, so the note `edit_changed_by_user` matches against is taken as for any
+    /// programmatic rewrite; it is written only when the string actually changed. When no
+    /// `CBN_EDITCHANGE` follows the rewrite, the note waits for the next keystroke, which changes
+    /// the string and so is still read as the user's edit.
+    ///
+    /// The direction of the selection survives only when the COMBOBOX left the EDIT alone
+    /// (#3045 review). Writing back the same bounds keeps a selection made leftward with
+    /// `Shift+←` as it is (measured), but once the COMBOBOX has rewritten the EDIT the direction is
+    /// gone, and `EM_SETSEL` cannot make a leftward selection again (measured: `EM_SETSEL(8, 5)`
+    /// and `(2, 0)` both leave the caret on the upper end). The bounds come back; the caret ends
+    /// up on the upper end.
+    fn keep_text_across(&self, operate: impl FnOnce()) {
+        use crate::presentation::components::specs::AddressBarOperation;
+        use windows::Win32::UI::Controls::EM_SETSEL;
+        let before = self.get_path();
+        let edit = self.edit_child();
+        let selection = edit.map(edit_selection);
+        operate();
+        if self.get_path() != before {
+            self.set_path(&before);
+        }
+        if let (Some(edit), Some((start, end))) = (edit, selection) {
+            unsafe {
+                SendMessageW(
+                    edit,
+                    EM_SETSEL,
+                    Some(WPARAM(start as usize)),
+                    Some(LPARAM(end as isize)),
+                );
+            }
+        }
+    }
+
     /// Sets the name for assistive technology (#802). The window text of this COMBOBOX is the
     /// "path being displayed" itself, so the name cannot be set with `SetWindowTextW`. Only the
     /// name property is replaced with a dynamic annotation (which saves adding a STATIC for a
@@ -438,14 +474,18 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn close_dropdown(&self) {
-        unsafe {
+        // On close-up the COMBOBOX looks up the row that prefix-matches the EDIT and copies it
+        // into the EDIT (#3045, measured: `C:\x\col` → `C:\x\colors`, and `C:\` → the first row).
+        // Every caller closes it to get the drop-down out of the way, never to pick a row, so the
+        // text and the caret are put back.
+        self.keep_text_across(|| unsafe {
             SendMessageW(
                 self.handle,
                 CB_SHOWDROPDOWN,
                 Some(WPARAM(0)), // FALSE = close
                 None,
             );
-        }
+        });
     }
 
     fn clear_items(&self) {
@@ -492,42 +532,17 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn show_dropdown_keeping_text(&self) {
-        use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
-        let before = self.get_path();
-        let edit = self.edit_child();
-        let (mut start, mut end) = (0u32, 0u32);
-        if let Some(edit) = edit {
+        self.keep_text_across(|| {
+            self.show_dropdown();
+            // Removes the automatic selection made at the moment of opening (the prefix-match row
+            // = nearly always the first candidate). If left, the first `↓` goes to the second row
+            // and skips the first candidate. `CB_SETCURSEL(-1)` also empties the EDIT, which
+            // `keep_text_across` restores.
             unsafe {
-                SendMessageW(
-                    edit,
-                    EM_GETSEL,
-                    Some(WPARAM(&mut start as *mut u32 as usize)),
-                    Some(LPARAM(&mut end as *mut u32 as isize)),
-                );
+                use windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL;
+                SendMessageW(self.handle, CB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
             }
-        }
-        self.show_dropdown();
-        // Removes the automatic selection made at the moment of opening (the prefix-match row =
-        // nearly always the first candidate). If left, the first `↓` goes to the second row and
-        // skips the first candidate. `CB_SETCURSEL(-1)` also empties the EDIT, so the string is
-        // restored afterwards.
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL;
-            SendMessageW(self.handle, CB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
-        }
-        if self.get_path() != before {
-            self.set_path(&before);
-        }
-        if let Some(edit) = edit {
-            unsafe {
-                SendMessageW(
-                    edit,
-                    EM_SETSEL,
-                    Some(WPARAM(start as usize)),
-                    Some(LPARAM(end as isize)),
-                );
-            }
-        }
+        });
     }
 
     fn is_dropdown_open(&self) -> bool {
@@ -606,6 +621,51 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             }
         }
     }
+}
+
+/// The selection of the EDIT `edit` as `(lower, upper)` (`EM_GETSEL` does not say which end the
+/// caret is on).
+fn edit_selection(edit: HWND) -> (u32, u32) {
+    use windows::Win32::UI::Controls::EM_GETSEL;
+    let (mut start, mut end) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    (start, end)
+}
+
+/// Whether the caret of the EDIT `edit` sits on the **lower** end of the non-empty selection
+/// `start..end` (a selection made leftward). No message reports the active end, so the caret's
+/// position (`GetCaretPos`, valid while this thread owns the caret, i.e. the EDIT has the focus) is
+/// compared with the position of the lower end (`EM_POSFROMCHAR`). Without a caret, or with an
+/// empty selection, it is `false` (the forward direction). Test-only: production code cannot
+/// act on the answer, since `EM_SETSEL` cannot make a leftward selection.
+#[cfg(test)]
+fn caret_at_selection_start(edit: HWND, start: u32, end: u32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Controls::EM_POSFROMCHAR;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::GetCaretPos;
+    if start == end || unsafe { GetFocus() } != edit {
+        return false;
+    }
+    let mut caret = POINT::default();
+    if unsafe { GetCaretPos(&mut caret) }.is_err() {
+        return false;
+    }
+    let pos = unsafe { SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(start as usize)), None) };
+    if pos.0 == -1 {
+        return false;
+    }
+    // LOWORD is the signed client x. The EDIT is single-line and the two ends of a non-empty
+    // selection have different x, so x alone tells the side.
+    let x = (pos.0 & 0xFFFF) as u16 as i16 as i32;
+    caret.x == x
 }
 
 /// Finds, in UTF-16 units, the range `[from, to)` to delete for Ctrl+Backspace (#1139). `None` if
@@ -794,5 +854,197 @@ mod tests {
         let text: Vec<u16> = "C:\\Users".encode_utf16().collect();
         assert_eq!(word_delete_range(&text, 999, 999), Some((3, 8)));
         assert_eq!(word_delete_range(&[], 999, 999), None);
+    }
+}
+
+/// Tests against a real COMBOBOX (#3045). The rewrite on close-up is the system control's own
+/// behavior, so `MockAddressBar` cannot stand in for it.
+#[cfg(test)]
+mod combo_tests {
+    use super::*;
+    use crate::presentation::components::specs::AddressBarOperation;
+    use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, MoveWindow, SW_SHOWNOACTIVATE, ShowWindow, WM_CHAR, WS_POPUP,
+    };
+
+    /// An address bar on an off-screen popup, with two completion rows lined up. The drop-down
+    /// list only opens while the combo box is visible, so the parent is shown (without
+    /// activation) rather than made message-only.
+    struct Combo {
+        parent: HWND,
+        ab: AddressBar,
+    }
+
+    impl Combo {
+        fn new() -> Self {
+            unsafe {
+                let parent = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    -3000,
+                    -3000,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("create the parent popup");
+                let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+                let ab = AddressBar::new(parent, 1).expect("create the address bar");
+                let _ = MoveWindow(ab.handle, 0, 0, 300, 200, false);
+                ab.add_plain_item(r"C:\x\colors");
+                ab.add_plain_item(r"C:\x\other");
+                Self { parent, ab }
+            }
+        }
+
+        fn edit(&self) -> HWND {
+            self.ab.edit_child().expect("the EDIT child")
+        }
+
+        fn selection(&self) -> (u32, u32) {
+            let (mut start, mut end) = (0u32, 0u32);
+            unsafe {
+                SendMessageW(
+                    self.edit(),
+                    EM_GETSEL,
+                    Some(WPARAM(&mut start as *mut u32 as usize)),
+                    Some(LPARAM(&mut end as *mut u32 as isize)),
+                );
+            }
+            (start, end)
+        }
+
+        /// Opens the candidates on `text` with the caret at its end.
+        fn open_on(&self, text: &str) {
+            self.ab.set_path(text);
+            let len = text.encode_utf16().count();
+            unsafe {
+                SendMessageW(
+                    self.edit(),
+                    EM_SETSEL,
+                    Some(WPARAM(len)),
+                    Some(LPARAM(len as isize)),
+                );
+            }
+            self.ab.show_dropdown_keeping_text();
+            assert!(self.ab.is_dropdown_open(), "the candidates must be open");
+        }
+    }
+
+    impl Drop for Combo {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.parent);
+            }
+        }
+    }
+
+    /// `Esc` with the candidates open: a keystroke made while they were open prefix-matches a row,
+    /// and closing must not copy that row into the EDIT. Without the protection the EDIT turns
+    /// into `C:\x\colors`.
+    #[test]
+    fn close_dropdown_keeps_text_typed_while_open() {
+        let combo = Combo::new();
+        combo.open_on(r"C:\x\co");
+        unsafe {
+            SendMessageW(
+                combo.edit(),
+                WM_CHAR,
+                Some(WPARAM('l' as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(combo.ab.get_path(), r"C:\x\col");
+
+        combo.ab.close_dropdown();
+        assert!(!combo.ab.is_dropdown_open());
+        assert_eq!(combo.ab.get_path(), r"C:\x\col", "the typed text stays");
+        assert_eq!(combo.selection(), (8, 8), "the caret stays at the end");
+    }
+
+    /// `Ctrl+Backspace` with the candidates open: the word deletion rewrites the EDIT to a parent
+    /// that is a prefix of the rows, and the completion then closes the candidates. Without the
+    /// protection the EDIT turns into the first row.
+    #[test]
+    fn close_dropdown_keeps_text_rewritten_while_open() {
+        let combo = Combo::new();
+        combo.open_on(r"C:\x\");
+        combo.ab.delete_word_backwards();
+        assert_eq!(combo.ab.get_path(), r"C:\");
+        assert_eq!(combo.selection(), (3, 3));
+
+        combo.ab.close_dropdown();
+        assert!(!combo.ab.is_dropdown_open());
+        assert_eq!(combo.ab.get_path(), r"C:\", "the shortened text stays");
+        assert_eq!(
+            combo.selection(),
+            (3, 3),
+            "the caret stays where the deletion put it"
+        );
+    }
+
+    /// Selects the last `count` characters **leftward** with real `Shift+←` keystrokes (the
+    /// thread's keyboard state is faked to hold Shift; `EM_SETSEL` cannot make a leftward
+    /// selection).
+    fn select_leftward_from_end(combo: &Combo, count: usize) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardState, SetFocus, SetKeyboardState, VK_END, VK_LEFT, VK_SHIFT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        unsafe {
+            let _ = SetFocus(Some(combo.edit()));
+            SendMessageW(
+                combo.edit(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_END.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            let mut saved = [0u8; 256];
+            let _ = GetKeyboardState(&mut saved);
+            let mut shifted = saved;
+            shifted[VK_SHIFT.0 as usize] = 0x80;
+            let _ = SetKeyboardState(&shifted);
+            for _ in 0..count {
+                SendMessageW(
+                    combo.edit(),
+                    WM_KEYDOWN,
+                    Some(WPARAM(VK_LEFT.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            let _ = SetKeyboardState(&saved);
+        }
+    }
+
+    /// A selection made leftward with `Shift+←` keeps its caret on the left when closing the
+    /// candidates did not rewrite the EDIT, so the next `Shift+←` still extends it (#3045
+    /// review). Rewriting the text when it did not change (`set_path` resets the selection) would
+    /// turn it rightward.
+    #[test]
+    fn close_dropdown_leaves_an_untouched_leftward_selection() {
+        let combo = Combo::new();
+        // No row prefix-matches this text, so closing does not rewrite the EDIT.
+        combo.open_on(r"C:\y\zzz");
+        select_leftward_from_end(&combo, 3);
+        assert_eq!(combo.selection(), (5, 8));
+        assert!(
+            caret_at_selection_start(combo.edit(), 5, 8),
+            "precondition: the selection is leftward"
+        );
+
+        combo.ab.close_dropdown();
+        assert!(!combo.ab.is_dropdown_open());
+        assert_eq!(combo.ab.get_path(), r"C:\y\zzz");
+        assert_eq!(combo.selection(), (5, 8));
+        assert!(
+            caret_at_selection_start(combo.edit(), 5, 8),
+            "the caret stays on the left"
+        );
     }
 }
