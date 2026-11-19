@@ -188,10 +188,19 @@ pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
 /// alone** (`Network > SERVER > Share > tmp`, #3060). On its own the share root falls to the
 /// spelling `\\SERVER\Share` of `address_bar_path()` (`file_name()` is `None`, #2107), which named
 /// the server when the share was the first segment; since #1489 put the server level above it,
-/// that spelling repeated the server. The decision looks at the neighbor rather than at the path
-/// alone, so a share root without its server right before it keeps the UNC spelling that
-/// identifies the server. `file_name()` itself is not changed: the tab name, the jump list and the
-/// other consumers have no server level next to them.
+/// that spelling repeated the server. `file_name()` itself is not changed: the tab name, the jump
+/// list and the other consumers have no server level next to them.
+///
+/// Under [`ancestor_chain`] the server always comes right before the share root and with the same
+/// spelling (`parent()` cuts it from the share's own path), so the fallback below — a share root
+/// with no server, or another server, before it keeps the UNC spelling — is defensive: it keeps
+/// the label honest if the chain ever stops supplying the server level. The decision is about the
+/// segments, not about what the bar shows: when the bar is too narrow and folds the server into
+/// the leading `…`, the share still reads by its name alone (as in Explorer); the `…` flyout and
+/// the edit text still name the server.
+///
+/// The share name is a string from the path, so it goes through [`display_safe`] like every
+/// other label (#1987).
 fn segments_from_chain(chain: Vec<VirtualPath>) -> Vec<BreadcrumbSegment> {
     let mut segments: Vec<BreadcrumbSegment> = Vec::with_capacity(chain.len());
     for target in chain {
@@ -206,15 +215,17 @@ fn segments_from_chain(chain: Vec<VirtualPath>) -> Vec<BreadcrumbSegment> {
 }
 
 /// The share name of `target` when it is exactly a UNC share root (WSL excluded) and `prev` is
-/// the server that holds it. Server names are compared case-insensitively: the shell and WNet
-/// report NetBIOS names in upper case while a typed path may not be.
+/// the server that holds it. Server names are compared case-insensitively because SMB host names
+/// are (a defensive choice: the chain itself always repeats the same spelling). A share name that
+/// is empty or blank gives `None`, so the label never becomes invisible (#1073).
 fn share_name_below_its_server(prev: &VirtualPath, target: &VirtualPath) -> Option<String> {
     let (VirtualPath::Physical(prev), VirtualPath::Physical(target)) = (prev, target) else {
         return None;
     };
     let (server, share) = crate::domain::virtual_path::unc_share_root(target)?;
     let prev_server = crate::domain::virtual_path::unc_server_root(prev)?;
-    (prev_server.to_lowercase() == server.to_lowercase() && !share.is_empty()).then_some(share)
+    (prev_server.to_lowercase() == server.to_lowercase() && !share.trim().is_empty())
+        .then_some(share)
 }
 
 /// The upper limit of the number of items lined up in the flyout (#825).
@@ -574,6 +585,16 @@ mod tests {
             children.entries[0].target, path,
             "even the destination was opened"
         );
+
+        // #3060: the share-name label below the server is its own outlet, and is opened too.
+        let unc = VirtualPath::from_string("\\\\server\\資料\u{202E}\\x");
+        let segments = build_segments(&unc);
+        assert_eq!(segments[2].label, "資料<U+202E>");
+        assert_eq!(
+            segments[2].target,
+            VirtualPath::from_string("\\\\server\\資料\u{202E}\\"),
+            "the destination of the share segment was opened"
+        );
     }
 
     #[test]
@@ -729,6 +750,9 @@ mod tests {
             VirtualPath::from_string("pinned://"),
             VirtualPath::from_string("gdrive://root"),
             VirtualPath::from_string("box://0"),
+            VirtualPath::from_string(r"\\server\share\folder"),
+            // A blank share name keeps the UNC spelling instead of an invisible label (#3060).
+            VirtualPath::from_string("\\\\server\\ \\folder"),
         ];
 
         for case in cases {
