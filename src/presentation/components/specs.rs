@@ -1203,7 +1203,10 @@ pub trait AddressBarOperation {
     /// the EDIT child. The default does nothing (backward compatibility for test mocks, etc.).
     fn set_cue_banner(&self, _text: Option<&str>) {}
     /// Closes the history dropdown (#644, the history display is suppressed during filter mode).
-    /// The default does nothing.
+    /// **The EDIT string and selection stay as they were** (#3045): on close-up the COMBOBOX
+    /// copies the row that prefix-matches the EDIT into it, which the real one puts back, so
+    /// closing the path completion candidates with `Esc` keeps what was typed. The default does
+    /// nothing.
     fn close_dropdown(&self) {}
     /// Clears all list items (#42, used when replacing the candidates in command mode). If there
     /// is a `Box<String>` (the nav value of the history) held as itemdata, it is released. The
