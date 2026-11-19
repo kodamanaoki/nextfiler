@@ -2316,7 +2316,18 @@ impl DirectoryListingController {
                 .navigator
                 .get_current_path()
                 .clone();
-            NavigationController::remembered_selection(state, &current_path)
+            // A deferred first listing also looks under the spelling it was requested with
+            // (#3054). The tab's path came from the config, where it was saved as the tab showed
+            // it — and a tab that was never settled (the active tab listed at startup, a tab opened
+            // from argv) shows the spelling as given, 8.3 short names included. A `Settle` corrects
+            // the spelling before listing (`canonical_physical`), so the memory saved under the
+            // short name is only found under the requested path. The case alone does not need
+            // this (`location_match_key` folds it).
+            NavigationController::remembered_selection(state, &current_path).or_else(|| {
+                deferred_first_listing
+                    .then(|| NavigationController::remembered_selection(state, &requested_path))
+                    .flatten()
+            })
         } else {
             None
         };
@@ -7790,6 +7801,46 @@ mod tests {
                     .name,
                 "b.txt"
             );
+        }
+
+        /// A deferred first listing whose spelling the `Settle` corrected (an 8.3 short name
+        /// expanded by `canonical_physical`) still finds the memory saved under the spelling it
+        /// was requested with (#3054, PR#3131 review). The memory is keyed by the short name
+        /// because the tab showed it that way when the session was saved.
+        #[test]
+        fn settled_first_listing_finds_the_memory_under_the_requested_spelling() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let short = physical("C:\\PROGRA~1\\ca");
+            let long = physical("C:\\Program Files\\ca");
+            remember(&state, &short, "b.txt", None);
+            let job = JobId::from_raw(1);
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.deferred_settle = true;
+                tab.in_flight_listing = Some(job);
+            }
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: short,
+                    result: Ok(PreparedListing {
+                        path: long,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(focused_name(&state), "b.txt");
         }
 
         /// The synchronous first listing at startup (`apply_initial_listing`) also returns to the

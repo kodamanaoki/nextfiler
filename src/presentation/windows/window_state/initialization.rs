@@ -211,7 +211,6 @@ impl WindowState {
             // if it were left, "the previously active tab" would point to a tab that was never
             // displayed.
             p.restore_active_tab_index(start.active_index);
-            defer_background_first_listings(&mut p);
             p
         };
 
@@ -223,7 +222,7 @@ impl WindowState {
                     crate::presentation::utils::path_probably_exists,
                 )
             });
-            let pane = make_pane(&start);
+            let mut pane = make_pane(&start);
             // A fixed folder is free input by the user, so an archive is reinterpreted as "that
             // place" (the same rule as the address bar of #1212). Only the router can answer
             // **whether it is an archive as a real entity**, and the router is available only
@@ -231,6 +230,11 @@ impl WindowState {
             // the spelling changes. If this is skipped, a startup that specified `C:\a.zip`
             // always fails with "listing a file as a directory".
             if !matches!(config.startup_location(), StartupLocation::Folder(_)) {
+                // The restored session (#3054). Only here: the tabs of `--new-window <paths>`
+                // (`WindowOpen::Tabs`, built by `make_pane` too) are places handed in from
+                // outside, and a `Settle` of an unregistered SharePoint URL among them would add
+                // it to the registered folders just by switching to it.
+                defer_background_first_listings(&mut pane);
                 return pane;
             }
             let raw = &start.tabs[0];
@@ -564,7 +568,8 @@ fn startup_path_probe(
 /// (`register_visited_location`). A restored tab is then treated exactly like a tab opened in the
 /// background or by a tab set, which already do this when first shown. The SharePoint registration
 /// on the same path cannot fire here — only local physical tabs and tag lists are restored
-/// (`layout_controller::is_kept`).
+/// (`layout_controller::is_kept`). That holds only for the restored session, so this is called
+/// from the restore path alone and not for the tabs of `--new-window <paths>`.
 ///
 /// **The active tab must stay unmarked**: it is listed synchronously at startup, which does not
 /// clear the mark, so a marked active tab would turn its next refresh (`F5`) into a `Settle`.
