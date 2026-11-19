@@ -236,6 +236,13 @@ pub enum AppMessage {
         target: std::path::PathBuf,
     },
 
+    /// Another window disconnected / deleted / re-registered a connection or signed out of a cloud
+    /// service (#3058). The holders are shared by all windows, so the receiving side sweeps or
+    /// rebinds its own tabs the same way (`FsInvalidationController::apply`).
+    HeldFsChanged {
+        change: crate::presentation::windows::window_state::HeldFsChange,
+    },
+
     /// Opens the popup that chooses a free letter for the mount (#1414). `folder` is the folder to
     /// mount.
     ///
@@ -834,6 +841,7 @@ impl AppMessage {
             | AppMessage::NetworkDriveDisconnectFinished { .. }
             | AppMessage::DrivesChanged
             | AppMessage::DriveUnmounted { .. }
+            | AppMessage::HeldFsChanged { .. }
             | AppMessage::DriveEjectFinished { .. }
             | AppMessage::FsEventsStatted { .. }
             | AppMessage::SearchEventsRematched { .. }

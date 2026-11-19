@@ -33,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
 /// What was invalidated.
+#[derive(Debug, Clone)]
 pub enum FsInvalidation {
     /// The endpoint of a connection file system (disconnect, delete, replacement by an edit.
     /// #1329).
@@ -196,9 +197,88 @@ fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option
     }
 }
 
+/// A change to the shared file systems that **every window** applies to its own tabs (#3058).
+///
+/// The connection holders and the authentication services live in `SharedServices`, so releasing
+/// or replacing one of them affects the tabs of all windows alike, but each window's tabs are only
+/// reachable through that window's `WindowState`. The window where the operation happened applies
+/// the change to itself and posts it to the others as [`AppMessage::HeldFsChanged`]; the receiving
+/// side is [`FsInvalidationController::apply`].
+///
+/// [`AppMessage::HeldFsChanged`]: crate::presentation::windows::main_window::app_message::AppMessage::HeldFsChanged
+#[derive(Debug, Clone)]
+pub enum HeldFsChange {
+    /// Connections were disconnected or deleted (set aside to Home).
+    Disconnected(Vec<ConnectionProfile>),
+    /// A cloud service was signed out of (set aside to Home; SharePoint also drops OneDrive for
+    /// Business, see [`FsInvalidationController::invalidate_logged_out`]).
+    LoggedOut(ServiceType),
+    /// Endpoints were re-registered (#2877; rebound in place).
+    Reconnected(Vec<ConnectionProfile>),
+}
+
+/// The windows other than `origin` among `all` (the destinations of a [`HeldFsChange`]). The
+/// origin applies the change itself, so posting to it too would sweep its tabs twice.
+fn broadcast_targets(all: Vec<HWND>, origin: HWND) -> Vec<HWND> {
+    all.into_iter().filter(|&hwnd| hwnd != origin).collect()
+}
+
 pub struct FsInvalidationController;
 
 impl FsInvalidationController {
+    /// Sets aside, **in every window**, the tabs that have one of the disconnected / deleted
+    /// connections open (#1329, #3058). `window` is the window where the operation happened.
+    pub fn invalidate_connections(
+        state: &mut WindowState,
+        window: HWND,
+        gone: Vec<ConnectionProfile>,
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        Self::post_to_other_windows(window, &HeldFsChange::Disconnected(gone.clone()));
+        Self::invalidate(state, window, &FsInvalidation::Endpoints(gone));
+    }
+
+    /// Applies a [`HeldFsChange`] that another window posted (the receiving side of
+    /// [`AppMessage::HeldFsChanged`]).
+    ///
+    /// The per-location settings of a reconnected endpoint are shared, and the window where the
+    /// reconnection happened has already carried them over, so they are not touched again here.
+    ///
+    /// [`AppMessage::HeldFsChanged`]: crate::presentation::windows::main_window::app_message::AppMessage::HeldFsChanged
+    pub fn apply(state: &mut WindowState, window: HWND, change: &HeldFsChange) {
+        match change {
+            HeldFsChange::Disconnected(gone) => {
+                Self::invalidate(state, window, &FsInvalidation::Endpoints(gone.clone()));
+            }
+            HeldFsChange::LoggedOut(service) => Self::sweep_logged_out(state, window, *service),
+            HeldFsChange::Reconnected(reconnected) => {
+                Self::rebind_in_place(state, reconnected, None);
+            }
+        }
+    }
+
+    /// Posts `change` to every window other than `origin`.
+    fn post_to_other_windows(origin: HWND, change: &HeldFsChange) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        // Tests have no registered windows; they read what would have been posted from here and
+        // deliver it to a second `WindowState` themselves.
+        #[cfg(test)]
+        tests::POSTED.with(|posted| posted.borrow_mut().push(change.clone()));
+        for other in broadcast_targets(crate::presentation::windows::window_registry::all(), origin)
+        {
+            post_app_message(
+                other,
+                AppMessage::HeldFsChanged {
+                    change: change.clone(),
+                },
+            );
+        }
+    }
+
     /// Sets aside **all tabs** that have the invalidated file system open (the destination is
     /// [`FsInvalidation::destination`]; Home except for a released drive).
     ///
@@ -230,6 +310,11 @@ impl FsInvalidationController {
     /// If the canceled tab is active, its current location is listed again. If the current
     /// location is a search result (`search://`), the search scan is redone (it lost its listing
     /// while still showing "Loading…", and there is no route to reset the remaining model).
+    ///
+    /// **This window only.** A connection or a cloud service is shared by all windows, so those
+    /// go through [`invalidate_connections`](Self::invalidate_connections) /
+    /// [`invalidate_logged_out`](Self::invalidate_logged_out), which reach the other windows too
+    /// (#3058).
     ///
     /// [`Navigator::relocate_without_listing`]:
     ///     crate::application::navigator::Navigator::relocate_without_listing
@@ -304,7 +389,18 @@ impl FsInvalidationController {
     /// The merge is put in this one place because there are two sign-out routes, the menu and a
     /// settings change. If each caller merged on its own, they would drift apart in the form of
     /// one forgetting to sweep OneDrive.
+    ///
+    /// The sweep reaches **every window** (#3058): the authentication service is shared, so the
+    /// tabs of the other windows lose their token just the same. The settings-change route depends
+    /// on this — every window receives `SettingsChanged`, but only the first one to handle it sees
+    /// the credentials change.
     pub fn invalidate_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
+        Self::post_to_other_windows(window, &HeldFsChange::LoggedOut(service));
+        Self::sweep_logged_out(state, window, service);
+    }
+
+    /// The sweep of [`invalidate_logged_out`](Self::invalidate_logged_out) for this window only.
+    fn sweep_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
         Self::invalidate(state, window, &FsInvalidation::CloudService(service));
         if service == ServiceType::SharePoint {
             Self::invalidate(
@@ -399,8 +495,16 @@ impl FsInvalidationController {
     ///   ([`follow_reconnected_user`](Self::follow_reconnected_user)). With rebinding alone, the
     ///   real thing works with the new credentials while the address field, the labels and "Back"
     ///   keep showing the old user.
-    pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
-        Self::rebind_in_place(state, reconnected, None);
+    ///
+    /// The rebinding reaches **every window** (#3058): the holder is shared, so the tabs of the
+    /// other windows hold the retired instance just the same. The per-location settings are shared
+    /// too, and are carried over once, here.
+    pub fn rebind_reconnected(
+        state: &mut WindowState,
+        window: HWND,
+        reconnected: &[ConnectionProfile],
+    ) {
+        Self::rebind_everywhere(state, window, reconnected, None);
     }
 
     /// The variant of [`rebind_reconnected`](Self::rebind_reconnected) for the caller
@@ -409,14 +513,34 @@ impl FsInvalidationController {
     /// For that tab it goes only as far as rebinding and discarding the old listing, and does not
     /// list again. The move that follows cancels it right away, so it would only submit a remote
     /// listing (a full scan if it is a search-result tab) and discard it.
+    /// The other windows have no tab about to move, so they get the plain rebinding.
     pub fn rebind_reconnected_before_navigation(
         state: &mut WindowState,
+        window: HWND,
         reconnected: &[ConnectionProfile],
         pane_index: usize,
     ) {
-        Self::rebind_in_place(state, reconnected, Some(pane_index));
+        Self::rebind_everywhere(state, window, reconnected, Some(pane_index));
     }
 
+    fn rebind_everywhere(
+        state: &mut WindowState,
+        window: HWND,
+        reconnected: &[ConnectionProfile],
+        navigating_pane: Option<usize>,
+    ) {
+        if reconnected.is_empty() {
+            return;
+        }
+        // The per-location settings are read by the tab labels (decoration) and the re-listing
+        // (view settings), so they are moved before the tabs — of this window and, since the
+        // posted change is handled later, of the other windows too.
+        Self::carry_over_location_settings(state, reconnected);
+        Self::post_to_other_windows(window, &HeldFsChange::Reconnected(reconnected.to_vec()));
+        Self::rebind_in_place(state, reconnected, navigating_pane);
+    }
+
+    /// Rebinds this window's tabs (the per-location settings are the caller's job).
     fn rebind_in_place(
         state: &mut WindowState,
         reconnected: &[ConnectionProfile],
@@ -425,9 +549,6 @@ impl FsInvalidationController {
         if reconnected.is_empty() {
             return;
         }
-        // The per-location settings are read by the tab labels (decoration) and the re-listing
-        // (view settings), so they are moved before the tabs.
-        Self::carry_over_location_settings(state, reconnected);
         let target = FsInvalidation::Endpoints(reconnected.to_vec());
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
@@ -623,6 +744,146 @@ mod tests {
     };
     use crate::tests::mocks::MockFileSystem;
     use std::sync::Arc;
+
+    thread_local! {
+        /// What [`FsInvalidationController::post_to_other_windows`] would have posted (#3058).
+        pub(super) static POSTED: std::cell::RefCell<Vec<HeldFsChange>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Takes what the window where an operation happened would have posted to the others.
+    fn take_posted() -> Vec<HeldFsChange> {
+        POSTED.with(|posted| std::mem::take(&mut *posted.borrow_mut()))
+    }
+
+    /// Delivers what was posted to `other` (a second window) as its message loop would.
+    fn deliver_posted(other: &mut WindowState) {
+        for change in take_posted() {
+            FsInvalidationController::apply(other, HWND::default(), &change);
+        }
+    }
+
+    /// A window whose background tab has `path` open with its own instance.
+    fn window_with_background_tab_on(
+        path: VirtualPath,
+    ) -> (WindowState, usize, Arc<dyn FileSystem>) {
+        let mut state = create_test_state();
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let tab = state.ui.pane_manager.panes[0].add_tab(path.clone());
+        open_tab_on(&mut state, tab, path, fs.clone());
+        (state, tab, fs)
+    }
+
+    /// **Disconnecting a connection in one window sets aside the tabs of the other windows too**
+    /// (#3058; #3026 J-22). The holders are shared, so a second window's tab on the same server
+    /// holds a retired instance just the same. Without the post, the second window keeps showing
+    /// the server (even `refresh` lists it again from the holder's cache).
+    #[test]
+    fn disconnect_sweeps_the_tabs_of_every_window() {
+        take_posted();
+        let (mut origin, origin_tab, _) = window_with_background_tab_on(sftp("nas.local", 22));
+        let (mut other, other_tab, released) = window_with_background_tab_on(sftp("nas.local", 22));
+
+        FsInvalidationController::invalidate_connections(
+            &mut origin,
+            HWND::default(),
+            vec![sftp_profile("nas.local", 22)],
+        );
+        deliver_posted(&mut other);
+
+        assert_eq!(
+            current_path_of(&origin, origin_tab),
+            FsInvalidationController::home()
+        );
+        assert_eq!(
+            current_path_of(&other, other_tab),
+            FsInvalidationController::home(),
+            "the second window's tab is set aside too"
+        );
+        assert!(!Arc::ptr_eq(&current_fs_of(&other, other_tab), &released));
+    }
+
+    /// **Signing out in one window sets aside the tabs of the other windows too** (#3058),
+    /// including the OneDrive for Business tabs that a Microsoft 365 sign-out drops with
+    /// SharePoint. The settings-change route relies on this: only the first window to handle
+    /// `SettingsChanged` sees the credentials change.
+    #[test]
+    fn sign_out_sweeps_the_tabs_of_every_window() {
+        take_posted();
+        let mut origin = create_test_state();
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let (mut other, other_tab, _) = window_with_background_tab_on(business.clone());
+        assert_eq!(business.service_type(), Some(ServiceType::OneDriveBusiness));
+
+        FsInvalidationController::invalidate_logged_out(
+            &mut origin,
+            HWND::default(),
+            ServiceType::SharePoint,
+        );
+        deliver_posted(&mut other);
+
+        assert_eq!(
+            current_path_of(&other, other_tab),
+            FsInvalidationController::home(),
+            "the second window's OneDrive for Business tab is set aside too"
+        );
+    }
+
+    /// **Re-registering an endpoint in one window rebinds the tabs of the other windows too**
+    /// (#3058), in place. The per-location settings are shared and carried over once by the
+    /// window where it happened, so a receiving window leaves them alone.
+    #[test]
+    fn reconnect_rebinds_the_tabs_of_every_window() {
+        use crate::domain::tag::TagColor;
+        take_posted();
+        let mut origin = create_test_state();
+        let (mut other, other_tab, retired) =
+            window_with_background_tab_on(sftp_as("nas.local", "alice", "/"));
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        other.ui.pane_manager.panes[0]
+            .sftp_connections
+            .inject_for_test("nas.local", 22, current.clone());
+        let alice = sftp_as("nas.local", "alice", "/").to_canonical_url();
+        other
+            .services
+            .tab_decoration_manager
+            .set_color(&alice, Some(TagColor::Red));
+
+        FsInvalidationController::rebind_reconnected(
+            &mut origin,
+            HWND::default(),
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+        deliver_posted(&mut other);
+
+        assert_eq!(
+            current_path_of(&other, other_tab),
+            sftp_as("nas.local", "bob", "/"),
+            "the second window's tab stays in place and follows the new user"
+        );
+        assert!(!Arc::ptr_eq(&current_fs_of(&other, other_tab), &retired));
+        assert!(Arc::ptr_eq(&current_fs_of(&other, other_tab), &current));
+        assert_eq!(
+            other
+                .services
+                .tab_decoration_manager
+                .get(&alice)
+                .and_then(|d| d.color),
+            Some(TagColor::Red),
+            "a receiving window does not carry the settings over a second time"
+        );
+    }
+
+    /// The window where the operation happened is not among the destinations — it applies the
+    /// change itself, and a post to it would sweep its tabs a second time.
+    #[test]
+    fn broadcast_targets_exclude_the_origin() {
+        let (a, b, c) = (HWND(1 as _), HWND(2 as _), HWND(3 as _));
+        assert_eq!(broadcast_targets(vec![a, b, c], b), vec![a, c]);
+        assert_eq!(broadcast_targets(vec![b], b), Vec::<HWND>::new());
+    }
 
     /// Puts the tab `tab_index` into a state where it has `path` open with `fs`.
     fn open_tab_on(
@@ -862,7 +1123,11 @@ mod tests {
         let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         reconnect(&mut state, "nas.local", 22, current.clone());
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         assert_eq!(
             current_path_of(&state, background),
@@ -907,7 +1172,11 @@ mod tests {
         let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         reconnect(&mut state, "nas.local", 22, current.clone());
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
@@ -962,7 +1231,11 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
         );
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[background].in_flight_listing, None,
@@ -1016,7 +1289,11 @@ mod tests {
         let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         reconnect(&mut state, "nas.local", 22, current.clone());
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &current));
@@ -1055,7 +1332,11 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
         );
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         assert_eq!(current_path_of(&state, background), search);
         assert!(
@@ -1145,6 +1426,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected_before_navigation(
             &mut state,
+            HWND::default(),
             &[sftp_profile("nas.local", 22)],
             0,
         );
@@ -1183,7 +1465,11 @@ mod tests {
         let listing = crate::application::job_manager::JobId::from_raw(4242);
         state.ui.pane_manager.panes[0].tabs[up_to_date].in_flight_listing = Some(listing);
 
-        FsInvalidationController::rebind_reconnected(&mut state, &[sftp_profile("nas.local", 22)]);
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
 
         assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
         assert_eq!(current_path_of(&state, other), sftp("other.local", 22));
@@ -1482,6 +1768,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1566,6 +1853,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1628,6 +1916,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1658,6 +1947,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1701,6 +1991,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1727,6 +2018,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 
@@ -1778,6 +2070,7 @@ mod tests {
 
         FsInvalidationController::rebind_reconnected(
             &mut state,
+            HWND::default(),
             &[sftp_profile_as("nas.local", "bob")],
         );
 

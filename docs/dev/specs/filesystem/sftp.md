@@ -323,7 +323,7 @@ layers, and "never on the UI thread" cannot be guaranteed.
 - **Re-registering** (#2877): connecting again to a cached endpoint with a different user name or
   credential (*Edit* that keeps host and port, or the connect dialog) replaces the cached file
   system and retires the old one as above, so nothing keeps using the old credential. Tabs open on
-  the endpoint are moved to the new file system in place — same folder, same history
+  the endpoint — in every window (#3058) — are moved to the new file system in place — same folder, same history
   (`FsInvalidationController::rebind_reconnected`); a running job on the old one fails at its next
   operation. When the user name changed, the user part of the address follows it (#2886): every
   location on the endpoint in the tabs' current place, back/forward history and closed-tab records

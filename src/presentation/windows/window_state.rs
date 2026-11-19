@@ -117,7 +117,7 @@ pub use folder_compare_controller::{FolderCompareController, PendingCompareMark,
 pub use folder_existence::FolderExistenceState;
 pub use folder_size_controller::{FolderSizeController, FolderSizeState};
 pub use folder_sync_controller::{FolderSyncController, PendingSync};
-pub use fs_invalidation_controller::{FsInvalidation, FsInvalidationController};
+pub use fs_invalidation_controller::{FsInvalidation, FsInvalidationController, HeldFsChange};
 pub use global_hide_state::GlobalHideState;
 pub use home_controller::{HomeController, HomeLoadState};
 pub use image_rotate_controller::{ImageRotateController, PendingRotateImages};

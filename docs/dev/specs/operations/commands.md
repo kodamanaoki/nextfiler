@@ -7172,15 +7172,17 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     connection settings left (because if the row disappeared from the list, the same operation could not be
     redone).
   - **Tabs that had a disconnected / deleted connection open move to Home, whether active or in the
-    background.** A background tab is not displayed, so only the move is done, and it is loaded when
-    switched to.
+    background, in every window** — not only the window the dialog was opened from (#3058; the
+    connections are shared by all windows). A background tab is not displayed, so only the move is
+    done, and it is loaded when switched to. Likewise, the tabs of a re-registered connection are
+    moved to the new connection in place in every window.
   - **The file system of a released connection is invalidated, and all later operations fail.** Merely
     removing it from the cache would not reach the tabs and running jobs that hold a file system already
     handed out (in particular, for WebDAV / S3 the HTTP client would remain holding the credentials). The
     I/O in progress may run to completion, but after that the same connection is never reused (for SFTP /
     FTP, the connection that a transfer returned is also closed without being returned to the pool).
   - **A cloud sign-out is reflected to the tabs by the same mechanism** (each sign-out of the Network menu,
-    not [Manage Cloud Connections](#manage-cloud-connections)). Invalidating on the file system side is needed
+    not [Manage Cloud Connections](#manage-cloud-connections)), again in every window. Invalidating on the file system side is needed
     only for the connection types; for the cloud, the credentials are held by the authentication service,
     so at the point the token is erased by the sign-out, nothing can be done from the old file system. Note
     that when only a background token refresh has failed, the tabs are not moved (because it is not the
