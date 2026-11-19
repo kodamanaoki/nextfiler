@@ -386,10 +386,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
         let key_held = self.password.password_for(archive_path).is_some();
         let archive = reader.archive();
+        // The entry `read_file` decodes: its name index is built with `HashMap::insert`, so of
+        // several entries with the same name the **last** one wins (PR#3132 review P2).
         let content_encrypted = archive
             .files
             .iter()
-            .position(|e| e.name() == original_name)
+            .rposition(|e| e.name() == original_name)
             .is_some_and(|index| archive.is_file_encrypted(index));
         reader.read_file(&original_name).map_err(|e| {
             sevenz_failure_or_io(&failure, e, |e| {
@@ -1418,6 +1420,32 @@ mod tests {
                 "{label}: {err:?}"
             );
         }
+    }
+
+    /// **The whole read judges the encryption of the entry it actually decodes** (PR#3132 review
+    /// P2). With two entries of the same name, `read_file` decodes the last one; judging the first
+    /// (plain) one turned a wrong key on the AES one into "corrupt", and the open / copy-out route
+    /// stopped asking for the key.
+    #[test]
+    fn a_wrong_key_on_the_last_of_same_named_entries_is_still_a_wrong_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dup.7z");
+        make_mixed_7z(
+            &archive_path,
+            &[
+                ("dup.txt", b"plain".to_vec(), false),
+                ("dup.txt", b"Top Secret".to_vec(), true),
+            ],
+        );
+        let provider = provider_with_key(&archive_path, "wrong");
+
+        let err = provider
+            .read_entry(&archive_path, Path::new("dup.txt"), None)
+            .expect_err("the encrypted entry was read with a wrong key");
+        assert!(
+            matches!(err, AppError::ArchivePasswordIncorrect(_)),
+            "{err:?}"
+        );
     }
 
     /// **One batch read checks the header at most once** (PR#3132 review P2). With a wrong key
