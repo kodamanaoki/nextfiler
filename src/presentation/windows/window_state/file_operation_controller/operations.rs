@@ -748,7 +748,8 @@ impl CompressRefusal {
 /// [`CompressRefusal`]: the reasons that return silently and the reasons that tell with wording are
 /// enumerated, so that the caller's exhaustive `match` checks for a missing notice. The destination
 /// is asked in the extract dialog, so there is no reason corresponding to the `NoParent` /
-/// `Scattered` of compression.
+/// `Scattered` of compression. A drive / share row of a Shell listing is still refused, with
+/// [`Self::RootRow`], because such a row is not an archive at all (#3052).
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ExtractRefusal {
     /// The target is not exactly one (the cursor is only on `..`, multiple selection). Keeps the
@@ -18227,6 +18228,7 @@ mod tests {
     fn a_drive_row_in_a_shell_listing_is_not_extracted() {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
+        crate::tests::i18n::init_i18n();
 
         for root in ["C:\\", "\\\\server\\share"] {
             let local = Arc::new(MockFileSystem::new(vec![]));
@@ -18240,6 +18242,12 @@ mod tests {
                 FileOperationController::extract_target(&mut state).err(),
                 Some(ExtractRefusal::RootRow),
                 "root={root}"
+            );
+            // The refusal is told, not silent like `RenameRefusal::RootRow` — a silent refusal
+            // would bring back "I pressed it and nothing happens" without the dialog.
+            assert_eq!(
+                ExtractRefusal::RootRow.toast_message(),
+                Some(crate::fl!("toast-extract-unsupported"))
             );
 
             with_modal_pump(&mut state, |s, w| {
