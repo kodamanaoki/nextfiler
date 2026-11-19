@@ -5037,13 +5037,15 @@ mod tests {
     /// is empty drops every invalidation, so `GetUpdateRect` reads empty no matter what `WM_SIZE`
     /// did. One route was measured: when the owning thread has not pumped messages for 5 seconds,
     /// DWM replaces the window with a `Ghost` window, and the original stays `IsWindowVisible` with
-    /// a NULLREGION visible region that does not recover. Running this body on long-lived
-    /// non-pumping threads failed 16 times in 32000 (0 with `DisableProcessWindowsGhosting`, 0 on
-    /// a fresh thread per run). The route that hit the full `--lib` run twice was not caught, so
-    /// the test does not rely on any one cause: it proves the instrument works before reading it,
-    /// and when `WM_SIZE` leaves the region empty it asks a direct `InvalidateRect` as a control.
-    /// Only "the control accumulates but `WM_SIZE` did not" is a failure; a dead instrument gets a
-    /// fresh host instead.
+    /// a NULLREGION visible region that does not recover. A bare `STATIC` child invalidated
+    /// directly on 8 long-lived non-pumping threads lost the invalidation 16 times in 32000 (0
+    /// with `DisableProcessWindowsGhosting`, 0 on a fresh thread per run), and under the same load
+    /// the previous form of this test (one host, read once) failed 23 times in 24000. The route
+    /// that hit the full `--lib` run twice was not caught, so the test does not rely on any one
+    /// cause: it proves the instrument works before reading it, and when `WM_SIZE` leaves the
+    /// region empty it asks a direct `InvalidateRect` as a control. Only "the control accumulates
+    /// but `WM_SIZE` did not" is a failure; a dead instrument gets a fresh host on the same
+    /// thread instead, which failed 0 times in those 24000 runs.
     #[test]
     fn resizing_invalidates_the_whole_client_area() {
         use windows::Win32::Foundation::{HWND, RECT};
@@ -5078,8 +5080,9 @@ mod tests {
             if !accumulates(view.handle) {
                 return None;
             }
-            // Discard the invalidation from creation and empty the update region. If it is not
-            // empty here, it would read as "dirty" even if `WM_SIZE` did nothing.
+            // `accumulates` already emptied the region (and with it the invalidation from
+            // creation); empty it once more so the premise is stated where it is checked. If it
+            // were not empty here, it would read as "dirty" even if `WM_SIZE` did nothing.
             unsafe {
                 let _ = ValidateRect(Some(view.handle), None);
             }
