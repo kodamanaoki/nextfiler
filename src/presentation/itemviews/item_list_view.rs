@@ -5032,78 +5032,138 @@ mod tests {
     /// parent's placement via `DeferWindowPos` invalidates only the exposed band, so the pixels of
     /// the pre-enlargement client rect remain as "the scroll position before rounding and the
     /// Name column from when it was narrow".
+    ///
+    /// **The instrument itself can die (#3127).** A visible window whose visible region (SYSRGN)
+    /// is empty drops every invalidation, so `GetUpdateRect` reads empty no matter what `WM_SIZE`
+    /// did. One route was measured: when the owning thread has not pumped messages for 5 seconds,
+    /// DWM replaces the window with a `Ghost` window, and the original stays `IsWindowVisible` with
+    /// a NULLREGION visible region that does not recover. A bare `STATIC` child invalidated
+    /// directly on 8 long-lived non-pumping threads lost the invalidation 16 times in 32000 (0
+    /// with `DisableProcessWindowsGhosting`, 0 on a fresh thread per run), and under the same load
+    /// the previous form of this test (one host, read once) failed 23 times in 24000. The route
+    /// that hit the full `--lib` run twice was not caught, so the test does not rely on any one
+    /// cause: it proves the instrument works before reading it, and when `WM_SIZE` leaves the
+    /// region empty it asks a direct `InvalidateRect` as a control. Only "the control accumulates
+    /// but `WM_SIZE` did not" is a failure; a dead instrument gets a fresh host on the same
+    /// thread instead, which failed 0 times in those 24000 runs.
     #[test]
     fn resizing_invalidates_the_whole_client_area() {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_CLIPCHILDREN,
             WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
 
-        let host = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                PCWSTR::null(),
-                // **It cannot be measured unless visible.** A hidden window does not accumulate an
-                // update region (even calling `InvalidateRect` directly, `GetUpdateRect` returns
-                // empty, measured), so add `WS_VISIBLE` and place it outside every monitor.
-                WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
-                -30000,
-                -30000,
-                // The view is created at 800x600. If the host is made smaller, the update region
-                // is clipped by the parent's visible region and "whether everything is dirty"
-                // can no longer be measured.
-                1000,
-                800,
-                None,
-                None,
-                None,
-                None,
-            )
+        /// What one attempt saw. `measure` returns `None` instead when the window could not
+        /// accumulate an update region at all, so nothing about `WM_SIZE` was learned.
+        struct Measured {
+            dirty_before: bool,
+            dirty: bool,
+            update: RECT,
+            client: RECT,
         }
-        .expect("failed to create the test window");
 
+        // Whether the update region of `hwnd` accumulates right now: invalidate it directly, read
+        // it back, and empty it again.
+        let accumulates = |hwnd: HWND| -> bool {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let ok = GetUpdateRect(hwnd, None, false).as_bool();
+                let _ = ValidateRect(Some(hwnd), None);
+                ok
+            }
+        };
+
+        let measure = |view: &ItemListView| -> Option<Measured> {
+            if !accumulates(view.handle) {
+                return None;
+            }
+            // `accumulates` already emptied the region (and with it the invalidation from
+            // creation); empty it once more so the premise is stated where it is checked. If it
+            // were not empty here, it would read as "dirty" even if `WM_SIZE` did nothing.
+            unsafe {
+                let _ = ValidateRect(Some(view.handle), None);
+            }
+            let dirty_before = unsafe { GetUpdateRect(view.handle, None, false) }.as_bool();
+            // The width and height are read from lparam (the actual window is not enlarged). What
+            // is invalidated is `InvalidateRect(.., None, ..)`, so the whole client area.
+            let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
+            unsafe {
+                SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
+            }
+            let mut update = RECT::default();
+            let dirty = unsafe { GetUpdateRect(view.handle, Some(&mut update), false) }.as_bool();
+            // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
+            if !dirty && !accumulates(view.handle) {
+                return None;
+            }
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(view.handle, &mut client);
+            }
+            Some(Measured {
+                dirty_before,
+                dirty,
+                update,
+                client,
+            })
+        };
+
+        const ATTEMPTS: usize = 5;
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
+        for _ in 0..ATTEMPTS {
+            let host = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    // **It cannot be measured unless visible.** A hidden window does not
+                    // accumulate an update region (even calling `InvalidateRect` directly,
+                    // `GetUpdateRect` returns empty, measured), so add `WS_VISIBLE` and place it
+                    // outside every monitor.
+                    WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
+                    -30000,
+                    -30000,
+                    // The view is created at 800x600. If the host is made smaller, the update
+                    // region is clipped by the parent's visible region and "whether everything is
+                    // dirty" can no longer be measured.
+                    1000,
+                    800,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("failed to create the test window");
+            let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
+            let measured = measure(&view);
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+            let Some(m) = measured else {
+                continue;
+            };
 
-        // Discard the invalidation from creation and empty the update region. If it is not empty
-        // here, it would read as "dirty" even if `WM_SIZE` did nothing.
-        unsafe {
-            let _ = ValidateRect(Some(view.handle), None);
+            assert!(
+                !m.dirty_before,
+                "the premise is broken: the update region could not be emptied"
+            );
+            assert!(
+                m.dirty,
+                "`WM_SIZE` does not request a repaint (pixels of the pre-enlargement client rect remain, #1967)"
+            );
+            assert_eq!(
+                (m.update.left, m.update.top, m.update.right, m.update.bottom),
+                (m.client.left, m.client.top, m.client.right, m.client.bottom),
+                "the update region is not the whole client area (some retained pixels remain, #1967)"
+            );
+            return;
         }
-        let mut before = RECT::default();
-        let dirty_before =
-            unsafe { GetUpdateRect(view.handle, Some(&mut before), false) }.as_bool();
-        // The width and height are read from lparam (the actual window is not enlarged). What is
-        // invalidated is `InvalidateRect(.., None, ..)`, so the whole client area.
-        let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
-        unsafe {
-            SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
-        }
-
-        let mut update = RECT::default();
-        let dirty = unsafe { GetUpdateRect(view.handle, Some(&mut update), false) }.as_bool();
-        let mut client = RECT::default();
-        unsafe {
-            let _ = GetClientRect(view.handle, &mut client);
-            let _ = DestroyWindow(host);
-        }
-
-        assert!(
-            !dirty_before,
-            "the premise is broken: the update region could not be emptied"
-        );
-        assert!(
-            dirty,
-            "`WM_SIZE` does not request a repaint (pixels of the pre-enlargement client rect remain, #1967)"
-        );
-        assert_eq!(
-            (update.left, update.top, update.right, update.bottom),
-            (client.left, client.top, client.right, client.bottom),
-            "the update region is not the whole client area (some retained pixels remain, #1967)"
+        panic!(
+            "no host in {ATTEMPTS} attempts could accumulate an update region, so `WM_SIZE` was never measured (#3127)"
         );
     }
 
