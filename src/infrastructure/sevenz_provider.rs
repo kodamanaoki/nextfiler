@@ -89,6 +89,65 @@ pub(crate) fn sevenz_failure_or_io(
     failure_or_io(source, error, classify)
 }
 
+/// Classifies a failure of decoding the **contents** of an archive whose header was already read
+/// (#3051).
+///
+/// Key problems keep their type: a content-only encrypted 7z lists without a key and reports the
+/// missing key only when the decoder is built, so folding it into `ArchiveError` would let the
+/// open / copy-out route end without asking and show the library's enum name, and the preview
+/// fall to "could not be read" instead of the guidance to the key entry point.
+///
+/// **The cut-off rule of the extraction side applies here too** (`sevenz_failure` in
+/// `local_filesystem::archive`). `sevenz-rust2` turns any failure into `MaybeBadPassword` while
+/// the key is non-empty, but when the header is encrypted, opening it with the key has already
+/// authenticated that key — a failure after that is corruption, and calling it "Incorrect
+/// password" would never end however often the correct key were entered. With a plain header
+/// nothing has checked the key, so it stays a wrong key (the asking route caps the asks).
+///
+/// `key_held` applies the wrapping `BlockDecoder` does on its own (`Io(e, "")` with a non-empty
+/// key is `MaybeBadPassword`) to `ArchiveReader::read_file`, which does not wrap — measured with
+/// 0.25: a wrong key there came back as `Io(.. "invalid LZMA2 control byte" ..)` and damaged
+/// contents as `Io(.. ChecksumVerificationFailed ..)`, so without it the same archive read as
+/// "Incorrect password" in the preview and as a raw library message when opened. The reader's own
+/// failures are taken out before this (`sevenz_failure_or_io`), so what remains is the decoded
+/// data's.
+fn content_failure(
+    error: sevenz_rust2::Error,
+    archive_path: &Path,
+    key_held: bool,
+    cancel: Option<&AtomicBool>,
+) -> AppError {
+    let error = match error {
+        sevenz_rust2::Error::Io(e, context) if key_held && context.is_empty() => {
+            sevenz_rust2::Error::MaybeBadPassword(e)
+        }
+        other => other,
+    };
+    match password_error(error, archive_path) {
+        AppError::ArchivePasswordIncorrect(name)
+            if header_authenticates_key(archive_path, cancel) =>
+        {
+            AppError::ArchiveIntegrityFailed(name)
+        }
+        other => other,
+    }
+}
+
+/// Whether the header of `archive_path` is encrypted, i.e. opening it with a key has already
+/// checked that key — the same boundary as `verify_7z_password` on the extraction side (it does
+/// not open with an empty key).
+///
+/// A failure on the environment's side while finding out cannot answer the question, so it
+/// answers `false` and the failure keeps the classification that does not end the asking.
+fn header_authenticates_key(archive_path: &Path, cancel: Option<&AtomicBool>) -> bool {
+    let Ok(source) = ArchiveSource::open(archive_path, cancel) else {
+        return false;
+    };
+    let failure = source.failure();
+    let opened = ArchiveReader::new(source, Password::empty()).is_ok();
+    failure.take().is_none() && !opened
+}
+
 /// Opens an `ArchiveReader` with an [`ArchiveSource`] as the reader. The record of the reader's
 /// failures ([`SourceFailure`]) is also returned to the caller — it is needed to pass failures of
 /// `read_file` / `for_each_entries` through [`sevenz_failure_or_io`].
@@ -312,12 +371,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
 
-        // A content-only encrypted 7z lists without a key and asks for one only here, when the
-        // decoder is built (#3051). Stringifying the library error would hide that from
-        // `open_read_with_password`, which then never asks and shows the raw enum name.
-        reader
-            .read_file(&original_name)
-            .map_err(|e| sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path)))
+        let key_held = self.password.password_for(archive_path).is_some();
+        reader.read_file(&original_name).map_err(|e| {
+            sevenz_failure_or_io(&failure, e, |e| {
+                content_failure(e, archive_path, key_held, cancel)
+            })
+        })
     }
 
     /// Decodes only the block that contains the needed entry and takes the first `limit` bytes of
@@ -398,7 +457,8 @@ impl ArchiveProvider for SevenZArchiveProvider {
 /// ends. **A decoding failure of one block is delivered only to the requests of that block**, and
 /// it moves on to the next block — a non-solid archive has one block per entry, so one broken
 /// piece does not drop the other entries of the same batch read to icons (decoding a block seeks
-/// to the start of that block every time). Entries that were not passed in the enumeration of any
+/// to the start of that block every time). A missing or wrong key fails each block the same way,
+/// so every request ends with the same key error ([`content_failure`]). Entries that were not passed in the enumeration of any
 /// block are filled with "not found".
 fn read_wanted_entries(
     archive_path: &Path,
@@ -535,15 +595,14 @@ fn read_wanted_entries(
             }
             // If the reader has recorded a failure, the source is the environment's side (a NAS
             // disconnection, etc.), and the following blocks are read from the same reader too, so
-            // stop all of them. If there is no record, this block is corrupt.
+            // stop all of them. If there is no record, this block is corrupt or its key is missing
+            // or wrong ([`content_failure`]).
             if let Some(recorded) = failure.take() {
                 fail_undelivered(on_entry, &mut delivered, &all, AppError::Io(recorded));
                 return;
             }
-            // Key problems keep their type (#3051): a content-only encrypted 7z reports a missing
-            // key only when the block decoder is built, and the preview turns that into the
-            // guidance to the key entry point only if it is not folded into `ArchiveError`.
-            let error = password_error(e, archive_path);
+            // `BlockDecoder` already wraps a decoding failure under a key (`key_held = false`).
+            let error = content_failure(e, archive_path, false, cancel);
             fail_undelivered(on_entry, &mut delivered, &block_indices, error);
         }
     }
@@ -1174,6 +1233,102 @@ mod tests {
             b"Top Secret"
         );
         assert_eq!(asked, vec![false, true]);
+    }
+
+    /// **Damaged contents of a header-encrypted 7z read with the correct key are not blamed on the
+    /// key** (#3051 self-review; the browsing-side twin of the extraction side's
+    /// `a_damaged_header_encrypted_7z_is_not_blamed_on_the_password`). Opening the header with the
+    /// key already authenticated it, and "Incorrect password" would never end however often the
+    /// correct key were entered — both the whole read (open / copy out) and the bounded read
+    /// (preview) end as corruption.
+    #[test]
+    fn damaged_contents_of_a_header_encrypted_7z_are_not_blamed_on_the_key() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_file = temp_dir.path().join("secret.txt");
+        std::fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            writer.set_encrypt_header(true);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // The header sits at the end; break the pack area right after the 32-byte signature
+        // header so that it still opens with the key and only the contents fail.
+        let mut bytes = std::fs::read(&archive_path).unwrap();
+        bytes[1024] ^= 0xFF;
+        std::fs::write(&archive_path, &bytes).unwrap();
+
+        let store = Arc::new(ArchivePassword::new());
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("hunter2".to_string()),
+        );
+        let provider = SevenZArchiveProvider::new(store);
+        // Premise: the header is intact (it lists with the key).
+        provider
+            .list_entries(&archive_path, None)
+            .expect("the header was broken (the content-side route is not being tested)");
+
+        let whole = provider
+            .read_entry(&archive_path, Path::new("secret.txt"), None)
+            .expect_err("damaged contents were read");
+        assert!(
+            matches!(whole, AppError::ArchiveIntegrityFailed(_)),
+            "read_entry: {whole:?}"
+        );
+        let bounded = provider
+            .read_entry_bounded(&archive_path, Path::new("secret.txt"), 128 * 1024, None)
+            .expect_err("damaged contents were read");
+        assert!(
+            matches!(bounded, AppError::ArchiveIntegrityFailed(_)),
+            "read_entry_bounded: {bounded:?}"
+        );
+    }
+
+    /// **With a plain header a wrong key is still a wrong key** (#3051 self-review) — the boundary
+    /// of the cut-off rule: nothing has checked the key, so the failure must keep the type that
+    /// lets the asking route ask again.
+    #[test]
+    fn a_wrong_stored_key_on_a_content_only_7z_is_reported_as_incorrect() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "hunter2", false);
+        let store = Arc::new(ArchivePassword::new());
+        store.set(
+            &crate::domain::archive_identity::ArchiveIdentity::physical(archive_path.clone()),
+            Some("wrong".to_string()),
+        );
+        let provider = SevenZArchiveProvider::new(store);
+
+        for (label, result) in [
+            (
+                "read_entry",
+                provider.read_entry(&archive_path, Path::new("secret.txt"), None),
+            ),
+            (
+                "read_entry_bounded",
+                provider.read_entry_bounded(&archive_path, Path::new("secret.txt"), 1024, None),
+            ),
+        ] {
+            let err = result.expect_err("read with a wrong key");
+            assert!(
+                matches!(err, AppError::ArchivePasswordIncorrect(_)),
+                "{label}: {err:?}"
+            );
+        }
     }
 
     /// **For 7z too, failures of reading the header and building the decoder look at the reader's
