@@ -2290,9 +2290,11 @@ impl DirectoryListingController {
 
         // #1405: For a listing that arrived at a different place (with neither a `target_name` nor a
         // cross-boundary landing point), look up the cursor position remembered for that place.
-        // **The case of showing, for the first time, a background tab that was restored at startup
-        // (`Settle` of `deferred_first_listing`) is also included** — `kind != Replace` lets
-        // `Settle` through too, so there is no need to treat it specially here. When there is a
+        // **The case of showing a background tab for the first time (`Settle` of
+        // `deferred_first_listing`) is also included** — `kind != Replace` lets `Settle` through
+        // too, so there is no need to treat it specially here. A tab restored at startup in the
+        // background reaches this only because it carries the mark (#3054); unmarked, its first
+        // listing was a `Replace` and landed on `..`. When there is a
         // landing point (#1408), the destination is decided by the file at the end, so the memory
         // is not looked at.
         //
@@ -2314,7 +2316,18 @@ impl DirectoryListingController {
                 .navigator
                 .get_current_path()
                 .clone();
-            NavigationController::remembered_selection(state, &current_path)
+            // A deferred first listing also looks under the spelling it was requested with
+            // (#3054). The tab's path came from the config, where it was saved as the tab showed
+            // it — and a tab that was never settled (the active tab listed at startup, a tab opened
+            // from argv) shows the spelling as given, 8.3 short names included. A `Settle` corrects
+            // the spelling before listing (`canonical_physical`), so the memory saved under the
+            // short name is only found under the requested path. The case alone does not need
+            // this (`location_match_key` folds it).
+            NavigationController::remembered_selection(state, &current_path).or_else(|| {
+                deferred_first_listing
+                    .then(|| NavigationController::remembered_selection(state, &requested_path))
+                    .flatten()
+            })
         } else {
             None
         };
@@ -7693,6 +7706,141 @@ mod tests {
                 "b.txt",
                 "the remembered cursor should be applied even on a hidden tab"
             );
+        }
+
+        /// The deferred first listing of a background tab (`Settle`, #2054) returns to the
+        /// remembered cursor (#3054). This is the listing a tab restored at startup in the
+        /// background gets when it is first switched to; if `Settle` were excluded from the
+        /// memory lookup like `Replace`, the tab would land on the first row (`..`).
+        #[test]
+        fn settled_first_listing_restores_remembered_cursor() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\ca");
+            remember(&state, &dest, "b.txt", None);
+            let job = JobId::from_raw(1);
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.deferred_settle = true;
+                tab.in_flight_listing = Some(job);
+            }
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(focused_name(&state), "b.txt");
+        }
+
+        /// The same first listing still restores the remembered cursor when its completion lands
+        /// on a tab that is hidden again (switched to, then away before the listing finished)
+        /// (#3054). The hidden-tab branch applies the memory separately from the visible one.
+        #[test]
+        fn settled_first_listing_restores_remembered_cursor_on_a_hidden_tab() {
+            let mut state = create_test_state();
+            let dest = physical("C:\\ca");
+            remember(&state, &dest, "b.txt", None);
+            let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
+            assert_ne!(
+                state.ui.pane_manager.panes[0].active_tab_index(),
+                hidden,
+                "premise: the restored tab is hidden"
+            );
+            let job = JobId::from_raw(1);
+            {
+                let tab = &mut state.ui.pane_manager.panes[0].tabs[hidden];
+                tab.list_view = Some(Box::new(crate::tests::mocks::MockListView::new()));
+                tab.deferred_settle = true;
+                tab.in_flight_listing = Some(job);
+            }
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let lv = state.ui.pane_manager.panes[0].tabs[hidden]
+                .list_view
+                .as_ref()
+                .expect("hidden tab keeps its list_view");
+            let index = lv
+                .get_focused_item_index()
+                .expect("hidden tab should resolve a selection too");
+            assert_eq!(
+                lv.item_at(index as usize)
+                    .expect("index should resolve")
+                    .name,
+                "b.txt"
+            );
+        }
+
+        /// A deferred first listing whose spelling the `Settle` corrected (an 8.3 short name
+        /// expanded by `canonical_physical`) still finds the memory saved under the spelling it
+        /// was requested with (#3054, PR#3131 review). The memory is keyed by the short name
+        /// because the tab showed it that way when the session was saved.
+        #[test]
+        fn settled_first_listing_finds_the_memory_under_the_requested_spelling() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let short = physical("C:\\PROGRA~1\\ca");
+            let long = physical("C:\\Program Files\\ca");
+            remember(&state, &short, "b.txt", None);
+            let job = JobId::from_raw(1);
+            {
+                let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+                tab.deferred_settle = true;
+                tab.in_flight_listing = Some(job);
+            }
+            let fs = state.services.file_system.clone();
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: short,
+                    result: Ok(PreparedListing {
+                        path: long,
+                        fs,
+                        items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                        kind: NavKind::Settle,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            assert_eq!(focused_name(&state), "b.txt");
         }
 
         /// The synchronous first listing at startup (`apply_initial_listing`) also returns to the

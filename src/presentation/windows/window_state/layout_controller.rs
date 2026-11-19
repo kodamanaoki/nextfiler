@@ -1582,6 +1582,55 @@ mod tests {
         );
     }
 
+    /// A tab restored at startup that was never shown keeps its remembered cursor position across
+    /// the exit (#3054). It has never been listed, so there is no row to take; the save must leave
+    /// the memory loaded from the config alone rather than drop it or write the first row (`..`).
+    #[test]
+    fn save_config_keeps_the_memory_of_a_never_shown_tab() {
+        use crate::domain::config::SavedCursorPosition;
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::ui_mock::MockListView;
+        use crate::tests::temp_files::TempConfig;
+        use std::path::PathBuf;
+
+        let config_file = TempConfig::new();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(config_file.shared());
+
+        let never_shown = VirtualPath::from_physical(PathBuf::from("C:\\ca"));
+        let index = state.ui.pane_manager.panes[0].add_tab(never_shown.clone());
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab_index(),
+            index,
+            "precondition: the restored tab is in the background"
+        );
+        // Like a restored background tab: a view exists, but no listing has been applied to it.
+        state.ui.pane_manager.panes[0].tabs[index].list_view = Some(Box::new(MockListView::new()));
+        let key = never_shown.to_canonical_url();
+        state.services.history_manager.record_cursor(
+            key.clone(),
+            SavedCursorPosition {
+                name: "file12.txt".to_string(),
+                index: Some(12),
+                scroll_offset: None,
+            },
+        );
+
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        let cursor_positions = saved
+            .history
+            .expect("history should be saved")
+            .cursor_positions;
+        assert_eq!(
+            cursor_positions.get(&key).map(|p| p.name.as_str()),
+            Some("file12.txt"),
+            "a tab never shown should keep its remembered row: {cursor_positions:?}"
+        );
+    }
+
     /// Installs into the state an expanded tree that has `path` as its single root.
     fn install_expanded_tree(state: &mut WindowState, path: &str) {
         use crate::domain::file_system::{FileItem, FileType};

@@ -469,6 +469,86 @@ fn an_out_of_range_tree_width_is_clamped_on_startup() {
     );
 }
 
+/// The tabs restored at startup other than the active one defer their first listing (#3054), so
+/// that listing is a `Settle` that restores the remembered cursor instead of a `Replace` landing on
+/// `..`.
+///
+/// The test goes through `WindowState::new` because the fix is the call in the startup pane
+/// builder: a test of the marking helper alone stays green when that call is dropped.
+#[test]
+fn restored_background_tabs_defer_their_first_listing_at_startup() {
+    let mut config = AppConfig::default();
+    config.window.left_tabs = Some(vec![
+        "C:\\test_dir".to_string(),
+        "C:\\other_dir".to_string(),
+        "C:\\".to_string(),
+    ]);
+    config.window.left_active_tab_index = Some(1);
+
+    let setup = TestSetup::with_config(config);
+
+    let pane = &setup.state.ui.pane_manager.panes[0];
+    assert_eq!(
+        pane.active_tab_index(),
+        1,
+        "precondition: tabs[1] is active"
+    );
+    let marks: Vec<bool> = pane.tabs.iter().map(|t| t.deferred_settle).collect();
+    assert_eq!(
+        marks,
+        vec![true, false, true],
+        "only the restored background tabs should defer their first listing"
+    );
+}
+
+/// The tabs of `--new-window <paths>` (`WindowOpen::Tabs`) are not a restored session, so they do
+/// not get the deferred-first-listing mark (#3054, PR#3131 review): a `Settle` of an unregistered
+/// SharePoint URL among them would add it to the registered folders just by switching to it.
+#[test]
+fn new_window_tabs_do_not_defer_their_first_listing() {
+    use crate::application::job_manager as jm;
+    use crate::presentation::windows::window_state::WindowNotifiers;
+    use crate::presentation::windows::window_state::WindowOpen;
+    use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
+
+    let setup = TestSetup::new();
+    let shared = setup
+        .state
+        .services
+        .shared
+        .clone()
+        .expect("WindowState::new installs the shared services");
+    let notifiers = WindowNotifiers {
+        file_operation: Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new()),
+        list_directory: Arc::new(jm::NoopListDirectoryNotifier),
+        tree_expansion: Arc::new(jm::NoopTreeExpansionNotifier),
+        role_resolved: Arc::new(jm::NoopRoleResolvedNotifier),
+        sort_done: Arc::new(jm::NoopSortDoneNotifier),
+        preview_ready: Arc::new(jm::NoopPreviewReadyNotifier),
+        shortcut_resolved: Arc::new(jm::NoopShortcutResolvedNotifier),
+        duplicate_name_resolved: Arc::new(jm::NoopDuplicateNameResolvedNotifier),
+        folder_size: Arc::new(jm::NoopFolderSizeNotifier),
+        metadata_scan: Arc::new(jm::NoopMetadataScanNotifier),
+        info_metadata: Arc::new(jm::NoopInfoMetadataNotifier),
+    };
+    let open = WindowOpen::Tabs(StartupTabs {
+        tabs: vec![
+            StartupTab::unlocked(VirtualPath::from_string("C:\\test_dir")),
+            StartupTab::unlocked(VirtualPath::from_string("C:\\other_dir")),
+        ],
+        active_index: 0,
+    });
+
+    let state = WindowState::with_shared(&AppConfig::default(), shared, notifiers, open);
+
+    let pane = &state.ui.pane_manager.panes[0];
+    assert_eq!(pane.tabs.len(), 2, "precondition: both tabs were opened");
+    assert!(
+        pane.tabs.iter().all(|t| !t.deferred_settle),
+        "a tab handed in by --new-window should not defer its first listing"
+    );
+}
+
 /// "New Window" (#798) does not build the window but ends by posting `AppMessage::OpenWindow`.
 /// In a test where the HWND it posts to is null, it finishes right here — if it went back to
 /// calling `CreateWindowExW` while holding `&mut WindowState` (the `WM_CREATE` of the new window

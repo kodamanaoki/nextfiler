@@ -183,8 +183,12 @@ pub struct Tab {
     /// is raised, that first listing is submitted with `NavKind::Settle` instead of
     /// `NavKind::Replace`, replacing the staged single history entry of `Tab::new` with the
     /// normalized path, and putting it into the address history, the jump list and the SharePoint
-    /// registration (the `Push | Settle` condition of `handle_list_dir_complete`) (#2054). It is
-    /// read in one place, [`NavigationController::refresh_listing_request`]. **It is lowered only
+    /// registration (the `Push | Settle` condition of `handle_list_dir_complete`) (#2054). A
+    /// `Settle` completion also looks up the remembered cursor position (#1405), which a `Replace`
+    /// never does. The tabs restored at startup other than the active one carry the mark too
+    /// (`initialization::defer_background_first_listings`, #3054) — without it they landed on `..`
+    /// when first shown. It is read in one place,
+    /// [`NavigationController::refresh_listing_request`]. **It is lowered only
     /// when the listing succeeds and is fixed** (the `Ok` side of
     /// `DirectoryListingController::handle_list_dir_complete`); both when a Settle request could
     /// not be built (FS unresolved) and when the listing itself failed (NAS outage, permission
