@@ -179,13 +179,42 @@ pub fn address_bar_view(
 ///
 /// The return value always contains at least 1 element (at minimum `current` itself).
 pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
-    ancestor_chain(current)
-        .into_iter()
-        .map(|target| BreadcrumbSegment {
-            label: segment_label(&target),
-            target,
-        })
-        .collect()
+    segments_from_chain(ancestor_chain(current))
+}
+
+/// Labels an ancestor chain (topmost first) as breadcrumb segments.
+///
+/// A UNC share root that sits right below its own server segment is labeled by the **share name
+/// alone** (`Network > SERVER > Share > tmp`, #3060). On its own the share root falls to the
+/// spelling `\\SERVER\Share` of `address_bar_path()` (`file_name()` is `None`, #2107), which named
+/// the server when the share was the first segment; since #1489 put the server level above it,
+/// that spelling repeated the server. The decision looks at the neighbor rather than at the path
+/// alone, so a share root without its server right before it keeps the UNC spelling that
+/// identifies the server. `file_name()` itself is not changed: the tab name, the jump list and the
+/// other consumers have no server level next to them.
+fn segments_from_chain(chain: Vec<VirtualPath>) -> Vec<BreadcrumbSegment> {
+    let mut segments: Vec<BreadcrumbSegment> = Vec::with_capacity(chain.len());
+    for target in chain {
+        let label = segments
+            .last()
+            .and_then(|prev| share_name_below_its_server(&prev.target, &target))
+            .map(|share| display_safe(&share).into_owned())
+            .unwrap_or_else(|| segment_label(&target));
+        segments.push(BreadcrumbSegment { label, target });
+    }
+    segments
+}
+
+/// The share name of `target` when it is exactly a UNC share root (WSL excluded) and `prev` is
+/// the server that holds it. Server names are compared case-insensitively: the shell and WNet
+/// report NetBIOS names in upper case while a typed path may not be.
+fn share_name_below_its_server(prev: &VirtualPath, target: &VirtualPath) -> Option<String> {
+    let (VirtualPath::Physical(prev), VirtualPath::Physical(target)) = (prev, target) else {
+        return None;
+    };
+    let (server, share) = crate::domain::virtual_path::unc_share_root(target)?;
+    let prev_server = crate::domain::virtual_path::unc_server_root(prev)?;
+    (prev_server.to_lowercase() == server.to_lowercase() && !share.is_empty()).then_some(share)
 }
 
 /// The upper limit of the number of items lined up in the flyout (#825).
@@ -362,13 +391,13 @@ mod tests {
         assert!(!drive.label.is_empty());
     }
 
-    /// #2107 / #1489: The breadcrumb of an ordinary UNC share root has no "Drives" section. The
-    /// first is the Network node, the next is the server (`\\server`), and the label of the share
-    /// root falls to the spelling `\\server\share` of `address_bar_path()` because `file_name()`
-    /// is `None` (the same route as `C:\`). The label of the Network node itself is the localized
-    /// name (`shell-network`), and the parsing name is not shown.
+    /// #2107 / #1489 / #3060: The breadcrumb of an ordinary UNC share root has no "Drives"
+    /// section. The first is the Network node, the next is the server (`\\server`), and the share
+    /// root below it is labeled by the share name alone — the server segment right before it
+    /// already names the server (it read `\\server\share` until #3060). The label of the Network
+    /// node itself is the localized name (`shell-network`), and the parsing name is not shown.
     #[test]
-    fn unc_share_segments_end_with_the_share_root_with_its_full_spelling() {
+    fn unc_share_segment_shows_only_the_share_name_below_the_server() {
         let path = VirtualPath::from_string(r"\\server\share\folder");
         let segments = build_segments(&path);
 
@@ -386,8 +415,8 @@ mod tests {
         assert!(!labels[0].is_empty());
         assert_eq!(
             labels[1..],
-            ["server", r"\\server\share", "folder"],
-            "there is no \"Drives\" section"
+            ["server", "share", "folder"],
+            "there is no \"Drives\" section, and the share does not repeat the server"
         );
         assert_eq!(
             segments[0].target,
@@ -400,6 +429,44 @@ mod tests {
             "the click target of the share segment is the share root itself (with a trailing \\, the Path::parent() form)"
         );
         assert_eq!(segments.last().unwrap().target, path);
+    }
+
+    /// #3060: When the share root is the current location itself (the last segment), it is still
+    /// labeled by the share name — in both the bare and the trailing-separator spelling.
+    #[test]
+    fn unc_share_root_itself_is_labeled_by_share_name() {
+        for input in [r"\\server\share", r"\\server\share\"] {
+            let segments = build_segments(&VirtualPath::from_string(input));
+            let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
+            assert_eq!(labels[1..], ["server", "share"], "input={input}");
+        }
+    }
+
+    /// #3060: The test is by `Prefix` kind, not by the string `\\`, so the slash spelling and the
+    /// verbatim `\\?\UNC\` spelling get the share name too.
+    #[test]
+    fn verbatim_and_slash_unc_share_labels() {
+        for input in ["//server/share/x", r"\\?\UNC\server\share\x"] {
+            let segments = build_segments(&VirtualPath::from_string(input));
+            let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
+            assert_eq!(labels[1..], ["server", "share", "x"], "input={input}");
+        }
+    }
+
+    /// #3060: The share name replaces the UNC spelling only right below **its own** server. A
+    /// share root with no server before it, or after another server, keeps `\\server\share`
+    /// (the label that identifies the server). The server name is compared case-insensitively.
+    #[test]
+    fn share_without_its_server_before_it_keeps_unc_label() {
+        let share = VirtualPath::from_string(r"\\server\share");
+        let alone = segments_from_chain(vec![share.clone()]);
+        assert_eq!(alone[0].label, r"\\server\share");
+
+        let other = segments_from_chain(vec![VirtualPath::from_string(r"\\other"), share.clone()]);
+        assert_eq!(other[1].label, r"\\server\share");
+
+        let upper = segments_from_chain(vec![VirtualPath::from_string(r"\\SERVER"), share]);
+        assert_eq!(upper[1].label, "share");
     }
 
     #[test]
