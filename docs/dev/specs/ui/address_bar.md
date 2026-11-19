@@ -493,7 +493,7 @@ then restores the string and the selection. If the selection remained, the first
 Closing (`close_dropdown`) is protected the same way (#3045). On close-up the COMBOBOX copies the row that prefix-matches the EDIT into it,
 so without the protection `Esc` replaced `…\col` with the candidate `…\colors`, and `Ctrl+Backspace` — whose shortened text (`…\nf3026\`) is a prefix of every row
 under the old parent, and whose change of parent closes the candidates — replaced it with the first row. Both routes reach the one `close_dropdown`
-(`hide_path_candidates`), which puts the string and the selection back. Close-ups the COMBOBOX makes on its own — for example `F4`, `Alt+↑` / `Alt+↓` or the arrow button — do not go through it and are not covered.
+(`hide_path_candidates`), which puts the string and the selection back. Only the bounds of the selection come back: once the COMBOBOX has rewritten the EDIT, a selection made leftward with `Shift+←` returns with the caret on its upper end, because `EM_SETSEL` cannot make a leftward selection (measured: `EM_SETSEL(8, 5)` leaves the caret at 8). When the close-up leaves the EDIT alone, the selection is kept as it is, direction included. Close-ups the COMBOBOX makes on its own — for example `F4`, `Alt+↑` / `Alt+↓` or the arrow button — do not go through it and are not covered.
 
 All the routes that leave `Edit` mode (confirmation, `Esc`, loss of focus, transition to another mode) pass through the one place
 `OmnibarController::set_mode`, so calling `cancel_path_completion` here

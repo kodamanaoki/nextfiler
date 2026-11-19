@@ -122,27 +122,24 @@ impl AddressBar {
     /// programmatic rewrite; it is written only when the string actually changed. When no
     /// `CBN_EDITCHANGE` follows the rewrite, the note waits for the next keystroke, which changes
     /// the string and so is still read as the user's edit.
+    ///
+    /// The direction of the selection survives only when the COMBOBOX left the EDIT alone
+    /// (#3045 review). Writing back the same bounds keeps a selection made leftward with
+    /// `Shift+←` as it is (measured), but once the COMBOBOX has rewritten the EDIT the direction is
+    /// gone, and `EM_SETSEL` cannot make a leftward selection again (measured: `EM_SETSEL(8, 5)`
+    /// and `(2, 0)` both leave the caret on the upper end). The bounds come back; the caret ends
+    /// up on the upper end.
     fn keep_text_across(&self, operate: impl FnOnce()) {
         use crate::presentation::components::specs::AddressBarOperation;
-        use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+        use windows::Win32::UI::Controls::EM_SETSEL;
         let before = self.get_path();
         let edit = self.edit_child();
-        let (mut start, mut end) = (0u32, 0u32);
-        if let Some(edit) = edit {
-            unsafe {
-                SendMessageW(
-                    edit,
-                    EM_GETSEL,
-                    Some(WPARAM(&mut start as *mut u32 as usize)),
-                    Some(LPARAM(&mut end as *mut u32 as isize)),
-                );
-            }
-        }
+        let selection = edit.map(edit_selection);
         operate();
         if self.get_path() != before {
             self.set_path(&before);
         }
-        if let Some(edit) = edit {
+        if let (Some(edit), Some((start, end))) = (edit, selection) {
             unsafe {
                 SendMessageW(
                     edit,
@@ -626,6 +623,51 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 }
 
+/// The selection of the EDIT `edit` as `(lower, upper)` (`EM_GETSEL` does not say which end the
+/// caret is on).
+fn edit_selection(edit: HWND) -> (u32, u32) {
+    use windows::Win32::UI::Controls::EM_GETSEL;
+    let (mut start, mut end) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    (start, end)
+}
+
+/// Whether the caret of the EDIT `edit` sits on the **lower** end of the non-empty selection
+/// `start..end` (a selection made leftward). No message reports the active end, so the caret's
+/// position (`GetCaretPos`, valid while this thread owns the caret, i.e. the EDIT has the focus) is
+/// compared with the position of the lower end (`EM_POSFROMCHAR`). Without a caret, or with an
+/// empty selection, it is `false` (the forward direction). Test-only: production code cannot
+/// act on the answer, since `EM_SETSEL` cannot make a leftward selection.
+#[cfg(test)]
+fn caret_at_selection_start(edit: HWND, start: u32, end: u32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Controls::EM_POSFROMCHAR;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::GetCaretPos;
+    if start == end || unsafe { GetFocus() } != edit {
+        return false;
+    }
+    let mut caret = POINT::default();
+    if unsafe { GetCaretPos(&mut caret) }.is_err() {
+        return false;
+    }
+    let pos = unsafe { SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(start as usize)), None) };
+    if pos.0 == -1 {
+        return false;
+    }
+    // LOWORD is the signed client x. The EDIT is single-line and the two ends of a non-empty
+    // selection have different x, so x alone tells the side.
+    let x = (pos.0 & 0xFFFF) as u16 as i16 as i32;
+    caret.x == x
+}
+
 /// Finds, in UTF-16 units, the range `[from, to)` to delete for Ctrl+Backspace (#1139). `None` if
 /// there is nothing to delete.
 ///
@@ -944,6 +986,65 @@ mod combo_tests {
             combo.selection(),
             (3, 3),
             "the caret stays where the deletion put it"
+        );
+    }
+
+    /// Selects the last `count` characters **leftward** with real `Shift+←` keystrokes (the
+    /// thread's keyboard state is faked to hold Shift; `EM_SETSEL` cannot make a leftward
+    /// selection).
+    fn select_leftward_from_end(combo: &Combo, count: usize) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardState, SetFocus, SetKeyboardState, VK_END, VK_LEFT, VK_SHIFT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        unsafe {
+            let _ = SetFocus(Some(combo.edit()));
+            SendMessageW(
+                combo.edit(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_END.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            let mut saved = [0u8; 256];
+            let _ = GetKeyboardState(&mut saved);
+            let mut shifted = saved;
+            shifted[VK_SHIFT.0 as usize] = 0x80;
+            let _ = SetKeyboardState(&shifted);
+            for _ in 0..count {
+                SendMessageW(
+                    combo.edit(),
+                    WM_KEYDOWN,
+                    Some(WPARAM(VK_LEFT.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            let _ = SetKeyboardState(&saved);
+        }
+    }
+
+    /// A selection made leftward with `Shift+←` keeps its caret on the left when closing the
+    /// candidates did not rewrite the EDIT, so the next `Shift+←` still extends it (#3045
+    /// review). Rewriting the text when it did not change (`set_path` resets the selection) would
+    /// turn it rightward.
+    #[test]
+    fn close_dropdown_leaves_an_untouched_leftward_selection() {
+        let combo = Combo::new();
+        // No row prefix-matches this text, so closing does not rewrite the EDIT.
+        combo.open_on(r"C:\y\zzz");
+        select_leftward_from_end(&combo, 3);
+        assert_eq!(combo.selection(), (5, 8));
+        assert!(
+            caret_at_selection_start(combo.edit(), 5, 8),
+            "precondition: the selection is leftward"
+        );
+
+        combo.ab.close_dropdown();
+        assert!(!combo.ab.is_dropdown_open());
+        assert_eq!(combo.ab.get_path(), r"C:\y\zzz");
+        assert_eq!(combo.selection(), (5, 8));
+        assert!(
+            caret_at_selection_start(combo.edit(), 5, 8),
+            "the caret stays on the left"
         );
     }
 }
