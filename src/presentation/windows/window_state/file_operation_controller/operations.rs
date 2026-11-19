@@ -761,6 +761,11 @@ enum ExtractRefusal {
     Unresolvable(SourceResolveFailure),
     /// The FS that holds the archive does not support extraction (compression capability).
     Unsupported,
+    /// A row of a Shell listing ("This PC" `::{20D04FE0-…}`, etc.) is a **root** such as a drive or
+    /// a share (a real path with no trailing path component), which is not an archive (#3052).
+    /// The row resolves to the local FS, so it passes the [`Self::Unsupported`] gatekeeper, and
+    /// with no parent the default destination was empty — the dialog opened and OK did nothing.
+    RootRow,
 }
 
 impl ExtractRefusal {
@@ -777,6 +782,10 @@ impl ExtractRefusal {
             // source (archive) side. If it is unsupported (cloud, etc.), gracefully tell that it is
             // not possible before showing the destination input dialog (#468).
             Self::Unsupported => Some(crate::fl!("toast-extract-unsupported")),
+            // Unlike the silent `RenameRefusal::RootRow`, the user asked for an extraction in a
+            // place that has nothing to extract, so it is told the same way as an unsupported FS
+            // (compress tells its root refusal too, `toast-compress-no-parent`).
+            Self::RootRow => Some(crate::fl!("toast-extract-unsupported")),
         }
     }
 }
@@ -10434,6 +10443,11 @@ impl FileOperationController {
         let mut sources =
             Self::shell_listing_sources(state, &items).map_err(ExtractRefusal::Unresolvable)?;
         let source = sources.remove(0);
+        // A drive / share row of "This PC" is an absolute path, so it passed the real-path check
+        // above; refuse it here (#3052, the same rule as `shell_listing_rename_target`).
+        if source.path.file_name().is_none() {
+            return Err(ExtractRefusal::RootRow);
+        }
         let initial_dest = source
             .path
             .parent()
@@ -18203,6 +18217,47 @@ mod tests {
             fs.as_ref(),
             state.services.file_system.as_ref()
         ));
+    }
+
+    /// A drive or share row of "This PC" (`::{20D04FE0-…}`) is not an extraction target (#3052).
+    /// It resolves to the local FS and passes the compressibility gatekeeper, and the old form
+    /// opened the Extract dialog with an empty destination where OK did nothing — that form
+    /// returns `Ok` here and records an extract dialog call.
+    #[test]
+    fn a_drive_row_in_a_shell_listing_is_not_extracted() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        for root in ["C:\\", "\\\\server\\share"] {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local.clone(),
+                VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
+                &[root],
+                None,
+            );
+            assert_eq!(
+                FileOperationController::extract_target(&mut state).err(),
+                Some(ExtractRefusal::RootRow),
+                "root={root}"
+            );
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_extract_paths(s, w)
+            });
+            assert!(
+                dialogs.extract_calls.lock().unwrap().is_empty(),
+                "a root row must not open the Extract dialog (root={root})"
+            );
+            assert!(
+                dialogs.error_calls.lock().unwrap().is_empty(),
+                "the row resolved, so no resolution-failure guidance is shown (root={root})"
+            );
+            assert_eq!(
+                state.ui.processing_tasks_count, 0,
+                "no extract job is submitted (root={root})"
+            );
+        }
     }
 
     /// The parent-match check (#2414). Some if they match, None if they are split or empty.
