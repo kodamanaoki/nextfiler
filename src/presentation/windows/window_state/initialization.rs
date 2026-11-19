@@ -211,6 +211,7 @@ impl WindowState {
             // if it were left, "the previously active tab" would point to a tab that was never
             // displayed.
             p.restore_active_tab_index(start.active_index);
+            defer_background_first_listings(&mut p);
             p
         };
 
@@ -545,6 +546,55 @@ fn startup_path_probe(
     exists: impl FnOnce(&std::path::Path) -> bool,
 ) -> bool {
     is_network || exists(path)
+}
+
+/// Marks every restored tab except the active one as a background tab whose first listing is
+/// deferred (`Tab::deferred_settle`, #3054).
+///
+/// Only the active tab is listed at startup (`DirectoryListingController::apply_initial_listing`);
+/// the others are first listed when they are switched to. Without the mark that listing is an
+/// ordinary re-listing (`NavKind::Replace`), which never consults the remembered cursor position
+/// (#1405), so the tab landed on `..` and the exit then saved `..` over the remembered row. With the
+/// mark it is a `NavKind::Settle`, the same as a middle-click background tab (#1418 / #2054) or a
+/// tab set (#1396), and the completion looks the memory up.
+///
+/// **The active tab must stay unmarked**: it is listed synchronously at startup, which does not
+/// clear the mark, so a marked active tab would turn its next refresh (`F5`) into a `Settle`.
+fn defer_background_first_listings(pane: &mut Pane) {
+    let active = pane.active_tab_index();
+    for (index, tab) in pane.tabs.iter_mut().enumerate() {
+        if index != active {
+            tab.deferred_settle = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod background_tab_tests {
+    use super::defer_background_first_listings;
+    use crate::domain::virtual_path::VirtualPath;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use std::path::PathBuf;
+
+    /// Every restored tab but the active one gets the deferred-first-listing mark (#3054), including
+    /// `tabs[0]` when another tab is the active one.
+    #[test]
+    fn restored_background_tabs_defer_their_first_listing() {
+        let mut state = create_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\ca")));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\cc")));
+        pane.restore_active_tab_index(1);
+
+        defer_background_first_listings(pane);
+
+        let marks: Vec<bool> = pane.tabs.iter().map(|t| t.deferred_settle).collect();
+        assert_eq!(
+            marks,
+            vec![true, false, true],
+            "only the background tabs should defer their first listing"
+        );
+    }
 }
 
 #[cfg(test)]
