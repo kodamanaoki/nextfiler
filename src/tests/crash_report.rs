@@ -14,12 +14,19 @@
 //!   of unloaded modules (a shell extension that COM unloaded while the shell still held one of
 //!   its objects is one of the suspects of #3087), and a line with its path. A second copy of
 //!   the test binary writes it from outside, since a process that dumps itself can hang (#3136).
+//!   The faulting thread's context in it is the one at the fault, but the other threads keep
+//!   running until that copy has started (hundreds of milliseconds to seconds), so their stacks
+//!   are from a little later: a worker may have moved on or exited by then. If every test
+//!   finishes in that time, libtest ends the process first: the dump line is missing and the
+//!   exit code is libtest's.
 //!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
 //! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
 //! a stack buffer with no other API call. The second resolves the module (loader lock) and reads
 //! the thread description, which `GetThreadDescription` allocates on the heap. The minidump comes
-//! last. A step that hangs or faults costs only the lines after it.
+//! last. A step that hangs or faults costs only the lines after it. The dump's deadline covers
+//! only the wait for the helper: starting it takes `std`'s process-creation lock and allocates,
+//! so a fault on a thread that held either can still hang there.
 //!
 //! The filter returns `EXCEPTION_CONTINUE_SEARCH`, so the process still dies with the original
 //! exception code and Windows Error Reporting still runs. It is compiled into the `--lib` test
@@ -338,10 +345,12 @@ fn run_dump_helper(request: &str) -> Result<(), String> {
             .next()
             .ok_or_else(|| format!("the request {request:?} has no {what}"))
     };
-    let parse = |s: &str| s.parse::<usize>().map_err(|e| format!("{s:?}: {e}"));
-    let pid = parse(next("pid")?)? as u32;
-    let tid = parse(next("tid")?)? as u32;
-    let info = parse(next("exception address")?)?;
+    fn parse<T: std::str::FromStr<Err: fmt::Display>>(s: &str) -> Result<T, String> {
+        s.parse().map_err(|e| format!("{s:?}: {e}"))
+    }
+    let pid: u32 = parse(next("pid")?)?;
+    let tid: u32 = parse(next("tid")?)?;
+    let info: usize = parse(next("exception address")?)?;
     let path = PathBuf::from(next("path")?);
     dump_process(pid, tid, info, &path)
 }
@@ -518,7 +527,10 @@ mod tests {
             .find(|(kind, _)| *kind == EXCEPTION_STREAM)
             .map(|&(_, rva)| rva)
             .expect("no exception stream");
-        // MINIDUMP_EXCEPTION_STREAM: ThreadId, alignment, then ExceptionCode.
+        // MINIDUMP_EXCEPTION_STREAM: ThreadId, alignment, then ExceptionCode. The thread id
+        // came through the helper's request, so a mixed-up request shows here.
+        // SAFETY: no preconditions.
+        assert_eq!(u32_at(exception), unsafe { GetCurrentThreadId() });
         assert_eq!(u32_at(exception + 8), 0xE000_3087);
         assert!(
             streams
@@ -526,6 +538,11 @@ mod tests {
                 .any(|(kind, _)| *kind == THREAD_INFO_LIST_STREAM),
             "no thread-info stream: {streams:?}"
         );
+        // MINIDUMP_HEADER.Flags is the dump type. The unloaded-module stream is written only
+        // when a module has been unloaded, so the type is what shows it was asked for.
+        let flags = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let wanted = (MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules).0 as u64;
+        assert_eq!(flags & wanted, wanted, "dump type {flags:#x}");
     }
 
     /// Writing a minidump of one's own process can hang the whole process (#3136); the one
