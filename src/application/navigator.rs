@@ -92,6 +92,12 @@ pub struct NavigationRequest {
     /// [`Navigator::list_for_request`] settles it with the **path being enumerated** (for Push /
     /// Settle, after it has been corrected to the real spelling) (#2265).
     pub visibility: VisibilitySource,
+    /// The location came from a launch argument / IPC whose sender could not tell a folder from a
+    /// file (#3147). Honored only for [`NavKind::Settle`]: the worker asks the FS what the target
+    /// is, and if it is a file, lists the parent and focuses the file instead
+    /// ([`Navigator::file_argument_target`]). Every other request leaves it `false`, so ordinary
+    /// navigation pays no extra round trip.
+    pub file_opens_parent: bool,
 }
 
 /// The information for settling the navigator state after the enumeration succeeds
@@ -112,6 +118,19 @@ pub struct NavCommit {
     pub target_name: Option<String>,
 }
 
+/// Where a launch argument naming a file opens instead (#3147): its parent, with the file focused
+/// ([`Navigator::file_argument_target`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileArgumentTarget {
+    /// The folder to list.
+    pub parent: VirtualPath,
+    /// The display name of the file (`FileItem.name`), the fallback match.
+    pub name: String,
+    /// The file's `FileItem.path` as the file system reports it, matched first, so a second item of
+    /// the same display name (MEGA) is not focused instead.
+    pub item_path: std::path::PathBuf,
+}
+
 /// The result of the completed enumeration and post-processing. Passed to `commit_navigation` on
 /// the UI thread.
 pub struct PreparedListing {
@@ -122,6 +141,11 @@ pub struct PreparedListing {
     /// The name of the item to focus after the enumeration completes (the original folder name for
     /// `go_up`, etc.).
     pub target_name: Option<String>,
+    /// The path of the item to focus, matched before `target_name` (#3147). Set only when a
+    /// launch argument naming a file was redirected to its parent
+    /// ([`Navigator::file_argument_target`]): a file system such as MEGA can hold two items of the
+    /// same display name in one folder, and the name alone would focus the first of them.
+    pub target_path: Option<std::path::PathBuf>,
     /// Under **which natural-order mode** (#1357) `items` was sorted. `None` is a synthetic listing
     /// with fixed placement (`preserves_listing_order()`) that is not sorted by name = it **must
     /// not be re-sorted**.
@@ -229,6 +253,41 @@ fn unresolved_fs(cause: AppError) -> Arc<dyn FileSystem> {
 /// `VirtualPath::Physical` is case-sensitive, so the mark restoration on F5
 /// (`SelectionRestore::checked_paths`) missed every item and the marks silently disappeared
 /// (confirmed in the real app).
+/// Whether a failed [`Navigator::file_argument_target`] lookup means the listing of the same
+/// location would fail the same way (#3147): the file system, the device or the account could not
+/// be reached, not "this item has no entry of its own".
+///
+/// The list is deliberately closed. A failure missing from it only costs the second attempt it
+/// cost before this was added, while a failure wrongly on it would stop a folder whose
+/// listing would have worked.
+fn fails_the_listing_too(err: &AppError) -> bool {
+    use std::io::ErrorKind;
+    match err.root_cause() {
+        AppError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+        ),
+        AppError::NetworkUnreachable { .. }
+        | AppError::AuthenticationError(_)
+        | AppError::AuthenticationCancelled
+        | AppError::Unauthorized
+        | AppError::AuthorizationScopeInsufficient(_)
+        | AppError::CredentialsNotConfigured(_)
+        | AppError::ConnectionNotRegistered(_)
+        | AppError::ConnectionAmbiguous { .. }
+        | AppError::DeviceNotConnected(_)
+        | AppError::DeviceUnresponsive(_)
+        | AppError::FileSystemRetired(_) => true,
+        _ => false,
+    }
+}
+
 fn canonical_physical(fs: &dyn FileSystem, path: VirtualPath) -> VirtualPath {
     match path {
         VirtualPath::Physical(p) => VirtualPath::Physical(fs.canonicalize_path(&p)),
@@ -603,6 +662,7 @@ impl Navigator {
             // The default is hidden with no patterns. The UI-side request_navigation overrides it
             // with the destination folder's settings (#835 / #1457).
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         })
     }
 
@@ -661,6 +721,7 @@ impl Navigator {
                 kind: NavKind::Back,
                 target_name: None,
                 visibility: VisibilitySource::default(),
+                file_opens_parent: false,
             })
         } else {
             Ok(self.prepare_refresh())
@@ -681,6 +742,7 @@ impl Navigator {
                 kind: NavKind::Forward,
                 target_name: None,
                 visibility: VisibilitySource::default(),
+                file_opens_parent: false,
             })
         } else {
             Ok(self.prepare_refresh())
@@ -705,6 +767,7 @@ impl Navigator {
                 kind: NavKind::Jump(index),
                 target_name: None,
                 visibility: VisibilitySource::default(),
+                file_opens_parent: false,
             });
         }
         Ok(self.prepare_refresh())
@@ -744,6 +807,7 @@ impl Navigator {
             kind: NavKind::Replace,
             target_name: None,
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         }
     }
 
@@ -790,11 +854,30 @@ impl Navigator {
         // `resolve_virtual_path` is not applied to `listing_path` because the parent completion of
         // GoogleDrive would even change the form of the path passed to the enumeration. Only the
         // correction of the real spelling is brought into the enumeration.
+        //
+        // A launch argument the sender could not classify (#3147) is checked here, on the worker:
+        // if it names a file, the parent is listed instead and the file is focused, the same
+        // result as `IpcCommand::ShowItems`. The check costs one round trip, so only a flagged
+        // first listing of a new tab pays it. A lookup slow enough for the user to move elsewhere
+        // must not go on to a listing nobody waits for.
+        let redirect = if req.file_opens_parent && req.kind == NavKind::Settle {
+            let redirect = Self::file_argument_target(&req.path, &req.fs)?;
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(AppError::OperationCancelled);
+            }
+            redirect
+        } else {
+            None
+        };
+        let (requested, target_name, target_path) = match redirect {
+            Some(target) => (target.parent, Some(target.name), Some(target.item_path)),
+            None => (req.path.clone(), req.target_name.clone(), None),
+        };
         let settles = matches!(req.kind, NavKind::Push | NavKind::Settle);
         let listing_path = if settles {
-            canonical_physical(req.fs.as_ref(), req.path.clone())
+            canonical_physical(req.fs.as_ref(), requested)
         } else {
-            req.path.clone()
+            requested
         };
         let path = if settles {
             req.fs.resolve_virtual_path(listing_path.clone())
@@ -805,7 +888,7 @@ impl Navigator {
             path: path.clone(),
             fs: req.fs.clone(),
             kind: req.kind,
-            target_name: req.target_name.clone(),
+            target_name: target_name.clone(),
         };
 
         let mut sink = StreamingSink {
@@ -843,9 +926,73 @@ impl Navigator {
             fs: req.fs.clone(),
             items,
             kind: req.kind,
-            target_name: req.target_name.clone(),
+            target_name,
+            target_path,
             sorted_natural,
         })
+    }
+
+    /// For a launch argument whose kind is unknown (#3147), returns `(parent, file name)` when it
+    /// names a file, and `None` to open it as a location as before.
+    ///
+    /// The sender of `IpcCommand::ShowFolders` has no FS for a `scheme://` argument and cannot ask a
+    /// remote whether it is a folder, so a remote file used to be listed as a directory (an empty
+    /// folder on WPD / Google Drive, an error on SFTP / MEGA). This asks the FS once, **on the
+    /// worker** — a slow or unreachable remote must not stall the UI thread.
+    ///
+    /// It redirects only on a definite answer: the item is a file (`File` / `Archive`). A folder,
+    /// a symbolic link or shell item whose kind is not settled, and a lookup that fails for a
+    /// reason about the item keep the path — the listing then decides, as before, rather than this
+    /// guess hiding its error (some locations, such as an archive root, have no item of their own
+    /// to look up). A search result is a location, not an item (its `file_name()` is the query).
+    /// The parent and name are taken from the
+    /// [`resolve_virtual_path`](FileSystem::resolve_virtual_path) form, so a Google Drive argument
+    /// whose ancestor chain is completed there still has a parent to open.
+    ///
+    /// # A failure to reach the file system is the listing's failure (`Err`)
+    ///
+    /// A connection, device or sign-in failure ([`fails_the_listing_too`]) is returned as is: the
+    /// listing would only repeat it. Repeating it doubled the wait on an unreachable server (each
+    /// connection attempt of a connection file system runs to its own timeout) and sent a wrong
+    /// saved password to the server twice.
+    pub fn file_argument_target(
+        path: &VirtualPath,
+        fs: &Arc<dyn FileSystem>,
+    ) -> Result<Option<FileArgumentTarget>, AppError> {
+        use crate::domain::file_system::FileType;
+        if matches!(path, VirtualPath::Search { .. }) {
+            return Ok(None);
+        }
+        let listing_path = canonical_physical(fs.as_ref(), path.clone());
+        let item = match fs.location_item(&listing_path.to_fs_path()) {
+            Ok(item) => item,
+            Err(e) if fails_the_listing_too(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        if !matches!(item.file_type, FileType::File | FileType::Archive) {
+            return Ok(None);
+        }
+        let resolved = fs.resolve_virtual_path(listing_path);
+        let Some(parent) = resolved.parent() else {
+            return Ok(None);
+        };
+        // The parent must still be a location of the same kind, which `fs` can list. A Google
+        // Drive item whose chain could not be completed is a single segment, and its `parent()` is
+        // the `cloud://` section heading — another file system, which `fs` cannot list.
+        if std::mem::discriminant(&parent) != std::mem::discriminant(&resolved) {
+            return Ok(None);
+        }
+        // The row is found by the name the listing shows (`FileItem.name`), so the name comes
+        // from the item, not from the path: the last segment of a `mega://` path is a node handle,
+        // not the display name, and selecting by it would miss the row.
+        let name = Some(item.name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| resolved.file_name());
+        Ok(name.map(|name| FileArgumentTarget {
+            parent,
+            name,
+            item_path: item.path,
+        }))
     }
 
     /// Settles the navigator state (`current_fs` / `current_path` / history).
@@ -879,6 +1026,7 @@ impl Navigator {
             items,
             kind,
             target_name,
+            target_path: _,
             // The mode used for the sort (#1357) is used by the UI side to decide the `presorted`
             // of `apply_items_to_pane`, and has nothing to do with committing the navigator state.
             sorted_natural: _,
@@ -1760,6 +1908,7 @@ mod tests {
             kind,
             target_name: None,
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         };
 
         // Contrast: Replace does not normalize.
@@ -1876,6 +2025,7 @@ mod tests {
                 kind,
                 target_name: None,
                 visibility: VisibilitySource::default(),
+                file_opens_parent: false,
             };
             let captured: std::cell::RefCell<Vec<(Vec<FileItem>, Option<NavCommit>)>> =
                 std::cell::RefCell::new(Vec::new());
@@ -1915,6 +2065,7 @@ mod tests {
             kind: NavKind::Replace,
             target_name: None,
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         };
         Navigator::list_for_request(&req, None, None).unwrap();
         assert_eq!(
@@ -1938,6 +2089,7 @@ mod tests {
                 kind,
                 target_name: None,
                 visibility: VisibilitySource::default(),
+                file_opens_parent: false,
             };
             let err = with_probe_override(
                 |_| Reachability::Unreachable,
@@ -2010,6 +2162,7 @@ mod tests {
                 kind,
                 target_name: None,
                 visibility: source.clone(),
+                file_opens_parent: false,
             };
             let streamed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
             let on_batch = |items: Vec<FileItem>, _c: Option<NavCommit>| {
@@ -2036,6 +2189,7 @@ mod tests {
             kind: NavKind::Replace,
             target_name: None,
             visibility: source,
+            file_opens_parent: false,
         };
         let prepared = Navigator::list_for_request(&req, None, None).unwrap();
         assert_eq!(
@@ -2136,6 +2290,7 @@ mod tests {
             kind: NavKind::Replace,
             target_name: None,
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         };
 
         // Already canceled before the enumeration started (the situation where the old job was
@@ -2554,6 +2709,7 @@ mod tests {
             kind: NavKind::Push,
             target_name: None,
             visibility: VisibilitySource::default(),
+            file_opens_parent: false,
         };
 
         // Capture the NavCommit of the first batch.
@@ -3735,5 +3891,329 @@ mod tests {
         );
         assert!(nav.get_current_fs().unresolved_cause().is_some());
         assert_eq!(nav.get_display_name(), "日本語");
+    }
+
+    /// An FS that answers `get_item` from a fixed table of kinds (a missing entry fails), records
+    /// every `get_item` and `list_directory` path, and lists one `child.txt` in any directory
+    /// (#3147).
+    struct KindTableFs {
+        kinds: std::collections::HashMap<PathBuf, crate::domain::file_system::FileType>,
+        looked_up: std::sync::Mutex<Vec<PathBuf>>,
+        listed: std::sync::Mutex<Vec<PathBuf>>,
+        /// When set, `get_item` fails as an unreachable server does (a connect timeout).
+        unreachable: bool,
+        /// The display name `get_item` reports; `None` uses the last path segment.
+        item_name: Option<String>,
+        /// When set, `location_item` answers "directory" whatever `get_item` says (an S3 object
+        /// that shares its name with a prefix).
+        location_is_dir: bool,
+    }
+    impl KindTableFs {
+        fn new(kinds: &[(&VirtualPath, crate::domain::file_system::FileType)]) -> Self {
+            Self {
+                kinds: kinds.iter().map(|(p, k)| (p.to_fs_path(), *k)).collect(),
+                looked_up: std::sync::Mutex::new(Vec::new()),
+                listed: std::sync::Mutex::new(Vec::new()),
+                unreachable: false,
+                item_name: None,
+                location_is_dir: false,
+            }
+        }
+    }
+    impl FileSystem for KindTableFs {
+        fn list_directory(
+            &self,
+            path: &std::path::Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.listed.lock().unwrap().push(path.to_path_buf());
+            sink.push_batch(vec![FileItem::new(
+                "child.txt".into(),
+                path.join("child.txt"),
+                crate::domain::file_system::FileType::File,
+                0,
+                None,
+                0,
+            )]);
+            Ok(())
+        }
+        fn exists(&self, _: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
+            self.looked_up.lock().unwrap().push(path.to_path_buf());
+            if self.unreachable {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timed out",
+                )));
+            }
+            let kind = self
+                .kinds
+                .get(path)
+                .copied()
+                .ok_or_else(|| AppError::PathNotFound(path.display().to_string()))?;
+            let name = self.item_name.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            Ok(FileItem::new(name, path.to_path_buf(), kind, 0, None, 0))
+        }
+        fn location_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
+            let item = self.get_item(path)?;
+            if self.location_is_dir {
+                return Ok(FileItem::new(
+                    item.name,
+                    item.path,
+                    crate::domain::file_system::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            }
+            Ok(item)
+        }
+    }
+
+    const REMOTE_DIR: &str = "sftp://user@host:22/srv/data";
+    const REMOTE_FILE: &str = "sftp://user@host:22/srv/data/f.txt";
+
+    fn flagged_request(
+        path: &VirtualPath,
+        fs: Arc<dyn FileSystem>,
+        kind: NavKind,
+        file_opens_parent: bool,
+    ) -> NavigationRequest {
+        NavigationRequest {
+            path: path.clone(),
+            fs,
+            kind,
+            target_name: None,
+            visibility: VisibilitySource::default(),
+            file_opens_parent,
+        }
+    }
+
+    /// A launch argument that names a remote file resolves to its parent and its name (#3147).
+    ///
+    /// Fails when: the decision stops redirecting files — a remote file is then listed as a
+    /// directory again (an empty folder on WPD / Google Drive).
+    #[test]
+    fn file_argument_target_redirects_a_file_to_parent_and_name() {
+        use crate::domain::file_system::FileType;
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        for kind in [FileType::File, FileType::Archive] {
+            let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&file, kind)]));
+            assert_eq!(
+                Navigator::file_argument_target(&file, &fs).unwrap(),
+                Some(FileArgumentTarget {
+                    parent: VirtualPath::from_string(REMOTE_DIR),
+                    name: "f.txt".to_string(),
+                    item_path: file.to_fs_path(),
+                }),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// The name to focus is the item's display name, not the path's last segment (#3147, PR#3157
+    /// review). A `mega://` path ends in a node handle, while the listing's rows carry the display
+    /// name.
+    ///
+    /// Fails when: the name is taken from the path again — the parent opens but the row is not
+    /// found, and the cursor falls back to the first row.
+    #[test]
+    fn file_argument_target_focuses_the_display_name_of_the_item() {
+        use crate::domain::file_system::FileType;
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[(&file, FileType::File)]);
+        table.item_name = Some("Display name.txt".to_string());
+        let fs: Arc<dyn FileSystem> = Arc::new(table);
+        assert_eq!(
+            Navigator::file_argument_target(&file, &fs).unwrap(),
+            Some(FileArgumentTarget {
+                parent: VirtualPath::from_string(REMOTE_DIR),
+                name: "Display name.txt".to_string(),
+                item_path: file.to_fs_path(),
+            })
+        );
+    }
+
+    /// The decision asks `location_item`, not `get_item` (#3147, PR#3157 review): an S3 object
+    /// that shares its name with a prefix is a file to `get_item` but opens as the folder.
+    ///
+    /// Fails when: the decision goes back to `get_item` — `/bucket/foo` with keys under `foo/`
+    /// redirects to `/bucket`, and the folder's contents can no longer be opened by argument.
+    #[test]
+    fn file_argument_target_asks_location_item() {
+        use crate::domain::file_system::FileType;
+        let path = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[(&path, FileType::File)]);
+        table.location_is_dir = true;
+        let fs: Arc<dyn FileSystem> = Arc::new(table);
+        assert_eq!(Navigator::file_argument_target(&path, &fs).unwrap(), None);
+    }
+
+    /// A folder, a kind that is not settled as a file, a failed lookup, and a file whose parent is
+    /// another kind of location all keep the argument as a location (#3147). A search location is
+    /// never looked up.
+    ///
+    /// Fails when: the decision redirects on anything but a definite file — a folder argument
+    /// would open its parent, and a failed lookup would hide the listing's own error.
+    #[test]
+    fn file_argument_target_keeps_directories_and_errors() {
+        use crate::domain::file_system::FileType;
+        let path = VirtualPath::from_string(REMOTE_DIR);
+        for kind in [
+            FileType::Directory,
+            FileType::Symlink,
+            FileType::Unknown,
+            FileType::ShellNamespace,
+        ] {
+            let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&path, kind)]));
+            assert_eq!(
+                Navigator::file_argument_target(&path, &fs).unwrap(),
+                None,
+                "{kind:?}"
+            );
+        }
+        let failing: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[]));
+        assert_eq!(
+            Navigator::file_argument_target(&path, &failing).unwrap(),
+            None
+        );
+
+        // A Google Drive file whose ancestor chain was not completed: its parent is the `cloud://`
+        // section, which the Drive file system cannot list.
+        let orphan = VirtualPath::from_string("gdrive://1a2B3c4D5e");
+        let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&orphan, FileType::File)]));
+        assert_eq!(Navigator::file_argument_target(&orphan, &fs).unwrap(), None);
+
+        let search = VirtualPath::from_string("search://file:///C:/dir?q=foo");
+        let fs = Arc::new(KindTableFs::new(&[]));
+        let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        assert_eq!(
+            Navigator::file_argument_target(&search, &dyn_fs).unwrap(),
+            None
+        );
+        assert!(fs.looked_up.lock().unwrap().is_empty());
+    }
+
+    /// A flagged `Settle` of a remote file lists the parent, settles there, and focuses the file
+    /// (#3147).
+    ///
+    /// Fails when: the worker ignores the flag (the file itself is listed), or it lists the parent
+    /// but loses the name to focus (the parent opens with nothing selected).
+    #[test]
+    fn list_for_request_lists_parent_and_targets_file_when_flagged() {
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let dir = VirtualPath::from_string(REMOTE_DIR);
+        let fs = Arc::new(KindTableFs::new(&[(
+            &file,
+            crate::domain::file_system::FileType::File,
+        )]));
+        let req = flagged_request(&file, fs.clone(), NavKind::Settle, true);
+
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+
+        assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
+        assert_eq!(prepared.path, dir);
+        assert_eq!(prepared.target_name.as_deref(), Some("f.txt"));
+        assert_eq!(prepared.target_path, Some(file.to_fs_path()));
+    }
+
+    /// Without the flag, or on any kind but `Settle`, `get_item` is never called (#3147).
+    ///
+    /// Fails when: the check leaks into ordinary navigation, which would add one remote round trip
+    /// to every folder opened.
+    #[test]
+    fn list_for_request_skips_get_item_without_flag() {
+        let dir = VirtualPath::from_string(REMOTE_DIR);
+        let cases = [
+            (NavKind::Settle, false),
+            (NavKind::Push, true),
+            (NavKind::Replace, true),
+            (NavKind::Back, true),
+        ];
+        for (kind, flag) in cases {
+            let fs = Arc::new(KindTableFs::new(&[]));
+            let req = flagged_request(&dir, fs.clone(), kind, flag);
+            Navigator::list_for_request(&req, None, None).unwrap();
+            assert!(
+                fs.looked_up.lock().unwrap().is_empty(),
+                "{kind:?} flag={flag}: get_item must not be called"
+            );
+            assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
+        }
+    }
+
+    /// When the lookup fails, the flagged `Settle` lists the argument itself, as before (#3147).
+    ///
+    /// Fails when: a failed lookup is read as "file" (the parent opens for a folder that merely
+    /// could not be asked), or it aborts the listing (the listing's own error is never shown).
+    #[test]
+    fn list_for_request_falls_back_when_get_item_fails() {
+        let dir = VirtualPath::from_string(REMOTE_DIR);
+        let fs = Arc::new(KindTableFs::new(&[]));
+        let req = flagged_request(&dir, fs.clone(), NavKind::Settle, true);
+
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+
+        assert_eq!(*fs.looked_up.lock().unwrap(), vec![dir.to_fs_path()]);
+        assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
+        assert_eq!(prepared.path, dir);
+        assert_eq!(prepared.target_name, None);
+        assert_eq!(prepared.target_path, None);
+    }
+
+    /// A lookup that cannot reach the server is the listing's failure: it is returned without
+    /// listing (#3147).
+    ///
+    /// Fails when: the failure falls back to the listing — an unreachable server then makes the
+    /// user wait for two connect timeouts, and a wrong saved password is sent twice.
+    #[test]
+    fn list_for_request_returns_a_connection_failure_without_listing() {
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[]);
+        table.unreachable = true;
+        let fs = Arc::new(table);
+        let req = flagged_request(&file, fs.clone(), NavKind::Settle, true);
+
+        let err = Navigator::list_for_request(&req, None, None)
+            .err()
+            .expect("an unreachable server fails the listing");
+
+        assert!(
+            matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        assert!(fs.listed.lock().unwrap().is_empty(), "it must not list");
+    }
+
+    /// A cancel raised while the lookup ran stops before the listing (#3147).
+    ///
+    /// Fails when: the worker goes on to list after the user moved elsewhere — on a connection file
+    /// system that is one more connection nobody waits for.
+    #[test]
+    fn list_for_request_stops_after_the_lookup_when_cancelled() {
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let fs = Arc::new(KindTableFs::new(&[(
+            &file,
+            crate::domain::file_system::FileType::File,
+        )]));
+        let req = flagged_request(&file, fs.clone(), NavKind::Settle, true);
+        let cancel = AtomicBool::new(true);
+
+        let err = Navigator::list_for_request(&req, Some(&cancel), None)
+            .err()
+            .expect("a cancelled request does not complete");
+
+        assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+        assert!(fs.listed.lock().unwrap().is_empty(), "it must not list");
     }
 }

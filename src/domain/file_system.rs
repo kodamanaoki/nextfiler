@@ -1182,6 +1182,17 @@ pub trait FileSystem: Send + Sync {
     /// Get a single file item by path
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
 
+    /// The item a location argument names, for deciding whether to **open it or open its parent**
+    /// (#3147, `Navigator::file_argument_target`). The default is [`get_item`](Self::get_item).
+    ///
+    /// It is separate from `get_item` for a file system where one path can be a file and a folder
+    /// at once (S3: an object `foo` beside keys under `foo/`). `get_item` prefers the object there
+    /// (a hot path, called on every enumeration), but a location argument must keep opening the
+    /// folder its listing shows, so such a file system answers "directory" when both exist.
+    fn location_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.get_item(path)
+    }
+
     /// Get display name for a path
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name()

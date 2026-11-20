@@ -45,8 +45,9 @@ use windows::core::PCWSTR;
 /// ([`unc_server_root`]) before `is_dir` is asked (#3057).
 ///
 /// A remote directory check cannot be known without communicating, so arguments that are not
-/// physical paths are uniformly treated as "places that can be opened" regardless of kind (the
-/// trouble when a file is passed is not handled).
+/// physical paths are uniformly sent as "places that can be opened" regardless of kind. The
+/// receiver settles a file among them (#3147): the first listing of such a tab asks the file
+/// system on a worker and opens the parent with the file selected ([`arg_kind_unknown`]).
 pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
     F: Fn(&PathBuf) -> bool,
@@ -365,6 +366,21 @@ where
         Some(s) if is_non_physical_arg(path) => VirtualPath::from_string(s),
         _ => VirtualPath::from_physical_resolving_archives(path.to_path_buf(), is_archive_file),
     }
+}
+
+/// Whether an [`IpcCommand::ShowFolders`] argument, opened as `vpath`, may still name a file, so the
+/// first listing of its tab has to ask the file system (#3147).
+///
+/// That is every argument [`classify_paths_with`] put on the `ShowFolders` side **without asking
+/// `is_dir`** — the ones [`is_non_physical_arg`] accepts. It is decided from the argument, not from
+/// the `VirtualPath` variant: a `file://` URL is non-physical here but becomes
+/// [`VirtualPath::Physical`] in [`virtual_path_from_arg`], and a physical argument that did pass
+/// `is_dir` is known to be a folder. Two non-physical forms are locations by construction and are
+/// left out: pseudo roots (`drives://`, `cloud://` …, `Physical` with a scheme) and searches.
+pub fn arg_kind_unknown(path: &Path, vpath: &VirtualPath) -> bool {
+    is_non_physical_arg(path)
+        && !matches!(vpath, VirtualPath::Search { .. })
+        && !matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
 
 /// Decides, for one [`IpcCommand::ShowItems`] entry, the "place to open" and the "item name to
@@ -991,6 +1007,38 @@ mod tests {
             "a search result opens itself: {open:?}"
         );
         assert_eq!(name, None);
+    }
+
+    /// The `ShowFolders` arguments whose kind is unknown are exactly the ones put there without
+    /// `is_dir` — decided by the argument, so a `file://` URL (which becomes `Physical`) is
+    /// included, and pseudo roots and searches are not (#3147).
+    ///
+    /// Fails when: the decision goes by the `VirtualPath` variant (a `file://` file is opened as a
+    /// folder again), or a pseudo root / search pays a lookup it cannot answer.
+    #[test]
+    fn arg_kind_unknown_covers_arguments_not_checked_by_is_dir() {
+        let unknown = |arg: &str| {
+            let path = Path::new(arg);
+            arg_kind_unknown(path, &virtual_path_from_arg(path, no_archives))
+        };
+        for arg in [
+            "sftp://user@host:22/srv/data/f.txt",
+            "wpd://A208SH/Internal/Download/f.txt",
+            "gdrive://root/abc:Folder/def:f.txt",
+            "file:///C:/data/a.txt",
+            "shell:Desktop",
+        ] {
+            assert!(unknown(arg), "{arg} must be asked");
+        }
+        for arg in [
+            r"C:\data",
+            r"\\HOST",
+            "drives://",
+            "cloud://",
+            "search://file:///C:/dir?q=foo",
+        ] {
+            assert!(!unknown(arg), "{arg} must not be asked");
+        }
     }
 
     /// SFTP likewise takes its parent from the POSIX hierarchy. Passing it through `Path::parent()`
