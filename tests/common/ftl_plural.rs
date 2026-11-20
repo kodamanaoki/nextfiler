@@ -4,6 +4,10 @@
 //! in the text and the variables a plural selector has settled recorded per segment. Both
 //! `i18n_english_plural_test` and `i18n_translated_plural_test` include this one file, so a fix to
 //! the parser cannot loosen only one of them.
+//!
+//! They include it with `#[path]` instead of through `tests/common/mod.rs`: `common` is the source
+//! scanner that the other checks share, and every test that declares `mod common;` would compile a
+//! catalog parser it never uses.
 
 use fluent_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,13 +38,18 @@ pub(crate) fn mark(variable: &str) -> String {
 pub(crate) fn catalog(locale: &str) -> BTreeMap<String, Message> {
     let path = format!("assets/i18n/{locale}/nextfiler.ftl");
     let source = fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
-    parse_messages(&source)
+    parse_labeled(&source, &path)
 }
 
 /// Parses the source of a catalog into its messages.
 pub(crate) fn parse_messages(source: &str) -> BTreeMap<String, Message> {
+    parse_labeled(source, "the sample")
+}
+
+/// [`parse_messages`], naming `label` (the catalog's path) when the source does not parse.
+fn parse_labeled(source: &str, label: &str) -> BTreeMap<String, Message> {
     let resource = fluent_syntax::parser::parse(source)
-        .unwrap_or_else(|(_, errors)| panic!("catalog does not parse: {errors:?}"));
+        .unwrap_or_else(|(_, errors)| panic!("{label}: {errors:?}"));
     let mut messages = BTreeMap::new();
     for entry in &resource.body {
         if let ast::Entry::Message(message) = entry

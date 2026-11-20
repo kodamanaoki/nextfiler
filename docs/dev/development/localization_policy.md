@@ -263,8 +263,9 @@ What #2601 found and decided:
   writes `(s)`; a message reached only with two or more, or with a constant, is listed there with
   its reason.
 - A translation that can show a count of one also selects on it, or uses wording without a
-  counted noun; seconds are written with the unit `s` where a selector cannot be used (a
-  fit-tested label, or a value passed as text such as MEGA's retry-after).
+  counted noun. Seconds may be written with the unit `s` instead of a counted noun (`in 5 s`), and
+  must be where a selector cannot be used: a fit-tested label, or a value passed as text such as
+  MEGA's retry-after.
   `tests/i18n_translated_plural_test.rs` fails on a counted value (English selects on it or writes
   `(s)`, or any catalog selects on it) followed by a word in a language that distinguishes plurals;
   the exceptions are listed there with their reasons (#3085).

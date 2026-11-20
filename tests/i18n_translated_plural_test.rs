@@ -24,7 +24,9 @@
 //! A message that no catalog selects on and whose English does not write `(s)` is not counted, so a
 //! new message with a bare plural in a translation is caught only after English or some language
 //! selects on it. A noun that the text separates from the value (`{$count} der {$kind}`) is not seen
-//! either. A value passed as text never matches `[one]` and is not an issue of this rule.
+//! either. A value passed as text never matches `[one]` and is not an issue of this rule. The
+//! variants of a selector on the value are not read at all, so a plural noun left inside `[one]`
+//! passes.
 //!
 //! # Exceptions
 //!
@@ -33,6 +35,7 @@
 //! Every entry must still be flagged, so a pair that was fixed or removed cannot linger in the list
 //! and hide a later regression. English is guarded by `tests/i18n_english_plural_test.rs`.
 
+// Not through `mod common;`; why is in the module's own documentation.
 #[path = "common/ftl_plural.rs"]
 mod ftl_plural;
 
@@ -43,8 +46,9 @@ use std::fs;
 
 const REFERENCE: &str = "en";
 
-/// Words that follow a value without being a counted noun: the unit for seconds, written where a
-/// selector cannot be used (a fit-tested label, or a value passed as text).
+/// Words that follow a value without being a counted noun: the unit for seconds, which reads the
+/// same for any count and is required where a selector cannot be used (a fit-tested label, or a
+/// value passed as text).
 const UNITS: &[&str] = &["s"];
 
 /// `(locale, message, variable, reason)` that read correctly without a plural selector.

@@ -26,6 +26,7 @@
 //!
 //! The other languages are guarded by `tests/i18n_translated_plural_test.rs`.
 
+// Not through `mod common;`; why is in the module's own documentation.
 #[path = "common/ftl_plural.rs"]
 mod ftl_plural;
 
