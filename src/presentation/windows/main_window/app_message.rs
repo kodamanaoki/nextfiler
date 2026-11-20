@@ -318,6 +318,11 @@ pub enum AppMessage {
     LoginError(ServiceType, AppError),
     TokenRefreshed(ServiceType),
     TokenRefreshFailed(ServiceType, AppError),
+    /// An **on-demand** token refresh inside a file system failed and dropped the session (#3151).
+    /// Kept apart from [`TokenRefreshFailed`](Self::TokenRefreshFailed) because it can arrive
+    /// stale — a new sign-in may land between the drop and its handling — and is then dropped
+    /// instead of tearing down a live session.
+    OnDemandSessionLost(ServiceType),
 
     // --- Synchronous messages (SendMessageW) ---
     KeyEvent {
@@ -865,6 +870,7 @@ impl AppMessage {
             | AppMessage::LoginError { .. }
             | AppMessage::TokenRefreshed { .. }
             | AppMessage::TokenRefreshFailed { .. }
+            | AppMessage::OnDemandSessionLost { .. }
             | AppMessage::KeyEvent { .. }
             | AppMessage::CloseTab { .. }
             | AppMessage::TabSelected { .. }

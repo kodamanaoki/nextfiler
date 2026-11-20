@@ -228,46 +228,80 @@ const SESSION_LOST_REPORTERS: [ServiceType; 6] = [
 /// Lets a session lost by an **on-demand** token refresh reach the windows (#3151).
 ///
 /// The on-demand refresh runs deep inside a file system on a worker thread, so it cannot post to
-/// a window itself. Each authentication instance is given a listener that announces the loss the
-/// same way as a failed background refresh: `AppMessage::TokenRefreshFailed` to the primary
-/// window, whose [`handle_token_refresh_failed`] clears the file system, stops the timer the
-/// primary carries, refreshes its own status bar and tells the other windows (`SessionLost`).
-/// The primary rather than the window that hit the failure, because only the primary's timer is
-/// live (#798), and a worker thread does not know which window it serves anyway.
+/// a window itself. Each authentication instance is given a listener that posts
+/// `AppMessage::OnDemandSessionLost` to the primary window, which handles it like a failed
+/// background refresh ([`handle_on_demand_session_lost`]): it clears the file system, stops the
+/// timer the primary carries, refreshes its own status bar and tells the other windows
+/// (`SessionLost`). The primary rather than the window that hit the failure, because only the
+/// primary's timer is live (#798), and a worker thread does not know which window it serves
+/// anyway.
 pub fn register_session_lost_listeners(
     auth_services: &crate::application::auth_services::AuthServices,
 ) {
     for service in SESSION_LOST_REPORTERS {
         if let Some(auth) = auth_services.get(service) {
-            auth.set_session_lost_listener(Box::new(move || announce_session_lost(service)));
+            auth.set_session_lost_listener(Box::new(move |cause| {
+                announce_session_lost(service, cause)
+            }));
         }
     }
 }
 
 /// Posts a session lost by an on-demand refresh to the primary window. With no window open there
-/// is nobody to tell: a window built later reads the dropped token when it draws its icons.
-fn announce_session_lost(service: ServiceType) {
+/// is nobody to tell: a window built later reads the dropped token when it draws its icons. The
+/// cause is logged here, on the worker thread, because the message does not carry it.
+fn announce_session_lost(service: ServiceType, cause: &AppError) {
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    log::warn!(
+        "{} on-demand token refresh failed; the session is dropped: {}",
+        service_log_label(service),
+        cause
+    );
     let Some(target) = crate::presentation::windows::window_registry::primary() else {
         return;
     };
-    post_app_message(
-        target,
-        AppMessage::TokenRefreshFailed(
-            service,
-            AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
-                "error-detail-token-refresh-failed",
-            )),
-        ),
-    );
+    post_app_message(target, AppMessage::OnDemandSessionLost(service));
+}
+
+/// Whether `auth` holds a usable session — then an on-demand loss reported for it is stale (a
+/// new sign-in landed between the drop and its handling) and must not tear the session down.
+fn session_is_live(auth: Option<&crate::application::auth_service::AuthService>) -> bool {
+    auth.is_some_and(|a| a.is_authenticated().unwrap_or(false))
+}
+
+/// The receiving side of [`AppMessage::OnDemandSessionLost`] (#3151): the failure handling of a
+/// failed background refresh, unless the session is live again by now.
+///
+/// [`AppMessage::OnDemandSessionLost`]: crate::presentation::windows::main_window::app_message::AppMessage::OnDemandSessionLost
+///
+/// # Safety
+/// Unsafe because it uses Win32 APIs and raw pointers.
+unsafe fn handle_on_demand_session_lost(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    service: ServiceType,
+) -> LRESULT {
+    if !state_ptr.is_null() {
+        let state = unsafe { &*state_ptr };
+        if session_is_live(state.services.auth_services.get(service).as_deref()) {
+            log::info!(
+                "{} session was lost on demand but is live again; nothing to tear down",
+                service_log_label(service)
+            );
+            return LRESULT(0);
+        }
+    }
+    let err = AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
+        "error-detail-token-refresh-failed",
+    ));
+    unsafe { handle_token_refresh_failed(hwnd, state_ptr, service, &err) }
 }
 
 /// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
 /// from the service kind.
 ///
 /// Both refresh routes end here: the background refresh of the primary's timer, and an on-demand
-/// refresh inside a file system, which [`register_session_lost_listeners`] posts to the primary
-/// (#3151).
+/// refresh inside a file system, through [`handle_on_demand_session_lost`] (#3151).
 ///
 /// # Safety
 /// Unsafe because it uses Win32 APIs and raw pointers.
@@ -773,6 +807,9 @@ pub unsafe fn handle(
             AppMessage::TokenRefreshed(service) => on_token_refreshed(state_ptr, service),
             AppMessage::TokenRefreshFailed(service, err) => unsafe {
                 handle_token_refresh_failed(hwnd, state_ptr, service, &err);
+            },
+            AppMessage::OnDemandSessionLost(service) => unsafe {
+                handle_on_demand_session_lost(hwnd, state_ptr, service);
             },
 
             // --- Synchronous messages (SendMessage) ---
@@ -3344,6 +3381,31 @@ mod tests {
             dispatch(AppMessage::TokenRefreshFailed(ServiceType::Box, err)),
             vec![(OTHER, "SessionLost(Box)".to_string())]
         );
+    }
+
+    /// **A session lost on demand is announced to the other windows** (#3151), like a failed
+    /// background refresh.
+    #[test]
+    fn on_demand_session_lost_announces_the_lost_session_to_the_other_windows() {
+        assert_eq!(
+            dispatch(AppMessage::OnDemandSessionLost(ServiceType::GoogleDrive)),
+            vec![(OTHER, "SessionLost(GoogleDrive)".to_string())]
+        );
+    }
+
+    /// **An on-demand loss that arrives after a new sign-in is stale** (#3151 self-review). If
+    /// the check said "lost" for a signed-in service, the receiver would clear the file system
+    /// and stop the refresh timer of a live session while its icon still read "connected".
+    #[test]
+    fn on_demand_loss_is_stale_only_while_the_session_is_live() {
+        use crate::tests::mocks::cloud_auth_mock::{
+            auth_service_logged_out, auth_service_with_token,
+        };
+        let live = auth_service_with_token("at", ServiceType::GoogleDrive);
+        let gone = auth_service_logged_out(ServiceType::GoogleDrive);
+        assert!(super::session_is_live(Some(&live)));
+        assert!(!super::session_is_live(Some(&gone)));
+        assert!(!super::session_is_live(None));
     }
 
     /// **Every authentication instance gets exactly one session-lost listener** (#3151). A

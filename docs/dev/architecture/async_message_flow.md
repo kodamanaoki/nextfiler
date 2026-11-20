@@ -103,7 +103,8 @@ remote editing, tag cleanup and settings load failures).
 | `LoginSuccess` | `ServiceType` | Post | Cloud sign-in succeeded (common to all services, #687) |
 | `LoginError` | `(ServiceType, AppError)` | Post | Cloud sign-in failed (carries the actual error and is shown with `ErrorPresenter`, #687) |
 | `TokenRefreshed` | `ServiceType` | Post | Background token refresh succeeded (common to all services, #687) |
-| `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | Token refresh failed and the session is gone (common to all services, #687). Posted by the background refresh, and by an on-demand refresh inside a file system through the `AuthService` session-lost listener, to the primary window (#3151) |
+| `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | Background token refresh failed (common to all services, #687) |
+| `OnDemandSessionLost` | `ServiceType` | Post | An on-demand token refresh inside a file system failed and dropped the session; posted to the primary window by the `AuthService` session-lost listener (#3151). Handled like `TokenRefreshFailed`, unless the session is live again by then (a stale report) |
 | `KeyEvent` | `{ vkey }` | Send | Relay of a key event to the main window. Sent by `KeyEventFilter` itself (Alt bindings, #1037), the global handler and the per-control handlers (list / tree / address bar / filter input / command input) |
 | `CloseTab` | `{ pane_index, tab_index }` | Send | Tab close request |
 | `TabSelected` | `{ pane_index, tab_index }` | Send | Tab selection event |
@@ -298,7 +299,9 @@ sequenceDiagram
     end
 ```
 
-The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released. The listener posts the same `TokenRefreshFailed` to the primary window, and the failure handling above runs from there (#3151). The background route does not tell the listener, which would handle the same loss twice.
+The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released, with the provider's error (the listener logs it). The listener posts `OnDemandSessionLost` to the primary window, and the failure handling above runs from there (#3151). The background route does not tell the listener, which would handle the same loss twice.
+
+The report can be stale, so both ends check it. `force_refresh` holds no lock while it is on the network, so it drops the token only if it is still the one it refreshed (the same access token) and announces nothing otherwise: a concurrent refresh or a new sign-in may have stored a working one. And the primary drops an `OnDemandSessionLost` whose service is signed in again by the time it is handled — tearing it down would clear the file system and stop the timer of a live session.
 
 To check this on a real machine (debug builds only), set `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` to a file path: while that file exists, the on-demand refresh fails without contacting the provider, so the failure can be switched on after several windows are open. The stored token is not touched, and the background refresh and the session restore at startup ignore the flag.
 
