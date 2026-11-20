@@ -428,14 +428,14 @@ client_id = "(the ID you noted in step 5)"
 enabled = true
 
 [onedrive]
-client_id = "(the same ID)"
 enabled = true
 ```
 
 SharePoint and OneDrive for Business share one sign-in, which uses the values in `[sharepoint]`.
-`[onedrive].client_id` is used only by OneDrive (personal); leave it out if you sign in to OneDrive
-(personal) as it is. Keep `[onedrive] enabled = true` either way: it shows the OneDrive entry in the
-tree, which holds both OneDrive (personal) and OneDrive for Business.
+Keep `[onedrive] enabled = true`: it shows the OneDrive entry in the tree, which holds both OneDrive
+(personal) and OneDrive for Business. Do not copy the organization's ID into `[onedrive].client_id`.
+That value is used only to sign in to OneDrive (personal), and if the organization's app does not
+allow personal accounts, you can no longer sign in to OneDrive (personal) with it.
 
 To limit it to a specific organization, write `tenant_id` in `[sharepoint]`. If you do not write it,
 it works in a state where you can sign in with any organization. The organization OneDrive for
