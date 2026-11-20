@@ -746,6 +746,11 @@ impl NavigationController {
     /// pushed). With only one drive, pressing from `C:\Windows` moves to `C:\` — this has the
     /// same semantics as re-selecting the current drive in the drive bar, and since it is an
     /// explicit instruction, it returns to the drive root (#972).
+    ///
+    /// Drives with no media (an empty DVD drive, a card reader with no card; #3046) are skipped,
+    /// asked through `FileSystem::is_drive_ready`. If no other drive is ready, the target is the
+    /// base itself, so with only `C:` and an empty `D:`, pressing from `C:\` does nothing and
+    /// pressing from `C:\Windows` goes to `C:\`.
     pub fn cycle_drive(state: &mut WindowState, window: HWND, forward: bool) {
         use crate::presentation::windows::window_state::search_controller::SearchController;
 
@@ -768,11 +773,13 @@ impl NavigationController {
         let current = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
+        let file_system = state.services.file_system.clone();
         let Some(target_index) = Self::cycle_drive_target(
             &drives,
             &current.address_bar_path(),
             selected.as_deref(),
             forward,
+            |root| file_system.is_drive_ready(root),
         ) else {
             return;
         };
@@ -802,11 +809,17 @@ impl NavigationController {
     /// current location that is not under a disk (Home / cloud / a section heading) as the
     /// origin. That is because `MockFileSystem` cannot enumerate there, and in the first place
     /// a pane cannot be moved to that place.
+    ///
+    /// Drives for which `is_ready` is false are skipped (#3046). The probe is lazy — it is asked
+    /// only for the candidates actually examined, in order, never for the base and never past the
+    /// returned drive — because it runs on the UI thread and must not touch every drive. When no
+    /// other drive is ready the base itself is returned.
     pub(crate) fn cycle_drive_target(
         drives: &[String],
         current: &str,
         selected: Option<&str>,
         forward: bool,
+        is_ready: impl Fn(&str) -> bool,
     ) -> Option<usize> {
         use crate::presentation::components::drive_bar::drive_index_for_path;
 
@@ -821,11 +834,19 @@ impl NavigationController {
             .or_else(|| selected.and_then(|s| drive_index_for_path(drives, s)))
             .or_else(|| drive_index_for_path(drives, "C:\\"))
             .unwrap_or(0);
-        Some(if forward {
-            (base + 1) % drives.len()
-        } else {
-            (base + drives.len() - 1) % drives.len()
-        })
+        let len = drives.len();
+        // `i == len` would come back to the base, which is returned without asking.
+        for i in 1..len {
+            let candidate = if forward {
+                (base + i) % len
+            } else {
+                (base + len - i) % len
+            };
+            if is_ready(&drives[candidate]) {
+                return Some(candidate);
+            }
+        }
+        Some(base)
     }
 
     /// If `path` is a physical path that starts with a drive letter, returns the one-character
@@ -2120,8 +2141,23 @@ mod tests {
             forward: bool,
         ) -> Option<String> {
             let drives = drives(letters);
-            NavigationController::cycle_drive_target(&drives, current, selected, forward)
+            NavigationController::cycle_drive_target(&drives, current, selected, forward, |_| true)
                 .map(|i| drives[i].clone())
+        }
+
+        /// Like `target`, but the drives in `unready` (letters) report no media.
+        fn target_unready(
+            letters: &[&str],
+            unready: &[&str],
+            current: &str,
+            forward: bool,
+        ) -> Option<String> {
+            let drives = drives(letters);
+            let unready = self::drives(unready);
+            NavigationController::cycle_drive_target(&drives, current, None, forward, |root| {
+                !unready.iter().any(|u| u == root)
+            })
+            .map(|i| drives[i].clone())
         }
 
         /// Steps forward / back by one to the neighboring drive.
@@ -2258,8 +2294,80 @@ mod tests {
         #[test]
         fn an_empty_drive_list_has_no_target() {
             assert_eq!(
-                NavigationController::cycle_drive_target(&[], r"C:\", None, true),
+                NavigationController::cycle_drive_target(&[], r"C:\", None, true, |_| true),
                 None
+            );
+        }
+
+        /// A drive with no media is stepped over in both directions.
+        ///
+        /// Fails when: readiness is ignored (the empty D: is returned).
+        #[test]
+        fn skips_a_drive_that_is_not_ready() {
+            assert_eq!(
+                target_unready(&["C", "D", "L"], &["D"], r"C:\", true),
+                Some(r"L:\".to_string())
+            );
+            assert_eq!(
+                target_unready(&["C", "D", "L"], &["D"], r"L:\", false),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// The skip continues across the wrap-around.
+        ///
+        /// Fails when: the search stops at the end of the list instead of wrapping.
+        #[test]
+        fn wraps_past_an_unready_drive_at_the_end() {
+            assert_eq!(
+                target_unready(&["C", "D", "E"], &["E"], r"D:\", true),
+                Some(r"C:\".to_string())
+            );
+            assert_eq!(
+                target_unready(&["C", "D", "E"], &["C"], r"D:\", false),
+                Some(r"E:\".to_string())
+            );
+        }
+
+        /// Several unready drives in a row are all stepped over.
+        ///
+        /// Fails when: only one unready drive is skipped.
+        #[test]
+        fn skips_consecutive_unready_drives() {
+            assert_eq!(
+                target_unready(&["C", "D", "E", "F"], &["D", "E"], r"C:\", true),
+                Some(r"F:\".to_string())
+            );
+        }
+
+        /// When nothing else is ready the base is returned (like a single drive).
+        ///
+        /// Fails when: `None` is returned, or the search does not terminate.
+        #[test]
+        fn returns_the_base_when_no_other_drive_is_ready() {
+            assert_eq!(
+                target_unready(&["C", "D"], &["D"], r"C:\Windows", true),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// The probe stops at the first ready drive; the base is never asked.
+        ///
+        /// Fails when: every drive is probed (a UI stall regression: the probe runs on the UI
+        /// thread), or the base is asked.
+        #[test]
+        fn probes_only_until_the_first_ready_drive() {
+            let drives = drives(&["C", "D", "E", "F"]);
+            let asked = std::cell::RefCell::new(Vec::<String>::new());
+            let index =
+                NavigationController::cycle_drive_target(&drives, r"C:\", None, true, |root| {
+                    asked.borrow_mut().push(root.to_string());
+                    root != r"D:\"
+                });
+            assert_eq!(index, Some(2));
+            assert_eq!(
+                *asked.borrow(),
+                vec![r"D:\".to_string(), r"E:\".to_string()]
             );
         }
     }
@@ -2735,6 +2843,37 @@ mod tests {
                 "whether a listing job was submitted when cycling from {current} differs from the expectation"
             );
         }
+    }
+
+    /// Cycling steps over a drive with no media (#3046).
+    ///
+    /// Fails when: `cycle_drive` does not pass `is_drive_ready` to the target rule (the empty D:
+    /// would be requested instead of E:).
+    #[test]
+    fn cycle_drive_skips_an_unready_drive() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let window = HWND(std::ptr::null_mut());
+        let fs = Arc::new(
+            MockFileSystem::new(vec!["C:\\", "D:\\", "E:\\"])
+                .with_drives(vec!["C:\\", "D:\\", "E:\\"])
+                .with_unready_drives(vec!["D:\\"]),
+        );
+        let mut state = create_test_state_with_fs(fs);
+        NavigationController::set_path(
+            &mut state,
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        )
+        .expect("should be able to move to the precondition path");
+        let requested = attach_listing_job_manager(&mut state);
+
+        NavigationController::cycle_drive(&mut state, window, true);
+
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("a listing to the next ready drive should be submitted");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from("E:\\")));
     }
 
     #[test]

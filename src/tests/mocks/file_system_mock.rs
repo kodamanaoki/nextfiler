@@ -266,6 +266,8 @@ pub struct MockFileSystem {
     /// (`"C:\"`) **with a trailing `\`**, the same as the production local FS. A list with
     /// several drives or after a hot plug is swapped in with `with_drives`.
     pub drives: Arc<Mutex<Vec<String>>>,
+    /// Roots (`"D:\"` form) for which `is_drive_ready` answers `false` (#3046). Empty = all ready.
+    pub unready_drives: Vec<String>,
     /// The display name that `get_display_name` returns (path -> name). A path with no
     /// registration gets the same answer as the trait default (`file_name()`).
     /// Used by tests that check the wiring of the route that looks up the shell's display name
@@ -622,6 +624,7 @@ impl MockFileSystem {
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
+            unready_drives: Vec::new(),
             display_names: HashMap::new(),
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
@@ -732,6 +735,13 @@ impl MockFileSystem {
     /// this trailing `\`).
     pub fn with_drives(self, drives: Vec<&str>) -> Self {
         *self.drives.lock().unwrap() = drives.into_iter().map(String::from).collect();
+        self
+    }
+
+    /// Makes `is_drive_ready(root)` return `false` for these roots (the `"D:\"` form), simulating
+    /// a drive with no media (#3046). Without it every drive is ready.
+    pub fn with_unready_drives(mut self, drives: Vec<&str>) -> Self {
+        self.unready_drives = drives.into_iter().map(String::from).collect();
         self
     }
 
@@ -1198,6 +1208,13 @@ impl FileSystem for MockFileSystem {
             ));
         }
         Ok(self.drives.lock().unwrap().clone())
+    }
+
+    fn is_drive_ready(&self, root: &str) -> bool {
+        !self
+            .unready_drives
+            .iter()
+            .any(|unready| unready.eq_ignore_ascii_case(root))
     }
 
     fn get_display_name(&self, path: &Path) -> Option<String> {

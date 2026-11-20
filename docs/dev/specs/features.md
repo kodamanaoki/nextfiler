@@ -501,7 +501,7 @@ Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md)
   the band or the tree. Absolute left / right specification (`focus-left-pane` / `focus-right-pane`)
   is from the command palette.
 - **Cycling to the previous / next drive** (`Ctrl+←` / `Ctrl+→`) moves to the neighboring drive
-  without opening the drive bar.
+  (skipping drives with no media) without opening the drive bar.
 - **Last visited directory per drive** (#1350): when you enter a drive by selecting in the drive bar,
   cycling drives, the drive cards of Home and so on, you move to the folder last open on that drive (if
   it is gone, it falls back to the root; the setting `[navigation] remember_drive_dirs`, on by

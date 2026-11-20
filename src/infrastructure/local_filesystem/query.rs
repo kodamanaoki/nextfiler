@@ -1067,7 +1067,11 @@ mod tests {
     fn drive_ready_does_not_probe_fixed_or_remote_drives() {
         for drive_type in [0, 1, 3, 4, 6] {
             assert!(
-                drive_ready_with(r"C:\", |_| drive_type, |_| panic!("media must not be asked")),
+                drive_ready_with(
+                    r"C:\",
+                    |_| drive_type,
+                    |_| panic!("media must not be asked")
+                ),
                 "drive type {drive_type}"
             );
         }
