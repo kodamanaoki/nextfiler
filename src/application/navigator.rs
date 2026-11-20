@@ -428,6 +428,15 @@ impl Navigator {
         true
     }
 
+    /// Whether `fs` is still the instance `path` resolves to now — the same comparison as
+    /// [`rebind_current_fs`](Self::rebind_current_fs), for a listing in flight (#3058). `false`
+    /// if `path` cannot be resolved.
+    pub fn is_current_instance(&self, path: &VirtualPath, fs: &dyn FileSystem) -> bool {
+        self.router.resolve_initial(path).is_ok_and(|current| {
+            crate::domain::file_system::is_same_filesystem(current.as_ref(), fs)
+        })
+    }
+
     /// Applies `f` to the current location and each entry of the history and replaces those for
     /// which it returns `Some` (#2886). Returns `true` if even one changed.
     ///

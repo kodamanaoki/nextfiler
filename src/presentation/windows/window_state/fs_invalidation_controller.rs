@@ -499,11 +499,12 @@ impl FsInvalidationController {
     /// - If a tab whose current location is this connection had a move to another place running,
     ///   that move is canceled and becomes a re-listing of the current location. Conversely, **a
     ///   tab whose current location is another place and that is moving into this connection** is
-    ///   also picked up (by the request destination `in_flight_listing_path`), its listing is
-    ///   discarded and the move canceled — that listing is running on the old instance, and a
-    ///   late-arriving completion would set the retired FS as the current FS. The connection
-    ///   dialog is modal, so either happens only when a move that started before the dialog was
-    ///   opened did not finish until it closed.
+    ///   also picked up (by the request destination `in_flight_listing_path`), and if its listing
+    ///   runs on the replaced instance (`in_flight_listing_fs`), the listing is discarded and the
+    ///   move canceled — a late-arriving completion would set the retired FS as the current FS. A
+    ///   move already reading the current instance is left alone (#3058): the reconnection is
+    ///   posted to every window, and the other windows' moves were not started under the modal
+    ///   dialog.
     /// - **When reconnected with a changed user** (SFTP / FTP / WebDAV; #2886), among all tabs'
     ///   current locations and histories and the closed tabs' records, the user of this
     ///   connection's places is rewritten to the new user
@@ -596,9 +597,19 @@ impl FsInvalidationController {
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
             // A tab moving into this connection from another place. It cannot be picked up by the
-            // current location, but its listing is running on the old instance, and a late-arriving
-            // completion would set the retired FS in `commit_navigation`.
-            let moving_in = Self::tabs_moving_into(state, pane_index, &target, &rebound);
+            // current location, but if its listing is running on the old instance, a late-arriving
+            // completion would set the retired FS in `commit_navigation`. A listing already on the
+            // current instance is left to finish (#3058): a reconnection that kept the cached
+            // instance is posted to every window too, and must not undo their moves.
+            let moving_in: Vec<usize> =
+                Self::tabs_moving_into(state, pane_index, &target, &rebound)
+                    .into_iter()
+                    .filter(|&index| {
+                        !Self::listing_runs_on_current_instance(
+                            &state.ui.pane_manager.panes[pane_index].tabs[index],
+                        )
+                    })
+                    .collect();
             for &tab_index in &moving_in {
                 log::info!(
                     "tab {tab_index} of pane {pane_index} was moving into a re-registered \
@@ -700,6 +711,25 @@ impl FsInvalidationController {
     fn listing_heads_into(tab: &Tab, target: &FsInvalidation) -> bool {
         match (&tab.in_flight_listing, &tab.in_flight_listing_path) {
             (Some(job), Some((id, requested))) if job == id => target.matches(requested),
+            _ => false,
+        }
+    }
+
+    /// Whether the in-progress listing still runs on the instance its request destination resolves
+    /// to now (#3058). Unknown (no note, a stale note of another job, or the file system already
+    /// dropped) counts as not current, so the move is cancelled as before.
+    fn listing_runs_on_current_instance(tab: &Tab) -> bool {
+        match (
+            &tab.in_flight_listing,
+            &tab.in_flight_listing_path,
+            &tab.in_flight_listing_fs,
+        ) {
+            (Some(job), Some((path_job, requested)), Some((fs_job, fs)))
+                if job == path_job && job == fs_job =>
+            {
+                fs.upgrade()
+                    .is_some_and(|fs| tab.navigator.is_current_instance(requested, fs.as_ref()))
+            }
             _ => false,
         }
     }
@@ -1232,10 +1262,50 @@ mod tests {
         );
     }
 
+    /// **A move into a reconnected endpoint that already reads the instance the holder kept is
+    /// not cancelled** (#3058 PR review P2). A reconnection with the same user and credentials
+    /// keeps the cached instance, and it is posted to every window: cancelling here would undo
+    /// another window's move to a place that is still valid.
+    #[test]
+    fn a_tab_moving_into_a_reconnected_endpoint_keeps_a_listing_on_the_current_instance() {
+        use crate::application::job_manager::JobId;
+
+        let mut state = create_test_state();
+        let local = VirtualPath::from_string("C:\\work");
+        let background = state.ui.pane_manager.panes[0].add_tab(local.clone());
+        open_tab_on(
+            &mut state,
+            background,
+            local,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+        // The move to SFTP is already reading the instance the holder kept.
+        let job = JobId::from_raw(4243);
+        let tab = &mut state.ui.pane_manager.panes[0].tabs[background];
+        tab.in_flight_listing = Some(job);
+        tab.in_flight_listing_path = Some((job, sftp("nas.local", 22)));
+        tab.in_flight_listing_fs = Some((job, Arc::downgrade(&current)));
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[background].in_flight_listing,
+            Some(job),
+            "a move on the instance that was kept is not cancelled"
+        );
+    }
+
     /// **A tab moving into this connection from another place also discards the listing on the
     /// old instance** (#2877 PR review P2). The current location is still the move origin, so
     /// narrowing by the current location alone would miss it, and a late-arriving completion would
-    /// set the retired FS as the current FS in `commit_navigation`.
+    /// set the retired FS as the current FS in `commit_navigation`. The counterpart of the test
+    /// above: the noted file system is the replaced one.
     #[test]
     fn a_tab_moving_into_a_reconnected_endpoint_drops_the_listing_on_the_old_instance() {
         use crate::application::job_manager::{JobId, ListDirCompletion};
@@ -1254,6 +1324,7 @@ mod tests {
         tab.in_flight_listing = Some(job);
         tab.in_flight_listing_path = Some((job, sftp("nas.local", 22)));
         let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        tab.in_flight_listing_fs = Some((job, Arc::downgrade(&retired)));
         reconnect(
             &mut state,
             "nas.local",

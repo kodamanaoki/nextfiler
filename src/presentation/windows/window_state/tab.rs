@@ -73,6 +73,11 @@ pub struct Tab {
     /// failure of the navigation target on the folder being displayed. It is a pair so that a
     /// stale value is not misused for another job.
     pub in_flight_listing_path: Option<(JobId, crate::domain::virtual_path::VirtualPath)>,
+    /// The file system the listing job runs on, as a pair with its `JobId` (#3058). The rebinding
+    /// after a reconnection uses it to tell whether a tab moving into the endpoint is reading the
+    /// retired instance (cancel the move) or the current one (leave it alone). Held weakly, so that
+    /// a stale note never keeps a released file system alive.
+    pub in_flight_listing_fs: Option<(JobId, std::sync::Weak<dyn crate::domain::FileSystem>)>,
     /// The mark of a listing job that continuous path sync (#1432) submitted to this tab. Even on
     /// completion, it is not made the origin of following (making it the origin would let the
     /// followed side chase the opposite side again and go back and forth).
@@ -603,6 +608,7 @@ impl Tab {
             pending_advance_landing: None,
             in_flight_listing: None,
             in_flight_listing_path: None,
+            in_flight_listing_fs: None,
             nav_sync_job: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),
