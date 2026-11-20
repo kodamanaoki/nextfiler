@@ -23,7 +23,7 @@
 //! connection session a transfer returns.
 
 use super::tab::Tab;
-use super::{NavigationController, WindowState};
+use super::{NavigationController, StatusUiController, WindowState};
 use crate::application::removable_drives::drive_letter_of_path;
 use crate::domain::auth::ServiceType;
 use crate::domain::connection_profile::ConnectionProfile;
@@ -205,6 +205,9 @@ fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option
 /// the change to itself and posts it to the others as [`AppMessage::HeldFsChanged`]; the receiving
 /// side is [`FsInvalidationController::apply`].
 ///
+/// The kinds that change a cloud sign-in state (a sign-out, a sign-in, a lost session) also make
+/// the receiving window refresh its cloud status icons (#3141).
+///
 /// [`AppMessage::HeldFsChanged`]: crate::presentation::windows::main_window::app_message::AppMessage::HeldFsChanged
 #[derive(Debug, Clone)]
 pub enum HeldFsChange {
@@ -215,6 +218,13 @@ pub enum HeldFsChange {
     LoggedOut(ServiceType),
     /// Endpoints were re-registered (#2877; rebound in place).
     Reconnected(Vec<ConnectionProfile>),
+    /// A cloud service was signed in to (#3141). No tab moves; the window only refreshes its
+    /// cloud status icons, which read the shared authentication service.
+    SignedIn(ServiceType),
+    /// A cloud service's session was lost by a failed background token refresh (#3141). Unlike
+    /// [`LoggedOut`](Self::LoggedOut) the tabs stay put (the reason is in
+    /// `handle_token_refresh_failed`); the window only refreshes its cloud status icons.
+    SessionLost(ServiceType),
 }
 
 /// The windows other than `origin` among `all` (the destinations of a [`HeldFsChange`]). The
@@ -273,11 +283,33 @@ impl FsInvalidationController {
             HeldFsChange::Disconnected(gone) => {
                 Self::invalidate(state, window, &FsInvalidation::Endpoints(gone.clone()));
             }
-            HeldFsChange::LoggedOut(service) => Self::sweep_logged_out(state, window, *service),
+            HeldFsChange::LoggedOut(service) => {
+                Self::sweep_logged_out(state, window, *service);
+                // The cloud status icons read the shared authentication service, but only a
+                // status-bar refresh redraws them, and the sweep refreshes nothing when this
+                // window's active tab is elsewhere (#3141).
+                StatusUiController::update_status_bar(state);
+            }
             HeldFsChange::Reconnected(reconnected) => {
                 Self::rebind_in_place(state, reconnected, None);
             }
+            HeldFsChange::SignedIn(_) | HeldFsChange::SessionLost(_) => {
+                StatusUiController::update_status_bar(state);
+            }
         }
+    }
+
+    /// Tells the other windows that `service` was signed in to in `window`, so that their cloud
+    /// status icons follow (#3141). The window where it happened refreshes its own.
+    pub fn notify_signed_in(window: HWND, service: ServiceType) {
+        Self::post_to_other_windows(window, &HeldFsChange::SignedIn(service));
+    }
+
+    /// Tells the other windows that `service`'s session was lost in `window` by a failed token
+    /// refresh, so that their cloud status icons follow (#3141). The window where it happened
+    /// refreshes its own.
+    pub fn notify_session_lost(window: HWND, service: ServiceType) {
+        Self::post_to_other_windows(window, &HeldFsChange::SessionLost(service));
     }
 
     /// Posts `change` to every window other than `origin`.
@@ -934,6 +966,93 @@ mod tests {
             Some(TagColor::Red),
             "a receiving window does not carry the settings over a second time"
         );
+    }
+
+    /// A window whose cloud status icons show every service as connected — the stale state a
+    /// window is left in when it misses a refresh. The test state's authentication services hold
+    /// no service, so a refresh turns every icon off.
+    fn window_with_stale_cloud_icons() -> WindowState {
+        use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
+        let mut state = create_test_state();
+        state.ui.ui_components.cloud_status_icons =
+            Some(CloudStatusIcons::detached_for_test([true; 6]));
+        state
+    }
+
+    fn cloud_icons_of(state: &WindowState) -> [bool; 6] {
+        state
+            .ui
+            .ui_components
+            .cloud_status_icons
+            .as_ref()
+            .expect("the test window has cloud status icons")
+            .connected()
+    }
+
+    /// **Signing out in one window refreshes the cloud status icons of the other windows**
+    /// (#3141). The other window's active tab is local, so the sweep moves nothing there and
+    /// nothing else refreshes its status bar; without the refresh in `apply` the icon keeps
+    /// showing the service as connected.
+    #[test]
+    fn sign_out_refreshes_the_cloud_status_icons_of_every_window() {
+        take_posted();
+        let mut origin = create_test_state();
+        let mut other = window_with_stale_cloud_icons();
+
+        FsInvalidationController::invalidate_logged_out(
+            &mut origin,
+            ORIGIN,
+            ServiceType::GoogleDrive,
+        );
+        deliver_posted(&mut other);
+
+        assert_eq!(cloud_icons_of(&other), [false; 6]);
+    }
+
+    /// **Signing in, and losing a session to a failed token refresh, in one window refresh the
+    /// cloud status icons of the other windows** (#3141). Only the window that ran the sign-in
+    /// handles `LoginSuccess`, and only the one that owns the refresh timer handles
+    /// `TokenRefreshFailed`.
+    #[test]
+    fn sign_in_and_session_loss_refresh_the_cloud_status_icons_of_every_window() {
+        for notify in [
+            FsInvalidationController::notify_signed_in,
+            FsInvalidationController::notify_session_lost,
+        ] {
+            take_posted();
+            let mut other = window_with_stale_cloud_icons();
+
+            notify(ORIGIN, ServiceType::Dropbox);
+            deliver_posted(&mut other);
+
+            assert_eq!(cloud_icons_of(&other), [false; 6]);
+        }
+    }
+
+    /// A sign-in and a lost session are posted to every other window and not to the one where
+    /// they happened, which has refreshed its own icons (#3141).
+    #[test]
+    fn sign_in_and_session_loss_are_posted_to_the_other_windows_only() {
+        for (notify, expected) in [
+            (
+                FsInvalidationController::notify_signed_in as fn(HWND, ServiceType),
+                "SignedIn(Box)",
+            ),
+            (
+                FsInvalidationController::notify_session_lost,
+                "SessionLost(Box)",
+            ),
+        ] {
+            take_posted();
+            notify(ORIGIN, ServiceType::Box);
+            let posted = take_posted();
+            assert_eq!(posted.len(), 1, "one post for one other window");
+            let (hwnd, AppMessage::HeldFsChanged { change }) = &posted[0] else {
+                panic!("only HeldFsChanged is posted");
+            };
+            assert_eq!(*hwnd, OTHER);
+            assert_eq!(format!("{change:?}"), expected);
+        }
     }
 
     /// The window where the operation happened is not among the destinations — it applies the

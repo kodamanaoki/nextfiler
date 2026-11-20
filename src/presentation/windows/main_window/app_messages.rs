@@ -247,6 +247,11 @@ unsafe fn handle_token_refresh_failed(
         // changes
         StatusUiController::update_status_bar(state);
     }
+    // The cleared file system and the lost token are shared, so the other windows' icons must
+    // follow too; only the window that owns the refresh timer gets here (#3141).
+    crate::presentation::windows::window_state::FsInvalidationController::notify_session_lost(
+        hwnd, service,
+    );
     LRESULT(0)
 }
 
@@ -1386,6 +1391,11 @@ pub unsafe fn handle(
     /// OneDrive for Business is included in the SharePoint sign-in, so a standalone LoginSuccess
     /// never arrives.
     fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
+        // The authentication service is shared, so the other windows are signed in too, but only
+        // this window handles `LoginSuccess`; their cloud status icons follow by the post (#3141).
+        crate::presentation::windows::window_state::FsInvalidationController::notify_signed_in(
+            hwnd, service,
+        );
         match service {
             ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
             ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
