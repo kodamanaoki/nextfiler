@@ -806,8 +806,7 @@ impl Navigator {
         // if it names a file, the parent is listed instead and the file is focused, the same
         // result as `IpcCommand::ShowItems`. The check costs one round trip, so only a flagged
         // first listing of a new tab pays it.
-        let (requested, target_name) = match (req.file_opens_parent
-            && req.kind == NavKind::Settle)
+        let (requested, target_name) = match (req.file_opens_parent && req.kind == NavKind::Settle)
             .then(|| Self::file_argument_target(&req.path, &req.fs))
             .flatten()
         {
@@ -900,7 +899,14 @@ impl Navigator {
             return None;
         }
         let resolved = fs.resolve_virtual_path(listing_path);
-        Some((resolved.parent()?, resolved.file_name()?))
+        let parent = resolved.parent()?;
+        // The parent must still be a location of the same kind, which `fs` can list. A Google
+        // Drive item whose chain could not be completed is a single segment, and its `parent()` is
+        // the `cloud://` section heading — another file system, which `fs` cannot list.
+        if std::mem::discriminant(&parent) != std::mem::discriminant(&resolved) {
+            return None;
+        }
+        Some((parent, resolved.file_name()?))
     }
 
     /// Settles the navigator state (`current_fs` / `current_path` / history).
@@ -3848,7 +3854,14 @@ mod tests {
                 .get(path)
                 .copied()
                 .ok_or_else(|| AppError::PathNotFound(path.display().to_string()))?;
-            Ok(FileItem::new("x".into(), path.to_path_buf(), kind, 0, None, 0))
+            Ok(FileItem::new(
+                "x".into(),
+                path.to_path_buf(),
+                kind,
+                0,
+                None,
+                0,
+            ))
         }
     }
 
@@ -3889,8 +3902,9 @@ mod tests {
         }
     }
 
-    /// A folder, a kind that is not settled as a file, and a failed lookup all keep the argument as
-    /// a location (#3147). A search location is never looked up.
+    /// A folder, a kind that is not settled as a file, a failed lookup, and a file whose parent is
+    /// another kind of location all keep the argument as a location (#3147). A search location is
+    /// never looked up.
     ///
     /// Fails when: the decision redirects on anything but a definite file — a folder argument
     /// would open its parent, and a failed lookup would hide the listing's own error.
@@ -3905,10 +3919,20 @@ mod tests {
             FileType::ShellNamespace,
         ] {
             let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&path, kind)]));
-            assert_eq!(Navigator::file_argument_target(&path, &fs), None, "{kind:?}");
+            assert_eq!(
+                Navigator::file_argument_target(&path, &fs),
+                None,
+                "{kind:?}"
+            );
         }
         let failing: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[]));
         assert_eq!(Navigator::file_argument_target(&path, &failing), None);
+
+        // A Google Drive file whose ancestor chain was not completed: its parent is the `cloud://`
+        // section, which the Drive file system cannot list.
+        let orphan = VirtualPath::from_string("gdrive://1a2B3c4D5e");
+        let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&orphan, FileType::File)]));
+        assert_eq!(Navigator::file_argument_target(&orphan, &fs), None);
 
         let search = VirtualPath::from_string("search://file:///C:/dir?q=foo");
         let fs = Arc::new(KindTableFs::new(&[]));
