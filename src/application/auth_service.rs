@@ -274,7 +274,8 @@ impl AuthService {
     }
 
     /// Attempts a token refresh in the background
-    /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed.
+    /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed — or if
+    /// it failed after the token it was for had already been replaced (nothing was lost).
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
         // Phase of checking the current token state (minimizing the lock)
         let (rt, refreshed_access_token) = {
@@ -308,7 +309,13 @@ impl AuthService {
                     Ok(true)
                 }
                 Err(e) => {
-                    *self.lock_token()? = None; // Discard the session on failure
+                    // Discard the session on failure — but only the one this refresh was for. If
+                    // a new sign-in (or an on-demand refresh) stored another token meanwhile, the
+                    // stale failure is not reported at all: the caller would tear the windows
+                    // down over that live session (#3151 review).
+                    if !self.replace_if_current(&refreshed_access_token, None)? {
+                        return Ok(false);
+                    }
                     Err(AppError::AuthenticationError(ErrorDetail::Localized {
                         key: "error-detail-background-refresh-failed",
                         args: vec![("message", e.as_detail())],
@@ -1360,10 +1367,13 @@ mod tests {
         ) -> Result<AuthToken, AppError> {
             let mut logins = self.logins.lock().unwrap();
             *logins += 1;
+            // The first session is due for a refresh (so the background route refreshes it); the
+            // ones signed in meanwhile are not.
+            let lifetime = if *logins == 1 { 300 } else { 3600 };
             Ok(AuthToken {
                 access_token: format!("at-{logins}"),
                 refresh_token: Some("rt".to_string()),
-                expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                expires_at: Some(SystemTime::now() + Duration::from_secs(lifetime)),
                 user_display_name: None,
                 user_email: None,
                 organization_name: None,
@@ -1383,47 +1393,62 @@ mod tests {
         }
     }
 
-    /// **A failed `force_refresh` leaves alone a token stored while it was on the network, and
-    /// announces nothing** (#3151 self-review). Dropping it would sign out a live session, and
-    /// announcing it would clear the windows' file system and stop the refresh timer while the
-    /// icons still read "connected". The new token keeps the old refresh token on purpose: some
-    /// providers do not rotate it, so it cannot tell the sessions apart.
+    /// **A refresh that fails after a new token was stored leaves that token alone and reports
+    /// nothing** (#3151 self-review and review). Dropping it would sign out a live session, and
+    /// reporting the failure — the listener for `force_refresh`, an `Err` for the background
+    /// route, whose caller posts `TokenRefreshFailed` — would clear the windows' file system and
+    /// stop the refresh timer while the icons still read "connected". The new token keeps the old
+    /// refresh token on purpose: some providers do not rotate it, so it cannot tell the sessions
+    /// apart.
     #[test]
-    fn force_refresh_failure_keeps_a_token_stored_meanwhile() {
-        let provider = Arc::new(MockSignInDuringRefreshProvider {
-            service: OnceLock::new(),
-            logins: Mutex::new(0),
-        });
-        let config = AuthConfig {
-            client_id: "c".to_string(),
-            client_secret: None,
-            tenant_id: "t".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::SharePoint,
-        };
-        let svc = Arc::new(AuthService::new(
-            Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
-            Arc::new(MockStorage::default()),
-            config,
-        ));
-        provider.service.set(Arc::downgrade(&svc)).unwrap();
-        svc.start_login(None).unwrap();
-        let count = Arc::new(Mutex::new(0usize));
-        let counted = Arc::clone(&count);
-        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+    fn a_failed_refresh_keeps_a_token_stored_meanwhile() {
+        type Route = fn(&AuthService) -> Result<(), AppError>;
+        let routes: [(&str, Route); 2] = [
+            ("force_refresh", |svc| svc.force_refresh().map(|_| ())),
+            ("try_background_refresh", |svc| {
+                svc.try_background_refresh().map(|_| ())
+            }),
+        ];
+        for (route, run) in routes {
+            let provider = Arc::new(MockSignInDuringRefreshProvider {
+                service: OnceLock::new(),
+                logins: Mutex::new(0),
+            });
+            let config = AuthConfig {
+                client_id: "c".to_string(),
+                client_secret: None,
+                tenant_id: "t".to_string(),
+                scopes: vec![],
+                service_type: ServiceType::SharePoint,
+            };
+            let svc = Arc::new(AuthService::new(
+                Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
+                Arc::new(MockStorage::default()),
+                config,
+            ));
+            provider.service.set(Arc::downgrade(&svc)).unwrap();
+            svc.start_login(None).unwrap();
+            let count = Arc::new(Mutex::new(0usize));
+            let counted = Arc::clone(&count);
+            svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
 
-        assert!(svc.force_refresh().is_err());
+            let result = run(&svc);
 
-        assert!(
-            svc.is_authenticated().unwrap(),
-            "the new session was dropped"
-        );
-        assert_eq!(svc.get_access_token().unwrap(), "at-2");
-        assert_eq!(
-            *count.lock().unwrap(),
-            0,
-            "announced a loss over a live session"
-        );
+            assert_eq!(
+                *provider.logins.lock().unwrap(),
+                2,
+                "{route}: no refresh ran"
+            );
+            assert!(
+                svc.is_authenticated().unwrap(),
+                "{route}: the new session was dropped"
+            );
+            assert_eq!(svc.get_access_token().unwrap(), "at-2", "{route}");
+            assert_eq!(*count.lock().unwrap(), 0, "{route}: announced a loss");
+            if route == "try_background_refresh" {
+                assert!(result.is_ok(), "{route}: reported a stale failure");
+            }
+        }
     }
 
     /// Its first refresh runs `meanwhile` on the service (another refresh landing while this one

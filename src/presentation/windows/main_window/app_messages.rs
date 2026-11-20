@@ -268,15 +268,15 @@ fn session_is_live(auth: Option<&crate::application::auth_service::AuthService>)
 }
 
 /// The receiving side of [`AppMessage::OnDemandSessionLost`] (#3151), run by **every** window:
-/// the same teardown as a failed background refresh, in this window only (every window gets its
-/// own message, so nothing is relayed), unless the session is live again by now.
+/// clears the service's file system and redraws this window's status bar (every window gets its
+/// own message, so nothing is relayed), unless the session is live again by now. Unlike a failed
+/// background refresh it leaves the refresh timer running (the reason is below).
 ///
 /// [`AppMessage::OnDemandSessionLost`]: crate::presentation::windows::main_window::app_message::AppMessage::OnDemandSessionLost
 ///
 /// # Safety
-/// Unsafe because it uses Win32 APIs and raw pointers.
+/// Unsafe because it dereferences the raw `WindowState` pointer.
 unsafe fn handle_on_demand_session_lost(
-    hwnd: HWND,
     state_ptr: *mut WindowState,
     service: ServiceType,
 ) -> LRESULT {
@@ -291,7 +291,13 @@ unsafe fn handle_on_demand_session_lost(
         );
         return LRESULT(0);
     }
-    unsafe { tear_down_lost_session(hwnd, state, service) };
+    // The refresh timer is left running (#3151 review). If the user signs in again — in any
+    // window — before its next tick, that tick refreshes the new session, as it did before this
+    // route existed; if not, the tick finds no token and the background failure route stops it.
+    // Stopping it here would leave the service without a background refresh after a sign-in from
+    // a window other than the primary, which starts a timer only on itself (#3142).
+    clear_service_fs(state, service);
+    StatusUiController::update_status_bar(state);
     LRESULT(0)
 }
 
@@ -308,14 +314,28 @@ unsafe fn handle_token_refresh_failed(
     err: &AppError,
 ) -> LRESULT {
     log::error!(
-        "{} token refresh failed; the session is gone: {}",
+        "{} background token refresh failed: {}",
         service_log_label(service),
         err
     );
 
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
-        unsafe { tear_down_lost_session(hwnd, state, service) };
+        clear_service_fs(state, service);
+        // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap,
+        // this is not the user's intention and can also happen on a temporary network hiccup. If
+        // the location that was open were folded away on its own, the user would have to navigate
+        // back by hand after signing in again. Even while the old FS is still held, the token is
+        // gone, so operations stop with an authentication error.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(hwnd),
+                service_refresh_timer_id(service),
+            )
+        };
+        // The icon disappears automatically in update_state() when the cloud connection state
+        // changes
+        StatusUiController::update_status_bar(state);
     }
     // The cleared file system and the lost token are shared, so the other windows' icons must
     // follow too; only the window that ran the refresh (the primary one, or the window promoted
@@ -324,28 +344,6 @@ unsafe fn handle_token_refresh_failed(
         hwnd, service,
     );
     LRESULT(0)
-}
-
-/// Tears a lost session down in one window: clears the service's file system, stops this
-/// window's refresh timer for it, and redraws the status bar (its cloud icons).
-///
-/// # Safety
-/// Unsafe because it calls Win32 `KillTimer`.
-unsafe fn tear_down_lost_session(hwnd: HWND, state: &mut WindowState, service: ServiceType) {
-    clear_service_fs(state, service);
-    // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap, this
-    // is not the user's intention and can also happen on a temporary network hiccup. If the
-    // location that was open were folded away on its own, the user would have to navigate back by
-    // hand after signing in again. Even while the old FS is still held, the token is gone, so
-    // operations stop with an authentication error.
-    let _ = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::KillTimer(
-            Some(hwnd),
-            service_refresh_timer_id(service),
-        )
-    };
-    // The icon disappears automatically in update_state() when the cloud connection state changes
-    StatusUiController::update_status_bar(state);
 }
 
 /// # Safety
@@ -813,7 +811,7 @@ pub unsafe fn handle(
                 handle_token_refresh_failed(hwnd, state_ptr, service, &err);
             },
             AppMessage::OnDemandSessionLost(service) => unsafe {
-                handle_on_demand_session_lost(hwnd, state_ptr, service);
+                handle_on_demand_session_lost(state_ptr, service);
             },
 
             // --- Synchronous messages (SendMessage) ---
