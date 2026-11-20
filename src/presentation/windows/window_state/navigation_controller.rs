@@ -2047,6 +2047,23 @@ impl NavigationController {
         {
             NavigationController::remember_tab_cursor(state, pane_index, active_tab_index);
         }
+        // #3046 (PR#3143 review): discard the drive-cycle request still waiting for its worker's
+        // answer. The answer was computed from the place this pane is leaving, and until the new
+        // listing completes the pane still reports that place, so the check in
+        // `finish_cycle_drive` alone would let a late answer cancel this move and jump to a drive.
+        // Advancing the number drops the answer on arrival. Same pane only, and not on a same-path
+        // re-listing (`Replace`), for the same reasons as #1054 / #1106 below. The cycle's own move
+        // clears the request before it gets here.
+        if moves_elsewhere
+            && state
+                .ui
+                .drive_cycle_pending
+                .as_ref()
+                .is_some_and(|request| request.pane_index == pane_index)
+        {
+            state.ui.drive_cycle_pending = None;
+            state.ui.drive_cycle_seq = state.ui.drive_cycle_seq.wrapping_add(1);
+        }
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -3131,6 +3148,58 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
             "an answer for a location the pane has left must not navigate"
+        );
+    }
+
+    /// A move requested while the cycle's answer is in flight wins, even before its listing
+    /// completes (PR#3143 review). Until then the pane still reports the old place, so the
+    /// location check alone would pass and the late answer would cancel the new listing.
+    ///
+    /// Fails when: `request_navigation` does not invalidate the pending drive cycle of its pane
+    /// (`E:\` would be requested after `C:\test`, cancelling it).
+    #[test]
+    fn a_new_move_invalidates_the_pending_drive_cycle() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        NavigationController::cycle_drive(&mut state, window, true);
+        let request = state
+            .ui
+            .drive_cycle_pending
+            .clone()
+            .expect("the key press leaves a request in flight");
+
+        NavigationController::navigate_to_path(
+            &mut state,
+            window,
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\test")),
+            None,
+        );
+        let first = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the new move is submitted");
+        assert_eq!(first, VirtualPath::from_physical(PathBuf::from("C:\\test")));
+        assert!(state.ui.drive_cycle_pending.is_none());
+        assert_eq!(
+            *state.ui.pane_manager.panes[0].get_current_path(),
+            request.origin,
+            "precondition: the listing has not completed, so the pane still reports the origin"
+        );
+
+        NavigationController::finish_cycle_drive(
+            &mut state,
+            window,
+            request.seq,
+            request.pane_index,
+            request.origin.clone(),
+            "E:\\".to_string(),
+        );
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the late cycle answer must not replace the move the user asked for afterwards"
         );
     }
 
