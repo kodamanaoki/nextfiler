@@ -212,14 +212,32 @@ impl ItemListView {
 
     /// The node handle currently selected (focused) by the user. The equivalent of the native
     /// TreeView's `get_selected_item`.
+    ///
+    /// While a right-click menu borrows the highlight (#3044) this is the **committed** selection,
+    /// not the right-clicked node: everything that notes the selection to put it back later (the
+    /// watch diff, the async expansion, the "keep the current selection" rule of the path lookup)
+    /// must see the place the pane is on. The menu's own target is [`Self::menu_target_node`].
     pub fn selected_node(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
+        if let Some(borrowed) = state.tree.context_select {
+            return borrowed.prev_node;
+        }
         let index = state.selection.current()?;
         state
             .model
             .as_deref()
             .and_then(|m| m.as_tree())?
             .node_at_visible(index)
+    }
+
+    /// The node the selection-based items of the tree's menu act on (#3044): the right-clicked
+    /// node while a mouse menu is open, otherwise the selected node (the keyboard menu and the
+    /// palette).
+    pub fn menu_target_node(&self) -> Option<usize> {
+        let borrowed = unsafe { state_mut(self.handle) }
+            .and_then(|s| s.tree.context_select)
+            .map(|c| c.pressed);
+        borrowed.or_else(|| self.selected_node())
     }
 
     /// Applies the resolved real icon of node `node` (called from the parent when role resolution
@@ -326,12 +344,29 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // A programmatic selection while a right-click menu is open wins over the selection the
-        // menu borrowed (#3044): the menu must not put its old node back over it.
-        state.tree.context_select = None;
         let tree = state.model.as_deref().and_then(|m| m.as_tree());
         let filtered = tree.is_some_and(|t| t.filter_query().is_some());
-        let Some(index) = tree.and_then(|t| t.visible_index_of(node)) else {
+        let index = tree.and_then(|t| t.visible_index_of(node));
+        // While a right-click menu borrows the highlight (#3044), a programmatic selection is the
+        // committed one: it is recorded for the menu to put back when it closes, and the highlight
+        // stays on the node the menu is for. Selecting the highlight here instead would either
+        // retarget the open menu's items or — when the caller re-selects what `selected_node`
+        // answered — be undone by the restore.
+        if let Some(borrowed) = state.tree.context_select.as_mut() {
+            match index {
+                Some(_) => {
+                    borrowed.prev_node = Some(node);
+                    borrowed.prev_last = Some(node);
+                }
+                None if filtered => {
+                    borrowed.prev_node = None;
+                    borrowed.prev_last = None;
+                }
+                None => {}
+            }
+            return;
+        }
+        let Some(index) = index else {
             // If the target is out of view because of filtering (#1447), do not leave the previous
             // selection. Leaving it would make the highlight disagree with the current location,
             // and clicking that row would not navigate because it equals `last_selected_node`.

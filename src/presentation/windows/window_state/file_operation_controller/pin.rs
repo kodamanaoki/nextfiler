@@ -48,14 +48,15 @@ impl FileOperationController {
     }
 
     /// Right-click a pin node in the tree, then "Remove Pin". Unpins by the node's real path
-    /// (canonical URL).
+    /// (canonical URL). The node is the menu's target (#3044) — the right-clicked node is only
+    /// highlighted while the menu is open, not selected.
     pub fn handle_unpin_tree_node(state: &mut WindowState, _window: HWND) {
         let Some(node) = state
             .ui
             .tree_view_state
             .view
             .as_ref()
-            .and_then(|tv| tv.selected_node())
+            .and_then(|tv| tv.menu_target_node())
         else {
             return;
         };

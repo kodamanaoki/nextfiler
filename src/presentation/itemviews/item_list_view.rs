@@ -1251,19 +1251,25 @@ struct TreeUiState {
     /// [`arm_tree_context_select`] while the menu is open and taken back by
     /// [`finish_tree_context_select`] when it closes; `None` otherwise.
     ///
-    /// A programmatic [`ItemListView::select_node`] during the menu clears it — the selection then
-    /// belongs to whoever set it (for example the tree following the active pane), and putting
-    /// the old node back would undo that.
+    /// While it is set, the highlight (and `selection`) is the pressed node, but the **committed**
+    /// selection is the one recorded here: [`ItemListView::selected_node`] answers it, and a
+    /// programmatic [`ItemListView::select_node`] rewrites it instead of the highlight. The parent
+    /// keeps re-selecting through those two while the menu's modal loop runs — the watch diff
+    /// notes `selected_node`, rebuilds the children and selects that place again by its new handle
+    /// — and if they saw the borrowed node, the borrow would become the committed selection.
     context_select: Option<ContextSelect>,
 }
 
 /// What the tree's selection was before a right-click menu borrowed it (#3044).
 #[derive(Clone, Copy)]
 struct ContextSelect {
-    /// The node that was selected (`None` = nothing was selected).
+    /// The node the menu is for (the borrowed highlight).
+    pressed: usize,
+    /// The committed selection (`None` = nothing was selected). Updated by a programmatic
+    /// `select_node` during the menu, and put back when the menu closes.
     prev_node: Option<usize>,
-    /// `TreeUiState::last_selected_node` at that time. Restored as it was so that the next user
-    /// selection is compared against the same baseline as before the menu.
+    /// `TreeUiState::last_selected_node` that goes with `prev_node`. Restored with it so that the
+    /// next user selection is compared against the committed baseline.
     prev_last: Option<usize>,
 }
 
@@ -3953,8 +3959,6 @@ fn ensure_filter_focus(state: &mut ViewState) {
     }
 }
 
-/// The node handle of the currently highlighted selection (tree mode only; `None` for flat mode
-/// or no selection).
 /// Lends the tree's selection to a mouse right-click menu (#3044). Returns whether it did, in
 /// which case the caller must call [`finish_tree_context_select`] after the menu closes.
 ///
@@ -3962,11 +3966,14 @@ fn ensure_filter_focus(state: &mut ViewState) {
 ///
 /// In the tree a selection change is a navigation (`ILVN_TREE_SELECTION_CHANGED`). Selecting the
 /// pressed row the way the list does moved the current pane there before the menu even opened,
-/// so "Open in Other Pane" ended with both panes on the same folder. Not selecting at all is not
-/// an option either: "Open in New Tab", "Open in Other Pane" and "Remove Pin" act on the selected
-/// node, and #1742 relies on it being the pressed node. So the pressed node is selected only for
-/// the life of the menu — `last_selected_node` moves with it, so nothing is notified — and the
-/// previous selection comes back afterwards, the way Explorer's navigation pane does it.
+/// so "Open in Other Pane" ended with both panes on the same folder. So the pressed node only
+/// takes the highlight for the life of the menu — `last_selected_node` moves with it, so nothing
+/// is notified — and becomes the menu target that "Open in New Tab", "Open in Other Pane" and
+/// "Remove Pin" act on (`menu_target_node`, #1742). The committed selection stays in the record:
+/// `selected_node` answers it and `select_node` rewrites it, so the parent's re-selection while
+/// the menu's modal loop runs (the watch diff, the async expansion) keeps following the current
+/// location rather than the borrowed node. It comes back as the highlight when the menu closes,
+/// the way Explorer's navigation pane does it.
 ///
 /// Only the tree and only a mouse origin. From the keyboard (`lparam` = -1) the menu is for the
 /// selected node already. A point on no row is the margin menu, which has no node to select.
@@ -3995,6 +4002,7 @@ fn arm_tree_context_select(hwnd: HWND, state: &mut ViewState, lparam: LPARAM) ->
         return false;
     };
     state.tree.context_select = Some(ContextSelect {
+        pressed: node,
         prev_node: current_selected_node(state),
         prev_last: state.tree.last_selected_node,
     });
@@ -4006,10 +4014,9 @@ fn arm_tree_context_select(hwnd: HWND, state: &mut ViewState, lparam: LPARAM) ->
 
 /// Gives the selection borrowed by [`arm_tree_context_select`] back (#3044). Nothing is notified.
 ///
-/// If a programmatic selection happened while the menu was open, the record is already gone and
-/// the selection is left as that caller set it. If the previous node was collapsed away in the
-/// meantime, the selection lands on its nearest visible ancestor
-/// ([`restore_selection_to_node`]).
+/// What comes back is the committed selection as it stands now: a programmatic `select_node`
+/// during the menu has already rewritten the record. If that node was collapsed away in the
+/// meantime, the selection lands on its nearest visible ancestor ([`restore_selection_to_node`]).
 fn finish_tree_context_select(state: &mut ViewState) {
     let Some(prev) = state.tree.context_select.take() else {
         return;
@@ -4028,6 +4035,9 @@ fn finish_tree_context_select(state: &mut ViewState) {
     }
 }
 
+/// The node handle of the currently highlighted selection (tree mode only; `None` for flat mode
+/// or no selection). While a right-click menu borrows the selection (#3044) this is the borrowed
+/// node; [`ItemListView::selected_node`] answers the committed one instead.
 fn current_selected_node(state: &ViewState) -> Option<usize> {
     let idx = state.selection.current()?;
     state
@@ -7011,11 +7021,19 @@ mod tests {
     struct TreeMenuProbe {
         /// How many `ILVN_TREE_SELECTION_CHANGED` notifications arrived (each one navigates).
         selection_notifies: usize,
-        /// The selected node of the view at each `WM_CONTEXTMENU` the host received.
+        /// The highlighted node of the view at each `WM_CONTEXTMENU` the host received.
         menus: Vec<Option<usize>>,
+        /// `selected_node()` (the committed selection) at each `WM_CONTEXTMENU`.
+        committed: Vec<Option<usize>>,
+        /// `menu_target_node()` (what the menu's selection-based items act on) at each
+        /// `WM_CONTEXTMENU`.
+        targets: Vec<Option<usize>>,
         /// A node to select programmatically from inside the menu (stands in for the tree
         /// following the active pane while the menu is open).
         select_during_menu: Option<usize>,
+        /// Re-select whatever `selected_node()` answers from inside the menu — the shape of the
+        /// watch diff (`apply_tree_batches`: note the selection, rebuild, select it again).
+        reselect_during_menu: bool,
     }
 
     thread_local! {
@@ -7042,15 +7060,22 @@ mod tests {
             }
             WM_CONTEXTMENU => {
                 let view = HWND(wparam.0 as *mut core::ffi::c_void);
+                // Borrow the window without owning it (dropping an `ItemListView` destroys it).
+                let borrowed = std::mem::ManuallyDrop::new(ItemListView { handle: view });
                 let selected = unsafe { state_mut(view) }.and_then(|s| current_selected_node(s));
-                let select = TREE_MENU_PROBE.with(|p| {
+                let committed = borrowed.selected_node();
+                let target = borrowed.menu_target_node();
+                let (select, reselect) = TREE_MENU_PROBE.with(|p| {
                     let mut p = p.borrow_mut();
                     p.menus.push(selected);
-                    p.select_during_menu.take()
+                    p.committed.push(committed);
+                    p.targets.push(target);
+                    (p.select_during_menu.take(), p.reselect_during_menu)
                 });
                 if let Some(node) = select {
-                    // Borrow the window without owning it (dropping an `ItemListView` destroys it).
-                    let borrowed = std::mem::ManuallyDrop::new(ItemListView { handle: view });
+                    borrowed.select_node(node);
+                }
+                if reselect && let Some(node) = borrowed.selected_node() {
                     borrowed.select_node(node);
                 }
                 LRESULT(0)
@@ -7194,12 +7219,14 @@ mod tests {
         );
     }
 
-    /// While the tree's menu is open, the right-clicked node is the selected one (#3044 / #1742).
-    /// "Open in New Tab", "Open in Other Pane" and "Remove Pin" act on the selected node, so if the
-    /// fix stopped selecting it they would act on the current location instead.
+    /// While the tree's menu is open, the right-clicked node is highlighted and is the menu target,
+    /// while the committed selection stays on the current location (#3044 / #1742). "Open in New
+    /// Tab", "Open in Other Pane" and "Remove Pin" act on the menu target, so a wrong target makes
+    /// them act on the current location; a committed selection that followed the highlight is
+    /// what everything that re-selects during the menu would carry forward.
     #[test]
     fn tree_right_click_menu_sees_pressed_node_selected() {
-        let (host, view, [_, b, _]) = tree_menu_fixture();
+        let (host, view, [a, b, _]) = tree_menu_fixture();
         right_click(&view, tree_row_point(&view, b, false));
         let probe = take_probe();
         unsafe {
@@ -7208,7 +7235,81 @@ mod tests {
         assert_eq!(
             probe.menus,
             vec![Some(b)],
-            "the menu did not see the right-clicked node as the selection"
+            "the menu did not highlight the right-clicked node"
+        );
+        assert_eq!(
+            probe.targets,
+            vec![Some(b)],
+            "the menu target is not the right-clicked node"
+        );
+        assert_eq!(
+            probe.committed,
+            vec![Some(a)],
+            "the committed selection followed the right-clicked node"
+        );
+    }
+
+    /// Re-selecting what `selected_node` answers while the menu is open — what the watch diff does
+    /// (`apply_tree_batches` → `restore_selection_after_diff`) when a watched folder changes during
+    /// the menu — does not commit the right-clicked node (#3044 self-review). Had `selected_node`
+    /// answered the highlight, the diff would select the borrowed node for good and the highlight
+    /// would stay off the pane's location.
+    #[test]
+    fn tree_menu_reselect_keeps_the_committed_selection() {
+        let (host, view, [a, b, _]) = tree_menu_fixture();
+        TREE_MENU_PROBE.with(|p| p.borrow_mut().reselect_during_menu = true);
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            after,
+            (Some(a), Some(a)),
+            "a re-selection during the menu committed the right-clicked node"
+        );
+    }
+
+    /// The keyboard menu (`Shift+F10`, `lparam` = -1) borrows nothing (#3044): it is for the
+    /// selected node already, so no highlight moves, nothing is notified and the target is the
+    /// selection.
+    #[test]
+    fn tree_keyboard_context_menu_does_not_borrow() {
+        let (host, view, [a, _, _]) = tree_menu_fixture();
+        unsafe {
+            SendMessageW(
+                view.handle,
+                WM_CONTEXTMENU,
+                Some(WPARAM(view.handle.0 as usize)),
+                Some(LPARAM(0xFFFF_FFFF)),
+            );
+        }
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(a)],
+            "the keyboard menu moved the highlight"
+        );
+        assert_eq!(
+            probe.targets,
+            vec![Some(a)],
+            "the keyboard menu's target is not the selection"
+        );
+        assert_eq!(probe.selection_notifies, 0, "the keyboard menu notified");
+        assert_eq!(
+            after,
+            (Some(a), Some(a)),
+            "the keyboard menu changed the selection"
         );
     }
 

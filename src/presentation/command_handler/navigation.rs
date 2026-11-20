@@ -393,8 +393,9 @@ impl NavigationHandler {
     /// Resolves "the folder under the cursor" (#1418 / #1496). `None` if it is not a folder.
     ///
     /// **Decided by the side that has the focus** (`last_focused_pane`; the same way of choosing as
-    /// commands that "take a target", such as delete and copy). For the tree it is the selected
-    /// node's `VirtualPath` as it is; otherwise the focused row of the active pane is resolved by
+    /// commands that "take a target", such as delete and copy). For the tree it is the menu target's
+    /// `VirtualPath` as it is (the right-clicked node while its menu is open, otherwise the
+    /// selected node — #3044); otherwise the focused row of the active pane is resolved by
     /// [`focused_new_tab_target`] (the same single place as the middle click on the list).
     ///
     /// Shared by "Open in new tab" and "Open in the Other Pane" — if the 2 items lined up in the
@@ -408,7 +409,10 @@ impl NavigationHandler {
         use crate::presentation::windows::window_state::FocusedPane;
 
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-            crate::presentation::windows::window_state::TreeController::get_tree_selected_vpath(
+            // The menu's target, not the selection (#3044): from the tree's mouse menu the
+            // right-clicked node is only highlighted, and the selection stays on the current
+            // location.
+            crate::presentation::windows::window_state::TreeController::get_tree_menu_target_vpath(
                 state,
             )
         } else {

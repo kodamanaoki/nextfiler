@@ -999,6 +999,16 @@ pub trait TreeViewOperation {
     /// The node handle currently selected by the user. The equivalent of the native TreeView's
     /// `get_selected_item`.
     fn selected_node(&self) -> Option<usize>;
+    /// The node the selection-based items of the tree's right-click menu act on (#3044): the
+    /// right-clicked node while a mouse menu is open, otherwise the selected node. While the menu
+    /// is open the right-clicked node is only highlighted — [`selected_node`](Self::selected_node)
+    /// keeps answering the committed selection, so the current location is never moved by it.
+    ///
+    /// The default is the selected node, which is right for a view that never borrows the
+    /// selection for a menu.
+    fn menu_target_node(&self) -> Option<usize> {
+        self.selected_node()
+    }
     /// Reflects the resolved real icon of node `node` (called when the role resolution
     /// completes). `icon` is a pair of the icon index and the shell's overlay index (#898).
     fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef);
