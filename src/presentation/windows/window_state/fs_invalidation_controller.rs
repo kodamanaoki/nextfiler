@@ -489,12 +489,13 @@ impl FsInvalidationController {
     /// old instance (the same type as #1593 review P1). The reason it is discarded even for the
     /// active tab is that `navigate_refresh` skips submission when a listing is in progress.
     ///
-    /// - **A tab of a search result (`search://`) is always rebound.** It becomes a target by being
-    ///   judged by its base, and the search FS is rebuilt on every resolution (a comparison of
-    ///   identity does not hold). The old search FS holds a retired base, so the rebinding itself
-    ///   is needed. If it is active, the search is redone, so **do not call it twice for the same
-    ///   connection** (the connection management's "New" is called only by the caller's
-    ///   `navigate_after_connect`).
+    /// - **A tab of a search result (`search://`) is rebound when its base was replaced.** It
+    ///   becomes a target by being judged by its base, and the search FS is rebuilt on every
+    ///   resolution, so the comparison looks through it to the base it walks
+    ///   (`Navigator::rebind_current_fs`). The old search FS holds a retired base, so the
+    ///   rebinding itself is needed, and if it is active, the search is redone. A reconnection
+    ///   that kept the cached instance leaves it alone (#3058) — every connection made through a
+    ///   connect dialog comes here, and is posted to every window.
     /// - If a tab whose current location is this connection had a move to another place running,
     ///   that move is canceled and becomes a re-listing of the current location. Conversely, **a
     ///   tab whose current location is another place and that is moving into this connection** is
@@ -1377,6 +1378,51 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "no scan is submitted for a background search tab"
+        );
+    }
+
+    /// **An active search tab whose base is still the current instance is not searched again**
+    /// (#3058, self-review). Every connection made through a connect dialog is passed through the
+    /// rebinding and posted to every window, including one that kept the cached instance. The
+    /// search FS is rebuilt on every resolution, so comparing it as it is would always report a
+    /// change: another window's search would redo its remote scan and lose its results.
+    #[test]
+    fn an_active_search_tab_on_an_unchanged_base_is_not_searched_again() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // a re-search would be submitted as a job
+        let search = VirtualPath::Search {
+            base: Box::new(sftp("nas.local", 22)),
+            query: Box::new(SearchQuery::new("report")),
+        };
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+        let placeholder: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, search.clone(), placeholder);
+        // Bind the tab to a search FS built over the current instance, as a listing would.
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[0]
+                .navigator
+                .rebind_current_fs()
+        );
+        let bound = current_fs_of(&state, 0);
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile("nas.local", 22)],
+        );
+
+        assert!(
+            Arc::ptr_eq(&current_fs_of(&state, 0), &bound),
+            "the search FS over the current instance is kept"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[0]
+                .in_flight_listing
+                .is_none(),
+            "the search scan is not redone"
         );
     }
 
