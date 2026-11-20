@@ -50,17 +50,17 @@ impl FileOperationController {
     /// Right-click a pin node in the tree, then "Remove Pin". Unpins by the node's real path
     /// (canonical URL). The node is the menu's target (#3044) — the right-clicked node is only
     /// highlighted while the menu is open, not selected.
+    ///
+    /// From the menu the place comes carried (`TreeViewState::menu_target`): the node may have
+    /// been rebuilt while the menu was open, so it is not re-resolved.
     pub fn handle_unpin_tree_node(state: &mut WindowState, _window: HWND) {
-        let Some(node) = state
-            .ui
-            .tree_view_state
-            .view
-            .as_ref()
-            .and_then(|tv| tv.menu_target_node())
-        else {
-            return;
-        };
-        let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+        let carried = state.ui.tree_view_state.menu_target.take();
+        let vpath = carried.or_else(|| {
+            let tv = state.ui.tree_view_state.view.as_ref()?;
+            let node = tv.menu_target_node()?;
+            state.ui.tree_view_state.item_map.get(&node).cloned()
+        });
+        let Some(vpath) = vpath else {
             return;
         };
         Self::unpin_paths(state, &[vpath.to_canonical_url()]);

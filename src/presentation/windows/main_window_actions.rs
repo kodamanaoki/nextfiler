@@ -1855,6 +1855,9 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| {
+                    // A carried target left by a previous menu whose command never took it must not
+                    // reach a later command (#3044).
+                    state.ui.tree_view_state.menu_target = None;
                     let tv = state.ui.tree_view_state.view.as_ref()?;
                     if tv.get_handle() != hwnd_target {
                         return None;
@@ -2031,6 +2034,19 @@ impl MainWindowActions {
                     // (#1752) lists no band, so its data is `None` and it passes straight through
                     // here to `WM_COMMAND`.
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
+                    // The items that act on "the node" carry the place captured when this menu was
+                    // built (#3044). The node handle may be gone by now — a settings change or a
+                    // watch refresh during the menu's modal loop rebuilds nodes — and re-resolving
+                    // it would act on nothing or on the re-synced current location. The handlers
+                    // take it, and the next tree menu clears anything left over.
+                    state.ui.tree_view_state.menu_target = matches!(
+                        cmd,
+                        menu::IDM_TAB_OPEN_IN_NEW_TAB
+                            | menu::IDM_PANE_OPEN_IN_OTHER
+                            | menu::IDM_UNPIN
+                    )
+                    .then(|| data.as_ref().map(|(_, vpath)| vpath.clone()))
+                    .flatten();
                     // Safe removal (#1495) carries the pressed node's drive in an `AppMessage`.
                     // `WM_COMMAND` can carry only an id, and the target would become the current
                     // drive of the active pane.

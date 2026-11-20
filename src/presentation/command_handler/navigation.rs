@@ -326,7 +326,9 @@ impl NavigationHandler {
     /// [`focused_folder_target`]: Self::focused_folder_target
     fn open_focused_folder_in_new_tab(state: &mut WindowState, window: HWND) {
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+        let Some(target) = Self::take_tree_menu_target(state)
+            .or_else(|| Self::focused_folder_target(state, pane_index))
+        else {
             return;
         };
         unsafe {
@@ -348,10 +350,19 @@ impl NavigationHandler {
     /// [`focused_folder_target`]: Self::focused_folder_target
     fn open_focused_folder_in_other_pane(state: &mut WindowState, window: HWND) {
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+        let Some(target) = Self::take_tree_menu_target(state)
+            .or_else(|| Self::focused_folder_target(state, pane_index))
+        else {
             return;
         };
         NavigationController::open_path_in_other_pane(state, window, target);
+    }
+
+    /// Takes the place a tree right-click menu carried to the chosen item (#3044,
+    /// `TreeViewState::menu_target`). `None` when the command came from anywhere else (the list's
+    /// menu, the palette, a key), which then resolves "the folder under the cursor" as before.
+    fn take_tree_menu_target(state: &mut WindowState) -> Option<VirtualPath> {
+        state.ui.tree_view_state.menu_target.take()
     }
 
     /// Moves the focus to `pane_index` ([`menu::IDM_PANE_FOCUS_OTHER`] /

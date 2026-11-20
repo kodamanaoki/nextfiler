@@ -1271,6 +1271,11 @@ struct ContextSelect {
     /// `TreeUiState::last_selected_node` that goes with `prev_node`. Restored with it so that the
     /// next user selection is compared against the committed baseline.
     prev_last: Option<usize>,
+    /// Whether a programmatic `select_node` during the menu asked for `prev_node` to be scrolled
+    /// into view. `select_node` reveals the node it selects; during the menu it only records the
+    /// node, so the reveal is owed until the menu closes (PR #3158 review) — otherwise a watch diff
+    /// that pushed the current location off screen would leave it there.
+    reveal: bool,
 }
 
 /// The pending state of the sort request from a column header click (#540 Phase 2). [`SortSpec`]
@@ -2985,7 +2990,7 @@ unsafe extern "system" fn dispatch(
                     state_mut(hwnd).is_some_and(|s| arm_tree_context_select(hwnd, s, lparam));
                 let result = DefWindowProcW(hwnd, msg, wparam, lparam);
                 if armed && let Some(state) = state_mut(hwnd) {
-                    finish_tree_context_select(state);
+                    finish_tree_context_select(hwnd, state);
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 }
                 result
@@ -4005,6 +4010,7 @@ fn arm_tree_context_select(hwnd: HWND, state: &mut ViewState, lparam: LPARAM) ->
         pressed: node,
         prev_node: current_selected_node(state),
         prev_last: state.tree.last_selected_node,
+        reveal: false,
     });
     state.selection.select_single(index);
     state.tree.last_selected_node = Some(node);
@@ -4017,7 +4023,7 @@ fn arm_tree_context_select(hwnd: HWND, state: &mut ViewState, lparam: LPARAM) ->
 /// What comes back is the committed selection as it stands now: a programmatic `select_node`
 /// during the menu has already rewritten the record. If that node was collapsed away in the
 /// meantime, the selection lands on its nearest visible ancestor ([`restore_selection_to_node`]).
-fn finish_tree_context_select(state: &mut ViewState) {
+fn finish_tree_context_select(hwnd: HWND, state: &mut ViewState) {
     let Some(prev) = state.tree.context_select.take() else {
         return;
     };
@@ -4026,6 +4032,17 @@ fn finish_tree_context_select(state: &mut ViewState) {
             restore_selection_to_node(state, Some(node));
             if current_selected_node(state) == Some(node) {
                 state.tree.last_selected_node = prev.prev_last;
+            }
+            // The reveal a `select_node` during the menu owed (the same scrolling it does
+            // outside a menu).
+            if prev.reveal
+                && let Some(index) = state.selection.current()
+            {
+                let offset = state.layouter.offset_to_reveal(index);
+                if offset != state.layouter.scroll_offset() {
+                    state.layouter.set_scroll_offset(offset);
+                    sync_scroll_pos(hwnd, state);
+                }
             }
         }
         None => {
@@ -7088,6 +7105,16 @@ mod tests {
     /// `a` selected programmatically as the current location. Returns the host, the view and the
     /// three node handles.
     fn tree_menu_fixture() -> (HWND, ItemListView, [usize; 3]) {
+        let (host, view, roots) = tree_menu_fixture_with(0);
+        let nodes: [usize; 3] = roots[..3]
+            .try_into()
+            .expect("the tree must have three roots");
+        (host, view, nodes)
+    }
+
+    /// [`tree_menu_fixture`] with `filler` more folder roots after `a`, `b`, `c` (enough of them
+    /// push the last root below the 400 px view). Returns every root handle in order.
+    fn tree_menu_fixture_with(filler: usize) -> (HWND, ItemListView, Vec<usize>) {
         use crate::application::tree_item_model::TreeItemModel;
         use crate::domain::file_system::{FileItem, FileType};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -7136,11 +7163,9 @@ mod tests {
                 0,
             )
         };
-        view.set_model(Box::new(TreeItemModel::new(vec![
-            dir("a"),
-            dir("b"),
-            dir("c"),
-        ])));
+        let mut items = vec![dir("a"), dir("b"), dir("c")];
+        items.extend((0..filler).map(|i| dir(&format!("z{i:03}"))));
+        view.set_model(Box::new(TreeItemModel::new(items)));
         let roots = unsafe { state_mut(view.handle) }
             .and_then(|s| {
                 s.model
@@ -7149,9 +7174,8 @@ mod tests {
                     .map(|t| t.root_nodes())
             })
             .expect("no tree model");
-        let nodes: [usize; 3] = roots.try_into().expect("the tree must have three roots");
-        view.select_node(nodes[0]);
-        (host, view, nodes)
+        view.select_node(roots[0]);
+        (host, view, roots)
     }
 
     /// A client point on `node`'s row: over the label (a right-drag candidate) when `on_glyph` is
@@ -7273,6 +7297,46 @@ mod tests {
             after,
             (Some(a), Some(a)),
             "a re-selection during the menu committed the right-clicked node"
+        );
+    }
+
+    /// A programmatic selection made during the menu is scrolled into view when the menu closes
+    /// (#3044, PR #3158 review). `select_node` reveals what it selects, but during the menu it only
+    /// records the node; without the owed reveal, a watch diff that pushed the current location
+    /// off screen would leave it there after the menu.
+    #[test]
+    fn tree_menu_select_is_revealed_after_menu() {
+        let (host, view, roots) = tree_menu_fixture_with(60);
+        let (b, far) = (roots[1], *roots.last().expect("no roots"));
+        TREE_MENU_PROBE.with(|p| p.borrow_mut().select_during_menu = Some(far));
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let far_row = unsafe { state_mut(view.handle) }.and_then(|s| {
+            let index = s.selection.current()?;
+            s.layouter.row_rect(index)
+        });
+        let mut client = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetClientRect(view.handle, &mut client);
+        }
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            after,
+            (Some(far), Some(far)),
+            "the selection did not come back"
+        );
+        let far_row = far_row.expect("no row rectangle for the selection");
+        assert!(
+            far_row.y >= 0 && far_row.y + far_row.height <= client.bottom,
+            "the selection made during the menu was left off screen: row {far_row:?}, client {client:?}"
         );
     }
 

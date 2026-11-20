@@ -5673,6 +5673,38 @@ fn open_in_new_tab_targets_the_selected_tree_node_when_the_tree_has_focus() {
     );
 }
 
+/// From the tree's right-click menu the item acts on the place the menu carried, not on what the
+/// tree resolves at run time (#3044, PR #3158 review). The menu's modal loop can rebuild the tree
+/// (a settings change, a watch refresh) — then the node is gone or the selection is back on the
+/// current location — and re-resolving would open that instead of the right-clicked folder. The
+/// carried place is consumed, so a later command from elsewhere resolves normally.
+#[test]
+fn open_in_new_tab_uses_the_place_the_tree_menu_carried() {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = setup_for_open_in_new_tab();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    setup.state.ui.tree_view_state.menu_target = Some(VirtualPath::Physical(
+        std::path::PathBuf::from(r"C:\right_clicked"),
+    ));
+
+    NavigationHandler::handle(
+        HWND(std::ptr::null_mut()),
+        &mut setup.state,
+        menu::IDM_TAB_OPEN_IN_NEW_TAB as u32,
+    );
+
+    assert_eq!(
+        opened_tab_path(&setup),
+        VirtualPath::Physical(std::path::PathBuf::from(r"C:\right_clicked")),
+        "the item re-resolved the tree instead of using the carried place"
+    );
+    assert!(
+        setup.state.ui.tree_view_state.menu_target.is_none(),
+        "the carried place was not consumed"
+    );
+}
+
 /// If the focus row is not a folder, nothing happens (the command is always enabled, so it is the
 /// run that ends up as a no-op that absorbs this).
 #[test]

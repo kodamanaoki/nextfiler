@@ -357,10 +357,13 @@ impl ItemListView {
                 Some(_) => {
                     borrowed.prev_node = Some(node);
                     borrowed.prev_last = Some(node);
+                    // The scroll this call would do is owed until the menu closes.
+                    borrowed.reveal = true;
                 }
                 None if filtered => {
                     borrowed.prev_node = None;
                     borrowed.prev_last = None;
+                    borrowed.reveal = false;
                 }
                 None => {}
             }
