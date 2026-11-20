@@ -1205,6 +1205,52 @@ impl NavigationController {
         target_name: Option<String>,
         seed: Option<TabSeed>,
     ) {
+        unsafe {
+            Self::open_path_in_new_tab_inner(
+                state,
+                window,
+                pane_index,
+                path,
+                target_name,
+                seed,
+                false,
+            )
+        }
+    }
+
+    /// Opens a launch argument / IPC location whose sender could not tell a folder from a file
+    /// (#3147) in a new tab. The same as [`open_path_in_new_tab`](Self::open_path_in_new_tab)
+    /// without a seed, except that the first listing asks the FS on the worker whether `path` is
+    /// a file, and if so opens its parent with the file focused
+    /// ([`Navigator::file_argument_target`]).
+    ///
+    /// [`Navigator::file_argument_target`]: crate::application::navigator::Navigator::file_argument_target
+    ///
+    /// # Safety
+    /// Unsafe because it sets the Win32 focus when creating the new ListView.
+    pub unsafe fn open_argument_in_new_tab(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+    ) {
+        unsafe {
+            Self::open_path_in_new_tab_inner(state, window, pane_index, path, None, None, true)
+        }
+    }
+
+    /// The body of [`open_path_in_new_tab`](Self::open_path_in_new_tab).
+    /// `file_opens_parent` is put on the first `Settle` listing (#3147); it has no effect on a
+    /// seeded (duplicated) tab, which is listed with `Replace`.
+    unsafe fn open_path_in_new_tab_inner(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+        seed: Option<TabSeed>,
+        file_opens_parent: bool,
+    ) {
         use crate::presentation::components::specs::ListViewOperation;
         use crate::presentation::constants::id;
         use crate::presentation::itemviews::item_list_view::ItemListView;
@@ -1320,7 +1366,13 @@ impl NavigationController {
             Some(seed) => {
                 NavigationController::navigate_seeded(state, pane_index, seed, target_name)
             }
-            None => NavigationController::navigate_settle(state, window, pane_index, target_name),
+            None => NavigationController::navigate_settle(
+                state,
+                window,
+                pane_index,
+                target_name,
+                file_opens_parent,
+            ),
         }
 
         // Re-attach the watcher to the new tab's folder, notify all Panels of the URL change, and
@@ -1461,12 +1513,18 @@ impl NavigationController {
         window: HWND,
         pane_index: usize,
         target_name: Option<String>,
+        file_opens_parent: bool,
     ) {
         let result = {
             let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
                 return;
             };
-            NavigationController::settle_listing_request(pane.active_tab_mut(), target_name)
+            NavigationController::settle_listing_request(pane.active_tab_mut(), target_name).map(
+                |mut req| {
+                    req.file_opens_parent = file_opens_parent;
+                    req
+                },
+            )
         };
         match result {
             Ok(req) => NavigationController::request_navigation(state, pane_index, req),
@@ -3356,6 +3414,7 @@ mod tests {
             kind: NavKind::Replace,
             target_name: None,
             visibility: Default::default(),
+            file_opens_parent: false,
         };
         let old_id = state
             .services
@@ -3383,6 +3442,7 @@ mod tests {
             kind: NavKind::Replace,
             target_name: None,
             visibility: Default::default(),
+            file_opens_parent: false,
         };
         NavigationController::request_navigation(&mut state, 0, new_req);
 
@@ -3440,6 +3500,7 @@ mod tests {
             kind,
             target_name: None,
             visibility: Default::default(),
+            file_opens_parent: false,
         }
     }
 
@@ -4653,6 +4714,7 @@ mod tests {
                 kind,
                 target_name: None,
                 visibility: Default::default(),
+                file_opens_parent: false,
             };
             // (kind, destination, current position, expected: None = pass-through /
             // Some(None) = diversion without history / Some(Some(i)) = diversion at history
