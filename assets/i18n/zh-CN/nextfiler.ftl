@@ -171,6 +171,8 @@ toast-undo-selective-changed = 历史记录已变化，所选操作未撤消
 toast-undo-selective-busy = 另一个撤消或重做仍在进行，所选操作未撤消
 toast-undo-selective-done = 已撤消 { $count } 项操作
 toast-undo-selective-stopped = 已撤消 { $done } 项（共 { $total } 项）后停止
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = 未执行：回收站的另一项操作正在等待其对话框。请关闭该对话框后重试
 toast-clipboard-cut-local-only = 只能将本地文件剪切到剪贴板
 toast-clipboard-copy-unsupported = 无法将这些项目复制到剪贴板
 toast-clipboard-failed = 设置剪贴板失败

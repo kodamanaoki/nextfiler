@@ -265,6 +265,8 @@ toast-undo-selective-stopped = { $total ->
     [one] Interrompido após desfazer { $done } de { $total } operação
    *[other] Interrompido após desfazer { $done } de { $total } operações
 }
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = Não executado: outra operação da Lixeira está aguardando a caixa de diálogo. Feche essa caixa de diálogo e tente novamente
 toast-clipboard-cut-local-only = Somente arquivos locais podem ser recortados para a área de transferência
 toast-clipboard-copy-unsupported = Estes itens não podem ser copiados para a área de transferência
 toast-clipboard-failed = Falha ao definir a área de transferência

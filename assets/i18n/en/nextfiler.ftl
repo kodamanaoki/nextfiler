@@ -68,6 +68,8 @@ toast-undo-selective-changed = The history changed, so the selected operations w
 toast-undo-selective-busy = Another undo or redo is still running, so the selected operations were not undone
 toast-undo-selective-done = Undid { $count } operation(s)
 toast-undo-selective-stopped = Stopped after undoing { $done } of { $total } operation(s)
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = Not run: another Recycle Bin operation is waiting for its dialog. Close that dialog and try again
 toast-clipboard-cut-local-only = Only local files can be cut to the clipboard
 toast-clipboard-copy-unsupported = These items cannot be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard

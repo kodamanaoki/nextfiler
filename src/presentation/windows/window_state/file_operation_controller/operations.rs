@@ -289,6 +289,45 @@ impl RecycleBinShellOp {
     }
 }
 
+thread_local! {
+    /// Whether a shell-run Recycle Bin operation is on this thread's stack (#3092). Per thread,
+    /// because what it guards against is re-entry through this thread's nested message loop.
+    static RECYCLE_BIN_SHELL_IN_FLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The mark that a shell-run Recycle Bin operation is in flight on this thread (#3092). It is
+/// held from before the shell call until [`FileOperationController::run_recycle_bin_shell_op`]
+/// returns, and cleared on drop, so every exit — the early return when the window was closed
+/// inside the dialog, and an unwind — takes it down.
+struct RecycleBinShellInFlight;
+
+impl RecycleBinShellInFlight {
+    /// Sets the mark, or `None` when it is already set (a second operation delivered inside the
+    /// first one's dialog).
+    fn enter() -> Option<Self> {
+        // Build the guard only when the mark was taken here: a guard made and dropped on the
+        // refused side (as `then_some(Self)` does) would clear the mark the first operation still
+        // holds, and the try after it would reach the shell.
+        RECYCLE_BIN_SHELL_IN_FLIGHT.with(|f| if f.replace(true) { None } else { Some(Self) })
+    }
+}
+
+impl Drop for RecycleBinShellInFlight {
+    fn drop(&mut self) {
+        RECYCLE_BIN_SHELL_IN_FLIGHT.with(|f| f.set(false));
+    }
+}
+
+#[cfg(test)]
+impl FileOperationController {
+    /// Holds the in-flight mark of a shell-run Recycle Bin operation on this thread until the
+    /// returned value is dropped — stands in for another operation whose shell dialog is open
+    /// (#3092).
+    pub(crate) fn hold_recycle_bin_shell_mark_for_test() -> impl Sized {
+        RecycleBinShellInFlight::enter().expect("the mark is already held on this thread")
+    }
+}
+
 /// What the shell's run of a [`RecycleBinShellOp`] left, carried from stage 2 to stage 3 of
 /// [`FileOperationController::run_recycle_bin_shell_op`].
 #[derive(Default)]
@@ -2938,9 +2977,10 @@ impl FileOperationController {
     /// measured), so stacking one would ask the same question twice. The same handling as
     /// [`Self::handle_empty_recycle_bin`].
     ///
-    /// It runs on the UI thread for the same reason as [`Self::handle_restore_items`] — while the
-    /// shell's confirmation is shown modally, the user does no other operation — but **posted**
-    /// (#3047): see [`Self::run_recycle_bin_shell_op`], which also does the cleanup.
+    /// It runs on the UI thread for the same reason as [`Self::handle_empty_recycle_bin`] (a job
+    /// would make only the shell's confirmation float up from another thread), but **posted**
+    /// (#3047): see [`Self::run_recycle_bin_shell_op`], which also does the cleanup and refuses a
+    /// second Recycle Bin operation while one is in its dialog (#3092).
     ///
     /// Into the [Undo](Self::submit_delete) history it **pushes only a record** (it is a permanent
     /// deletion and cannot be reverted, #1765). It is pushed only when it has been confirmed that
@@ -3022,15 +3062,46 @@ impl FileOperationController {
     /// history (only when something actually changed — the shell returns `Ok` on a cancel, so the
     /// results decide it, #1765 / #1784), the error notification, and the re-enumeration.
     ///
+    /// # One at a time per UI thread (#3092)
+    ///
+    /// The shell's dialog does not disable any of our windows (measured: the conflict dialog is an
+    /// ownerless `OperationStatusWindow` on a thread of the shell's own, and every main window
+    /// stays enabled). Key bindings do not reach us inside the nested loop — they are resolved by
+    /// the filter of `run_message_loop`, which the shell's loop bypasses — but a click through the
+    /// menu bar, a context menu or the toolbar does, in this window or in another window of the
+    /// same thread. A second operation delivered there ran nested inside the first shell call,
+    /// and it even made the first `InvokeCommand` return while its dialog was still up, so the
+    /// first one was measured and logged before the user had answered. So while a shell call is
+    /// on the stack ([`RecycleBinShellInFlight`]), a second one is refused with a toast and
+    /// nothing reaches the shell. A built-in command sequence stops there, as on a cancel.
+    ///
     /// # Safety
     ///
     /// Call from the UI thread. `window` must be the main window, and no borrow of its
     /// `WindowState` may be alive at the time of the call.
     pub(crate) unsafe fn run_recycle_bin_shell_op(window: HWND, op: RecycleBinShellOp) {
         // --- 1. Before calling: the window must still carry its state ---
-        if unsafe { popup_host::state_of(window) }.is_none() {
-            return;
-        }
+        // The borrow of this stage ends inside the block; the mark lives until the function ends.
+        let _in_flight = {
+            let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+                return;
+            };
+            let Some(mark) = RecycleBinShellInFlight::enter() else {
+                log::info!(
+                    "a Recycle Bin shell operation is already waiting for its dialog; refused"
+                );
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(
+                        crate::presentation::components::toast_notification::ToastOptions::warning(
+                            crate::fl!("toast-recycle-bin-shell-op-busy"),
+                        ),
+                    );
+                }
+                LayoutController::restore_focus(state);
+                return;
+            };
+            mark
+        };
         // --- 2. During the shell's dialog: zero borrows ---
         let hwnd = Some(window.0 as isize);
         let done = match op.fs().as_shell_actionable() {
@@ -11420,10 +11491,11 @@ impl FileOperationController {
     /// Empties the Recycle Bin (#1326).
     ///
     /// The confirmation, progress, and completion sound are produced by the shell, so the app-side
-    /// confirmation dialog is not stacked on top. It runs on the UI thread because the user does
-    /// not do other operations while the shell's confirmation dialog is shown modally — if put on
-    /// a job, only the confirmation dialog would float up from a different thread. It is
-    /// **posted** and run by [`Self::run_recycle_bin_shell_op`] with zero borrows (#3047).
+    /// confirmation dialog is not stacked on top. It runs on the UI thread because, if put on a
+    /// job, only the confirmation dialog would float up from a different thread. The shell's
+    /// dialog does not disable our windows, so a menu click can still start another operation
+    /// meanwhile; it is **posted** and run by [`Self::run_recycle_bin_shell_op`] with zero borrows
+    /// (#3047), which refuses a second Recycle Bin operation while one is in its dialog (#3092).
     ///
     /// It does not start a job = it has no completion notification, so the recording into the
     /// history is also done by that delivery target (#1765).
@@ -13582,6 +13654,159 @@ mod tests {
                 "{op}: something other than the shell call reached the FS after the window was \
                  gone (the re-enumeration ran on the freed state): {calls:?}"
             );
+        }
+    }
+
+    /// Starts the shell-run Recycle Bin operation `op` (`"delete"` / `"restore"` / `"empty"`) on
+    /// the state the scaffold installed, the way a menu click does.
+    fn start_recycle_bin_op(state: &mut WindowState, window: HWND, op: &str) {
+        match op {
+            "delete" => FileOperationController::handle_delete_paths(state, window),
+            "restore" => FileOperationController::handle_restore_items(state, window),
+            _ => FileOperationController::handle_empty_recycle_bin(state, window),
+        }
+    }
+
+    /// The `CallLog` entry with which the shell-run Recycle Bin operation `op` reaches the FS.
+    fn recycle_bin_shell_call(op: &str) -> crate::tests::mocks::CallLog {
+        use crate::tests::mocks::CallLog;
+        match op {
+            "delete" => CallLog::RecycleBinDelete(vec![PathBuf::from(RECYCLED_ITEM)]),
+            "restore" => CallLog::RestoreItems(vec![PathBuf::from(RECYCLED_ITEM)]),
+            _ => CallLog::EmptyRecycleBin,
+        }
+    }
+
+    /// A second shell-run Recycle Bin operation delivered while the first one's shell dialog is
+    /// open is refused, and never reaches the shell (#3092).
+    ///
+    /// The shell's dialog leaves our windows enabled, and a click through the menu bar of this
+    /// or another window of the same thread is dispatched by its nested loop (measured). The
+    /// hook stands in for that click: inside the first shell call it starts a second operation
+    /// and delivers the post on the spot, as the nested loop would.
+    ///
+    /// **Fails when**: the in-flight mark is removed or not checked before the shell call (the
+    /// second one reaches the shell, nested inside the first), or the refused one records
+    /// history. The warning toast of the refusal is **not** asserted here — the scaffold's state
+    /// has no `toast_manager` — and was checked in the running app (#3092).
+    #[test]
+    fn a_second_recycle_bin_shell_op_inside_the_shell_dialog_is_refused() {
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::modal_pump::{deliver_pending, installed_state};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for outer in ["delete", "restore", "empty"] {
+            for inner in ["delete", "restore", "empty"] {
+                let fired = std::sync::Arc::new(AtomicBool::new(false));
+                let hook_fired = fired.clone();
+                let shell = std::sync::Arc::new(
+                    MockFileSystem::new(vec![])
+                        .shell_actionable()
+                        .on_shell_dialog(move || {
+                            // Only inside the first call: without the mark the nested one would
+                            // call the shell again and come back here.
+                            if hook_fired.swap(true, Ordering::SeqCst) {
+                                return;
+                            }
+                            let state = installed_state().expect("the scaffold is installed");
+                            // Twice: the refusal of the first try must leave the mark up, so
+                            // the second try is refused too.
+                            for _ in 0..2 {
+                                // SAFETY: the delivery target holds no borrow of the state while
+                                // the shell is called (stage 2), which is what is under test.
+                                start_recycle_bin_op(
+                                    unsafe { &mut *state },
+                                    HWND(std::ptr::null_mut()),
+                                    inner,
+                                );
+                                deliver_pending();
+                            }
+                        }),
+                );
+                let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+                    VirtualPath::Shell(
+                        crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                    ),
+                    shell,
+                );
+                state.services.shell_fs = fs.clone();
+
+                with_modal_pump(&mut state, |s, w| start_recycle_bin_op(s, w, outer));
+
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "{outer}/{inner}: the shell's dialog never came up"
+                );
+                let shell_calls: Vec<_> = fs
+                    .get_calls()
+                    .into_iter()
+                    .filter(|c| {
+                        ["delete", "restore", "empty"]
+                            .iter()
+                            .any(|op| *c == recycle_bin_shell_call(op))
+                    })
+                    .collect();
+                assert_eq!(
+                    shell_calls,
+                    vec![recycle_bin_shell_call(outer)],
+                    "{outer}/{inner}: the second operation reached the shell inside the first \
+                     one's dialog"
+                );
+                assert!(
+                    state.ui.undo.undo_stack.len() <= 1,
+                    "{outer}/{inner}: the refused operation recorded history"
+                );
+            }
+        }
+    }
+
+    /// The in-flight mark comes down on every exit, so the next operation reaches the shell
+    /// (#3092): after a normal return, and after the early return when the window was closed
+    /// inside the shell's dialog.
+    ///
+    /// **Fails when**: the mark is cleared only on the normal path (or never), which would
+    /// refuse every Recycle Bin operation of the thread from then on.
+    #[test]
+    fn the_recycle_bin_shell_op_mark_is_cleared_on_every_exit() {
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::modal_pump::simulate_window_destroyed;
+
+        for closed_inside in [false, true] {
+            for op in ["delete", "restore", "empty"] {
+                let mut shell = MockFileSystem::new(vec![]).shell_actionable();
+                if closed_inside {
+                    shell = shell.on_shell_dialog(simulate_window_destroyed);
+                }
+                let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+                    VirtualPath::Shell(
+                        crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                    ),
+                    std::sync::Arc::new(shell),
+                );
+                state.services.shell_fs = fs.clone();
+                with_modal_pump(&mut state, |s, w| start_recycle_bin_op(s, w, op));
+                assert!(
+                    fs.get_calls().contains(&recycle_bin_shell_call(op)),
+                    "closed_inside={closed_inside} {op}: the first run did not reach the shell"
+                );
+
+                // A fresh state on the same thread: only the thread-local mark carries over.
+                let (mut next, _dialogs, next_fs) = recycle_bin_list_state_with_fs(
+                    VirtualPath::Shell(
+                        crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                    ),
+                    std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable()),
+                );
+                next.services.shell_fs = next_fs.clone();
+                with_modal_pump(&mut next, |s, w| start_recycle_bin_op(s, w, "restore"));
+                assert!(
+                    next_fs
+                        .get_calls()
+                        .contains(&recycle_bin_shell_call("restore")),
+                    "closed_inside={closed_inside} {op}: the mark stayed up and refused the \
+                     next operation"
+                );
+            }
         }
     }
 

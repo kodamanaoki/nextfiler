@@ -254,12 +254,17 @@ The recording points, how targets are taken and the limits are in the section
 ### Permanent deletion that starts no job (#1765)
 
 Permanent deletion of Recycle Bin items (#1600) and "Empty the Recycle Bin" (#1326) run the shell API **synchronously**
-on the UI thread. While the shell's confirmation dialog is shown modally the user does nothing else,
-so they are not put on a job (putting them on one would make only the confirmation dialog float up from another thread). Since #3047
+on the UI thread, so they are not put on a job (putting them on one would make only the confirmation dialog float up from another thread). Since #3047
 they are **posted** (`ModalDialogKind::RecycleBinShellOp`) and the delivery target calls the shell holding no borrow of `WindowState`—the
 window can be closed inside the shell's dialog, and the follow-up then has nothing to write to. As a result, these two
 have no completion notification and do not pass through `handle_completion`, which holds the recording rules—the fix of #1758 that added
 `DELETE_ITEMS` to `is_recordable_mutation` does not take effect here.
+
+The shell's dialog does **not** disable our windows (the restore conflict dialog is an unowned `OperationStatusWindow` on the shell's own thread):
+key bindings are resolved in the filter of `run_message_loop` and so do not arrive inside the nested loop, but clicks on the menu bar,
+a context menu or the toolbar do, in every window of the thread. Since #3092 `run_recycle_bin_shell_op` therefore keeps a per-thread
+"running" mark and refuses a second Recycle Bin operation with a warning toast without calling the shell (a built-in command sequence
+stops there, as on a cancel). "Restore All" and the Undo of a deletion run as jobs and are outside this mark.
 
 So the caller (`FileOperationController`) stacks it directly with `UndoController::record_forward_opaque`.
 **Whether to stack is decided not by the return value but by the results (`DeleteOutcome::deleted_any`).**

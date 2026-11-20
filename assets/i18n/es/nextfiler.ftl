@@ -257,6 +257,8 @@ toast-undo-selective-done = { $count ->
    *[other] Se deshicieron { $count } operaciones
 }
 toast-undo-selective-stopped = Deshacer detenido. Operaciones deshechas: { $done } de { $total }
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = No se ejecutó: otra operación de la Papelera de reciclaje está esperando su cuadro de diálogo. Cierre ese cuadro de diálogo e inténtelo de nuevo
 toast-clipboard-cut-local-only = Solo se pueden cortar al portapapeles los archivos locales
 toast-clipboard-copy-unsupported = Estos elementos no se pueden copiar al portapapeles
 toast-clipboard-failed = No se pudo establecer el contenido del portapapeles

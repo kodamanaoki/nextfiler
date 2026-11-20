@@ -68,6 +68,8 @@ toast-undo-selective-changed = 履歴が変わったため、選んだ操作を�
 toast-undo-selective-busy = 取り消し／やり直しの実行中のため、選んだ操作を取り消しませんでした
 toast-undo-selective-done = { $count } 件の操作を取り消しました
 toast-undo-selective-stopped = { $total } 件中 { $done } 件を取り消したところで止めました
+# ごみ箱の操作のシェルのダイアログが開いている間に届いた 2 つ目（#3092）
+toast-recycle-bin-shell-op-busy = ごみ箱の別の操作がダイアログの応答を待っているため、実行しませんでした。そのダイアログを閉じてから、もう一度試してください
 toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ対応しています
 toast-clipboard-copy-unsupported = この項目はクリップボードにコピーできません
 toast-clipboard-failed = クリップボードへの設定に失敗しました
