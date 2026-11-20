@@ -622,6 +622,12 @@ impl FileSystem for S3FileSystem {
     /// the folder (#3147): listing `/bucket/foo` shows the prefix's contents, and a launch argument
     /// naming it must keep opening that, not redirect to the parent. Only an object costs the
     /// extra one-key listing; a folder or a failure is [`Self::stat`]'s answer as is.
+    ///
+    /// A failure of that extra listing keeps the object's answer (PR#3157 review): a policy can
+    /// allow `HeadObject` and the parent's listing while denying a listing under `{key}/`
+    /// (`s3:prefix`). Failing here would leave the argument opening the object as a folder, which
+    /// that same policy denies, while the parent — where a same-named folder would also be listed
+    /// beside the file — is readable.
     fn location_item(&self, path: &Path) -> Result<FileItem, AppError> {
         let item = self.stat(path)?;
         if item.file_type != FileType::File {
@@ -630,12 +636,15 @@ impl FileSystem for S3FileSystem {
         let S3Location::Object { bucket, key } = parse_location(path) else {
             return Ok(item);
         };
-        let page = block_on_async(self.client.list_objects_v2(
+        let listed = block_on_async(self.client.list_objects_v2(
             &bucket,
             &format!("{}/", key.trim_end_matches('/')),
             None,
             None,
-        ))??;
+        ));
+        let Ok(Ok(page)) = listed else {
+            return Ok(item);
+        };
         if page.objects.is_empty() && page.common_prefixes.is_empty() {
             Ok(item)
         } else {

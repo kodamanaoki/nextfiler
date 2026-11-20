@@ -986,6 +986,35 @@ fn test_location_item_answers_folder_when_an_object_shares_a_prefix() {
     assert_eq!(plain.file_type, FileType::File);
 }
 
+/// A denied listing under `{key}/` keeps the object's answer (#3147, PR#3157 review): a policy can
+/// allow `HeadObject` and the parent's listing while denying `prefix={key}/` (`s3:prefix`).
+///
+/// Fails when: the denial is returned — the launch argument then lists the object as a folder,
+/// which the same policy denies, instead of opening the readable parent with the file selected.
+#[test]
+fn test_location_item_keeps_the_object_when_the_prefix_listing_is_denied() {
+    let mut server = mockito::Server::new();
+    let _head = server
+        .mock("HEAD", "/b/dir/report.txt")
+        .with_status(200)
+        .with_header("Content-Length", "3")
+        .create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "prefix".into(),
+            "dir/report.txt/".into(),
+        ))
+        .with_status(403)
+        .with_body("<Error><Code>AccessDenied</Code><Message>nope</Message></Error>")
+        .create();
+    let fs = fs_for(&server);
+
+    let item = fs.location_item(Path::new("/b/dir/report.txt")).unwrap();
+
+    assert_eq!(item.file_type, FileType::File);
+}
+
 // ─── Do not crush an error of the existence check ────────────────────
 
 /// **Do not crush "could not be confirmed" into "does not exist".**
