@@ -23,16 +23,18 @@
 //! only with two or more, a constant, a word that is not a counted noun, or neutral wording
 //! (`{$count} selected`). Every entry must still be flagged by a rule, so a pair that was fixed or
 //! removed cannot linger in the list and hide a later regression.
+//!
+//! The other languages are guarded by `tests/i18n_translated_plural_test.rs`.
 
-use fluent_syntax::ast;
+#[path = "common/ftl_plural.rs"]
+mod ftl_plural;
+
+use ftl_plural::{Message, catalog};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const REFERENCE: &str = "en";
-
-/// Plural categories of CLDR. A selector with one of these keys picks a form by the count.
-const CATEGORIES: &[&str] = &["zero", "one", "two", "few", "many"];
 
 /// Words that end in `s` and follow a value without being a plural noun (`{ $drive } is …`).
 const NOT_NOUNS: &[&str] = &[
@@ -124,105 +126,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "{$count} of the selected items",
     ),
 ];
-
-/// One stretch of text with the values it shows, and the variables a plural selector around it has
-/// already settled.
-struct Segment {
-    text: String,
-    covered: BTreeSet<String>,
-}
-
-/// A message of one catalog: its text segments, and the variables it selects on by plural category.
-#[derive(Default)]
-struct Message {
-    segments: Vec<Segment>,
-    plural_selectors: BTreeSet<String>,
-}
-
-/// The placeholder of a variable inside a segment's text.
-fn mark(variable: &str) -> String {
-    format!("\u{1}{variable}\u{2}")
-}
-
-fn catalog(locale: &str) -> BTreeMap<String, Message> {
-    let path = format!("assets/i18n/{locale}/nextfiler.ftl");
-    let source = fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
-    let resource = fluent_syntax::parser::parse(source.as_str())
-        .unwrap_or_else(|(_, errors)| panic!("{path}: {errors:?}"));
-    let mut messages = BTreeMap::new();
-    for entry in &resource.body {
-        if let ast::Entry::Message(message) = entry
-            && let Some(pattern) = &message.value
-        {
-            let mut collected = Message::default();
-            walk(pattern, &BTreeSet::new(), &mut collected);
-            messages.insert(message.id.name.to_string(), collected);
-        }
-    }
-    messages
-}
-
-/// Splits a pattern into segments: each variant of a selector is a segment of its own, and the text
-/// around the selector stays in the enclosing one.
-fn walk(pattern: &ast::Pattern<&str>, covered: &BTreeSet<String>, out: &mut Message) {
-    let mut text = String::new();
-    for element in &pattern.elements {
-        match element {
-            ast::PatternElement::TextElement { value } => text.push_str(value),
-            ast::PatternElement::Placeable { expression } => {
-                expression_text(expression, covered, &mut text, out)
-            }
-        }
-    }
-    out.segments.push(Segment {
-        text,
-        covered: covered.clone(),
-    });
-}
-
-fn expression_text(
-    expression: &ast::Expression<&str>,
-    covered: &BTreeSet<String>,
-    text: &mut String,
-    out: &mut Message,
-) {
-    match expression {
-        ast::Expression::Inline(inline) => inline_text(inline, covered, text, out),
-        ast::Expression::Select { selector, variants } => {
-            let mut inner = covered.clone();
-            if let ast::InlineExpression::VariableReference { id } = selector {
-                let plural = variants.iter().any(|variant| {
-                    matches!(&variant.key, ast::VariantKey::Identifier { name } if CATEGORIES.contains(name))
-                });
-                if plural {
-                    out.plural_selectors.insert(id.name.to_string());
-                    inner.insert(id.name.to_string());
-                }
-            }
-            for variant in variants {
-                walk(&variant.value, &inner, out);
-            }
-            // The text before and after the selector must not read as adjacent.
-            text.push('\u{3}');
-        }
-    }
-}
-
-fn inline_text(
-    inline: &ast::InlineExpression<&str>,
-    covered: &BTreeSet<String>,
-    text: &mut String,
-    out: &mut Message,
-) {
-    match inline {
-        ast::InlineExpression::VariableReference { id } => text.push_str(&mark(id.name)),
-        ast::InlineExpression::StringLiteral { value } => text.push_str(value),
-        ast::InlineExpression::Placeable { expression } => {
-            expression_text(expression, covered, text, out)
-        }
-        _ => text.push('\u{3}'),
-    }
-}
 
 /// The pairs of rule (a): a variable followed, within two words, by a word ending in `s`.
 fn plural_nouns_after_values(messages: &BTreeMap<String, Message>) -> BTreeSet<(String, String)> {
@@ -357,19 +260,7 @@ neutral = {$count} file(s)
 verb = { $drive } is in use
 after = { $count ->\n    [one] one\n   *[other] many\n} {$total} folders
 ";
-    let resource = fluent_syntax::parser::parse(source).expect("the sample parses");
-    let mut messages = BTreeMap::new();
-    for entry in &resource.body {
-        if let ast::Entry::Message(message) = entry {
-            let mut collected = Message::default();
-            walk(
-                message.value.as_ref().unwrap(),
-                &BTreeSet::new(),
-                &mut collected,
-            );
-            messages.insert(message.id.name.to_string(), collected);
-        }
-    }
+    let messages = ftl_plural::parse_messages(source);
     let pair = |id: &str, variable: &str| (id.to_string(), variable.to_string());
     assert_eq!(
         plural_nouns_after_values(&messages),
