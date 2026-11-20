@@ -654,7 +654,10 @@ status-folder-size-masked = Tamaño de carpeta {$size} (máscara {$mask})
 status-folder-size-masked-partial = Tamaño de carpeta {$size} (máscara {$mask}, parte ilegible)
 status-folder-size-masked-computing = Calculando tamaño de carpeta... {$size} (máscara {$mask})
 folder-size-with-allocated = {$size} ({$allocated} en disco)
-folder-size-with-allocated-dedup = {$size} ({$allocated} en disco, {$links} vínculos físicos duplicados excluidos)
+folder-size-with-allocated-dedup = { $links ->
+    [one] {$size} ({$allocated} en disco, {$links} vínculo físico duplicado excluido)
+   *[other] {$size} ({$allocated} en disco, {$links} vínculos físicos duplicados excluidos)
+}
 status-disk = Libre {$free} / {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filtro (p. ej. *.jpg size:>1MB m/…/)
@@ -1846,12 +1849,18 @@ confirm-unblock-message = { $count ->
    *[other] ¿Quitar la marca de la Web (Zone.Identifier) de los {$count} elementos seleccionados? Las carpetas se procesan de forma recursiva: también se desbloquearán todos los archivos y subcarpetas que contengan (no se siguen las uniones ni los vínculos simbólicos).
 }
 confirm-edit-many-title = Editar varios archivos
-confirm-edit-many-message = ¿Abrir { $count } archivos en el editor?
+confirm-edit-many-message = { $count ->
+    [one] ¿Abrir { $count } archivo en el editor?
+   *[other] ¿Abrir { $count } archivos en el editor?
+}
 confirm-remote-edit-upload-title = Cargar cambios
 confirm-remote-edit-upload-message = ¿Cargar los cambios de "{ $name }" en { $location }, sobrescribiéndolo?
 confirm-remote-edit-upload-message-here = ¿Cargar los cambios de "{ $name }" en su ubicación original, sobrescribiéndolo?
 confirm-user-command-many-title = Ejecutar el comando varias veces
-confirm-user-command-many-message = ¿Iniciar { $count } procesos?
+confirm-user-command-many-message = { $count ->
+    [one] ¿Iniciar { $count } proceso?
+   *[other] ¿Iniciar { $count } procesos?
+}
 menu-view-reset-props = Restablecer configuración de vista de esta carpeta(&D)
 toast-view-props-reset = Se restableció la configuración de vista de esta carpeta a los valores predeterminados
 toast-view-props-none = Esta carpeta no tiene configuración de vista propia

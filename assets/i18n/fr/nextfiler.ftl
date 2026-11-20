@@ -662,7 +662,10 @@ status-folder-size-masked = Taille du dossier {$size} (masque {$mask})
 status-folder-size-masked-partial = Taille du dossier {$size} (masque {$mask}, en partie illisible)
 status-folder-size-masked-computing = Calcul de la taille du dossier... {$size} (masque {$mask})
 folder-size-with-allocated = {$size} ({$allocated} sur disque)
-folder-size-with-allocated-dedup = {$size} ({$allocated} sur disque, {$links} liens physiques en double exclus)
+folder-size-with-allocated-dedup = { $links ->
+    [one] {$size} ({$allocated} sur disque, {$links} lien physique en double exclu)
+   *[other] {$size} ({$allocated} sur disque, {$links} liens physiques en double exclus)
+}
 status-disk = {$free} libres sur {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filtre (ex. *.jpg size:>1MB m/…/)
@@ -1679,7 +1682,7 @@ error-detail-credential-decrypt-failed = Les informations d'identification enreg
 error-detail-mega-credentials-rejected = MEGA a rejeté l'adresse e-mail, le mot de passe ou le code à deux facteurs
 error-detail-mega-storage-quota = Le quota de stockage MEGA est dépassé. Libérez de l'espace ou changez d'offre. ({$detail})
 error-detail-mega-transfer-quota = Le quota de transfert MEGA est dépassé ({$detail})
-error-detail-mega-transfer-quota-wait = Le quota de transfert MEGA est dépassé. Réessayez dans {$seconds} secondes. ({$detail})
+error-detail-mega-transfer-quota-wait = Le quota de transfert MEGA est dépassé. Réessayez dans {$seconds} s. ({$detail})
 error-detail-mega-blocked = La ressource ou le compte est bloqué par MEGA ({$detail})
 error-detail-mega-integrity = Les données ont échoué à la vérification d'intégrité ({$detail})
 error-detail-mega-proof-of-work = La preuve de travail demandée par MEGA n'a pas pu être réalisée. Réessayez plus tard.
@@ -1854,7 +1857,10 @@ confirm-unblock-message = { $count ->
    *[other] Supprimer la marque Web (Zone.Identifier) des {$count} éléments sélectionnés ? Les dossiers sont traités de manière récursive : tous les fichiers et sous-dossiers qu'ils contiennent seront aussi débloqués (les jonctions et les liens symboliques ne sont pas suivis).
 }
 confirm-edit-many-title = Modifier plusieurs fichiers
-confirm-edit-many-message = Ouvrir { $count } fichiers dans l'éditeur ?
+confirm-edit-many-message = { $count ->
+    [one] Ouvrir { $count } fichier dans l'éditeur ?
+   *[other] Ouvrir { $count } fichiers dans l'éditeur ?
+}
 confirm-remote-edit-upload-title = Charger les modifications
 confirm-remote-edit-upload-message = Charger les modifications de « { $name } » vers { $location } en le remplaçant ?
 confirm-remote-edit-upload-message-here = Charger les modifications de « { $name } » vers son emplacement d'origine en le remplaçant ?
@@ -3030,11 +3036,11 @@ finish-action-hibernate = Veille prolongée
 finish-action-shutdown = Arrêter
 finish-action-countdown-title = Toutes les tâches sont terminées
 finish-action-countdown =
-    Toutes les tâches sont terminées. « { $action } » s'exécutera dans { $seconds } secondes.
+    Toutes les tâches sont terminées. « { $action } » s'exécutera dans { $seconds } s.
     Cliquez sur Annuler pour continuer à utiliser l'ordinateur.
 finish-action-countdown-paused =
     En pause tant qu'une fenêtre attend votre réponse.
-    « { $action } » s'exécutera { $seconds } secondes après sa fermeture.
+    « { $action } » s'exécutera { $seconds } s après sa fermeture.
 finish-action-execute-now = Lancer maintenant
 finish-action-failed = Impossible d'exécuter « { $action } » : { $detail }
 finish-action-orphaned = Une fenêtre a été fermée alors que ses tâches étaient encore en cours, l'action de fin a donc été annulée (NextFiler ne peut plus savoir quand ces tâches se terminent).
