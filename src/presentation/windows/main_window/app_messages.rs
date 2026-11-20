@@ -657,6 +657,16 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // Another window released or replaced a shared connection / cloud file system (#3058).
+            AppMessage::HeldFsChanged { change } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::FsInvalidationController::apply(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        &change,
+                    );
+                }
+            }
             AppMessage::DriveEjectFinished {
                 drive,
                 letters,

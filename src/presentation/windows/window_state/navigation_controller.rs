@@ -1941,9 +1941,11 @@ impl NavigationController {
         tab.streaming_listing = None;
         // Note the requested path (needed for the failure version when the job panics, #2646).
         let requested_path = req.path.clone();
+        let requested_fs = std::sync::Arc::downgrade(&req.fs);
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
             tab.in_flight_listing_path = Some((job_id, requested_path));
+            tab.in_flight_listing_fs = Some((job_id, requested_fs));
             // Notify only when the job could be submitted. If no job is created, the listing never
             // starts and "Loading…" would stay without ever going away.
             if moves_elsewhere && let Some(lv) = &tab.list_view {

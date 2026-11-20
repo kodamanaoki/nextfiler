@@ -184,7 +184,7 @@ contents are built from the bookmarks, show the change — on the next load of t
 
 This is the main difference from the two other connection dialogs (§6), and from cloud sign-out:
 signing out of a service through the Network menu erases its token, so tabs on that service are moved
-to Home (`FsInvalidationController::invalidate_logged_out`; see
+to Home in every window (`FsInvalidationController::invalidate_logged_out`, #3058; see
 [Manage Connections](../../operations/commands.md#manage-connections)).
 
 ---

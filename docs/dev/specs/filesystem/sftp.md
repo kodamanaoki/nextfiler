@@ -323,18 +323,19 @@ layers, and "never on the UI thread" cannot be guaranteed.
 - **Re-registering** (#2877): connecting again to a cached endpoint with a different user name or
   credential (*Edit* that keeps host and port, or the connect dialog) replaces the cached file
   system and retires the old one as above, so nothing keeps using the old credential. Tabs open on
-  the endpoint are moved to the new file system in place — same folder, same history
-  (`FsInvalidationController::rebind_reconnected`); a running job on the old one fails at its next
-  operation. When the user name changed, the user part of the address follows it (#2886): every
-  location on the endpoint in the tabs' current place, back/forward history and closed-tab records
-  is rewritten to the new user, keeping the path on the server. The per-location settings keyed by
-  the address — tab colors and names, per-folder views and the remembered cursor position — move
-  to the new user's address with it (an entry already saved under the new address is not
-  overwritten). Tags, bookmarks and pinned folders keep the old address. FTP and WebDAV behave
+  the endpoint — in every window (#3058) — are moved to the new file system in place — same folder,
+  same history (`FsInvalidationController::rebind_reconnected`); a running job on the old one fails
+  at its next operation. When the user name changed, the user part of the address follows it
+  (#2886): every location on the endpoint in the tabs' current place, back/forward history and
+  closed-tab records is rewritten to the new user, keeping the path on the server. The per-location
+  settings keyed by the address — tab colors and names, per-folder views and the remembered cursor
+  position — move to the new user's address with it (an entry already saved under the new address is
+  not overwritten). Tags, bookmarks and pinned folders keep the old address. FTP and WebDAV behave
   the same; S3, Seafile and MEGA have the user in their identity, so a new user is a different
   endpoint there. Connecting again with the same user name and credential keeps the cached file
-  system, so running jobs are not affected; it also keeps the pool and its idle sessions, so it is not a
-  way to drop a broken idle session (reads retry on a new session, writes do not — [§8.3](#83-errors-and-reconnection)).
+  system, so running jobs are not affected; it also keeps the pool and its idle sessions, so it is
+  not a way to drop a broken idle session (reads retry on a new session, writes do not —
+  [§8.3](#83-errors-and-reconnection)).
 
 ### 8.2 Time limits
 

@@ -12,7 +12,7 @@ use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
-use crate::presentation::windows::window_state::{FsInvalidation, FsInvalidationController};
+use crate::presentation::windows::window_state::FsInvalidationController;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -405,6 +405,7 @@ impl NetworkHandler {
         let active_idx = state.ui.pane_manager.active_pane_index();
         FsInvalidationController::rebind_reconnected_before_navigation(
             state,
+            window,
             std::slice::from_ref(&outcome.profile),
             active_idx,
         );
@@ -580,14 +581,10 @@ impl NetworkHandler {
                 // The tabs of a reconnected connection are re-pointed while staying at the same
                 // location (#2877). The dialog side is arranged so that these do not overlap the
                 // released connections (for the same connection only the later operation remains).
-                FsInvalidationController::rebind_reconnected(state, &result.reconnected);
-                if !result.invalidated.is_empty() {
-                    FsInvalidationController::invalidate(
-                        state,
-                        window,
-                        &FsInvalidation::Endpoints(result.invalidated),
-                    );
-                }
+                // Both reach the tabs of every window, not only this one's (#3058): the holders
+                // are shared by all windows.
+                FsInvalidationController::rebind_reconnected(state, window, &result.reconnected);
+                FsInvalidationController::invalidate_connections(state, window, result.invalidated);
             }
         }
         unsafe { Self::navigate_after_connect(window, result.outcome) };
