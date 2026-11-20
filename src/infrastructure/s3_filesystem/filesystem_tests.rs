@@ -935,6 +935,57 @@ fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
     delete_child.assert();
 }
 
+/// A location argument naming an object that shares its name with a prefix opens the folder
+/// (#3147, PR#3157 review): `location_item` answers "directory" while `get_item` keeps preferring
+/// the object. Contrast: an object with nothing under `{key}/` stays a file.
+///
+/// Fails when: `location_item` returns the object as `get_item` does — `nextfiler.exe
+/// s3://…/b/foo` then redirects to `/b`, and the contents of `foo/` cannot be opened by argument.
+#[test]
+fn test_location_item_answers_folder_when_an_object_shares_a_prefix() {
+    let mut server = mockito::Server::new();
+    let _head = server
+        .mock("HEAD", "/b/foo")
+        .with_status(200)
+        .with_header("Content-Length", "3")
+        .create();
+    let _list = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::UrlEncoded("prefix".into(), "foo/".into()))
+        .with_status(200)
+        .with_body(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>foo/bar.txt</Key><Size>7</Size></Contents>\
+             </ListBucketResult>",
+        )
+        .create();
+    let _head_plain = server
+        .mock("HEAD", "/b/plain.txt")
+        .with_status(200)
+        .with_header("Content-Length", "3")
+        .create();
+    let _list_plain = server
+        .mock("GET", "/b")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "prefix".into(),
+            "plain.txt/".into(),
+        ))
+        .with_status(200)
+        .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        .create();
+    let fs = fs_for(&server);
+
+    let shared = fs.location_item(Path::new("/b/foo")).unwrap();
+    assert_eq!(shared.file_type, FileType::Directory);
+    assert_eq!(
+        fs.get_item(Path::new("/b/foo")).unwrap().file_type,
+        FileType::File,
+        "get_item keeps preferring the object"
+    );
+    let plain = fs.location_item(Path::new("/b/plain.txt")).unwrap();
+    assert_eq!(plain.file_type, FileType::File);
+}
+
 // ─── Do not crush an error of the existence check ────────────────────
 
 /// **Do not crush "could not be confirmed" into "does not exist".**

@@ -945,7 +945,7 @@ impl Navigator {
             return Ok(None);
         }
         let listing_path = canonical_physical(fs.as_ref(), path.clone());
-        let item = match fs.get_item(&listing_path.to_fs_path()) {
+        let item = match fs.location_item(&listing_path.to_fs_path()) {
             Ok(item) => item,
             Err(e) if fails_the_listing_too(&e) => return Err(e),
             Err(_) => return Ok(None),
@@ -963,7 +963,13 @@ impl Navigator {
         if std::mem::discriminant(&parent) != std::mem::discriminant(&resolved) {
             return Ok(None);
         }
-        Ok(resolved.file_name().map(|name| (parent, name)))
+        // The row is found by the name the listing shows (`FileItem.name`), so the name comes
+        // from the item, not from the path: the last segment of a `mega://` path is a node handle,
+        // not the display name, and selecting by it would miss the row.
+        let name = Some(item.name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| resolved.file_name());
+        Ok(name.map(|name| (parent, name)))
     }
 
     /// Settles the navigator state (`current_fs` / `current_path` / history).
@@ -3872,6 +3878,11 @@ mod tests {
         listed: std::sync::Mutex<Vec<PathBuf>>,
         /// When set, `get_item` fails as an unreachable server does (a connect timeout).
         unreachable: bool,
+        /// The display name `get_item` reports; `None` uses the last path segment.
+        item_name: Option<String>,
+        /// When set, `location_item` answers "directory" whatever `get_item` says (an S3 object
+        /// that shares its name with a prefix).
+        location_is_dir: bool,
     }
     impl KindTableFs {
         fn new(kinds: &[(&VirtualPath, crate::domain::file_system::FileType)]) -> Self {
@@ -3880,6 +3891,8 @@ mod tests {
                 looked_up: std::sync::Mutex::new(Vec::new()),
                 listed: std::sync::Mutex::new(Vec::new()),
                 unreachable: false,
+                item_name: None,
+                location_is_dir: false,
             }
         }
     }
@@ -3920,14 +3933,26 @@ mod tests {
                 .get(path)
                 .copied()
                 .ok_or_else(|| AppError::PathNotFound(path.display().to_string()))?;
-            Ok(FileItem::new(
-                "x".into(),
-                path.to_path_buf(),
-                kind,
-                0,
-                None,
-                0,
-            ))
+            let name = self.item_name.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            Ok(FileItem::new(name, path.to_path_buf(), kind, 0, None, 0))
+        }
+        fn location_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
+            let item = self.get_item(path)?;
+            if self.location_is_dir {
+                return Ok(FileItem::new(
+                    item.name,
+                    item.path,
+                    crate::domain::file_system::FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            }
+            Ok(item)
         }
     }
 
@@ -3966,6 +3991,43 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    /// The name to focus is the item's display name, not the path's last segment (#3147, PR#3157
+    /// review). A `mega://` path ends in a node handle, while the listing's rows carry the display
+    /// name.
+    ///
+    /// Fails when: the name is taken from the path again — the parent opens but the row is not
+    /// found, and the cursor falls back to the first row.
+    #[test]
+    fn file_argument_target_focuses_the_display_name_of_the_item() {
+        use crate::domain::file_system::FileType;
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[(&file, FileType::File)]);
+        table.item_name = Some("Display name.txt".to_string());
+        let fs: Arc<dyn FileSystem> = Arc::new(table);
+        assert_eq!(
+            Navigator::file_argument_target(&file, &fs).unwrap(),
+            Some((
+                VirtualPath::from_string(REMOTE_DIR),
+                "Display name.txt".to_string()
+            ))
+        );
+    }
+
+    /// The decision asks `location_item`, not `get_item` (#3147, PR#3157 review): an S3 object
+    /// that shares its name with a prefix is a file to `get_item` but opens as the folder.
+    ///
+    /// Fails when: the decision goes back to `get_item` — `/bucket/foo` with keys under `foo/`
+    /// redirects to `/bucket`, and the folder's contents can no longer be opened by argument.
+    #[test]
+    fn file_argument_target_asks_location_item() {
+        use crate::domain::file_system::FileType;
+        let path = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[(&path, FileType::File)]);
+        table.location_is_dir = true;
+        let fs: Arc<dyn FileSystem> = Arc::new(table);
+        assert_eq!(Navigator::file_argument_target(&path, &fs).unwrap(), None);
     }
 
     /// A folder, a kind that is not settled as a file, a failed lookup, and a file whose parent is
