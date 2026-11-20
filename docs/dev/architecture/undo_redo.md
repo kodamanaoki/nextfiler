@@ -477,7 +477,7 @@ an unrelated operation one before).
 Folder sync (#940) mixes copies and deletions within one job (`SyncApplyJob`), so the reverse operation
 cannot be expressed by a single Undo entry (there is no means to correctly do "delete the copies and restore the deletions" in one step).
 `SyncApplyJob` does not write `TransferUndoInfo`, and the submitting side does not register a `JobHistoryContext` either, so
-nothing is stacked in the history. Deletion in a mirror goes to the Recycle Bin, or to the Virtual Trash on locations without one (#1434 / #3072), so it is put back by restoring from there; an item that can go to neither is kept and shown as such in the preview.
+nothing is stacked in the history. Deletion in a mirror goes to the Recycle Bin, or to the Virtual Trash on locations without one (#1434 / #3072), so it is put back by restoring from there; an item that can go to neither is kept and shown as such in the preview. The right-side versions that left-to-right mirror copies overwrite are set aside by the same route in the same pass before any copy (#3088), so they too are restored from the Recycle Bin / Virtual Trash (if a copy then fails, the old version is there); update mode and right-to-left copies overwrite in place.
 
 The completion notification is received by `FileOperationController::handle_*` (`file_operation_controller.rs`), and
 `UndoController::handle_completion` → `UndoState::apply_completion_with_tag_spans` updates the stacks
