@@ -227,14 +227,13 @@ const SESSION_LOST_REPORTERS: [ServiceType; 6] = [
 
 /// Lets a session lost by an **on-demand** token refresh reach the windows (#3151).
 ///
-/// The on-demand refresh runs deep inside a file system on a worker thread, so it cannot post to
-/// a window itself. Each authentication instance is given a listener that posts
-/// `AppMessage::OnDemandSessionLost` to the primary window, which handles it like a failed
-/// background refresh ([`handle_on_demand_session_lost`]): it clears the file system, stops the
-/// timer the primary carries, refreshes its own status bar and tells the other windows
-/// (`SessionLost`). The primary rather than the window that hit the failure, because only the
-/// primary's timer is live (#798), and a worker thread does not know which window it serves
-/// anyway.
+/// The on-demand refresh runs deep inside a file system on a worker thread, so it cannot reach a
+/// window itself. Each authentication instance is given a listener that posts
+/// `AppMessage::OnDemandSessionLost` to **every** window, and each tears the session down in
+/// itself ([`handle_on_demand_session_lost`]). Every window rather than one that relays it to the
+/// others: a relay (the primary) could close between the post and its handling, and then no
+/// window would ever hear of the loss — the next `get_access_token` finds no token and announces
+/// nothing (#3151 review).
 pub fn register_session_lost_listeners(
     auth_services: &crate::application::auth_services::AuthServices,
 ) {
@@ -247,20 +246,19 @@ pub fn register_session_lost_listeners(
     }
 }
 
-/// Posts a session lost by an on-demand refresh to the primary window. With no window open there
-/// is nobody to tell: a window built later reads the dropped token when it draws its icons. The
+/// Posts a session lost by an on-demand refresh to every window. With no window open there is
+/// nobody to tell: a window built later reads the dropped token when it draws its icons. The
 /// cause is logged here, on the worker thread, because the message does not carry it.
 fn announce_session_lost(service: ServiceType, cause: &AppError) {
-    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    use crate::presentation::windows::main_window::app_message::AppMessage;
     log::warn!(
         "{} on-demand token refresh failed; the session is dropped: {}",
         service_log_label(service),
         cause
     );
-    let Some(target) = crate::presentation::windows::window_registry::primary() else {
-        return;
-    };
-    post_app_message(target, AppMessage::OnDemandSessionLost(service));
+    crate::presentation::windows::window_registry::broadcast(|| {
+        AppMessage::OnDemandSessionLost(service)
+    });
 }
 
 /// Whether `auth` holds a usable session — then an on-demand loss reported for it is stale (a
@@ -269,8 +267,9 @@ fn session_is_live(auth: Option<&crate::application::auth_service::AuthService>)
     auth.is_some_and(|a| a.is_authenticated().unwrap_or(false))
 }
 
-/// The receiving side of [`AppMessage::OnDemandSessionLost`] (#3151): the failure handling of a
-/// failed background refresh, unless the session is live again by now.
+/// The receiving side of [`AppMessage::OnDemandSessionLost`] (#3151), run by **every** window:
+/// the same teardown as a failed background refresh, in this window only (every window gets its
+/// own message, so nothing is relayed), unless the session is live again by now.
 ///
 /// [`AppMessage::OnDemandSessionLost`]: crate::presentation::windows::main_window::app_message::AppMessage::OnDemandSessionLost
 ///
@@ -281,27 +280,24 @@ unsafe fn handle_on_demand_session_lost(
     state_ptr: *mut WindowState,
     service: ServiceType,
 ) -> LRESULT {
-    if !state_ptr.is_null() {
-        let state = unsafe { &*state_ptr };
-        if session_is_live(state.services.auth_services.get(service).as_deref()) {
-            log::info!(
-                "{} session was lost on demand but is live again; nothing to tear down",
-                service_log_label(service)
-            );
-            return LRESULT(0);
-        }
+    if state_ptr.is_null() {
+        return LRESULT(0);
     }
-    let err = AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
-        "error-detail-token-refresh-failed",
-    ));
-    unsafe { handle_token_refresh_failed(hwnd, state_ptr, service, &err) }
+    let state = unsafe { &mut *state_ptr };
+    if session_is_live(state.services.auth_services.get(service).as_deref()) {
+        log::info!(
+            "{} session was lost on demand but is live again; nothing to tear down",
+            service_log_label(service)
+        );
+        return LRESULT(0);
+    }
+    unsafe { tear_down_lost_session(hwnd, state, service) };
+    LRESULT(0)
 }
 
 /// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
-/// from the service kind.
-///
-/// Both refresh routes end here: the background refresh of the primary's timer, and an on-demand
-/// refresh inside a file system, through [`handle_on_demand_session_lost`] (#3151).
+/// from the service kind. The route of the background refresh; an on-demand one goes through
+/// [`handle_on_demand_session_lost`] instead (#3151).
 ///
 /// # Safety
 /// Unsafe because it uses Win32 APIs and raw pointers.
@@ -319,21 +315,7 @@ unsafe fn handle_token_refresh_failed(
 
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
-        clear_service_fs(state, service);
-        // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap,
-        // this is not the user's intention and can also happen on a temporary network hiccup. If
-        // the location that was open were folded away on its own, the user would have to navigate
-        // back by hand after signing in again. Even while the old FS is still held, the token is
-        // gone, so operations stop with an authentication error.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                Some(hwnd),
-                service_refresh_timer_id(service),
-            )
-        };
-        // The icon disappears automatically in update_state() when the cloud connection state
-        // changes
-        StatusUiController::update_status_bar(state);
+        unsafe { tear_down_lost_session(hwnd, state, service) };
     }
     // The cleared file system and the lost token are shared, so the other windows' icons must
     // follow too; only the window that ran the refresh (the primary one, or the window promoted
@@ -342,6 +324,28 @@ unsafe fn handle_token_refresh_failed(
         hwnd, service,
     );
     LRESULT(0)
+}
+
+/// Tears a lost session down in one window: clears the service's file system, stops this
+/// window's refresh timer for it, and redraws the status bar (its cloud icons).
+///
+/// # Safety
+/// Unsafe because it calls Win32 `KillTimer`.
+unsafe fn tear_down_lost_session(hwnd: HWND, state: &mut WindowState, service: ServiceType) {
+    clear_service_fs(state, service);
+    // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap, this
+    // is not the user's intention and can also happen on a temporary network hiccup. If the
+    // location that was open were folded away on its own, the user would have to navigate back by
+    // hand after signing in again. Even while the old FS is still held, the token is gone, so
+    // operations stop with an authentication error.
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::KillTimer(
+            Some(hwnd),
+            service_refresh_timer_id(service),
+        )
+    };
+    // The icon disappears automatically in update_state() when the cloud connection state changes
+    StatusUiController::update_status_bar(state);
 }
 
 /// # Safety
@@ -3383,13 +3387,15 @@ mod tests {
         );
     }
 
-    /// **A session lost on demand is announced to the other windows** (#3151), like a failed
-    /// background refresh.
+    /// **A session lost on demand is not relayed** (#3151 review). It is posted to every window,
+    /// so each tears it down in itself; a relay would send the other windows a second
+    /// `SessionLost` — and, were the relay the only route, a relay window that closed before
+    /// handling it would leave every other window unaware of the loss.
     #[test]
-    fn on_demand_session_lost_announces_the_lost_session_to_the_other_windows() {
+    fn on_demand_session_lost_is_not_relayed_to_the_other_windows() {
         assert_eq!(
             dispatch(AppMessage::OnDemandSessionLost(ServiceType::GoogleDrive)),
-            vec![(OTHER, "SessionLost(GoogleDrive)".to_string())]
+            vec![]
         );
     }
 

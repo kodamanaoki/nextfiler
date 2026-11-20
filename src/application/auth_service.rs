@@ -76,6 +76,32 @@ impl AuthService {
         }
     }
 
+    /// Puts `replacement` in place of the current token **only if the current token is still the
+    /// one whose access token is `refreshed`**, and says whether it did (#3151).
+    ///
+    /// For the refreshes that run without the lock: by the time one comes back, the token may
+    /// have moved on — another refresh or a new sign-in stored a newer one, or a failed on-demand
+    /// refresh dropped it and announced the loss to the windows. Overwriting a newer token would
+    /// undo that sign-in; bringing a dropped one back would leave the windows torn down over a
+    /// live session. The access token tells the sessions apart: every refresh and sign-in issues
+    /// a new one, while some providers keep the refresh token. A stored replacement is saved too,
+    /// so the storage never resurrects a session the memory has moved past.
+    fn replace_if_current(
+        &self,
+        refreshed: &str,
+        replacement: Option<AuthToken>,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.lock_token()?;
+        if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
+            return Ok(false);
+        }
+        if let Some(token) = &replacement {
+            let _ = self.storage.save(token);
+        }
+        *guard = replacement;
+        Ok(true)
+    }
+
     fn lock_token(&self) -> Result<MutexGuard<'_, Option<AuthToken>>, AppError> {
         self.current_token.lock().map_err(|_| {
             AppError::InternalError(ErrorDetail::with_diagnostic(
@@ -216,32 +242,23 @@ impl AuthService {
             }
         };
         if let Some(refresh_token) = rt {
+            // The lock is not held across the refresh, so the token may have moved on meanwhile
+            // (#3151): another refresh stored a new one, a new sign-in did, or a failed refresh
+            // dropped it and announced the loss. Whatever this refresh brings back only replaces
+            // the token it was for.
             match self.refresh_on_demand(&refresh_token) {
                 Ok(new_token) => {
-                    let _ = self.storage.save(&new_token);
                     let at = new_token.access_token.clone();
-                    *self.lock_token()? = Some(new_token);
+                    self.replace_if_current(&refreshed_access_token, Some(new_token))?;
+                    // This call still gets a working token, even when the session it was for has
+                    // since been dropped or replaced.
                     Ok(at)
                 }
                 Err(e) => {
-                    // The lock is not held across the refresh, so another thread (a concurrent
-                    // refresh, or a new sign-in) may have stored a working token meanwhile.
-                    // Drop only the token this refresh was for, and announce the loss only when
-                    // it was dropped: announcing it anyway would tear down the windows' file
-                    // system and refresh timer over a live session (#3151). The access token
-                    // tells them apart — every refresh and sign-in issues a new one, while some
-                    // providers keep the refresh token.
-                    let dropped = {
-                        let mut guard = self.lock_token()?;
-                        let same_session = guard
-                            .as_ref()
-                            .is_some_and(|t| t.access_token == refreshed_access_token);
-                        if same_session {
-                            *guard = None;
-                        }
-                        same_session
-                    };
-                    if dropped {
+                    // Announce the loss only when this refresh dropped the token: announcing it
+                    // over a token stored meanwhile would tear down the windows' file system and
+                    // refresh timer of a live session.
+                    if self.replace_if_current(&refreshed_access_token, None)? {
                         self.notify_session_lost(&e);
                     }
                     Err(AppError::AuthenticationError(ErrorDetail::key(
@@ -260,14 +277,14 @@ impl AuthService {
     /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
         // Phase of checking the current token state (minimizing the lock)
-        let rt = {
+        let (rt, refreshed_access_token) = {
             let guard = self.lock_token()?;
             match &*guard {
                 Some(token) => {
                     if !token.needs_refresh() {
                         return Ok(false); // No refresh needed
                     }
-                    token.refresh_token.clone()
+                    (token.refresh_token.clone(), token.access_token.clone())
                 }
                 None => {
                     return Err(AppError::AuthenticationError(ErrorDetail::key(
@@ -284,9 +301,10 @@ impl AuthService {
                 .refresh(&self.config_snapshot(), &refresh_token)
             {
                 Ok(new_token) => {
-                    let _ = self.storage.save(&new_token);
-                    // Write the new token
-                    *self.lock_token()? = Some(new_token);
+                    // Only over the token it refreshed: an on-demand refresh may have dropped it
+                    // meanwhile and announced the loss, and bringing it back here would leave the
+                    // windows torn down over a live session (#3151).
+                    self.replace_if_current(&refreshed_access_token, Some(new_token))?;
                     Ok(true)
                 }
                 Err(e) => {
@@ -1406,6 +1424,114 @@ mod tests {
             0,
             "announced a loss over a live session"
         );
+    }
+
+    /// Its first refresh runs `meanwhile` on the service (another refresh landing while this one
+    /// is on the network) and then succeeds; every later refresh fails.
+    struct MockLateSuccessProvider {
+        service: OnceLock<std::sync::Weak<AuthService>>,
+        refreshes: Mutex<usize>,
+        meanwhile: fn(&AuthService),
+    }
+
+    impl AuthTokenProvider for MockLateSuccessProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(AuthToken {
+                access_token: "login-at".to_string(),
+                refresh_token: Some("rt".to_string()),
+                // Due for a refresh, so the background route and `get_access_token` refresh.
+                expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            let first = {
+                let mut refreshes = self.refreshes.lock().unwrap();
+                *refreshes += 1;
+                *refreshes == 1
+            };
+            if !first {
+                return Err(AppError::AuthenticationError(ErrorDetail::key(
+                    "error-detail-token-refresh-failed",
+                )));
+            }
+            let svc = self.service.get().and_then(|weak| weak.upgrade()).unwrap();
+            (self.meanwhile)(&svc);
+            Ok(AuthToken {
+                access_token: "late-at".to_string(),
+                refresh_token: Some("rt2".to_string()),
+                expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+    }
+
+    /// **A refresh that succeeds after the session was dropped and announced does not bring it
+    /// back** (#3151 review). The windows have already cleared the file system and stopped the
+    /// refresh timer; storing the late token would make the service authenticated again with
+    /// nothing to tell them, so their icons and timers would stay off over a live session. Both
+    /// lock-free refreshes are checked: `force_refresh` (two 401 retries at once) and the
+    /// background one.
+    #[test]
+    fn a_late_refresh_success_does_not_revive_a_dropped_session() {
+        type Route = fn(&AuthService) -> bool;
+        let routes: [(&str, Route); 2] = [
+            ("force_refresh", |svc| svc.force_refresh().is_ok()),
+            ("try_background_refresh", |svc| {
+                svc.try_background_refresh().is_ok()
+            }),
+        ];
+        for (route, run) in routes {
+            let provider = Arc::new(MockLateSuccessProvider {
+                service: OnceLock::new(),
+                refreshes: Mutex::new(0),
+                meanwhile: |svc| {
+                    // An on-demand refresh that fails, drops the token and announces it.
+                    let _ = svc.force_refresh();
+                },
+            });
+            let config = AuthConfig {
+                client_id: "c".to_string(),
+                client_secret: None,
+                tenant_id: "t".to_string(),
+                scopes: vec![],
+                service_type: ServiceType::SharePoint,
+            };
+            let storage = Arc::new(MockStorage::default());
+            let svc = Arc::new(AuthService::new(
+                Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
+                Arc::clone(&storage) as Arc<dyn TokenStorage>,
+                config,
+            ));
+            provider.service.set(Arc::downgrade(&svc)).unwrap();
+            svc.start_login(None).unwrap();
+            let count = Arc::new(Mutex::new(0usize));
+            let counted = Arc::clone(&count);
+            svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+
+            assert!(run(&svc), "{route}: the late refresh itself succeeded");
+
+            assert!(!svc.is_authenticated().unwrap(), "{route}: revived");
+            assert_eq!(*count.lock().unwrap(), 1, "{route}");
+            assert_eq!(
+                storage.load().unwrap().unwrap().access_token,
+                "login-at",
+                "{route}: the late token was saved over the dropped session"
+            );
+        }
     }
 
     /// **Neither a successful refresh nor a failed background refresh announces anything**
