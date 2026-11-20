@@ -193,7 +193,27 @@ fn sync_manager_roots() -> Vec<SyncedFolder> {
     let Some(sid) = current_user_sid() else {
         return Vec::new();
     };
-    let entries = enum_subkeys(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER_KEY)
+    select_user_sync_roots(sid, sync_manager_entries(), resolve_display_name)
+}
+
+/// The paths alone of the current user's SyncRootManager roots (no existence check, #3064).
+///
+/// The icon lookup needs only the paths, and it runs on the UI thread too (tab and preview icons),
+/// so the display names are not resolved: `SHLoadIndirectString` may load a resource of every
+/// registered client.
+pub(crate) fn sync_manager_root_paths() -> Vec<PathBuf> {
+    let Some(sid) = current_user_sid() else {
+        return Vec::new();
+    };
+    sync_manager_entries()
+        .into_iter()
+        .filter_map(|entry| (entry.read_user_root)(sid).map(PathBuf::from))
+        .collect()
+}
+
+/// Every SyncRootManager registration that has `UserSyncRoots`.
+fn sync_manager_entries() -> Vec<SyncRootEntry> {
+    enum_subkeys(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER_KEY)
         .into_iter()
         .filter_map(|id| {
             let base = format!(r"{SYNC_ROOT_MANAGER_KEY}\{id}");
@@ -206,8 +226,7 @@ fn sync_manager_roots() -> Vec<SyncedFolder> {
                 display_name_resource,
             })
         })
-        .collect();
-    select_user_sync_roots(sid, entries, resolve_display_name)
+        .collect()
 }
 
 /// Resolves `DisplayNameResource` to a display name. The `@dll,-id` form is looked up with
