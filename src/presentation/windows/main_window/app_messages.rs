@@ -265,6 +265,10 @@ fn announce_session_lost(service: ServiceType) {
 /// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
 /// from the service kind.
 ///
+/// Both refresh routes end here: the background refresh of the primary's timer, and an on-demand
+/// refresh inside a file system, which [`register_session_lost_listeners`] posts to the primary
+/// (#3151).
+///
 /// # Safety
 /// Unsafe because it uses Win32 APIs and raw pointers.
 unsafe fn handle_token_refresh_failed(
@@ -274,7 +278,7 @@ unsafe fn handle_token_refresh_failed(
     err: &AppError,
 ) -> LRESULT {
     log::error!(
-        "{} background token refresh failed: {}",
+        "{} token refresh failed; the session is gone: {}",
         service_log_label(service),
         err
     );
