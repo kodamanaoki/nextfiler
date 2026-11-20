@@ -33,7 +33,7 @@
 
 use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::infrastructure::com_scope::ComScope;
+use crate::infrastructure::com_scope::{ComScope, keep_process_mta};
 use std::io::{self, ErrorKind};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::PortableDevices::{
@@ -62,28 +62,11 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantClear, PropVariantToFileTime,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IStream,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IStream,
     STGC_DEFAULT, STGM_READ,
 };
 use windows::Win32::System::Variant::{PSTF_LOCAL, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
-
-/// Keeps the process's MTA alive from now on (module doc).
-///
-/// An MTA is torn down when not a single thread remains in it, and the WPD objects living there
-/// become unusable. `CoIncrementMTAUsage` holds the MTA without owning a thread (Windows 8 and
-/// later). The cookie is not released — WPD objects remain in the pool and the cache, and it
-/// cannot be counted when the last one will disappear.
-fn keep_process_mta() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: a COM call with no arguments. Even if it fails, subsequent calls just return COM
-        // errors.
-        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
-            log::warn!("WPD: CoIncrementMTAUsage failed: {e}");
-        }
-    });
-}
 
 /// COM initialization while WPD is called. Only an uninitialized thread is put into the MTA, and
 /// released when leaving ([`ComScope::new_mta`]).

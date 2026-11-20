@@ -172,8 +172,18 @@ impl Default for AccentColors {
 
 /// Obtains the system accent color. [`AccentColors::DEFAULT`] if it cannot be obtained.
 ///
-/// WinRT's `UISettings` is usable even from a Win32 process (the UI thread has already run
-/// `OleInitialize`, so the COM apartment needed for activation is up).
+/// WinRT's `UISettings` is usable even from a Win32 process. Activation works on a thread in any
+/// apartment, and on a thread without COM `windows-core` joins the MTA by itself.
+///
+/// The process's MTA is pinned before the first activation ([`keep_process_mta`]) because
+/// `windows-core` caches the activation factory **process-wide**. Without the pin, a first
+/// activation inside an apartment that later disappears (a `ComScope` STA, or the implicit STA of
+/// a thread that showed a visible window) leaves a freed factory in the cache once the process has
+/// no apartment left, and the next call here crashes with ACCESS_VIOLATION on any thread (#3135).
+/// The product's UI thread keeps its `OleInitialize` apartment for the whole run, so this was
+/// reached only by tests; the pin removes the dependency on that order.
+///
+/// [`keep_process_mta`]: crate::infrastructure::com_scope::keep_process_mta
 pub fn system_accent() -> AccentColors {
     query_system_accent().unwrap_or(AccentColors::DEFAULT)
 }
@@ -181,6 +191,7 @@ pub fn system_accent() -> AccentColors {
 fn query_system_accent() -> windows::core::Result<AccentColors> {
     use windows::UI::ViewManagement::{UIColorType, UISettings};
 
+    crate::infrastructure::com_scope::keep_process_mta();
     let settings = UISettings::new()?;
     let get = |kind| -> windows::core::Result<u32> {
         let c = settings.GetColorValue(kind)?;
