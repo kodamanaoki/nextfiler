@@ -5,40 +5,8 @@
 //! runtime and not a UI concern, so it lives in infrastructure.
 
 use windows::Win32::System::Com::{
-    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx,
-    CoUninitialize,
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
-
-/// Keeps the process's MTA alive from now on, so that COM itself never shuts down in this process.
-///
-/// When the last apartment of a process goes away, COM tears the whole runtime down: objects are
-/// released and in-proc servers may be unloaded. Anything that holds a COM pointer **beyond the
-/// apartment it was obtained in** then points at freed memory. `CoIncrementMTAUsage` holds the MTA
-/// without owning a thread (Windows 8 and later), so the count of apartments never reaches zero.
-/// The cookie is never released: the holders below live for the rest of the process, and the
-/// moment the last of them disappears cannot be counted.
-///
-/// The holders, each measured to crash with ACCESS_VIOLATION without this:
-///
-/// - WPD objects kept in the pool and the cache (#1401, `wpd_filesystem/com.rs`).
-/// - The WinRT activation factory that `windows-core` caches **process-wide** on the first
-///   activation of a class (`FactoryCache`). If that first activation runs inside an apartment
-///   that later disappears — a [`ComScope`] STA that ends with its thread, or the STA the OS sets
-///   up implicitly on a thread that shows a visible top-level window and tears down when the
-///   window is destroyed — the next activation on any thread calls through a freed factory
-///   (#3135, `UISettings` in `color_tokens::system_accent`).
-///
-/// Exactly once per process; later calls do nothing.
-pub fn keep_process_mta() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: a COM call with no arguments. Even if it fails, subsequent calls just return COM
-        // errors.
-        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
-            log::warn!("CoIncrementMTAUsage failed: {e}");
-        }
-    });
-}
 
 /// Manages COM initialization and cleanup with RAII.
 ///

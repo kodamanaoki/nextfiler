@@ -1,20 +1,20 @@
-//! The system accent can be read again after the apartment that first read it is gone (#3135).
+//! The system accent can be read again after the apartment that first read it is gone, and reading
+//! it leaves no COM state behind on the thread (#3135).
 //!
-//! `windows-core` caches the activation factory of a WinRT class **process-wide** on its first
-//! activation. When that first activation runs inside an apartment that later disappears, and the
-//! process is then left with no apartment at all, COM shuts down and the cached factory is freed;
-//! the next `UISettings::new` on any thread crashes with ACCESS_VIOLATION (0xC0000005) inside
-//! `IGenericFactory::ActivateInstance`. `system_accent` pins the process's MTA before activating
-//! (`com_scope::keep_process_mta`), so COM never shuts down.
+//! `UISettings::new()` goes through the activation factory that `windows-core` caches
+//! **process-wide** on the first activation. When that first activation ran inside an apartment
+//! that later disappeared, and the process was then left with no apartment at all, COM shut down
+//! and freed the cached factory; the next activation on any thread crashed with ACCESS_VIOLATION
+//! (0xC0000005) inside `IGenericFactory::ActivateInstance`. `system_accent` now loads the factory
+//! without that cache and inside a `ComScope`, so nothing outlives the call.
 //!
-//! **This needs its own process, which is why it is an integration test.** The cache is primed
-//! once per process, and in the `--lib` binary whichever test reads the accent first primes it —
-//! often on a thread with no COM, where `windows-core` pins an MTA by itself and the crash cannot
-//! happen. Here nothing else runs, so the first activation is the one below and nothing but the
-//! pin keeps COM alive across the two threads.
+//! **This needs its own process, which is why it is an integration test.** In the `--lib` binary,
+//! whichever test reads the accent first decides the state of the cache and of the process's MTA,
+//! and other tests keep apartments alive in parallel. Here nothing else runs, so the first read is
+//! the one below and the process really has no apartment between the two threads.
 //!
-//! Measured on 2026-11-20 without the pin: the process crashed on the second thread 10 times out
-//! of 10. A failure therefore shows as the whole test binary dying with 0xC0000005, not as an
+//! Measured on 2026-11-20 with `UISettings::new()`: the process crashed on the second thread 10
+//! times out of 10. That failure shows as the whole test binary dying with 0xC0000005, not as an
 //! assertion message.
 //!
 //! The apartment that disappears is a `ComScope` STA ending with its thread. The original sighting
@@ -23,11 +23,22 @@
 
 use nextfiler::infrastructure::com_scope::ComScope;
 use nextfiler::presentation::theme::color_tokens::system_accent;
+use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
+use windows::Win32::System::Com::{APTTYPE, APTTYPEQUALIFIER, CoGetApartmentType};
+
+/// The apartment of the calling thread, or the error `CoGetApartmentType` returns.
+fn apartment() -> Result<(APTTYPE, APTTYPEQUALIFIER), windows::core::HRESULT> {
+    let mut kind = APTTYPE::default();
+    let mut qualifier = APTTYPEQUALIFIER::default();
+    unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }
+        .map(|()| (kind, qualifier))
+        .map_err(|e| e.code())
+}
 
 #[test]
 fn the_accent_survives_the_apartment_that_first_read_it() {
     // The first activation of the process, inside an STA that ends with this thread. When the
-    // thread ends, the process has no apartment left unless the MTA was pinned.
+    // thread ends, the process has no apartment left.
     let first = std::thread::spawn(|| {
         let _com = ComScope::new();
         system_accent()
@@ -35,14 +46,30 @@ fn the_accent_survives_the_apartment_that_first_read_it() {
     .join()
     .expect("the first read of the accent panicked");
 
-    // A thread without COM, after that apartment is gone. Without the pin, this calls through the
-    // freed factory and the process dies here.
-    let second = std::thread::spawn(system_accent)
-        .join()
-        .expect("the second read of the accent panicked");
+    // A thread without COM, after that apartment is gone. With the process-wide factory cache,
+    // this called through the freed factory and the process died here.
+    let (second, after) = std::thread::spawn(|| {
+        assert_eq!(
+            apartment(),
+            Err(CO_E_NOTINITIALIZED),
+            "the premise is broken: something in this process already set up an apartment"
+        );
+        let accent = system_accent();
+        (accent, apartment())
+    })
+    .join()
+    .expect("the second read of the accent panicked");
 
     assert_eq!(
         first, second,
         "the accent read after the first apartment was gone differs from the first read"
+    );
+    // Reading the accent must not leave the thread — or, through `CoIncrementMTAUsage`, the whole
+    // process — in an apartment. If it did, every thread that forgot its `ComScope` would run COM
+    // calls in the implicit MTA instead of failing with `CO_E_NOTINITIALIZED`.
+    assert_eq!(
+        after,
+        Err(CO_E_NOTINITIALIZED),
+        "reading the accent left COM initialized on a thread that had none (an implicit MTA means the process MTA was pinned)"
     );
 }
