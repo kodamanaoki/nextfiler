@@ -1,5 +1,6 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 pub struct AuthService {
@@ -13,6 +14,21 @@ pub struct AuthService {
     /// Told when an on-demand refresh fails and drops the session (#3151); see
     /// [`set_session_lost_listener`](Self::set_session_lost_listener).
     session_lost_listener: OnceLock<SessionLostListener>,
+    /// Whether a background refresh is on the network (#3142). A second one started meanwhile
+    /// skips instead of sending the same refresh token again: the primary window can close while
+    /// its refresh is running, and the window promoted in its place ticks on its own schedule.
+    /// For a single-use refresh token (Box) the second request would get `invalid_grant`, and if
+    /// it came back first it would drop the session.
+    background_refresh_running: AtomicBool,
+}
+
+/// Clears [`AuthService::background_refresh_running`] when the refresh that set it returns.
+struct BackgroundRefreshRunning<'a>(&'a AtomicBool);
+
+impl Drop for BackgroundRefreshRunning<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// What [`AuthService::set_session_lost_listener`] takes. It runs on whichever thread hit the
@@ -48,6 +64,7 @@ impl AuthService {
             config: RwLock::new(config),
             current_token: Mutex::new(None),
             session_lost_listener: OnceLock::new(),
+            background_refresh_running: AtomicBool::new(false),
         }
     }
 
@@ -288,6 +305,12 @@ impl AuthService {
     /// is returned. Before #3142 the failure handling stopped the timer instead, which also left
     /// the service without a refresh after the next sign-in.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
+        // One at a time (see `background_refresh_running`); a skipped one changes nothing.
+        if self.background_refresh_running.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        let _running = BackgroundRefreshRunning(&self.background_refresh_running);
+
         // Phase of checking the current token state (minimizing the lock)
         let (rt, refreshed_access_token, expired) = {
             let guard = self.lock_token()?;
@@ -1508,6 +1531,46 @@ mod tests {
                 assert!(result.is_ok(), "{route}: reported a stale failure");
             }
         }
+    }
+
+    /// **A background refresh started while another is on the network skips** (#3142). The
+    /// primary window can close during its refresh and the promoted window tick meanwhile; a
+    /// second request with the same single-use refresh token would fail and, coming back first,
+    /// drop the session. The provider here fails every refresh after the first, so a second
+    /// refresh that were sent would return an error instead of `Ok(false)`.
+    #[test]
+    fn a_background_refresh_skips_while_another_is_running() {
+        let provider = Arc::new(MockLateSuccessProvider {
+            service: OnceLock::new(),
+            refreshes: Mutex::new(0),
+            meanwhile: |svc| {
+                assert!(
+                    matches!(svc.try_background_refresh(), Ok(false)),
+                    "a second background refresh was sent during the first"
+                );
+            },
+        });
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            client_secret: None,
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = Arc::new(AuthService::new(
+            Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
+            Arc::new(MockStorage::default()),
+            config,
+        ));
+        provider.service.set(Arc::downgrade(&svc)).unwrap();
+        svc.start_login(None).unwrap();
+
+        assert!(matches!(svc.try_background_refresh(), Ok(true)));
+        assert_eq!(*provider.refreshes.lock().unwrap(), 1);
+        assert_eq!(svc.get_access_token().unwrap(), "late-at");
+        // The flag is cleared once the refresh returns: the next one runs (and, due again in this
+        // provider's terms, fails as every later refresh does).
+        assert!(!svc.background_refresh_running.load(Ordering::Acquire));
     }
 
     /// Its first refresh runs `meanwhile` on the service (another refresh landing while this one

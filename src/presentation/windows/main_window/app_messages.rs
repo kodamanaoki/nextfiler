@@ -60,8 +60,8 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
 /// takes the per-service differences from here (#792. About 40 lines x 2, nearly identical for
 /// GD/Box, were gathered into one descriptor-driven function).
 struct ByoCredentialsSpec {
-    /// The authentication service kind. The key for getting the `AuthService`, the timer ID, the
-    /// log display name and the FS clearing.
+    /// The authentication service kind. The key for getting the `AuthService`, the log display
+    /// name and the FS clearing.
     service: ServiceType,
     /// Takes `client_id` out of `AppConfig` (`None` if not set).
     client_id_from_config: fn(&AppConfig) -> Option<String>,

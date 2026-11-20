@@ -138,10 +138,10 @@ remote editing, tag cleanup and settings load failures).
 
 > Authentication expresses the service kind with the `ServiceType` payload and is consolidated into four variants:
 > sign-in success / failure and token refresh success / failure (#687). The receiver dispatches on the service kind and derives
-> the timer ID, the file system to clear, and the tree expansion / navigation upon sign-in success. The sign-in to ODB (OneDrive for Business)
+> the file system to clear, and the tree expansion / navigation upon sign-in success. The sign-in to ODB (OneDrive for Business)
 > uses the `AuthService` shared with SharePoint in the same tenant, so `LoginSuccess(OneDriveBusiness)` does not flow, and
-> `LoginSuccess(SharePoint)` enables both SP and ODB. Only the token refresh of
-> `ServiceType::OneDriveBusiness` runs on an independent timer (#612).
+> `LoginSuccess(SharePoint)` enables both SP and ODB. The token refresh of that shared instance is reported as
+> `ServiceType::SharePoint`: one timer refreshes every authentication instance once per tick (#3142, section 4).
 
 ### Independent message (outside the consolidation)
 
@@ -256,7 +256,7 @@ sequenceDiagram
     alt Dialog completed (success)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS, start the timer (SetTimer)<br/>→ LayoutController::restore_active_pane_focus()
+        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS (the background refresh needs no timer here, #3142)<br/>→ LayoutController::restore_active_pane_focus()
     else Dialog completed (failure)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
@@ -305,11 +305,14 @@ One timer serves every service (#3142). Every main window sets it in `WM_CREATE`
 instance (SharePoint and OneDrive for Business share one), whether or not that instance holds a
 session — a signed-out one returns `Ok(false)`. Sign-in, sign-out, a failed refresh and a session
 restored at startup therefore never start or stop a timer: they change the shared authentication
-service, and the next tick of whichever window is primary sees it.
+service, and the next tick of whichever window is primary sees it. A background refresh started while
+another one for the same instance is still on the network returns `Ok(false)` at once: when the primary
+closes mid-refresh, the promoted window ticks on its own schedule, and a second request with a single-use
+refresh token (Box) would fail and could drop the session.
 
 The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released, with the provider's error (the listener logs it). The listener posts `OnDemandSessionLost` to **every** window, and each one clears the file system and redraws its status bar (#3151). The refresh timer is not touched (it is shared by every service, #3142): its next tick finds no token and does nothing until the user signs in again, in any window. Every window rather than one that relays it: a relay could close between the post and its handling, and then no window would ever hear of the loss, since the next `get_access_token` finds no token and announces nothing. The background route does not tell the listener, which would handle the same loss twice.
 
-The token can move on while a refresh is on the network, so the results are checked against it. `force_refresh` and `try_background_refresh` hold no lock there, and whatever they bring back — a new token, or the drop on failure — only replaces the token they refreshed (the same access token; some providers keep the refresh token). So a concurrent refresh or a new sign-in is not overwritten, and a refresh that succeeds after a failed on-demand one dropped and announced the session does not bring it back behind the windows' backs. A failed `force_refresh` announces the loss only if it dropped the token, and a failed background refresh whose token was already replaced returns `Ok(false)` rather than an error, so no `TokenRefreshFailed` is posted over the new session. And each window drops an `OnDemandSessionLost` whose service is signed in again by the time it is handled — tearing it down would clear the file system and stop the timer of a live session.
+The token can move on while a refresh is on the network, so the results are checked against it. `force_refresh` and `try_background_refresh` hold no lock there, and whatever they bring back — a new token, or the drop on failure — only replaces the token they refreshed (the same access token; some providers keep the refresh token). So a concurrent refresh or a new sign-in is not overwritten, and a refresh that succeeds after a failed on-demand one dropped and announced the session does not bring it back behind the windows' backs. A failed `force_refresh` announces the loss only if it dropped the token, and a failed background refresh whose token was already replaced returns `Ok(false)` rather than an error, so no `TokenRefreshFailed` is posted over the new session. And each window drops an `OnDemandSessionLost` whose service is signed in again by the time it is handled — tearing it down would clear the file system of a live session.
 
 To check this on a real machine (debug builds only), set `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` to a file path: while that file exists, the on-demand refresh fails without contacting the provider, so the failure can be switched on after several windows are open. The stored token is not touched, and the background refresh and the session restore at startup ignore the flag.
 
