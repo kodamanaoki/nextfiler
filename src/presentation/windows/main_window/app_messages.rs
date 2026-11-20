@@ -212,6 +212,56 @@ unsafe fn apply_byo_credentials(
     }
 }
 
+/// The services whose authentication instance gets a session-lost listener (#3151), one per
+/// instance. SharePoint and OneDrive for Business share one instance, which reports as
+/// SharePoint: that key's failure handling clears both file systems and stops the timer the two
+/// share.
+const SESSION_LOST_REPORTERS: [ServiceType; 6] = [
+    ServiceType::SharePoint,
+    ServiceType::OneDrivePersonal,
+    ServiceType::GoogleDrive,
+    ServiceType::Dropbox,
+    ServiceType::Box,
+    ServiceType::PCloud,
+];
+
+/// Lets a session lost by an **on-demand** token refresh reach the windows (#3151).
+///
+/// The on-demand refresh runs deep inside a file system on a worker thread, so it cannot post to
+/// a window itself. Each authentication instance is given a listener that announces the loss the
+/// same way as a failed background refresh: `AppMessage::TokenRefreshFailed` to the primary
+/// window, whose [`handle_token_refresh_failed`] clears the file system, stops the timer the
+/// primary carries, refreshes its own status bar and tells the other windows (`SessionLost`).
+/// The primary rather than the window that hit the failure, because only the primary's timer is
+/// live (#798), and a worker thread does not know which window it serves anyway.
+pub fn register_session_lost_listeners(
+    auth_services: &crate::application::auth_services::AuthServices,
+) {
+    for service in SESSION_LOST_REPORTERS {
+        if let Some(auth) = auth_services.get(service) {
+            auth.set_session_lost_listener(Box::new(move || announce_session_lost(service)));
+        }
+    }
+}
+
+/// Posts a session lost by an on-demand refresh to the primary window. With no window open there
+/// is nobody to tell: a window built later reads the dropped token when it draws its icons.
+fn announce_session_lost(service: ServiceType) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    let Some(target) = crate::presentation::windows::window_registry::primary() else {
+        return;
+    };
+    post_app_message(
+        target,
+        AppMessage::TokenRefreshFailed(
+            service,
+            AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
+                "error-detail-token-refresh-failed",
+            )),
+        ),
+    );
+}
+
 /// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
 /// from the service kind.
 ///
@@ -3290,5 +3340,43 @@ mod tests {
             dispatch(AppMessage::TokenRefreshFailed(ServiceType::Box, err)),
             vec![(OTHER, "SessionLost(Box)".to_string())]
         );
+    }
+
+    /// **Every authentication instance gets exactly one session-lost listener** (#3151). A
+    /// service left out keeps every window's icon lit after an on-demand refresh fails; listing
+    /// OneDrive for Business too would register a second listener on the instance it shares with
+    /// SharePoint (ignored, with a warning). The match is exhaustive, so a new service does not
+    /// compile here until it is placed.
+    #[test]
+    fn every_auth_instance_reports_a_lost_session_once() {
+        fn has_own_instance(service: ServiceType) -> bool {
+            match service {
+                ServiceType::SharePoint
+                | ServiceType::OneDrivePersonal
+                | ServiceType::GoogleDrive
+                | ServiceType::Dropbox
+                | ServiceType::Box
+                | ServiceType::PCloud => true,
+                ServiceType::OneDriveBusiness => false,
+            }
+        }
+        for service in [
+            ServiceType::SharePoint,
+            ServiceType::OneDriveBusiness,
+            ServiceType::OneDrivePersonal,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+            ServiceType::Box,
+            ServiceType::PCloud,
+        ] {
+            assert_eq!(
+                super::SESSION_LOST_REPORTERS
+                    .iter()
+                    .filter(|&&s| s == service)
+                    .count(),
+                usize::from(has_own_instance(service)),
+                "{service:?}"
+            );
+        }
     }
 }

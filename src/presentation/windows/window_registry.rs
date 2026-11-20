@@ -187,6 +187,13 @@ pub fn is_primary(hwnd: HWND) -> bool {
     with(|r| r.is_primary(raw(hwnd)))
 }
 
+/// The first live window built (the one that carries the token refresh timers). `None` if there
+/// is no window at all. The destination of a session lost by an on-demand token refresh (#3151),
+/// which is detected on a worker thread that belongs to no window.
+pub fn primary() -> Option<HWND> {
+    with(|r| r.primary()).map(hwnd_of)
+}
+
 /// `preferred` if it is alive, and the promoted primary if it has closed. Used by the token
 /// refresh's background thread to re-resolve the completion notification's destination **at
 /// completion** (fixing the HWND at submission would drop the notification when just that window

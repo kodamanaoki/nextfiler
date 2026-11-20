@@ -440,6 +440,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     auth_services.insert(ServiceType::Box, box_auth_service);
     auth_services.insert(ServiceType::PCloud, pcloud_auth_service);
     let auth_services = Arc::new(auth_services);
+    // A session dropped by an on-demand token refresh (inside a file system, on a worker thread)
+    // reaches the windows like a failed background refresh does (#3151).
+    nextfiler::presentation::windows::main_window::app_messages::register_session_lost_listeners(
+        &auth_services,
+    );
 
     // Try to restore sessions
     // The AuthService of each service is looked up from the registry by ServiceType.

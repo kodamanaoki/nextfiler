@@ -1,6 +1,6 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
@@ -10,7 +10,14 @@ pub struct AuthService {
     /// running.
     config: RwLock<AuthConfig>,
     current_token: Mutex<Option<AuthToken>>,
+    /// Told when an on-demand refresh fails and drops the session (#3151); see
+    /// [`set_session_lost_listener`](Self::set_session_lost_listener).
+    session_lost_listener: OnceLock<SessionLostListener>,
 }
+
+/// What [`AuthService::set_session_lost_listener`] takes. It runs on whichever thread hit the
+/// failure (a file-operation or listing worker), never with the token lock held.
+pub type SessionLostListener = Box<dyn Fn() + Send + Sync>;
 
 /// Whether a debug build is told to fail the on-demand token refresh (#3151).
 ///
@@ -39,6 +46,32 @@ impl AuthService {
             storage,
             config: RwLock::new(config),
             current_token: Mutex::new(None),
+            session_lost_listener: OnceLock::new(),
+        }
+    }
+
+    /// Registers what to tell when an **on-demand** refresh ([`get_access_token`] or
+    /// [`force_refresh`]) fails and drops the session (#3151). Only the first registration
+    /// counts.
+    ///
+    /// The background refresh is left out on purpose: its caller already reports its own failure
+    /// (`AppMessage::TokenRefreshFailed`), and telling this listener too would announce the same
+    /// loss twice. The on-demand routes are called deep inside the file systems, which cannot
+    /// reach the UI, so without this the windows would keep showing the service as connected.
+    ///
+    /// [`get_access_token`]: Self::get_access_token
+    /// [`force_refresh`]: Self::force_refresh
+    pub fn set_session_lost_listener(&self, listener: SessionLostListener) {
+        if self.session_lost_listener.set(listener).is_err() {
+            log::warn!("A session-lost listener is already registered; the new one is ignored");
+        }
+    }
+
+    /// Tells the listener that an on-demand refresh dropped the session. Called **after** the
+    /// token lock is released: the listener may read this service (`is_authenticated`).
+    fn notify_session_lost(&self) {
+        if let Some(listener) = self.session_lost_listener.get() {
+            listener();
         }
     }
 
@@ -151,6 +184,8 @@ impl AuthService {
                     }
                     Err(_) => {
                         *guard = None;
+                        drop(guard);
+                        self.notify_session_lost();
                         return Err(AppError::AuthenticationError(ErrorDetail::key(
                             "error-detail-token-refresh-failed",
                         )));
@@ -187,6 +222,7 @@ impl AuthService {
                 }
                 Err(_) => {
                     *self.lock_token()? = None;
+                    self.notify_session_lost();
                     Err(AppError::AuthenticationError(ErrorDetail::key(
                         "error-detail-token-refresh-failed",
                     )))
@@ -1127,5 +1163,161 @@ mod tests {
         // Saved independently in both storages
         assert_eq!(sp_storage.load().unwrap().unwrap().access_token, "sp-token");
         assert_eq!(od_storage.load().unwrap().unwrap().access_token, "od-token");
+    }
+
+    // ─── #3151: an on-demand refresh failure announces the lost session ───
+
+    /// Logs in with a token due for a refresh; its refresh fails when `fails` is set.
+    struct MockFailingRefreshProvider {
+        fails: bool,
+    }
+
+    impl AuthTokenProvider for MockFailingRefreshProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(AuthToken {
+                access_token: "login-at".to_string(),
+                refresh_token: Some("rt".to_string()),
+                // Within the 10-minute margin: `get_access_token` refreshes.
+                expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            if self.fails {
+                return Err(AppError::AuthenticationError(ErrorDetail::key(
+                    "error-detail-token-refresh-failed",
+                )));
+            }
+            Ok(AuthToken {
+                access_token: "refreshed-at".to_string(),
+                refresh_token: Some("rt2".to_string()),
+                expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+    }
+
+    /// A signed-in service whose refresh fails (or not), with no listener yet.
+    fn signed_in_service(fails: bool) -> Arc<AuthService> {
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            client_secret: None,
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = Arc::new(AuthService::new(
+            Arc::new(MockFailingRefreshProvider { fails }),
+            Arc::new(MockStorage::default()),
+            config,
+        ));
+        svc.start_login(None).unwrap();
+        svc
+    }
+
+    /// [`signed_in_service`] with a listener that counts the announcements.
+    fn signed_in_service_counting_losses(fails: bool) -> (Arc<AuthService>, Arc<Mutex<usize>>) {
+        let svc = signed_in_service(fails);
+        let count = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&count);
+        svc.set_session_lost_listener(Box::new(move || *counted.lock().unwrap() += 1));
+        (svc, count)
+    }
+
+    /// **A failed `get_access_token` refresh announces the lost session once** (#3151). Without
+    /// it nothing tells the UI and every window keeps the service's icon lit. The next call finds
+    /// no token and is a plain "not signed in", which must not announce it again.
+    #[test]
+    fn get_access_token_refresh_failure_notifies_session_lost() {
+        let (svc, count) = signed_in_service_counting_losses(true);
+
+        assert!(svc.get_access_token().is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
+
+        assert!(svc.get_access_token().is_err());
+        assert_eq!(
+            *count.lock().unwrap(),
+            1,
+            "announced again on a plain not-signed-in"
+        );
+    }
+
+    /// **A failed `force_refresh` (the 401 retry) announces the lost session once** (#3151).
+    #[test]
+    fn force_refresh_failure_notifies_session_lost() {
+        let (svc, count) = signed_in_service_counting_losses(true);
+
+        assert!(svc.force_refresh().is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
+
+        assert!(svc.force_refresh().is_err());
+        assert_eq!(
+            *count.lock().unwrap(),
+            1,
+            "announced again on a plain not-signed-in"
+        );
+    }
+
+    /// **The listener runs after the token lock is released and sees the dropped token**
+    /// (#3151). Called with the lock held, a listener that reads the service (the status icons
+    /// do) would deadlock; called before the token is dropped, it would read "connected". The
+    /// call runs on a thread with a deadline, so a deadlock fails instead of hanging the run.
+    #[test]
+    fn session_lost_listener_runs_after_the_token_lock_is_released() {
+        for route in ["get_access_token", "force_refresh"] {
+            let svc = signed_in_service(true);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let weak = Arc::downgrade(&svc);
+            let record = Arc::clone(&seen);
+            svc.set_session_lost_listener(Box::new(move || {
+                let svc = weak.upgrade().unwrap();
+                record.lock().unwrap().push(svc.is_authenticated().unwrap());
+            }));
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = Arc::clone(&svc);
+            std::thread::spawn(move || {
+                let result = match route {
+                    "get_access_token" => worker.get_access_token(),
+                    _ => worker.force_refresh(),
+                };
+                let _ = tx.send(result.is_err());
+            });
+            let failed = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{route}: deadlocked calling the listener"));
+
+            assert!(failed, "{route}");
+            assert_eq!(*seen.lock().unwrap(), vec![false], "{route}");
+        }
+    }
+
+    /// **Neither a successful refresh nor a failed background refresh announces anything**
+    /// (#3151). The background route reports its own failure (`TokenRefreshFailed`), so telling
+    /// the listener too would handle the same loss twice.
+    #[test]
+    fn refresh_success_and_background_failure_do_not_notify() {
+        let (svc, count) = signed_in_service_counting_losses(false);
+        assert_eq!(svc.get_access_token().unwrap(), "refreshed-at");
+        assert!(svc.force_refresh().is_ok());
+        assert_eq!(*count.lock().unwrap(), 0, "announced a successful refresh");
+
+        let (svc, count) = signed_in_service_counting_losses(true);
+        assert!(svc.try_background_refresh().is_err());
+        assert!(!svc.is_authenticated().unwrap());
+        assert_eq!(*count.lock().unwrap(), 0, "announced a background failure");
     }
 }
