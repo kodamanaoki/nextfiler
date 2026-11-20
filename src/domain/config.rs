@@ -2495,7 +2495,10 @@ impl MigemoConfig {
 #[serde(default)]
 pub struct IncrementalSearchConfig {
     /// The launch modifier for the forward direction (next candidate). `None`/unset is the
-    /// default `Ctrl`.
+    /// default `Shift` (#2585). The one exception: when `backward` is written as `Shift` (the
+    /// combination of the new default), unset applies the previous default `Ctrl` instead, so
+    /// that a config written before #2585 keeps its backward binding — see
+    /// [`IncrementalSearchKeys::from_config`](crate::presentation::keyboard::binding::IncrementalSearchKeys::from_config).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<String>,
     /// The launch modifier for the backward direction (previous candidate). `None`/unset is the
