@@ -158,9 +158,9 @@ impl AuthService {
     /// the provider (see [`debug_refresh_forced_to_fail`]).
     fn refresh_on_demand(&self, refresh_token: &str) -> Result<AuthToken, AppError> {
         if debug_refresh_forced_to_fail() {
-            return Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            log::warn!("Token refresh forced to fail by NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG");
+            return Err(AppError::AuthenticationError(ErrorDetail::key(
                 "error-detail-token-refresh-failed",
-                "forced by NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG",
             )));
         }
         self.provider
@@ -1318,7 +1318,7 @@ mod tests {
                 let _ = tx.send(result.is_err());
             });
             let failed = rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
                 .unwrap_or_else(|_| panic!("{route}: deadlocked calling the listener"));
 
             assert!(failed, "{route}");
