@@ -156,6 +156,19 @@ pub enum AppMessage {
         fallback: Option<crate::domain::virtual_path::VirtualPath>,
     },
 
+    /// The destination of a drive cycle (`Ctrl+←` / `Ctrl+→`, #3046) has been decided on a worker
+    /// thread: asking a removable / optical drive whether media is present is a synchronous device
+    /// query that a hung driver can hold for seconds, so it does not run on the UI thread.
+    /// `target` is the drive root to enter. It is adopted only when `seq` is still the latest
+    /// request and the pane `pane_index` is still active and still at `origin` (dropped if the
+    /// user pressed again or moved during the query).
+    DriveCycleResolved {
+        seq: u64,
+        pane_index: usize,
+        origin: crate::domain::virtual_path::VirtualPath,
+        target: String,
+    },
+
     // --- Local folder watching (infra -> UI, PostMessageW) ---
     FsChanged {
         pane_index: usize,
@@ -824,6 +837,7 @@ impl AppMessage {
             | AppMessage::DiskSpaceProbed { .. }
             | AppMessage::HomeContentLoaded { .. }
             | AppMessage::FolderExistenceProbed { .. }
+            | AppMessage::DriveCycleResolved { .. }
             | AppMessage::FsChanged { .. }
             | AppMessage::TreeFsChanged
             | AppMessage::ReapplyWatchPolicy { .. }

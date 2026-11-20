@@ -5047,7 +5047,7 @@ local side is passed as it is.
 - **Details**:
   - The target is **the same list as lines up in the drive bar** (`FileSystem::list_drives()` = the
     attached drive letters), except that **removable and optical drives with no media are skipped**
-    (#3046; asked with a device query that does not read the media). Fixed and network drives are never
+    (#3046; asked with a device query that does not read the media, on a background thread — the move happens once the answer arrives, and is dropped if you press again or move meanwhile). Fixed and network drives are never
     probed — asking about reachability would stall the UI for tens of seconds with a single disconnected
     NAS drive — so a disconnected network drive whose letter remains is still a target, and moving to
     an unreachable one becomes the same navigation error as when clicked from the drive bar. The probe

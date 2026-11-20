@@ -4070,6 +4070,8 @@ mod tests {
                 pending_prefix: Default::default(),
                 migemo: Default::default(),
                 disk_space: Default::default(),
+                drive_cycle_seq: 0,
+                drive_cycle_pending: None,
                 home_load: Default::default(),
                 folder_existence: Default::default(),
                 fs_event_stat: Default::default(),
