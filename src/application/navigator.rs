@@ -118,6 +118,19 @@ pub struct NavCommit {
     pub target_name: Option<String>,
 }
 
+/// Where a launch argument naming a file opens instead (#3147): its parent, with the file focused
+/// ([`Navigator::file_argument_target`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileArgumentTarget {
+    /// The folder to list.
+    pub parent: VirtualPath,
+    /// The display name of the file (`FileItem.name`), the fallback match.
+    pub name: String,
+    /// The file's `FileItem.path` as the file system reports it, matched first, so a second item of
+    /// the same display name (MEGA) is not focused instead.
+    pub item_path: std::path::PathBuf,
+}
+
 /// The result of the completed enumeration and post-processing. Passed to `commit_navigation` on
 /// the UI thread.
 pub struct PreparedListing {
@@ -128,6 +141,11 @@ pub struct PreparedListing {
     /// The name of the item to focus after the enumeration completes (the original folder name for
     /// `go_up`, etc.).
     pub target_name: Option<String>,
+    /// The path of the item to focus, matched before `target_name` (#3147). Set only when a
+    /// launch argument naming a file was redirected to its parent
+    /// ([`Navigator::file_argument_target`]): a file system such as MEGA can hold two items of the
+    /// same display name in one folder, and the name alone would focus the first of them.
+    pub target_path: Option<std::path::PathBuf>,
     /// Under **which natural-order mode** (#1357) `items` was sorted. `None` is a synthetic listing
     /// with fixed placement (`preserves_listing_order()`) that is not sorted by name = it **must
     /// not be re-sorted**.
@@ -851,9 +869,9 @@ impl Navigator {
         } else {
             None
         };
-        let (requested, target_name) = match redirect {
-            Some((parent, name)) => (parent, Some(name)),
-            None => (req.path.clone(), req.target_name.clone()),
+        let (requested, target_name, target_path) = match redirect {
+            Some(target) => (target.parent, Some(target.name), Some(target.item_path)),
+            None => (req.path.clone(), req.target_name.clone(), None),
         };
         let settles = matches!(req.kind, NavKind::Push | NavKind::Settle);
         let listing_path = if settles {
@@ -909,6 +927,7 @@ impl Navigator {
             items,
             kind: req.kind,
             target_name,
+            target_path,
             sorted_natural,
         })
     }
@@ -939,7 +958,7 @@ impl Navigator {
     pub fn file_argument_target(
         path: &VirtualPath,
         fs: &Arc<dyn FileSystem>,
-    ) -> Result<Option<(VirtualPath, String)>, AppError> {
+    ) -> Result<Option<FileArgumentTarget>, AppError> {
         use crate::domain::file_system::FileType;
         if matches!(path, VirtualPath::Search { .. }) {
             return Ok(None);
@@ -969,7 +988,11 @@ impl Navigator {
         let name = Some(item.name)
             .filter(|name| !name.is_empty())
             .or_else(|| resolved.file_name());
-        Ok(name.map(|name| (parent, name)))
+        Ok(name.map(|name| FileArgumentTarget {
+            parent,
+            name,
+            item_path: item.path,
+        }))
     }
 
     /// Settles the navigator state (`current_fs` / `current_path` / history).
@@ -1003,6 +1026,7 @@ impl Navigator {
             items,
             kind,
             target_name,
+            target_path: _,
             // The mode used for the sort (#1357) is used by the UI side to decide the `presorted`
             // of `apply_items_to_pane`, and has nothing to do with committing the navigator state.
             sorted_natural: _,
@@ -3987,7 +4011,11 @@ mod tests {
             let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&file, kind)]));
             assert_eq!(
                 Navigator::file_argument_target(&file, &fs).unwrap(),
-                Some((VirtualPath::from_string(REMOTE_DIR), "f.txt".to_string())),
+                Some(FileArgumentTarget {
+                    parent: VirtualPath::from_string(REMOTE_DIR),
+                    name: "f.txt".to_string(),
+                    item_path: file.to_fs_path(),
+                }),
                 "{kind:?}"
             );
         }
@@ -4008,10 +4036,11 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(table);
         assert_eq!(
             Navigator::file_argument_target(&file, &fs).unwrap(),
-            Some((
-                VirtualPath::from_string(REMOTE_DIR),
-                "Display name.txt".to_string()
-            ))
+            Some(FileArgumentTarget {
+                parent: VirtualPath::from_string(REMOTE_DIR),
+                name: "Display name.txt".to_string(),
+                item_path: file.to_fs_path(),
+            })
         );
     }
 
@@ -4095,6 +4124,7 @@ mod tests {
         assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
         assert_eq!(prepared.path, dir);
         assert_eq!(prepared.target_name.as_deref(), Some("f.txt"));
+        assert_eq!(prepared.target_path, Some(file.to_fs_path()));
     }
 
     /// Without the flag, or on any kind but `Settle`, `get_item` is never called (#3147).
@@ -4138,6 +4168,7 @@ mod tests {
         assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
         assert_eq!(prepared.path, dir);
         assert_eq!(prepared.target_name, None);
+        assert_eq!(prepared.target_path, None);
     }
 
     /// A lookup that cannot reach the server is the listing's failure: it is returned without

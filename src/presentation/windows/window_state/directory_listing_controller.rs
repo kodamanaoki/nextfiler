@@ -2199,6 +2199,7 @@ impl DirectoryListingController {
 
         // State commit (current_fs / current_path / history) and post-success processing.
         let target_name = prepared.target_name.clone();
+        let target_path = prepared.target_path.clone();
         let kind = prepared.kind;
         // The mark of a background tab's first listing (`Tab::deferred_settle`, #2054) is dropped
         // **here, where the listing succeeded**. If it were dropped at the time the request could
@@ -2305,7 +2306,19 @@ impl DirectoryListingController {
         // used way of entering (found in in-app verification). A `target_name` that names a name
         // (such as the source folder name of "go up") takes priority over the memory as before.
         let unnamed_target = target_name.as_deref().is_none_or(str::is_empty);
-        let remembered = if kind != crate::application::navigator::NavKind::Replace
+        //
+        // A launch argument naming a file that was redirected to its parent (#3147) carries the
+        // file's path. It goes through the same restore hint, which matches the path first and
+        // the name second (`find_row`), so a second item of the same display name in the folder
+        // (MEGA) is not focused instead. It is this navigation's own destination, so it takes
+        // the place of the memory.
+        let remembered = if let Some(path) = target_path {
+            Some(SelectionRestore {
+                path: Some(path),
+                name: target_name.clone(),
+                ..SelectionRestore::default()
+            })
+        } else if kind != crate::application::navigator::NavKind::Replace
             && unnamed_target
             && state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
@@ -3291,6 +3304,7 @@ mod tests {
                     ],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -4003,6 +4017,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Replace,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -4053,6 +4068,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5473,6 +5489,7 @@ mod tests {
                     items: vec![mk_item("stale.txt")],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5528,6 +5545,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Settle,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5591,6 +5609,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Settle,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5642,6 +5661,7 @@ mod tests {
                         items: vec![],
                         kind: NavKind::Settle,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -5697,6 +5717,7 @@ mod tests {
                         items: vec![],
                         kind,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -5748,6 +5769,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5786,6 +5808,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Settle,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5833,6 +5856,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Settle,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -5872,6 +5896,7 @@ mod tests {
                     items: vec![],
                     kind: NavKind::Replace,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -6299,6 +6324,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
                     kind: NavKind::Replace,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -6438,6 +6464,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
                     kind: NavKind::Replace,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -6532,6 +6559,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
                     kind: NavKind::Replace,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -6979,6 +7007,7 @@ mod tests {
                     ],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -7057,6 +7086,7 @@ mod tests {
                     ],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(false),
                 }),
             },
@@ -7108,6 +7138,7 @@ mod tests {
                     items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("x.txt")],
                     kind: NavKind::Push,
                     target_name: None,
+                    target_path: None,
                     sorted_natural: Some(true),
                 }),
             },
@@ -7430,6 +7461,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Push,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7465,6 +7497,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
                         kind: NavKind::Push,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7504,6 +7537,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Push,
                         target_name: Some("a.txt".to_string()),
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7552,6 +7586,7 @@ mod tests {
                             items: vec![mk_item("a.txt"), mk_item("b.txt")],
                             kind: NavKind::Push,
                             target_name: Some(String::new()),
+                            target_path: None,
                             sorted_natural: Some(true),
                         }),
                     },
@@ -7593,6 +7628,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Replace,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7642,6 +7678,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Push,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7687,6 +7724,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Push,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7705,6 +7743,63 @@ mod tests {
                     .name,
                 "b.txt",
                 "the remembered cursor should be applied even on a hidden tab"
+            );
+        }
+
+        /// A redirected launch argument (#3147) focuses the row whose path matches `target_path`,
+        /// even when an earlier row has the same display name (two MEGA nodes of one name), and
+        /// over a remembered cursor for that folder.
+        ///
+        /// Fails when: the completion matches `target_name` alone (the first same-named row is
+        /// focused) or lets the memory win over the argument's own target.
+        #[test]
+        fn redirected_argument_focuses_the_target_path_over_a_same_named_row() {
+            let mut state = create_test_state();
+            attach_mock_list_view_observed(&mut state);
+            let dest = physical("C:\\mega");
+            remember(&state, &dest, "other.txt", None);
+            let job = JobId::from_raw(1);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(job);
+            let fs = state.services.file_system.clone();
+            let mut first = mk_item("same.txt");
+            first.path = PathBuf::from("C:\\mega\\handle-1");
+            let mut second = mk_item("same.txt");
+            second.path = PathBuf::from("C:\\mega\\handle-2");
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                ListDirCompletion {
+                    job_id: job,
+                    pane_index: 0,
+                    path: dest.clone(),
+                    result: Ok(PreparedListing {
+                        path: dest,
+                        fs,
+                        items: vec![mk_item("other.txt"), first, second],
+                        kind: NavKind::Settle,
+                        target_name: Some("same.txt".to_string()),
+                        target_path: Some(PathBuf::from("C:\\mega\\handle-2")),
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("list_view should be attached");
+            let index = lv
+                .get_focused_item_index()
+                .expect("a selection should be resolved");
+            assert_eq!(
+                lv.item_at(index as usize)
+                    .expect("focused index should resolve to an item")
+                    .path,
+                PathBuf::from("C:\\mega\\handle-2")
             );
         }
 
@@ -7739,6 +7834,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Settle,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7783,6 +7879,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Settle,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
@@ -7835,6 +7932,7 @@ mod tests {
                         items: vec![mk_item("a.txt"), mk_item("b.txt")],
                         kind: NavKind::Settle,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },

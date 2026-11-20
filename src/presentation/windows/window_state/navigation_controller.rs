@@ -4134,6 +4134,7 @@ mod tests {
                         items: vec![],
                         kind: NavKind::Push,
                         target_name: None,
+                        target_path: None,
                         sorted_natural: Some(true),
                     }),
                 },
