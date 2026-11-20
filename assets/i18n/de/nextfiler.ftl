@@ -403,7 +403,7 @@ toast-preview-copy-text-no-selection = Nichts ausgewählt. Ziehen Sie, um Text a
 toast-preview-copy-text-failed = Der Text konnte nicht in die Zwischenablage kopiert werden
 toast-preview-advance-no-more = Keine weiteren Dateien in diesem Ordner
 toast-preview-advance-unavailable = Zeigen Sie zuerst das Vorschaufenster an
-toast-preview-slideshow-started = Diashow gestartet (alle { $seconds } Sekunden)
+toast-preview-slideshow-started = Diashow gestartet (alle { $seconds } s)
 toast-preview-slideshow-stopped = Diashow beendet
 toast-preview-slideshow-ended = Diashow beendet
 toast-archive-encoding-no-target = Wählen Sie ein Archiv aus, oder führen Sie dies in einem Archiv aus
@@ -638,7 +638,10 @@ status-folder-size-masked = Ordnergröße {$size} (Maske {$mask})
 status-folder-size-masked-partial = Ordnergröße {$size} (Maske {$mask}, teilweise nicht lesbar)
 status-folder-size-masked-computing = Ordnergröße wird berechnet... {$size} (Maske {$mask})
 folder-size-with-allocated = {$size} ({$allocated} auf dem Datenträger)
-folder-size-with-allocated-dedup = {$size} ({$allocated} auf dem Datenträger, {$links} doppelte Hardlinks ausgeschlossen)
+folder-size-with-allocated-dedup = { $links ->
+    [one] {$size} ({$allocated} auf dem Datenträger, {$links} doppelter Hardlink ausgeschlossen)
+   *[other] {$size} ({$allocated} auf dem Datenträger, {$links} doppelte Hardlinks ausgeschlossen)
+}
 status-disk = Frei: {$free} / {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter (z. B. *.jpg size:>1MB m/…/)
@@ -1664,7 +1667,7 @@ error-detail-credential-decrypt-failed = Die gespeicherten Anmeldeinformationen 
 error-detail-mega-credentials-rejected = MEGA hat die E-Mail-Adresse, das Kennwort oder den Zwei-Faktor-Code abgelehnt
 error-detail-mega-storage-quota = Das Speicherkontingent von MEGA ist überschritten. Geben Sie Speicherplatz frei oder ändern Sie Ihren Tarif. ({$detail})
 error-detail-mega-transfer-quota = Das Übertragungskontingent von MEGA ist überschritten ({$detail})
-error-detail-mega-transfer-quota-wait = Das Übertragungskontingent von MEGA ist überschritten. Versuchen Sie es in {$seconds} Sekunden erneut. ({$detail})
+error-detail-mega-transfer-quota-wait = Das Übertragungskontingent von MEGA ist überschritten. Versuchen Sie es in {$seconds} s erneut. ({$detail})
 error-detail-mega-blocked = Die Ressource oder das Konto ist von MEGA gesperrt ({$detail})
 error-detail-mega-integrity = Die Daten haben die Integritätsprüfung nicht bestanden ({$detail})
 error-detail-mega-proof-of-work = Der von MEGA verlangte Arbeitsnachweis (Proof of Work) konnte nicht abgeschlossen werden. Versuchen Sie es später erneut.
@@ -1803,8 +1806,14 @@ batch-rename-status-exists = Bereits vorhanden
 batch-rename-status-invalid = Ungültiger Name
 batch-rename-status-pending = Wird geladen…
 batch-rename-status-missing = Kein Wert (übersprungen)
-batch-rename-summary = {$changed} umzubenennen, {$conflicts} Konflikte
-batch-rename-summary-with-skipped = {$changed} umzubenennen, {$skipped} übersprungen, {$conflicts} Konflikte
+batch-rename-summary = { $conflicts ->
+    [one] {$changed} umzubenennen, {$conflicts} Konflikt
+   *[other] {$changed} umzubenennen, {$conflicts} Konflikte
+}
+batch-rename-summary-with-skipped = { $conflicts ->
+    [one] {$changed} umzubenennen, {$skipped} übersprungen, {$conflicts} Konflikt
+   *[other] {$changed} umzubenennen, {$skipped} übersprungen, {$conflicts} Konflikte
+}
 batch-rename-summary-loading = Wird geladen…
 batch-rename-invalid-date-format = Ungültiges Datumsformat: {$format}
 batch-rename-invalid-token = Ungültiger Platzhalter: {$token}
@@ -1856,7 +1865,10 @@ confirm-remote-edit-upload-title = Änderungen hochladen
 confirm-remote-edit-upload-message = Die Änderungen an „{ $name }“ nach { $location } hochladen und die Datei dabei überschreiben?
 confirm-remote-edit-upload-message-here = Die Änderungen an „{ $name }“ an den ursprünglichen Speicherort hochladen und die Datei dabei überschreiben?
 confirm-user-command-many-title = Befehl wiederholt ausführen
-confirm-user-command-many-message = { $count } Prozesse starten?
+confirm-user-command-many-message = { $count ->
+    [one] { $count } Prozess starten?
+   *[other] { $count } Prozesse starten?
+}
 menu-view-reset-props = Ansichtseinstellungen für diesen Ordner zurücksetzen(&D)
 toast-view-props-reset = Die Ansichtseinstellungen für diesen Ordner wurden auf den Standard zurückgesetzt
 toast-view-props-none = Dieser Ordner hat keine eigenen Ansichtseinstellungen
@@ -3123,11 +3135,11 @@ finish-action-hibernate = Ruhezustand
 finish-action-shutdown = Herunterfahren
 finish-action-countdown-title = Alle Aufträge abgeschlossen
 finish-action-countdown =
-    Alle Aufträge sind abgeschlossen. „{ $action }“ wird in { $seconds } Sekunden ausgeführt.
+    Alle Aufträge sind abgeschlossen. „{ $action }“ wird in { $seconds } s ausgeführt.
     Klicken Sie auf Abbrechen, um den Computer weiter zu verwenden.
 finish-action-countdown-paused =
     Pausiert, solange ein Fenster auf Ihre Antwort wartet.
-    „{ $action }“ wird { $seconds } Sekunden nach dem Schließen ausgeführt.
+    „{ $action }“ wird { $seconds } s nach dem Schließen ausgeführt.
 finish-action-execute-now = Jetzt ausführen
 finish-action-failed = „{ $action }“ konnte nicht ausgeführt werden: { $detail }
 finish-action-orphaned = Ein Fenster wurde geschlossen, während seine Aufträge noch liefen. Daher wurde die Abschlussaktion abgebrochen (NextFiler kann nicht mehr erkennen, wann diese Aufträge enden).

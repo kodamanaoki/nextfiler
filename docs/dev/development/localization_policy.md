@@ -262,6 +262,13 @@ What #2601 found and decided:
   plural noun, and on a count that another catalog selects on while English neither selects nor
   writes `(s)`; a message reached only with two or more, or with a constant, is listed there with
   its reason.
+- A translation that can show a count of one also selects on it, or uses wording without a
+  counted noun. Seconds may be written with the unit `s` instead of a counted noun (`in 5 s`), and
+  must be where a selector cannot be used: a fit-tested label, or a value passed as text such as
+  MEGA's retry-after.
+  `tests/i18n_translated_plural_test.rs` fails on a counted value (English selects on it or writes
+  `(s)`, or any catalog selects on it) followed by a word in a language that distinguishes plurals;
+  the exceptions are listed there with their reasons (#3085).
 - A selector on a count needs the count as a number. A count passed as a string
   (`count = n.to_string()`) never matches `[one]` and always takes `*[other]`, because Fluent
   compares a string selector literally. So a message that selects on a count receives a number

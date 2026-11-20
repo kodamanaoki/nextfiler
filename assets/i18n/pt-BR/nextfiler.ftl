@@ -3110,8 +3110,14 @@ virtual-trash-status-unresolvable = Local desconhecido
 virtual-trash-status-unreadable = Registro ilegível
 virtual-trash-empty = A lixeira virtual está vazia
 virtual-trash-summary-none = Selecione itens (seleção múltipla permitida)
-virtual-trash-summary-ready = Restaurar os { $count } itens selecionados para o local original
-virtual-trash-summary-partial = Restaurar os { $count } itens selecionados. As pastas parcialmente excluídas são mescladas na pasta que ficou no local original, e a cópia da lixeira é mantida
+virtual-trash-summary-ready = { $count ->
+    [one] Restaurar o { $count } item selecionado para o local original
+   *[other] Restaurar os { $count } itens selecionados para o local original
+}
+virtual-trash-summary-partial = { $count ->
+    [one] Restaurar o { $count } item selecionado.
+   *[other] Restaurar os { $count } itens selecionados.
+} As pastas parcialmente excluídas são mescladas na pasta que ficou no local original, e a cópia da lixeira é mantida
 virtual-trash-summary-unrestorable = Não é possível restaurar { $count } dos itens selecionados porque o local original é desconhecido (ainda é possível excluí-los permanentemente)
 virtual-trash-button-restore = Restaurar
 virtual-trash-button-discard = Excluir
@@ -3129,11 +3135,11 @@ finish-action-hibernate = Hibernar
 finish-action-shutdown = Desligar
 finish-action-countdown-title = Todas as tarefas concluídas
 finish-action-countdown =
-    Todas as tarefas foram concluídas. "{ $action }" será executado em { $seconds } segundos.
+    Todas as tarefas foram concluídas. "{ $action }" será executado em { $seconds } s.
     Clique em Cancelar para continuar usando o computador.
 finish-action-countdown-paused =
     Pausado enquanto uma janela aguarda sua resposta.
-    "{ $action }" será executado { $seconds } segundos após o fechamento dela.
+    "{ $action }" será executado { $seconds } s após o fechamento dela.
 finish-action-execute-now = Executar agora
 finish-action-failed = Não foi possível executar "{ $action }": { $detail }
 finish-action-orphaned = Uma janela foi fechada enquanto suas tarefas ainda estavam em execução, então a ação ao concluir foi cancelada (o NextFiler não consegue mais saber quando essas tarefas terminam).
