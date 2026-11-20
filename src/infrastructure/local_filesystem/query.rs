@@ -269,7 +269,10 @@ fn drive_type_of_root(root: &str) -> u32 {
 /// Only a removable or optical drive is asked; every other type answers `true` without any I/O —
 /// a disconnected NAS can block for tens of seconds, and this runs on the UI thread. The media
 /// check itself is `IOCTL_STORAGE_CHECK_VERIFY2` on the volume device (access 0, so the file
-/// system is not mounted), measured at under 1 ms on an empty DVD drive.
+/// system is not mounted), measured at under 1 ms (`ERROR_NOT_READY`) on an empty DVD drive.
+/// A removable drive (card reader) goes through the same query but has not been measured: if its
+/// volume device cannot be opened while empty, the answer is `true` and the cycle stops there as
+/// before (the navigation reports "no media").
 pub(crate) fn drive_root_ready(root: &str) -> bool {
     drive_ready_with(root, drive_type_of_root, media_present)
 }

@@ -21,7 +21,7 @@ For what each feature does and how to call it, see the [Feature guide](features.
 | `Backspace` | Goes back to the parent folder (a setting can make it move to the list of drives from a place where you cannot go up any further). With the setting ["Up" during a filter](configuration.md#up-during-a-filter) turned on, the first press while a filter is applied only clears the filter |
 | `←` / `→` | With the setting turned on, goes up to the parent folder with `←` in the left pane and `→` in the right pane (in details view when groups are not shown) |
 | `\` | To the top of the current drive |
-| `Ctrl+←` / `Ctrl+→` | Moves to the adjacent drive (in drive letter order; going past the end wraps to the other end). By default it goes to the place you last had open on that drive. When the next drive cannot be opened (such as a disc drive with no disc), a message appears and you stay where you are |
+| `Ctrl+←` / `Ctrl+→` | Moves to the adjacent drive (in drive letter order; going past the end wraps to the other end). By default it goes to the place you last had open on that drive. A disc drive with no disc or a card reader with no card is skipped. When the drive it lands on cannot be opened (such as a disconnected network drive), a message appears and you stay where you are |
 | `Alt+←` / `Alt+→` | Goes back / forward in the history of places shown (the same as the mouse back / forward buttons) |
 | `Alt+↓` | Opens the history of places shown as a list and moves directly to the one you choose (decide instantly with the `1` to `9` keys; the current place has a check mark) |
 | `L` | Moves to a place you specify |
