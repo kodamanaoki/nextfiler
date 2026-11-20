@@ -12,13 +12,22 @@
 //!   that thread or prints `?`, and the minidump's thread stacks are then where to look;
 //! - a minidump next to the test binary in `crash-dumps\`, with thread information and the list
 //!   of unloaded modules (a shell extension that COM unloaded while the shell still held one of
-//!   its objects is one of the suspects of #3087), and a line with its path.
+//!   its objects is one of the suspects of #3087), and a line with its path. A second copy of
+//!   the test binary writes it from outside, since a process that dumps itself can hang (#3136).
+//!   The faulting thread's context in it is the one at the fault, but the other threads keep
+//!   running until that copy has started (hundreds of milliseconds to seconds), so their stacks
+//!   are from a little later: a worker may have moved on or exited by then. If every test
+//!   finishes in that time, libtest's `main` returns 0 and the process starts to exit before the
+//!   dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with the exception code,
+//!   so the run still fails; only the dump line is missing.
 //!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
 //! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
 //! a stack buffer with no other API call. The second resolves the module (loader lock) and reads
 //! the thread description, which `GetThreadDescription` allocates on the heap. The minidump comes
-//! last. A step that hangs or faults costs only the lines after it.
+//! last. A step that hangs or faults costs only the lines after it. The dump's deadline covers
+//! only the wait for the helper: starting it takes `std`'s process-creation lock and allocates,
+//! so a fault on a thread that held either can still hang there.
 //!
 //! The filter returns `EXCEPTION_CONTINUE_SEARCH`, so the process still dies with the original
 //! exception code and Windows Error Reporting still runs. It is compiled into the `--lib` test
@@ -27,8 +36,9 @@
 use std::fmt::{self, Write as _};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWithThreadInfo,
@@ -39,8 +49,9 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    GetThreadDescription,
+    ExitProcess, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetThreadDescription, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -53,10 +64,61 @@ const CONTINUE_SEARCH: i32 = 0;
 static INSTALL_CRASH_FILTER: extern "C" fn() = install;
 
 extern "C" fn install() {
+    // A copy of this binary started by `write_minidump_out_of_process` writes the dump and exits
+    // here, before libtest's `main`, so it runs no test.
+    if let Some(request) = std::env::var_os(DUMP_HELPER_ENV) {
+        let code = match run_dump_helper(&request.to_string_lossy()) {
+            Ok(()) => 0,
+            Err(e) => {
+                write_stderr(format!("dump helper: {e}\n").as_bytes());
+                1
+            }
+        };
+        // SAFETY: no preconditions; nothing else runs in the helper.
+        unsafe { ExitProcess(code) };
+    }
     // SAFETY: registering a process-wide filter has no preconditions. This crate installs no
     // other filter; a DLL loaded later (a shell extension) could still replace it, which
     // `crash_filter_is_installed_before_any_test_runs` reports with the replacing module.
     unsafe { SetUnhandledExceptionFilter(Some(on_unhandled_exception)) };
+    // SAFETY: registers a plain `extern "C"` function with the CRT; it runs on a normal exit
+    // (`main` returning), not on `ExitProcess` or a crash.
+    unsafe { atexit(exit_with_the_crash_code) };
+}
+
+unsafe extern "C" {
+    /// The CRT's exit-hook registration (`exit` runs the hooks after `main` returns).
+    fn atexit(hook: extern "C" fn()) -> i32;
+}
+
+/// The exception code of the first unhandled exception, 0 while there has been none.
+static CRASH_CODE: AtomicU32 = AtomicU32::new(0);
+
+/// Records that an unhandled exception is being reported. Only an atomic store, so the filter can
+/// call it before anything else.
+fn mark_crashed(code: u32) {
+    let code = if code == 0 { 1 } else { code };
+    let _ = CRASH_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// The exit hook. libtest waits only for its test threads, so when a thread a test started
+/// faults and every test finishes while the filter is still waiting for the dump, `main` returns
+/// 0 and the run would pass with a crash in it (#3136 review). This ends the process with the
+/// exception code instead.
+extern "C" fn exit_with_the_crash_code() {
+    let code = CRASH_CODE.load(Ordering::SeqCst);
+    if code == 0 {
+        return;
+    }
+    let mut line = StackLine::new();
+    let _ = writeln!(
+        line,
+        "*** exiting with {code:#010X}: the tests finished while the crash above was being \
+         reported"
+    );
+    write_stderr(line.as_bytes());
+    // SAFETY: terminating the current process has no preconditions.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 /// The installed filter. Kept `pub(crate)` so the test below can compare against it.
@@ -73,6 +135,7 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
             None => (0, 0),
         }
     };
+    mark_crashed(code);
     // SAFETY: no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
 
@@ -87,9 +150,11 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
     let _ = write_detail_line(&mut line, address, CurrentThreadName);
     write_stderr(line.as_bytes());
 
-    // 3. The minidump, which allocates and takes locks.
+    // 3. The minidump, which allocates and starts a process. It is written by another process
+    //    (see `write_minidump_out_of_process`): written from here, it could wait forever on a
+    //    lock held by a thread it suspended, and the dying process would hang instead (#3136).
     let mut line = StackLine::new();
-    let _ = match current_dump_dir().and_then(|dir| write_minidump_to(&dir, info)) {
+    let _ = match current_dump_dir().and_then(|dir| write_minidump_out_of_process(&dir, info)) {
         Ok(path) => writeln!(line, "*** minidump: {}", path.display()),
         Err(e) => writeln!(line, "*** minidump failed: {e}"),
     };
@@ -241,37 +306,144 @@ fn current_dump_dir() -> Result<PathBuf, String> {
         .join("crash-dumps"))
 }
 
-/// Writes `<dir>\<exe stem>-<pid>-<tid>.dmp` for the exception in `info`.
-fn write_minidump_to(dir: &Path, info: *const EXCEPTION_POINTERS) -> Result<PathBuf, String> {
+/// Set on the helper copy of the test binary: `<pid>;<tid>;<EXCEPTION_POINTERS address>;<path>`.
+const DUMP_HELPER_ENV: &str = "NEXTFILER_CRASH_DUMP_HELPER";
+
+/// How long the dumping thread waits for the helper before giving up on the dump.
+const DUMP_HELPER_DEADLINE_MS: u32 = 60_000;
+
+/// How long to wait for the helper to end after killing it at the deadline.
+const HELPER_KILL_WAIT_MS: u32 = 5_000;
+
+/// Writes `<dir>\<exe stem>-<pid>-<tid>.dmp` for the exception in `info`, which must point into
+/// this process and stay valid until this returns.
+///
+/// The dump is written by a second copy of this binary (`install` hands it to
+/// `run_dump_helper`), never by this process. Writing a minidump of one's own process suspends
+/// every other thread, and when one of them holds the process heap's lock or the loader lock,
+/// the writer waits for it forever: with 16 threads allocating, the 12th of 300 dumps never
+/// returned; with 16 threads calling `GetModuleHandleW` and `current_exe`, the first one did
+/// not (#3136). Either way the dump file stayed at 0 bytes. A writer in another process takes
+/// none of this process's locks. It is still given a deadline, after which it is killed and the
+/// dump reported as failed, so a stuck writer costs a minute, not the run.
+fn write_minidump_out_of_process(
+    dir: &Path,
+    info: *const EXCEPTION_POINTERS,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // SAFETY: no preconditions.
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let stem = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "test".into());
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stem = exe
+        .file_stem()
+        .map_or_else(|| "test".into(), |s| s.to_string_lossy().into_owned());
     let path = dir.join(format!("{stem}-{pid}-{tid}.dmp"));
-    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    let exception = MINIDUMP_EXCEPTION_INFORMATION {
-        ThreadId: tid,
-        ExceptionPointers: info as *mut _,
-        ClientPointers: false.into(),
-    };
-    // SAFETY: `file` is open for writing for the duration of the call, and `exception` points
-    // into this process (`ClientPointers` false).
-    unsafe {
-        MiniDumpWriteDump(
-            GetCurrentProcess(),
-            pid,
-            HANDLE(file.as_raw_handle()),
-            MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules,
-            Some(&exception),
-            None,
-            None,
-        )
-    }
-    .map_err(|e| e.to_string())?;
+    run_helper(
+        &exe,
+        &format!("{pid};{tid};{};{}", info as usize, path.display()),
+    )?;
     Ok(path)
+}
+
+/// Starts the helper with `request` and waits for it, up to `DUMP_HELPER_DEADLINE_MS`.
+fn run_helper(exe: &Path, request: &str) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(exe)
+        .env(DUMP_HELPER_ENV, request)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start the dump helper: {e}"))?;
+    // SAFETY: the handle belongs to `child`, which outlives the wait.
+    let waited =
+        unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), DUMP_HELPER_DEADLINE_MS) };
+    if waited != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        // `TerminateProcess` is asynchronous: a helper with I/O stuck on the dump file does not
+        // end until that I/O does, so this wait is bounded too and the child is left behind
+        // (`Child` does not wait on drop) rather than waited for without end.
+        // SAFETY: as above.
+        let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), HELPER_KILL_WAIT_MS) };
+        return Err(format!(
+            "the dump helper did not finish within {DUMP_HELPER_DEADLINE_MS} ms"
+        ));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        return Ok(());
+    }
+    let mut message = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut message);
+    }
+    Err(format!(
+        "the dump helper failed ({status}): {}",
+        message.trim()
+    ))
+}
+
+/// The helper side: parses the request `write_minidump_out_of_process` passed and writes the
+/// dump of the requesting process.
+fn run_dump_helper(request: &str) -> Result<(), String> {
+    let mut parts = request.splitn(4, ';');
+    let mut next = |what: &str| {
+        parts
+            .next()
+            .ok_or_else(|| format!("the request {request:?} has no {what}"))
+    };
+    fn parse<T: std::str::FromStr<Err: fmt::Display>>(s: &str) -> Result<T, String> {
+        s.parse().map_err(|e| format!("{s:?}: {e}"))
+    }
+    let pid: u32 = parse(next("pid")?)?;
+    let tid: u32 = parse(next("tid")?)?;
+    let info: usize = parse(next("exception address")?)?;
+    let path = PathBuf::from(next("path")?);
+    dump_process(pid, tid, info, &path)
+}
+
+/// Writes the minidump of process `pid`, where the exception happened on thread `tid` and
+/// `info` is the address of its `EXCEPTION_POINTERS` in that process. The only caller of
+/// `MiniDumpWriteDump` in the crate (`minidump_is_written_by_one_function_only`), and it refuses
+/// its own process: see `write_minidump_out_of_process` for why.
+fn dump_process(pid: u32, tid: u32, info: usize, path: &Path) -> Result<(), String> {
+    // SAFETY: no preconditions.
+    if pid == unsafe { GetCurrentProcessId() } {
+        return Err(format!(
+            "refusing to dump process {pid}, which is this process (#3136)"
+        ));
+    }
+    // SAFETY: no preconditions; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
+        .map_err(|e| format!("cannot open process {pid}: {e}"))?;
+    let result = (|| {
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let exception = MINIDUMP_EXCEPTION_INFORMATION {
+            ThreadId: tid,
+            ExceptionPointers: info as *mut _,
+            ClientPointers: true.into(),
+        };
+        // SAFETY: `process` is open with the rights the call reads with, `file` is open for
+        // writing for the duration of the call, and `ClientPointers` tells it that `info` is an
+        // address in `process`.
+        unsafe {
+            MiniDumpWriteDump(
+                process,
+                pid,
+                HANDLE(file.as_raw_handle()),
+                MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules,
+                Some(&exception),
+                None,
+                None,
+            )
+        }
+        .map_err(|e| format!("writing the dump of process {pid}: {e}"))
+    })();
+    // SAFETY: `process` was opened above and is not used after this.
+    let _ = unsafe { CloseHandle(process) };
+    result
 }
 
 #[cfg(test)]
@@ -361,8 +533,9 @@ mod tests {
     }
 
     /// The dump the filter writes is a real minidump with the exception and thread-info
-    /// streams; a wrong `MINIDUMP_EXCEPTION_INFORMATION` or dump type fails here instead of at
-    /// the next real crash.
+    /// streams; a wrong `MINIDUMP_EXCEPTION_INFORMATION`, dump type or helper request fails here
+    /// instead of at the next real crash. It takes the filter's path, so the dump is written by
+    /// the helper process while the other tests keep running here (#3136).
     #[test]
     fn minidump_records_the_exception_and_thread_info() {
         #[repr(C, align(16))]
@@ -382,7 +555,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        let path = write_minidump_to(dir.path(), &pointers).unwrap();
+        let path = write_minidump_out_of_process(dir.path(), &pointers).unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
@@ -403,7 +576,10 @@ mod tests {
             .find(|(kind, _)| *kind == EXCEPTION_STREAM)
             .map(|&(_, rva)| rva)
             .expect("no exception stream");
-        // MINIDUMP_EXCEPTION_STREAM: ThreadId, alignment, then ExceptionCode.
+        // MINIDUMP_EXCEPTION_STREAM: ThreadId, alignment, then ExceptionCode. The thread id
+        // came through the helper's request, so a mixed-up request shows here.
+        // SAFETY: no preconditions.
+        assert_eq!(u32_at(exception), unsafe { GetCurrentThreadId() });
         assert_eq!(u32_at(exception + 8), 0xE000_3087);
         assert!(
             streams
@@ -411,5 +587,154 @@ mod tests {
                 .any(|(kind, _)| *kind == THREAD_INFO_LIST_STREAM),
             "no thread-info stream: {streams:?}"
         );
+        // MINIDUMP_HEADER.Flags is the dump type. The unloaded-module stream is written only
+        // when a module has been unloaded, so the type is what shows it was asked for.
+        let flags = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let wanted = (MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules).0 as u64;
+        assert_eq!(flags & wanted, wanted, "dump type {flags:#x}");
+    }
+
+    /// Writing a minidump of one's own process can hang the whole process (#3136); the one
+    /// writer refuses to, before it creates the file.
+    #[test]
+    fn the_dump_helper_refuses_its_own_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("self.dmp");
+        // SAFETY: no preconditions.
+        let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+
+        let error = dump_process(pid, tid, 0, &path).unwrap_err();
+
+        assert!(error.contains("this process"), "unexpected error {error:?}");
+        assert!(!path.exists(), "the dump file was created");
+    }
+
+    /// A helper that fails reports why, without the caller waiting out the deadline. PID 3
+    /// never exists (process ids are multiples of 4), so `OpenProcess` fails in the helper.
+    #[test]
+    fn a_failing_helper_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let started = std::time::Instant::now();
+
+        let error = run_helper(
+            &exe,
+            &format!("3;0;0;{}", dir.path().join("x.dmp").display()),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("cannot open process 3"),
+            "unexpected error {error:?}"
+        );
+        assert!(
+            started.elapsed()
+                < std::time::Duration::from_millis(u64::from(DUMP_HELPER_DEADLINE_MS)),
+            "the failure was reported only at the deadline"
+        );
+    }
+
+    /// `MiniDumpWriteDump` is called in one place, `dump_process`, which refuses its own
+    /// process. A second call, in a test or anywhere else in `src` or `tests`, fails here: written
+    /// in-process while other threads run, it can hang `cargo test` for good (#3136).
+    #[test]
+    fn minidump_is_written_by_one_function_only() {
+        fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        // Split so that this line is not a call site itself.
+        let call = concat!("MiniDumpWriteDump", "(");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        rust_files(&root.join("tests"), &mut files);
+        assert!(
+            files
+                .iter()
+                .any(|f| f.ends_with("src/tests/crash_report.rs")),
+            "the scan did not reach this file: {} files",
+            files.len()
+        );
+
+        let mut sites = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+            for (at, _) in text.match_indices(call) {
+                sites.push((file.clone(), text.clone(), at));
+            }
+        }
+        assert_eq!(
+            sites.len(),
+            1,
+            "expected one call site, in `dump_process`; found: {:?}",
+            sites.iter().map(|(f, _, at)| (f, at)).collect::<Vec<_>>()
+        );
+        let (file, text, at) = &sites[0];
+        let start = text
+            .find("\nfn dump_process(")
+            .unwrap_or_else(|| panic!("no `fn dump_process` in {}", file.display()));
+        let end = start
+            + text[start..]
+                .find("\n}\n")
+                .expect("dump_process has no end");
+        assert!(
+            (start..end).contains(at),
+            "the call in {} is outside `dump_process`",
+            file.display()
+        );
+    }
+    /// Set on the child run of `a_run_that_ends_during_a_crash_report_fails`.
+    const MARK_CRASH_ENV: &str = "NEXTFILER_TEST_MARK_CRASH";
+
+    /// A crash on a thread a test started, reported while every test finishes, must not leave the
+    /// run green. The child run marks a crash as the filter does and then passes, so its `main`
+    /// returns 0; the exit hook must turn that into the exception code. A real fault is not used:
+    /// it would leave a dump and a Windows Error Reporting entry on every run.
+    #[test]
+    fn a_run_that_ends_during_a_crash_report_fails() {
+        const CODE: u32 = 0xE000_3136;
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::crash_report::tests::child_run_that_marks_a_crash",
+                "--test-threads=1",
+            ])
+            .env(MARK_CRASH_ENV, CODE.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 60_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            panic!("the child run did not end within 60 s");
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code().map(|c| c as u32),
+            Some(CODE),
+            "the child run ended with {status} instead of the crash code"
+        );
+    }
+
+    /// Run only by `a_run_that_ends_during_a_crash_report_fails`, in a process of its own; does
+    /// nothing in a plain `--ignored` run.
+    #[test]
+    #[ignore = "run in a child process by a_run_that_ends_during_a_crash_report_fails"]
+    fn child_run_that_marks_a_crash() {
+        if let Ok(code) = std::env::var(MARK_CRASH_ENV) {
+            mark_crashed(code.parse().unwrap());
+        }
     }
 }
