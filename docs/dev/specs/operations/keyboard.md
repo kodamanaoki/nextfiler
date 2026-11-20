@@ -22,8 +22,8 @@ their background (the fallback rules and the breakdown of what happens in the tr
 | **Alt+→** | Go forward in the history (active pane; the same command as the mouse's forward button) |
 | **Alt+↓** | Open the history list in a popup and go directly to the point you pick (active pane; the digit keys `1` to `9` choose immediately). For details see [commands.md § History List](commands.md#history-list) |
 | **\\ (backslash)** | Go to the root of the drive |
-| **Ctrl+←** | Go to the root of the previous available drive (in drive-letter order; pressed at the first one it wraps around to the last). For details see [commands.md § Go to Previous / Next Drive](commands.md#go-to-previous--next-drive) |
-| **Ctrl+→** | Go to the root of the next available drive (pressed at the last one it wraps around to the first) |
+| **Ctrl+←** | Go to the root of the previous available drive (in drive-letter order, skipping drives with no media; pressed at the first one it wraps around to the last). For details see [commands.md § Go to Previous / Next Drive](commands.md#go-to-previous--next-drive) |
+| **Ctrl+→** | Go to the root of the next available drive (skipping drives with no media; pressed at the last one it wraps around to the first) |
 | **Home** | Mark all / unmark all |
 | **Shift+Home** | Invert the marks (every item except `..` is inverted individually) |
 | **Ctrl+Home** / **Ctrl+End** | Move the cursor to the first / last item (#1390; marks are not touched). When the tree has the focus, it moves to the first / last node. For details see [commands.md § Go to First / Last](commands.md#go-to-first--last) |

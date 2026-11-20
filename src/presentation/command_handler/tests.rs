@@ -703,6 +703,9 @@ fn drive_cycling_commands_navigate_the_active_pane_to_the_neighbouring_drive() {
 
         let res = NavigationHandler::handle(window, &mut setup.state, id as u32);
         assert_eq!(res, Some(LRESULT(0)), "id={id} should be consumed here");
+        // The destination is decided on a worker and posted back (#3046); with no window the
+        // post cannot arrive, so the request in flight is resolved here in its place.
+        NavigationController::run_pending_drive_cycle(&mut setup.state, window);
 
         let requested = requested_paths
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
@@ -744,6 +747,8 @@ fn drive_cycling_uses_the_drive_bar_selection_when_the_current_drive_is_unknown(
 
     let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_NEXT_DRIVE as u32);
     assert_eq!(res, Some(LRESULT(0)));
+    // Resolved in place of the worker, whose post cannot arrive without a window (#3046).
+    NavigationController::run_pending_drive_cycle(&mut setup.state, window);
 
     let requested = requested_paths
         .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)

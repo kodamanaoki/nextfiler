@@ -5046,10 +5046,13 @@ local side is passed as it is.
   `next-drive`).
 - **Details**:
   - The target is **the same list as lines up in the drive bar** (`FileSystem::list_drives()` = the
-    attached drive letters). A disconnected network drive is also included if its letter remains — asking
-    about reachability here would stall the UI for tens of seconds with a single unready drive, so no
-    probing is done. When moving to an unreachable drive, it becomes the same navigation error as when
-    clicked from the drive bar.
+    attached drive letters), except that **removable and optical drives with no media are skipped**
+    (#3046; asked with a device query that does not read the media, on a background thread — the move happens once the answer arrives, and is dropped if you press again or move meanwhile). Fixed and network drives are never
+    probed — asking about reachability would stall the UI for tens of seconds with a single disconnected
+    NAS drive — so a disconnected network drive whose letter remains is still a target, and moving to
+    an unreachable one becomes the same navigation error as when clicked from the drive bar. The probe
+    stops at the first ready drive. If no other drive is ready, the behavior is the same as with a
+    single drive (see below).
   - **The ends wrap around.** Pressing "next" at the last drive goes to the first, and pressing
     "previous" at the first goes to the last.
   - The origin is the drive of the current path, and the judgment is the same rule as the selection

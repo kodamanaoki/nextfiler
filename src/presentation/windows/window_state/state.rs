@@ -384,6 +384,17 @@ pub struct UIState {
     /// [`disk_space`]: super::disk_space
     pub disk_space: super::disk_space::DiskSpaceState,
 
+    /// The number of the latest drive-cycle request (`Ctrl+←` / `Ctrl+→`, #3046). The readiness of
+    /// the candidate drives is asked on a worker thread, and a result whose number is not this one
+    /// (a newer press superseded it) is dropped. See
+    /// [`NavigationController::cycle_drive`](super::NavigationController::cycle_drive).
+    pub drive_cycle_seq: u64,
+
+    /// The drive-cycle request whose answer has not arrived yet (#3046), a copy of what the worker
+    /// was given. Cleared when the answer for it is applied or dropped. Tests resolve it in place
+    /// of the worker (`NavigationController::run_pending_drive_cycle`).
+    pub(crate) drive_cycle_pending: Option<super::navigation_controller::DriveCycleRequest>,
+
     /// Holds the loading state of the home screen (#681) per pane number. Collecting the contents
     /// includes drive enumeration, resolving the `.lnk` files of Recent and getting capacity, so
     /// it runs on a **background thread**, narrowed to one at a time per pane. For details see

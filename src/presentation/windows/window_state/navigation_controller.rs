@@ -10,6 +10,45 @@ use windows::Win32::Foundation::HWND;
 
 pub struct NavigationController;
 
+/// A drive-cycle request carried to the worker that decides its destination (#3046).
+///
+/// Everything the cycling rule reads from the window is captured here on the UI thread, so the
+/// worker needs only the file system to ask readiness.
+#[derive(Clone)]
+pub(crate) struct DriveCycleRequest {
+    /// The request number (`state.ui.drive_cycle_seq` when it was made).
+    pub(crate) seq: u64,
+    /// The pane that was active.
+    pub(crate) pane_index: usize,
+    /// The identity of that pane's active tab. The result is adopted only while it is still the
+    /// active tab (a duplicated tab has the same location, PR#3143 review).
+    tab: crate::application::roles_updater::ViewId,
+    /// That pane's location. The result is adopted only while the pane is still here.
+    pub(crate) origin: VirtualPath,
+    /// `origin.address_bar_path()`, the form the base is matched in.
+    shown: String,
+    /// `FileSystem::list_drives()`.
+    drives: Vec<String>,
+    /// The drive the drive bar had selected.
+    selected: Option<String>,
+    forward: bool,
+}
+
+impl DriveCycleRequest {
+    /// The drive root to enter, by [`NavigationController::cycle_drive_target`] with `is_ready`
+    /// as the readiness answer. `None` only when there is no drive.
+    pub(crate) fn resolve_with(&self, is_ready: impl Fn(&str) -> bool) -> Option<String> {
+        NavigationController::cycle_drive_target(
+            &self.drives,
+            &self.shown,
+            self.selected.as_deref(),
+            self.forward,
+            is_ready,
+        )
+        .map(|index| self.drives[index].clone())
+    }
+}
+
 /// Where `dispatch_prepared` goes when it decides to divert instead of submitting the request
 /// (#1395).
 enum PreparedDispatch {
@@ -746,13 +785,67 @@ impl NavigationController {
     /// pushed). With only one drive, pressing from `C:\Windows` moves to `C:\` — this has the
     /// same semantics as re-selecting the current drive in the drive bar, and since it is an
     /// explicit instruction, it returns to the drive root (#972).
+    ///
+    /// Drives with no media (an empty DVD drive, a card reader with no card; #3046) are skipped,
+    /// asked through `FileSystem::is_drive_ready`. If no other drive is ready, the target is the
+    /// base itself, so with only `C:` and an empty `D:`, pressing from `C:\` does nothing and
+    /// pressing from `C:\Windows` goes to `C:\`.
+    ///
+    /// **The destination is decided on a worker thread** (PR#3143 review). Asking a removable /
+    /// optical drive is a synchronous device query, and a hung driver can hold it until its
+    /// timeout, so this only records the request ([`begin_cycle_drive`](Self::begin_cycle_drive))
+    /// and spawns the query; the result comes back as `AppMessage::DriveCycleResolved` and
+    /// [`finish_cycle_drive`](Self::finish_cycle_drive) moves the pane. If the worker cannot be
+    /// created, it falls back to the neighbour without asking (the behaviour before #3046) rather
+    /// than blocking the UI thread.
     pub fn cycle_drive(state: &mut WindowState, window: HWND, forward: bool) {
-        use crate::presentation::windows::window_state::search_controller::SearchController;
-
-        let Ok(drives) = state.services.file_system.list_drives() else {
-            return;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
         };
 
+        let Some(request) = Self::begin_cycle_drive(state, forward) else {
+            return;
+        };
+        let fs = state.services.file_system.clone();
+        // `HWND` is not `Send`; carry the raw value across.
+        let hwnd_raw = window.0 as isize;
+        let fallback = request.resolve_with(|_| true);
+        let seq = request.seq;
+        let spawned = std::thread::Builder::new()
+            .name("nf-drive-cycle".to_string())
+            .spawn(move || {
+                let Some(target) = request.resolve_with(|root| fs.is_drive_ready(root)) else {
+                    return;
+                };
+                if hwnd_raw != 0 {
+                    post_app_message(
+                        HWND(hwnd_raw as *mut _),
+                        AppMessage::DriveCycleResolved {
+                            seq: request.seq,
+                            target,
+                        },
+                    );
+                }
+            })
+            .is_ok();
+        if !spawned && let Some(target) = fallback {
+            Self::finish_cycle_drive(state, window, seq, target);
+        }
+    }
+
+    /// Records a drive-cycle request and returns what the worker needs to decide its destination
+    /// (#3046). The request number (`state.ui.drive_cycle_seq`) is advanced here, so a result of
+    /// an earlier press that is still in flight is dropped on arrival, and a copy is kept in
+    /// `state.ui.drive_cycle_pending` for [`finish_cycle_drive`](Self::finish_cycle_drive) to
+    /// check against. `None` when there is no drive.
+    pub(crate) fn begin_cycle_drive(
+        state: &mut WindowState,
+        forward: bool,
+    ) -> Option<DriveCycleRequest> {
+        let drives = state.services.file_system.list_drives().ok()?;
+        if drives.is_empty() {
+            return None;
+        }
         // The drive the drive bar currently highlights. It is the base when the current location
         // is not under a disk, and is `None` in a configuration without the bar (tests where the
         // toolbar is not created, etc.).
@@ -763,20 +856,88 @@ impl NavigationController {
             .as_ref()
             .and_then(|tb| tb.get_drive_bar())
             .and_then(|db| db.get_selected_drive());
-
-        let active_index = state.ui.pane_manager.active_pane_index();
-        let current = state.ui.pane_manager.panes[active_index]
-            .get_current_path()
-            .clone();
-        let Some(target_index) = Self::cycle_drive_target(
-            &drives,
-            &current.address_bar_path(),
-            selected.as_deref(),
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let origin = pane.get_current_path().clone();
+        let tab = pane.active_tab().view_id;
+        state.ui.drive_cycle_seq = state.ui.drive_cycle_seq.wrapping_add(1);
+        let request = DriveCycleRequest {
+            seq: state.ui.drive_cycle_seq,
+            pane_index,
+            tab,
+            shown: origin.address_bar_path(),
+            origin,
+            drives,
+            selected,
             forward,
-        ) else {
+        };
+        state.ui.drive_cycle_pending = Some(request.clone());
+        Some(request)
+    }
+
+    /// Resolves the drive-cycle request in flight on the calling thread, in place of the worker,
+    /// and applies it (#3046). Tests run with `HWND(null)`, where the worker's post cannot arrive.
+    #[cfg(test)]
+    pub(crate) fn run_pending_drive_cycle(state: &mut WindowState, window: HWND) {
+        let request = state
+            .ui
+            .drive_cycle_pending
+            .clone()
+            .expect("a drive-cycle request should be in flight");
+        let fs = state.services.file_system.clone();
+        let target = request
+            .resolve_with(|root| fs.is_drive_ready(root))
+            .expect("a drive is listed");
+        Self::finish_cycle_drive(state, window, request.seq, target);
+    }
+
+    /// Moves the pane to the destination decided on the worker (#3046), the receiving end of
+    /// `AppMessage::DriveCycleResolved`.
+    ///
+    /// The answer is checked against the request kept in `state.ui.drive_cycle_pending`, and is
+    /// dropped when:
+    ///
+    /// - it is not the pending request (a newer press superseded it, or a move of that pane
+    ///   cancelled it in `request_navigation`),
+    /// - another pane became active,
+    /// - another tab of that pane became active (PR#3143 review — a duplicated tab has the same
+    ///   location, so the location check alone would move the tab the user switched to), or
+    /// - the tab is no longer at the origin.
+    ///
+    /// The destination was computed from that state, so applying it anywhere else would be a jump
+    /// the user did not ask for. Nothing is done when the destination is the current path (so that
+    /// no history entry of the same path is pushed).
+    pub(crate) fn finish_cycle_drive(
+        state: &mut WindowState,
+        window: HWND,
+        seq: u64,
+        target: String,
+    ) {
+        use crate::presentation::windows::window_state::search_controller::SearchController;
+
+        if seq != state.ui.drive_cycle_seq {
+            return;
+        }
+        // This is the answer to the request in flight, so it is no longer pending, whether it is
+        // applied or dropped below.
+        let Some(request) = state.ui.drive_cycle_pending.take() else {
             return;
         };
-        let target = VirtualPath::from_string(&drives[target_index]);
+        let pane_index = request.pane_index;
+        if state.ui.pane_manager.active_pane_index() != pane_index {
+            return;
+        }
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        if pane.active_tab().view_id != request.tab {
+            return;
+        }
+        let current = pane.get_current_path().clone();
+        if current != request.origin {
+            return;
+        }
+        let target = VirtualPath::from_string(&target);
         if target == current {
             return;
         }
@@ -788,7 +949,7 @@ impl NavigationController {
         }
         // Cycling through drives is also an entry into a drive (#1350). The destination is
         // decided again by `navigate_to_drive` depending on whether a memory exists.
-        NavigationController::navigate_to_drive(state, window, active_index, target);
+        NavigationController::navigate_to_drive(state, window, pane_index, target);
     }
 
     /// Returns the destination of [`cycle_drive`](Self::cycle_drive) as an index into `drives`
@@ -802,11 +963,18 @@ impl NavigationController {
     /// current location that is not under a disk (Home / cloud / a section heading) as the
     /// origin. That is because `MockFileSystem` cannot enumerate there, and in the first place
     /// a pane cannot be moved to that place.
+    ///
+    /// Drives for which `is_ready` is false are skipped (#3046). The probe is lazy — it is asked
+    /// only for the candidates actually examined, in order, never for the base and never past the
+    /// returned drive — so that a slow drive behind the first ready one is never asked. When no
+    /// other drive is ready the base itself is returned. It runs on the drive-cycle worker
+    /// ([`DriveCycleRequest::resolve_with`]), not on the UI thread.
     pub(crate) fn cycle_drive_target(
         drives: &[String],
         current: &str,
         selected: Option<&str>,
         forward: bool,
+        is_ready: impl Fn(&str) -> bool,
     ) -> Option<usize> {
         use crate::presentation::components::drive_bar::drive_index_for_path;
 
@@ -821,11 +989,19 @@ impl NavigationController {
             .or_else(|| selected.and_then(|s| drive_index_for_path(drives, s)))
             .or_else(|| drive_index_for_path(drives, "C:\\"))
             .unwrap_or(0);
-        Some(if forward {
-            (base + 1) % drives.len()
-        } else {
-            (base + drives.len() - 1) % drives.len()
-        })
+        let len = drives.len();
+        // `i == len` would come back to the base, which is returned without asking.
+        for i in 1..len {
+            let candidate = if forward {
+                (base + i) % len
+            } else {
+                (base + len - i) % len
+            };
+            if is_ready(&drives[candidate]) {
+                return Some(candidate);
+            }
+        }
+        Some(base)
     }
 
     /// If `path` is a physical path that starts with a drive letter, returns the one-character
@@ -1874,6 +2050,23 @@ impl NavigationController {
         {
             NavigationController::remember_tab_cursor(state, pane_index, active_tab_index);
         }
+        // #3046 (PR#3143 review): discard the drive-cycle request still waiting for its worker's
+        // answer. The answer was computed from the place this pane is leaving, and until the new
+        // listing completes the pane still reports that place, so the check in
+        // `finish_cycle_drive` alone would let a late answer cancel this move and jump to a drive.
+        // Advancing the number drops the answer on arrival. Same pane only, and not on a same-path
+        // re-listing (`Replace`), for the same reasons as #1054 / #1106 below. The cycle's own move
+        // clears the request before it gets here.
+        if moves_elsewhere
+            && state
+                .ui
+                .drive_cycle_pending
+                .as_ref()
+                .is_some_and(|request| request.pane_index == pane_index)
+        {
+            state.ui.drive_cycle_pending = None;
+            state.ui.drive_cycle_seq = state.ui.drive_cycle_seq.wrapping_add(1);
+        }
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -2122,8 +2315,23 @@ mod tests {
             forward: bool,
         ) -> Option<String> {
             let drives = drives(letters);
-            NavigationController::cycle_drive_target(&drives, current, selected, forward)
+            NavigationController::cycle_drive_target(&drives, current, selected, forward, |_| true)
                 .map(|i| drives[i].clone())
+        }
+
+        /// Like `target`, but the drives in `unready` (letters) report no media.
+        fn target_unready(
+            letters: &[&str],
+            unready: &[&str],
+            current: &str,
+            forward: bool,
+        ) -> Option<String> {
+            let drives = drives(letters);
+            let unready = self::drives(unready);
+            NavigationController::cycle_drive_target(&drives, current, None, forward, |root| {
+                !unready.iter().any(|u| u == root)
+            })
+            .map(|i| drives[i].clone())
         }
 
         /// Steps forward / back by one to the neighboring drive.
@@ -2260,8 +2468,80 @@ mod tests {
         #[test]
         fn an_empty_drive_list_has_no_target() {
             assert_eq!(
-                NavigationController::cycle_drive_target(&[], r"C:\", None, true),
+                NavigationController::cycle_drive_target(&[], r"C:\", None, true, |_| true),
                 None
+            );
+        }
+
+        /// A drive with no media is stepped over in both directions.
+        ///
+        /// Fails when: readiness is ignored (the empty D: is returned).
+        #[test]
+        fn skips_a_drive_that_is_not_ready() {
+            assert_eq!(
+                target_unready(&["C", "D", "L"], &["D"], r"C:\", true),
+                Some(r"L:\".to_string())
+            );
+            assert_eq!(
+                target_unready(&["C", "D", "L"], &["D"], r"L:\", false),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// The skip continues across the wrap-around.
+        ///
+        /// Fails when: the search stops at the end of the list instead of wrapping.
+        #[test]
+        fn wraps_past_an_unready_drive_at_the_end() {
+            assert_eq!(
+                target_unready(&["C", "D", "E"], &["E"], r"D:\", true),
+                Some(r"C:\".to_string())
+            );
+            assert_eq!(
+                target_unready(&["C", "D", "E"], &["C"], r"D:\", false),
+                Some(r"E:\".to_string())
+            );
+        }
+
+        /// Several unready drives in a row are all stepped over.
+        ///
+        /// Fails when: only one unready drive is skipped.
+        #[test]
+        fn skips_consecutive_unready_drives() {
+            assert_eq!(
+                target_unready(&["C", "D", "E", "F"], &["D", "E"], r"C:\", true),
+                Some(r"F:\".to_string())
+            );
+        }
+
+        /// When nothing else is ready the base is returned (like a single drive).
+        ///
+        /// Fails when: `None` is returned, or the search does not terminate.
+        #[test]
+        fn returns_the_base_when_no_other_drive_is_ready() {
+            assert_eq!(
+                target_unready(&["C", "D"], &["D"], r"C:\Windows", true),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// The probe stops at the first ready drive; the base is never asked.
+        ///
+        /// Fails when: every drive is probed (a UI stall regression: the probe runs on the UI
+        /// thread), or the base is asked.
+        #[test]
+        fn probes_only_until_the_first_ready_drive() {
+            let drives = drives(&["C", "D", "E", "F"]);
+            let asked = std::cell::RefCell::new(Vec::<String>::new());
+            let index =
+                NavigationController::cycle_drive_target(&drives, r"C:\", None, true, |root| {
+                    asked.borrow_mut().push(root.to_string());
+                    root != r"D:\"
+                });
+            assert_eq!(index, Some(2));
+            assert_eq!(
+                *asked.borrow(),
+                vec![r"D:\".to_string(), r"E:\".to_string()]
             );
         }
     }
@@ -2703,6 +2983,35 @@ mod tests {
         }
     }
 
+    /// Runs one drive cycle the way the app does, minus the thread hop: the key press makes the
+    /// request, and it is resolved with the file system's readiness answer (the worker's body)
+    /// and handed to the receiving end (#3046).
+    fn cycle_drive_through_worker(state: &mut WindowState, window: HWND, forward: bool) {
+        NavigationController::cycle_drive(state, window, forward);
+        NavigationController::run_pending_drive_cycle(state, window);
+    }
+
+    /// Builds a C: / D: / E: state at `C:\` whose D: has no media, with a listing job manager
+    /// that reports the requested path.
+    fn three_drive_state_at_c() -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let fs = Arc::new(
+            MockFileSystem::new(vec!["C:\\", "C:\\test", "D:\\", "E:\\"])
+                .with_drives(vec!["C:\\", "D:\\", "E:\\"])
+                .with_unready_drives(vec!["D:\\"]),
+        );
+        let mut state = create_test_state_with_fs(fs);
+        NavigationController::set_path(
+            &mut state,
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        )
+        .expect("should be able to move to the precondition path");
+        let requested = attach_listing_job_manager(&mut state);
+        (state, requested)
+    }
+
     /// Cycling fizzles only when the destination is the same as the current path (#1491).
     ///
     /// Build an environment with one drive, and take a contrast by changing only the current
@@ -2726,7 +3035,7 @@ mod tests {
             )
             .expect("should be able to move to the precondition path");
 
-            NavigationController::cycle_drive(&mut state, window, true);
+            cycle_drive_through_worker(&mut state, window, true);
 
             assert_eq!(
                 state.ui.pane_manager.panes[0]
@@ -2737,6 +3046,190 @@ mod tests {
                 "whether a listing job was submitted when cycling from {current} differs from the expectation"
             );
         }
+    }
+
+    /// Cycling steps over a drive with no media (#3046).
+    ///
+    /// Fails when: the worker's resolution does not ask `is_drive_ready` (the empty D: would be
+    /// requested instead of E:).
+    #[test]
+    fn cycle_drive_skips_an_unready_drive() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+
+        cycle_drive_through_worker(&mut state, window, true);
+
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("a listing to the next ready drive should be submitted");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from("E:\\")));
+    }
+
+    /// The key press itself does not move the pane: the destination is decided on the worker and
+    /// arrives as a message (PR#3143 review — the readiness query can block for seconds on a hung
+    /// driver, so it must not run on the UI thread).
+    ///
+    /// Fails when: `cycle_drive` asks readiness and navigates synchronously (a listing would be
+    /// submitted before any message), or does not advance the request number.
+    #[test]
+    fn cycle_drive_defers_the_move_to_the_worker() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        let before = state.ui.drive_cycle_seq;
+
+        NavigationController::cycle_drive(&mut state, window, true);
+
+        assert_eq!(state.ui.drive_cycle_seq, before.wrapping_add(1));
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_none(),
+            "no listing may be submitted until the worker's answer arrives"
+        );
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "nothing is requested from the job manager on the key press itself"
+        );
+    }
+
+    /// A result of an earlier press that arrives after a newer press is dropped (#3046).
+    ///
+    /// Fails when: `finish_cycle_drive` ignores the request number, so a slow answer of the first
+    /// press moves the pane after the second press already decided where to go.
+    #[test]
+    fn finish_cycle_drive_drops_a_superseded_request() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        let first = NavigationController::begin_cycle_drive(&mut state, true).unwrap();
+        let _second = NavigationController::begin_cycle_drive(&mut state, true).unwrap();
+
+        NavigationController::finish_cycle_drive(&mut state, window, first.seq, "E:\\".to_string());
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the superseded answer must not navigate"
+        );
+    }
+
+    /// A result that arrives after the user moved the pane elsewhere is dropped (#3046).
+    ///
+    /// Fails when: `finish_cycle_drive` does not compare the pane's location with the request's
+    /// origin, so the pane jumps to a drive computed from where it used to be.
+    #[test]
+    fn finish_cycle_drive_drops_when_the_pane_moved() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        let request = NavigationController::begin_cycle_drive(&mut state, true).unwrap();
+        NavigationController::set_path(
+            &mut state,
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\test")),
+        )
+        .expect("the user moves during the query");
+
+        NavigationController::finish_cycle_drive(
+            &mut state,
+            window,
+            request.seq,
+            "E:\\".to_string(),
+        );
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "an answer for a location the pane has left must not navigate"
+        );
+    }
+
+    /// A result that arrives after the user switched to another tab of the same pane at the same
+    /// location (a duplicated tab) is dropped (PR#3143 review).
+    ///
+    /// Fails when: `finish_cycle_drive` does not compare the active tab with the one the request
+    /// was made from — the pane and the location both match, so the tab the user switched to would
+    /// be moved to E:.
+    #[test]
+    fn finish_cycle_drive_drops_when_another_tab_is_active() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        NavigationController::cycle_drive(&mut state, window, true);
+        let request = state
+            .ui
+            .drive_cycle_pending
+            .clone()
+            .expect("the key press leaves a request in flight");
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let index = pane.add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
+        pane.set_active_tab_index(index);
+        assert_eq!(
+            *state.ui.pane_manager.panes[0].get_current_path(),
+            request.origin,
+            "precondition: the other tab is at the same location"
+        );
+
+        NavigationController::finish_cycle_drive(&mut state, window, request.seq, "E:\\".into());
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the answer for the tab the user left must not move the tab now shown"
+        );
+    }
+
+    /// A move requested while the cycle's answer is in flight wins, even before its listing
+    /// completes (PR#3143 review). Until then the pane still reports the old place, so the
+    /// location check alone would pass and the late answer would cancel the new listing.
+    ///
+    /// Fails when: `request_navigation` does not invalidate the pending drive cycle of its pane
+    /// (`E:\` would be requested after `C:\test`, cancelling it).
+    #[test]
+    fn a_new_move_invalidates_the_pending_drive_cycle() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        NavigationController::cycle_drive(&mut state, window, true);
+        let request = state
+            .ui
+            .drive_cycle_pending
+            .clone()
+            .expect("the key press leaves a request in flight");
+
+        NavigationController::navigate_to_path(
+            &mut state,
+            window,
+            0,
+            VirtualPath::from_physical(PathBuf::from("C:\\test")),
+            None,
+        );
+        let first = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the new move is submitted");
+        assert_eq!(first, VirtualPath::from_physical(PathBuf::from("C:\\test")));
+        assert!(state.ui.drive_cycle_pending.is_none());
+        assert_eq!(
+            *state.ui.pane_manager.panes[0].get_current_path(),
+            request.origin,
+            "precondition: the listing has not completed, so the pane still reports the origin"
+        );
+
+        NavigationController::finish_cycle_drive(
+            &mut state,
+            window,
+            request.seq,
+            "E:\\".to_string(),
+        );
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the late cycle answer must not replace the move the user asked for afterwards"
+        );
     }
 
     #[test]
