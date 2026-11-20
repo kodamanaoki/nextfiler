@@ -172,8 +172,9 @@ impl Default for AccentColors {
 
 /// Obtains the system accent color. [`AccentColors::DEFAULT`] if it cannot be obtained.
 ///
-/// WinRT's `UISettings` is usable even from a Win32 process (the UI thread has already run
-/// `OleInitialize`, so the COM apartment needed for activation is up).
+/// WinRT's `UISettings` is usable even from a Win32 process. Callable from any thread: every COM
+/// object it touches lives only for the duration of the call, inside the apartment of the calling
+/// thread.
 pub fn system_accent() -> AccentColors {
     query_system_accent().unwrap_or(AccentColors::DEFAULT)
 }
@@ -181,7 +182,28 @@ pub fn system_accent() -> AccentColors {
 fn query_system_accent() -> windows::core::Result<AccentColors> {
     use windows::UI::ViewManagement::{UIColorType, UISettings};
 
-    let settings = UISettings::new()?;
+    // **`UISettings::new()` is not used** (#3135). It goes through the factory that `windows-core`
+    // caches process-wide on the first activation. When that first activation ran inside an
+    // apartment that later disappeared — a `ComScope` STA ending with its thread, or the STA the OS
+    // sets up on a thread that shows a visible top-level window and tears down when the window is
+    // destroyed — and the process was then left with no apartment, COM shut down and freed the
+    // cached factory; the next activation on any thread crashed with ACCESS_VIOLATION (measured 10
+    // of 10). So the factory is loaded fresh each time (`factory` does not cache) and released at
+    // the end of this call.
+    //
+    // The scope makes sure the thread has an apartment for that load. Without it, a thread with no
+    // COM would make `windows-core` call `CoIncrementMTAUsage`, which pins the MTA for the rest of
+    // the process: every uninitialized thread would then run COM calls in the implicit MTA instead
+    // of failing with `CO_E_NOTINITIALIZED`, which the forgotten-`ComScope` checks rely on. On a
+    // thread that already has an apartment (the UI thread's `OleInitialize`, or an MTA) the scope
+    // does nothing. It is declared first so that it is dropped last, after `settings`.
+    //
+    // `IGenericFactory` is the `IActivationFactory` view that the generated `UISettings::new`
+    // itself uses; it is public but hidden in `windows-core`, so a version bump can move it.
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let settings: UISettings =
+        windows::core::factory::<UISettings, windows::core::imp::IGenericFactory>()?
+            .ActivateInstance()?;
     let get = |kind| -> windows::core::Result<u32> {
         let c = settings.GetColorValue(kind)?;
         Ok(((c.R as u32) << 16) | ((c.G as u32) << 8) | c.B as u32)
