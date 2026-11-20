@@ -40,6 +40,16 @@ pub struct TreeViewState {
     /// unset config, where tags are enabled.
     pub tags_disabled: bool,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
+    /// The place a tree right-click menu was opened on, handed to the item chosen from it
+    /// (#3044). Set by the menu just before it forwards "Open in New Tab", "Open in Other Pane" or
+    /// "Remove Pin" as `WM_COMMAND`, and taken by those handlers.
+    ///
+    /// It is carried as a `VirtualPath` captured when the menu was built, not re-resolved from a
+    /// node: the menu's modal loop keeps processing app messages, and a settings change rebuilding
+    /// the roots or a watch refresh re-fetching the children replaces the node handles while the
+    /// menu is open — a node read after that resolves to nothing, or to the re-synced current
+    /// location.
+    pub menu_target: Option<VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
     /// The navigation target (canonical URL, #1306) that the record "the loaded ancestors were
     /// re-fetched" belongs to. When the target changes,

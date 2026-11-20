@@ -3877,6 +3877,18 @@ impl TreeController {
         state.ui.tree_view_state.item_map.get(&node).cloned()
     }
 
+    /// The `VirtualPath` the selection-based items of the tree's right-click menu act on (#3044):
+    /// the right-clicked node while a mouse menu is open, otherwise the selected node. See
+    /// [`TreeViewOperation::menu_target_node`] for why the two differ.
+    ///
+    /// [`TreeViewOperation::menu_target_node`]:
+    ///     crate::presentation::components::specs::TreeViewOperation::menu_target_node
+    pub fn get_tree_menu_target_vpath(state: &WindowState) -> Option<VirtualPath> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let node = tv.menu_target_node()?;
+        state.ui.tree_view_state.item_map.get(&node).cloned()
+    }
+
     /// If the selected node is a target of rename in place (#1050), returns its node handle.
     ///
     /// For non-targets (pseudo node, no selection, no tree) it is `None`. The caller falls back to

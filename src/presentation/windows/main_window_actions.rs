@@ -1855,6 +1855,9 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| {
+                    // A carried target left by a previous menu whose command never took it must not
+                    // reach a later command (#3044).
+                    state.ui.tree_view_state.menu_target = None;
                     let tv = state.ui.tree_view_state.view.as_ref()?;
                     if tv.get_handle() != hwnd_target {
                         return None;
@@ -1947,24 +1950,28 @@ impl MainWindowActions {
                     // cannot be shown.
                     //
                     // The target at execution time is chosen by `last_focused_pane` (the handler of
-                    // `IDM_TAB_OPEN_IN_NEW_TAB`). That is, **this item alone acts on the selected
-                    // node, not on `node`**, but the two agree (#1742):
+                    // `IDM_TAB_OPEN_IN_NEW_TAB`). That is, **this item alone acts on the tree's
+                    // menu target (`menu_target_node`), not on `node`**, but the two agree
+                    // (#1742):
                     //
-                    // - From the mouse: `WM_RBUTTONDOWN` / `WM_RBUTTONUP` select alone **the
-                    //   display index hit-tested at the pressed point**, and carry that pressed
-                    //   point in `WM_CONTEXTMENU` too. `node` is looked up from the same point, so
-                    //   it is the same node. The route through the right-drag hold carried the
+                    // - From the mouse: the tree's `WM_CONTEXTMENU` makes **the node hit-tested
+                    //   at the pressed point** the menu target, and highlights it, for as long as
+                    //   this menu is open — without selecting it: the selection stays on the
+                    //   current location and comes back as the highlight when the menu closes
+                    //   (#3044 — selecting it navigated the current pane there before the menu
+                    //   opened). `node` is looked up from the same point, so it is the same node. The route through the right-drag hold carried the
                     //   release position, which was review P2, and it was aligned to the pressed
                     //   point — without that, this menu's contents would follow the release
                     //   position and this item would follow the pressed row.
-                    // - From the keyboard: `node` is the selected node itself.
+                    // - From the keyboard: `node` is the selected node itself, and so is the menu
+                    //   target.
                     //
                     // **When they do not agree, the menu is not shown** (the blank area), so no
                     // route where "a place that was not pressed opens" is left here.
                     // "Open in Other Pane" (#1496) is listed with the same treatment. The target is
                     // resolved in the one place shared with "Open in New Tab"
-                    // (`focused_folder_target`), so the agreement above (pressed node == selected
-                    // node) holds for it as it is.
+                    // (`focused_folder_target`), so the agreement above (pressed node == menu
+                    // target) holds for it as it is, and so does "Remove Pin".
                     let builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
@@ -2027,6 +2034,19 @@ impl MainWindowActions {
                     // (#1752) lists no band, so its data is `None` and it passes straight through
                     // here to `WM_COMMAND`.
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
+                    // The items that act on "the node" carry the place captured when this menu was
+                    // built (#3044). The node handle may be gone by now — a settings change or a
+                    // watch refresh during the menu's modal loop rebuilds nodes — and re-resolving
+                    // it would act on nothing or on the re-synced current location. The handlers
+                    // take it, and the next tree menu clears anything left over.
+                    state.ui.tree_view_state.menu_target = matches!(
+                        cmd,
+                        menu::IDM_TAB_OPEN_IN_NEW_TAB
+                            | menu::IDM_PANE_OPEN_IN_OTHER
+                            | menu::IDM_UNPIN
+                    )
+                    .then(|| data.as_ref().map(|(_, vpath)| vpath.clone()))
+                    .flatten();
                     // Safe removal (#1495) carries the pressed node's drive in an `AppMessage`.
                     // `WM_COMMAND` can carry only an id, and the target would become the current
                     // drive of the active pane.

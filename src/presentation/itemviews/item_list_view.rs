@@ -1247,6 +1247,35 @@ struct TreeUiState {
     /// receiving side makes the tree-watching watcher follow the expanded state again (stopping on
     /// collapse).
     pending_expansion_changed: bool,
+    /// The selection that a mouse right-click menu borrowed (#3044). Set by
+    /// [`arm_tree_context_select`] while the menu is open and taken back by
+    /// [`finish_tree_context_select`] when it closes; `None` otherwise.
+    ///
+    /// While it is set, the highlight (and `selection`) is the pressed node, but the **committed**
+    /// selection is the one recorded here: [`ItemListView::selected_node`] answers it, and a
+    /// programmatic [`ItemListView::select_node`] rewrites it instead of the highlight. The parent
+    /// keeps re-selecting through those two while the menu's modal loop runs — the watch diff
+    /// notes `selected_node`, rebuilds the children and selects that place again by its new handle
+    /// — and if they saw the borrowed node, the borrow would become the committed selection.
+    context_select: Option<ContextSelect>,
+}
+
+/// What the tree's selection was before a right-click menu borrowed it (#3044).
+#[derive(Clone, Copy)]
+struct ContextSelect {
+    /// The node the menu is for (the borrowed highlight).
+    pressed: usize,
+    /// The committed selection (`None` = nothing was selected). Updated by a programmatic
+    /// `select_node` during the menu, and put back when the menu closes.
+    prev_node: Option<usize>,
+    /// `TreeUiState::last_selected_node` that goes with `prev_node`. Restored with it so that the
+    /// next user selection is compared against the committed baseline.
+    prev_last: Option<usize>,
+    /// Whether a programmatic `select_node` during the menu asked for `prev_node` to be scrolled
+    /// into view. `select_node` reveals the node it selects; during the menu it only records the
+    /// node, so the reveal is owed until the menu closes (PR #3158 review) — otherwise a watch diff
+    /// that pushed the current location off screen would leave it there.
+    reveal: bool,
 }
 
 /// The pending state of the sort request from a column header click (#540 Phase 2). [`SortSpec`]
@@ -2213,6 +2242,9 @@ impl ItemListView {
         state.tip_thumbs.clear();
         state.tip_requested.forget();
         state.tree.last_selected_node = None;
+        // A right-click menu's borrowed selection (#3044) names nodes of the old model; giving it
+        // back after the menu would select an unrelated node of the new one.
+        state.tree.context_select = None;
         // A new list has the model default (Name ascending). The toggle basis is reset too (#540
         // route B P2).
         state.sort.requested = None;
@@ -2949,6 +2981,20 @@ unsafe extern "system" fn dispatch(
             WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
                 uia::on_get_object(hwnd, wparam, lparam)
             }
+            // The right-click menu (#3044). Every mouse route that opens it — the pending right
+            // drag, the gesture that fell back to a click, and the press `DefWindowProc` turns
+            // into a menu — reaches here, and the parent shows the menu and runs the chosen
+            // command synchronously inside the `DefWindowProcW` below.
+            WM_CONTEXTMENU => {
+                let armed =
+                    state_mut(hwnd).is_some_and(|s| arm_tree_context_select(hwnd, s, lparam));
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if armed && let Some(state) = state_mut(hwnd) {
+                    finish_tree_context_select(hwnd, state);
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                }
+                result
+            }
             WM_ERASEBKGND => LRESULT(1), // all painted in WM_PAINT; do nothing, to avoid flicker
             WM_PAINT => {
                 if let Some(state) = state_mut(hwnd) {
@@ -3565,8 +3611,11 @@ unsafe extern "system" fn dispatch(
                     return LRESULT(0);
                 }
                 // Not a drag candidate (blank area/checkbox/expand glyph/..): as before, select +
-                // let DefWindowProc raise WM_CONTEXTMENU to the parent.
+                // let DefWindowProc raise WM_CONTEXTMENU to the parent. The tree does not select
+                // here (#3044): a selection there is a navigation, so its menu borrows the
+                // selection only while it is open (`arm_tree_context_select`).
                 if let Some(state) = state_mut(hwnd)
+                    && state.mode != ViewMode::Tree
                     && let Some(index) = state.layouter.hit_test(x, y)
                 {
                     state.selection.select_single(index);
@@ -3915,8 +3964,97 @@ fn ensure_filter_focus(state: &mut ViewState) {
     }
 }
 
+/// Lends the tree's selection to a mouse right-click menu (#3044). Returns whether it did, in
+/// which case the caller must call [`finish_tree_context_select`] after the menu closes.
+///
+/// # Why the selection is borrowed, not moved
+///
+/// In the tree a selection change is a navigation (`ILVN_TREE_SELECTION_CHANGED`). Selecting the
+/// pressed row the way the list does moved the current pane there before the menu even opened,
+/// so "Open in Other Pane" ended with both panes on the same folder. So the pressed node only
+/// takes the highlight for the life of the menu — `last_selected_node` moves with it, so nothing
+/// is notified — and becomes the menu target that "Open in New Tab", "Open in Other Pane" and
+/// "Remove Pin" act on (`menu_target_node`, #1742). The committed selection stays in the record:
+/// `selected_node` answers it and `select_node` rewrites it, so the parent's re-selection while
+/// the menu's modal loop runs (the watch diff, the async expansion) keeps following the current
+/// location rather than the borrowed node. It comes back as the highlight when the menu closes,
+/// the way Explorer's navigation pane does it.
+///
+/// Only the tree and only a mouse origin. From the keyboard (`lparam` = -1) the menu is for the
+/// selected node already. A point on no row is the margin menu, which has no node to select.
+fn arm_tree_context_select(hwnd: HWND, state: &mut ViewState, lparam: LPARAM) -> bool {
+    if state.mode != ViewMode::Tree || state.tree.context_select.is_some() {
+        return false;
+    }
+    let sx = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let sy = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    if sx == -1 && sy == -1 {
+        return false;
+    }
+    let mut pt = POINT { x: sx, y: sy };
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        return false;
+    }
+    let Some(index) = state.layouter.hit_test(pt.x, pt.y) else {
+        return false;
+    };
+    let Some(node) = state
+        .model
+        .as_deref()
+        .and_then(|m| m.as_tree())
+        .and_then(|t| t.node_at_visible(index))
+    else {
+        return false;
+    };
+    state.tree.context_select = Some(ContextSelect {
+        pressed: node,
+        prev_node: current_selected_node(state),
+        prev_last: state.tree.last_selected_node,
+        reveal: false,
+    });
+    state.selection.select_single(index);
+    state.tree.last_selected_node = Some(node);
+    let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
+    true
+}
+
+/// Gives the selection borrowed by [`arm_tree_context_select`] back (#3044). Nothing is notified.
+///
+/// What comes back is the committed selection as it stands now: a programmatic `select_node`
+/// during the menu has already rewritten the record. If that node was collapsed away in the
+/// meantime, the selection lands on its nearest visible ancestor ([`restore_selection_to_node`]).
+fn finish_tree_context_select(hwnd: HWND, state: &mut ViewState) {
+    let Some(prev) = state.tree.context_select.take() else {
+        return;
+    };
+    match prev.prev_node {
+        Some(node) => {
+            restore_selection_to_node(state, Some(node));
+            if current_selected_node(state) == Some(node) {
+                state.tree.last_selected_node = prev.prev_last;
+            }
+            // The reveal a `select_node` during the menu owed (the same scrolling it does
+            // outside a menu).
+            if prev.reveal
+                && let Some(index) = state.selection.current()
+            {
+                let offset = state.layouter.offset_to_reveal(index);
+                if offset != state.layouter.scroll_offset() {
+                    state.layouter.set_scroll_offset(offset);
+                    sync_scroll_pos(hwnd, state);
+                }
+            }
+        }
+        None => {
+            state.selection.clear_selection();
+            state.tree.last_selected_node = prev.prev_last;
+        }
+    }
+}
+
 /// The node handle of the currently highlighted selection (tree mode only; `None` for flat mode
-/// or no selection).
+/// or no selection). While a right-click menu borrows the selection (#3044) this is the borrowed
+/// node; [`ItemListView::selected_node`] answers the committed one instead.
 fn current_selected_node(state: &ViewState) -> Option<usize> {
     let idx = state.selection.current()?;
     state
@@ -4178,19 +4316,20 @@ fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
 /// released without moving, shows the context menu as an ordinary right click. The caller has
 /// released the capture.
 ///
-/// If there is a `grabbed` row (the pressed row), single-selects it. The coordinates it carries
-/// are the press point `start` (screen coordinates; the reason is the #1742 note at
-/// `WM_RBUTTONUP`). While pending, `WM_RBUTTONUP` is received through the capture and
-/// `DefWindowProc` does not produce the menu, so it sends `WM_CONTEXTMENU` to itself (the default
-/// handling carries it up to the parent).
+/// If there is a `grabbed` row (the pressed row), single-selects it — except in the tree, where a
+/// selection is a navigation and the menu only borrows it while open (#3044,
+/// `arm_tree_context_select` at `WM_CONTEXTMENU`). The coordinates it carries are the press point
+/// `start` (screen coordinates; the reason is the #1742 note at `WM_RBUTTONUP`), which is also
+/// what the tree hit-tests to pick the row it borrows the selection for. While pending,
+/// `WM_RBUTTONUP` is received through the capture and `DefWindowProc` does not produce the menu,
+/// so it sends `WM_CONTEXTMENU` to itself (the default handling carries it up to the parent).
 fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
-    if let Some(grabbed) = grabbed {
-        if let Some(state) = unsafe { state_mut(hwnd) } {
-            state.selection.select_single(grabbed);
-            let _ =
-                unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
-        }
-        notify_tree_select_if_changed(hwnd);
+    if let Some(grabbed) = grabbed
+        && let Some(state) = unsafe { state_mut(hwnd) }
+        && state.mode != ViewMode::Tree
+    {
+        state.selection.select_single(grabbed);
+        let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false) };
     }
     unsafe {
         SendMessageW(
@@ -7019,6 +7158,424 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+
+    /// What the host of a tree saw during a right click (#3044).
+    #[derive(Default)]
+    struct TreeMenuProbe {
+        /// How many `ILVN_TREE_SELECTION_CHANGED` notifications arrived (each one navigates).
+        selection_notifies: usize,
+        /// The highlighted node of the view at each `WM_CONTEXTMENU` the host received.
+        menus: Vec<Option<usize>>,
+        /// `selected_node()` (the committed selection) at each `WM_CONTEXTMENU`.
+        committed: Vec<Option<usize>>,
+        /// `menu_target_node()` (what the menu's selection-based items act on) at each
+        /// `WM_CONTEXTMENU`.
+        targets: Vec<Option<usize>>,
+        /// A node to select programmatically from inside the menu (stands in for the tree
+        /// following the active pane while the menu is open).
+        select_during_menu: Option<usize>,
+        /// Re-select whatever `selected_node()` answers from inside the menu — the shape of the
+        /// watch diff (`apply_tree_batches`: note the selection, rebuild, select it again).
+        reselect_during_menu: bool,
+    }
+
+    thread_local! {
+        static TREE_MENU_PROBE: std::cell::RefCell<TreeMenuProbe> =
+            std::cell::RefCell::default();
+    }
+
+    /// The host's window procedure for the #3044 tests: records the selection notifications and
+    /// the selection the menu would act on. `WM_CONTEXTMENU` returns at once, as the real host does
+    /// after its synchronous popup and command.
+    unsafe extern "system" fn tree_menu_probe_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NOTIFY => {
+                let code = unsafe { (*(lparam.0 as *const NMHDR)).code };
+                if code == ILVN_TREE_SELECTION_CHANGED {
+                    TREE_MENU_PROBE.with(|p| p.borrow_mut().selection_notifies += 1);
+                }
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                let view = HWND(wparam.0 as *mut core::ffi::c_void);
+                // Borrow the window without owning it (dropping an `ItemListView` destroys it).
+                let borrowed = std::mem::ManuallyDrop::new(ItemListView { handle: view });
+                let selected = unsafe { state_mut(view) }.and_then(|s| current_selected_node(s));
+                let committed = borrowed.selected_node();
+                let target = borrowed.menu_target_node();
+                let (select, reselect) = TREE_MENU_PROBE.with(|p| {
+                    let mut p = p.borrow_mut();
+                    p.menus.push(selected);
+                    p.committed.push(committed);
+                    p.targets.push(target);
+                    (p.select_during_menu.take(), p.reselect_during_menu)
+                });
+                if let Some(node) = select {
+                    borrowed.select_node(node);
+                }
+                if reselect && let Some(node) = borrowed.selected_node() {
+                    borrowed.select_node(node);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// A tree of three folder roots `a`, `b`, `c` whose host records what the right click did, with
+    /// `a` selected programmatically as the current location. Returns the host, the view and the
+    /// three node handles.
+    fn tree_menu_fixture() -> (HWND, ItemListView, [usize; 3]) {
+        let (host, view, roots) = tree_menu_fixture_with(0);
+        let nodes: [usize; 3] = roots[..3]
+            .try_into()
+            .expect("the tree must have three roots");
+        (host, view, nodes)
+    }
+
+    /// [`tree_menu_fixture`] with `filler` more folder roots after `a`, `b`, `c` (enough of them
+    /// push the last root below the 400 px view). Returns every root handle in order.
+    fn tree_menu_fixture_with(filler: usize) -> (HWND, ItemListView, Vec<usize>) {
+        use crate::application::tree_item_model::TreeItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, GWLP_WNDPROC, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        TREE_MENU_PROBE.with(|p| *p.borrow_mut() = TreeMenuProbe::default());
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create the test window");
+        unsafe {
+            SetWindowLongPtrW(
+                host,
+                GWLP_WNDPROC,
+                tree_menu_probe_proc as *const () as isize,
+            );
+        }
+        let theme = Theme::new(&None);
+        let view = ItemListView::new_tree(host, 1, &theme).expect("failed to create the tree view");
+        unsafe {
+            let _ = SetWindowPos(view.handle, None, 0, 0, 600, 400, SWP_NOZORDER);
+        }
+        let dir = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(name),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let mut items = vec![dir("a"), dir("b"), dir("c")];
+        items.extend((0..filler).map(|i| dir(&format!("z{i:03}"))));
+        view.set_model(Box::new(TreeItemModel::new(items)));
+        let roots = unsafe { state_mut(view.handle) }
+            .and_then(|s| {
+                s.model
+                    .as_deref()
+                    .and_then(|m| m.as_tree())
+                    .map(|t| t.root_nodes())
+            })
+            .expect("no tree model");
+        view.select_node(roots[0]);
+        (host, view, roots)
+    }
+
+    /// A client point on `node`'s row: over the label (a right-drag candidate) when `on_glyph` is
+    /// false, over the expand glyph (not a candidate) when it is true.
+    fn tree_row_point(view: &ItemListView, node: usize, on_glyph: bool) -> (i32, i32) {
+        let state = unsafe { state_mut(view.handle) }.expect("no view state");
+        let index = state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.visible_index_of(node))
+            .expect("the node is not visible");
+        let rect = state.layouter.row_rect(index).expect("no row rectangle");
+        let y = rect.y + rect.height / 2;
+        (0..rect.width.min(600))
+            .map(|x| (x, y))
+            .find(|&(x, y)| {
+                state.layouter.hit_test(x, y) == Some(index)
+                    && if on_glyph {
+                        input::click_in_expander(state, index, x, y)
+                    } else {
+                        dnd::drag_candidate_index(state, x, y) == Some(index)
+                    }
+            })
+            .expect("no point of the requested kind on the row")
+    }
+
+    /// Right-clicks the view at a client point through the real message route (press, release).
+    fn right_click(view: &ItemListView, (x, y): (i32, i32)) {
+        let lp = LPARAM(dnd::pack_point(x, y));
+        unsafe {
+            SendMessageW(view.handle, WM_RBUTTONDOWN, Some(WPARAM(0)), Some(lp));
+            SendMessageW(view.handle, WM_RBUTTONUP, Some(WPARAM(0)), Some(lp));
+        }
+    }
+
+    fn tree_selection(view: &ItemListView) -> (Option<usize>, Option<usize>) {
+        let state = unsafe { state_mut(view.handle) }.expect("no view state");
+        (current_selected_node(state), state.tree.last_selected_node)
+    }
+
+    fn take_probe() -> TreeMenuProbe {
+        TREE_MENU_PROBE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
+
+    /// Right-clicking a tree row does not notify a selection change (#3044). In the tree that
+    /// notification navigates the current pane, so it moved to the right-clicked folder before the
+    /// menu's command ran ("Open in Other Pane" ended with both panes on the same folder).
+    #[test]
+    fn tree_right_click_does_not_notify_selection_change() {
+        let (host, view, [_, b, _]) = tree_menu_fixture();
+        right_click(&view, tree_row_point(&view, b, false));
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus.len(),
+            1,
+            "the right click did not open the menu"
+        );
+        assert_eq!(
+            probe.selection_notifies, 0,
+            "a right click on a tree row notified a selection change (= navigated the pane)"
+        );
+    }
+
+    /// While the tree's menu is open, the right-clicked node is highlighted and is the menu target,
+    /// while the committed selection stays on the current location (#3044 / #1742). "Open in New
+    /// Tab", "Open in Other Pane" and "Remove Pin" act on the menu target, so a wrong target makes
+    /// them act on the current location; a committed selection that followed the highlight is
+    /// what everything that re-selects during the menu would carry forward.
+    #[test]
+    fn tree_right_click_menu_sees_pressed_node_selected() {
+        let (host, view, [a, b, _]) = tree_menu_fixture();
+        right_click(&view, tree_row_point(&view, b, false));
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not highlight the right-clicked node"
+        );
+        assert_eq!(
+            probe.targets,
+            vec![Some(b)],
+            "the menu target is not the right-clicked node"
+        );
+        assert_eq!(
+            probe.committed,
+            vec![Some(a)],
+            "the committed selection followed the right-clicked node"
+        );
+    }
+
+    /// Re-selecting what `selected_node` answers while the menu is open — what the watch diff does
+    /// (`apply_tree_batches` → `restore_selection_after_diff`) when a watched folder changes during
+    /// the menu — does not commit the right-clicked node (#3044 self-review). Had `selected_node`
+    /// answered the highlight, the diff would select the borrowed node for good and the highlight
+    /// would stay off the pane's location.
+    #[test]
+    fn tree_menu_reselect_keeps_the_committed_selection() {
+        let (host, view, [a, b, _]) = tree_menu_fixture();
+        TREE_MENU_PROBE.with(|p| p.borrow_mut().reselect_during_menu = true);
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            after,
+            (Some(a), Some(a)),
+            "a re-selection during the menu committed the right-clicked node"
+        );
+    }
+
+    /// A programmatic selection made during the menu is scrolled into view when the menu closes
+    /// (#3044, PR #3158 review). `select_node` reveals what it selects, but during the menu it only
+    /// records the node; without the owed reveal, a watch diff that pushed the current location
+    /// off screen would leave it there after the menu.
+    #[test]
+    fn tree_menu_select_is_revealed_after_menu() {
+        let (host, view, roots) = tree_menu_fixture_with(60);
+        let (b, far) = (roots[1], *roots.last().expect("no roots"));
+        TREE_MENU_PROBE.with(|p| p.borrow_mut().select_during_menu = Some(far));
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let far_row = unsafe { state_mut(view.handle) }.and_then(|s| {
+            let index = s.selection.current()?;
+            s.layouter.row_rect(index)
+        });
+        let mut client = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetClientRect(view.handle, &mut client);
+        }
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            after,
+            (Some(far), Some(far)),
+            "the selection did not come back"
+        );
+        let far_row = far_row.expect("no row rectangle for the selection");
+        assert!(
+            far_row.y >= 0 && far_row.y + far_row.height <= client.bottom,
+            "the selection made during the menu was left off screen: row {far_row:?}, client {client:?}"
+        );
+    }
+
+    /// The keyboard menu (`Shift+F10`, `lparam` = -1) borrows nothing (#3044): it is for the
+    /// selected node already, so no highlight moves, nothing is notified and the target is the
+    /// selection.
+    #[test]
+    fn tree_keyboard_context_menu_does_not_borrow() {
+        let (host, view, [a, _, _]) = tree_menu_fixture();
+        unsafe {
+            SendMessageW(
+                view.handle,
+                WM_CONTEXTMENU,
+                Some(WPARAM(view.handle.0 as usize)),
+                Some(LPARAM(0xFFFF_FFFF)),
+            );
+        }
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(a)],
+            "the keyboard menu moved the highlight"
+        );
+        assert_eq!(
+            probe.targets,
+            vec![Some(a)],
+            "the keyboard menu's target is not the selection"
+        );
+        assert_eq!(probe.selection_notifies, 0, "the keyboard menu notified");
+        assert_eq!(
+            after,
+            (Some(a), Some(a)),
+            "the keyboard menu changed the selection"
+        );
+    }
+
+    /// After the tree's menu, the selection and the notification baseline are back on the current
+    /// location (#3044). Left on the right-clicked node, the highlight would disagree with the
+    /// pane, and a later left click on that node would not navigate (it equals the baseline).
+    #[test]
+    fn tree_right_click_restores_selection_after_menu() {
+        let (host, view, [a, b, _]) = tree_menu_fixture();
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus.len(),
+            1,
+            "the right click did not open the menu"
+        );
+        assert_eq!(
+            after,
+            (Some(a), Some(a)),
+            "the selection (or its baseline) did not come back to the current location"
+        );
+    }
+
+    /// A right click on a row's expand glyph (not a right-drag candidate, so the menu comes from
+    /// `DefWindowProc`) behaves the same (#3044): no notification, the menu sees the pressed node,
+    /// and the selection comes back. Before, this route moved the selection silently and left the
+    /// highlight on a node the pane was not showing.
+    #[test]
+    fn tree_right_click_on_expander_does_not_move_selection() {
+        let (host, view, [a, b, _]) = tree_menu_fixture();
+        right_click(&view, tree_row_point(&view, b, true));
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            probe.selection_notifies, 0,
+            "the glyph right click notified"
+        );
+        assert_eq!(after, (Some(a), Some(a)), "the selection did not come back");
+    }
+
+    /// A programmatic selection made while the menu is open wins (#3044): the menu does not put
+    /// its old node back over it. Without this, the tree following the active pane during the
+    /// command would be undone and the highlight would point at a place the pane left.
+    #[test]
+    fn tree_context_menu_yields_to_programmatic_select() {
+        let (host, view, [_, b, c]) = tree_menu_fixture();
+        TREE_MENU_PROBE.with(|p| p.borrow_mut().select_during_menu = Some(c));
+        right_click(&view, tree_row_point(&view, b, false));
+        let after = tree_selection(&view);
+        let probe = take_probe();
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(
+            probe.menus,
+            vec![Some(b)],
+            "the menu did not see the pressed node"
+        );
+        assert_eq!(
+            after,
+            (Some(c), Some(c)),
+            "the menu put its old selection back over a programmatic one"
+        );
     }
 
     /// Creates a host window and a view for the wiring tests of edge wrap (#1482).

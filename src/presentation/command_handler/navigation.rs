@@ -326,7 +326,9 @@ impl NavigationHandler {
     /// [`focused_folder_target`]: Self::focused_folder_target
     fn open_focused_folder_in_new_tab(state: &mut WindowState, window: HWND) {
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+        let Some(target) = Self::take_tree_menu_target(state)
+            .or_else(|| Self::focused_folder_target(state, pane_index))
+        else {
             return;
         };
         unsafe {
@@ -348,10 +350,19 @@ impl NavigationHandler {
     /// [`focused_folder_target`]: Self::focused_folder_target
     fn open_focused_folder_in_other_pane(state: &mut WindowState, window: HWND) {
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+        let Some(target) = Self::take_tree_menu_target(state)
+            .or_else(|| Self::focused_folder_target(state, pane_index))
+        else {
             return;
         };
         NavigationController::open_path_in_other_pane(state, window, target);
+    }
+
+    /// Takes the place a tree right-click menu carried to the chosen item (#3044,
+    /// `TreeViewState::menu_target`). `None` when the command came from anywhere else (the list's
+    /// menu, the palette, a key), which then resolves "the folder under the cursor" as before.
+    fn take_tree_menu_target(state: &mut WindowState) -> Option<VirtualPath> {
+        state.ui.tree_view_state.menu_target.take()
     }
 
     /// Moves the focus to `pane_index` ([`menu::IDM_PANE_FOCUS_OTHER`] /
@@ -393,8 +404,9 @@ impl NavigationHandler {
     /// Resolves "the folder under the cursor" (#1418 / #1496). `None` if it is not a folder.
     ///
     /// **Decided by the side that has the focus** (`last_focused_pane`; the same way of choosing as
-    /// commands that "take a target", such as delete and copy). For the tree it is the selected
-    /// node's `VirtualPath` as it is; otherwise the focused row of the active pane is resolved by
+    /// commands that "take a target", such as delete and copy). For the tree it is the menu target's
+    /// `VirtualPath` as it is (the right-clicked node while its menu is open, otherwise the
+    /// selected node — #3044); otherwise the focused row of the active pane is resolved by
     /// [`focused_new_tab_target`] (the same single place as the middle click on the list).
     ///
     /// Shared by "Open in new tab" and "Open in the Other Pane" — if the 2 items lined up in the
@@ -408,7 +420,10 @@ impl NavigationHandler {
         use crate::presentation::windows::window_state::FocusedPane;
 
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-            crate::presentation::windows::window_state::TreeController::get_tree_selected_vpath(
+            // The menu's target, not the selection (#3044): from the tree's mouse menu the
+            // right-clicked node is only highlighted, and the selection stays on the current
+            // location.
+            crate::presentation::windows::window_state::TreeController::get_tree_menu_target_vpath(
                 state,
             )
         } else {

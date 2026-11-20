@@ -509,6 +509,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn selected_node(&self) -> Option<usize> {
         self.selected_node()
     }
+    fn menu_target_node(&self) -> Option<usize> {
+        self.menu_target_node()
+    }
     fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef) {
         self.apply_resolved_icon_for_node(node, icon);
     }
