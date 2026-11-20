@@ -2502,8 +2502,9 @@ pub struct IncrementalSearchConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<String>,
     /// The launch modifier for the backward direction (previous candidate). `None`/unset is the
-    /// default `Ctrl+Shift`. When the effective backward value (written or default) equals the
-    /// effective forward value, backward is disabled with a warning.
+    /// default `Ctrl+Shift`. When forward and backward both end up bound to the same modifier
+    /// combination (written or default), backward is disabled with a warning; both being
+    /// disabled (`"none"`) is not a collision and warns nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backward: Option<String>,
     /// The method of deciding a match (#1469). `"prefix"` (the default, prefix match) or
