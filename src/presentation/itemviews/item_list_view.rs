@@ -5040,29 +5040,61 @@ mod tests {
     /// a NULLREGION visible region that does not recover. A bare `STATIC` child invalidated
     /// directly on 8 long-lived non-pumping threads lost the invalidation 16 times in 32000 (0
     /// with `DisableProcessWindowsGhosting`, 0 on a fresh thread per run), and under the same load
-    /// the previous form of this test (one host, read once) failed 23 times in 24000. The route
-    /// that hit the full `--lib` run twice was not caught, so the test does not rely on any one
-    /// cause: it proves the instrument works before reading it, and when `WM_SIZE` leaves the
-    /// region empty it asks a direct `InvalidateRect` as a control. Only "the control accumulates
-    /// but `WM_SIZE` did not" is a failure; a dead instrument gets a fresh host on the same
-    /// thread instead, which failed 0 times in those 24000 runs.
+    /// the previous form of this test (one host, read once) failed 23 times in 24000. So the test
+    /// proves the instrument works before reading it, and when `WM_SIZE` leaves the region empty it
+    /// asks a direct `InvalidateRect` as a control; a dead instrument gets a fresh host.
+    ///
+    /// **A dead instrument is not always dead on both sides of `WM_SIZE` (#3149).** The full
+    /// `--lib` run still failed twice with "alive before, empty after `WM_SIZE`, alive again for
+    /// the control". The view received nothing but `WM_SIZE` during the send (no nested
+    /// `WM_PAINT` validated it), and that shape did not come back in 64000 attempts under two
+    /// concurrent full runs. What did come back is a different death: with a UIA client listening
+    /// to `StructureChanged` on the whole desktop, fresh threads (where ghosting cannot happen) lost
+    /// the instrument 86 times in 20000 (0 without the listener). UIA clients come and go on a
+    /// developer machine, so a death that spans only the `WM_SIZE` read is not ruled out. A single
+    /// such attempt is therefore retried on a fresh host, and the test fails only when **two**
+    /// attempts with a live control both saw `WM_SIZE` leave the region empty — dropping the
+    /// `InvalidateRect` from the `WM_SIZE` arm does that on every attempt. Each attempt is recorded
+    /// (the messages the view received during `WM_SIZE`, how long it took, `IsWindowVisible`) and
+    /// printed with any failure, so the next occurrence names its path.
     #[test]
     fn resizing_invalidates_the_whole_client_area() {
+        use std::cell::RefCell;
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
+        use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_CLIPCHILDREN,
-            WS_POPUP,
+            CreateWindowExW, DestroyWindow, IsWindowVisible, SendMessageW, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
 
-        /// What one attempt saw. `measure` returns `None` instead when the window could not
-        /// accumulate an update region at all, so nothing about `WM_SIZE` was learned.
+        /// What one attempt saw after the instrument proved alive.
         struct Measured {
             dirty_before: bool,
-            dirty: bool,
             update: RECT,
             client: RECT,
+        }
+
+        // The messages the view receives while `WM_SIZE` is being sent. A `WM_PAINT` here would
+        // mean something pumped and validated the region (the hypothesis #3149 ruled out once).
+        thread_local! {
+            static RECEIVED: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+        }
+        unsafe extern "system" fn record(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            RECEIVED.with(|r| {
+                if let Some(v) = r.borrow_mut().as_mut() {
+                    v.push(msg);
+                }
+            });
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
 
         // Whether the update region of `hwnd` accumulates right now: invalidate it directly, read
@@ -5076,8 +5108,12 @@ mod tests {
             }
         };
 
-        let measure = |view: &ItemListView| -> Option<Measured> {
+        // `None`: the instrument was dead, so nothing about `WM_SIZE` was learned. `Some(None)`:
+        // the instrument was alive on both sides and `WM_SIZE` still left the region empty.
+        // Either way the attempt is appended to `log`.
+        let measure = |view: &ItemListView, log: &mut Vec<String>| -> Option<Option<Measured>> {
             if !accumulates(view.handle) {
+                log.push("instrument dead before WM_SIZE".to_string());
                 return None;
             }
             // `accumulates` already emptied the region (and with it the invalidation from
@@ -5090,29 +5126,45 @@ mod tests {
             // The width and height are read from lparam (the actual window is not enlarged). What
             // is invalidated is `InvalidateRect(.., None, ..)`, so the whole client area.
             let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
+            RECEIVED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            let started = std::time::Instant::now();
             unsafe {
+                let _ = SetWindowSubclass(view.handle, Some(record), 3149, 0);
                 SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
+                let _ = RemoveWindowSubclass(view.handle, Some(record), 3149);
             }
+            let took = started.elapsed();
+            let received = RECEIVED.with(|r| r.borrow_mut().take()).unwrap_or_default();
             let mut update = RECT::default();
             let dirty = unsafe { GetUpdateRect(view.handle, Some(&mut update), false) }.as_bool();
-            // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
-            if !dirty && !accumulates(view.handle) {
-                return None;
+            if !dirty {
+                let visible = unsafe { IsWindowVisible(view.handle) }.as_bool();
+                // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
+                let control = accumulates(view.handle);
+                log.push(format!(
+                    "WM_SIZE left the region empty; control {} (received {received:x?} in \
+                     {took:?}, visible {visible})",
+                    if control { "accumulated" } else { "dead too" }
+                ));
+                return if control { Some(None) } else { None };
             }
             let mut client = RECT::default();
             unsafe {
                 let _ = GetClientRect(view.handle, &mut client);
             }
-            Some(Measured {
+            Some(Some(Measured {
                 dirty_before,
-                dirty,
                 update,
                 client,
-            })
+            }))
         };
 
-        const ATTEMPTS: usize = 5;
+        const ATTEMPTS: usize = 6;
+        // How many live-control attempts must see an empty region before it is a regression.
+        const EMPTY_TO_FAIL: usize = 2;
         let theme = Theme::new(&None);
+        let mut log: Vec<String> = Vec::new();
+        let mut empty = 0;
         for _ in 0..ATTEMPTS {
             let host = unsafe {
                 CreateWindowExW(
@@ -5139,21 +5191,26 @@ mod tests {
             }
             .expect("failed to create the test window");
             let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
-            let measured = measure(&view);
+            let measured = measure(&view, &mut log);
             unsafe {
                 let _ = DestroyWindow(host);
             }
-            let Some(m) = measured else {
-                continue;
+            let m = match measured {
+                None => continue,
+                Some(None) => {
+                    empty += 1;
+                    assert!(
+                        empty < EMPTY_TO_FAIL,
+                        "`WM_SIZE` does not request a repaint (pixels of the pre-enlargement client rect remain, #1967) — {empty} attempts with a live instrument saw it leave the region empty (#3149): {log:#?}"
+                    );
+                    continue;
+                }
+                Some(Some(m)) => m,
             };
 
             assert!(
                 !m.dirty_before,
                 "the premise is broken: the update region could not be emptied"
-            );
-            assert!(
-                m.dirty,
-                "`WM_SIZE` does not request a repaint (pixels of the pre-enlargement client rect remain, #1967)"
             );
             assert_eq!(
                 (m.update.left, m.update.top, m.update.right, m.update.bottom),
@@ -5162,9 +5219,7 @@ mod tests {
             );
             return;
         }
-        panic!(
-            "no host in {ATTEMPTS} attempts could accumulate an update region, so `WM_SIZE` was never measured (#3127)"
-        );
+        panic!("no host in {ATTEMPTS} attempts measured `WM_SIZE` (#3127, #3149): {log:#?}");
     }
 
     /// The key of `svg_icon_cache` is the pair `(res_id, tint)` (#1771).
