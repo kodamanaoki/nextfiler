@@ -153,8 +153,8 @@ pub enum RowAction {
     /// Delete the right side.
     Delete,
     /// A row that would delete the right side, or (in mirror) overwrite it, but whose right item
-    /// cannot go to the Recycle Bin. It is kept, shown in the preview, and never executed
-    /// (#3072, #3088).
+    /// cannot go to the Recycle Bin (one rule for "cannot be deleted / set aside", so the preview
+    /// has a single wording). It is kept, shown in the preview, and never executed (#3072, #3088).
     KeepUntrashable,
     /// Do nothing.
     Nothing,
@@ -229,8 +229,9 @@ pub struct SyncEntry {
     /// would collide with it at execution time, which the preview never showed.
     ///
     /// On a row with a same-kind counterpart on both sides it means that **the right counterpart**
-    /// cannot go to the Recycle Bin: a mirror sets it aside before overwriting it (#3088), so
-    /// the row is kept instead.
+    /// cannot go to the Recycle Bin. A mirror copies that version into the Virtual Trash before
+    /// overwriting it in place (#3088), but the preview keeps one rule for items that cannot be
+    /// deleted or set aside, so such a row is kept instead of overwritten.
     pub target_untrashable: bool,
 }
 
@@ -607,9 +608,10 @@ pub struct SyncPlan {
     pub options: SyncOptions,
     /// Deletion. Items that are "only on the right" in mirror.
     pub deletes: Vec<SyncDelete>,
-    /// Right-side items a mirror overwrites, set aside (Recycle Bin / Virtual Trash) before the
-    /// copy so that the replaced version is not lost (#3088). Always accompany a copy, so they
-    /// are not part of [`total`](Self::total).
+    /// Right-side items a mirror overwrites. The job **copies** them into the Virtual Trash before
+    /// the in-place overwrite so that the replaced version can be restored (#3088); the right
+    /// items stay where they are. Ignored when the Virtual Trash is off. They always accompany a
+    /// copy, so they are not part of [`total`](Self::total); the job counts them itself.
     pub set_asides: Vec<SyncDelete>,
     /// Copy.
     pub copies: Vec<SyncCopy>,
@@ -787,9 +789,9 @@ fn blocked_by_kept_counterpart(entry: &SyncEntry, mode: SyncMode) -> bool {
 }
 
 /// Whether a left row with a same-kind right counterpart would overwrite it in mirror while that
-/// counterpart cannot go to the Recycle Bin (#3088). The mirror sets the replaced version aside
-/// before copying, so without a place to set it aside the row is kept. Update overwrites in place
-/// as before.
+/// counterpart cannot go to the Recycle Bin (#3088). The mirror copies the replaced version into
+/// the Virtual Trash before overwriting, and the preview treats an item that cannot be deleted or
+/// set aside the same way, so the row is kept. Update overwrites in place as before.
 fn overwrite_blocked(entry: &SyncEntry, mode: SyncMode) -> bool {
     mode == SyncMode::Mirror && entry.target_untrashable
 }

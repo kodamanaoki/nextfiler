@@ -2682,7 +2682,7 @@ sync-preview-op-copy-back = ← Copy
 sync-preview-op-overwrite-back = ← Overwrite
 sync-preview-op-delete = Delete
 sync-preview-op-none = (nothing)
-# A right-only row a mirror would delete, but whose item cannot go to the Recycle Bin (a path of 260+ characters, a name the shell cannot address); it is kept instead (#3072).
+# A row whose right item a mirror would delete (right-only, #3072) or overwrite (#3088), but which cannot go to the Recycle Bin (a path of 260+ characters, a name the shell cannot address); it is kept instead.
 sync-preview-op-keep-untrashable = Keep (no Recycle Bin)
 # Mark for rows whose action was changed from the default per row (#1383).
 sync-preview-manual-mark = {" "}*
