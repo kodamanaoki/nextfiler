@@ -230,11 +230,18 @@ address to choose one (with only one registered, it can be left out).
 
 ### Seafile
 
-With "Connect to Seafile...", enter the server name, the user name (email address) and the password.
-For an account that uses two-factor authentication, also enter the authenticator code (6 digits). (If
-you connect with it empty, the dialog opens again with a message asking for the code.)
+With "Connect to Seafile...", enter the server name, the port, the user name (email address) and the
+password. For an account that uses two-factor authentication, also enter the authenticator code (6
+digits). (If you connect with it empty, the dialog opens again with a message asking for the code.)
+Keep "Use HTTPS (recommended)" checked unless the server only offers plain HTTP.
 
-- Only the **access token** issued by Seafile is saved; the password is not saved.
+You can also type an address such as `seafile://seafile.example.com` (or `seafilehttp://` for plain
+HTTP) in the address bar; if that server is not registered yet, the same dialog opens with the values
+filled in.
+
+- Only the **access token** issued by Seafile is saved; the password is not saved. With "Save
+  credentials", the token is kept for the next launch. Without it, you connect through the dialog
+  again after restarting the app.
 - When connected, the list of libraries opens. Libraries with the same name (your own and one shared
   with you, for example) are listed separately. The address bar shows the library's ID, not its name.
 - **Encrypted libraries cannot be opened** (they appear in the list, but trying to open one shows a
@@ -251,7 +258,8 @@ you connect with it empty, the dialog opens again with a message asking for the 
 
 With "Connect to MEGA...", enter the email address and the password. For an account that uses
 two-factor authentication, also enter the authenticator code. (If you connect with it empty, the
-dialog opens again with a message asking for the code.)
+dialog opens again with a message asking for the code.) Typing `mega://` in the address bar while
+you are not connected opens the same dialog.
 
 - Only the **session** issued by MEGA is saved; the password is not saved. From the next time you can
   resume without the password. If you clear "Stay signed in (save the session)", the connection lasts
@@ -269,8 +277,8 @@ dialog opens again with a message asking for the code.)
   "Permanently delete" does not go through the trash and cannot be undone.
 - The trash and the Vault (Backups) do not appear in the list. Copying or moving that overwrites a
   folder, and changing dates and times, are not possible.
-- Tags follow an item when it is moved or renamed within MEGA. They are not attached to an item
-  copied within MEGA, or to an item copied or moved to MEGA from elsewhere.
+- Tags follow an item when it is moved or renamed within MEGA, and when it is copied or moved to MEGA
+  from elsewhere. They are not attached to an item copied within MEGA.
 - Deleting a connection also closes the session on the server (a MEGA session is separate for each
   connection and does not affect sign-ins of other apps or browsers).
 
@@ -290,9 +298,10 @@ registration are needed. When you open it, storages such as "Internal shared sto
 - You can copy, create folders, rename and delete. Copying and moving between the computer and the
   device uses the same operations.
 - A device has no Recycle Bin, so a deleted item is first set aside in NextFiler's Virtual Trash and
-  can be put back with Undo ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash). A deletion with `Shift+Delete`, or
-  when the retention days is set to `0` or the size limit is exceeded, cannot be undone). Renaming is
-  not possible when the device does not accept it.
+  can be put back with Undo ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)).
+  A deletion with `Shift+Delete`, or when the retention days is set to `0`, cannot be undone. A
+  normal delete that exceeds the size limit of Virtual Trash stops with an error without deleting
+  anything. Renaming is not possible when the device does not accept it.
 - You cannot change dates and times. The modified time of a file copied from the computer to the
   device is the time it was copied.
 - When you plug or unplug a device, *Devices* in the tree and the list are updated automatically.
@@ -422,6 +431,10 @@ enabled = true
 client_id = "(the same ID)"
 enabled = true
 ```
+
+SharePoint and OneDrive for Business share one sign-in, which uses the values in `[sharepoint]`.
+`[onedrive].client_id` is used only by OneDrive (personal), so write it there only if you also use a
+personal Microsoft account with your own app.
 
 To limit it to a specific organization, write `tenant_id` in `[sharepoint]`. If you do not write it,
 it works in a state where you can sign in with any organization. The organization OneDrive for
