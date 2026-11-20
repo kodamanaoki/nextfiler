@@ -152,8 +152,9 @@ pub enum RowAction {
     },
     /// Delete the right side.
     Delete,
-    /// A row that would delete the right side but whose item cannot go to the Recycle Bin. It is
-    /// kept, shown in the preview, and never executed (#3072).
+    /// A row that would delete the right side, or (in mirror) overwrite it, but whose right item
+    /// cannot go to the Recycle Bin. It is kept, shown in the preview, and never executed
+    /// (#3072, #3088).
     KeepUntrashable,
     /// Do nothing.
     Nothing,
@@ -226,6 +227,10 @@ pub struct SyncEntry {
     /// same-named item of the other kind on the right** cannot go to the Recycle Bin: a mirror
     /// would delete it first and then place the left item, so with the right item kept the copy
     /// would collide with it at execution time, which the preview never showed.
+    ///
+    /// On a row with a same-kind counterpart on both sides it means that **the right counterpart**
+    /// cannot go to the Recycle Bin: a mirror sets it aside before overwriting it (#3088), so
+    /// the row is kept instead.
     pub target_untrashable: bool,
 }
 
@@ -602,6 +607,10 @@ pub struct SyncPlan {
     pub options: SyncOptions,
     /// Deletion. Items that are "only on the right" in mirror.
     pub deletes: Vec<SyncDelete>,
+    /// Right-side items a mirror overwrites, set aside (Recycle Bin / Virtual Trash) before the
+    /// copy so that the replaced version is not lost (#3088). Always accompany a copy, so they
+    /// are not part of [`total`](Self::total).
+    pub set_asides: Vec<SyncDelete>,
     /// Copy.
     pub copies: Vec<SyncCopy>,
     /// Number of rows kept because their item cannot go to the Recycle Bin (#3072). For the preview
@@ -676,6 +685,17 @@ impl SyncPlan {
                             direction,
                         }),
                     };
+                    if mode == SyncMode::Mirror
+                        && overwrite
+                        && direction == SyncDirection::ToTarget
+                        && let Some(target) = &entry.target
+                    {
+                        plan.set_asides.push(SyncDelete {
+                            target: target.clone(),
+                            relative: entry.relative.clone(),
+                            is_dir: entry.is_dir,
+                        });
+                    }
                     plan.copies.extend(copy);
                 }
             }
@@ -713,6 +733,7 @@ pub fn row_action(
                 (Some(_), _) if blocked_by_kept_counterpart(entry, mode) => {
                     RowAction::KeepUntrashable
                 }
+                (Some(_), Some(_)) if overwrite_blocked(entry, mode) => RowAction::KeepUntrashable,
                 (Some(_), target) => RowAction::Copy {
                     direction: SyncDirection::ToTarget,
                     overwrite: target.is_some(),
@@ -734,6 +755,9 @@ pub fn row_action(
         (Some(_), _) if blocked_by_kept_counterpart(entry, mode) => RowAction::KeepUntrashable,
         (Some(_), target) => {
             if should_transfer(entry, mode, options) {
+                if target.is_some() && overwrite_blocked(entry, mode) {
+                    return RowAction::KeepUntrashable;
+                }
                 RowAction::Copy {
                     direction: SyncDirection::ToTarget,
                     overwrite: target.is_some(),
@@ -760,6 +784,14 @@ fn blocked_by_kept_counterpart(entry: &SyncEntry, mode: SyncMode) -> bool {
         && entry.source.is_some()
         && entry.kind_mismatch
         && entry.target_untrashable
+}
+
+/// Whether a left row with a same-kind right counterpart would overwrite it in mirror while that
+/// counterpart cannot go to the Recycle Bin (#3088). The mirror sets the replaced version aside
+/// before copying, so without a place to set it aside the row is kept. Update overwrites in place
+/// as before.
+fn overwrite_blocked(entry: &SyncEntry, mode: SyncMode) -> bool {
+    mode == SyncMode::Mirror && entry.target_untrashable
 }
 
 /// Whether an item on the left should be transferred to the right.
@@ -1652,6 +1684,79 @@ mod tests {
         let update = SyncPlan::from_scan(&kept, SyncMode::Update);
         assert_eq!(update.copies.len(), 1, "update is as before");
         assert_eq!(update.kept_untrashable, 0);
+    }
+
+    /// Fails when: a mirror overwrite whose right counterpart cannot go to the Recycle Bin is still
+    /// planned as a copy (the replaced version could not be set aside), under the default or a
+    /// Forward override, or update mode, which sets nothing aside, stops overwriting it as before.
+    #[test]
+    fn mirror_keeps_an_overwrite_whose_target_cannot_go_to_the_trash() {
+        let mut kept = scan(vec![file("a.txt", 10, 200)], vec![file("a.txt", 10, 100)]);
+        assert_eq!(kept.entries.len(), 1);
+        kept.entries[0].target_untrashable = true;
+        let row = &kept.entries[0];
+        let none = SyncOverrides::default();
+        let mut forward = SyncOverrides::default();
+        forward.set(row, SyncChoice::Forward);
+        for overrides in [&none, &forward] {
+            assert_eq!(
+                row_action(row, SyncMode::Mirror, SyncOptions::default(), overrides),
+                RowAction::KeepUntrashable
+            );
+            assert_eq!(
+                row_action(row, SyncMode::Update, SyncOptions::default(), overrides),
+                RowAction::Copy {
+                    direction: SyncDirection::ToTarget,
+                    overwrite: true
+                }
+            );
+        }
+        let plan = SyncPlan::from_scan(&kept, SyncMode::Mirror);
+        assert!(plan.copies.is_empty());
+        assert!(plan.set_asides.is_empty());
+        assert_eq!(plan.kept_untrashable, 1);
+    }
+
+    /// Fails when: the mirror plan sets aside anything other than the right paths its overwrites
+    /// replace (a new copy, or a row the user reversed), or update mode sets anything aside.
+    #[test]
+    fn mirror_plan_sets_aside_only_the_targets_it_overwrites() {
+        let scan = scan(
+            vec![
+                file("over.txt", 10, 200),
+                file("new.txt", 10, 100),
+                file("rev.txt", 10, 200),
+            ],
+            vec![file("over.txt", 10, 100), file("rev.txt", 10, 100)],
+        );
+        let rev = scan
+            .entries
+            .iter()
+            .find(|e| e.relative == "rev.txt")
+            .unwrap();
+        let mut overrides = SyncOverrides::default();
+        overrides.set(rev, SyncChoice::Reverse);
+        let plan = build(&scan, SyncMode::Mirror, SyncOptions::default(), &overrides);
+        assert_eq!(plan.copies.len(), 3);
+        let asides: Vec<&str> = plan
+            .set_asides
+            .iter()
+            .map(|d| d.relative.as_str())
+            .collect();
+        assert_eq!(asides, vec!["over.txt"]);
+        assert_eq!(
+            plan.set_asides[0].target,
+            scan.entries
+                .iter()
+                .find(|e| e.relative == "over.txt")
+                .unwrap()
+                .target
+                .clone()
+                .unwrap()
+        );
+
+        let update = build(&scan, SyncMode::Update, SyncOptions::default(), &overrides);
+        assert!(update.set_asides.is_empty());
     }
 
     /// Fails when: marking a row untrashable also blocks copying it back to the left.

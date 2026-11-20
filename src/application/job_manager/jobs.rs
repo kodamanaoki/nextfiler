@@ -6301,11 +6301,13 @@ impl SyncScanJob {
             self.compare_content,
         );
         let mut entries = out.entries;
-        // Only right-only rows can become deletions, so only they are asked whether the Recycle Bin
-        // can take the item (#3072). `classify_level` is pure and leaves the flag false.
+        // Only rows with a right item can become deletions (right-only, #3072) or overwrites (a
+        // same-kind counterpart, #3088), so only they are asked whether the Recycle Bin can take
+        // the item. Left-only rows have no target and are never marked here. `classify_level` is
+        // pure and leaves the flag false.
         if let Some(writable) = self.target_fs.as_writable() {
             for entry in &mut entries {
-                if let (None, Some(target)) = (&entry.source, &entry.target) {
+                if let Some(target) = &entry.target {
                     entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
                 }
             }
@@ -6484,6 +6486,10 @@ impl SetAsideCount {
 ///
 /// With the per-row change of direction (#1383), it also carries right-to-left copies
 /// ([`SyncDirection::ToSource`]).
+///
+/// A mirror's overwrites set the replaced right-side version aside the same way as the deletions
+/// (#3088). The trade-off: if a copy then fails or is cancelled, the right lacks the item but the
+/// old version is in the (Virtual) Trash.
 pub struct SyncApplyJob {
     pub plan: SyncPlan,
     pub source_fs: Arc<dyn FileSystem>,
@@ -6503,28 +6509,24 @@ pub struct SyncApplyJob {
 }
 
 impl SyncApplyJob {
-    /// Deletes the items that exist only on the right in a mirror: items on a location without a
-    /// Recycle Bin are set aside to the Virtual Trash (when the policy is on), and the rest go to
-    /// the Recycle Bin. Items that can go to neither were already left out of the plan (#3072).
-    fn delete_extras(
+    /// Deletes the items that exist only on the right in a mirror, and sets aside the right-side
+    /// versions a mirror is about to overwrite (#3088), in ONE pass before any copy: items on a
+    /// location without a Recycle Bin are set aside to the Virtual Trash (when the policy is on),
+    /// and the rest go to the Recycle Bin. Items that can go to neither were already left out of
+    /// the plan (#3072 / #3088). Being one pass, exceeding the Virtual Trash limit stops the
+    /// whole sync before anything changes.
+    fn set_aside_before_copying(
         &self,
         ctx: &JobContext,
         progress: &(dyn Fn(ProgressInfo) + Send + Sync),
         done: &AtomicUsize,
     ) -> Result<(), AppError> {
-        if self.plan.deletes.is_empty() {
+        if self.plan.deletes.is_empty() && self.plan.set_asides.is_empty() {
             return Ok(());
         }
-        let paths: Vec<PathBuf> = self
-            .plan
-            .deletes
-            .iter()
-            .map(|d| d.target.to_fs_path())
-            .collect();
-        let names: Vec<String> = self
-            .plan
-            .deletes
-            .iter()
+        let items = || self.plan.deletes.iter().chain(self.plan.set_asides.iter());
+        let paths: Vec<PathBuf> = items().map(|d| d.target.to_fs_path()).collect();
+        let names: Vec<String> = items()
             .map(|d| d.target.file_name().unwrap_or_default())
             .collect();
         let Some(writable) = self.target_fs.as_writable() else {
@@ -6681,7 +6683,9 @@ impl FileJob for SyncApplyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let total = self.plan.total();
+        // The set-asides are counted too: they are executed (and counted in `done`) like the
+        // deletions, so the running count never exceeds the total (#3088).
+        let total = self.plan.total() + self.plan.set_asides.len();
         // Each `copy_items` / `delete_items` counts only what it received, from 0, so passing
         // that through as is would make the count bar roll back every time the destination
         // changes. Add the completed count to turn it into a running number for the whole job.
@@ -6696,8 +6700,9 @@ impl FileJob for SyncApplyJob {
         };
         // Run the deletions first. In a kind mismatch (replacing the directory on the right with a
         // same-named file from the left), if the order were reversed, the deletion would take away
-        // the file that was just put in place.
-        self.delete_extras(ctx, &report, &done)?;
+        // the file that was just put in place. The replaced versions of a mirror's overwrites are
+        // set aside in the same pass (#3088).
+        self.set_aside_before_copying(ctx, &report, &done)?;
         self.copy_differences(ctx, &report, &done)
     }
 
