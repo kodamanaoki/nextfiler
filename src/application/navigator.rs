@@ -235,6 +235,41 @@ fn unresolved_fs(cause: AppError) -> Arc<dyn FileSystem> {
 /// `VirtualPath::Physical` is case-sensitive, so the mark restoration on F5
 /// (`SelectionRestore::checked_paths`) missed every item and the marks silently disappeared
 /// (confirmed in the real app).
+/// Whether a failed [`Navigator::file_argument_target`] lookup means the listing of the same
+/// location would fail the same way (#3147): the file system, the device or the account could not
+/// be reached, not "this item has no entry of its own".
+///
+/// The list is deliberately closed. A failure missing from it only costs the second attempt it
+/// cost before this was added, while a failure wrongly on it would stop a folder whose
+/// listing would have worked.
+fn fails_the_listing_too(err: &AppError) -> bool {
+    use std::io::ErrorKind;
+    match err.root_cause() {
+        AppError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+        ),
+        AppError::NetworkUnreachable { .. }
+        | AppError::AuthenticationError(_)
+        | AppError::AuthenticationCancelled
+        | AppError::Unauthorized
+        | AppError::AuthorizationScopeInsufficient(_)
+        | AppError::CredentialsNotConfigured(_)
+        | AppError::ConnectionNotRegistered(_)
+        | AppError::ConnectionAmbiguous { .. }
+        | AppError::DeviceNotConnected(_)
+        | AppError::DeviceUnresponsive(_)
+        | AppError::FileSystemRetired(_) => true,
+        _ => false,
+    }
+}
+
 fn canonical_physical(fs: &dyn FileSystem, path: VirtualPath) -> VirtualPath {
     match path {
         VirtualPath::Physical(p) => VirtualPath::Physical(fs.canonicalize_path(&p)),
@@ -805,11 +840,18 @@ impl Navigator {
         // A launch argument the sender could not classify (#3147) is checked here, on the worker:
         // if it names a file, the parent is listed instead and the file is focused, the same
         // result as `IpcCommand::ShowItems`. The check costs one round trip, so only a flagged
-        // first listing of a new tab pays it.
-        let (requested, target_name) = match (req.file_opens_parent && req.kind == NavKind::Settle)
-            .then(|| Self::file_argument_target(&req.path, &req.fs))
-            .flatten()
-        {
+        // first listing of a new tab pays it. A lookup slow enough for the user to move elsewhere
+        // must not go on to a listing nobody waits for.
+        let redirect = if req.file_opens_parent && req.kind == NavKind::Settle {
+            let redirect = Self::file_argument_target(&req.path, &req.fs)?;
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(AppError::OperationCancelled);
+            }
+            redirect
+        } else {
+            None
+        };
+        let (requested, target_name) = match redirect {
             Some((parent, name)) => (parent, Some(name)),
             None => (req.path.clone(), req.target_name.clone()),
         };
@@ -880,33 +922,48 @@ impl Navigator {
     /// worker** — a slow or unreachable remote must not stall the UI thread.
     ///
     /// It redirects only on a definite answer: the item is a file (`File` / `Archive`). A folder,
-    /// a symbolic link or shell item whose kind is not settled, and a failed lookup keep the path —
-    /// the listing then reports the failure as before, rather than this guess hiding it. A search
-    /// result is a location, not an item (its `file_name()` is the query). The parent and name are
-    /// taken from the [`resolve_virtual_path`](FileSystem::resolve_virtual_path) form, so a Google
-    /// Drive argument whose ancestor chain is completed there still has a parent to open.
+    /// a symbolic link or shell item whose kind is not settled, and a lookup that fails for a
+    /// reason about the item keep the path — the listing then decides, as before, rather than this
+    /// guess hiding its error (some locations, such as an archive root, have no item of their own
+    /// to look up). A search result is a location, not an item (its `file_name()` is the query).
+    /// The parent and name are taken from the
+    /// [`resolve_virtual_path`](FileSystem::resolve_virtual_path) form, so a Google Drive argument
+    /// whose ancestor chain is completed there still has a parent to open.
+    ///
+    /// # A failure to reach the file system is the listing's failure (`Err`)
+    ///
+    /// A connection, device or sign-in failure ([`fails_the_listing_too`]) is returned as is: the
+    /// listing would only repeat it. Repeating it doubled the wait on an unreachable server (each
+    /// connection attempt of a connection file system runs to its own timeout) and sent a wrong
+    /// saved password to the server twice.
     pub fn file_argument_target(
         path: &VirtualPath,
         fs: &Arc<dyn FileSystem>,
-    ) -> Option<(VirtualPath, String)> {
+    ) -> Result<Option<(VirtualPath, String)>, AppError> {
         use crate::domain::file_system::FileType;
         if matches!(path, VirtualPath::Search { .. }) {
-            return None;
+            return Ok(None);
         }
         let listing_path = canonical_physical(fs.as_ref(), path.clone());
-        let item = fs.get_item(&listing_path.to_fs_path()).ok()?;
+        let item = match fs.get_item(&listing_path.to_fs_path()) {
+            Ok(item) => item,
+            Err(e) if fails_the_listing_too(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
         if !matches!(item.file_type, FileType::File | FileType::Archive) {
-            return None;
+            return Ok(None);
         }
         let resolved = fs.resolve_virtual_path(listing_path);
-        let parent = resolved.parent()?;
+        let Some(parent) = resolved.parent() else {
+            return Ok(None);
+        };
         // The parent must still be a location of the same kind, which `fs` can list. A Google
         // Drive item whose chain could not be completed is a single segment, and its `parent()` is
         // the `cloud://` section heading — another file system, which `fs` cannot list.
         if std::mem::discriminant(&parent) != std::mem::discriminant(&resolved) {
-            return None;
+            return Ok(None);
         }
-        Some((parent, resolved.file_name()?))
+        Ok(resolved.file_name().map(|name| (parent, name)))
     }
 
     /// Settles the navigator state (`current_fs` / `current_path` / history).
@@ -3813,6 +3870,8 @@ mod tests {
         kinds: std::collections::HashMap<PathBuf, crate::domain::file_system::FileType>,
         looked_up: std::sync::Mutex<Vec<PathBuf>>,
         listed: std::sync::Mutex<Vec<PathBuf>>,
+        /// When set, `get_item` fails as an unreachable server does (a connect timeout).
+        unreachable: bool,
     }
     impl KindTableFs {
         fn new(kinds: &[(&VirtualPath, crate::domain::file_system::FileType)]) -> Self {
@@ -3820,6 +3879,7 @@ mod tests {
                 kinds: kinds.iter().map(|(p, k)| (p.to_fs_path(), *k)).collect(),
                 looked_up: std::sync::Mutex::new(Vec::new()),
                 listed: std::sync::Mutex::new(Vec::new()),
+                unreachable: false,
             }
         }
     }
@@ -3849,6 +3909,12 @@ mod tests {
         }
         fn get_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
             self.looked_up.lock().unwrap().push(path.to_path_buf());
+            if self.unreachable {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timed out",
+                )));
+            }
             let kind = self
                 .kinds
                 .get(path)
@@ -3895,7 +3961,7 @@ mod tests {
         for kind in [FileType::File, FileType::Archive] {
             let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&file, kind)]));
             assert_eq!(
-                Navigator::file_argument_target(&file, &fs),
+                Navigator::file_argument_target(&file, &fs).unwrap(),
                 Some((VirtualPath::from_string(REMOTE_DIR), "f.txt".to_string())),
                 "{kind:?}"
             );
@@ -3920,24 +3986,30 @@ mod tests {
         ] {
             let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&path, kind)]));
             assert_eq!(
-                Navigator::file_argument_target(&path, &fs),
+                Navigator::file_argument_target(&path, &fs).unwrap(),
                 None,
                 "{kind:?}"
             );
         }
         let failing: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[]));
-        assert_eq!(Navigator::file_argument_target(&path, &failing), None);
+        assert_eq!(
+            Navigator::file_argument_target(&path, &failing).unwrap(),
+            None
+        );
 
         // A Google Drive file whose ancestor chain was not completed: its parent is the `cloud://`
         // section, which the Drive file system cannot list.
         let orphan = VirtualPath::from_string("gdrive://1a2B3c4D5e");
         let fs: Arc<dyn FileSystem> = Arc::new(KindTableFs::new(&[(&orphan, FileType::File)]));
-        assert_eq!(Navigator::file_argument_target(&orphan, &fs), None);
+        assert_eq!(Navigator::file_argument_target(&orphan, &fs).unwrap(), None);
 
         let search = VirtualPath::from_string("search://file:///C:/dir?q=foo");
         let fs = Arc::new(KindTableFs::new(&[]));
         let dyn_fs: Arc<dyn FileSystem> = fs.clone();
-        assert_eq!(Navigator::file_argument_target(&search, &dyn_fs), None);
+        assert_eq!(
+            Navigator::file_argument_target(&search, &dyn_fs).unwrap(),
+            None
+        );
         assert!(fs.looked_up.lock().unwrap().is_empty());
     }
 
@@ -4004,5 +4076,51 @@ mod tests {
         assert_eq!(*fs.listed.lock().unwrap(), vec![dir.to_fs_path()]);
         assert_eq!(prepared.path, dir);
         assert_eq!(prepared.target_name, None);
+    }
+
+    /// A lookup that cannot reach the server is the listing's failure: it is returned without
+    /// listing (#3147).
+    ///
+    /// Fails when: the failure falls back to the listing — an unreachable server then makes the
+    /// user wait for two connect timeouts, and a wrong saved password is sent twice.
+    #[test]
+    fn list_for_request_returns_a_connection_failure_without_listing() {
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let mut table = KindTableFs::new(&[]);
+        table.unreachable = true;
+        let fs = Arc::new(table);
+        let req = flagged_request(&file, fs.clone(), NavKind::Settle, true);
+
+        let err = Navigator::list_for_request(&req, None, None)
+            .err()
+            .expect("an unreachable server fails the listing");
+
+        assert!(
+            matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        assert!(fs.listed.lock().unwrap().is_empty(), "it must not list");
+    }
+
+    /// A cancel raised while the lookup ran stops before the listing (#3147).
+    ///
+    /// Fails when: the worker goes on to list after the user moved elsewhere — on a connection file
+    /// system that is one more connection nobody waits for.
+    #[test]
+    fn list_for_request_stops_after_the_lookup_when_cancelled() {
+        let file = VirtualPath::from_string(REMOTE_FILE);
+        let fs = Arc::new(KindTableFs::new(&[(
+            &file,
+            crate::domain::file_system::FileType::File,
+        )]));
+        let req = flagged_request(&file, fs.clone(), NavKind::Settle, true);
+        let cancel = AtomicBool::new(true);
+
+        let err = Navigator::list_for_request(&req, Some(&cancel), None)
+            .err()
+            .expect("a cancelled request does not complete");
+
+        assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+        assert!(fs.listed.lock().unwrap().is_empty(), "it must not list");
     }
 }

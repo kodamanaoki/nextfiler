@@ -2301,25 +2301,24 @@ pub unsafe fn handle(
         match command {
             // Open each folder in a new tab.
             //
-            // A non-physical argument (`wpd://` / `sftp://` / `gdrive://` / `shell:` …) lands here
-            // whether it is a folder or a file, because the sender has no FS to ask (#1078). Its
-            // tab's first listing asks the FS on the worker, and a file opens its parent with the
-            // file focused instead (#3147). A physical argument is here only because the sender's
-            // `is_dir` said so (pseudo roots such as `drives://` are `Physical` too), and a search
-            // is a location, so neither pays the lookup.
+            // A non-physical argument (`wpd://` / `sftp://` / `gdrive://` / `file://` / `shell:` …)
+            // lands here whether it is a folder or a file, because the sender has no FS to ask
+            // (#1078). Its tab's first listing asks the FS on the worker, and a file opens its
+            // parent with the file focused instead (#3147). Which arguments pay that lookup is
+            // decided by `arg_kind_unknown`. `--new-window` builds its tabs elsewhere and is not
+            // covered yet (#3153).
             IpcCommand::ShowFolders(paths) => {
-                use crate::domain::virtual_path::VirtualPath;
                 let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
                     let vpath = arg_to_vpath(state, pane_index, &path);
                     unsafe {
-                        if matches!(vpath, VirtualPath::Physical(_) | VirtualPath::Search { .. }) {
-                            NavigationController::open_path_in_new_tab(
-                                state, hwnd, pane_index, vpath, None, None,
-                            );
-                        } else {
+                        if crate::infrastructure::single_instance::arg_kind_unknown(&path, &vpath) {
                             NavigationController::open_argument_in_new_tab(
                                 state, hwnd, pane_index, vpath,
+                            );
+                        } else {
+                            NavigationController::open_path_in_new_tab(
+                                state, hwnd, pane_index, vpath, None, None,
                             );
                         }
                     }
