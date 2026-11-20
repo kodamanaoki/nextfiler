@@ -238,6 +238,8 @@ toast-undo-selective-done = { $count ->
    *[other] { $count } Vorgänge rückgängig gemacht
 }
 toast-undo-selective-stopped = Angehalten: { $done } von { $total } Vorgängen rückgängig gemacht
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = Nicht ausgeführt: Ein anderer Papierkorb-Vorgang wartet auf sein Dialogfeld. Schließen Sie dieses Dialogfeld und versuchen Sie es erneut
 toast-clipboard-cut-local-only = Nur lokale Dateien können in die Zwischenablage ausgeschnitten werden
 toast-clipboard-copy-unsupported = Diese Elemente können nicht in die Zwischenablage kopiert werden
 toast-clipboard-failed = Die Zwischenablage konnte nicht gesetzt werden

@@ -274,6 +274,8 @@ toast-undo-selective-done = { $count ->
    *[other] { $count } opérations annulées
 }
 toast-undo-selective-stopped = Annulation interrompue : opérations annulées : { $done } sur { $total }
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = Non exécutée : une autre opération de la Corbeille attend sa boîte de dialogue. Fermez cette boîte de dialogue, puis réessayez
 toast-clipboard-cut-local-only = Seuls les fichiers locaux peuvent être coupés dans le Presse-papiers
 toast-clipboard-copy-unsupported = Ces éléments ne peuvent pas être copiés dans le Presse-papiers
 toast-clipboard-failed = Impossible de définir le contenu du Presse-papiers

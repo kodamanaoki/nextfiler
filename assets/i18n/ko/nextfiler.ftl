@@ -206,6 +206,8 @@ toast-undo-selective-changed = 기록이 변경되어 선택한 작업을 실행
 toast-undo-selective-busy = 다른 실행 취소 또는 다시 실행이 진행 중이어서 선택한 작업을 실행 취소하지 않았습니다
 toast-undo-selective-done = 작업 { $count }개를 실행 취소했습니다
 toast-undo-selective-stopped = 작업 { $total }개 중 { $done }개를 실행 취소한 후 중지했습니다
+# A second Recycle Bin operation that arrived while the shell's dialog of another one was open (#3092)
+toast-recycle-bin-shell-op-busy = 휴지통의 다른 작업이 대화 상자의 응답을 기다리고 있어 실행하지 않았습니다. 해당 대화 상자를 닫은 후 다시 시도하세요
 toast-clipboard-cut-local-only = 로컬 파일만 클립보드로 잘라낼 수 있습니다
 toast-clipboard-copy-unsupported = 이 항목은 클립보드에 복사할 수 없습니다
 toast-clipboard-failed = 클립보드를 설정하지 못했습니다
