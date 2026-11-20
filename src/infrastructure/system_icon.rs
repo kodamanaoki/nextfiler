@@ -201,7 +201,10 @@ enum IconQueryRoute {
 /// returns the generic folder icon when the root has no desktop.ini (Nutstore, Box), while the PIDL
 /// route returns the registered app icon. Subfolders of a root and every other path were identical
 /// on both routes and the PIDL route is slower, so they stay on the path route. The comparison is
-/// case-insensitive and ignores a trailing separator.
+/// case-insensitive and ignores a trailing separator; any other spelling of a root (a `\\?\`
+/// prefix, `/` separators, an 8.3 short name) does not match and keeps the path route, i.e. the
+/// generic folder icon as before. The callers pass the spelling the listing produced, which is
+/// the one SyncRootManager registers.
 fn icon_query_route(path_str: &str, sync_roots: &[PathBuf]) -> IconQueryRoute {
     if VirtualPath::is_shell_parsing_name(path_str) {
         return IconQueryRoute::Pidl;
@@ -235,31 +238,28 @@ impl SyncRootCache {
 
     /// Returns the cached roots, calling `load` only when nothing is cached or the cache is at
     /// least the TTL old at `now`.
-    fn get_with(&mut self, now: Instant, load: impl FnOnce() -> Vec<PathBuf>) -> Vec<PathBuf> {
-        if let Some((at, roots)) = &self.loaded
-            && now.saturating_duration_since(*at) < SYNC_ROOT_CACHE_TTL
-        {
-            return roots.clone();
+    fn get_with(&mut self, now: Instant, load: impl FnOnce() -> Vec<PathBuf>) -> &[PathBuf] {
+        let fresh = matches!(&self.loaded,
+            Some((at, _)) if now.saturating_duration_since(*at) < SYNC_ROOT_CACHE_TTL);
+        if !fresh {
+            self.loaded = Some((now, load()));
         }
-        let roots = load();
-        self.loaded = Some((now, roots.clone()));
-        roots
+        self.loaded
+            .as_ref()
+            .map_or(&[], |(_, roots)| roots.as_slice())
     }
 }
 
-/// The current user's SyncRootManager roots. Only this source: the other detectors of
-/// `synced_folders_filesystem` do not ride on Cloud Files and were not measured.
-fn registered_sync_roots() -> Vec<PathBuf> {
+/// Runs `f` on the current user's SyncRootManager roots, without copying them. Only this source:
+/// the other detectors of `synced_folders_filesystem` do not ride on Cloud Files and were not
+/// measured.
+fn with_registered_sync_roots<R>(f: impl FnOnce(&[PathBuf]) -> R) -> R {
     static CACHE: Mutex<SyncRootCache> = Mutex::new(SyncRootCache::new());
-    CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_with(Instant::now(), || {
-            crate::infrastructure::synced_folders_filesystem::sync_manager_roots()
-                .into_iter()
-                .map(|f| f.path)
-                .collect()
-        })
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    f(cache.get_with(
+        Instant::now(),
+        crate::infrastructure::synced_folders_filesystem::sync_manager_root_paths,
+    ))
 }
 
 /// Calls `SHGetFileInfoW` for a real path or shell parsing name, through the route chosen by
@@ -268,7 +268,13 @@ fn registered_sync_roots() -> Vec<PathBuf> {
 ///
 /// If the PIDL cannot be parsed, a sync root falls back to the path route and a `::{GUID}` returns
 /// a failed (zeroed) result, as before.
-pub fn shell_file_info(
+///
+/// **This is not a way around [`resolve_icon`] (#1374).** It does not consult the icon tuning, so
+/// besides [`get_file_icon`] (reached only through [`resolve_icon`]) it is used only where the
+/// caller has already kept network paths away from the shell: the tab icon (`get_tab_icon`, which
+/// sends a network path to a generic icon first) and the preview's icon of a local file. Any new
+/// icon fetch for list or tree rows goes through [`resolve_icon`].
+pub(crate) fn shell_file_info(
     path: &Path,
     attrs: FILE_FLAGS_AND_ATTRIBUTES,
     flags: SHGFI_FLAGS,
@@ -277,10 +283,16 @@ pub fn shell_file_info(
     let path_hstring = windows::core::HSTRING::from(&path_str);
     let mut shfi = SHFILEINFOW::default();
     let size = std::mem::size_of::<SHFILEINFOW>() as u32;
+    // A `::{GUID}` takes the PIDL whatever the roots are, so the registry is not looked at for it.
+    let route = if VirtualPath::is_shell_parsing_name(&path_str) {
+        IconQueryRoute::Pidl
+    } else {
+        with_registered_sync_roots(|roots| icon_query_route(&path_str, roots))
+    };
     // SAFETY: the strings and the PIDL are valid for the duration of each call, and the PIDL is
     // freed with `CoTaskMemFree` after it.
     unsafe {
-        if icon_query_route(&path_str, &registered_sync_roots()) == IconQueryRoute::Pidl {
+        if route == IconQueryRoute::Pidl {
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(path_hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
                 && !pidl.is_null()
@@ -310,9 +322,10 @@ pub fn shell_file_info(
     }
 }
 
-/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374), with one
-/// exception: the remote band of [`resolve_role_icon`] (#3067) takes the icon of a Google-native
-/// kind from Drive's icon host instead.
+/// Resolves one icon. **Every icon acquisition for list and tree rows goes through here** (#1374),
+/// with one exception: the remote band of [`resolve_role_icon`] (#3067) takes the icon of a
+/// Google-native kind from Drive's icon host instead. The tab and preview icons call
+/// [`shell_file_info`] directly, having kept network paths away themselves.
 ///
 /// `is_virtual` comes from the nature of the path: "a real path cannot / must not be passed to the
 /// shell" (cloud URL, WSL share root, inside an archive; decided by [`resolves_as_virtual`]), and
@@ -459,12 +472,14 @@ mod tests {
         let t0 = Instant::now();
         let loads = std::cell::Cell::new(0);
         let get = |cache: &mut SyncRootCache, now: Instant| {
-            cache.get_with(now, || {
-                loads.set(loads.get() + 1);
-                vec![PathBuf::from(r"C:\Box")]
-            })
+            cache
+                .get_with(now, || {
+                    loads.set(loads.get() + 1);
+                    vec![PathBuf::from(r"C:\Box")]
+                })
+                .len()
         };
-        assert_eq!(get(&mut cache, t0).len(), 1);
+        assert_eq!(get(&mut cache, t0), 1);
         get(&mut cache, t0 + Duration::from_secs(1));
         assert_eq!(loads.get(), 1, "within the TTL the cache is reused");
         get(&mut cache, t0 + SYNC_ROOT_CACHE_TTL);
