@@ -305,7 +305,10 @@ impl RecycleBinShellInFlight {
     /// Sets the mark, or `None` when it is already set (a second operation delivered inside the
     /// first one's dialog).
     fn enter() -> Option<Self> {
-        RECYCLE_BIN_SHELL_IN_FLIGHT.with(|f| (!f.replace(true)).then_some(Self))
+        // Build the guard only when the mark was taken here: a guard made and dropped on the
+        // refused side (as `then_some(Self)` does) would clear the mark the first operation still
+        // holds, and the try after it would reach the shell.
+        RECYCLE_BIN_SHELL_IN_FLIGHT.with(|f| if f.replace(true) { None } else { Some(Self) })
     }
 }
 
@@ -13706,14 +13709,18 @@ mod tests {
                                 return;
                             }
                             let state = installed_state().expect("the scaffold is installed");
-                            // SAFETY: the delivery target holds no borrow of the state while the
-                            // shell is called (stage 2), which is what is under test.
-                            start_recycle_bin_op(
-                                unsafe { &mut *state },
-                                HWND(std::ptr::null_mut()),
-                                inner,
-                            );
-                            deliver_pending();
+                            // Twice: the refusal of the first try must leave the mark up, so
+                            // the second try is refused too.
+                            for _ in 0..2 {
+                                // SAFETY: the delivery target holds no borrow of the state while
+                                // the shell is called (stage 2), which is what is under test.
+                                start_recycle_bin_op(
+                                    unsafe { &mut *state },
+                                    HWND(std::ptr::null_mut()),
+                                    inner,
+                                );
+                                deliver_pending();
+                            }
                         }),
                 );
                 let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
