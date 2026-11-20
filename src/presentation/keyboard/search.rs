@@ -217,7 +217,7 @@ impl KeyboardHandler {
                 }
                 Some(LRESULT(0))
             }
-            // The start key of the forward search (default Ctrl): always processed as search input
+            // The start key of the forward search (default Shift): always processed as search input
             // (a new start or an append).
             IsearchAction::Forward => {
                 let c_lower = c.to_ascii_lowercase();
