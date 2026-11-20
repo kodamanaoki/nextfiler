@@ -308,6 +308,37 @@ fn a_recycle_bin_step_moves_on_only_when_the_shell_changed_something() {
     }
 }
 
+/// A Recycle Bin step delivered while another Recycle Bin operation's shell dialog is open is
+/// refused without reaching the shell, and **the sequence stops there**, as on a cancel (#3092).
+///
+/// **Fails when**: the refused delivery reports itself accomplished (the next step runs on a
+/// step that did nothing), or the refusal still calls the shell.
+#[test]
+fn a_recycle_bin_step_refused_during_another_shell_dialog_stops_the_sequence() {
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+
+    let mut setup = TestSetup::new();
+    let calls = seed(&mut setup);
+    let shell = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+    setup.state.services.shell_fs = shell.clone();
+    let _other_dialog = FileOperationController::hold_recycle_bin_shell_mark_for_test();
+    start(&mut setup, &["empty-recycle-bin", "select-all"]);
+
+    advance_pumped(&mut setup);
+    advance(&mut setup);
+
+    assert!(
+        !shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+        "the refused step reached the shell"
+    );
+    assert!(
+        setup.state.ui.command_sequence.is_none(),
+        "the sequence remained after its Recycle Bin step was refused"
+    );
+    assert!(!selected_all(&calls), "the next step ran after the refusal");
+}
+
 /// When the window is closed inside the shell's dialog of a sequence step, **the delivery exit
 /// must not write to the sequence** (#3047).
 ///

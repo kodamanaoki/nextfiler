@@ -5607,9 +5607,10 @@ impl UndoController {
     /// as an `Opaque` (#1765).
     ///
     /// The permanent deletion of Recycle Bin items (#1600), "Empty Recycle Bin" (#1326) and the
-    /// restore of selected items (#563) call the shell API directly on the UI thread — while the
-    /// shell's confirmation is shown modally, the user does not do anything else — so they do not
-    /// start a job and do not go through [`Self::handle_completion`]. The recording rule
+    /// restore of selected items (#563) call the shell API directly on the UI thread
+    /// (`FileOperationController::run_recycle_bin_shell_op`, which lets one run at a time per
+    /// thread, #3092), so they do not start a job and do not go through
+    /// [`Self::handle_completion`]. The recording rule
     /// ([`Self::is_recordable_mutation`]) lives on the completion-notification side, so **this
     /// route has no choice but to push by itself**. If it did not, the immediately following `Z`
     /// would undo the previous unrelated operation (the pillar of #541, the same failure as #1758

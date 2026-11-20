@@ -315,6 +315,16 @@ impl Drop for RecycleBinShellInFlight {
     }
 }
 
+#[cfg(test)]
+impl FileOperationController {
+    /// Holds the in-flight mark of a shell-run Recycle Bin operation on this thread until the
+    /// returned value is dropped — stands in for another operation whose shell dialog is open
+    /// (#3092).
+    pub(crate) fn hold_recycle_bin_shell_mark_for_test() -> impl Sized {
+        RecycleBinShellInFlight::enter().expect("the mark is already held on this thread")
+    }
+}
+
 /// What the shell's run of a [`RecycleBinShellOp`] left, carried from stage 2 to stage 3 of
 /// [`FileOperationController::run_recycle_bin_shell_op`].
 #[derive(Default)]
@@ -2964,9 +2974,10 @@ impl FileOperationController {
     /// measured), so stacking one would ask the same question twice. The same handling as
     /// [`Self::handle_empty_recycle_bin`].
     ///
-    /// It runs on the UI thread for the same reason as [`Self::handle_restore_items`] — while the
-    /// shell's confirmation is shown modally, the user does no other operation — but **posted**
-    /// (#3047): see [`Self::run_recycle_bin_shell_op`], which also does the cleanup.
+    /// It runs on the UI thread for the same reason as [`Self::handle_empty_recycle_bin`] (a job
+    /// would make only the shell's confirmation float up from another thread), but **posted**
+    /// (#3047): see [`Self::run_recycle_bin_shell_op`], which also does the cleanup and refuses a
+    /// second Recycle Bin operation while one is in its dialog (#3092).
     ///
     /// Into the [Undo](Self::submit_delete) history it **pushes only a record** (it is a permanent
     /// deletion and cannot be reverted, #1765). It is pushed only when it has been confirmed that
@@ -11477,10 +11488,11 @@ impl FileOperationController {
     /// Empties the Recycle Bin (#1326).
     ///
     /// The confirmation, progress, and completion sound are produced by the shell, so the app-side
-    /// confirmation dialog is not stacked on top. It runs on the UI thread because the user does
-    /// not do other operations while the shell's confirmation dialog is shown modally — if put on
-    /// a job, only the confirmation dialog would float up from a different thread. It is
-    /// **posted** and run by [`Self::run_recycle_bin_shell_op`] with zero borrows (#3047).
+    /// confirmation dialog is not stacked on top. It runs on the UI thread because, if put on a
+    /// job, only the confirmation dialog would float up from a different thread. The shell's
+    /// dialog does not disable our windows, so a menu click can still start another operation
+    /// meanwhile; it is **posted** and run by [`Self::run_recycle_bin_shell_op`] with zero borrows
+    /// (#3047), which refuses a second Recycle Bin operation while one is in its dialog (#3092).
     ///
     /// It does not start a job = it has no completion notification, so the recording into the
     /// history is also done by that delivery target (#1765).
@@ -13672,7 +13684,8 @@ mod tests {
     ///
     /// **Fails when**: the in-flight mark is removed or not checked before the shell call (the
     /// second one reaches the shell, nested inside the first), or the refused one records
-    /// history.
+    /// history. The warning toast of the refusal is **not** asserted here — the scaffold's state
+    /// has no `toast_manager` — and was checked in the running app (#3092).
     #[test]
     fn a_second_recycle_bin_shell_op_inside_the_shell_dialog_is_refused() {
         use crate::tests::mocks::MockFileSystem;
