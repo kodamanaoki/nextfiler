@@ -5191,9 +5191,11 @@ mod tests {
                 unsafe { SetWindowSubclass(view.handle, Some(record), 3149, 0) }.as_bool();
             let visible_before = unsafe { IsWindowVisible(view.handle) }.as_bool();
             let started = std::time::Instant::now();
-            // The update region is read right after the send returns, before anything else runs
-            // (removing the subclass, taking the record), so the observation point is the same
-            // as without the recording.
+            // The update region is read right after the send returns, and when it is empty the
+            // control runs right after that, before anything else (removing the subclass, taking
+            // the record, asking about the desktop). Otherwise an instrument that recovers in
+            // between would turn "dead too" into "control accumulated" and count against
+            // `WM_SIZE`.
             let mut update = RECT::default();
             let dirty = unsafe {
                 SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
@@ -5201,6 +5203,8 @@ mod tests {
             }
             .as_bool();
             let took = started.elapsed();
+            // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
+            let control = !dirty && accumulates(view.handle);
             unsafe {
                 let _ = RemoveWindowSubclass(view.handle, Some(record), 3149);
             }
@@ -5208,8 +5212,6 @@ mod tests {
             if !dirty {
                 let visible_after = unsafe { IsWindowVisible(view.handle) }.as_bool();
                 let surroundings = desktop_surroundings();
-                // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
-                let control = accumulates(view.handle);
                 log.push(format!(
                     "WM_SIZE left the region empty; control {} (received {received:x?} in \
                      {took:?}, subclassed {subclassed}, visible {visible_before} -> \
