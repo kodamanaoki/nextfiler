@@ -187,7 +187,7 @@ Box/Folder1            # human-readable display path (reverse-resolved by resolv
 ### 3.2 Authenticated session
 
 - OAuth 2.0 authentication is run from the menu "Network → Sign in to Box"
-- After a successful authentication, `AuthService` holds the access token and starts the token refresh timer
+- After a successful authentication, `AuthService` holds the access token; the token refresh timer every main window sets at creation refreshes it in the background (only the primary window acts on it, #798 / #3142)
 - `Navigator` (`filesystem_router`) builds a `BoxFileSystem` on navigation to `VirtualPath::Box`
 - Immediately before each API call, the token is obtained with `get_token()` and `Authorization: Bearer {token}` is attached
 

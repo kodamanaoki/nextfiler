@@ -256,8 +256,8 @@ impl AuthService {
                 }
                 Err(e) => {
                     // Announce the loss only when this refresh dropped the token: announcing it
-                    // over a token stored meanwhile would tear down the windows' file system and
-                    // refresh timer of a live session.
+                    // over a token stored meanwhile would tear down the windows' file system of a
+                    // live session.
                     if self.replace_if_current(&refreshed_access_token, None)? {
                         self.notify_session_lost(&e);
                     }
@@ -274,24 +274,35 @@ impl AuthService {
     }
 
     /// Attempts a token refresh in the background
-    /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed — or if
-    /// it failed after the token it was for had already been replaced (nothing was lost).
+    /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed — no
+    /// session is held, the token is not near its expiry, or the refresh failed after the token it
+    /// was for had already been replaced (nothing was lost).
+    ///
+    /// No session is not an error (#3142): the refresh timer runs on every window from its
+    /// creation and ticks for every service whether or not it is signed in, so a signed-out
+    /// service is the normal case of a tick, not a lost session to report.
+    ///
+    /// For the same reason a failure is reported **once**: every `Err` drops the token it was for,
+    /// so the next tick finds no session. A token without a refresh token cannot be refreshed and
+    /// is kept until it actually expires; then it is dropped and `error-detail-no-refresh-token`
+    /// is returned. Before #3142 the failure handling stopped the timer instead, which also left
+    /// the service without a refresh after the next sign-in.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
         // Phase of checking the current token state (minimizing the lock)
-        let (rt, refreshed_access_token) = {
+        let (rt, refreshed_access_token, expired) = {
             let guard = self.lock_token()?;
             match &*guard {
                 Some(token) => {
                     if !token.needs_refresh() {
                         return Ok(false); // No refresh needed
                     }
-                    (token.refresh_token.clone(), token.access_token.clone())
+                    (
+                        token.refresh_token.clone(),
+                        token.access_token.clone(),
+                        token.is_expired(),
+                    )
                 }
-                None => {
-                    return Err(AppError::AuthenticationError(ErrorDetail::key(
-                        "error-detail-not-signed-in",
-                    )));
-                }
+                None => return Ok(false), // Not signed in: nothing to refresh
             }
         };
 
@@ -323,6 +334,11 @@ impl AuthService {
                 }
             }
         } else {
+            // Nothing can refresh it: keep it while it still works, and once it has expired drop
+            // it (only the token checked above) and report the loss this once (#3142).
+            if !expired || !self.replace_if_current(&refreshed_access_token, None)? {
+                return Ok(false);
+            }
             Err(AppError::AuthenticationError(ErrorDetail::key(
                 "error-detail-no-refresh-token",
             )))
@@ -934,7 +950,10 @@ mod tests {
     }
 
     /// A provider that returns a token whose refresh_token is None (expires in 5 minutes)
-    struct MockNoRefreshTokenProvider;
+    struct MockNoRefreshTokenProvider {
+        /// Whether the token it signs in with has already expired (else it expires in 5 minutes).
+        expired: bool,
+    }
 
     impl AuthTokenProvider for MockNoRefreshTokenProvider {
         fn login(
@@ -945,7 +964,12 @@ mod tests {
             Ok(AuthToken {
                 access_token: "token".to_string(),
                 refresh_token: None,
-                expires_at: Some(SystemTime::now() + Duration::from_secs(300)), // needs_refresh()=true
+                // needs_refresh()=true either way
+                expires_at: Some(if self.expired {
+                    SystemTime::now() - Duration::from_secs(1)
+                } else {
+                    SystemTime::now() + Duration::from_secs(300)
+                }),
                 user_display_name: None,
                 user_email: None,
                 organization_name: None,
@@ -1044,7 +1068,7 @@ mod tests {
             service_type: ServiceType::SharePoint,
         };
         let svc = AuthService::new(
-            Arc::new(MockNoRefreshTokenProvider),
+            Arc::new(MockNoRefreshTokenProvider { expired: false }),
             Arc::new(MockStorage::default()),
             config,
         );
@@ -1136,29 +1160,64 @@ mod tests {
         );
     }
 
+    /// **A token without a refresh token is reported once, when it expires** (#3142). The refresh
+    /// timer is no longer stopped by the failure handling, so an `Err` that kept the token would
+    /// be posted again on every tick (an error log and a session-lost announcement every 5
+    /// minutes); and an `Err` before the expiry would drop a session that still works.
     #[test]
-    fn test_try_background_refresh_no_refresh_token_returns_error() {
-        // refresh_token=None + needs_refresh()=true → AuthenticationError
-        let config = AuthConfig {
-            client_id: "c".to_string(),
-            client_secret: None,
-            tenant_id: "t".to_string(),
-            scopes: vec![],
-            service_type: ServiceType::SharePoint,
+    fn test_try_background_refresh_no_refresh_token_reports_once_at_expiry() {
+        let make = |expired| {
+            let config = AuthConfig {
+                client_id: "c".to_string(),
+                client_secret: None,
+                tenant_id: "t".to_string(),
+                scopes: vec![],
+                service_type: ServiceType::SharePoint,
+            };
+            let svc = AuthService::new(
+                Arc::new(MockNoRefreshTokenProvider { expired }),
+                Arc::new(MockStorage::default()),
+                config,
+            );
+            svc.start_login(None).unwrap();
+            svc
         };
-        let svc = AuthService::new(
-            Arc::new(MockNoRefreshTokenProvider),
-            Arc::new(MockStorage::default()),
-            config,
-        );
-        svc.start_login(None).unwrap();
 
-        let result = svc.try_background_refresh();
-
+        // Within the refresh margin but not expired: kept, nothing reported.
+        let svc = make(false);
+        assert!(matches!(svc.try_background_refresh(), Ok(false)));
         assert!(
-            matches!(result, Err(AppError::AuthenticationError(_))),
-            "AuthenticationError should be returned when refresh_token is None"
+            svc.is_authenticated().unwrap(),
+            "a working session was dropped"
         );
+
+        // Expired: dropped and reported, and the next tick finds nothing to report.
+        let svc = make(true);
+        assert!(
+            matches!(
+                svc.try_background_refresh(),
+                Err(AppError::AuthenticationError(_))
+            ),
+            "AuthenticationError should be returned when the token expired without a refresh token"
+        );
+        assert!(matches!(svc.try_background_refresh(), Ok(false)));
+    }
+
+    /// **A background refresh without a session does nothing** (#3142). The refresh timer ticks
+    /// for every service on every window from its creation, signed in or not; an error here would
+    /// run the failure handling (an error log, the cleared file system, the announcement to the
+    /// other windows) for every signed-out service on every tick.
+    #[test]
+    fn background_refresh_without_a_session_does_nothing() {
+        let svc = make_service("unused", ServiceType::SharePoint);
+        assert!(!svc.is_authenticated().unwrap());
+
+        assert!(matches!(svc.try_background_refresh(), Ok(false)));
+
+        // The same after a sign-out.
+        svc.start_login(None).unwrap();
+        svc.logout().unwrap();
+        assert!(matches!(svc.try_background_refresh(), Ok(false)));
     }
 
     #[test]
@@ -1396,8 +1455,8 @@ mod tests {
     /// **A refresh that fails after a new token was stored leaves that token alone and reports
     /// nothing** (#3151 self-review and review). Dropping it would sign out a live session, and
     /// reporting the failure — the listener for `force_refresh`, an `Err` for the background
-    /// route, whose caller posts `TokenRefreshFailed` — would clear the windows' file system and
-    /// stop the refresh timer while the icons still read "connected". The new token keeps the old
+    /// route, whose caller posts `TokenRefreshFailed` — would clear the windows' file system
+    /// while the icons still read "connected". The new token keeps the old
     /// refresh token on purpose: some providers do not rotate it, so it cannot tell the sessions
     /// apart.
     #[test]
@@ -1505,9 +1564,9 @@ mod tests {
     }
 
     /// **A refresh that succeeds after the session was dropped and announced does not bring it
-    /// back** (#3151 review). The windows have already cleared the file system and stopped the
-    /// refresh timer; storing the late token would make the service authenticated again with
-    /// nothing to tell them, so their icons and timers would stay off over a live session. Both
+    /// back** (#3151 review). The windows have already cleared the file system and redrawn their
+    /// icons; storing the late token would make the service authenticated again with nothing to
+    /// tell them, so their icons and file systems would stay off over a live session. Both
     /// lock-free refreshes are checked: `force_refresh` (two 401 retries at once) and the
     /// background one.
     #[test]

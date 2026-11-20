@@ -26,30 +26,49 @@ use windows::core::{PCWSTR, w};
 
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
-/// Derives the service kind whose token is to be refreshed, and its `AuthService`, from the
-/// timer ID of WM_TIMER (#687). The background-refresh branches, which were near-copies for the
-/// 6 services, are gathered into this single table. Returns `None` for a timer ID that is not
-/// covered, or when that service is not signed in (`None`).
-fn token_refresh_target(
-    state: &WindowState,
-    timer_id: usize,
-) -> Option<(ServiceType, Arc<AuthService>)> {
-    use crate::presentation::constants::timer::*;
-    let service = match timer_id {
-        TOKEN_REFRESH_TIMER_ID => ServiceType::SharePoint,
-        ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID => ServiceType::OneDriveBusiness,
-        ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID => ServiceType::OneDrivePersonal,
-        GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID => ServiceType::GoogleDrive,
-        DROPBOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Dropbox,
-        BOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Box,
-        PCLOUD_TOKEN_REFRESH_TIMER_ID => ServiceType::PCloud,
-        _ => return None,
-    };
-    state
-        .services
-        .auth_services
-        .get(service)
-        .map(|a| (service, a))
+/// The authentication instances one tick of the token refresh timer refreshes (#3142): every
+/// registered one, whether or not it holds a session — a signed-out one returns `Ok(false)`
+/// from `try_background_refresh` — and each instance once (SharePoint and OneDrive for Business
+/// share one, which is refreshed as SharePoint).
+///
+/// The tick covers every service rather than the ones signed in from this window, because a
+/// sign-in or a session restored at startup lands in the shared authentication service, not in a
+/// window, and only the primary window acts on the tick (#798).
+fn token_refresh_targets(
+    auth_services: &crate::application::auth_services::AuthServices,
+) -> Vec<(ServiceType, Arc<AuthService>)> {
+    app_messages::AUTH_INSTANCE_KEYS
+        .iter()
+        .filter_map(|&service| auth_services.get(service).map(|a| (service, a)))
+        .collect()
+}
+
+/// Runs one service's background token refresh on a worker thread and posts its outcome
+/// (`TokenRefreshed` / `TokenRefreshFailed`; nothing when no refresh was needed).
+///
+/// The destination is looked up again **at completion** (#798 review). If only `hwnd` is closed
+/// during the refresh, a post to the fixed HWND fails and is discarded, and the remaining windows
+/// keep running without `TokenRefreshFailed` ever being handled. If the original window is gone,
+/// it is delivered to the **promoted primary**, the window that runs the next tick.
+fn spawn_background_refresh(hwnd: HWND, service: ServiceType, auth_service: Arc<AuthService>) {
+    let hwnd_val = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = auth_service.try_background_refresh();
+        let Some(target) = crate::presentation::windows::window_registry::alive_or_primary(HWND(
+            hwnd_val as *mut std::ffi::c_void,
+        )) else {
+            return;
+        };
+        match result {
+            Ok(true) => {
+                post_app_message(target, AppMessage::TokenRefreshed(service));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                post_app_message(target, AppMessage::TokenRefreshFailed(service, e));
+            }
+        }
+    });
 }
 
 /// The handle of one created window. OLE / GDI+ / the message loop belong to the thread, so they
@@ -471,11 +490,13 @@ impl MainWindow {
                                 let state = &mut *state_ptr;
                                 SearchController::end_search(state, hwnd);
                                 StatusUiController::update_ui_state(state);
-                            } else if let Some((service, auth_service)) =
-                                token_refresh_target(&*state_ptr, timer_id)
+                            } else if timer_id
+                                == crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID
                             {
-                                // The background token-refresh branches for the 6 services are
-                                // gathered into one table (#687).
+                                // One timer refreshes every service (#3142). Every window sets it
+                                // at creation and nothing stops it before the window is
+                                // destroyed, so a sign-in, a sign-out or a session restored at
+                                // startup never has to reach a particular window's timer.
                                 //
                                 // Every window sets the timer, but only the first-created living
                                 // window acts on it (#798). If each window acted, they would
@@ -488,42 +509,11 @@ impl MainWindow {
                                 {
                                     return LRESULT(0);
                                 }
-                                let hwnd_val = hwnd.0 as isize;
-                                std::thread::spawn(move || {
-                                    let result = auth_service.try_background_refresh();
-                                    // The destination is looked up again **at completion** (#798
-                                    // review). If only this window is closed during the refresh,
-                                    // a post to the fixed HWND fails and is discarded, and the
-                                    // remaining windows keep running without `TokenRefreshFailed`
-                                    // ever being handled. If the original window is gone, it is
-                                    // delivered to the **promoted primary** — the failure handling
-                                    // stops the timer of the window it reaches, so falling to the
-                                    // last active window would leave the primary's timer running.
-                                    let Some(target) =
-                                        crate::presentation::windows::window_registry::alive_or_primary(
-                                            windows::Win32::Foundation::HWND(
-                                                hwnd_val as *mut std::ffi::c_void,
-                                            ),
-                                        )
-                                    else {
-                                        return;
-                                    };
-                                    match result {
-                                        Ok(true) => {
-                                            post_app_message(
-                                                target,
-                                                AppMessage::TokenRefreshed(service),
-                                            );
-                                        }
-                                        Ok(false) => {}
-                                        Err(e) => {
-                                            post_app_message(
-                                                target,
-                                                AppMessage::TokenRefreshFailed(service, e),
-                                            );
-                                        }
-                                    }
-                                });
+                                for (service, auth_service) in
+                                    token_refresh_targets(&(*state_ptr).services.auth_services)
+                                {
+                                    spawn_background_refresh(hwnd, service, auth_service);
+                                }
                             } else if timer_id
                                 == crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID
                             {
@@ -602,5 +592,95 @@ mod tests {
         for maximize in [false, true] {
             assert!(!initial_visibility_style(true, maximize).contains(WS_VISIBLE));
         }
+    }
+
+    /// The registry as built at startup: one instance per service, SharePoint and OneDrive for
+    /// Business sharing one. `signed_in` decides which instances hold a session.
+    fn startup_auth_services(
+        signed_in: &[ServiceType],
+    ) -> crate::application::auth_services::AuthServices {
+        use crate::tests::mocks::cloud_auth_mock::{
+            auth_service_logged_out, auth_service_with_token,
+        };
+        let make = |service| {
+            if signed_in.contains(&service) {
+                auth_service_with_token("token", service)
+            } else {
+                auth_service_logged_out(service)
+            }
+        };
+        let mut services = crate::application::auth_services::AuthServices::new();
+        let business = make(ServiceType::SharePoint);
+        services.insert(ServiceType::SharePoint, Arc::clone(&business));
+        services.insert(ServiceType::OneDriveBusiness, business);
+        for service in [
+            ServiceType::OneDrivePersonal,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+            ServiceType::Box,
+            ServiceType::PCloud,
+        ] {
+            services.insert(service, make(service));
+        }
+        services
+    }
+
+    /// **One tick refreshes every authentication instance, signed in or not, once each**
+    /// (#3142). Before, each service had a timer that only the window that signed in set, so a
+    /// sign-in from a window other than the primary, or a session restored at startup (only
+    /// SharePoint's timer was set at window creation), was never refreshed in the background.
+    /// Covering the signed-out ones is what lets the timer be set once at creation and never
+    /// follow a sign-in; refreshing the shared instance under both keys would spend a
+    /// single-use refresh token twice.
+    #[test]
+    fn token_refresh_targets_cover_every_auth_instance_once() {
+        for signed_in in [
+            vec![],
+            vec![ServiceType::GoogleDrive],
+            vec![
+                ServiceType::SharePoint,
+                ServiceType::Box,
+                ServiceType::PCloud,
+            ],
+        ] {
+            let services = startup_auth_services(&signed_in);
+            let targets = token_refresh_targets(&services);
+            let keys: Vec<ServiceType> = targets.iter().map(|(s, _)| *s).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    ServiceType::SharePoint,
+                    ServiceType::OneDrivePersonal,
+                    ServiceType::GoogleDrive,
+                    ServiceType::Dropbox,
+                    ServiceType::Box,
+                    ServiceType::PCloud,
+                ],
+                "signed in: {signed_in:?}"
+            );
+            for (service, auth) in &targets {
+                assert!(
+                    Arc::ptr_eq(auth, &services.get(*service).unwrap()),
+                    "{service:?} is refreshed through another instance"
+                );
+            }
+        }
+    }
+
+    /// A service without a registered authentication instance is left out instead of failing the
+    /// tick (#3142).
+    #[test]
+    fn token_refresh_targets_skip_unregistered_services() {
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+        let mut services = crate::application::auth_services::AuthServices::new();
+        services.insert(
+            ServiceType::Dropbox,
+            auth_service_with_token("token", ServiceType::Dropbox),
+        );
+        let keys: Vec<ServiceType> = token_refresh_targets(&services)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(keys, vec![ServiceType::Dropbox]);
     }
 }

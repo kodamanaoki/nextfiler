@@ -342,7 +342,8 @@ pub mod time {
     pub const SEARCH_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
     pub const SEARCH_RESET_TIMEOUT: Duration = Duration::from_secs(3);
 
-    // Token refresh interval: 5 minutes (against the 60-minute SharePoint expiry)
+    // Token refresh interval: 5 minutes (against the 60-minute SharePoint expiry). Every service
+    // is checked on the same tick (#3142).
     pub const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 }
 
@@ -358,25 +359,20 @@ pub mod drag {
 
 pub mod timer {
     pub const SEARCH_TIMER_ID: usize = 1;
+    /// The background token refresh of **every** cloud service (#3142). Every main window sets it
+    /// at creation and keeps it until destroyed; only the primary window acts on a tick (#798),
+    /// refreshing each authentication instance that holds a session. A pCloud token has no
+    /// refresh token (#2534): until its storage expiry (1 year) the refresh exits with
+    /// `Ok(false)`, and on the first tick after it the token is dropped and the refresh fails once
+    /// with `error-detail-no-refresh-token`, prompting a new sign-in.
     pub const TOKEN_REFRESH_TIMER_ID: usize = 2;
-    pub const ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID: usize = 3;
-    pub const ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID: usize = 4;
-    pub const GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID: usize = 5;
-    pub const DROPBOX_TOKEN_REFRESH_TIMER_ID: usize = 6;
     /// Existence check of the local folder being shown (#552). An external deletion at a level
     /// above the parent cannot be detected by watching, so existence is checked periodically, and
     /// if the folder is gone the view falls back to the nearest ancestor.
     pub const FOLDER_EXISTENCE_TIMER_ID: usize = 7;
-    pub const BOX_TOKEN_REFRESH_TIMER_ID: usize = 8;
     /// Automatic advance of the preview slideshow (#2015). Set on the main window, and received by
     /// `SlideshowController::on_tick`.
     pub const SLIDESHOW_TIMER_ID: usize = 9;
-    /// pCloud (#2534). The pCloud token has no refresh token, so no refresh happens. Until 10
-    /// minutes before the storage expiry (1 year) `try_background_refresh` exits with
-    /// `Ok(false)`, and after that it fails with `error-detail-no-refresh-token` and prompts a
-    /// new sign-in. It is put in the same table as the other services because the common route of
-    /// a successful sign-in (`on_simple_cloud_login`) needs a timer ID for each kind.
-    pub const PCLOUD_TOKEN_REFRESH_TIMER_ID: usize = 10;
 }
 
 pub mod shell {

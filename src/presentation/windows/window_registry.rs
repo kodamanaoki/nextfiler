@@ -264,9 +264,8 @@ mod tests {
     }
 
     /// The completion notification's destination: the original window if it is alive, and if it has
-    /// closed, **the promoted primary**. Falling to the most recently active window would, with 3
-    /// or more windows, have the failure handling stop the timer of a non-primary window and leave
-    /// the promoted primary's timer running (review #2094).
+    /// closed, **the promoted primary** — the window that runs the next refresh tick (review
+    /// #2094).
     #[test]
     fn alive_or_primary_falls_back_to_the_promoted_primary() {
         let mut r = Registry::new();

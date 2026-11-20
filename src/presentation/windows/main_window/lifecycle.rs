@@ -437,17 +437,12 @@ pub unsafe fn handle(
                     state, hwnd,
                 );
 
-                // If already authenticated (e.g. by session restore), start the token refresh timer
-                if state
-                    .services
-                    .auth_services
-                    .get(ServiceType::SharePoint)
-                    .is_some_and(|a| {
-                        a.is_authenticated().unwrap_or_else(|e| {
-                            log::error!("is_authenticated failed: {e}");
-                            false
-                        })
-                    })
+                // The background token refresh timer, for every service and whether or not it is
+                // signed in (#3142). A sign-in, a sign-out and a session restored at startup
+                // change the shared authentication services, not a window, so the timer is not
+                // tied to any of them: each tick refreshes whatever session is held. Every window
+                // sets it, and only the primary acts on it (#798), so closing the primary hands
+                // the refresh to the next window without setting anything.
                 {
                     let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL
                         .as_millis() as u32;

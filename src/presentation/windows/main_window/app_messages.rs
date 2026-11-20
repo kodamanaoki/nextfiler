@@ -31,44 +31,6 @@ fn service_log_label(service: ServiceType) -> &'static str {
     }
 }
 
-/// The ID of the background token refresh timer that corresponds to a service kind.
-fn service_refresh_timer_id(service: ServiceType) -> usize {
-    use crate::presentation::constants::timer::*;
-    match service {
-        ServiceType::SharePoint => TOKEN_REFRESH_TIMER_ID,
-        ServiceType::OneDriveBusiness => ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-        ServiceType::OneDrivePersonal => ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-        ServiceType::GoogleDrive => GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-        ServiceType::Dropbox => DROPBOX_TOKEN_REFRESH_TIMER_ID,
-        ServiceType::Box => BOX_TOKEN_REFRESH_TIMER_ID,
-        ServiceType::PCloud => PCLOUD_TOKEN_REFRESH_TIMER_ID,
-    }
-}
-
-/// Starts the background token refresh timer that corresponds to a service kind (#779).
-///
-/// The timer ID is derived from [`service_refresh_timer_id`] and the interval from
-/// `TOKEN_REFRESH_INTERVAL`, and both are gathered here together with the start log. This folds
-/// the duplicated `SetTimer` calls of each sign-in success handler.
-///
-/// # Safety
-/// Unsafe because it calls Win32 `SetTimer`.
-unsafe fn start_token_refresh_timer(hwnd: HWND, service: ServiceType) {
-    let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-    let _ = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetTimer(
-            Some(hwnd),
-            service_refresh_timer_id(service),
-            interval,
-            None,
-        )
-    };
-    log::info!(
-        "{} token refresh timer started after login",
-        service_log_label(service)
-    );
-}
-
 /// Clears the cloud FS handle that corresponds to a service kind.
 /// SharePoint and OneDrive for Business share authentication, so on a SharePoint failure both are
 /// cleared.
@@ -147,13 +109,11 @@ fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
 /// restart needed).
 ///
 /// Only when the credentials actually changed, the whole session tied to the old OAuth client
-/// (the saved token / refresh token, the refresh timer, the cloud FS handle) is discarded to
-/// prompt a sign-in again. The old token is tied to the old client, so if it is changed to
-/// another client, operations and the refresh after expiry would fail as they are.
-///
-/// # Safety
-/// Unsafe because it calls Win32 `KillTimer`.
-unsafe fn apply_byo_credentials(
+/// (the saved token / refresh token, the cloud FS handle) is discarded to prompt a sign-in again.
+/// The old token is tied to the old client, so if it is changed to another client, operations and
+/// the refresh after expiry would fail as they are. The refresh timer keeps running: its next tick
+/// finds no session and does nothing (#3142).
+fn apply_byo_credentials(
     hwnd: HWND,
     state: &mut WindowState,
     config: &AppConfig,
@@ -189,12 +149,6 @@ unsafe fn apply_byo_credentials(
                 service_log_label(spec.service)
             );
         }
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                Some(hwnd),
-                service_refresh_timer_id(spec.service),
-            )
-        };
         clear_service_fs(state, spec.service);
         // Swapping the credentials is the same as signing out: an operation in which **the user
         // explicitly** gives up that account. The tabs that were open are set aside to Home
@@ -212,11 +166,11 @@ unsafe fn apply_byo_credentials(
     }
 }
 
-/// The services whose authentication instance gets a session-lost listener (#3151), one per
-/// instance. SharePoint and OneDrive for Business share one instance, which reports as
-/// SharePoint: that key's failure handling clears both file systems and stops the timer the two
-/// share.
-const SESSION_LOST_REPORTERS: [ServiceType; 6] = [
+/// One key per authentication instance: the services whose instance gets a session-lost listener
+/// (#3151) and is refreshed by the background refresh timer (#3142). SharePoint and OneDrive for
+/// Business share one instance, which reports and is refreshed as SharePoint: that key's failure
+/// handling clears both file systems.
+pub(super) const AUTH_INSTANCE_KEYS: [ServiceType; 6] = [
     ServiceType::SharePoint,
     ServiceType::OneDrivePersonal,
     ServiceType::GoogleDrive,
@@ -237,7 +191,7 @@ const SESSION_LOST_REPORTERS: [ServiceType; 6] = [
 pub fn register_session_lost_listeners(
     auth_services: &crate::application::auth_services::AuthServices,
 ) {
-    for service in SESSION_LOST_REPORTERS {
+    for service in AUTH_INSTANCE_KEYS {
         if let Some(auth) = auth_services.get(service) {
             auth.set_session_lost_listener(Box::new(move |cause| {
                 announce_session_lost(service, cause)
@@ -269,8 +223,7 @@ fn session_is_live(auth: Option<&crate::application::auth_service::AuthService>)
 
 /// The receiving side of [`AppMessage::OnDemandSessionLost`] (#3151), run by **every** window:
 /// clears the service's file system and redraws this window's status bar (every window gets its
-/// own message, so nothing is relayed), unless the session is live again by now. Unlike a failed
-/// background refresh it leaves the refresh timer running (the reason is below).
+/// own message, so nothing is relayed), unless the session is live again by now.
 ///
 /// [`AppMessage::OnDemandSessionLost`]: crate::presentation::windows::main_window::app_message::AppMessage::OnDemandSessionLost
 ///
@@ -291,19 +244,17 @@ unsafe fn handle_on_demand_session_lost(
         );
         return LRESULT(0);
     }
-    // The refresh timer is left running (#3151 review). If the user signs in again — in any
-    // window — before its next tick, that tick refreshes the new session, as it did before this
-    // route existed; if not, the tick finds no token and the background failure route stops it.
-    // Stopping it here would leave the service without a background refresh after a sign-in from
-    // a window other than the primary, which starts a timer only on itself (#3142).
+    // The refresh timer is not touched: it runs on every window for every service and finds no
+    // token here until the user signs in again, in any window (#3142).
     clear_service_fs(state, service);
     StatusUiController::update_status_bar(state);
     LRESULT(0)
 }
 
-/// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
-/// from the service kind. The route of the background refresh; an on-demand one goes through
-/// [`handle_on_demand_session_lost`] instead (#3151).
+/// The common processing when a token refresh fails. It derives the FS to clear from the service
+/// kind. The refresh timer keeps running: it is shared by every service, and its next tick finds
+/// no session for this one and does nothing (#3142). The route of the background refresh; an
+/// on-demand one goes through [`handle_on_demand_session_lost`] instead (#3151).
 ///
 /// # Safety
 /// Unsafe because it uses Win32 APIs and raw pointers.
@@ -327,12 +278,6 @@ unsafe fn handle_token_refresh_failed(
         // the location that was open were folded away on its own, the user would have to navigate
         // back by hand after signing in again. Even while the old FS is still held, the token is
         // gone, so operations stop with an authentication error.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                Some(hwnd),
-                service_refresh_timer_id(service),
-            )
-        };
         // The icon disappears automatically in update_state() when the cloud connection state
         // changes
         StatusUiController::update_status_bar(state);
@@ -1734,22 +1679,8 @@ pub unsafe fn handle(
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
-
-                // Start background token refresh timer (only the one SP timer, because the
-                // authentication is shared)
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!(
-                    "Token refresh timer started after Microsoft Business login (via SharePoint)"
-                );
+                // The background refresh needs nothing here: the refresh timer every window sets
+                // at creation picks the new session up (#3142).
             }
         }
     }
@@ -1798,10 +1729,8 @@ pub unsafe fn handle(
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
-
-                unsafe {
-                    start_token_refresh_timer(hwnd, ServiceType::OneDrivePersonal);
-                }
+                // The refresh timer every window sets at creation picks the new session up
+                // (#3142).
             }
         }
     }
@@ -1904,10 +1833,7 @@ pub unsafe fn handle(
 
         use crate::presentation::windows::window_state::LayoutController;
         LayoutController::restore_active_pane_focus(state);
-
-        unsafe {
-            start_token_refresh_timer(hwnd, service);
-        }
+        // The refresh timer every window sets at creation picks the new session up (#3142).
     }
 
     fn on_tab_selected(
@@ -2299,11 +2225,11 @@ pub unsafe fn handle(
         // Immediate application of the BYO credentials of Google Drive / Box. The client_id of
         // config.toml and the client_secret (DPAPI store first, plain-text fallback) are read again and the running
         // AuthService is swapped (no restart needed). Only when the credentials actually changed,
-        // the session, timer and old token tied to the old client are discarded to prompt a sign-in
+        // the session and old token tied to the old client are discarded to prompt a sign-in
         // again (#792. About 40 lines x 2, nearly identical for GD/Box, were gathered into one
         // service-descriptor-driven function).
         for spec in byo_credentials_specs().iter() {
-            unsafe { apply_byo_credentials(hwnd, state, &config, spec) };
+            apply_byo_credentials(hwnd, state, &config, spec);
         }
 
         // Apply whether the Jump List shows "Recent" (#799). Without waiting for a restart, the
@@ -3412,7 +3338,7 @@ mod tests {
 
     /// **An on-demand loss that arrives after a new sign-in is stale** (#3151 self-review). If
     /// the check said "lost" for a signed-in service, the receiver would clear the file system
-    /// and stop the refresh timer of a live session while its icon still read "connected".
+    /// of a live session while its icon still read "connected".
     #[test]
     fn on_demand_loss_is_stale_only_while_the_session_is_live() {
         use crate::tests::mocks::cloud_auth_mock::{
@@ -3453,7 +3379,7 @@ mod tests {
             ServiceType::PCloud,
         ] {
             assert_eq!(
-                super::SESSION_LOST_REPORTERS
+                super::AUTH_INSTANCE_KEYS
                     .iter()
                     .filter(|&&s| s == service)
                     .count(),
