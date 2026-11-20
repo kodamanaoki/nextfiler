@@ -105,12 +105,9 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                         // Get the proper icon from the real path.
                         // A drive root (C:\) gets the drive icon, an ordinary folder the folder
                         // icon.
-                        let mut shfi: SHFILEINFOW = std::mem::zeroed();
-                        let result = SHGetFileInfoW(
-                            PCWSTR(path_hstring.as_ptr()),
+                        let (result, shfi) = crate::infrastructure::system_icon::shell_file_info(
+                            p,
                             FILE_FLAGS_AND_ATTRIBUTES(0),
-                            Some(&mut shfi),
-                            std::mem::size_of::<SHFILEINFOW>() as u32,
                             SHGFI_ICON | SHGFI_SMALLICON,
                         );
                         if result != 0 && !shfi.hIcon.is_invalid() {

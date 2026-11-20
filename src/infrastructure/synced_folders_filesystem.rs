@@ -189,7 +189,7 @@ pub(crate) fn select_user_sync_roots(
 }
 
 /// Returns the current user's sync roots registered in SyncRootManager (no existence check).
-fn sync_manager_roots() -> Vec<SyncedFolder> {
+pub(crate) fn sync_manager_roots() -> Vec<SyncedFolder> {
     let Some(sid) = current_user_sid() else {
         return Vec::new();
     };

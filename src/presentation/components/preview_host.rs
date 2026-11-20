@@ -2060,21 +2060,12 @@ unsafe fn draw_meta(
 /// Draws the system icon (of a real local file). Returns `true` on success.
 unsafe fn draw_system_icon(hdc: HDC, path: &std::path::Path, x: i32, y: i32, size: i32) -> bool {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+    use windows::Win32::UI::Shell::{SHGFI_ICON, SHGFI_LARGEICON};
     use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
     unsafe {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut info = SHFILEINFOW::default();
-        let ok = SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
+        let (ok, info) = crate::infrastructure::system_icon::shell_file_info(
+            path,
             FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON,
         );
         if ok == 0 || info.hIcon.is_invalid() {
