@@ -20,6 +20,9 @@ pub(crate) struct DriveCycleRequest {
     pub(crate) seq: u64,
     /// The pane that was active.
     pub(crate) pane_index: usize,
+    /// The identity of that pane's active tab. The result is adopted only while it is still the
+    /// active tab (a duplicated tab has the same location, PR#3143 review).
+    tab: crate::application::roles_updater::ViewId,
     /// That pane's location. The result is adopted only while the pane is still here.
     pub(crate) origin: VirtualPath,
     /// `origin.address_bar_path()`, the form the base is matched in.
@@ -807,7 +810,7 @@ impl NavigationController {
         // `HWND` is not `Send`; carry the raw value across.
         let hwnd_raw = window.0 as isize;
         let fallback = request.resolve_with(|_| true);
-        let (seq, pane_index, origin) = (request.seq, request.pane_index, request.origin.clone());
+        let seq = request.seq;
         let spawned = std::thread::Builder::new()
             .name("nf-drive-cycle".to_string())
             .spawn(move || {
@@ -819,8 +822,6 @@ impl NavigationController {
                         HWND(hwnd_raw as *mut _),
                         AppMessage::DriveCycleResolved {
                             seq: request.seq,
-                            pane_index: request.pane_index,
-                            origin: request.origin,
                             target,
                         },
                     );
@@ -828,14 +829,15 @@ impl NavigationController {
             })
             .is_ok();
         if !spawned && let Some(target) = fallback {
-            Self::finish_cycle_drive(state, window, seq, pane_index, origin, target);
+            Self::finish_cycle_drive(state, window, seq, target);
         }
     }
 
     /// Records a drive-cycle request and returns what the worker needs to decide its destination
     /// (#3046). The request number (`state.ui.drive_cycle_seq`) is advanced here, so a result of
-    /// an earlier press that is still in flight is dropped on arrival. `None` when there is no
-    /// drive.
+    /// an earlier press that is still in flight is dropped on arrival, and a copy is kept in
+    /// `state.ui.drive_cycle_pending` for [`finish_cycle_drive`](Self::finish_cycle_drive) to
+    /// check against. `None` when there is no drive.
     pub(crate) fn begin_cycle_drive(
         state: &mut WindowState,
         forward: bool,
@@ -855,13 +857,14 @@ impl NavigationController {
             .and_then(|tb| tb.get_drive_bar())
             .and_then(|db| db.get_selected_drive());
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let origin = state.ui.pane_manager.panes[pane_index]
-            .get_current_path()
-            .clone();
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let origin = pane.get_current_path().clone();
+        let tab = pane.active_tab().view_id;
         state.ui.drive_cycle_seq = state.ui.drive_cycle_seq.wrapping_add(1);
         let request = DriveCycleRequest {
             seq: state.ui.drive_cycle_seq,
             pane_index,
+            tab,
             shown: origin.address_bar_path(),
             origin,
             drives,
@@ -885,30 +888,29 @@ impl NavigationController {
         let target = request
             .resolve_with(|root| fs.is_drive_ready(root))
             .expect("a drive is listed");
-        Self::finish_cycle_drive(
-            state,
-            window,
-            request.seq,
-            request.pane_index,
-            request.origin,
-            target,
-        );
+        Self::finish_cycle_drive(state, window, request.seq, target);
     }
 
     /// Moves the pane to the destination decided on the worker (#3046), the receiving end of
     /// `AppMessage::DriveCycleResolved`.
     ///
-    /// Dropped when a newer press superseded the request (`seq`), when another pane became active,
-    /// or when the pane is no longer at `origin` (the user moved during the query) — the
-    /// destination was computed from that state and would be a jump the user did not ask for.
-    /// Nothing is done when the destination is the current path (so that no history entry of the
-    /// same path is pushed).
+    /// The answer is checked against the request kept in `state.ui.drive_cycle_pending`, and is
+    /// dropped when:
+    ///
+    /// - it is not the pending request (a newer press superseded it, or a move of that pane
+    ///   cancelled it in `request_navigation`),
+    /// - another pane became active,
+    /// - another tab of that pane became active (PR#3143 review — a duplicated tab has the same
+    ///   location, so the location check alone would move the tab the user switched to), or
+    /// - the tab is no longer at the origin.
+    ///
+    /// The destination was computed from that state, so applying it anywhere else would be a jump
+    /// the user did not ask for. Nothing is done when the destination is the current path (so that
+    /// no history entry of the same path is pushed).
     pub(crate) fn finish_cycle_drive(
         state: &mut WindowState,
         window: HWND,
         seq: u64,
-        pane_index: usize,
-        origin: VirtualPath,
         target: String,
     ) {
         use crate::presentation::windows::window_state::search_controller::SearchController;
@@ -918,20 +920,21 @@ impl NavigationController {
         }
         // This is the answer to the request in flight, so it is no longer pending, whether it is
         // applied or dropped below.
-        state.ui.drive_cycle_pending = None;
+        let Some(request) = state.ui.drive_cycle_pending.take() else {
+            return;
+        };
+        let pane_index = request.pane_index;
         if state.ui.pane_manager.active_pane_index() != pane_index {
             return;
         }
-        let Some(current) = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .map(|pane| pane.get_current_path().clone())
-        else {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        if current != origin {
+        if pane.active_tab().view_id != request.tab {
+            return;
+        }
+        let current = pane.get_current_path().clone();
+        if current != request.origin {
             return;
         }
         let target = VirtualPath::from_string(&target);
@@ -3101,14 +3104,7 @@ mod tests {
         let first = NavigationController::begin_cycle_drive(&mut state, true).unwrap();
         let _second = NavigationController::begin_cycle_drive(&mut state, true).unwrap();
 
-        NavigationController::finish_cycle_drive(
-            &mut state,
-            window,
-            first.seq,
-            first.pane_index,
-            first.origin.clone(),
-            "E:\\".to_string(),
-        );
+        NavigationController::finish_cycle_drive(&mut state, window, first.seq, "E:\\".to_string());
 
         assert!(
             requested
@@ -3138,8 +3134,6 @@ mod tests {
             &mut state,
             window,
             request.seq,
-            request.pane_index,
-            request.origin.clone(),
             "E:\\".to_string(),
         );
 
@@ -3148,6 +3142,41 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
             "an answer for a location the pane has left must not navigate"
+        );
+    }
+
+    /// A result that arrives after the user switched to another tab of the same pane at the same
+    /// location (a duplicated tab) is dropped (PR#3143 review).
+    ///
+    /// Fails when: `finish_cycle_drive` does not compare the active tab with the one the request
+    /// was made from — the pane and the location both match, so the tab the user switched to would
+    /// be moved to E:.
+    #[test]
+    fn finish_cycle_drive_drops_when_another_tab_is_active() {
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, requested) = three_drive_state_at_c();
+        NavigationController::cycle_drive(&mut state, window, true);
+        let request = state
+            .ui
+            .drive_cycle_pending
+            .clone()
+            .expect("the key press leaves a request in flight");
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let index = pane.add_tab(VirtualPath::from_physical(PathBuf::from("C:\\")));
+        pane.set_active_tab_index(index);
+        assert_eq!(
+            *state.ui.pane_manager.panes[0].get_current_path(),
+            request.origin,
+            "precondition: the other tab is at the same location"
+        );
+
+        NavigationController::finish_cycle_drive(&mut state, window, request.seq, "E:\\".into());
+
+        assert!(
+            requested
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the answer for the tab the user left must not move the tab now shown"
         );
     }
 
@@ -3190,8 +3219,6 @@ mod tests {
             &mut state,
             window,
             request.seq,
-            request.pane_index,
-            request.origin.clone(),
             "E:\\".to_string(),
         );
 

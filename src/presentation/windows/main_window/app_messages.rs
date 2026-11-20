@@ -563,16 +563,11 @@ pub unsafe fn handle(
                 }
             }
             // --- Drive cycling: the readiness query finished (#3046) ---
-            AppMessage::DriveCycleResolved {
-                seq,
-                pane_index,
-                origin,
-                target,
-            } => {
+            AppMessage::DriveCycleResolved { seq, target } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
                     crate::presentation::windows::window_state::NavigationController::finish_cycle_drive(
-                        state, hwnd, seq, pane_index, origin, target,
+                        state, hwnd, seq, target,
                     );
                 }
             }
