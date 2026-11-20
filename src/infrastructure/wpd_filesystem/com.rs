@@ -35,7 +35,7 @@ use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::com_scope::ComScope;
 use std::io::{self, ErrorKind};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 use windows::Win32::Devices::PortableDevices::{
     E_WPD_DEVICE_IS_HUNG, E_WPD_DEVICE_NOT_OPEN, IEnumPortableDeviceObjectIDs, IPortableDevice,
     IPortableDeviceContent, IPortableDeviceDataStream, IPortableDeviceKeyCollection,
@@ -65,7 +65,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IStream,
     STGC_DEFAULT, STGM_READ,
 };
-use windows::Win32::System::Variant::{PSTF_LOCAL, VT_ERROR, VT_LPWSTR};
+use windows::Win32::System::Variant::{PSTF_UTC, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
 
 /// Keeps the process's MTA alive from now on (module doc).
@@ -831,18 +831,31 @@ unsafe fn string_value(values: &IPortableDeviceValues, key: &PROPERTYKEY) -> Opt
     unsafe { values.GetStringValue(key).ok().map(|p| take_pwstr(p)) }
 }
 
-/// Converts a WPD date-time (VT_DATE, the device's local time) to a UTC [`SystemTime`].
+/// Converts a WPD date-time to a [`SystemTime`].
+///
+/// The device reports `VT_DATE` as its **local wall clock** without a time zone (MTP stores
+/// `YYYYMMDDThhmmss`), and Explorer shows it as local time as is. `PropVariantToFileTime` reads a
+/// `VT_DATE` as UTC and `pstfOut` names the zone of its *output*, so `PSTF_UTC` hands the wall
+/// clock back unshifted; `PSTF_LOCAL` added the UTC offset once more, and the list showed the
+/// time ahead by twice the offset (#3062). The wall clock is then resolved as local time by the
+/// same helper as the MS-DOS times of archives, which also settles DST folds.
 fn system_time_of(value: &PROPVARIANT) -> Option<SystemTime> {
     // SAFETY: a read-only conversion. If it is not VT_DATE, it is Err and falls to None.
-    let ft: FILETIME = unsafe { PropVariantToFileTime(value, PSTF_LOCAL) }.ok()?;
+    let ft: FILETIME = unsafe { PropVariantToFileTime(value, PSTF_UTC) }.ok()?;
     let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
     // FILETIME counts 100ns units from 1601-01-01. 0 means "no value".
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     if ticks == 0 {
         return None;
     }
-    let since_unix = ticks.checked_sub(UNIX_EPOCH_TICKS)?;
-    Some(UNIX_EPOCH + Duration::from_nanos(since_unix.saturating_mul(100)))
+    let since_unix = i64::try_from(ticks.checked_sub(UNIX_EPOCH_TICKS)?).ok()?;
+    let wall_clock = chrono::DateTime::from_timestamp(
+        since_unix / 10_000_000,
+        // In 0..10_000_000 ticks, so the nanoseconds fit in a u32.
+        (since_unix % 10_000_000 * 100) as u32,
+    )?
+    .naive_utc();
+    crate::infrastructure::dos_time::dos_local_to_system_time(wall_clock)
 }
 
 /// Builds the property collection of a new object.
@@ -1078,6 +1091,16 @@ fn open_error(e: windows::core::Error, name: &str) -> AppError {
 mod tests {
     use super::*;
     use crate::domain::connection_provider::is_disconnect_io_error;
+    use std::time::UNIX_EPOCH;
+    use windows::Win32::System::Variant::{VARENUM, VT_DATE, VT_FILETIME, VT_I4};
+
+    /// An empty `PROPVARIANT` of type `vt` (its value stays zero).
+    fn typed(vt: VARENUM) -> PROPVARIANT {
+        let mut value = PROPVARIANT::default();
+        // SAFETY: writes the tag of a zeroed PROPVARIANT; no owned payload is involved.
+        unsafe { (*value.Anonymous.Anonymous).vt = vt };
+        value
+    }
 
     /// Runs a call that returns `codes` in order through `retry_busy_with`, and returns the result,
     /// the number of calls, and the intervals waited.
@@ -1122,6 +1145,41 @@ mod tests {
         assert_eq!(slept, BUSY_RETRY_DELAYS.to_vec());
         let total: Duration = slept.iter().sum();
         assert!(total <= Duration::from_secs(1), "{total:?}");
+    }
+
+    /// A `VT_DATE` (an OLE automation date: days since 1899-12-30) holding `wall_clock`.
+    fn vt_date(wall_clock: chrono::NaiveDateTime) -> PROPVARIANT {
+        let ole_epoch = chrono::NaiveDate::from_ymd_opt(1899, 12, 30)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("the OLE epoch");
+        let days = (wall_clock - ole_epoch).num_seconds() as f64 / 86_400.0;
+        let mut value = typed(VT_DATE);
+        // SAFETY: sets the `date` arm, which is the one `VT_DATE` selects (a plain f64).
+        unsafe { (*value.Anonymous.Anonymous).Anonymous.date = days };
+        value
+    }
+
+    /// A device's `VT_DATE` is its local wall clock, so the list (which shows `SystemTime` in
+    /// local time) shows that same wall clock. Reading it with `PSTF_LOCAL` put it ahead by twice
+    /// the UTC offset (#3062: +18 h in JST). Compared as a local wall clock so the test does not
+    /// depend on the zone of the machine (testing_strategy.md, "Round trip through Local").
+    #[test]
+    fn vt_date_is_read_as_the_local_wall_clock() {
+        let wall_clock = chrono::NaiveDate::from_ymd_opt(2026, 11, 15)
+            .and_then(|d| d.and_hms_opt(9, 58, 0))
+            .expect("a valid date-time");
+        let time = system_time_of(&vt_date(wall_clock)).expect("a VT_DATE converts");
+        let shown = chrono::DateTime::<chrono::Local>::from(time).naive_local();
+        assert_eq!(shown, wall_clock);
+    }
+
+    /// A value that is not a date, or a zero date, has no modification time (the list shows a
+    /// blank rather than 1601 or 1899).
+    #[test]
+    fn non_date_or_zero_is_none() {
+        assert_eq!(system_time_of(&PROPVARIANT::default()), None);
+        assert_eq!(system_time_of(&typed(VT_I4)), None);
+        assert_eq!(system_time_of(&typed(VT_FILETIME)), None);
     }
 
     /// Errors other than occupied are not redone and are returned without waiting (absence and
