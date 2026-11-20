@@ -65,7 +65,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IStream,
     STGC_DEFAULT, STGM_READ,
 };
-use windows::Win32::System::Variant::{PSTF_UTC, VT_ERROR, VT_LPWSTR};
+use windows::Win32::System::Variant::{PSTF_UTC, VT_DATE, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
 
 /// Keeps the process's MTA alive from now on (module doc).
@@ -833,21 +833,28 @@ unsafe fn string_value(values: &IPortableDeviceValues, key: &PROPERTYKEY) -> Opt
 
 /// Converts a WPD date-time to a [`SystemTime`].
 ///
-/// The device reports `VT_DATE` as its **local wall clock** without a time zone (MTP stores
-/// `YYYYMMDDThhmmss`), and Explorer shows it as local time as is. `PropVariantToFileTime` reads a
-/// `VT_DATE` as UTC and `pstfOut` names the zone of its *output*, so `PSTF_UTC` hands the wall
-/// clock back unshifted; `PSTF_LOCAL` added the UTC offset once more, and the list showed the
-/// time ahead by twice the offset (#3062). The wall clock is then resolved as local time by the
-/// same helper as the MS-DOS times of archives, which also settles DST folds.
+/// `WPD_OBJECT_DATE_MODIFIED` is a `VT_DATE` holding the device's **local wall clock** without a
+/// time zone, and Explorer shows it as local time as is (measured on an Android MTP device,
+/// A208SH; whether a device whose MTP date string carries `Z` or `±hhmm` gets a converted value
+/// from the driver is not measured). `PropVariantToFileTime` reads a `VT_DATE` as UTC and
+/// `pstfOut` names the zone of its *output*, so `PSTF_UTC` hands the wall clock back unshifted;
+/// `PSTF_LOCAL` added the UTC offset once more, and the list showed the time ahead by twice the
+/// offset (#3062). The wall clock is then resolved as local time by the same helper as the MS-DOS
+/// times of archives, which also settles DST folds.
+///
+/// Any other type is refused: `PropVariantToFileTime` would also accept a `VT_FILETIME` (an
+/// absolute UTC instant), which this reading would shift by the offset.
 fn system_time_of(value: &PROPVARIANT) -> Option<SystemTime> {
-    // SAFETY: a read-only conversion. If it is not VT_DATE, it is Err and falls to None.
-    let ft: FILETIME = unsafe { PropVariantToFileTime(value, PSTF_UTC) }.ok()?;
-    let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
-    // FILETIME counts 100ns units from 1601-01-01. 0 means "no value".
-    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
-    if ticks == 0 {
+    // SAFETY: reads the type tag, which every PROPVARIANT has.
+    if unsafe { value.Anonymous.Anonymous.vt } != VT_DATE {
         return None;
     }
+    // SAFETY: a read-only conversion of a VT_DATE.
+    let ft: FILETIME = unsafe { PropVariantToFileTime(value, PSTF_UTC) }.ok()?;
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    // FILETIME counts 100ns units from 1601-01-01. A time before 1970 (including the OLE zero
+    // date, 1899-12-30, that a device without a value may report) is treated as no value.
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     let since_unix = i64::try_from(ticks.checked_sub(UNIX_EPOCH_TICKS)?).ok()?;
     let wall_clock = chrono::DateTime::from_timestamp(
         since_unix / 10_000_000,
@@ -1092,7 +1099,7 @@ mod tests {
     use super::*;
     use crate::domain::connection_provider::is_disconnect_io_error;
     use std::time::UNIX_EPOCH;
-    use windows::Win32::System::Variant::{VARENUM, VT_DATE, VT_FILETIME, VT_I4};
+    use windows::Win32::System::Variant::{VARENUM, VT_FILETIME, VT_I4};
 
     /// An empty `PROPVARIANT` of type `vt` (its value stays zero).
     fn typed(vt: VARENUM) -> PROPVARIANT {
@@ -1173,13 +1180,34 @@ mod tests {
         assert_eq!(shown, wall_clock);
     }
 
-    /// A value that is not a date, or a zero date, has no modification time (the list shows a
-    /// blank rather than 1601 or 1899).
+    /// A missing value or the OLE zero date (1899-12-30) has no modification time: the list
+    /// shows a blank rather than 1899.
     #[test]
-    fn non_date_or_zero_is_none() {
+    fn empty_or_zero_date_is_none() {
         assert_eq!(system_time_of(&PROPVARIANT::default()), None);
+        let ole_zero = chrono::NaiveDate::from_ymd_opt(1899, 12, 30)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("the OLE epoch");
+        assert_eq!(system_time_of(&vt_date(ole_zero)), None);
+    }
+
+    /// Only a `VT_DATE` is read. A `VT_FILETIME` is an absolute UTC instant that
+    /// `PropVariantToFileTime` would also convert; read as a wall clock it would be off by the
+    /// UTC offset, so it is refused, as is a number.
+    #[test]
+    fn non_date_types_are_none() {
         assert_eq!(system_time_of(&typed(VT_I4)), None);
-        assert_eq!(system_time_of(&typed(VT_FILETIME)), None);
+        let mut instant = typed(VT_FILETIME);
+        // 2026-11-15 00:58:00 UTC as a FILETIME.
+        let ticks: u64 = 134_076_754_800_000_000;
+        // SAFETY: sets the `filetime` arm, which is the one `VT_FILETIME` selects (plain data).
+        unsafe {
+            (*instant.Anonymous.Anonymous).Anonymous.filetime = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            }
+        };
+        assert_eq!(system_time_of(&instant), None);
     }
 
     /// Errors other than occupied are not redone and are returned without waiting (absence and
