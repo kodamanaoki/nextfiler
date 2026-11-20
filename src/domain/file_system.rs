@@ -1167,6 +1167,18 @@ pub trait FileSystem: Send + Sync {
     /// List available drives
     fn list_drives(&self) -> Result<Vec<String>, AppError>;
 
+    /// Whether the drive root `root` (an element of [`list_drives`](Self::list_drives), `D:\`)
+    /// can be entered now without the user inserting media (#3046). Drive cycling skips a drive
+    /// that answers `false`.
+    ///
+    /// **Called on the UI thread, so it must not block**: an implementation may only ask a kind of
+    /// drive that answers at once (removable / optical media), and answers `true` for anything it
+    /// cannot tell cheaply — the navigation that follows reports the failure. The default is
+    /// `true` (an FS without drives, and mocks).
+    fn is_drive_ready(&self, _root: &str) -> bool {
+        true
+    }
+
     /// Get a single file item by path
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
 

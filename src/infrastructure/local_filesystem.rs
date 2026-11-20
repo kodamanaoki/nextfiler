@@ -189,6 +189,10 @@ impl FileSystem for LocalFileSystem {
         query::list_drives()
     }
 
+    fn is_drive_ready(&self, root: &str) -> bool {
+        query::drive_root_ready(root)
+    }
+
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         query::get_item(path)
     }

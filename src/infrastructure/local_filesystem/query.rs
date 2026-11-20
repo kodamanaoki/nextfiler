@@ -264,6 +264,78 @@ fn drive_type_of_root(root: &str) -> u32 {
     unsafe { GetDriveTypeW(&windows::core::HSTRING::from(root)) }
 }
 
+/// Whether the drive root `root` (`D:\`) can be entered without the user inserting media (#3046).
+///
+/// Only a removable or optical drive is asked; every other type answers `true` without any I/O —
+/// a disconnected NAS can block for tens of seconds, and this runs on the UI thread. The media
+/// check itself is `IOCTL_STORAGE_CHECK_VERIFY2` on the volume device (access 0, so the file
+/// system is not mounted), measured at under 1 ms on an empty DVD drive.
+pub(crate) fn drive_root_ready(root: &str) -> bool {
+    drive_ready_with(root, drive_type_of_root, media_present)
+}
+
+/// The rule of [`drive_root_ready`] with the drive-type lookup and the media check as parameters.
+fn drive_ready_with(
+    root: &str,
+    drive_type: impl FnOnce(&str) -> u32,
+    media_check: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !matches!(drive_type(root), DRIVE_REMOVABLE | DRIVE_CDROM) {
+        return true;
+    }
+    media_check(root)
+}
+
+/// Asks the device of the drive root `root` whether media is present. Only `ERROR_NOT_READY`
+/// counts as "no media"; failing to open the device or any other error answers `true`, leaving
+/// the report to the navigation that follows (the same error as entering the drive directly).
+fn media_present(root: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::IOCTL_STORAGE_CHECK_VERIFY2;
+    use windows::core::{HSTRING, Owned};
+
+    let device = HSTRING::from(format!(r"\\.\{}", root.trim_end_matches('\\')));
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        // SAFETY: `device` is NUL-terminated and outlives the call. Access 0 neither reads nor
+        // writes the media, and the handle is owned (and closed) by `Owned`.
+        let Ok(handle) = (unsafe {
+            CreateFileW(
+                &device,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }) else {
+            return true;
+        };
+        let handle = unsafe { Owned::new(handle) };
+        let mut returned = 0u32;
+        // SAFETY: no input or output buffer; a synchronous call (no OVERLAPPED).
+        let result = unsafe {
+            DeviceIoControl(
+                *handle,
+                IOCTL_STORAGE_CHECK_VERIFY2,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        };
+        match result {
+            Ok(()) => true,
+            Err(e) => e.code() != ERROR_NOT_READY.to_hresult(),
+        }
+    })
+}
+
 /// Maps `ERROR_NOT_READY` on a removable / optical drive to [`AppError::NoMediaInDrive`] (#3000).
 ///
 /// The whole decision is here, so the caller only supplies the Win32 code and the way to read the
@@ -986,6 +1058,41 @@ mod tests {
         assert!(not_ready_error(5, Path::new(r"D:\"), unasked).is_none());
         assert!(not_ready_error(21, Path::new(r"\\server\share\dir"), unasked).is_none());
         assert!(not_ready_error(21, Path::new(r"relative\dir"), unasked).is_none());
+    }
+
+    /// A fixed, remote or unknown drive is ready without asking the media (#3046).
+    /// Fails when: the media check runs for a NAS drive (a disconnected one blocks the UI thread
+    /// for tens of seconds) or for a fixed disk.
+    #[test]
+    fn drive_ready_does_not_probe_fixed_or_remote_drives() {
+        for drive_type in [0, 1, 3, 4, 6] {
+            assert!(
+                drive_ready_with(r"C:\", |_| drive_type, |_| panic!("media must not be asked")),
+                "drive type {drive_type}"
+            );
+        }
+    }
+
+    /// A removable or optical drive follows the media check, asked of the same root (#3046).
+    /// Fails when: an empty DVD / card reader is reported ready (the cycle stops on it again), or
+    /// a drive with media is reported not ready.
+    #[test]
+    fn drive_ready_follows_the_media_check_on_removable_or_optical() {
+        for drive_type in [DRIVE_REMOVABLE, DRIVE_CDROM] {
+            for present in [true, false] {
+                let mut asked = None;
+                let ready = drive_ready_with(
+                    r"D:\",
+                    |_| drive_type,
+                    |r| {
+                        asked = Some(r.to_string());
+                        present
+                    },
+                );
+                assert_eq!(ready, present, "type {drive_type}, media {present}");
+                assert_eq!(asked.as_deref(), Some(r"D:\"));
+            }
+        }
     }
 
     /// Hard links are the same entity and so get the same identifier; a different file gets a
