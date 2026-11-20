@@ -17,8 +17,9 @@
 //!   The faulting thread's context in it is the one at the fault, but the other threads keep
 //!   running until that copy has started (hundreds of milliseconds to seconds), so their stacks
 //!   are from a little later: a worker may have moved on or exited by then. If every test
-//!   finishes in that time, libtest ends the process first: the dump line is missing and the
-//!   exit code is libtest's.
+//!   finishes in that time, libtest's `main` returns 0 and the process starts to exit before the
+//!   dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with the exception code,
+//!   so the run still fails; only the dump line is missing.
 //!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
 //! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
@@ -35,6 +36,7 @@
 use std::fmt::{self, Write as _};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::WriteFile;
@@ -47,8 +49,9 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::System::Threading::{
-    ExitProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadDescription,
-    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, WaitForSingleObject,
+    ExitProcess, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetThreadDescription, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -78,6 +81,44 @@ extern "C" fn install() {
     // other filter; a DLL loaded later (a shell extension) could still replace it, which
     // `crash_filter_is_installed_before_any_test_runs` reports with the replacing module.
     unsafe { SetUnhandledExceptionFilter(Some(on_unhandled_exception)) };
+    // SAFETY: registers a plain `extern "C"` function with the CRT; it runs on a normal exit
+    // (`main` returning), not on `ExitProcess` or a crash.
+    unsafe { atexit(exit_with_the_crash_code) };
+}
+
+unsafe extern "C" {
+    /// The CRT's exit-hook registration (`exit` runs the hooks after `main` returns).
+    fn atexit(hook: extern "C" fn()) -> i32;
+}
+
+/// The exception code of the first unhandled exception, 0 while there has been none.
+static CRASH_CODE: AtomicU32 = AtomicU32::new(0);
+
+/// Records that an unhandled exception is being reported. Only an atomic store, so the filter can
+/// call it before anything else.
+fn mark_crashed(code: u32) {
+    let code = if code == 0 { 1 } else { code };
+    let _ = CRASH_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// The exit hook. libtest waits only for its test threads, so when a thread a test started
+/// faults and every test finishes while the filter is still waiting for the dump, `main` returns
+/// 0 and the run would pass with a crash in it (#3136 review). This ends the process with the
+/// exception code instead.
+extern "C" fn exit_with_the_crash_code() {
+    let code = CRASH_CODE.load(Ordering::SeqCst);
+    if code == 0 {
+        return;
+    }
+    let mut line = StackLine::new();
+    let _ = writeln!(
+        line,
+        "*** exiting with {code:#010X}: the tests finished while the crash above was being \
+         reported"
+    );
+    write_stderr(line.as_bytes());
+    // SAFETY: terminating the current process has no preconditions.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 /// The installed filter. Kept `pub(crate)` so the test below can compare against it.
@@ -94,6 +135,7 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
             None => (0, 0),
         }
     };
+    mark_crashed(code);
     // SAFETY: no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
 
@@ -270,6 +312,9 @@ const DUMP_HELPER_ENV: &str = "NEXTFILER_CRASH_DUMP_HELPER";
 /// How long the dumping thread waits for the helper before giving up on the dump.
 const DUMP_HELPER_DEADLINE_MS: u32 = 60_000;
 
+/// How long to wait for the helper to end after killing it at the deadline.
+const HELPER_KILL_WAIT_MS: u32 = 5_000;
+
 /// Writes `<dir>\<exe stem>-<pid>-<tid>.dmp` for the exception in `info`, which must point into
 /// this process and stay valid until this returns.
 ///
@@ -317,7 +362,11 @@ fn run_helper(exe: &Path, request: &str) -> Result<(), String> {
         unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), DUMP_HELPER_DEADLINE_MS) };
     if waited != WAIT_OBJECT_0 {
         let _ = child.kill();
-        let _ = child.wait();
+        // `TerminateProcess` is asynchronous: a helper with I/O stuck on the dump file does not
+        // end until that I/O does, so this wait is bounded too and the child is left behind
+        // (`Child` does not wait on drop) rather than waited for without end.
+        // SAFETY: as above.
+        let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), HELPER_KILL_WAIT_MS) };
         return Err(format!(
             "the dump helper did not finish within {DUMP_HELPER_DEADLINE_MS} ms"
         ));
@@ -640,5 +689,52 @@ mod tests {
             "the call in {} is outside `dump_process`",
             file.display()
         );
+    }
+    /// Set on the child run of `a_run_that_ends_during_a_crash_report_fails`.
+    const MARK_CRASH_ENV: &str = "NEXTFILER_TEST_MARK_CRASH";
+
+    /// A crash on a thread a test started, reported while every test finishes, must not leave the
+    /// run green. The child run marks a crash as the filter does and then passes, so its `main`
+    /// returns 0; the exit hook must turn that into the exception code. A real fault is not used:
+    /// it would leave a dump and a Windows Error Reporting entry on every run.
+    #[test]
+    fn a_run_that_ends_during_a_crash_report_fails() {
+        const CODE: u32 = 0xE000_3136;
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::crash_report::tests::child_run_that_marks_a_crash",
+                "--test-threads=1",
+            ])
+            .env(MARK_CRASH_ENV, CODE.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 60_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            panic!("the child run did not end within 60 s");
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code().map(|c| c as u32),
+            Some(CODE),
+            "the child run ended with {status} instead of the crash code"
+        );
+    }
+
+    /// Run only by `a_run_that_ends_during_a_crash_report_fails`, in a process of its own; does
+    /// nothing in a plain `--ignored` run.
+    #[test]
+    #[ignore = "run in a child process by a_run_that_ends_during_a_crash_report_fails"]
+    fn child_run_that_marks_a_crash() {
+        if let Ok(code) = std::env::var(MARK_CRASH_ENV) {
+            mark_crashed(code.parse().unwrap());
+        }
     }
 }
