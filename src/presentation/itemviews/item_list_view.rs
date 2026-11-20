@@ -5128,11 +5128,14 @@ mod tests {
             let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
             RECEIVED.with(|r| *r.borrow_mut() = Some(Vec::new()));
             let started = std::time::Instant::now();
-            unsafe {
-                let _ = SetWindowSubclass(view.handle, Some(record), 3149, 0);
+            // If the subclass did not attach, `received` is empty for that reason, not because
+            // nothing arrived; the record says which.
+            let subclassed = unsafe {
+                let ok = SetWindowSubclass(view.handle, Some(record), 3149, 0).as_bool();
                 SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
                 let _ = RemoveWindowSubclass(view.handle, Some(record), 3149);
-            }
+                ok
+            };
             let took = started.elapsed();
             let received = RECEIVED.with(|r| r.borrow_mut().take()).unwrap_or_default();
             let mut update = RECT::default();
@@ -5143,7 +5146,7 @@ mod tests {
                 let control = accumulates(view.handle);
                 log.push(format!(
                     "WM_SIZE left the region empty; control {} (received {received:x?} in \
-                     {took:?}, visible {visible})",
+                     {took:?}, subclassed {subclassed}, visible {visible})",
                     if control { "accumulated" } else { "dead too" }
                 ));
                 return if control { Some(None) } else { None };
