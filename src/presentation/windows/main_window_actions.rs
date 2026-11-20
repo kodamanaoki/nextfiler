@@ -1950,9 +1950,11 @@ impl MainWindowActions {
                     // `IDM_TAB_OPEN_IN_NEW_TAB`). That is, **this item alone acts on the selected
                     // node, not on `node`**, but the two agree (#1742):
                     //
-                    // - From the mouse: `WM_RBUTTONDOWN` / `WM_RBUTTONUP` select alone **the
-                    //   display index hit-tested at the pressed point**, and carry that pressed
-                    //   point in `WM_CONTEXTMENU` too. `node` is looked up from the same point, so
+                    // - From the mouse: the tree's `WM_CONTEXTMENU` selects alone **the node
+                    //   hit-tested at the pressed point** for as long as this menu is open, without
+                    //   a selection notification, and gives the previous selection back after the
+                    //   command has run (#3044 — selecting it for good navigated the current pane
+                    //   there before the menu opened). `node` is looked up from the same point, so
                     //   it is the same node. The route through the right-drag hold carried the
                     //   release position, which was review P2, and it was aligned to the pressed
                     //   point — without that, this menu's contents would follow the release

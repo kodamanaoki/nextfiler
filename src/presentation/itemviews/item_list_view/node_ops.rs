@@ -326,6 +326,9 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
+        // A programmatic selection while a right-click menu is open wins over the selection the
+        // menu borrowed (#3044): the menu must not put its old node back over it.
+        state.tree.context_select = None;
         let tree = state.model.as_deref().and_then(|m| m.as_tree());
         let filtered = tree.is_some_and(|t| t.filter_query().is_some());
         let Some(index) = tree.and_then(|t| t.visible_index_of(node)) else {
