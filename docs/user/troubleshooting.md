@@ -157,9 +157,11 @@ case NextFiler does not fall back to opening it with the association either**, b
 could not tell whether the setting is not taking effect or the command line is too long.
 
 If `Ctrl+U` shows "No external command matches the selected items", no registered external command
-matches the selected items. A command is offered only when its `patterns` match the names of the
-selected items **and** its `when` condition (for example `type:image`) matches every marked item.
-Deleting `patterns` alone does not make it appear while `when` still excludes the items; check both
+matches the selected items. A command is offered only when its `patterns` match the name of the item
+at the cursor **and** its `when` condition (for example `type:image`) matches every marked item (the
+item at the cursor when nothing is marked). Deleting `patterns` alone does not make it appear while
+`when` still excludes the items. A `when` that uses photo or song information (`width:`, `taken:`
+and the like) does not match an item whose information the list has not read yet. Check both
 ([Registering external commands](configuration.md#registering-external-commands)).
 
 ## A key I assigned does not work

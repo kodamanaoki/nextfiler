@@ -236,8 +236,8 @@ digits). (If you connect with it empty, the dialog opens again with a message as
 Keep "Use HTTPS (recommended)" checked unless the server only offers plain HTTP.
 
 You can also type an address such as `seafile://seafile.example.com` (or `seafilehttp://` for plain
-HTTP) in the address bar; if that server is not registered yet, the same dialog opens with the values
-filled in.
+HTTP) in the address bar; if you are not connected to that server yet, the same dialog opens with the
+values filled in.
 
 - Only the **access token** issued by Seafile is saved; the password is not saved. With "Save
   credentials", the token is kept for the next launch. Without it, you connect through the dialog
@@ -433,8 +433,9 @@ enabled = true
 ```
 
 SharePoint and OneDrive for Business share one sign-in, which uses the values in `[sharepoint]`.
-`[onedrive].client_id` is used only by OneDrive (personal), so write it there only if you also use a
-personal Microsoft account with your own app.
+`[onedrive].client_id` is used only by OneDrive (personal); leave it out if you sign in to OneDrive
+(personal) as it is. Keep `[onedrive] enabled = true` either way: it shows the OneDrive entry in the
+tree, which holds both OneDrive (personal) and OneDrive for Business.
 
 To limit it to a specific organization, write `tenant_id` in `[sharepoint]`. If you do not write it,
 it works in a state where you can sign in with any organization. The organization OneDrive for
