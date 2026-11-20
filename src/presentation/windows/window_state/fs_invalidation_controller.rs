@@ -21,6 +21,13 @@
 //! operated". Either one alone is not enough: with retire alone the tab stays put in a broken
 //! place, and with the sweep alone it does not reach the `Arc` held by a running job or the
 //! connection session a transfer returns.
+//!
+//! # Sign-in state across windows
+//!
+//! The post that carries a sweep to the other windows ([`HeldFsChange`]) also carries the cloud
+//! sign-in state changes that move no tab — a sign-in and a session lost to a failed token
+//! refresh. The receiving window only refreshes its cloud status icons for those (#3141), as it
+//! does after sweeping for a sign-out.
 
 use super::tab::Tab;
 use super::{NavigationController, StatusUiController, WindowState};
@@ -252,6 +259,17 @@ fn deliver(
     crate::presentation::windows::main_window::app_message::post_app_message(hwnd, message);
     #[cfg(test)]
     tests::POSTED.with(|posted| posted.borrow_mut().push((hwnd, message)));
+}
+
+/// Takes what this thread's tests have posted so far, with its destination. For tests outside
+/// this module that drive a sender through its real entry (`app_messages::handle`, #3141); the
+/// open windows they see are the same two as here (the origin `HWND(1)` and another `HWND(2)`).
+#[cfg(test)]
+pub(crate) fn take_posted_for_test() -> Vec<(
+    HWND,
+    crate::presentation::windows::main_window::app_message::AppMessage,
+)> {
+    tests::POSTED.with(|posted| std::mem::take(&mut *posted.borrow_mut()))
 }
 
 pub struct FsInvalidationController;

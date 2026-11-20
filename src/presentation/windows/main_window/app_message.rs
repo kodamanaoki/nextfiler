@@ -250,7 +250,9 @@ pub enum AppMessage {
 
     /// Another window disconnected / deleted / re-registered a connection or signed out of a cloud
     /// service (#3058). The holders are shared by all windows, so the receiving side sweeps or
-    /// rebinds its own tabs the same way (`FsInvalidationController::apply`).
+    /// rebinds its own tabs the same way (`FsInvalidationController::apply`). A sign-in and a
+    /// session lost to a failed token refresh come the same way and only refresh the cloud status
+    /// icons; a sign-out refreshes them too (#3141).
     HeldFsChanged {
         change: crate::presentation::windows::window_state::HeldFsChange,
     },
