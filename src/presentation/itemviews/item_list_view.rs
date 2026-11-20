@@ -5055,8 +5055,9 @@ mod tests {
     /// such attempt is therefore retried on a fresh host, and the test fails only when **two**
     /// attempts with a live control both saw `WM_SIZE` leave the region empty — dropping the
     /// `InvalidateRect` from the `WM_SIZE` arm does that on every attempt. Each attempt is recorded
-    /// (the messages the view received during `WM_SIZE`, how long it took, `IsWindowVisible`) and
-    /// printed with any failure, so the next occurrence names its path.
+    /// (the messages the view received during `WM_SIZE`, how long it took, `IsWindowVisible`
+    /// before and after, the foreground window's class, the input desktop) and printed with any
+    /// failure, so the next occurrence names its path.
     #[test]
     fn resizing_invalidates_the_whole_client_area() {
         use std::cell::RefCell;
@@ -5097,6 +5098,63 @@ mod tests {
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
 
+        // What the desktop looked like when an attempt lost its read: the foreground window's
+        // class (#3127 found `Ghost` there) and the input desktop (`Winlogon` while locked or on
+        // the secure desktop). The visible region (SYSRGN) is deliberately not recorded: this
+        // host sits outside every monitor, and with a live instrument `GetRandomRgn(.., SYSRGN)`
+        // already reads NULLREGION (measured in #3149), so it cannot tell a death apart.
+        fn desktop_surroundings() -> String {
+            use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+                fn GetUserObjectInformationW(
+                    obj: isize,
+                    index: i32,
+                    info: *mut u16,
+                    len: u32,
+                    needed: *mut u32,
+                ) -> i32;
+                fn CloseDesktop(desk: isize) -> i32;
+            }
+            const UOI_NAME: i32 = 2;
+            const DESKTOP_READOBJECTS: u32 = 0x0001;
+            let mut class = [0u16; 64];
+            let class = match unsafe { GetForegroundWindow() } {
+                fg if fg.0.is_null() => "none".to_string(),
+                fg => {
+                    let n = unsafe { GetClassNameW(fg, &mut class) } as usize;
+                    String::from_utf16_lossy(&class[..n])
+                }
+            };
+            let desktop = unsafe {
+                let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+                if desk == 0 {
+                    // Opening fails while the input desktop is one this process cannot read
+                    // (the secure desktop), which is itself the answer.
+                    "unreadable".to_string()
+                } else {
+                    let mut name = [0u16; 64];
+                    let mut needed = 0u32;
+                    let ok = GetUserObjectInformationW(
+                        desk,
+                        UOI_NAME,
+                        name.as_mut_ptr(),
+                        (name.len() * 2) as u32,
+                        &mut needed,
+                    );
+                    let _ = CloseDesktop(desk);
+                    if ok == 0 {
+                        "unknown".to_string()
+                    } else {
+                        let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                        String::from_utf16_lossy(&name[..n])
+                    }
+                }
+            };
+            format!("foreground {class}, input desktop {desktop}")
+        }
+
         // Whether the update region of `hwnd` accumulates right now: invalidate it directly, read
         // it back, and empty it again.
         let accumulates = |hwnd: HWND| -> bool {
@@ -5127,26 +5185,35 @@ mod tests {
             // is invalidated is `InvalidateRect(.., None, ..)`, so the whole client area.
             let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
             RECEIVED.with(|r| *r.borrow_mut() = Some(Vec::new()));
-            let started = std::time::Instant::now();
             // If the subclass did not attach, `received` is empty for that reason, not because
             // nothing arrived; the record says which.
-            let subclassed = unsafe {
-                let ok = SetWindowSubclass(view.handle, Some(record), 3149, 0).as_bool();
-                SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
-                let _ = RemoveWindowSubclass(view.handle, Some(record), 3149);
-                ok
-            };
-            let took = started.elapsed();
-            let received = RECEIVED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+            let subclassed =
+                unsafe { SetWindowSubclass(view.handle, Some(record), 3149, 0) }.as_bool();
+            let visible_before = unsafe { IsWindowVisible(view.handle) }.as_bool();
+            let started = std::time::Instant::now();
+            // The update region is read right after the send returns, before anything else runs
+            // (removing the subclass, taking the record), so the observation point is the same
+            // as without the recording.
             let mut update = RECT::default();
-            let dirty = unsafe { GetUpdateRect(view.handle, Some(&mut update), false) }.as_bool();
+            let dirty = unsafe {
+                SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
+                GetUpdateRect(view.handle, Some(&mut update), false)
+            }
+            .as_bool();
+            let took = started.elapsed();
+            unsafe {
+                let _ = RemoveWindowSubclass(view.handle, Some(record), 3149);
+            }
+            let received = RECEIVED.with(|r| r.borrow_mut().take()).unwrap_or_default();
             if !dirty {
-                let visible = unsafe { IsWindowVisible(view.handle) }.as_bool();
+                let visible_after = unsafe { IsWindowVisible(view.handle) }.as_bool();
+                let surroundings = desktop_surroundings();
                 // Empty after `WM_SIZE`: blame `WM_SIZE` only if a direct invalidation still lands.
                 let control = accumulates(view.handle);
                 log.push(format!(
                     "WM_SIZE left the region empty; control {} (received {received:x?} in \
-                     {took:?}, subclassed {subclassed}, visible {visible})",
+                     {took:?}, subclassed {subclassed}, visible {visible_before} -> \
+                     {visible_after}, {surroundings})",
                     if control { "accumulated" } else { "dead too" }
                 ));
                 return if control { Some(None) } else { None };
