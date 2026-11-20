@@ -255,7 +255,7 @@ sequenceDiagram
     alt Dialog completed (success)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: Initialize the FS, start the timer (SetTimer)<br/>→ LayoutController::restore_active_pane_focus()
+        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS, start the timer (SetTimer)<br/>→ LayoutController::restore_active_pane_focus()
     else Dialog completed (failure)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
@@ -292,7 +292,7 @@ sequenceDiagram
         UI->>UI: StatusUiController::update_status_bar()
     else Failure
         T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(service, err))
-        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs() (set the FS handle to None)<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()
+        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs() (set the FS handle to None)<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()<br/>→ Post HeldFsChanged(SessionLost) to the other windows (their cloud status icons, #3141)
     else No refresh needed
         T->>T: (do nothing)
     end

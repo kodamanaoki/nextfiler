@@ -126,7 +126,9 @@ It used to be that the search side wrote directly with `set_text` and made other
 
 ### Part 1 (owner-draw)
 
-`CloudStatusIcons` draws the connection-state icons of the cloud services right-aligned. It manages the 5 services M365 / OneDrive (personal) / Google Drive / Dropbox / Box, and draws only the connected ones. The tooltip shows the connected user name, and when it cannot be obtained it shows just "Connected" (`status-*-connected` / `status-*-connected-anonymous`).
+`CloudStatusIcons` draws the connection-state icons of the cloud services right-aligned. It manages the 6 services M365 / OneDrive (personal) / Google Drive / Dropbox / Box / pCloud, and draws only the connected ones. The tooltip shows the connected user name, and when it cannot be obtained it shows just "Connected" (`status-*-connected` / `status-*-connected-anonymous`).
+
+The sign-in state is shared by every window, so a sign-in, a sign-out (the menu or a credentials change in the settings) and a session lost to a failed background token refresh refresh the icons of **every window**, not only the one where it happened: the window where it happened posts `AppMessage::HeldFsChanged` (`SignedIn` / `LoggedOut` / `SessionLost`) to the others, and `FsInvalidationController::apply` refreshes their status bar (#3141).
 
 ---
 

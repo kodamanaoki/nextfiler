@@ -74,6 +74,28 @@ impl CloudStatusIcons {
         })
     }
 
+    /// An instance with no status bar, tooltip or icons, for tests that check whether a window
+    /// refreshes its connection state (#3141). `update_state` still records `connected`; the
+    /// empty status-bar part makes it skip the layout.
+    #[cfg(test)]
+    pub(crate) fn detached_for_test(connected: [bool; ICON_COUNT]) -> Self {
+        Self {
+            status_bar: HWND::default(),
+            icons: [None; ICON_COUNT],
+            tooltip: HWND::default(),
+            icon_size: 0,
+            icon_rects: [RECT::default(); ICON_COUNT],
+            connected,
+            tooltip_texts: std::array::from_fn(|_| vec![0u16]),
+        }
+    }
+
+    /// The connection state of each icon as last refreshed, in the order of the type comment.
+    #[cfg(test)]
+    pub(crate) fn connected(&self) -> [bool; ICON_COUNT] {
+        self.connected
+    }
+
     pub fn on_dpi_change(&mut self, dpi: u32) {
         for icon in self.icons.iter().flatten() {
             unsafe {

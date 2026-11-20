@@ -247,6 +247,12 @@ unsafe fn handle_token_refresh_failed(
         // changes
         StatusUiController::update_status_bar(state);
     }
+    // The cleared file system and the lost token are shared, so the other windows' icons must
+    // follow too; only the window that ran the refresh (the primary one, or the window promoted
+    // to primary if it closed meanwhile) gets here (#3141).
+    crate::presentation::windows::window_state::FsInvalidationController::notify_session_lost(
+        hwnd, service,
+    );
     LRESULT(0)
 }
 
@@ -666,7 +672,8 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // Another window released or replaced a shared connection / cloud file system (#3058).
+            // Another window released or replaced a shared connection / cloud file system (#3058),
+            // or a cloud sign-in state changed there (#3141).
             AppMessage::HeldFsChanged { change } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::FsInvalidationController::apply(
@@ -1386,6 +1393,11 @@ pub unsafe fn handle(
     /// OneDrive for Business is included in the SharePoint sign-in, so a standalone LoginSuccess
     /// never arrives.
     fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
+        // The authentication service is shared, so the other windows are signed in too, but only
+        // this window handles `LoginSuccess`; their cloud status icons follow by the post (#3141).
+        crate::presentation::windows::window_state::FsInvalidationController::notify_signed_in(
+            hwnd, service,
+        );
         match service {
             ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
             ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
@@ -3217,4 +3229,66 @@ unsafe fn open_file_type_summary(
     };
     // Stage 2. No borrow is alive.
     file_type_summary_dialog::show(hwnd, all, selected, ui_font);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle;
+    use crate::domain::auth::ServiceType;
+    use crate::domain::error::AppError;
+    use crate::presentation::windows::main_window::app_message::{AppMessage, WM_APP_DISPATCH};
+    use crate::presentation::windows::window_state::fs_invalidation_controller::take_posted_for_test;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+
+    /// The window that receives the message; the test ledger of open windows also lists `HWND(2)`.
+    const ORIGIN: HWND = HWND(1 as _);
+    const OTHER: HWND = HWND(2 as _);
+
+    /// Delivers `message` to [`handle`] as the message loop would (`WM_APP_DISPATCH` carrying the
+    /// boxed message) for a window whose state is already gone (null), and returns the changes
+    /// posted to the other windows in `Debug` form.
+    fn dispatch(message: AppMessage) -> Vec<(HWND, String)> {
+        take_posted_for_test();
+        let lparam = LPARAM(Box::into_raw(Box::new(message)) as isize);
+        unsafe {
+            handle(
+                ORIGIN,
+                WM_APP_DISPATCH,
+                WPARAM(0),
+                lparam,
+                std::ptr::null_mut(),
+            )
+        };
+        take_posted_for_test()
+            .into_iter()
+            .map(|(hwnd, message)| match message {
+                AppMessage::HeldFsChanged { change } => (hwnd, format!("{change:?}")),
+                _ => panic!("only HeldFsChanged is posted"),
+            })
+            .collect()
+    }
+
+    /// **A sign-in is announced to the other windows** (#3141). Only the window that ran the
+    /// sign-in handles `LoginSuccess`; if the post is dropped from that handler (or moved behind
+    /// its state checks), the other windows' cloud status icons stay off.
+    #[test]
+    fn login_success_announces_the_sign_in_to_the_other_windows() {
+        assert_eq!(
+            dispatch(AppMessage::LoginSuccess(ServiceType::Dropbox)),
+            vec![(OTHER, "SignedIn(Dropbox)".to_string())]
+        );
+    }
+
+    /// **A session lost to a failed background token refresh is announced to the other windows**
+    /// (#3141). Only the window that ran the refresh handles `TokenRefreshFailed`.
+    #[test]
+    fn token_refresh_failure_announces_the_lost_session_to_the_other_windows() {
+        let err = AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
+            "error-detail-token-refresh-failed",
+        ));
+        assert_eq!(
+            dispatch(AppMessage::TokenRefreshFailed(ServiceType::Box, err)),
+            vec![(OTHER, "SessionLost(Box)".to_string())]
+        );
+    }
 }
