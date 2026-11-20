@@ -156,9 +156,13 @@ command line written in `command` is too long (the Windows limit is 32,767 chara
 case NextFiler does not fall back to opening it with the association either**, because then you
 could not tell whether the setting is not taking effect or the command line is too long.
 
-If `Ctrl+U` shows "No external command matches the selected items", the `patterns` of the registered
-external commands do not match the names of the selected items. If you delete `patterns`, the
-command always appears.
+If `Ctrl+U` shows "No external command matches the selected items", no registered external command
+matches the selected items. A command is offered only when its `patterns` match the name of the item
+at the cursor **and** its `when` condition (for example `type:image`) matches every marked item (the
+item at the cursor when nothing is marked). Deleting `patterns` alone does not make it appear while
+`when` still excludes the items. A `when` that uses photo or song information (`width:`, `taken:`
+and the like) does not match an item whose information the list has not read yet. Check both
+([Registering external commands](configuration.md#registering-external-commands)).
 
 ## A key I assigned does not work
 
@@ -193,7 +197,7 @@ How deletion is handled differs by service.
 | Local | Deleted permanently | Can be undone (when sent to the Recycle Bin) |
 | WebDAV / SFTP / FTP / S3 | Deleted permanently | A normal delete (`Delete`) sets the item aside in Virtual Trash, so it can be undone. `Shift+Delete`, and a delete when the retention days is `0`, are permanent and cannot be undone. When you apply a normal delete to an item that exceeds the size limit of Virtual Trash, it **stops with an error without deleting anything** ([Virtual Trash](configuration.md#keeping-items-deleted-where-there-is-no-recycle-bin-virtual-trash)). However, for Nextcloud / ownCloud connected over WebDAV, deletion goes into the server-side trash, so Undo cannot restore it (restore it from the web interface) |
 | Network shares (SMB), removable drives | Deleted permanently | As with WebDAV and the others, a normal delete sets the item aside in Virtual Trash, so it can be undone |
-| MTP devices (phones, cameras) | Deleted permanently | **Cannot be undone** (a normal delete is also permanent) |
+| MTP devices (phones, cameras) | Deleted permanently | As with WebDAV and the others, a normal delete sets the item aside in Virtual Trash, so it can be undone |
 | Seafile | Goes into the library's trash | **Cannot be undone** (it goes into the library's trash, so restore it from Seafile's web interface) |
 | Google Drive | Deleted permanently | Can be undone (for a normal delete) |
 | OneDrive (personal) / Box | Goes into the service's trash | Can be undone (for a normal delete) |

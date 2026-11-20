@@ -56,8 +56,9 @@ sign in again.
 
 Double-click `nextfiler.exe`. The configuration file is created automatically on the first launch.
 
-On the first launch, Windows SmartScreen may show a warning. Check the publisher information and
-then run it.
+On the first launch, Windows SmartScreen may show a warning. `nextfiler.exe` is not digitally
+signed, so the publisher is shown as unknown. If you downloaded it from the official Releases page,
+choose "More info" and then "Run anyway".
 
 ## The configuration file and the files created next to it
 
@@ -146,8 +147,11 @@ never erases yours).
 
 ## Uninstalling
 
-1. If you turned on "Start NextFiler when I sign in to Windows" under *General > Startup* in the
-   Settings dialog, turn it off and press "OK".
+1. In the Settings dialog, turn off the following if you turned them on, and press "OK":
+   - "Start NextFiler when I sign in to Windows" under *General > Startup*
+   - "Add to the File Explorer context menu" under *General > Explorer integration* (otherwise the
+     "Open with NextFiler" entry stays in File Explorer's right-click menu and points to an
+     executable that no longer exists)
 2. Quit NextFiler.
 3. Delete the folder where you placed `nextfiler.exe`, along with everything in it (the
    configuration file, tags, tab sets, the operation log and Virtual Trash's set-aside folder go
@@ -155,6 +159,14 @@ never erases yours).
 4. Delete the `%APPDATA%\nextfiler\` folder. If you have ever connected to cloud storage or a
    network, [the items described above](#stored-on-the-pc-appdatanextfiler) remain there.
 
-The registry is used only if you turned on starting at sign-in (the value `NextFiler` is written to
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). If you turned it off in step 1, there is
-nothing else to remove.
+The registry is used only by the two settings in step 1, and only for your user account:
+
+- Starting at sign-in writes the value `NextFiler` to
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Explorer integration writes the `NextFiler` key under `shell` of
+  `HKCU\Software\Classes\Directory`, `HKCU\Software\Classes\Directory\Background` and
+  `HKCU\Software\Classes\Drive`.
+
+If you turned both off in step 1, there is nothing else to remove. If you already deleted NextFiler
+and the right-click entry remains, remove it with the commands in
+["Open with NextFiler" in File Explorer](configuration.md#open-with-nextfiler-in-file-explorer).
