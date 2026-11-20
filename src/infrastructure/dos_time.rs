@@ -7,6 +7,9 @@
 //! If it were treated as UTC, the display side (`item_model`) would convert it again to
 //! `DateTime<Local>` and the time would look ahead by the time zone offset.
 //!
+//! The `VT_DATE` of a WPD (MTP) device is the same kind of zone-less wall clock and goes through
+//! [`dos_local_to_system_time`] as well (#3062).
+//!
 //! Formats whose source data is UTC-based, such as 7z (Windows FILETIME), tar / gz (Unix epoch
 //! seconds) and ISO (with a GMT offset), are out of scope; each provider handles them as they are.
 
