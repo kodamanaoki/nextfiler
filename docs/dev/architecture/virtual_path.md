@@ -476,7 +476,7 @@ relative, so the judgment is held by `virtual_path::unc_server_root` and handled
 |------|--------|
 | `Physical("C:\foo\bar.txt")` | `Some("bar.txt")` |
 | `Physical(r"\\wsl.localhost\Ubuntu")` | `Some("Ubuntu")` — `Path::file_name()` is `None` for a UNC share root, so only WSL falls back to the distribution name (#658) |
-| `Physical("C:\")` / `Physical(r"\\server\share")` | `None` — a root has no name. Consumers (breadcrumbs, tab names, etc.) fall back to `address_bar_path()` (#2107) |
+| `Physical("C:\")` / `Physical(r"\\server\share")` | `None` — a root has no name. Consumers (breadcrumbs, tab names, etc.) fall back to `address_bar_path()` (#2107). The one exception is the breadcrumb segment of a share root right below its own server segment, which shows the share name alone (`Network > SERVER > Share`, #3060; `breadcrumb::build_segments` decides it from the neighbor) |
 | `Archive { internal: "" }` | The archive file name (e.g. `"archive.zip"`) |
 | `Archive { internal: "folder/file.txt" }` | `Some("file.txt")` |
 | `Shell("::{GUID}")` | Returns everything after the last `\` as a simple display name (the whole parsing name if there is no separator). The exact virtual folder name is obtained separately with the shell API |
