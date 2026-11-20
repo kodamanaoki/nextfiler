@@ -13675,8 +13675,8 @@ mod tests {
     /// history.
     #[test]
     fn a_second_recycle_bin_shell_op_inside_the_shell_dialog_is_refused() {
-        use crate::tests::modal_pump::{deliver_pending, installed_state};
         use crate::tests::mocks::MockFileSystem;
+        use crate::tests::modal_pump::{deliver_pending, installed_state};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         for outer in ["delete", "restore", "empty"] {
