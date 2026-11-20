@@ -12,6 +12,22 @@ pub struct AuthService {
     current_token: Mutex<Option<AuthToken>>,
 }
 
+/// Whether a debug build is told to fail the on-demand token refresh (#3151).
+///
+/// `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` names a file; **while that file exists**, the
+/// on-demand routes treat the token as due for a refresh and fail it without contacting the
+/// provider. A file rather than the variable itself, so the failure can be switched on after
+/// several windows are open. The stored token is left alone (the on-demand failure only drops
+/// the in-memory one), and the background refresh and the session restore at startup are not
+/// affected — the restore clears the storage when its refresh fails.
+fn debug_refresh_forced_to_fail() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(flag) = std::env::var_os("NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG") {
+        return std::path::Path::new(&flag).exists();
+    }
+    false
+}
+
 impl AuthService {
     pub fn new(
         provider: Arc<dyn AuthTokenProvider>,
@@ -103,16 +119,30 @@ impl AuthService {
         Ok(guard.as_ref().is_some_and(|t| !t.is_expired()))
     }
 
+    /// The refresh of the on-demand routes ([`get_access_token`](Self::get_access_token) and
+    /// [`force_refresh`](Self::force_refresh)). Debug builds can make it fail without contacting
+    /// the provider (see [`debug_refresh_forced_to_fail`]).
+    fn refresh_on_demand(&self, refresh_token: &str) -> Result<AuthToken, AppError> {
+        if debug_refresh_forced_to_fail() {
+            return Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                "error-detail-token-refresh-failed",
+                "forced by NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG",
+            )));
+        }
+        self.provider
+            .refresh(&self.config_snapshot(), refresh_token)
+    }
+
     /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
         let mut guard = self.lock_token()?;
         if let Some(ref token) = *guard {
-            if !token.needs_refresh() {
+            if !token.needs_refresh() && !debug_refresh_forced_to_fail() {
                 return Ok(token.access_token.clone());
             }
             // Attempt a refresh
             if let Some(ref rt) = token.refresh_token {
-                match self.provider.refresh(&self.config_snapshot(), rt) {
+                match self.refresh_on_demand(rt) {
                     Ok(new_token) => {
                         let _ = self.storage.save(&new_token);
                         let at = new_token.access_token.clone();
@@ -148,10 +178,7 @@ impl AuthService {
             }
         };
         if let Some(refresh_token) = rt {
-            match self
-                .provider
-                .refresh(&self.config_snapshot(), &refresh_token)
-            {
+            match self.refresh_on_demand(&refresh_token) {
                 Ok(new_token) => {
                     let _ = self.storage.save(&new_token);
                     let at = new_token.access_token.clone();
