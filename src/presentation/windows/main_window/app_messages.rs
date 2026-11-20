@@ -248,7 +248,8 @@ unsafe fn handle_token_refresh_failed(
         StatusUiController::update_status_bar(state);
     }
     // The cleared file system and the lost token are shared, so the other windows' icons must
-    // follow too; only the window that owns the refresh timer gets here (#3141).
+    // follow too; only the window that ran the refresh (the primary one, or the window promoted
+    // to primary if it closed meanwhile) gets here (#3141).
     crate::presentation::windows::window_state::FsInvalidationController::notify_session_lost(
         hwnd, service,
     );

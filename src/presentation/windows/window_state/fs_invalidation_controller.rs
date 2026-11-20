@@ -1009,24 +1009,47 @@ mod tests {
         assert_eq!(cloud_icons_of(&other), [false; 6]);
     }
 
-    /// **Signing in, and losing a session to a failed token refresh, in one window refresh the
-    /// cloud status icons of the other windows** (#3141). Only the window that ran the sign-in
-    /// handles `LoginSuccess`, and only the one that owns the refresh timer handles
-    /// `TokenRefreshFailed`.
+    /// **Signing in in one window lights the cloud status icon in the other windows** (#3141).
+    /// Only the window that ran the sign-in handles `LoginSuccess`; the other window reads the
+    /// shared, now signed-in authentication service only when the post makes it refresh.
     #[test]
-    fn sign_in_and_session_loss_refresh_the_cloud_status_icons_of_every_window() {
-        for notify in [
-            FsInvalidationController::notify_signed_in,
-            FsInvalidationController::notify_session_lost,
-        ] {
-            take_posted();
-            let mut other = window_with_stale_cloud_icons();
+    fn sign_in_lights_the_cloud_status_icon_of_every_window() {
+        use crate::application::auth_services::AuthServices;
+        use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+        take_posted();
+        let mut other = create_test_state();
+        let mut signed_in = AuthServices::new();
+        signed_in.insert(
+            ServiceType::Dropbox,
+            auth_service_with_token("token", ServiceType::Dropbox),
+        );
+        other.services.auth_services = Arc::new(signed_in);
+        other.ui.ui_components.cloud_status_icons =
+            Some(CloudStatusIcons::detached_for_test([false; 6]));
 
-            notify(ORIGIN, ServiceType::Dropbox);
-            deliver_posted(&mut other);
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::Dropbox);
+        deliver_posted(&mut other);
 
-            assert_eq!(cloud_icons_of(&other), [false; 6]);
-        }
+        assert_eq!(
+            cloud_icons_of(&other),
+            [false, false, false, true, false, false],
+            "the Dropbox icon (the fourth) is lit"
+        );
+    }
+
+    /// **Losing a session to a failed token refresh in one window turns the cloud status icon off
+    /// in the other windows** (#3141). Only the primary window runs the background refresh and
+    /// handles `TokenRefreshFailed`.
+    #[test]
+    fn session_loss_refreshes_the_cloud_status_icons_of_every_window() {
+        take_posted();
+        let mut other = window_with_stale_cloud_icons();
+
+        FsInvalidationController::notify_session_lost(ORIGIN, ServiceType::Dropbox);
+        deliver_posted(&mut other);
+
+        assert_eq!(cloud_icons_of(&other), [false; 6]);
     }
 
     /// A sign-in and a lost session are posted to every other window and not to the one where
