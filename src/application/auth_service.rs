@@ -237,20 +237,20 @@ impl AuthService {
     /// and returns the cause to announce if it did; nothing happens if the token has moved on
     /// meanwhile (#3151).
     ///
-    /// A `Rejected` refresh (`invalid_grant`, ...) also **clears the storage** (#3174): it proves
-    /// the refused refresh token dead, and since the restore at startup no longer refreshes (it
-    /// loads the stored token as it is), the running refreshes are the only place that learns of
-    /// it; kept on disk, every startup would show the service as signed in until its first use
-    /// failed again. A `Declined` one keeps the storage: the refresh token may still be valid
-    /// (#3173).
+    /// A `Rejected` refresh (`invalid_grant`: the refresh token itself is dead) also **clears the
+    /// storage** (#3174): since the restore at startup no longer refreshes (it loads the stored
+    /// token as it is), the running refreshes are the only place that learns of it; kept on disk,
+    /// every startup would show the service as signed in until its first use failed again. A
+    /// `Declined` one keeps the storage: the refresh token may still be valid (#3173) — a
+    /// refusal of the client (`invalid_client`, a client secret not yet updated) included.
     ///
-    /// Only **the refused refresh token** is cleared: the storage is shared by every instance
+    /// Only **the refused refresh token** is cleared
+    /// ([`TokenStorage::clear_if_refresh_token`]): the storage is shared by every instance
     /// (`%APPDATA%\nextfiler`), and another one may have refreshed meanwhile and stored a token
     /// that works — with a single-use refresh token (Box) that is exactly what makes this one's
-    /// refresh token refused. So the storage is read first and cleared only while it still holds
-    /// `refused_refresh_token`. In this process the check and the clear run under the token lock,
-    /// like every write of the storage, so a sign-in stored meanwhile is never cleared; across
-    /// processes a save landing between the read and the clear is not excluded.
+    /// refresh token refused. The DPAPI storage runs that check-and-clear and every save under
+    /// one lock across processes; in this process both also run under the token lock, so a
+    /// sign-in stored meanwhile is never cleared.
     ///
     /// `refused_refresh_token` is `None` when no refresh token was sent — a failure forced by
     /// `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG`: only the memory is dropped, since the storage is
@@ -272,27 +272,21 @@ impl AuthService {
             // Declined: the session ends, the stored sign-in stays.
             _ if !dead => {}
             None => log::warn!("Refused refresh forced by the debug flag: the storage is kept"),
-            Some(refused) => {
-                let stored_is_refused = self
-                    .storage
-                    .load()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|t| t.refresh_token.as_deref() == Some(refused));
-                if stored_is_refused {
-                    log::warn!(
-                        "{:?} token refresh was refused; clearing the stored token",
-                        self.config_snapshot().service_type
-                    );
-                    let _ = self.storage.clear();
-                } else {
-                    log::warn!(
-                        "{:?} token refresh was refused, but the storage holds another token; it \
-                         is kept",
-                        self.config_snapshot().service_type
-                    );
-                }
-            }
+            Some(refused) => match self.storage.clear_if_refresh_token(refused) {
+                Ok(true) => log::warn!(
+                    "{:?} token refresh was refused; the stored token was cleared",
+                    self.config_snapshot().service_type
+                ),
+                Ok(false) => log::warn!(
+                    "{:?} token refresh was refused, but the storage holds another token; it is \
+                     kept",
+                    self.config_snapshot().service_type
+                ),
+                Err(e) => log::warn!(
+                    "{:?} token refresh was refused; clearing the stored token failed: {e}",
+                    self.config_snapshot().service_type
+                ),
+            },
         }
         Ok(Some(cause))
     }

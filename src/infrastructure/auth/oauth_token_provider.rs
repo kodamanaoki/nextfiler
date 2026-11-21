@@ -41,11 +41,13 @@ enum ImplicitRequest {
     Done(CallbackOutcome),
 }
 
-/// The OAuth error codes of a token endpoint that definitively refuse a refresh (RFC 6749 §5.2):
-/// the refresh token is invalid, expired or revoked, or the client is not accepted. Any other code
-/// keeps the stored token (#3167).
-const REFRESH_REJECTION_CODES: &[&str] =
-    &["invalid_grant", "invalid_client", "unauthorized_client"];
+/// The OAuth error codes of a token endpoint that prove **the refresh token itself** dead (RFC
+/// 6749 §5.2: invalid, expired or revoked): the only answer that clears the stored token (#3167,
+/// #3174). A refusal of the client (`invalid_client`, `unauthorized_client`) is not one: the
+/// client credentials can be put right (a client secret not yet updated in the settings) and the
+/// same refresh token then works, so it is [`RefreshError::Declined`] and the token is kept
+/// (#3174 review).
+const REFRESH_REJECTION_CODES: &[&str] = &["invalid_grant"];
 
 /// The OAuth error codes that say the endpoint cannot answer **for now** (RFC 6749 §4.1.2.1):
 /// the same refresh may succeed later, so a running session is kept (#3173). Any other code that
@@ -1015,8 +1017,10 @@ mod tests {
         ));
     }
 
+    // A refusal of the client, not of the refresh token: fixing the client credentials makes the
+    // same refresh token work again, so the stored token must not be cleared (#3174 review).
     #[tokio::test]
-    async fn test_exchange_refresh_token_classifies_invalid_client_as_rejected() {
+    async fn test_exchange_refresh_token_classifies_invalid_client_as_declined() {
         let err = exchange_against(
             401,
             "application/json",
@@ -1024,11 +1028,11 @@ mod tests {
         )
         .await;
 
-        assert!(err.is_rejected(), "{err}");
+        assert!(matches!(err, RefreshError::Declined(_)), "{err}");
     }
 
     #[tokio::test]
-    async fn test_exchange_refresh_token_classifies_unauthorized_client_as_rejected() {
+    async fn test_exchange_refresh_token_classifies_unauthorized_client_as_declined() {
         let err = exchange_against(
             400,
             "application/json",
@@ -1036,7 +1040,7 @@ mod tests {
         )
         .await;
 
-        assert!(err.is_rejected(), "{err}");
+        assert!(matches!(err, RefreshError::Declined(_)), "{err}");
     }
 
     // Only a string `error` is an OAuth error code; an object (the shape of Graph API errors) is

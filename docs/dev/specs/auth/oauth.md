@@ -200,8 +200,9 @@ POST to the token endpoint
     ├─ JSON has `error`
     │       ├─ status is 5xx or 429, or `error` is
     │       │  temporarily_unavailable / server_error ──────────────→ Err(Unavailable)
-    │       ├─ `error` is invalid_grant / invalid_client / unauthorized_client ──→ Err(Rejected)
-    │       └─ otherwise (interaction_required, invalid_scope, a non-string `error`) ──→ Err(Declined)
+    │       ├─ `error` is invalid_grant ──────────────────────────────→ Err(Rejected)
+    │       └─ otherwise (invalid_client, unauthorized_client, interaction_required,
+    │          invalid_scope, a non-string `error`) ───────────────────→ Err(Declined)
     │
     ├─ status is not 2xx (no OAuth `error`) ────────→ Err(Unavailable)
     │
@@ -215,8 +216,11 @@ POST to the token endpoint
 In either case, the user information is then fetched again (ignored on failure) and a new `AuthToken` is returned.
 
 The failure is a `RefreshError` (`domain::auth`) so that the caller can tell a dead refresh token
-from an unreachable endpoint (#3167). `Rejected` is reserved for the RFC 6749 §5.2 codes in
-`REFRESH_REJECTION_CODES`, and only it deletes the stored token. `Unavailable` — a failure to
+from an unreachable endpoint (#3167). `Rejected` is reserved for the RFC 6749 §5.2 code in
+`REFRESH_REJECTION_CODES` that proves the refresh token itself dead (`invalid_grant`), and only it
+deletes the stored token. A refusal of the client (`invalid_client`, `unauthorized_client`) is
+`Declined`: once the client credentials are put right (a client secret not yet updated), the same
+refresh token works again (#3174). `Unavailable` — a failure to
 drive the request at all, a 5xx or 429, or a code in `REFRESH_TRANSIENT_CODES` — means the same
 request may succeed later, and only it keeps a running session (#3173). `Declined` is any other
 answer with an `error`: the stored token is kept, but a running session ends, because retrying

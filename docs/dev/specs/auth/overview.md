@@ -207,9 +207,13 @@ token.
 A refusal clears the storage **only while it still holds the refused refresh token**. The storage
 is shared by every instance, and another one may have refreshed first and stored a token that
 works — with a single-use refresh token (Box), that refresh is exactly what gets this one's
-refused. Within one process the check and the clear run under the token lock, like every write of
-the storage (sign-in and sign-out included), so a sign-in stored meanwhile is never cleared;
-across processes a save landing between the check and the clear is not excluded.
+refused. The check and the clear (`TokenStorage::clear_if_refresh_token`) run under a named mutex
+per storage key that every save takes too, so across processes a token another instance stores
+is either cleared before it lands (and then lands) or seen by the check and kept; within one
+process they also run under the token lock, like every write of the storage (sign-in and sign-out
+included). Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+`unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
+works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
 Before #3174 the restore refreshed an expired token itself, synchronously on the main thread before
 the first window and one service after another. A network that dropped packets without an answer
