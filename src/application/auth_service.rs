@@ -506,39 +506,79 @@ impl AuthService {
         }
     }
 
+    /// What [`get_access_token`](Self::get_access_token) does with a token that has **no refresh
+    /// token** (pCloud, or a Microsoft token issued without `offline_access`) (#3162). `guard` is
+    /// the token lock, holding that token; it is released before the loss is announced.
+    ///
+    /// Nothing can renew it, so being due for a refresh means nothing: it is handed out until it
+    /// actually expires, as the background refresh keeps it (#3142) and as `is_authenticated`
+    /// counts it. Refusing it for the last 10 minutes failed every operation with "not signed in"
+    /// while the status icon still read "connected". Once it has expired it is dropped from memory
+    /// (the restore at startup clears the dead stored one) and the loss is announced once, as a
+    /// refused refresh announces it (#3151).
+    ///
+    /// The expiry is checked and the token dropped **under the one token lock** that read it, so
+    /// a route that drops it concurrently (the background refresh) finds it gone and reports
+    /// nothing, and vice versa. Not through `replace_if_current`: it takes `storage_writes`, which
+    /// a sign-in of the same service holds while its save waits for another instance's storage
+    /// lock, and this drop writes no storage — the file operation would wait there, with no
+    /// error and no announcement, for as long as that instance held the lock (#3162 review).
+    fn serve_without_refresh_token(
+        &self,
+        mut guard: MutexGuard<'_, Option<AuthToken>>,
+    ) -> Result<String, AppError> {
+        match &*guard {
+            Some(token) if !token.is_expired() => return Ok(token.access_token.clone()),
+            Some(_) => *guard = None,
+            None => {
+                return Err(AppError::AuthenticationError(ErrorDetail::key(
+                    "error-detail-not-signed-in",
+                )));
+            }
+        }
+        drop(guard);
+        let lapsed =
+            AppError::AuthenticationError(ErrorDetail::key("error-detail-no-refresh-token"));
+        self.notify_session_lost(&lapsed);
+        Err(lapsed)
+    }
+
     /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
         {
             let guard = self.lock_token()?;
-            if let Some(token) = &*guard
-                && !token.needs_refresh()
-                && !debug_refresh_forced()
-            {
-                return Ok(token.access_token.clone());
-            }
-        }
-        // Due for a refresh: one at a time, and decided again on the token found after the gate
-        // (a refresh that ran while this one waited has already renewed it).
-        let seen_unavailable = self.unavailable_count();
-        let _gate = self.lock_refresh_gate();
-        let (rt, refreshed_access_token) = {
-            let guard = self.lock_token()?;
             match &*guard {
+                // No refresh to wait for at the gate (#3162).
+                Some(token) if token.refresh_token.is_none() => {
+                    return self.serve_without_refresh_token(guard);
+                }
                 Some(token) if !token.needs_refresh() && !debug_refresh_forced() => {
                     return Ok(token.access_token.clone());
                 }
-                Some(token) => (token.refresh_token.clone(), token.access_token.clone()),
+                _ => {}
+            }
+        }
+        // Due for a refresh: one at a time, and decided again on the token found after the gate
+        // (a refresh that ran while this one waited has already renewed it, or a new sign-in
+        // replaced it — possibly with a token that has no refresh token).
+        let seen_unavailable = self.unavailable_count();
+        let _gate = self.lock_refresh_gate();
+        let (refresh_token, refreshed_access_token) = {
+            let guard = self.lock_token()?;
+            match &*guard {
+                Some(token) => match &token.refresh_token {
+                    None => return self.serve_without_refresh_token(guard),
+                    Some(_) if !token.needs_refresh() && !debug_refresh_forced() => {
+                        return Ok(token.access_token.clone());
+                    }
+                    Some(rt) => (rt.clone(), token.access_token.clone()),
+                },
                 None => {
                     return Err(AppError::AuthenticationError(ErrorDetail::key(
                         "error-detail-not-signed-in",
                     )));
                 }
             }
-        };
-        let Some(refresh_token) = rt else {
-            return Err(AppError::AuthenticationError(ErrorDetail::key(
-                "error-detail-not-signed-in",
-            )));
         };
         // A refresh that ran while this one waited, or a moment ago, could not reach the token
         // endpoint: this one would not either, so it does not send another request (#3173, #3164).
@@ -1350,9 +1390,9 @@ mod tests {
     }
 
     /// A provider that returns a token whose refresh_token is None (expires in 5 minutes)
-    struct MockNoRefreshTokenProvider {
+    pub(super) struct MockNoRefreshTokenProvider {
         /// Whether the token it signs in with has already expired (else it expires in 5 minutes).
-        expired: bool,
+        pub(super) expired: bool,
     }
 
     impl AuthTokenProvider for MockNoRefreshTokenProvider {
@@ -1457,9 +1497,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_access_token_no_refresh_token_returns_error() {
-        // refresh_token=None + needs_refresh()=true → AuthenticationError
+    /// Signs in with [`MockNoRefreshTokenProvider`] and counts the session-lost announcements.
+    fn signed_in_without_refresh_token(expired: bool) -> (AuthService, Arc<Mutex<usize>>) {
         let config = AuthConfig {
             client_id: "c".to_string(),
             client_secret: None,
@@ -1468,18 +1507,73 @@ mod tests {
             service_type: ServiceType::SharePoint,
         };
         let svc = AuthService::new(
-            Arc::new(MockNoRefreshTokenProvider { expired: false }),
+            Arc::new(MockNoRefreshTokenProvider { expired }),
             Arc::new(MockStorage::default()),
             config,
         );
         svc.start_login(None).unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&count);
+        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+        (svc, count)
+    }
 
-        let result = svc.get_access_token();
+    /// **A token without a refresh token is handed out until it expires** (#3162). Refused once
+    /// it was within the 10-minute refresh margin, every operation failed with "not signed in"
+    /// for those 10 minutes while the token still worked and the status icon read "connected".
+    #[test]
+    fn get_access_token_without_refresh_token_returns_it_until_expiry() {
+        let (svc, losses) = signed_in_without_refresh_token(false);
 
-        assert!(
-            matches!(result, Err(AppError::AuthenticationError(_))),
-            "AuthenticationError should be returned when refresh_token is None"
+        assert_eq!(svc.get_access_token().unwrap(), "token");
+        assert_eq!(*losses.lock().unwrap(), 0);
+        assert!(svc.is_authenticated().unwrap());
+    }
+
+    /// **Once a token without a refresh token has expired, the on-demand route drops it and
+    /// announces the loss once** (#3162). Kept instead, the windows kept showing the service as
+    /// connected until the background refresh noticed; announced on every call, each operation
+    /// would tear the windows' file systems down again.
+    #[test]
+    fn get_access_token_without_refresh_token_drops_and_announces_once_at_expiry() {
+        let (svc, losses) = signed_in_without_refresh_token(true);
+
+        match svc.get_access_token() {
+            Err(AppError::AuthenticationError(detail)) => {
+                assert_eq!(detail, ErrorDetail::key("error-detail-no-refresh-token"))
+            }
+            other => panic!("expected the lapsed-token error, got {other:?}"),
+        }
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(!svc.is_authenticated().unwrap());
+
+        assert!(matches!(
+            svc.get_access_token(),
+            Err(AppError::AuthenticationError(_))
+        ));
+        assert_eq!(
+            *losses.lock().unwrap(),
+            1,
+            "announced again on a plain not-signed-in"
         );
+    }
+
+    /// **A lapsed token is reported by whichever route drops it first, and only by it** (#3162).
+    /// The background refresh reports its drop through `TokenRefreshFailed`, the on-demand route
+    /// through the listener; both reporting it would tear the windows down twice.
+    #[test]
+    fn lapsed_token_is_reported_by_one_route_only() {
+        // Background first: the operation that follows announces nothing.
+        let (svc, losses) = signed_in_without_refresh_token(true);
+        assert!(svc.try_background_refresh().is_err());
+        assert!(svc.get_access_token().is_err());
+        assert_eq!(*losses.lock().unwrap(), 0);
+
+        // On demand first: announced once, and the next background tick reports nothing.
+        let (svc, losses) = signed_in_without_refresh_token(true);
+        assert!(svc.get_access_token().is_err());
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(matches!(svc.try_background_refresh(), Ok(false)));
     }
 
     #[test]
@@ -2669,6 +2763,64 @@ mod restore_tests {
         assert_eq!(read, Ok(true), "reading the session waited for the storage");
         reader.join().unwrap();
         assert!(refresher.join().unwrap().unwrap());
+    }
+
+    /// **Dropping a lapsed token without a refresh token does not wait for the storage** (#3162
+    /// review). A sign-in of the same service holds `storage_writes` while its save waits for
+    /// another instance's storage lock; the drop writes no storage, so the file operation must
+    /// still fail at once and announce the loss instead of waiting with it.
+    #[test]
+    fn lapsed_token_without_refresh_token_is_dropped_without_waiting_for_a_sign_in_save() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let svc = Arc::new(AuthService::new(
+            Arc::new(super::tests::MockNoRefreshTokenProvider { expired: true }),
+            Arc::new(StalledSaveStorage {
+                stored: Mutex::new(None),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }),
+            AuthConfig {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+                tenant_id: String::new(),
+                scopes: vec![],
+                service_type: ServiceType::PCloud,
+            },
+        ));
+        let losses = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&losses);
+        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+        // The first sign-in's save goes through: the lapsed token is in memory.
+        release_tx.send(()).unwrap();
+        svc.start_login(None).unwrap();
+        entered_rx.recv().unwrap();
+
+        // A second sign-in stalls in its save, holding `storage_writes`.
+        let signing_in = {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || svc.start_login(None))
+        };
+        entered_rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the sign-in never reached the save");
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let operation = {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || result_tx.send(svc.get_access_token()).unwrap())
+        };
+        let result = result_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
+        release_tx.send(()).unwrap();
+        operation.join().unwrap();
+        signing_in.join().unwrap().unwrap();
+        match result {
+            Ok(Err(AppError::AuthenticationError(detail))) => {
+                assert_eq!(detail, ErrorDetail::key("error-detail-no-refresh-token"))
+            }
+            other => panic!("the operation waited for the sign-in's save: {other:?}"),
+        }
+        assert_eq!(*losses.lock().unwrap(), 1);
     }
 
     /// With no refresh token an expired token cannot come back: it is cleared, as before.
