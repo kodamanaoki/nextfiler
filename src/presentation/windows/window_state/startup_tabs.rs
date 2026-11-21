@@ -68,9 +68,10 @@ pub struct StartupTab {
 }
 
 impl StartupTab {
-    /// A tab with no attributes (unlocked). The entry points other than restore (a new window,
-    /// argv, IPC) always use this — the lock is a state specific to that tab and is not carried
-    /// over when reopening.
+    /// A tab with no attributes (unlocked). The entry points other than restore ("New Window",
+    /// argv, IPC) never carry a lock — it is a state specific to that tab and is not carried over
+    /// when reopening. A `--new-window` argument goes through [`argument`](Self::argument), which
+    /// is this plus the file mark (#3153).
     pub fn unlocked(path: VirtualPath) -> Self {
         Self {
             path,

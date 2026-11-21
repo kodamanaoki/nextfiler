@@ -501,11 +501,12 @@ fn restored_background_tabs_defer_their_first_listing_at_startup() {
     );
 }
 
-/// The tabs of `--new-window <paths>` (`WindowOpen::Tabs`) are not a restored session, so they do
-/// not get the deferred-first-listing mark (#3054, PR#3131 review): a `Settle` of an unregistered
-/// SharePoint URL among them would add it to the registered folders just by switching to it.
+/// Tabs of `WindowOpen::Tabs` built without an argument mark ("New Window" at the current
+/// location, `StartupTab::unlocked`) are not a restored session, so they do not get the
+/// deferred-first-listing mark (#3054). A `--new-window` argument that may name a file does
+/// (`new_window_argument_tabs_defer_a_settle_that_asks_the_kind`, #3153).
 #[test]
-fn new_window_tabs_do_not_defer_their_first_listing() {
+fn unmarked_window_tabs_do_not_defer_their_first_listing() {
     use crate::presentation::windows::window_state::WindowOpen;
     use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
 

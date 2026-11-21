@@ -919,7 +919,8 @@ impl DirectoryListingController {
         // #1405: A failed startup (handed over to the reopen) does not look up the cursor memory —
         // `items` is empty so there is no position to restore, and the reopen's listing
         // (`NavKind::Replace`) will not pass through here again (the memory read in
-        // `handle_list_dir_complete` excludes `Replace`).
+        // `handle_list_dir_complete` excludes `Replace`). A skipped `--new-window` argument
+        // (#3153) reopens with a `Settle` instead, whose completion looks the memory up itself.
         let remembered = if failed {
             None
         } else {

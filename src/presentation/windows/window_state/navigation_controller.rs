@@ -2233,7 +2233,9 @@ impl NavigationController {
     /// discarded with `HWND=0`, and the very reason
     /// [`DirectoryListingController::apply_initial_listing`] carried it over to here is lost.
     ///
-    /// It is `NavKind::Replace`, so the history does not move. [`Navigator::prepare_refresh`]
+    /// It is `NavKind::Replace`, so the history does not move — except for a tab whose first
+    /// listing is deferred (`Tab::deferred_settle`, such as a `--new-window` argument, #3153),
+    /// which `refresh_listing_request` submits as that `Settle`. [`Navigator::prepare_refresh`]
     /// has "if what it holds is a stand-in (`UnresolvedFileSystem`), resolve the FS again", so a
     /// listing can be submitted even from a state where **even the current location's FS cannot
     /// be resolved**, such as an archive that needs a key. The result arrives as usual at

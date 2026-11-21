@@ -241,11 +241,12 @@ impl WindowState {
             // the spelling changes. If this is skipped, a startup that specified `C:\a.zip`
             // always fails with "listing a file as a directory".
             if !matches!(config.startup_location(), StartupLocation::Folder(_)) {
-                // The restored session (#3054). Only here: the tabs of `--new-window <paths>`
-                // (`WindowOpen::Tabs`, built by `make_pane` too) are places handed in from
-                // outside, and a `Settle` of an unregistered SharePoint URL among them would add
-                // it to the registered folders just by switching to it. (An argument that may name
-                // a file is marked in `make_pane` instead, #3153.)
+                // The restored session (#3054). Only here: the tabs of `WindowOpen::Tabs` (built
+                // by `make_pane` too) are not a restored session. A `--new-window` argument that
+                // may name a file is marked in `make_pane` instead (#3153); its `Settle` registers
+                // the place (address history, jump list, a SharePoint library) exactly as the tab
+                // of a plain launch argument does (`open_argument_in_new_tab`), which reversed
+                // the PR#3131 decision to keep those tabs a `Replace`.
                 defer_background_first_listings(&mut pane);
                 return pane;
             }

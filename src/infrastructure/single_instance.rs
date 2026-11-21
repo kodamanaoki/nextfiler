@@ -1079,6 +1079,18 @@ mod tests {
         ] {
             assert!(unknown(arg), "{arg} must be asked");
         }
+        // A SharePoint document can be passed as well, so a SharePoint argument is asked too; its
+        // first listing is then a `Settle` and registers the library like a plain launch argument
+        // does (the decision taken in #3153 over PR#3131's `Replace`).
+        let sharepoint = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
+        assert!(
+            matches!(
+                virtual_path_from_arg(Path::new(sharepoint), no_archives),
+                VirtualPath::SharePoint { .. }
+            ),
+            "precondition: the URL is read as SharePoint"
+        );
+        assert!(unknown(sharepoint), "a SharePoint argument must be asked");
         for arg in [
             r"\\HOST",
             "drives://",
