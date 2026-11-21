@@ -161,7 +161,14 @@ impl EjectController {
                 //   never overlaps the request and makes it be refused as "in use";
                 // - after a successful request the drive is gone and the name cannot be read.
                 let pinned = device_eject::pin_eject_target(&root);
-                let label = capture_label(&root, letter);
+                let captured = capture_label(&root, letter);
+                // The letter is resolved again by the name read, so the name is kept only if the
+                // letter still points to the pinned device afterwards; otherwise it might be
+                // another device's name, and the letter is the honest fallback.
+                let label = match &pinned {
+                    Ok(target) if device_eject::still_points_to(&root, target) => captured,
+                    _ => drive_label(letter, None),
+                };
                 // The `Drop` of a watcher thread does not wait for it to end, so the handles close
                 // late.
                 std::thread::sleep(SETTLE);

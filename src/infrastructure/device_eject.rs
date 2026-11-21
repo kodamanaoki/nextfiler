@@ -24,7 +24,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -395,12 +395,21 @@ pub fn is_ejectable(drive_root: &Path) -> bool {
 ///
 /// A removal re-resolves the drive letter on every attempt (a refusal for being in use is retried),
 /// so if the device were pulled out and another one took over the letter in between, the request
-/// would go to the other device while the toast names the first one. The instance ID
-/// (`USBSTOR\Disk&Ven_…\<serial>&0`) is compared rather than the `DEVINST`, because a `DEVINST`
-/// value can be reused by a node that appears later.
+/// would go to the other device while the toast names the first one. Two things are pinned:
+///
+/// - the device instance ID (`USBSTOR\Disk&Ven_…\<serial>&0`), rather than the `DEVINST`, because
+///   a `DEVINST` value can be reused by a node that appears later;
+/// - the volume GUID name (`\\?\Volume{…}\`), because the instance ID of a device without a
+///   serial number is derived from the port, so the same model swapped in on the same port has
+///   the same ID. The mount manager gives each volume its own GUID, so the swap shows there.
+///
+/// What remains indistinguishable is a byte-identical clone (same model, no serial, same volume)
+/// swapped in on the same port within the few seconds of a removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectTarget {
     device_id: String,
+    /// `None` when the volume has no GUID name (then only the device is compared).
+    volume: Option<String>,
 }
 
 /// The device instance ID of `devinst`. `None` if it cannot be obtained (the node is gone).
@@ -415,33 +424,72 @@ fn device_id_of(devinst: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len])).filter(|id| !id.is_empty())
 }
 
+/// The volume GUID name of the volume mounted at `drive_root` (`E:\`). `None` if it has none.
+fn volume_name_of(drive_root: &Path) -> Option<String> {
+    let root = wide_nul(drive_root.as_os_str());
+    let mut buf = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated UTF-16 and `buf` fits the documented `\\?\Volume{GUID}\`
+    // (49 characters + NUL).
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut buf) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len])).filter(|v| !v.is_empty())
+}
+
+/// The identity of what `drive_root` points to now, given its resolved node.
+fn identify(drive_root: &Path, devinst: u32) -> Option<EjectTarget> {
+    Some(EjectTarget {
+        device_id: device_id_of(devinst)?,
+        volume: volume_name_of(drive_root),
+    })
+}
+
 /// Resolves the device that `drive_root` is on now and pins it for [`request_eject`].
 ///
 /// **I/O that can block. Do not call it from the UI thread (background threads only).**
 pub fn pin_eject_target(drive_root: &Path) -> Result<EjectTarget, EjectError> {
     with_fail_critical_errors(|| {
         let devinst = resolve_inner(drive_root)?;
-        device_id_of(devinst)
-            .map(|device_id| EjectTarget { device_id })
-            .ok_or_else(|| {
-                EjectError::new(
-                    EjectFailure::Other,
-                    format!("no device instance ID for node {devinst}"),
-                )
-            })
+        identify(drive_root, devinst).ok_or_else(|| {
+            EjectError::new(
+                EjectFailure::Other,
+                format!("no device instance ID for node {devinst}"),
+            )
+        })
     })
 }
 
-/// Whether the device the letter resolves to now (`current`) is still the pinned one. Pure.
-fn check_same_target(pinned: &EjectTarget, current: Option<&str>) -> Result<(), EjectError> {
+/// Whether `drive_root` still points to the pinned device and volume (#3061). `false` when it
+/// cannot be resolved any more.
+///
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
+pub fn still_points_to(drive_root: &Path, pinned: &EjectTarget) -> bool {
+    with_fail_critical_errors(|| {
+        resolve_inner(drive_root).is_ok_and(|devinst| {
+            check_same_target(pinned, identify(drive_root, devinst).as_ref()).is_ok()
+        })
+    })
+}
+
+/// Whether what the letter points to now (`current`) is still the pinned device and volume. Pure.
+fn check_same_target(
+    pinned: &EjectTarget,
+    current: Option<&EjectTarget>,
+) -> Result<(), EjectError> {
+    let same_volume = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
     match current {
-        Some(id) if id.eq_ignore_ascii_case(&pinned.device_id) => Ok(()),
+        Some(now)
+            if now.device_id.eq_ignore_ascii_case(&pinned.device_id)
+                && same_volume(&now.volume, &pinned.volume) =>
+        {
+            Ok(())
+        }
         _ => Err(EjectError::new(
             EjectFailure::Other,
-            format!(
-                "the drive letter no longer points to the pinned device {:?} (now {current:?})",
-                pinned.device_id
-            ),
+            format!("the drive letter no longer points to the pinned {pinned:?} (now {current:?})"),
         )),
     }
 }
@@ -455,7 +503,7 @@ fn check_same_target(pinned: &EjectTarget, current: Option<&str>) -> Result<(), 
 pub fn request_eject(drive_root: &Path, pinned: &EjectTarget) -> Result<(), EjectError> {
     with_fail_critical_errors(|| {
         let devinst = resolve_inner(drive_root)?;
-        check_same_target(pinned, device_id_of(devinst).as_deref())?;
+        check_same_target(pinned, identify(drive_root, devinst).as_ref())?;
         let mut veto_type = PNP_VetoTypeUnknown;
         let mut name_buf = [0u16; 260];
         // SAFETY: `veto_type` and `name_buf` stay alive during the call, and the buffer length is
@@ -496,22 +544,51 @@ pub fn request_eject(drive_root: &Path, pinned: &EjectTarget) -> Result<(), Ejec
 mod tests {
     use super::*;
 
-    /// A request goes only to the device the removal was started for. If another device took over
-    /// the letter between attempts, or the pinned node is gone, nothing is requested (#3061).
+    fn target(device_id: &str, volume: Option<&str>) -> EjectTarget {
+        EjectTarget {
+            device_id: device_id.to_string(),
+            volume: volume.map(str::to_string),
+        }
+    }
+
+    /// A request goes only to the device and volume the removal was started for (#3061). Another
+    /// device on the letter, the same model swapped in on the same port (same instance ID, another
+    /// volume), and a node that is gone are all refused without a request.
     #[test]
-    fn check_same_target_accepts_only_the_pinned_device() {
-        let pinned = EjectTarget {
-            device_id: r"USBSTOR\DISK&VEN_A\111&0".to_string(),
+    fn check_same_target_accepts_only_the_pinned_device_and_volume() {
+        let vol_a = r"\\?\Volume{aaaa}\";
+        let pinned = target(r"USBSTOR\DISK&VEN_X\5&1&0", Some(vol_a));
+        let fails = |now: Option<&EjectTarget>| {
+            check_same_target(&pinned, now).map_err(|e| e.failure) == Err(EjectFailure::Other)
         };
-        assert!(check_same_target(&pinned, Some(r"USBSTOR\DISK&VEN_A\111&0")).is_ok());
+        assert!(check_same_target(&pinned, Some(&pinned)).is_ok());
         assert!(
-            check_same_target(&pinned, Some(r"usbstor\disk&ven_a\111&0")).is_ok(),
-            "instance IDs are compared case-insensitively"
+            check_same_target(
+                &pinned,
+                Some(&target(
+                    r"usbstor\disk&ven_x\5&1&0",
+                    Some(r"\\?\volume{AAAA}\")
+                ))
+            )
+            .is_ok(),
+            "IDs and volume names are compared case-insensitively"
         );
-        let other = check_same_target(&pinned, Some(r"USBSTOR\DISK&VEN_B\222&0"));
-        assert_eq!(other.map_err(|e| e.failure), Err(EjectFailure::Other));
-        let gone = check_same_target(&pinned, None);
-        assert_eq!(gone.map_err(|e| e.failure), Err(EjectFailure::Other));
+        assert!(
+            fails(Some(&target(r"USBSTOR\DISK&VEN_Y\9&0", Some(vol_a)))),
+            "another device"
+        );
+        assert!(
+            fails(Some(&target(
+                r"USBSTOR\DISK&VEN_X\5&1&0",
+                Some(r"\\?\Volume{bbbb}\")
+            ))),
+            "same port-derived instance ID, another volume"
+        );
+        assert!(
+            fails(Some(&target(r"USBSTOR\DISK&VEN_X\5&1&0", None))),
+            "the volume vanished"
+        );
+        assert!(fails(None), "the pinned node is gone");
     }
 
     #[test]
