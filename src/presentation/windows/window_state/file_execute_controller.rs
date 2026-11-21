@@ -245,6 +245,11 @@ fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<
 /// The *Properties* verb is not here: its sheet is modeless and the call returns at once
 /// (measured the same day, 74 ms with the sheet still open).
 ///
+/// The warning is not the only way in (#3082): `ShellExecuteExW` dispatches the messages posted to
+/// the calling thread even when it shows nothing — measured on 2026-11-21 with the `edit` verb of
+/// a `.bat` without the Mark of the Web (`NOTEPAD.EXE %1`), 202 posted messages delivered during
+/// an 85 ms call.
+///
 /// **The target is fixed at the time of the press.**
 pub enum ShellLaunch {
     /// The default verb of an item (`X` / Enter / double-click / *Open*, and the local referent
@@ -260,6 +265,9 @@ pub enum ShellLaunch {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pending: super::remote_open_controller::PendingOpenFetch,
     },
+    /// A remote file's fetched copy for editing (#1458), launched through the `edit` verb when no
+    /// `[editor] command` is set (#3082).
+    RemoteEdit(Box<super::remote_edit_controller::RemoteEditLaunch>),
 }
 
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
@@ -487,10 +495,12 @@ impl FileExecuteController {
                     Err(AppError::OperationCancelled),
                 );
             }
+            // A remote edit's launch removes its folder when dropped here.
             return;
         }
         // --- 2. During the shell's dialog: zero borrows ---
         let hwnd = Some(window.0 as isize);
+        let mut remote_edit = None;
         let (launched, toast, refocus) = match launch {
             ShellLaunch::Open { fs, target } => {
                 // The result is not reported (as before #3073). For a command sequence only a
@@ -525,9 +535,16 @@ impl FileExecuteController {
                 // The fetch's completion handler did not move the focus either (as before).
                 (toast.is_some(), toast, false)
             }
+            ShellLaunch::RemoteEdit(launch) => {
+                // The watch, the launch and the cleanup of a failure or a cancel need no state.
+                remote_edit = super::RemoteEditController::start_by_edit_verb(window, *launch);
+                (remote_edit.is_some(), None, false)
+            }
         };
         // --- 3. After the shell returned: take the borrow again ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            // A started remote edit is dropped unregistered, as when the window closes during an
+            // edit (its `Drop` stops the watch and keeps a copy with unsaved changes).
             log::info!(
                 "the window was closed during the shell's security warning; skipping the follow-up"
             );
@@ -535,6 +552,9 @@ impl FileExecuteController {
         };
         if launched {
             super::CommandSequenceController::on_modal_accomplished(state);
+        }
+        if let Some(started) = remote_edit {
+            super::RemoteEditController::register(state, started);
         }
         if let Some(message) = toast {
             super::RemoteOpenController::show_opened_toast(state, message);

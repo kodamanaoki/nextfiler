@@ -62,7 +62,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::core::Owned;
 
 /// The identifier of one editing session (numbered per window).
 pub type RemoteEditId = u64;
@@ -100,6 +101,53 @@ pub struct PendingEditFetch {
     session_dir: PathBuf,
     local: PathBuf,
     digest: Arc<OnceLock<ContentHash>>,
+}
+
+/// A fetched copy waiting to be launched (#3082): numbered, but no watch and no editor yet.
+///
+/// Carried by `ShellLaunch::RemoteEdit` from the fetch's completion handler (which holds
+/// `WindowState`) to the launch through the `edit` verb (which must not). Dropping it without
+/// starting a session removes the folder ([`SessionDirGuard`]) — the window gone before the
+/// delivery, a failed watch, a failed or declined launch.
+pub struct RemoteEditLaunch {
+    id: RemoteEditId,
+    request: RemoteEditRequest,
+    session_dir: SessionDirGuard,
+    local: PathBuf,
+    baseline: ContentHash,
+}
+
+/// A session whose editor was launched, not yet registered with the window.
+pub struct StartedRemoteEdit {
+    id: RemoteEditId,
+    edit: ActiveRemoteEdit,
+}
+
+/// Removes the session folder when dropped, unless it was handed to an [`ActiveRemoteEdit`]
+/// ([`Self::disarm`]), whose own `Drop` decides from then on.
+struct SessionDirGuard(Option<PathBuf>);
+
+impl SessionDirGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for SessionDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take()
+            && let Err(e) = diff_temp::remove_session(&dir)
+            && dir.exists()
+        {
+            log::warn!(
+                "cannot delete the remote-edit temp folder (the startup cleanup will): {dir:?}: {e}"
+            );
+        }
+    }
 }
 
 /// One running editing session.
@@ -268,7 +316,18 @@ impl RemoteEditController {
     /// failure or cancellation, deletes the temporary folder (the generic route has already
     /// reported the failure).
     ///
-    /// The caller (`FileOperationController`) calls it after closing the progress dialog.
+    /// The caller (`FileOperationController`) calls it after closing the progress dialog, **holding
+    /// `&mut WindowState`**. Only what needs the state (numbering the session) is done here:
+    ///
+    /// - With `[editor] command` the editor is launched on the spot ([`Self::start_session`]):
+    ///   `CreateProcessW` shows nothing in this process and pumps no messages.
+    /// - Through the `edit` verb the launch is **posted** ([`ShellLaunch::RemoteEdit`]) and made
+    ///   with no borrow (#3082). `ShellExecuteExW` dispatches the messages posted to this thread
+    ///   while it runs — measured on 2026-11-21 with the plain `NOTEPAD.EXE %1` handler of `.bat`
+    ///   (no Mark of the Web, no dialog): 202 posted messages were delivered during an 85 ms call.
+    ///   A posted `AppMessage` or `WM_CLOSE` would enter `wnd_proc` while this borrow is alive.
+    ///
+    /// [`ShellLaunch::RemoteEdit`]: super::file_execute_controller::ShellLaunch::RemoteEdit
     pub(crate) fn on_fetch_complete(
         state: &mut WindowState,
         window: HWND,
@@ -281,19 +340,100 @@ impl RemoteEditController {
             local,
             digest,
         } = pending;
+        // From here on the folder goes with the guard: every route that drops the launch without
+        // starting a session removes it.
+        let session_dir = SessionDirGuard(Some(session_dir));
         let baseline = match (result, digest.get()) {
             (Ok(()), Some(hash)) => *hash,
-            _ => {
-                let _ = diff_temp::remove_session(&session_dir);
-                return;
-            }
+            _ => return,
         };
 
         let edits = &mut state.ui.remote_edits;
         let id = edits.next_id;
         edits.next_id += 1;
+        let launch = RemoteEditLaunch {
+            id,
+            request,
+            session_dir,
+            local,
+            baseline,
+        };
+
+        match launch.request.command.clone() {
+            Some(command) => {
+                let started = Self::start_session(window, launch, |local| {
+                    crate::infrastructure::external_app_launch::open_in_external_app_tracked(
+                        &command, local,
+                    )
+                    .map(Some)
+                });
+                if let Some(started) = started {
+                    Self::register(state, started);
+                }
+            }
+            None => FileExecuteController::post_shell_launch(
+                window,
+                super::file_execute_controller::ShellLaunch::RemoteEdit(Box::new(launch)),
+            ),
+        }
+    }
+
+    /// Launches the fetched copy through the shell's `edit` verb (the delivery target of
+    /// [`ShellLaunch::RemoteEdit`], called from `FileExecuteController::run_shell_launch` with
+    /// **no borrow of `WindowState`**, #3082). Returns the started session; the caller registers it
+    /// with [`Self::register`] only if the window is still there.
+    ///
+    /// [`ShellLaunch::RemoteEdit`]: super::file_execute_controller::ShellLaunch::RemoteEdit
+    pub(crate) fn start_by_edit_verb(
+        window: HWND,
+        launch: RemoteEditLaunch,
+    ) -> Option<StartedRemoteEdit> {
+        Self::start_session(window, launch, |local| {
+            Self::launch_by_edit_verb(local, window)
+        })
+    }
+
+    /// The `edit` verb itself. `ShellExecuteExW` runs a message loop on this thread, so this is
+    /// called only where no `WindowState` is borrowed (`tests/modal_dialog_borrow_test.rs` counts
+    /// it as an origin).
+    ///
+    /// In a unit test it goes to `test_edit_verb` and never reaches the shell — a test that
+    /// pumps the posted launch would otherwise open a real editor.
+    fn launch_by_edit_verb(local: &Path, window: HWND) -> Result<Option<Owned<HANDLE>>, AppError> {
+        #[cfg(test)]
+        {
+            let _ = window;
+            test_edit_verb::call(local)
+        }
+        #[cfg(not(test))]
+        {
+            crate::infrastructure::local_filesystem::shell_action::shell_edit_tracked(
+                local,
+                Some(window.0 as isize),
+            )
+        }
+    }
+
+    /// Sets up the watch, launches the editor with `launch_editor` and builds the session —
+    /// **without `WindowState`**, so that it can run where the shell's message loop may free it.
+    ///
+    /// A failure or a cancel removes the folder (the watch is stopped first: the folder cannot be
+    /// deleted while its handle remains) and reports a real failure. Neither needs the state.
+    fn start_session(
+        window: HWND,
+        launch: RemoteEditLaunch,
+        launch_editor: impl FnOnce(&Path) -> Result<Option<Owned<HANDLE>>, AppError>,
+    ) -> Option<StartedRemoteEdit> {
+        let RemoteEditLaunch {
+            id,
+            request,
+            session_dir,
+            local,
+            baseline,
+        } = launch;
         // `HWND` is not `Send`, so it is passed to the watcher and waiter threads as an integer.
         let hwnd_raw = window.0 as isize;
+        let dir = session_dir.path().to_path_buf();
 
         // The watch is set up **before the editor is launched**. If the editor were launched
         // without it being set up, the user could edit and save but nothing would be written back
@@ -301,7 +441,7 @@ impl RemoteEditController {
         let watcher = {
             let local = local.clone();
             DirectoryWatcher::new(
-                &session_dir,
+                &dir,
                 Box::new(move || {
                     // With an editor that saves by renaming, the file may be missing at the moment
                     // of the notification. If it cannot be read, leave it to the next
@@ -321,34 +461,22 @@ impl RemoteEditController {
         let watcher = match watcher {
             Ok(watcher) => watcher,
             Err(e) => {
-                log::warn!("cannot start watching the remote edit: {session_dir:?}: {e}");
-                let _ = diff_temp::remove_session(&session_dir);
+                log::warn!("cannot start watching the remote edit: {dir:?}: {e}");
+                drop(session_dir);
                 FileExecuteController::notify_error(
                     window,
                     &AppError::Io(std::io::Error::other(e.to_string())),
                 );
-                return;
+                return None;
             }
         };
 
-        let launched = match &request.command {
-            Some(command) => {
-                crate::infrastructure::external_app_launch::open_in_external_app_tracked(
-                    command, &local,
-                )
-                .map(Some)
-            }
-            None => crate::infrastructure::local_filesystem::shell_action::shell_edit_tracked(
-                &local,
-                Some(window.0 as isize),
-            ),
-        };
-        let process = match launched {
+        let process = match launch_editor(&local) {
             Ok(process) => process,
             Err(error) => {
                 // Stop the watch first (the folder cannot be deleted while the handle remains).
                 drop(watcher);
-                let _ = diff_temp::remove_session(&session_dir);
+                drop(session_dir);
                 // A prompt the shell showed before running was declined (#3077): nothing failed.
                 // The copy for editing carries no Mark of the Web (#2896), so this is not the
                 // security warning of `E` on a local file, but the `edit` verb folds the cancel
@@ -356,7 +484,7 @@ impl RemoteEditController {
                 if !matches!(error, AppError::OperationCancelled) {
                     FileExecuteController::notify_error(window, &error);
                 }
-                return;
+                return None;
             }
         };
 
@@ -381,28 +509,31 @@ impl RemoteEditController {
             .ok()
         });
 
-        edits.active.insert(
+        Some(StartedRemoteEdit {
             id,
-            ActiveRemoteEdit {
+            edit: ActiveRemoteEdit {
                 session: RemoteEditSession::new(baseline),
                 fs: request.fs,
                 path: request.path,
                 location: request.location,
-                name: request.name.clone(),
+                name: request.name,
                 local,
-                session_dir,
+                session_dir: session_dir.disarm(),
                 started: Instant::now(),
                 watcher: Some(watcher),
                 waiter,
             },
-        );
-        Self::show_toast(
-            state,
-            ToastOptions::info(crate::fl!(
-                "toast-remote-edit-started",
-                name = request.name.as_str()
-            )),
-        );
+        })
+    }
+
+    /// Registers a started session with the window and tells the user. A session that is never
+    /// registered (the window was closed while the shell ran) goes through the `Drop` of
+    /// [`ActiveRemoteEdit`], the same as closing the window during an edit.
+    pub(crate) fn register(state: &mut WindowState, started: StartedRemoteEdit) {
+        let StartedRemoteEdit { id, edit } = started;
+        let message = crate::fl!("toast-remote-edit-started", name = edit.name.as_str());
+        state.ui.remote_edits.active.insert(id, edit);
+        Self::show_toast(state, ToastOptions::info(message));
     }
 
     /// The temporary copy was saved (posted from the watcher thread).
@@ -647,6 +778,44 @@ fn hash_file(path: &Path) -> Option<ContentHash> {
     Some(hasher.finalize().into())
 }
 
+/// The stand-in for the shell's `edit` verb in unit tests (#3082). Nothing is installed by
+/// default, and then the launch "hands over to an existing instance" (`Ok(None)`) without
+/// launching anything.
+#[cfg(test)]
+pub(crate) mod test_edit_verb {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn Fn(&Path) -> Result<Option<Owned<HANDLE>>, AppError>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Installs `hook` for the duration of `f` on this thread.
+    pub(crate) fn with<R>(
+        hook: impl Fn(&Path) -> Result<Option<Owned<HANDLE>>, AppError> + 'static,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HOOK.with(|h| h.borrow_mut().take());
+            }
+        }
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let _reset = Reset;
+        f()
+    }
+
+    pub(super) fn call(local: &Path) -> Result<Option<Owned<HANDLE>>, AppError> {
+        HOOK.with(|h| match h.borrow().as_ref() {
+            Some(hook) => hook(local),
+            None => Ok(None),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +839,178 @@ mod tests {
             watcher: None,
             waiter: None,
         }
+    }
+
+    /// A completed fetch of `a.txt` into `dir/session` (the note `on_fetch_complete` receives),
+    /// edited with `command` (`None` = the `edit` verb).
+    fn fetched(dir: &Path, command: Option<String>) -> (PendingEditFetch, PathBuf) {
+        let session_dir = dir.join("session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let local = session_dir.join("a.txt");
+        std::fs::write(&local, b"remote").unwrap();
+        let digest = Arc::new(OnceLock::new());
+        digest.set(hash_file(&local).unwrap()).unwrap();
+        let pending = PendingEditFetch {
+            request: RemoteEditRequest {
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                path: PathBuf::from("sftp://host/dir/a.txt"),
+                name: "a.txt".to_string(),
+                size: 6,
+                location: Some(VirtualPath::from_string("sftp://host/dir")),
+                command,
+            },
+            session_dir: session_dir.clone(),
+            local,
+            digest,
+        };
+        (pending, session_dir)
+    }
+
+    /// Closing the window while the shell's `edit` verb runs leaves no session behind on the
+    /// freed state (#3082).
+    ///
+    /// `ShellExecuteExW` dispatches posted messages on this thread while it runs (measured with a
+    /// plain `NOTEPAD.EXE %1` handler), so `WM_CLOSE` can free `WindowState` inside it. The hook
+    /// stands in for that: `simulate_window_destroyed` makes `state_of` return `None`, as after
+    /// `WM_NCDESTROY`. The window that stays open is the positive control.
+    ///
+    /// **Fails when**: the launch goes back inside `on_fetch_complete` (holding the borrow) — the
+    /// session is then registered on the state the window no longer has — or the delivery skips
+    /// the re-take of the state after the shell returned.
+    #[test]
+    fn a_window_closed_during_the_edit_verb_registers_nothing() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::modal_pump::{simulate_window_destroyed, with_modal_pump};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for closed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pending, session_dir) = fetched(dir.path(), None);
+            let mut state = create_test_state();
+            let shell_calls = Rc::new(Cell::new(0));
+
+            let hook = {
+                let shell_calls = shell_calls.clone();
+                move |_: &Path| {
+                    shell_calls.set(shell_calls.get() + 1);
+                    if closed {
+                        simulate_window_destroyed();
+                    }
+                    Ok(None)
+                }
+            };
+            test_edit_verb::with(hook, || {
+                with_modal_pump(&mut state, |s, w| {
+                    RemoteEditController::on_fetch_complete(s, w, pending, &Ok(()))
+                })
+            });
+
+            assert_eq!(
+                shell_calls.get(),
+                1,
+                "closed={closed}: the shell was not called"
+            );
+            let active = state.ui.remote_edits.active.len();
+            if closed {
+                assert_eq!(
+                    active, 0,
+                    "a session was registered after the window was gone (the follow-up ran on \
+                     the freed state)"
+                );
+                assert!(
+                    !session_dir.exists(),
+                    "the unregistered session's unchanged copy should be removed"
+                );
+            } else {
+                assert_eq!(active, 1, "the open window should get the session");
+                assert!(session_dir.exists(), "a running session keeps its copy");
+            }
+        }
+    }
+
+    /// A declined or failed launch through the `edit` verb removes the folder and registers
+    /// nothing, with no state; only the real failure is reported (#3082, the cancel as in #3077).
+    ///
+    /// **Fails when**: the guard no longer removes the folder on a dropped launch, or a cancel is
+    /// reported as an error (or a real failure is not).
+    #[test]
+    fn a_declined_or_failed_edit_verb_cleans_up_and_reports_only_failures() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::modal_pump::with_modal_pump;
+
+        for (error, reported) in [
+            (AppError::OperationCancelled, 0),
+            (AppError::EditActionUnavailable, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pending, session_dir) = fetched(dir.path(), None);
+            let (mut state, dialogs) =
+                create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+            let label = format!("{error:?}");
+            let error = std::cell::RefCell::new(Some(error));
+
+            test_edit_verb::with(
+                move |_: &Path| Err(error.borrow_mut().take().expect("called once")),
+                || {
+                    with_modal_pump(&mut state, |s, w| {
+                        RemoteEditController::on_fetch_complete(s, w, pending, &Ok(()))
+                    })
+                },
+            );
+
+            assert!(state.ui.remote_edits.active.is_empty(), "{label}");
+            assert!(!session_dir.exists(), "{label}: the folder was left behind");
+            assert_eq!(
+                dialogs.error_calls.lock().unwrap().len(),
+                reported,
+                "{label}: the report does not match"
+            );
+        }
+    }
+
+    /// `[editor] command` launches on the spot (`CreateProcessW` pumps nothing) and does not go
+    /// through the posted shell launch: the posted one would make the launch wait for delivery
+    /// for no reason. A command that cannot start reports and cleans up there and then.
+    ///
+    /// **Fails when**: the command route is posted (the `edit` verb's hook is reached) or its
+    /// failure leaves the folder.
+    #[test]
+    fn an_editor_command_is_launched_without_posting() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        // A program that does not exist: the launch fails inside `CreateProcessW`.
+        let missing = dir.path().join("no-such-editor.exe");
+        let (pending, session_dir) =
+            fetched(dir.path(), Some(format!("\"{}\"", missing.display())));
+        let (mut state, dialogs) =
+            create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+        let verb_calls = Rc::new(Cell::new(0));
+
+        let hook = {
+            let verb_calls = verb_calls.clone();
+            move |_: &Path| {
+                verb_calls.set(verb_calls.get() + 1);
+                Ok(None)
+            }
+        };
+        test_edit_verb::with(hook, || {
+            crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
+                RemoteEditController::on_fetch_complete(s, w, pending, &Ok(()))
+            })
+        });
+
+        assert_eq!(
+            verb_calls.get(),
+            0,
+            "the command route reached the `edit` verb"
+        );
+        assert!(state.ui.remote_edits.active.is_empty());
+        assert!(!session_dir.exists(), "the failed launch left the folder");
+        assert_eq!(dialogs.error_calls.lock().unwrap().len(), 1);
     }
 
     /// `hash_file` is the SHA-256 of the content (including empty and multi-chunk content, it
