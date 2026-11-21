@@ -259,7 +259,11 @@ mod tests {
         fn login(&self, _: &AuthConfig, _: Option<isize>) -> Result<AuthToken, AppError> {
             Ok(self.token.clone())
         }
-        fn refresh(&self, _: &AuthConfig, _: &str) -> Result<AuthToken, AppError> {
+        fn refresh(
+            &self,
+            _: &AuthConfig,
+            _: &str,
+        ) -> Result<AuthToken, crate::domain::auth::RefreshError> {
             Ok(self.token.clone())
         }
     }

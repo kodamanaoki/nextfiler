@@ -48,9 +48,15 @@ impl AuthTokenProvider for StaticTokenProvider {
         })
     }
 
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
-        Err(AppError::AuthenticationError(
-            "StaticTokenProvider does not refresh".to_string().into(),
+    fn refresh(
+        &self,
+        _config: &AuthConfig,
+        _refresh_token: &str,
+    ) -> Result<AuthToken, crate::domain::auth::RefreshError> {
+        Err(crate::domain::auth::RefreshError::Rejected(
+            AppError::AuthenticationError(
+                "StaticTokenProvider does not refresh".to_string().into(),
+            ),
         ))
     }
 }
@@ -110,7 +116,11 @@ impl AuthTokenProvider for RefreshingTokenProvider {
         })
     }
 
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
+    fn refresh(
+        &self,
+        _config: &AuthConfig,
+        _refresh_token: &str,
+    ) -> Result<AuthToken, crate::domain::auth::RefreshError> {
         Ok(AuthToken {
             access_token: self.refreshed_token.clone(),
             refresh_token: Some("refresh_token_value2".to_string()),

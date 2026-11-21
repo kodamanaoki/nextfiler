@@ -474,7 +474,45 @@ pub trait AuthTokenProvider: Send + Sync {
         parent_window: Option<isize>,
     ) -> Result<AuthToken, AppError>;
     /// Renewal by a refresh token
-    fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError>;
+    fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, RefreshError>;
+}
+
+/// Why a refresh failed: whether the stored token is known to be dead (#3167).
+///
+/// Only [`Rejected`](Self::Rejected) justifies deleting the stored token. Everything else — a send
+/// failure, a timeout, a 5xx, a body that is not the token endpoint's JSON, an error code that is
+/// not a definitive rejection — is [`Unavailable`](Self::Unavailable): the refresh token may still
+/// be valid, and deleting it would force a new sign-in over a transient network failure.
+#[derive(Debug)]
+pub enum RefreshError {
+    /// The token endpoint definitively refused the refresh token or the client (OAuth
+    /// `invalid_grant` / `invalid_client` / `unauthorized_client`).
+    Rejected(AppError),
+    /// The refresh could not be completed; the refresh token may still be valid.
+    Unavailable(AppError),
+}
+
+impl RefreshError {
+    /// Whether the server definitively refused the refresh (the stored token is dead).
+    pub fn is_rejected(&self) -> bool {
+        matches!(self, Self::Rejected(_))
+    }
+
+    /// The error itself, for the callers that do not depend on the classification.
+    pub fn into_app_error(self) -> AppError {
+        match self {
+            Self::Rejected(e) | Self::Unavailable(e) => e,
+        }
+    }
+}
+
+impl fmt::Display for RefreshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(e) => write!(f, "rejected: {e}"),
+            Self::Unavailable(e) => write!(f, "unavailable: {e}"),
+        }
+    }
 }
 
 /// Token persistence trait (independent of the method)
