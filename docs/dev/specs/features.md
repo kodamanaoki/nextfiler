@@ -909,8 +909,9 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   (including UNC shares).
 - **Single instance + IPC**: consolidates startup into one process with a named pipe. Paths handed over
   from the command line or Explorer's "Send to" are handled by opening them as a tab in the existing
-  window / selecting them. When multiple windows are open, it opens in the window last operated.
-  Adding `--new-window` (`-n`) opens in a new window. Starting with `--tray` alone (the switch that
+  window / selecting them — a path that names a file, local or remote, opens its parent with the file
+  selected. When multiple windows are open, it opens in the window last operated.
+  Adding `--new-window` (`-n`) opens in a new window, with the same folder / file handling. Starting with `--tray` alone (the switch that
   auto-start at sign-in attaches) starts with the first window kept hidden if putting into the tray is
   in effect, and exits doing nothing if an existing instance exists (when a path is attached, it is the
   same as without the switch; for details see
