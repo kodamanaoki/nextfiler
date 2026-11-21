@@ -212,6 +212,28 @@ impl AuthService {
         self.refresh_gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Stores the token an on-demand refresh brought back and returns its access token — only if
+    /// the session it refreshed is still the current one (#3142 review). A sign-out or a new
+    /// sign-in can land while the request is on the network (neither takes the refresh gate);
+    /// then the refreshed token belongs to a session the user has left, and handing it to the
+    /// file operation would let it act on that account after its tabs were set aside (a Box folder
+    /// created in the signed-out account). The operation stops with an authentication error
+    /// instead.
+    fn adopt_refreshed_token(
+        &self,
+        refreshed_access_token: &str,
+        new_token: AuthToken,
+    ) -> Result<String, AppError> {
+        let at = new_token.access_token.clone();
+        if self.replace_if_current(refreshed_access_token, Some(new_token))? {
+            Ok(at)
+        } else {
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-not-signed-in",
+            )))
+        }
+    }
+
     /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
         {
@@ -247,11 +269,9 @@ impl AuthService {
         };
         match self.refresh_on_demand(&refresh_token) {
             Ok(new_token) => {
-                let at = new_token.access_token.clone();
                 // A sign-in or a sign-out can land while the request is on the network (they do
                 // not take the gate); only the token this refresh was for is replaced.
-                self.replace_if_current(&refreshed_access_token, Some(new_token))?;
-                Ok(at)
+                self.adopt_refreshed_token(&refreshed_access_token, new_token)
             }
             Err(e) => {
                 if self.replace_if_current(&refreshed_access_token, None)? {
@@ -286,13 +306,7 @@ impl AuthService {
             // meanwhile (#3151): a new sign-in stored one, or a sign-out dropped it. Whatever this
             // refresh brings back only replaces the token it was for.
             match self.refresh_on_demand(&refresh_token) {
-                Ok(new_token) => {
-                    let at = new_token.access_token.clone();
-                    self.replace_if_current(&refreshed_access_token, Some(new_token))?;
-                    // This call still gets a working token, even when the session it was for has
-                    // since been dropped or replaced.
-                    Ok(at)
-                }
+                Ok(new_token) => self.adopt_refreshed_token(&refreshed_access_token, new_token),
                 Err(e) => {
                     // Announce the loss only when this refresh dropped the token: announcing it
                     // over a token stored meanwhile would tear down the windows' file system of a
@@ -1802,21 +1816,32 @@ mod tests {
         }
     }
 
-    /// **A refresh that succeeds after the session was dropped does not bring it back** (#3151
-    /// review). Since the refresh gate (#3142 review) no other refresh can drop it meanwhile, but
-    /// a sign-out can: the user gave the account up, and the windows have already set its tabs
-    /// aside; storing the late token would sign it back in behind their backs. Both refreshes
-    /// that run without the token lock are checked: `force_refresh` and the background one.
+    /// **A refresh that succeeds after the session was dropped does not bring it back, nor hand
+    /// its token to the operation** (#3151 review, #3142 review). Since the refresh gate (#3142
+    /// review) no other refresh can drop it meanwhile, but a sign-out can: the user gave the
+    /// account up, and the windows have already set its tabs aside. Storing the late token would
+    /// sign it back in behind their backs, and returning it from an on-demand route would let the
+    /// waiting file operation act on the signed-out account. Every refresh that runs without the
+    /// token lock is checked.
     #[test]
     fn a_late_refresh_success_does_not_revive_a_dropped_session() {
         type Route = fn(&AuthService) -> bool;
-        let routes: [(&str, Route); 2] = [
-            ("force_refresh", |svc| svc.force_refresh().is_ok()),
-            ("try_background_refresh", |svc| {
-                svc.try_background_refresh().is_ok()
-            }),
+        // (route, run it, whether it reports success: the background one has nothing to hand
+        // over, the on-demand ones must not hand over the late token)
+        let routes: [(&str, Route, bool); 3] = [
+            (
+                "get_access_token",
+                |svc| svc.get_access_token().is_ok(),
+                false,
+            ),
+            ("force_refresh", |svc| svc.force_refresh().is_ok(), false),
+            (
+                "try_background_refresh",
+                |svc| svc.try_background_refresh().is_ok(),
+                true,
+            ),
         ];
-        for (route, run) in routes {
+        for (route, run, succeeds) in routes {
             let provider = Arc::new(MockLateSuccessProvider {
                 service: OnceLock::new(),
                 refreshes: Mutex::new(0),
@@ -1844,7 +1869,11 @@ mod tests {
             let counted = Arc::clone(&count);
             svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
 
-            assert!(run(&svc), "{route}: the late refresh itself succeeded");
+            assert_eq!(
+                run(&svc),
+                succeeds,
+                "{route}: the late token was handed over after the sign-out"
+            );
 
             assert!(!svc.is_authenticated().unwrap(), "{route}: revived");
             assert_eq!(
