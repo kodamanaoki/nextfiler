@@ -133,7 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // right after the config is read (#1376).
     infrastructure::network_reachability::set_timeout_ms(config.network_reachability_timeout_ms());
     // `unreachable_hosts` are the hosts this process already found unreachable while classifying;
-    // only a forwarding Secondary needs them (Primary/Undetermined share the process-local cache).
+    // a forwarding Secondary hands them over, and Primary/Undetermined record them again right
+    // before `MainWindow::new` (below).
     let (startup_command, launch_switches, unreachable_hosts) =
         single_instance::command_from_args();
     // The first instance holds the server. Falling back to a standalone launch is done only for
@@ -199,7 +200,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
-
     // If the settings could not be read, set the original aside before a later save overwrites it
     // (#1290). The config that fell back to the defaults is written back in the middle of this
     // startup (for example, the initialization of `zip_filename_encoding`), so by the time the
@@ -638,6 +638,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         None => nextfiler::presentation::windows::window_state::WindowOpen::Startup,
     };
+    // This process opens the window itself, and its archive check (#3171) asks the verdicts the
+    // argv classification cached. They expire 10 seconds after their probe started, and much can
+    // run in between: the probes go one after another (with several unreachable hosts the first
+    // ones had expired), and the session restore above may wait for a token refresh (up to its
+    // 60-second request limit). An expired verdict is probed again on the UI thread while the
+    // window is being built, so the hosts are recorded again right here, the last step before the
+    // window. A forwarding Secondary has returned above.
+    for host in &unreachable_hosts {
+        infrastructure::network_reachability::note_unreachable(host);
+    }
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         shared,

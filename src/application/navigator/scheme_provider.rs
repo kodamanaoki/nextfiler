@@ -161,10 +161,23 @@ impl SchemeProvider for LocalSchemeProvider {
 
     /// Whether it is a local archive **file** that exists. False if it does not exist or is a
     /// directory.
+    ///
+    /// A path on a host the reachability check finds unreachable is not looked up (#3171). The
+    /// callers are on the UI thread (argv / IPC, the startup folder, the address bar and the Go to
+    /// Location dialog, among others), and `FindFirstFileW` on such a UNC blocks for about 21
+    /// seconds the first time — the window did not appear, or the running one stopped responding,
+    /// until it timed out. For a launch argument the verdict is usually already cached (the argv
+    /// classification probes these arguments, and a second instance hands its verdict over);
+    /// a caller that does not go through that classification (the startup folder, IPC
+    /// `ShowItemProperties`) pays at most the probe budget instead. The path is then left
+    /// physical, and its listing fails at once with `NetworkUnreachable` on the worker.
     fn is_archive_file(&self, path: &VirtualPath) -> bool {
         let VirtualPath::Physical(p) = path else {
             return false;
         };
+        if crate::infrastructure::network_reachability::unreachable_host(p).is_some() {
+            return false;
+        }
         self.local_fs
             .get_item(p)
             .is_ok_and(|item| is_enterable_archive_item(&item))
