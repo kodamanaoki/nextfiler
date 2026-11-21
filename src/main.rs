@@ -133,7 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // right after the config is read (#1376).
     infrastructure::network_reachability::set_timeout_ms(config.network_reachability_timeout_ms());
     // `unreachable_hosts` are the hosts this process already found unreachable while classifying;
-    // only a forwarding Secondary needs them (Primary/Undetermined share the process-local cache).
+    // a forwarding Secondary hands them over, and Primary/Undetermined record them again before
+    // building the window (below).
     let (startup_command, launch_switches, unreachable_hosts) =
         single_instance::command_from_args();
     // The first instance holds the server. Falling back to a standalone launch is done only for
@@ -199,6 +200,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
+    // This process opens the window itself, and its archive check (#3171) asks the verdicts
+    // classification just cached. They expire 10 seconds after their probe started, and the probes
+    // ran one after another, so with several unreachable hosts the first ones had already expired
+    // and were probed again on the UI thread while the window was being built. Recording them again
+    // restarts their lifetime from here. A forwarding Secondary has returned above.
+    for host in &unreachable_hosts {
+        infrastructure::network_reachability::note_unreachable(host);
+    }
 
     // If the settings could not be read, set the original aside before a later save overwrites it
     // (#1290). The config that fell back to the defaults is written back in the middle of this

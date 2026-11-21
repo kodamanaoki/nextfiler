@@ -573,11 +573,17 @@ fn classify_args_with(
         }
         None => Reachability::Unknown,
     };
-    for path in paths
-        .iter()
-        .filter(|p| is_network(p) && has_archive_component(p))
-    {
-        check(path);
+    // Selected by the physical path the receiver will look at, not by the spelling: a `file://`
+    // URL is not a network path as written, but `virtual_path_from_arg` turns
+    // `file://host/share/a.zip` into the UNC `\\host\share\a.zip` on the receiving side (PR#3178
+    // review).
+    for path in &paths {
+        let VirtualPath::Physical(physical) = virtual_path_from_arg(path, |_| false) else {
+            continue;
+        };
+        if is_network(&physical) && has_archive_component(&physical) {
+            check(&physical);
+        }
     }
     let command = classify_paths_with(
         paths,
@@ -706,7 +712,8 @@ mod tests {
     /// Other arguments of `--new-window` are not asked — their listing checks on the worker.
     ///
     /// Fails when: the archive pre-check in `classify_args_with` is removed (`h1` / `h2` are
-    /// missing), or it asks every network argument (`plain` is asked).
+    /// missing), it asks every network argument (`plain` is asked), or it selects by the spelling
+    /// instead of the physical path the receiver looks at (`h3` of the `file://` URL is missing).
     #[test]
     fn classify_probes_network_archive_arguments() {
         let host_of = |p: &Path| {
@@ -757,6 +764,20 @@ mod tests {
         assert!(matches!(cmd, IpcCommand::ShowItems(_)));
         assert_eq!(hosts, vec!["h2".to_string()]);
         assert_eq!(*asked.borrow(), vec!["h2".to_string()]);
+
+        // A `file://` URL is asked about as the UNC the receiver turns it into (PR#3178 review).
+        asked.borrow_mut().clear();
+        let (_, hosts) = classify_args_with(
+            vec![PathBuf::from("file://h3/share/a.zip")],
+            LaunchSwitches {
+                new_window: true,
+                ..Default::default()
+            },
+            is_network,
+            lookup,
+            |_| panic!("--new-window never asks is_dir"),
+        );
+        assert_eq!(hosts, vec!["h3".to_string()]);
     }
 
     /// An unreachable network argument is treated as a folder without touching `is_dir`.
