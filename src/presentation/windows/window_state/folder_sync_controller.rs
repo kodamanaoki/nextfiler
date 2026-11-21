@@ -353,6 +353,13 @@ impl FolderSyncController {
         let options = state.ui.ui_components.sync_options.unwrap_or_default();
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
+        // Whether the apply job will copy the versions a mirror overwrites into the Virtual Trash
+        // (#3088); read here so that no borrow of `WindowState` crosses the modal.
+        let overwrites_set_aside = state
+            .services
+            .job_manager
+            .as_ref()
+            .is_some_and(|m| m.virtual_trash().is_some());
 
         // --- 2. While modal: zero borrows of `WindowState` ---
         let outcome = dialog_service.show_sync_preview_dialog(
@@ -368,6 +375,7 @@ impl FolderSyncController {
                 // that cannot be written (a read-only archive, etc.), block it in the preview
                 // (#1383).
                 source_writable: pending.source_fs.as_writable().is_some(),
+                overwrites_set_aside,
             },
             h_font,
         );

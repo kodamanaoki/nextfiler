@@ -2425,6 +2425,7 @@ sync-preview-skipped-links = {" "}（已跳过 {$count} 个链接）
 sync-preview-unreadable = {" "}/ 有 {$count} 个文件夹无法读取，未扫描
 sync-preview-unreadable-files = {" "}/ 有 {$count} 个文件无法读取，未比较内容
 sync-preview-untrashable = {" "}/ 有 {$count} 项无法放入回收站，已保留
+sync-preview-overwrite-no-copy = {" "}/ 虚拟回收站已关闭，{$count} 项将不保留副本直接覆盖
 sync-preview-execute = 执行(&R)
 toast-folder-size-no-target = 没有可计算大小的所选项目
 toast-file-type-summary-none = 没有可汇总的内容

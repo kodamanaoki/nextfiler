@@ -2609,6 +2609,10 @@ sync-preview-untrashable = { $count ->
     [one] {" "}/ { $count } Element behalten: kann nicht in den Papierkorb
    *[other] {" "}/ { $count } Elemente behalten: können nicht in den Papierkorb
 }
+sync-preview-overwrite-no-copy = { $count ->
+    [one] {" "}/ { $count } Datei ohne Kopie überschrieben: Virtueller Papierkorb ist aus
+   *[other] {" "}/ { $count } Dateien ohne Kopie überschrieben: Virtueller Papierkorb ist aus
+}
 sync-preview-execute = Ausführen(&R)
 toast-folder-size-no-target = Keine Elemente zum Messen ausgewählt
 toast-file-type-summary-none = Es gibt nichts zusammenzufassen

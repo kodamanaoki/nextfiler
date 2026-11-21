@@ -266,7 +266,10 @@ pub(super) fn copy_into_virtual(
     };
     let result = job.execute(ctx);
     let info = ctx.transfer_undo.borrow_mut().take();
-    ctx.transfer_report.borrow_mut().take();
+    // With verification on, a content mismatch or an unreadable copy comes back as an unfinished
+    // row while the source stays in `info`, so the report must be read, not discarded.
+    let report = ctx.transfer_report.borrow_mut().take();
+    let unverified = report.as_ref().map(unfinished_names).unwrap_or_default();
 
     let missing: Vec<&String> = paths
         .iter()
@@ -286,6 +289,11 @@ pub(super) fn copy_into_virtual(
         Ok(()) if !missing.is_empty() => {
             Some(AppError::ItemsNotTransferred(summarize_names(missing)))
         }
+        // The copy landed but did not pass verification (or part of it did not arrive): the
+        // replaced version is not safely kept, so the unit is not trusted either.
+        Ok(()) if !unverified.is_empty() => {
+            Some(AppError::ItemsNotTransferred(summarize_names(&unverified)))
+        }
         Ok(()) => None,
     };
     match error {
@@ -295,6 +303,14 @@ pub(super) fn copy_into_virtual(
         }
         None => Ok(Some(entry)),
     }
+}
+
+/// The names of the rows a transfer left unfinished (a failed verification included). Empty means
+/// nothing is known to be wrong with the copy.
+pub(super) fn unfinished_names(
+    report: &crate::application::job_manager::TransferReport,
+) -> Vec<String> {
+    report.unfinished.iter().map(|u| u.name.clone()).collect()
 }
 
 /// Permanently deletes a set-aside unit made by [`copy_into_virtual`] whose purpose is gone (the
@@ -383,18 +399,31 @@ fn prepare_entry(
         None,
     )?;
 
-    // The number per parent. Assigned in order of appearance.
-    let mut parents: Vec<PathBuf> = Vec::new();
+    // The number per parent, with a further split when names would collide in the local folder.
+    // Items with the same parent share a group, but a group is one local folder
+    // `<unit>\<group>\`: two names that the local file system treats as the same (`a.txt` /
+    // `A.txt` from a case-sensitive FS) would overwrite each other there, so such an item takes
+    // the first group of its parent without a colliding name, or opens a new one.
+    let equivalence = policy.local_fs.name_equivalence();
+    // Per group: its parent and the name keys already assigned to it.
+    let mut groups: Vec<(PathBuf, std::collections::HashSet<String>)> = Vec::new();
     let items: Vec<ManifestItem> = paths
         .iter()
         .zip(names)
         .map(|(path, name)| {
             let (parent, _) = split_child(path);
-            let group = match parents.iter().position(|p| *p == parent) {
-                Some(i) => i,
+            let key = equivalence.name_key(name);
+            let found = groups
+                .iter()
+                .position(|(p, keys)| *p == parent && !keys.contains(&key));
+            let group = match found {
+                Some(i) => {
+                    groups[i].1.insert(key);
+                    i
+                }
                 None => {
-                    parents.push(parent);
-                    parents.len() - 1
+                    groups.push((parent, std::collections::HashSet::from([key])));
+                    groups.len() - 1
                 }
             };
             ManifestItem {

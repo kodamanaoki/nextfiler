@@ -2647,6 +2647,7 @@ sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
 sync-preview-unreadable-files = {" "}／ {$count} 件のファイルは読めず内容未比較
 sync-preview-untrashable = {" "}／ {$count} 件はごみ箱へ送れないため残す
+sync-preview-overwrite-no-copy = {" "}／ {$count} 件は仮想ごみ箱が無効のため複製なしで上書き
 sync-preview-execute = 実行(&R)
 
 # フォルダーサイズ計算（#39）

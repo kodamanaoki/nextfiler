@@ -2707,6 +2707,11 @@ sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-unreadable-files = {" "}/ {$count} file(s) could not be read; content not compared
 sync-preview-untrashable = {" "}/ {$count} kept: can't go to the Recycle Bin
+# Appended to the summary when a mirror will overwrite files without copying the old versions into the virtual trash, because the virtual trash is off (#3088).
+sync-preview-overwrite-no-copy = { $count ->
+    [one] {" "}/ { $count } file overwritten without a copy: the virtual trash is off
+   *[other] {" "}/ { $count } files overwritten without a copy: the virtual trash is off
+}
 sync-preview-execute = &Run
 
 # Folder size calculation (#39)

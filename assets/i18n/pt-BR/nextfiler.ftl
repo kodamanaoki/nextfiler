@@ -2631,6 +2631,7 @@ sync-preview-skipped-links = {" "}(links ignorados: {$count})
 sync-preview-unreadable = {" "}/ pastas não lidas e não examinadas: {$count}
 sync-preview-unreadable-files = {" "}/ arquivos não lidos (conteúdo não comparado): {$count}
 sync-preview-untrashable = {" "}/ mantidos por não poderem ir para a Lixeira: {$count}
+sync-preview-overwrite-no-copy = {" "}/ substituídos sem cópia porque a Lixeira virtual está desativada: {$count}
 sync-preview-execute = Executar(&R)
 toast-folder-size-no-target = Nenhum item selecionado para medir
 toast-file-type-summary-none = Não há nada para resumir
