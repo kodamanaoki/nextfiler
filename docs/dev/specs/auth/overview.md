@@ -72,9 +72,10 @@ Google and Dropbox use a query parameter of the authorization request).
 | `needs_refresh()` | `now + 10 minutes >= expires_at` | Decide whether to refresh ahead of time |
 | `AuthService::is_authenticated()` | a token is held, and it has a `refresh_token` or `is_expired()` is false | Whether the windows show the service as signed in |
 
-An expired token with a `refresh_token` stays in memory only when its refresh could not reach the
-token endpoint (§3): it is still the user's session and counts as signed in until a refresh renews
-it or the endpoint refuses it (#3173).
+An expired token with a `refresh_token` stays in memory when its refresh could not reach the token
+endpoint (§3), or when it expired before any refresh ran (the PC slept through the refresh window):
+it is still the user's session and counts as signed in until a refresh renews it or the endpoint
+refuses it (#3173).
 
 The expiry margin is set to 10 minutes because the standard lifetime of an access token is 60 minutes, and the margin avoids the risk of the token expiring in the middle of an API call.
 
@@ -129,7 +130,8 @@ get_access_token() called
                     ├─ refresh succeeded → storage.save() (continues even if it fails)
                     │                    → update memory → Ok(new_access_token)
                     │
-                    ├─ RefreshError::Rejected → current_token = None → announce the lost session
+                    ├─ RefreshError::Rejected / Declined → current_token = None
+                    │                         → announce the lost session
                     │                         → Err(token-refresh-failed) <- sign-in required again
                     │
                     └─ RefreshError::Unavailable → keep the token, announce nothing
@@ -143,7 +145,8 @@ failed with `Unavailable` returns that error without sending its own request (#3
 behind a connection that never answers, the waiters would otherwise each wait out
 `TOKEN_REQUEST_TIMEOUT` in turn. The first call after the failure tries the network again.
 
-Only a definitive refusal ends a running session. A network blip — no network after resuming
+Only an answer from the token endpoint (`Rejected` or `Declined`, see [oauth.md §2](oauth.md)) ends
+a running session. A network blip — no network after resuming
 from sleep, a VPN switch, a 5xx, the request timeout — keeps it (#3173): the refresh is due 10
 minutes before the expiry, so the operation usually goes on with the old access token, and once it
 has expired the operation fails with a "could not reach the sign-in service" message while the
@@ -167,9 +170,9 @@ It is called periodically from a thread other than the UI thread to prevent the 
 |---|---|
 | `Ok(false)` | Nothing done: no session, no refresh needed, another refresh holds the gate, or the token endpoint could not be reached (`Unavailable`: the session is kept for the next tick, #3173) |
 | `Ok(true)` | Refresh succeeded |
-| `Err(...)` | The token endpoint refused the refresh (`Rejected`), or an expired token has no refresh_token (the session is discarded) |
+| `Err(...)` | The token endpoint refused the refresh (`Rejected` / `Declined`), or an expired token has no refresh_token (the session is discarded) |
 
-`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` drops and announces the session; `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again.
+`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session; `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again.
 
 ---
 
@@ -192,7 +195,7 @@ storage.load()
                     ├─ has refresh_token → try to refresh
                     │       ├─ success → storage.save() → update memory → Ok(true)
                     │       ├─ RefreshError::Rejected → storage.clear() → Ok(false)
-                    │       └─ RefreshError::Unavailable → keep the storage → Ok(false)
+                    │       └─ RefreshError::Declined / Unavailable → keep the storage → Ok(false)
                     │
                     └─ no refresh_token → storage.clear() → Ok(false)
 ```

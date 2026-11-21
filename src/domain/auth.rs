@@ -477,18 +477,27 @@ pub trait AuthTokenProvider: Send + Sync {
     fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, RefreshError>;
 }
 
-/// Why a refresh failed: whether the stored token is known to be dead (#3167).
+/// Why a refresh failed: whether the stored token is known to be dead (#3167), and whether the
+/// token endpoint was reached at all (#3173).
 ///
-/// Only [`Rejected`](Self::Rejected) justifies deleting the stored token. Everything else — a send
-/// failure, a timeout, a 5xx, a body that is not the token endpoint's JSON, an error code that is
-/// not a definitive rejection — is [`Unavailable`](Self::Unavailable): the refresh token may still
-/// be valid, and deleting it would force a new sign-in over a transient network failure.
+/// Only [`Rejected`](Self::Rejected) justifies deleting the stored token: anything else may leave
+/// the refresh token valid, and deleting it would force a new sign-in. Only
+/// [`Unavailable`](Self::Unavailable) justifies keeping a running session: the endpoint was not
+/// reached, or said it is temporarily unable to answer, so trying again later may succeed. A
+/// [`Declined`](Self::Declined) refresh is between the two: the endpoint answered with another
+/// refusal (`interaction_required`, `invalid_scope`, ...) that retrying will not cure, so a running
+/// session ends and the user signs in again, while the stored token is kept.
 #[derive(Debug)]
 pub enum RefreshError {
     /// The token endpoint definitively refused the refresh token or the client (OAuth
     /// `invalid_grant` / `invalid_client` / `unauthorized_client`).
     Rejected(AppError),
-    /// The refresh could not be completed; the refresh token may still be valid.
+    /// The token endpoint answered with an error that is neither a definitive refusal nor a
+    /// temporary one; retrying the same request will not succeed (#3173).
+    Declined(AppError),
+    /// The refresh could not reach the token endpoint, or the endpoint is temporarily unable to
+    /// answer (a send failure, a timeout, a 5xx or 429, `temporarily_unavailable`, a body that is
+    /// not the endpoint's JSON); the same request may succeed later.
     Unavailable(AppError),
 }
 
@@ -498,10 +507,15 @@ impl RefreshError {
         matches!(self, Self::Rejected(_))
     }
 
+    /// Whether the same refresh may succeed later (a running session is kept, #3173).
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+
     /// The error itself, for the callers that do not depend on the classification.
     pub fn into_app_error(self) -> AppError {
         match self {
-            Self::Rejected(e) | Self::Unavailable(e) => e,
+            Self::Rejected(e) | Self::Declined(e) | Self::Unavailable(e) => e,
         }
     }
 }
@@ -510,6 +524,7 @@ impl fmt::Display for RefreshError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(e) => write!(f, "rejected: {e}"),
+            Self::Declined(e) => write!(f, "declined: {e}"),
             Self::Unavailable(e) => write!(f, "unavailable: {e}"),
         }
     }

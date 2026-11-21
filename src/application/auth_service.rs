@@ -25,13 +25,25 @@ pub struct AuthService {
     /// (`oauth_token_provider::TOKEN_REQUEST_TIMEOUT`), so a request with no answer ends. Never
     /// taken while the token lock is held (the order is gate, then token).
     refresh_gate: Mutex<()>,
-    /// The last refresh that could not reach the token endpoint (#3173): how many such failures
-    /// there have been, and the error they gave. A refresh that waited at the gate while one
-    /// failed this way returns the same error instead of sending its own request — offline, or
-    /// behind a connection that never answers, the waiters would otherwise each wait for the
-    /// request timeout in turn. Counted rather than timed, so the first call after the failure
-    /// (with nobody waiting) tries the network again.
-    unavailable: Mutex<(u64, Option<ErrorDetail>)>,
+    /// The last refresh that could not reach the token endpoint (#3173). A refresh that waited at
+    /// the gate while one failed this way **for the same token** returns the same error instead of
+    /// sending its own request — offline, or behind a connection that never answers, the waiters
+    /// would otherwise each wait for the request timeout in turn. Counted rather than timed, so the
+    /// first call after the failure (with nobody waiting) tries the network again.
+    unavailable: Mutex<UnavailableRecord>,
+    /// How many times [`unavailable_count`](Self::unavailable_count) was read, so a test can tell
+    /// that a caller has read it and is about to wait at the gate.
+    #[cfg(test)]
+    unavailable_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// See [`AuthService::unavailable`].
+#[derive(Default)]
+struct UnavailableRecord {
+    /// How many refreshes have failed without reaching the token endpoint.
+    count: u64,
+    /// The access token of the session the last of them was for, and the error it gave.
+    last: Option<(String, ErrorDetail)>,
 }
 
 /// What [`AuthService::set_session_lost_listener`] takes. It runs on whichever thread hit the
@@ -87,7 +99,9 @@ impl AuthService {
             current_token: Mutex::new(None),
             session_lost_listener: OnceLock::new(),
             refresh_gate: Mutex::new(()),
-            unavailable: Mutex::new((0, None)),
+            unavailable: Mutex::new(UnavailableRecord::default()),
+            #[cfg(test)]
+            unavailable_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -217,9 +231,9 @@ impl AuthService {
     /// Whether a session is held: a token that has not expired, or one that has but can still be
     /// refreshed (#3173).
     ///
-    /// An expired token with a refresh token stays in memory only when its refresh could not reach
-    /// the token endpoint (a definitive refusal drops it, and a sign-in or a restore stores a fresh
-    /// one). It is still the user's session: the windows keep showing the service as signed in, an
+    /// An expired token with a refresh token stays in memory when its refresh could not reach the
+    /// token endpoint, or when it expired before any refresh ran (the PC slept through the refresh
+    /// window); a refusal drops it. It is still the user's session: the windows keep showing the service as signed in, an
     /// operation fails with `error-detail-token-refresh-unavailable` while the network is down, and
     /// the next refresh that gets through renews it. A token with no refresh token cannot come back
     /// and counts only until it expires.
@@ -248,23 +262,37 @@ impl AuthService {
     /// How many refreshes have failed without reaching the token endpoint so far; read **before**
     /// waiting at the gate and passed to [`unavailable_since`](Self::unavailable_since) after it.
     fn unavailable_count(&self) -> u64 {
-        self.unavailable.lock().unwrap_or_else(|e| e.into_inner()).0
+        #[cfg(test)]
+        self.unavailable_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count
     }
 
     /// The error of a refresh that failed without reaching the token endpoint after `seen` was
-    /// read (while this caller waited at the gate), if one did (#3173).
-    fn unavailable_since(&self, seen: u64) -> Option<AppError> {
+    /// read (while this caller waited at the gate), if one did **for the token this caller is about
+    /// to refresh** (#3173). A failure for another session — one a sign-in or a successful refresh
+    /// has replaced since — says nothing about this one.
+    fn unavailable_since(&self, seen: u64, access_token: &str) -> Option<AppError> {
         let record = self.unavailable.lock().unwrap_or_else(|e| e.into_inner());
-        if record.0 == seen {
+        if record.count == seen {
             return None;
         }
-        record.1.clone().map(AppError::AuthenticationError)
+        match &record.last {
+            Some((failed_for, detail)) if failed_for == access_token => {
+                Some(AppError::AuthenticationError(detail.clone()))
+            }
+            _ => None,
+        }
     }
 
-    /// Records a refresh that could not reach the token endpoint and returns the error to give the
-    /// operation (#3173). The session is kept: the refresh token may still be valid, so nothing is
-    /// dropped or announced — a network blip must not sign the user out.
-    fn record_unavailable(&self, route: &str, cause: &AppError) -> AppError {
+    /// Records a refresh of the token whose access token is `access_token` that could not reach
+    /// the token endpoint, and returns the error to give the operation (#3173). The session is
+    /// kept: the refresh token may still be valid, so nothing is dropped or announced — a network
+    /// blip must not sign the user out.
+    fn record_unavailable(&self, route: &str, access_token: &str, cause: &AppError) -> AppError {
         log::warn!(
             "{:?} {} token refresh could not reach the token endpoint; the session is kept: {}",
             self.config_snapshot().service_type,
@@ -276,8 +304,8 @@ impl AuthService {
             args: vec![("message", cause.as_detail())],
         };
         let mut record = self.unavailable.lock().unwrap_or_else(|e| e.into_inner());
-        record.0 = record.0.wrapping_add(1);
-        record.1 = Some(detail.clone());
+        record.count = record.count.wrapping_add(1);
+        record.last = Some((access_token.to_string(), detail.clone()));
         AppError::AuthenticationError(detail)
     }
 
@@ -349,7 +377,7 @@ impl AuthService {
         };
         // A refresh that ran while this one waited could not reach the token endpoint: this one
         // would not either, so it does not send another request (#3173).
-        let unavailable = match self.unavailable_since(seen_unavailable) {
+        let unavailable = match self.unavailable_since(seen_unavailable, &refreshed_access_token) {
             Some(e) => e,
             None => match self.refresh_on_demand(&refresh_token) {
                 // A sign-in or a sign-out can land while the request is on the network (they do
@@ -357,8 +385,10 @@ impl AuthService {
                 Ok(new_token) => {
                     return self.adopt_refreshed_token(&refreshed_access_token, new_token);
                 }
-                Err(RefreshError::Unavailable(e)) => self.record_unavailable("on-demand", &e),
-                Err(RefreshError::Rejected(e)) => {
+                Err(RefreshError::Unavailable(e)) => {
+                    self.record_unavailable("on-demand", &refreshed_access_token, &e)
+                }
+                Err(RefreshError::Rejected(e) | RefreshError::Declined(e)) => {
                     if self.replace_if_current(&refreshed_access_token, None)? {
                         self.notify_session_lost(&e);
                     }
@@ -400,15 +430,17 @@ impl AuthService {
             // meanwhile (#3151): a new sign-in stored one, or a sign-out dropped it. Whatever this
             // refresh brings back only replaces the token it was for.
             // A refresh that ran while this one waited could not reach the token endpoint (#3173).
-            if let Some(e) = self.unavailable_since(seen_unavailable) {
+            if let Some(e) = self.unavailable_since(seen_unavailable, &refreshed_access_token) {
                 return Err(e);
             }
             match self.refresh_on_demand(&refresh_token) {
                 Ok(new_token) => self.adopt_refreshed_token(&refreshed_access_token, new_token),
                 // The server refused the access token, but the refresh token may still be valid:
                 // the session is kept, and the next 401 tries the refresh again (#3173).
-                Err(RefreshError::Unavailable(e)) => Err(self.record_unavailable("forced", &e)),
-                Err(RefreshError::Rejected(e)) => {
+                Err(RefreshError::Unavailable(e)) => {
+                    Err(self.record_unavailable("forced", &refreshed_access_token, &e))
+                }
+                Err(RefreshError::Rejected(e) | RefreshError::Declined(e)) => {
                     // Announce the loss only when this refresh dropped the token: announcing it
                     // over a token stored meanwhile would tear down the windows' file system of a
                     // live session.
@@ -437,7 +469,8 @@ impl AuthService {
     /// service is the normal case of a tick, not a lost session to report.
     ///
     /// For the same reason a failure is reported **once**: the `Err` of a refused refresh drops the
-    /// token it was for, so the next tick finds no session. A refresh that could not reach the
+    /// token it was for, so the next tick finds no session (a declined one too: the endpoint
+    /// answered, and retrying will not cure it). A refresh that could not reach the
     /// token endpoint (no network, a timeout, a 5xx) is not reported at all: the session is kept
     /// and the next tick tries again, so a network blip does not sign the user out (#3173). A token without a refresh token
     /// cannot be refreshed and is kept until it actually expires; then it is dropped and
@@ -484,10 +517,10 @@ impl AuthService {
                     Ok(true)
                 }
                 Err(RefreshError::Unavailable(e)) => {
-                    self.record_unavailable("background", &e);
+                    self.record_unavailable("background", &refreshed_access_token, &e);
                     Ok(false)
                 }
-                Err(RefreshError::Rejected(e)) => {
+                Err(RefreshError::Rejected(e) | RefreshError::Declined(e)) => {
                     // Discard the session on failure — but only the one this refresh was for. If
                     // a new sign-in stored another token meanwhile, the stale failure is not
                     // reported at all: the caller would tear the windows down over that live
@@ -2152,16 +2185,26 @@ mod transient_tests {
     enum Outcome {
         Unavailable,
         Rejected,
+        Declined,
         Renewed,
     }
 
     /// Signs in with a token expiring in `expires_in_secs` (negative: already expired) and answers
-    /// each refresh with the next scripted outcome, after `delay`.
+    /// each refresh with the next scripted outcome — once `held` is cleared, when it is set.
     struct ScriptedProvider {
         expires_in_secs: i64,
         outcomes: Mutex<VecDeque<Outcome>>,
         calls: Mutex<usize>,
-        delay: Duration,
+        held: Mutex<bool>,
+        released: std::sync::Condvar,
+    }
+
+    impl ScriptedProvider {
+        /// Lets the refreshes held by `held` answer.
+        fn release(&self) {
+            *self.held.lock().unwrap() = false;
+            self.released.notify_all();
+        }
     }
 
     fn token(access_token: &str, expires_in_secs: i64) -> AuthToken {
@@ -2188,7 +2231,8 @@ mod transient_tests {
 
         fn refresh(&self, _: &AuthConfig, _: &str) -> Result<AuthToken, RefreshError> {
             *self.calls.lock().unwrap() += 1;
-            std::thread::sleep(self.delay);
+            let held = self.held.lock().unwrap();
+            drop(self.released.wait_while(held, |held| *held).unwrap());
             let outcome = self
                 .outcomes
                 .lock()
@@ -2199,6 +2243,7 @@ mod transient_tests {
             match outcome {
                 Outcome::Unavailable => Err(RefreshError::Unavailable(error())),
                 Outcome::Rejected => Err(RefreshError::Rejected(error())),
+                Outcome::Declined => Err(RefreshError::Declined(error())),
                 Outcome::Renewed => Ok(token("renewed-at", 3600)),
             }
         }
@@ -2230,13 +2275,15 @@ mod transient_tests {
     }
 
     /// A signed-in service with a token expiring in `expires_in_secs`, refreshes answering
-    /// `outcomes`, and a listener counting the announced losses.
-    fn signed_in(expires_in_secs: i64, outcomes: &[Outcome], delay: Duration) -> Fixture {
+    /// `outcomes` (held until [`ScriptedProvider::release`] when `held`), and a listener counting
+    /// the announced losses.
+    fn signed_in(expires_in_secs: i64, outcomes: &[Outcome], held: bool) -> Fixture {
         let provider = Arc::new(ScriptedProvider {
             expires_in_secs,
             outcomes: Mutex::new(outcomes.iter().copied().collect()),
             calls: Mutex::new(0),
-            delay,
+            held: Mutex::new(held),
+            released: std::sync::Condvar::new(),
         });
         let svc = Arc::new(AuthService::new(
             provider.clone(),
@@ -2285,7 +2332,7 @@ mod transient_tests {
     /// The access token still works: the operation goes on with it, and the session stays.
     #[test]
     fn get_access_token_unavailable_keeps_session_and_does_not_notify() {
-        let f = signed_in(DUE, &[Outcome::Unavailable], Duration::ZERO);
+        let f = signed_in(DUE, &[Outcome::Unavailable], false);
 
         assert_eq!(f.svc.get_access_token().unwrap(), "login-at");
         assert_eq!(held_access_token(&f.svc).as_deref(), Some("login-at"));
@@ -2300,7 +2347,7 @@ mod transient_tests {
     /// and the service still counts as signed in.
     #[test]
     fn get_access_token_unavailable_on_expired_token_fails_without_dropping() {
-        let f = signed_in(EXPIRED, &[Outcome::Unavailable], Duration::ZERO);
+        let f = signed_in(EXPIRED, &[Outcome::Unavailable], false);
 
         assert_unavailable_error(f.svc.get_access_token());
         assert_eq!(held_access_token(&f.svc).as_deref(), Some("login-at"));
@@ -2316,7 +2363,7 @@ mod transient_tests {
     /// stays for the next 401 to try again.
     #[test]
     fn force_refresh_unavailable_keeps_session_and_does_not_notify() {
-        let f = signed_in(DUE, &[Outcome::Unavailable], Duration::ZERO);
+        let f = signed_in(DUE, &[Outcome::Unavailable], false);
 
         assert_unavailable_error(f.svc.force_refresh());
         assert_eq!(held_access_token(&f.svc).as_deref(), Some("login-at"));
@@ -2331,16 +2378,18 @@ mod transient_tests {
     /// through `TokenRefreshFailed`) and keeps the session for the next tick.
     #[test]
     fn background_refresh_unavailable_keeps_session() {
-        let f = signed_in(EXPIRED, &[Outcome::Unavailable], Duration::ZERO);
+        let f = signed_in(EXPIRED, &[Outcome::Unavailable], false);
 
         assert!(!f.svc.try_background_refresh().unwrap());
         assert_eq!(held_access_token(&f.svc).as_deref(), Some("login-at"));
         assert!(f.svc.is_authenticated().unwrap());
     }
 
-    /// A refused refresh is still a lost session on every route.
+    /// A refused refresh is still a lost session on every route — and so is a declined one: the
+    /// endpoint answered (`interaction_required`, ...), and retrying would only fail the same way
+    /// with a message blaming the network.
     #[test]
-    fn rejected_refresh_still_drops_and_notifies() {
+    fn rejected_and_declined_refreshes_still_drop_and_notify() {
         /// Runs one refresh route and says whether it failed.
         type Route = fn(&AuthService) -> bool;
         let routes: [(&str, Route); 3] = [
@@ -2349,35 +2398,33 @@ mod transient_tests {
             ("background", |svc| svc.try_background_refresh().is_err()),
         ];
         for (route, run) in routes {
-            let f = signed_in(DUE, &[Outcome::Rejected], Duration::ZERO);
+            for outcome in [Outcome::Rejected, Outcome::Declined] {
+                let f = signed_in(DUE, &[outcome], false);
 
-            assert!(run(&f.svc), "{route}: did not fail");
-            assert!(
-                held_access_token(&f.svc).is_none(),
-                "{route}: kept the token"
-            );
-            assert!(
-                !f.svc.is_authenticated().unwrap(),
-                "{route}: still signed in"
-            );
-            // The background route reports through its `Err` (`TokenRefreshFailed`) instead.
-            let expected = usize::from(route != "background");
-            assert_eq!(
-                *f.losses.lock().unwrap(),
-                expected,
-                "{route}: announcements"
-            );
+                assert!(run(&f.svc), "{route}: did not fail");
+                assert!(
+                    held_access_token(&f.svc).is_none(),
+                    "{route}: kept the token"
+                );
+                assert!(
+                    !f.svc.is_authenticated().unwrap(),
+                    "{route}: still signed in"
+                );
+                // The background route reports through its `Err` (`TokenRefreshFailed`) instead.
+                let expected = usize::from(route != "background");
+                assert_eq!(
+                    *f.losses.lock().unwrap(),
+                    expected,
+                    "{route}: announcements"
+                );
+            }
         }
     }
 
     /// When the network comes back, the next call refreshes and adopts the new token.
     #[test]
     fn unavailable_refresh_recovers_on_the_next_call() {
-        let f = signed_in(
-            EXPIRED,
-            &[Outcome::Unavailable, Outcome::Renewed],
-            Duration::ZERO,
-        );
+        let f = signed_in(EXPIRED, &[Outcome::Unavailable, Outcome::Renewed], false);
 
         assert_unavailable_error(f.svc.get_access_token());
         assert_eq!(f.svc.get_access_token().unwrap(), "renewed-at");
@@ -2388,7 +2435,7 @@ mod transient_tests {
     /// its own request: offline, the waiters would otherwise each wait out the request timeout.
     #[test]
     fn waiters_behind_an_unavailable_refresh_do_not_retry_it() {
-        let f = signed_in(EXPIRED, &[Outcome::Unavailable], Duration::from_millis(400));
+        let f = signed_in(EXPIRED, &[Outcome::Unavailable], true);
 
         let first = {
             let svc = Arc::clone(&f.svc);
@@ -2402,6 +2449,17 @@ mod transient_tests {
             let svc = Arc::clone(&f.svc);
             std::thread::spawn(move || svc.get_access_token())
         };
+        // The second call has read the failure count (the first read it before taking the gate)
+        // and waits at the gate; only now does the first request answer.
+        while f
+            .svc
+            .unavailable_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 2
+        {
+            std::thread::yield_now();
+        }
+        f.provider.release();
 
         assert_unavailable_error(first.join().unwrap());
         assert_unavailable_error(second.join().unwrap());
@@ -2413,11 +2471,28 @@ mod transient_tests {
         assert_eq!(*f.losses.lock().unwrap(), 0);
     }
 
+    /// A failure recorded for one session is not handed to a caller refreshing another: a sign-in
+    /// or a successful refresh replaced the token meanwhile, and its refresh may well get through.
+    #[test]
+    fn an_unavailable_failure_is_reused_only_for_the_same_token() {
+        let f = signed_in(DUE, &[], false);
+        let seen = f.svc.unavailable_count();
+        f.svc.record_unavailable(
+            "test",
+            "login-at",
+            &AppError::AuthenticationError("error sending request".into()),
+        );
+
+        assert!(f.svc.unavailable_since(seen, "login-at").is_some());
+        assert!(f.svc.unavailable_since(seen, "renewed-at").is_none());
+        assert!(f.svc.unavailable_since(seen + 1, "login-at").is_none());
+    }
+
     /// A token that cannot be refreshed counts only until it expires (#3162 keeps that case); one
     /// that can stays signed in past its expiry.
     #[test]
     fn expired_token_counts_as_signed_in_only_with_a_refresh_token() {
-        let f = signed_in(EXPIRED, &[], Duration::ZERO);
+        let f = signed_in(EXPIRED, &[], false);
         assert!(f.svc.is_authenticated().unwrap());
 
         f.svc.lock_token().unwrap().as_mut().unwrap().refresh_token = None;
