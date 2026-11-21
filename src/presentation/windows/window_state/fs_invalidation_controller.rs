@@ -320,7 +320,7 @@ impl FsInvalidationController {
                 StatusUiController::update_status_bar(state);
                 // The window that signed in rebuilds its own OneDrive nodes in
                 // `on_*_login_success`; this one still shows the sign-in placeholders (#3152).
-                TreeController::refresh_onedrive_root_after_auth_change(state, *service);
+                TreeController::refresh_onedrive_root_after_auth_change(state, window, *service);
             }
             HeldFsChange::SessionLost(_) => {
                 // The tree is left as it is, like the tabs (see `handle_token_refresh_failed`).
@@ -490,7 +490,7 @@ impl FsInvalidationController {
                 &FsInvalidation::CloudService(ServiceType::OneDriveBusiness),
             );
         }
-        TreeController::refresh_onedrive_root_after_auth_change(state, service);
+        TreeController::refresh_onedrive_root_after_auth_change(state, window, service);
     }
 
     /// Resets one background tab to `dest` (without listing).
@@ -1214,6 +1214,44 @@ mod tests {
             !onedrive_root_is_unlisted(&origin, origin_root),
             "Dropbox sign-out"
         );
+    }
+
+    /// Locks the tree selection (#1898) on the OneDrive root's first child, or on the root itself
+    /// with `on_root`, and returns whether the lock survives a OneDrive sign-in in another window.
+    fn lock_survives_a_sign_in_elsewhere(on_root: bool) -> bool {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+        {
+            let tree = other.ui.tree_view_state.view.as_ref().expect("a test tree");
+            let target = if on_root {
+                root
+            } else {
+                tree.node_children(root)[0]
+            };
+            tree.select_node(target);
+        }
+        other.ui.tree_view_state.locked = true;
+
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::OneDrivePersonal);
+        deliver_posted(&mut other);
+
+        assert!(onedrive_root_is_unlisted(&other, root));
+        TreeController::is_locked(&other)
+    }
+
+    /// **A reset that removes the node the tree selection is locked on clears the lock** (#3152,
+    /// #1898), as a diff that removes it does. Left locked, the tree would stop following the pane
+    /// with the selection moved up to the OneDrive root, and Enter would open the root.
+    #[test]
+    fn a_reset_that_removes_the_locked_node_clears_the_tree_lock() {
+        assert!(!lock_survives_a_sign_in_elsewhere(false));
+    }
+
+    /// A lock on the OneDrive root itself survives the reset: the root stays, so the lock still
+    /// has its target (the control of the test above).
+    #[test]
+    fn a_lock_on_the_onedrive_root_itself_survives_the_reset() {
+        assert!(lock_survives_a_sign_in_elsewhere(true));
     }
 
     /// **A session lost to a failed token refresh leaves the OneDrive tree nodes listed** (#3152),

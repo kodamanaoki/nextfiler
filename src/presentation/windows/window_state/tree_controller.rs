@@ -3822,13 +3822,50 @@ impl TreeController {
     /// did not sign in closes, the same as every cloud root does on a bookmark change
     /// ([`refresh_cloud_roots`](Self::refresh_cloud_roots)). Listing it again would query the
     /// Business drive in every open window for a tree that may never be looked at.
-    pub fn refresh_onedrive_root_after_auth_change(state: &mut WindowState, service: ServiceType) {
-        if matches!(
+    ///
+    /// If the tree selection is locked (#1898) on a node below the root, the reset removes the
+    /// lock's target, so the lock is cleared and the tree realigned to the current location — the
+    /// same as when the locked node vanishes in a diff (`restore_selection_after_diff`). Left
+    /// locked, the tree would stop following the pane with the selection moved up to the root,
+    /// and Enter would open the root instead of the node that was chosen.
+    pub fn refresh_onedrive_root_after_auth_change(
+        state: &mut WindowState,
+        hwnd: HWND,
+        service: ServiceType,
+    ) {
+        if !matches!(
             service,
             ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness | ServiceType::SharePoint
         ) {
-            Self::refresh_onedrive_root_children(state);
+            return;
         }
+        let loses_locked_selection =
+            Self::is_locked(state) && Self::selection_is_below_onedrive_root(state);
+        Self::refresh_onedrive_root_children(state);
+        if loses_locked_selection && Self::set_locked(state, hwnd, false) {
+            super::StatusUiController::update_status_info(state);
+        }
+    }
+
+    /// Whether the selected tree node is a descendant (not the root itself) of the OneDrive root,
+    /// i.e. one that [`refresh_onedrive_root_children`](Self::refresh_onedrive_root_children)
+    /// removes.
+    fn selection_is_below_onedrive_root(state: &WindowState) -> bool {
+        let od_root = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
+        let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
+            return false;
+        };
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return false;
+        };
+        let mut node = tv.selected_node().and_then(|n| tv.node_parent(n));
+        while let Some(n) = node {
+            if n == h_od {
+                return true;
+            }
+            node = tv.node_parent(n);
+        }
+        false
     }
 
     /// Gets the path of the item selected in the tree view
