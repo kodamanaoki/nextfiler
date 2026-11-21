@@ -386,10 +386,15 @@ impl RemoteEditController {
             }
             None => {
                 state.ui.remote_edits.queued.insert(id, launch);
-                FileExecuteController::post_shell_launch(
+                if !FileExecuteController::post_shell_launch(
                     window,
                     super::file_execute_controller::ShellLaunch::RemoteEdit(id),
-                );
+                ) {
+                    // Nothing will come for it: drop it now (its guard removes the copy) rather
+                    // than leave it until the window closes (PR #3168 review P3).
+                    log::warn!("cannot post the remote edit's launch; dropping it: id={id}");
+                    state.ui.remote_edits.queued.remove(&id);
+                }
             }
         }
     }
@@ -1047,6 +1052,34 @@ mod tests {
             !session_dir.exists(),
             "the launch left its folder when the window state went"
         );
+    }
+
+    /// A launch whose post fails is dropped at once, and its fetched copy with it (PR #3168
+    /// review P3). Nothing would ever take it out of `queued`, so it would wait for the window to
+    /// close. The post is made to a handle that is not a window, where `PostMessageW` fails the
+    /// same way a full queue makes it fail.
+    ///
+    /// **Fails when**: the result of the post is ignored again (the launch stays queued and the
+    /// copy stays on disk).
+    #[test]
+    fn a_launch_that_cannot_be_posted_is_dropped_with_its_copy() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pending, session_dir) = fetched(dir.path(), None);
+        let mut state = create_test_state();
+        let not_a_window = HWND(0x7fff_fff0 as *mut _);
+        // SAFETY: `IsWindow` only checks the handle.
+        assert!(!unsafe { IsWindow(Some(not_a_window)) }.as_bool());
+
+        RemoteEditController::on_fetch_complete(&mut state, not_a_window, pending, &Ok(()));
+
+        assert!(
+            state.ui.remote_edits.queued.is_empty(),
+            "the launch stayed queued after its post failed"
+        );
+        assert!(!session_dir.exists(), "the copy was left behind");
     }
 
     /// A save the watcher reported while the shell's call was still running is asked about at

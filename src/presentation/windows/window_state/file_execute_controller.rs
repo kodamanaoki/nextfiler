@@ -457,12 +457,14 @@ impl FileExecuteController {
         }
     }
 
-    /// Posts a hand-over to the shell (#3073). See [`ShellLaunch`].
-    pub(crate) fn post_shell_launch(window: HWND, launch: ShellLaunch) {
+    /// Posts a hand-over to the shell (#3073). See [`ShellLaunch`]. Returns whether the post was
+    /// queued (`PostMessageW` fails when the thread's queue is full): a caller that keeps the
+    /// launch's material elsewhere cleans it up on `false` (#3082).
+    pub(crate) fn post_shell_launch(window: HWND, launch: ShellLaunch) -> bool {
         post_app_message(
             window,
             AppMessage::ShowModalDialog(ModalDialogKind::ShellLaunch(launch)),
-        );
+        )
     }
 
     /// Hands an item to the shell to open or edit it (the delivery target of
