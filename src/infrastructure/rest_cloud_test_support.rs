@@ -609,7 +609,9 @@ pub(crate) fn serve_blocking(
 /// Runs `f` on a helper thread and returns its result with the time it took.
 ///
 /// A call that hangs (a client without a timeout) must fail the test instead of hanging it, so
-/// the wait is guarded: when `f` has not finished within 10 s the test panics. That is told apart
+/// the wait is guarded: when `f` has not finished within `ASYNC_RESULT_TIMEOUT` the test panics.
+/// The guard is only "do not hang"; the limit under test is asserted by the caller against the
+/// returned elapsed time (#1689). That is told apart
 /// from "the client gave up by itself", which the caller asserts against the (shorter) limit.
 pub(crate) fn finish_within_guard<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
@@ -620,6 +622,6 @@ pub(crate) fn finish_within_guard<T: Send + 'static>(
         let value = f();
         let _ = tx.send((value, started.elapsed()));
     });
-    rx.recv_timeout(Duration::from_secs(10))
+    rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("the call hung: the client has no timeout of its own")
 }
