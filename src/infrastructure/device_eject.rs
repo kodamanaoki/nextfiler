@@ -12,14 +12,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent,
-    CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, PNP_VETO_TYPE,
-    PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver, PNP_VetoIllegalDeviceRequest,
-    PNP_VetoInsufficientPower, PNP_VetoInsufficientRights, PNP_VetoLegacyDevice,
-    PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen, PNP_VetoPendingClose,
-    PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_IDW,
+    CM_Get_Parent, CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    PNP_VETO_TYPE, PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver,
+    PNP_VetoIllegalDeviceRequest, PNP_VetoInsufficientPower, PNP_VetoInsufficientRights,
+    PNP_VetoLegacyDevice, PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen,
+    PNP_VetoPendingClose, PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -391,14 +391,71 @@ pub fn is_ejectable(drive_root: &Path) -> bool {
     resolve_eject_target(drive_root).is_ok()
 }
 
-/// Requests removal of the drive. If refused, for example because it is in use, `Err` with the
-/// reason.
+/// The device a removal was started for, pinned by its device instance ID (#3061).
+///
+/// A removal re-resolves the drive letter on every attempt (a refusal for being in use is retried),
+/// so if the device were pulled out and another one took over the letter in between, the request
+/// would go to the other device while the toast names the first one. The instance ID
+/// (`USBSTOR\Disk&Ven_…\<serial>&0`) is compared rather than the `DEVINST`, because a `DEVINST`
+/// value can be reused by a node that appears later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectTarget {
+    device_id: String,
+}
+
+/// The device instance ID of `devinst`. `None` if it cannot be obtained (the node is gone).
+fn device_id_of(devinst: u32) -> Option<String> {
+    let mut buf = [0u16; 512];
+    // SAFETY: `buf` stays alive during the call and its length is passed from the slice.
+    let cr = unsafe { CM_Get_Device_IDW(devinst, &mut buf, 0) };
+    if cr != CR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len])).filter(|id| !id.is_empty())
+}
+
+/// Resolves the device that `drive_root` is on now and pins it for [`request_eject`].
+///
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
+pub fn pin_eject_target(drive_root: &Path) -> Result<EjectTarget, EjectError> {
+    with_fail_critical_errors(|| {
+        let devinst = resolve_inner(drive_root)?;
+        device_id_of(devinst)
+            .map(|device_id| EjectTarget { device_id })
+            .ok_or_else(|| {
+                EjectError::new(
+                    EjectFailure::Other,
+                    format!("no device instance ID for node {devinst}"),
+                )
+            })
+    })
+}
+
+/// Whether the device the letter resolves to now (`current`) is still the pinned one. Pure.
+fn check_same_target(pinned: &EjectTarget, current: Option<&str>) -> Result<(), EjectError> {
+    match current {
+        Some(id) if id.eq_ignore_ascii_case(&pinned.device_id) => Ok(()),
+        _ => Err(EjectError::new(
+            EjectFailure::Other,
+            format!(
+                "the drive letter no longer points to the pinned device {:?} (now {current:?})",
+                pinned.device_id
+            ),
+        )),
+    }
+}
+
+/// Requests removal of the drive, **only if it is still the pinned device** (otherwise
+/// `EjectFailure::Other` without a request). If refused, for example because it is in use, `Err`
+/// with the reason.
 ///
 /// **Blocks synchronously (waiting for the driver's response). Do not call it from the UI thread
 /// (background threads only).**
-pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
+pub fn request_eject(drive_root: &Path, pinned: &EjectTarget) -> Result<(), EjectError> {
     with_fail_critical_errors(|| {
         let devinst = resolve_inner(drive_root)?;
+        check_same_target(pinned, device_id_of(devinst).as_deref())?;
         let mut veto_type = PNP_VetoTypeUnknown;
         let mut name_buf = [0u16; 260];
         // SAFETY: `veto_type` and `name_buf` stay alive during the call, and the buffer length is
@@ -438,6 +495,24 @@ pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request goes only to the device the removal was started for. If another device took over
+    /// the letter between attempts, or the pinned node is gone, nothing is requested (#3061).
+    #[test]
+    fn check_same_target_accepts_only_the_pinned_device() {
+        let pinned = EjectTarget {
+            device_id: r"USBSTOR\DISK&VEN_A\111&0".to_string(),
+        };
+        assert!(check_same_target(&pinned, Some(r"USBSTOR\DISK&VEN_A\111&0")).is_ok());
+        assert!(
+            check_same_target(&pinned, Some(r"usbstor\disk&ven_a\111&0")).is_ok(),
+            "instance IDs are compared case-insensitively"
+        );
+        let other = check_same_target(&pinned, Some(r"USBSTOR\DISK&VEN_B\222&0"));
+        assert_eq!(other.map_err(|e| e.failure), Err(EjectFailure::Other));
+        let gone = check_same_target(&pinned, None);
+        assert_eq!(gone.map_err(|e| e.failure), Err(EjectFailure::Other));
+    }
 
     #[test]
     fn veto_reason_maps_outstanding_open_to_in_use() {

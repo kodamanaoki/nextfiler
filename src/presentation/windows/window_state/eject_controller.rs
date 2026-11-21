@@ -153,18 +153,19 @@ impl EjectController {
         let spawned = std::thread::Builder::new()
             .name("nf-eject".to_string())
             .spawn(move || {
-                // The name is read here, by the thread that requests the eject, and **before** the
-                // request (#3061):
-                // - it is the drive that is about to be removed, so a letter that another device
-                //   took over since the last device probe cannot lend the previous device's name;
+                // The device is pinned first and the name read from it, here, by the thread that
+                // requests the eject, and **before** the request (#3061):
+                // - every attempt (the first and each in-use retry) goes only to the pinned device,
+                //   so a device that took over the letter meanwhile is neither removed nor named;
                 // - the read has finished (and its handles are closed) before the request, so it
                 //   never overlaps the request and makes it be refused as "in use";
                 // - after a successful request the drive is gone and the name cannot be read.
+                let pinned = device_eject::pin_eject_target(&root);
                 let label = capture_label(&root, letter);
                 // The `Drop` of a watcher thread does not wait for it to end, so the handles close
                 // late.
                 std::thread::sleep(SETTLE);
-                let result = eject_with_retry(&root);
+                let result = pinned.and_then(|target| eject_with_retry(&root, &target));
                 let preferred = HWND(origin as *mut _);
                 // If the requesting window has closed, switch to a live window (re-resolve the
                 // result's notification target at completion).
@@ -279,14 +280,17 @@ fn probe_ejectable_drives() {
 /// Because it may go through if we wait for the app-side handles to close late, or for a temporary
 /// use (thumbnail generation, etc.) to end. Other classifications do not change by waiting, so they
 /// return at once.
-fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
+fn eject_with_retry(
+    root: &std::path::Path,
+    target: &device_eject::EjectTarget,
+) -> Result<(), EjectError> {
     let mut retries = 0;
     loop {
         // Record how long one request was kept waiting. If there is a driver or resident software
         // that takes long to refuse, the number of retries translates directly into the user's
         // wait time.
         let started = std::time::Instant::now();
-        let result = device_eject::request_eject(root);
+        let result = device_eject::request_eject(root, target);
         log::info!(
             "eject {}: attempt {} -> {:?} in {} ms",
             root.display(),
