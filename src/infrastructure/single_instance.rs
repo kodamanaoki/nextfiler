@@ -581,7 +581,7 @@ fn classify_args_with(
     }
     let command = classify_paths_with(
         paths,
-        |p| arg_is_dir(p, is_network(p), &check, &is_dir),
+        |p| arg_is_dir(p, is_network(p), check, &is_dir),
         switches,
     );
     (command, hosts.into_inner())
@@ -756,6 +756,7 @@ mod tests {
         );
         assert!(matches!(cmd, IpcCommand::ShowItems(_)));
         assert_eq!(hosts, vec!["h2".to_string()]);
+        assert_eq!(*asked.borrow(), vec!["h2".to_string()]);
     }
 
     /// An unreachable network argument is treated as a folder without touching `is_dir`.
