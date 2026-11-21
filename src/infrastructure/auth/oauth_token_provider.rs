@@ -413,7 +413,15 @@ impl OAuthTokenProvider {
             client_secret: None,
             ..config.clone()
         };
-        match Self::exchange_refresh_token(&config, DEBUG_REFRESH_TOKEN, url, timeout).await {
+        // Neither a redirect nor a proxy may take the request off the machine (#3164 review): the
+        // URL was checked, the connection must be to it.
+        let client = crate::infrastructure::http_client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("an HTTP client without redirects and proxies should be creatable");
+        match Self::exchange_refresh_token_with(&client, &config, DEBUG_REFRESH_TOKEN, url).await {
             Err(
                 RefreshError::Unavailable(e)
                 | RefreshError::Rejected(e)
@@ -744,7 +752,18 @@ impl OAuthTokenProvider {
         token_url: &str,
         timeout: Duration,
     ) -> Result<AuthToken, RefreshError> {
-        let client = token_client(timeout);
+        Self::exchange_refresh_token_with(&token_client(timeout), config, refresh_token, token_url)
+            .await
+    }
+
+    /// [`exchange_refresh_token`](Self::exchange_refresh_token) through a given client (the debug
+    /// refresh passes one that stays on the machine).
+    async fn exchange_refresh_token_with(
+        client: &reqwest::Client,
+        config: &AuthConfig,
+        refresh_token: &str,
+        token_url: &str,
+    ) -> Result<AuthToken, RefreshError> {
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
@@ -1023,9 +1042,11 @@ mod tests {
         }
     }
 
-    /// Answers one request with `status` and `body` and hands back the request it received.
+    /// Answers one request with `status`, the extra header lines `headers` (each ending in
+    /// `\r\n`) and `body`, and hands back the request it received.
     async fn answer_once(
         status: &'static str,
+        headers: String,
         body: &'static str,
     ) -> (String, tokio::task::JoinHandle<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1055,7 +1076,7 @@ mod tests {
                 }
             }
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
@@ -1083,7 +1104,7 @@ mod tests {
             ),
         ];
         for (status, body) in answers {
-            let (url, served) = answer_once(status, body).await;
+            let (url, served) = answer_once(status, String::new(), body).await;
 
             let err = OAuthTokenProvider::debug_refresh(&config, &url, TOKEN_REQUEST_TIMEOUT).await;
 
@@ -1096,6 +1117,29 @@ mod tests {
             assert!(!request.contains("client_secret"), "{request}");
             assert!(!request.contains("real-client-secret"), "{request}");
         }
+    }
+
+    /// **The debug refresh does not follow a redirect** (#3164 review): the loopback check is on
+    /// the URL, so a listener redirecting elsewhere would otherwise take the request off the
+    /// machine. Here the redirect target is another local listener, which must get no connection.
+    #[tokio::test]
+    async fn debug_refresh_does_not_follow_a_redirect() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!(
+            "location: http://{}/token\r\n",
+            target.local_addr().unwrap()
+        );
+        let (url, served) = answer_once("307 Temporary Redirect", location, "").await;
+
+        let err =
+            OAuthTokenProvider::debug_refresh(&google_test_config(), &url, TOKEN_REQUEST_TIMEOUT)
+                .await;
+
+        assert!(matches!(err, RefreshError::Unavailable(_)), "{err}");
+        served.await.unwrap();
+        // A followed redirect would have connected before `debug_refresh` returned.
+        let followed = tokio::time::timeout(Duration::from_millis(200), target.accept()).await;
+        assert!(followed.is_err(), "the redirect was followed");
     }
 
     /// A debug refresh URL off the machine is not contacted at all.
