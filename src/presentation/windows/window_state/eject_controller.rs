@@ -16,9 +16,9 @@
 //!    end, so the handles close late), and request the eject. A refusal for being in use is
 //!    retried only a few times at short intervals.
 //! 4. Return the result with [`AppMessage::DriveEjectFinished`] and report it with a toast.
-//!    The toast names the drive by the display name captured by the judgment before the removal
-//!    started (#3061): when the result arrives the drive has already left the tree and the drive
-//!    bar, and the letter alone does not say which device it was.
+//!    The toast names the drive by its display name, read by the eject thread itself just
+//!    before the request (#3061): when the result arrives the drive has already left the tree
+//!    and the drive bar, and the letter alone does not say which device it was.
 //!    On success, "ejecting" is left (it comes off with the `WM_DEVICECHANGE` when the drive
 //!    vanishes). On failure, it is removed and the watching is re-established.
 
@@ -122,9 +122,10 @@ impl EjectController {
             );
             return;
         };
-        // Captured before the removal starts: once it succeeds, the drive is gone and its name can
-        // no longer be read (#3061). The same name is used by every toast of this removal.
-        let label = toast_label(letter);
+        // The toasts raised here, before the eject thread runs, name the drive by its letter: the
+        // drive is still listed in the tree and the drive bar, and reading its display name would
+        // be I/O on the UI thread. The result toast gets the name the eject thread reads (#3061).
+        let label = format!("{letter}:");
         // Letters hanging off the same device (another partition, another slot of a card reader)
         // are also put into ejecting together. With just one letter, the watching that has another
         // letter open would remain and the eject would be refused.
@@ -136,7 +137,7 @@ impl EjectController {
             return;
         };
 
-        log::info!("eject of {letter}: ({label}) requested (releasing watches on {letters:?})");
+        log::info!("eject of {label} requested (releasing watches on {letters:?})");
 
         // Release NextFiler's own watch handles. Unless re-established first, it would make itself
         // refuse the eject as "in use".
@@ -149,10 +150,17 @@ impl EjectController {
         let origin = hwnd.0 as isize;
         let root = drive_root.clone();
         let group = letters.clone();
-        let carried = label.clone();
         let spawned = std::thread::Builder::new()
             .name("nf-eject".to_string())
             .spawn(move || {
+                // The name is read here, by the thread that requests the eject, and **before** the
+                // request (#3061):
+                // - it is the drive that is about to be removed, so a letter that another device
+                //   took over since the last device probe cannot lend the previous device's name;
+                // - the read has finished (and its handles are closed) before the request, so it
+                //   never overlaps the request and makes it be refused as "in use";
+                // - after a successful request the drive is gone and the name cannot be read.
+                let label = capture_label(&root, letter);
                 // The `Drop` of a watcher thread does not wait for it to end, so the handles close
                 // late.
                 std::thread::sleep(SETTLE);
@@ -165,7 +173,7 @@ impl EjectController {
                         target,
                         AppMessage::DriveEjectFinished {
                             drive: root,
-                            label: carried,
+                            label,
                             letters: group,
                             result,
                         },
@@ -186,8 +194,8 @@ impl EjectController {
     /// Receives the result of the eject request and tells the user
     /// ([`AppMessage::DriveEjectFinished`]).
     ///
-    /// `label` is the name [`start`](Self::start) captured before the removal (#3061), and
-    /// `letters` are the letters it put into ejecting (all letters of the same device).
+    /// `label` is the name the eject thread read just before the request (#3061), and `letters`
+    /// are the letters [`start`](Self::start) put into ejecting (all letters of the same device).
     pub fn on_finished(
         state: &mut WindowState,
         hwnd: HWND,
@@ -244,12 +252,7 @@ impl EjectController {
 }
 
 /// Checks whether every drive is ejectable and replaces the whole cache (background thread only).
-///
-/// The display name of each ejectable drive is captured here too (#3061), so that the eject toasts
-/// can name a drive that has already vanished without any I/O on the UI thread. It is the same
-/// shell display name the tree shows (`SHGetFileInfoW`, which needs COM on the calling thread).
 fn probe_ejectable_drives() {
-    let _com = crate::infrastructure::com_scope::ComScope::new();
     let drives = match crate::infrastructure::local_filesystem::query::list_drives() {
         Ok(drives) => drives,
         Err(e) => {
@@ -258,24 +261,13 @@ fn probe_ejectable_drives() {
         }
     };
     // Also note the eject target's node (to exclude the other letters of the same device together).
-    let ejectable: Vec<(char, u32, Option<String>)> = drives
+    let ejectable: Vec<(char, u32)> = drives
         .iter()
         .filter_map(|root| {
-            let path = std::path::Path::new(root);
-            let letter = device_eject::drive_letter_of(path)?;
-            let node = device_eject::resolve_eject_target(path).ok()?;
-            // A drive being removed keeps the name captured before: reading the shell name opens
-            // its file system, and an open overlapping the removal request could make it be
-            // refused as "in use" (any device event re-runs this probe mid-removal).
-            let name = if removable_drives::is_ejecting_path(path) {
-                removable_drives::display_name(letter)
-            } else {
-                // A removable drive with no media must fail at once instead of asking for a disk.
-                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
-                    crate::infrastructure::drives_root_filesystem::shell_display_name(root)
-                })
-            };
-            Some((letter, node, name))
+            let root = std::path::Path::new(root);
+            let letter = device_eject::drive_letter_of(root)?;
+            let node = device_eject::resolve_eject_target(root).ok()?;
+            Some((letter, node))
         })
         .collect();
     removable_drives::set_ejectable(ejectable);
@@ -312,20 +304,29 @@ fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
     }
 }
 
-/// The name the eject toasts call `letter` by: the display name captured by the latest judgment, or
-/// the bare letter when there is none (#3061). A memory read only, so it may run on the UI thread.
-fn toast_label(letter: char) -> String {
-    drive_label(letter, removable_drives::display_name(letter))
+/// The name the result toast calls the drive by: its shell display name — the name the tree shows
+/// (`SHGetFileInfoW`) — or the bare letter when it cannot be read (#3061).
+///
+/// Blocking-capable I/O on the drive: the eject thread only, before the eject request. A drive with
+/// no media fails at once instead of asking for a disk.
+fn capture_label(root: &std::path::Path, letter: char) -> String {
+    use crate::infrastructure::drives_root_filesystem::{
+        shell_display_name, with_fail_critical_errors,
+    };
+    // `SHGetFileInfoW` needs COM on the calling thread.
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let name = with_fail_critical_errors(|| shell_display_name(&root.to_string_lossy()));
+    drive_label(letter, name)
 }
 
-/// The pure rule of [`toast_label`]: the captured display name (`USB DISK (E:)`, or the drive type
-/// and letter when there is no label) wins, and `E:` is the fallback.
+/// The pure rule of [`capture_label`]: the display name (`USB DISK (E:)`, or the drive type and
+/// letter when there is no label) wins, and `E:` is the fallback.
 fn drive_label(letter: char, name: Option<String>) -> String {
     name.filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("{}:", letter.to_ascii_uppercase()))
 }
 
-/// The toast that reports the result, naming the drive by `label` — the name captured before the
+/// The toast that reports the result, naming the drive by `label` — the name read before the
 /// removal, never one rebuilt from the vanished drive (#3061).
 fn finished_toast(label: &str, result: &Result<(), EjectError>) -> ToastOptions {
     let name = result
@@ -405,7 +406,7 @@ mod tests {
         }
     }
 
-    /// The toast names the drive by the display name captured before the removal and falls back to
+    /// The toast names the drive by the display name read before the removal and falls back to
     /// the letter only when there is none (#3061). If the name were dropped, a toast shown after
     /// the drive vanished would again say only `E:`.
     #[test]
@@ -422,32 +423,17 @@ mod tests {
         );
     }
 
-    /// Serializes the tests that replace the process-wide judgment cache. `set_ejectable` replaces
-    /// the **whole** cache, so two such tests running in parallel would wipe each other's letters
-    /// mid-test (distinct letters alone do not protect them).
-    static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_cache() -> std::sync::MutexGuard<'static, ()> {
-        CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// `start` reads the name from the judgment cache (the wiring of [`drive_label`]). Uses letters
-    /// (X/Y) that no other test touches, since the cache is process-wide.
+    /// The eject thread reads the name the tree shows, not just the letter. `C:`, which CI always
+    /// has, has a display name ending with `(C:)` (`Local Disk (C:)`, in the OS language). If the
+    /// read were dropped (or COM were not initialized and it failed), this would be the bare `C:`.
     #[test]
-    fn toast_label_reads_the_probe_cache() {
-        let _cache = lock_cache();
-        removable_drives::set_ejectable([
-            ('X', 43, Some("STICK (X:)".to_string())),
-            ('Y', 44, None),
-        ]);
-        let named = toast_label('X');
-        let bare = toast_label('Y');
-        removable_drives::set_ejectable(std::iter::empty());
-        assert_eq!(named, "STICK (X:)");
-        assert_eq!(bare, "Y:");
+    fn capture_label_reads_the_shell_display_name() {
+        let label = capture_label(std::path::Path::new("C:\\"), 'C');
+        assert_ne!(label, "C:", "the display name was not read");
+        assert!(label.ends_with("(C:)"), "{label}");
     }
 
-    /// The result toast names the drive by the label carried from `start`, for success and for
+    /// The result toast names the drive by the label the eject thread carried, for success and for
     /// every refusal. If `on_finished` went back to rebuilding the name from the vanished drive's
     /// root, the toast would again say only the letter (the regression of #3061).
     #[test]
@@ -484,11 +470,10 @@ mod tests {
     fn finishing_releases_the_group_only_on_failure() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use std::path::Path;
-        let _cache = lock_cache();
         let mut state = create_test_state();
         let hwnd = HWND(std::ptr::null_mut());
 
-        removable_drives::set_ejectable([('R', 41, None), ('S', 41, None)]);
+        removable_drives::set_ejectable([('R', 41), ('S', 41)]);
         assert_eq!(removable_drives::begin_ejecting('R'), Some(vec!['R', 'S']));
         EjectController::on_finished(
             &mut state,
@@ -501,7 +486,7 @@ mod tests {
         let released = !removable_drives::is_ejecting_path(Path::new(r"R:\a"))
             && !removable_drives::is_ejecting_path(Path::new(r"S:\a"));
 
-        removable_drives::set_ejectable([('T', 42, None), ('U', 42, None)]);
+        removable_drives::set_ejectable([('T', 42), ('U', 42)]);
         assert_eq!(removable_drives::begin_ejecting('T'), Some(vec!['T', 'U']));
         EjectController::on_finished(
             &mut state,

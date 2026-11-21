@@ -7,9 +7,8 @@
 //!
 //! It holds two sets.
 //!
-//! - `ejectable`: the drive letters judged removable, the device nodes that are the removal
-//!   targets (looked at by the enabling condition of the command), and the display names captured
-//!   at the judgment (#3061, named by the eject toasts after the drive has gone).
+//! - `ejectable`: the drive letters judged removable, and the device nodes that are the removal
+//!   targets (looked at by the enabling condition of the command).
 //! - `ejecting`: the letters for which removal is being requested (or has been requested and the
 //!   drive is awaited to disappear). File watching looks at this and does not set up watching under
 //!   such a drive (so that the directory handles NextFiler itself holds do not make removal be
@@ -47,42 +46,17 @@ pub struct DriveEjectRegistry {
     /// the removal of one letter. If one side's watch is left, NextFiler itself would make the
     /// removal be refused as "in use".
     ejectable: BTreeMap<char, u32>,
-    /// Removable drive letter -> the shell display name captured at the judgment (`USB DISK (E:)`,
-    /// or the drive type and letter when there is no label) (#3061).
-    ///
-    /// The eject toasts name the drive with it. By the time the result arrives the drive has
-    /// already vanished from the tree and the drive bar, so a name read then could not be
-    /// obtained, and the letter alone does not tell the user which device it was. It is
-    /// refreshed on the same triggers as the tree's drive names (start-up and
-    /// `WM_DEVICECHANGE`).
-    names: BTreeMap<char, String>,
     ejecting: BTreeSet<char>,
 }
 
 impl DriveEjectRegistry {
-    /// Replaces the whole set of removable drive letters with their removal-target nodes and
-    /// display names (`None` when the name could not be obtained).
-    ///
-    /// Both are replaced together, so a name never outlives the judgment it was captured with (a
-    /// letter reused by another device does not keep the previous device's name).
-    pub fn set_ejectable(&mut self, drives: impl IntoIterator<Item = (char, u32, Option<String>)>) {
-        self.ejectable.clear();
-        self.names.clear();
-        for (c, node, name) in drives {
-            let c = c.to_ascii_uppercase();
-            self.ejectable.insert(c, node);
-            if let Some(name) = name.filter(|n| !n.is_empty()) {
-                self.names.insert(c, name);
-            }
-        }
-    }
-
-    /// The display name captured for `letter` at the latest judgment. `None` for a letter that is
-    /// not judged removable or whose name could not be obtained.
-    pub fn display_name(&self, letter: char) -> Option<&str> {
-        self.names
-            .get(&letter.to_ascii_uppercase())
-            .map(String::as_str)
+    /// Replaces the whole set of removable drive letters and the pairs of their removal-target
+    /// nodes.
+    pub fn set_ejectable(&mut self, drives: impl IntoIterator<Item = (char, u32)>) {
+        self.ejectable = drives
+            .into_iter()
+            .map(|(c, node)| (c.to_ascii_uppercase(), node))
+            .collect();
     }
 
     /// Whether `letter` has been judged removable.
@@ -158,16 +132,9 @@ fn with<R>(f: impl FnOnce(&mut DriveEjectRegistry) -> R) -> R {
     f(&mut guard)
 }
 
-/// Replaces the whole set of removable drive letters, target nodes and display names (from a
-/// background thread).
-pub fn set_ejectable(drives: impl IntoIterator<Item = (char, u32, Option<String>)>) {
+/// Replaces the whole set of removable drive letters and target nodes (from a background thread).
+pub fn set_ejectable(drives: impl IntoIterator<Item = (char, u32)>) {
     with(|r| r.set_ejectable(drives));
-}
-
-/// The display name captured for `letter` at the latest judgment (may be read from the UI thread;
-/// a memory read only).
-pub fn display_name(letter: char) -> Option<String> {
-    with(|r| r.display_name(letter).map(str::to_string))
 }
 
 /// Whether `letter` has been judged removable (may be read from the UI thread).
@@ -252,28 +219,11 @@ mod tests {
     #[test]
     fn set_ejectable_replaces_whole_set() {
         let mut r = DriveEjectRegistry::default();
-        r.set_ejectable([('E', 1, None), ('F', 2, None)]);
+        r.set_ejectable([('E', 1), ('F', 2)]);
         assert!(r.is_ejectable('E') && r.is_ejectable('f'));
-        r.set_ejectable([('G', 3, None)]);
+        r.set_ejectable([('G', 3)]);
         assert!(!r.is_ejectable('E') && !r.is_ejectable('F'));
         assert!(r.is_ejectable('G'));
-    }
-
-    /// The name follows the latest judgment: it is looked up case-insensitively, and a replacement
-    /// without it drops it (a letter reused by another device must not keep the old device's
-    /// name). An empty name counts as none, so the caller falls back to the letter.
-    #[test]
-    fn display_name_follows_the_latest_probe() {
-        let mut r = DriveEjectRegistry::default();
-        r.set_ejectable([
-            ('e', 1, Some("USB DISK (E:)".to_string())),
-            ('F', 2, Some(String::new())),
-        ]);
-        assert_eq!(r.display_name('E'), Some("USB DISK (E:)"));
-        assert_eq!(r.display_name('e'), Some("USB DISK (E:)"));
-        assert_eq!(r.display_name('F'), None, "an empty name counts as none");
-        r.set_ejectable([('E', 3, None)]);
-        assert_eq!(r.display_name('E'), None, "the previous name is not kept");
     }
 
     /// Another partition of the same device also becomes being removed together. If only one side
@@ -281,7 +231,7 @@ mod tests {
     #[test]
     fn ejecting_marks_every_letter_of_the_same_device() {
         let mut r = DriveEjectRegistry::default();
-        r.set_ejectable([('E', 7, None), ('F', 7, None), ('G', 9, None)]);
+        r.set_ejectable([('E', 7), ('F', 7), ('G', 9)]);
         assert_eq!(r.begin_ejecting('E'), Some(vec!['E', 'F']));
         assert!(
             r.is_ejecting_path(Path::new(r"F:\x")),
@@ -304,7 +254,7 @@ mod tests {
     #[test]
     fn unknown_letter_groups_alone() {
         let mut r = DriveEjectRegistry::default();
-        r.set_ejectable([('F', 7, None)]);
+        r.set_ejectable([('F', 7)]);
         assert_eq!(r.begin_ejecting('E'), Some(vec!['E']));
     }
 

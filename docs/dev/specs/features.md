@@ -779,10 +779,10 @@ Detailed specification: [Undo / Redo](../architecture/undo_redo.md)
   `EjectController::start`, which first releases NextFiler's own watch handle and then requests
   `CM_Request_Device_Eject` on a background thread (a refusal due to use is retried a few times at short
   intervals). The result is announced with a toast, and the reason for failure appears there too. The
-  toast names the drive by the display name the tree shows (`USB DISK (E:)`, or the drive type and
-  letter when there is no label), captured by the background removability check before the removal
-  starts, because by then the drive has left the tree and the drive bar (#3061). A
-  drive that was removed successfully disappears from the display through the existing
+  result toast names the drive by the display name the tree shows (`USB DISK (E:)`, or the drive type
+  and letter when there is no label), read by the eject thread just before the removal request,
+  because by then the drive has left the tree and the drive bar (#3061). A drive that was removed
+  successfully disappears from the display through the existing
   `WM_DEVICECHANGE` handling.
 - A folder can be **mounted as a drive letter** (#1414; equivalent to `subst`). It is a means to hand a
   short path to an external application that has a path-length limit, such as Office, and even a folder
