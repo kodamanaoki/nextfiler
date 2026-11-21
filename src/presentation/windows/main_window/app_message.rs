@@ -272,6 +272,9 @@ pub enum AppMessage {
     /// `drive` is a root in the `E:\` form.
     DriveEjectFinished {
         drive: std::path::PathBuf,
+        /// The name the toast calls the drive, read by the eject thread just before the request (#3061) — by the
+        /// time this arrives the drive may already have vanished.
+        label: String,
         /// The letters that were marked as being removed at the start (all letters of the same
         /// device). They are cleared on failure.
         letters: Vec<char>,

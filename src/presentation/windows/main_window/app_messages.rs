@@ -720,6 +720,7 @@ pub unsafe fn handle(
             }
             AppMessage::DriveEjectFinished {
                 drive,
+                label,
                 letters,
                 result,
             } => {
@@ -728,6 +729,7 @@ pub unsafe fn handle(
                         unsafe { &mut *state_ptr },
                         hwnd,
                         drive,
+                        &label,
                         &letters,
                         result,
                     );

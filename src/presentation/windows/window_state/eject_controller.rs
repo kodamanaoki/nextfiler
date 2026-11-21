@@ -16,6 +16,9 @@
 //!    end, so the handles close late), and request the eject. A refusal for being in use is
 //!    retried only a few times at short intervals.
 //! 4. Return the result with [`AppMessage::DriveEjectFinished`] and report it with a toast.
+//!    The toast names the drive by its display name, read by the eject thread itself just
+//!    before the request (#3061): when the result arrives the drive has already left the tree
+//!    and the drive bar, and the letter alone does not say which device it was.
 //!    On success, "ejecting" is left (it comes off with the `WM_DEVICECHANGE` when the drive
 //!    vanishes). On failure, it is removed and the watching is re-established.
 
@@ -119,6 +122,9 @@ impl EjectController {
             );
             return;
         };
+        // The toasts raised here, before the eject thread runs, name the drive by its letter: the
+        // drive is still listed in the tree and the drive bar, and reading its display name would
+        // be I/O on the UI thread. The result toast gets the name the eject thread reads (#3061).
         let label = format!("{letter}:");
         // Letters hanging off the same device (another partition, another slot of a card reader)
         // are also put into ejecting together. With just one letter, the watching that has another
@@ -147,10 +153,26 @@ impl EjectController {
         let spawned = std::thread::Builder::new()
             .name("nf-eject".to_string())
             .spawn(move || {
+                // The device is pinned first and the name read from it, here, by the thread that
+                // requests the eject, and **before** the request (#3061):
+                // - every attempt (the first and each in-use retry) goes only to the pinned device,
+                //   so a device that took over the letter meanwhile is neither removed nor named;
+                // - the read has finished (and its handles are closed) before the request, so it
+                //   never overlaps the request and makes it be refused as "in use";
+                // - after a successful request the drive is gone and the name cannot be read.
+                let pinned = device_eject::pin_eject_target(&root);
+                let captured = capture_label(&root, letter);
+                // The letter is resolved again by the name read, so the name is kept only if the
+                // letter still points to the pinned device afterwards; otherwise it might be
+                // another device's name, and the letter is the honest fallback.
+                let label = match &pinned {
+                    Ok(target) if device_eject::still_points_to(&root, target) => captured,
+                    _ => drive_label(letter, None),
+                };
                 // The `Drop` of a watcher thread does not wait for it to end, so the handles close
                 // late.
                 std::thread::sleep(SETTLE);
-                let result = eject_with_retry(&root);
+                let result = pinned.and_then(|target| eject_with_retry(&root, &target));
                 let preferred = HWND(origin as *mut _);
                 // If the requesting window has closed, switch to a live window (re-resolve the
                 // result's notification target at completion).
@@ -159,6 +181,7 @@ impl EjectController {
                         target,
                         AppMessage::DriveEjectFinished {
                             drive: root,
+                            label,
                             letters: group,
                             result,
                         },
@@ -179,45 +202,33 @@ impl EjectController {
     /// Receives the result of the eject request and tells the user
     /// ([`AppMessage::DriveEjectFinished`]).
     ///
-    /// `letters` are the letters put into ejecting by [`start`](Self::start) (all letters of the
-    /// same device).
+    /// `label` is the name the eject thread read just before the request (#3061), and `letters`
+    /// are the letters [`start`](Self::start) put into ejecting (all letters of the same device).
     pub fn on_finished(
         state: &mut WindowState,
         hwnd: HWND,
         drive: PathBuf,
+        label: &str,
         letters: &[char],
         result: Result<(), EjectError>,
     ) {
-        let letter = device_eject::drive_letter_of(&drive);
-        let label = letter.map_or_else(|| drive.display().to_string(), |c| format!("{c}:"));
-        let key = eject_toast_key(&result);
+        let root = drive.display();
         match &result {
             // On success, "ejecting" is left. It comes off with the `WM_DEVICECHANGE` when the
             // drive vanishes.
-            Ok(()) => log::info!("eject of {label} succeeded"),
+            Ok(()) => log::info!("eject of {root} ({label}) succeeded"),
             Err(error) => {
                 removable_drives::end_ejecting(letters);
                 Self::reapply_everywhere(state, hwnd, true);
                 log::warn!(
-                    "eject of {label} failed: {:?} (veto: {:?}, detail: {})",
+                    "eject of {root} ({label}) failed: {:?} (veto: {:?}, detail: {})",
                     error.failure,
                     error.veto_name,
                     error.detail
                 );
             }
         }
-        let name = result
-            .as_ref()
-            .err()
-            .and_then(|e| e.veto_name.as_deref())
-            .unwrap_or_default();
-        let message = eject_message(key, &label, name);
-        let options = if result.is_ok() {
-            ToastOptions::success(message)
-        } else {
-            ToastOptions::error(message)
-        };
-        Self::toast(state, options);
+        Self::toast(state, finished_toast(label, &result));
     }
 
     /// Re-establishes this window's and the other windows' watching to the current policy.
@@ -276,14 +287,17 @@ fn probe_ejectable_drives() {
 /// Because it may go through if we wait for the app-side handles to close late, or for a temporary
 /// use (thumbnail generation, etc.) to end. Other classifications do not change by waiting, so they
 /// return at once.
-fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
+fn eject_with_retry(
+    root: &std::path::Path,
+    target: &device_eject::EjectTarget,
+) -> Result<(), EjectError> {
     let mut retries = 0;
     loop {
         // Record how long one request was kept waiting. If there is a driver or resident software
         // that takes long to refuse, the number of retries translates directly into the user's
         // wait time.
         let started = std::time::Instant::now();
-        let result = device_eject::request_eject(root);
+        let result = device_eject::request_eject(root, target);
         log::info!(
             "eject {}: attempt {} -> {:?} in {} ms",
             root.display(),
@@ -298,6 +312,44 @@ fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
             }
             other => return other,
         }
+    }
+}
+
+/// The name the result toast calls the drive by: its shell display name — the name the tree shows
+/// (`SHGetFileInfoW`) — or the bare letter when it cannot be read (#3061).
+///
+/// Blocking-capable I/O on the drive: the eject thread only, before the eject request. A drive with
+/// no media fails at once instead of asking for a disk.
+fn capture_label(root: &std::path::Path, letter: char) -> String {
+    use crate::infrastructure::drives_root_filesystem::{
+        shell_display_name, with_fail_critical_errors,
+    };
+    // `SHGetFileInfoW` needs COM on the calling thread.
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let name = with_fail_critical_errors(|| shell_display_name(&root.to_string_lossy()));
+    drive_label(letter, name)
+}
+
+/// The pure rule of [`capture_label`]: the display name (`USB DISK (E:)`, or the drive type and
+/// letter when there is no label) wins, and `E:` is the fallback.
+fn drive_label(letter: char, name: Option<String>) -> String {
+    name.filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("{}:", letter.to_ascii_uppercase()))
+}
+
+/// The toast that reports the result, naming the drive by `label` — the name read before the
+/// removal, never one rebuilt from the vanished drive (#3061).
+fn finished_toast(label: &str, result: &Result<(), EjectError>) -> ToastOptions {
+    let name = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.veto_name.as_deref())
+        .unwrap_or_default();
+    let message = eject_message(eject_toast_key(result), label, name);
+    if result.is_ok() {
+        ToastOptions::success(message)
+    } else {
+        ToastOptions::error(message)
     }
 }
 
@@ -365,6 +417,58 @@ mod tests {
         }
     }
 
+    /// The toast names the drive by the display name read before the removal and falls back to
+    /// the letter only when there is none (#3061). If the name were dropped, a toast shown after
+    /// the drive vanished would again say only `E:`.
+    #[test]
+    fn drive_label_prefers_the_captured_name() {
+        assert_eq!(
+            drive_label('E', Some("USB DISK (E:)".to_string())),
+            "USB DISK (E:)"
+        );
+        assert_eq!(drive_label('e', None), "E:");
+        assert_eq!(
+            drive_label('E', Some("  ".to_string())),
+            "E:",
+            "a blank name is not a name"
+        );
+    }
+
+    /// The eject thread reads the name the tree shows, not just the letter. `C:`, which CI always
+    /// has, has a display name ending with `(C:)` (`Local Disk (C:)`, in the OS language). If the
+    /// read were dropped (or COM were not initialized and it failed), this would be the bare `C:`.
+    #[test]
+    fn capture_label_reads_the_shell_display_name() {
+        let label = capture_label(std::path::Path::new("C:\\"), 'C');
+        assert_ne!(label, "C:", "the display name was not read");
+        assert!(label.ends_with("(C:)"), "{label}");
+    }
+
+    /// The result toast names the drive by the label the eject thread carried, for success and for
+    /// every refusal. If `on_finished` went back to rebuilding the name from the vanished drive's
+    /// root, the toast would again say only the letter (the regression of #3061).
+    #[test]
+    fn finished_toast_names_the_drive_by_the_carried_label() {
+        crate::tests::i18n::init_i18n();
+        let label = "USB DISK (E:)";
+        let results = [
+            Ok(()),
+            err(EjectFailure::InUse, Some("app.exe")),
+            err(EjectFailure::InUse, None),
+            err(EjectFailure::NotRemovable, None),
+            err(EjectFailure::Rejected, None),
+            err(EjectFailure::Other, None),
+        ];
+        for result in results {
+            let toast = finished_toast(label, &result);
+            assert!(
+                toast.message.contains(label),
+                "{result:?}: {}",
+                toast.message
+            );
+        }
+    }
+
     /// On failure, the watching of **all letters** excluded at the start is restored, and on
     /// success the exclusion is left (it comes off with the `WM_DEVICECHANGE` when the drive
     /// vanishes). Removing it on success would go and re-establish the watching on a drive that is
@@ -386,6 +490,7 @@ mod tests {
             &mut state,
             hwnd,
             PathBuf::from(r"R:\"),
+            "R:",
             &['R', 'S'],
             err(EjectFailure::InUse, None),
         );
@@ -394,7 +499,14 @@ mod tests {
 
         removable_drives::set_ejectable([('T', 42), ('U', 42)]);
         assert_eq!(removable_drives::begin_ejecting('T'), Some(vec!['T', 'U']));
-        EjectController::on_finished(&mut state, hwnd, PathBuf::from(r"T:\"), &['T', 'U'], Ok(()));
+        EjectController::on_finished(
+            &mut state,
+            hwnd,
+            PathBuf::from(r"T:\"),
+            "T:",
+            &['T', 'U'],
+            Ok(()),
+        );
         let kept = removable_drives::is_ejecting_path(Path::new(r"U:\a"));
         removable_drives::end_ejecting(&['T', 'U']);
         removable_drives::set_ejectable(std::iter::empty());

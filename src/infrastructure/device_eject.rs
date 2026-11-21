@@ -12,19 +12,19 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent,
-    CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, PNP_VETO_TYPE,
-    PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver, PNP_VetoIllegalDeviceRequest,
-    PNP_VetoInsufficientPower, PNP_VetoInsufficientRights, PNP_VetoLegacyDevice,
-    PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen, PNP_VetoPendingClose,
-    PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_IDW,
+    CM_Get_Parent, CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    PNP_VETO_TYPE, PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver,
+    PNP_VetoIllegalDeviceRequest, PNP_VetoInsufficientPower, PNP_VetoInsufficientRights,
+    PNP_VetoLegacyDevice, PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen,
+    PNP_VetoPendingClose, PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -391,14 +391,121 @@ pub fn is_ejectable(drive_root: &Path) -> bool {
     resolve_eject_target(drive_root).is_ok()
 }
 
-/// Requests removal of the drive. If refused, for example because it is in use, `Err` with the
-/// reason.
+/// The device a removal was started for, pinned by its device instance ID (#3061).
+///
+/// A removal re-resolves the drive letter on every attempt (a refusal for being in use is retried),
+/// so if the device were pulled out and another one took over the letter in between, the request
+/// would go to the other device while the toast names the first one. Two things are pinned:
+///
+/// - the device instance ID (`USBSTOR\Disk&Ven_…\<serial>&0`), rather than the `DEVINST`, because
+///   a `DEVINST` value can be reused by a node that appears later;
+/// - the volume GUID name (`\\?\Volume{…}\`), because the instance ID of a device without a
+///   serial number is derived from the port, so the same model swapped in on the same port has
+///   the same ID. The mount manager gives each volume its own GUID, so the swap shows there.
+///
+/// Both are required: when either cannot be read, the identity cannot be confirmed and nothing is
+/// requested (two failed lookups are not evidence of the same device). What remains
+/// indistinguishable is a byte-identical clone (same model, no serial, same volume) swapped in on
+/// the same port within the few seconds of a removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectTarget {
+    device_id: String,
+    volume: String,
+}
+
+/// The device instance ID of `devinst`. `None` if it cannot be obtained (the node is gone).
+fn device_id_of(devinst: u32) -> Option<String> {
+    let mut buf = [0u16; 512];
+    // SAFETY: `buf` stays alive during the call and its length is passed from the slice.
+    let cr = unsafe { CM_Get_Device_IDW(devinst, &mut buf, 0) };
+    if cr != CR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len])).filter(|id| !id.is_empty())
+}
+
+/// The volume GUID name of the volume mounted at `drive_root` (`E:\`). `None` if it has none.
+fn volume_name_of(drive_root: &Path) -> Option<String> {
+    let root = wide_nul(drive_root.as_os_str());
+    let mut buf = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated UTF-16 and `buf` fits the documented `\\?\Volume{GUID}\`
+    // (49 characters + NUL).
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut buf) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len])).filter(|v| !v.is_empty())
+}
+
+/// The identity of what `drive_root` points to now, given its resolved node. `None` when either the
+/// instance ID or the volume GUID name cannot be read — the identity is then unconfirmed.
+fn identify(drive_root: &Path, devinst: u32) -> Option<EjectTarget> {
+    Some(EjectTarget {
+        device_id: device_id_of(devinst)?,
+        volume: volume_name_of(drive_root)?,
+    })
+}
+
+/// Resolves the device that `drive_root` is on now and pins it for [`request_eject`]. Fails
+/// (`EjectFailure::Other`) when its identity cannot be read, so that nothing is requested for a
+/// device that later checks could not tell apart.
+///
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
+pub fn pin_eject_target(drive_root: &Path) -> Result<EjectTarget, EjectError> {
+    with_fail_critical_errors(|| {
+        let devinst = resolve_inner(drive_root)?;
+        identify(drive_root, devinst).ok_or_else(|| {
+            EjectError::new(
+                EjectFailure::Other,
+                format!(
+                    "the identity of node {devinst} cannot be read (instance ID or volume GUID name)"
+                ),
+            )
+        })
+    })
+}
+
+/// Whether `drive_root` still points to the pinned device and volume (#3061). `false` when it
+/// cannot be resolved any more.
+///
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
+pub fn still_points_to(drive_root: &Path, pinned: &EjectTarget) -> bool {
+    with_fail_critical_errors(|| {
+        resolve_inner(drive_root).is_ok_and(|devinst| {
+            check_same_target(pinned, identify(drive_root, devinst).as_ref()).is_ok()
+        })
+    })
+}
+
+/// Whether what the letter points to now (`current`) is still the pinned device and volume. Pure.
+/// `current` is `None` when its identity could not be read, which never counts as a match.
+fn check_same_target(
+    pinned: &EjectTarget,
+    current: Option<&EjectTarget>,
+) -> Result<(), EjectError> {
+    match current {
+        Some(now)
+            if now.device_id.eq_ignore_ascii_case(&pinned.device_id)
+                && now.volume.eq_ignore_ascii_case(&pinned.volume) =>
+        {
+            Ok(())
+        }
+        _ => Err(EjectError::new(
+            EjectFailure::Other,
+            format!("the drive letter no longer points to the pinned {pinned:?} (now {current:?})"),
+        )),
+    }
+}
+
+/// Requests removal of the drive, **only if it is still the pinned device** (otherwise
+/// `EjectFailure::Other` without a request). If refused, for example because it is in use, `Err`
+/// with the reason.
 ///
 /// **Blocks synchronously (waiting for the driver's response). Do not call it from the UI thread
 /// (background threads only).**
-pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
+pub fn request_eject(drive_root: &Path, pinned: &EjectTarget) -> Result<(), EjectError> {
     with_fail_critical_errors(|| {
         let devinst = resolve_inner(drive_root)?;
+        check_same_target(pinned, identify(drive_root, devinst).as_ref())?;
         let mut veto_type = PNP_VetoTypeUnknown;
         let mut name_buf = [0u16; 260];
         // SAFETY: `veto_type` and `name_buf` stay alive during the call, and the buffer length is
@@ -438,6 +545,47 @@ pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(device_id: &str, volume: &str) -> EjectTarget {
+        EjectTarget {
+            device_id: device_id.to_string(),
+            volume: volume.to_string(),
+        }
+    }
+
+    /// A request goes only to the device and volume the removal was started for (#3061). Another
+    /// device on the letter, the same model swapped in on the same port (same instance ID, another
+    /// volume), and an identity that could not be read (`None`: the node is gone, or its instance
+    /// ID or volume GUID name failed to read) are all refused without a request.
+    #[test]
+    fn check_same_target_accepts_only_the_pinned_device_and_volume() {
+        let vol_a = r"\\?\Volume{aaaa}\";
+        let pinned = target(r"USBSTOR\DISK&VEN_X\5&1&0", vol_a);
+        let fails = |now: Option<&EjectTarget>| {
+            check_same_target(&pinned, now).map_err(|e| e.failure) == Err(EjectFailure::Other)
+        };
+        assert!(check_same_target(&pinned, Some(&pinned)).is_ok());
+        assert!(
+            check_same_target(
+                &pinned,
+                Some(&target(r"usbstor\disk&ven_x\5&1&0", r"\\?\volume{AAAA}\"))
+            )
+            .is_ok(),
+            "IDs and volume names are compared case-insensitively"
+        );
+        assert!(
+            fails(Some(&target(r"USBSTOR\DISK&VEN_Y\9&0", vol_a))),
+            "another device"
+        );
+        assert!(
+            fails(Some(&target(
+                r"USBSTOR\DISK&VEN_X\5&1&0",
+                r"\\?\Volume{bbbb}\"
+            ))),
+            "same port-derived instance ID, another volume"
+        );
+        assert!(fails(None), "an unreadable identity is not a match");
+    }
 
     #[test]
     fn veto_reason_maps_outstanding_open_to_in_use() {
