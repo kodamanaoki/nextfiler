@@ -308,7 +308,9 @@ restored at startup therefore never start or stop a timer: they change the share
 service, and the next tick of whichever window is primary sees it. A background refresh started while
 another one for the same instance is still on the network returns `Ok(false)` at once: when the primary
 closes mid-refresh, the promoted window ticks on its own schedule, and a second request with a single-use
-refresh token (Box) would fail and could drop the session.
+refresh token (Box) would fail and could drop the session. The refresh request has no timeout, so a
+refresh that has run for 3 minutes no longer blocks: the next tick takes over, and the late return of the
+stale one leaves the new one's slot alone.
 
 The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released, with the provider's error (the listener logs it). The listener posts `OnDemandSessionLost` to **every** window, and each one clears the file system and redraws its status bar (#3151). The refresh timer is not touched (it is shared by every service, #3142): its next tick finds no token and does nothing until the user signs in again, in any window. Every window rather than one that relays it: a relay could close between the post and its handling, and then no window would ever hear of the loss, since the next `get_access_token` finds no token and announces nothing. The background route does not tell the listener, which would handle the same loss twice.
 

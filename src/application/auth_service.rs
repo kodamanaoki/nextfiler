@@ -1,7 +1,7 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
@@ -14,20 +14,64 @@ pub struct AuthService {
     /// Told when an on-demand refresh fails and drops the session (#3151); see
     /// [`set_session_lost_listener`](Self::set_session_lost_listener).
     session_lost_listener: OnceLock<SessionLostListener>,
-    /// Whether a background refresh is on the network (#3142). A second one started meanwhile
-    /// skips instead of sending the same refresh token again: the primary window can close while
-    /// its refresh is running, and the window promoted in its place ticks on its own schedule.
-    /// For a single-use refresh token (Box) the second request would get `invalid_grant`, and if
-    /// it came back first it would drop the session.
-    background_refresh_running: AtomicBool,
+    /// The background refresh on the network, if any: when it started and its number (#3142).
+    /// A second one started meanwhile skips instead of sending the same refresh token again: the
+    /// primary window can close while its refresh is running, and the window promoted in its
+    /// place ticks on its own schedule. For a single-use refresh token (Box) the second request
+    /// would get `invalid_grant`, and if it came back first it would drop the session.
+    ///
+    /// The refresh request has no timeout (the provider's HTTP client sets none), so one that
+    /// never returns must not hold the slot for good: after
+    /// [`BACKGROUND_REFRESH_TAKEOVER`] the next tick starts anew. The number keeps the late
+    /// return of the stale one from clearing the slot of the refresh that took over.
+    background_refresh: Mutex<BackgroundRefreshSlot>,
 }
 
-/// Clears [`AuthService::background_refresh_running`] when the refresh that set it returns.
-struct BackgroundRefreshRunning<'a>(&'a AtomicBool);
+/// How long a background refresh holds its slot before the next tick takes over (#3142). Far
+/// longer than a refresh takes, so a slow one is not doubled; shorter than the 10-minute refresh
+/// margin, so a hung one still leaves a tick to refresh before the token expires.
+const BACKGROUND_REFRESH_TAKEOVER: Duration = Duration::from_secs(3 * 60);
+
+/// See [`AuthService::background_refresh`].
+#[derive(Default)]
+struct BackgroundRefreshSlot {
+    running: Option<(Instant, u64)>,
+    last_id: u64,
+}
+
+impl BackgroundRefreshSlot {
+    /// Takes the slot for a refresh starting at `now`, returning its number, or `None` while
+    /// another refresh holds it and has not been running for [`BACKGROUND_REFRESH_TAKEOVER`].
+    fn begin(&mut self, now: Instant) -> Option<u64> {
+        if let Some((started, _)) = self.running
+            && now.saturating_duration_since(started) < BACKGROUND_REFRESH_TAKEOVER
+        {
+            return None;
+        }
+        self.last_id += 1;
+        self.running = Some((now, self.last_id));
+        Some(self.last_id)
+    }
+
+    /// Releases the slot if refresh `id` still holds it (a refresh taken over leaves it alone).
+    fn end(&mut self, id: u64) {
+        if self.running.is_some_and(|(_, running)| running == id) {
+            self.running = None;
+        }
+    }
+}
+
+/// Releases the [`AuthService::background_refresh`] slot when the refresh that took it returns.
+struct BackgroundRefreshRunning<'a> {
+    slot: &'a Mutex<BackgroundRefreshSlot>,
+    id: u64,
+}
 
 impl Drop for BackgroundRefreshRunning<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.end(self.id);
+        }
     }
 }
 
@@ -64,7 +108,7 @@ impl AuthService {
             config: RwLock::new(config),
             current_token: Mutex::new(None),
             session_lost_listener: OnceLock::new(),
-            background_refresh_running: AtomicBool::new(false),
+            background_refresh: Mutex::new(BackgroundRefreshSlot::default()),
         }
     }
 
@@ -299,17 +343,30 @@ impl AuthService {
     /// creation and ticks for every service whether or not it is signed in, so a signed-out
     /// service is the normal case of a tick, not a lost session to report.
     ///
-    /// For the same reason a failure is reported **once**: every `Err` drops the token it was for,
-    /// so the next tick finds no session. A token without a refresh token cannot be refreshed and
+    /// For the same reason a failure is reported **once**: the `Err` of a failed refresh drops the
+    /// token it was for, so the next tick finds no session. A token without a refresh token cannot be refreshed and
     /// is kept until it actually expires; then it is dropped and `error-detail-no-refresh-token`
     /// is returned. Before #3142 the failure handling stopped the timer instead, which also left
     /// the service without a refresh after the next sign-in.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
-        // One at a time (see `background_refresh_running`); a skipped one changes nothing.
-        if self.background_refresh_running.swap(true, Ordering::AcqRel) {
+        // One at a time (see `background_refresh`); a skipped one changes nothing.
+        let Some(id) = self
+            .background_refresh
+            .lock()
+            .map_err(|_| {
+                AppError::InternalError(ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    "Mutex poisoned",
+                ))
+            })?
+            .begin(Instant::now())
+        else {
             return Ok(false);
-        }
-        let _running = BackgroundRefreshRunning(&self.background_refresh_running);
+        };
+        let _running = BackgroundRefreshRunning {
+            slot: &self.background_refresh,
+            id,
+        };
 
         // Phase of checking the current token state (minimizing the lock)
         let (rt, refreshed_access_token, expired) = {
@@ -1568,9 +1625,32 @@ mod tests {
         assert!(matches!(svc.try_background_refresh(), Ok(true)));
         assert_eq!(*provider.refreshes.lock().unwrap(), 1);
         assert_eq!(svc.get_access_token().unwrap(), "late-at");
-        // The flag is cleared once the refresh returns: the next one runs (and, due again in this
-        // provider's terms, fails as every later refresh does).
-        assert!(!svc.background_refresh_running.load(Ordering::Acquire));
+        // The slot is released once the refresh returns.
+        assert!(svc.background_refresh.lock().unwrap().running.is_none());
+    }
+
+    /// **A background refresh that never returns is taken over after a while, and its late
+    /// return leaves the new one's slot alone** (#3142, self-review). The refresh request has no
+    /// timeout; without the takeover one hung request would stop that service's background
+    /// refresh until a restart.
+    #[test]
+    fn a_hung_background_refresh_is_taken_over() {
+        let mut slot = BackgroundRefreshSlot::default();
+        let t0 = Instant::now();
+        let hung = slot.begin(t0).expect("the first refresh takes the slot");
+        assert_eq!(
+            slot.begin(t0 + Duration::from_secs(60)),
+            None,
+            "doubled a running refresh"
+        );
+        let next = slot
+            .begin(t0 + BACKGROUND_REFRESH_TAKEOVER)
+            .expect("a hung refresh was never taken over");
+        // The hung one returns late: the slot stays with the one that took over.
+        slot.end(hung);
+        assert_eq!(slot.begin(t0 + BACKGROUND_REFRESH_TAKEOVER), None);
+        slot.end(next);
+        assert!(slot.begin(t0 + BACKGROUND_REFRESH_TAKEOVER).is_some());
     }
 
     /// Its first refresh runs `meanwhile` on the service (another refresh landing while this one
