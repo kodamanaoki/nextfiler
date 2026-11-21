@@ -147,7 +147,8 @@ impl FilePropertiesController {
             Self::toast_warn(state, crate::fl!("toast-properties-unsupported"));
             return;
         }
-        // Nothing to clean up when the post fails: it carries only the FS and the path.
+        // Nothing to clean up when the post fails (a full queue): it carries only the FS and the
+        // path. The key then does nothing, as for the other posted launches (`ShellLaunch::Open`).
         super::FileExecuteController::post_shell_launch(
             window,
             ShellLaunch::Properties {
