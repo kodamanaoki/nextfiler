@@ -60,16 +60,32 @@ pub struct StartupTabs {
 pub struct StartupTab {
     pub path: VirtualPath,
     pub attrs: TabAttributes,
+    /// The tab came from a `--new-window` argument whose kind is unknown (#3153); its first
+    /// listing asks the FS whether it is a file and opens the parent with the file focused instead
+    /// (`NavigationRequest::file_opens_parent`). Every other entry point (restore, tab sets, "new
+    /// window here") leaves it false.
+    pub file_opens_parent: bool,
 }
 
 impl StartupTab {
-    /// A tab with no attributes (unlocked). The entry points other than restore (a new window,
-    /// argv, IPC) always use this — the lock is a state specific to that tab and is not carried
-    /// over when reopening.
+    /// A tab with no attributes (unlocked). The entry points other than restore ("New Window",
+    /// argv, IPC) never carry a lock — it is a state specific to that tab and is not carried over
+    /// when reopening. A `--new-window` argument goes through [`argument`](Self::argument), which
+    /// is this plus the file mark (#3153).
     pub fn unlocked(path: VirtualPath) -> Self {
         Self {
             path,
             attrs: TabAttributes::default(),
+            file_opens_parent: false,
+        }
+    }
+
+    /// A tab for a `--new-window` argument (unlocked). `kind_unknown` is
+    /// `single_instance::new_window_arg_kind_unknown` (#3153).
+    pub fn argument(path: VirtualPath, kind_unknown: bool) -> Self {
+        Self {
+            file_opens_parent: kind_unknown,
+            ..Self::unlocked(path)
         }
     }
 }

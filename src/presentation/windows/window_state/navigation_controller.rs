@@ -1562,6 +1562,9 @@ impl NavigationController {
             && let Ok(mut req) = tab.navigator.prepare_settle()
         {
             req.target_name = target_name;
+            // A `--new-window` argument that may name a file (#3153): the worker asks the FS and
+            // opens the parent with the file focused, as for a plain launch argument (#3147).
+            req.file_opens_parent = tab.file_opens_parent;
             return req;
         }
         let mut req = tab.navigator.prepare_refresh();
@@ -2230,7 +2233,9 @@ impl NavigationController {
     /// discarded with `HWND=0`, and the very reason
     /// [`DirectoryListingController::apply_initial_listing`] carried it over to here is lost.
     ///
-    /// It is `NavKind::Replace`, so the history does not move. [`Navigator::prepare_refresh`]
+    /// It is `NavKind::Replace`, so the history does not move — except for a tab whose first
+    /// listing is deferred (`Tab::deferred_settle`, such as a `--new-window` argument, #3153),
+    /// which `refresh_listing_request` submits as that `Settle`. [`Navigator::prepare_refresh`]
     /// has "if what it holds is a stand-in (`UnresolvedFileSystem`), resolve the FS again", so a
     /// listing can be submitted even from a state where **even the current location's FS cannot
     /// be resolved**, such as an archive that needs a key. The result arrives as usual at
@@ -3931,6 +3936,35 @@ mod tests {
             req.kind,
             NavKind::Settle,
             "with Push, the same place stacks on the staged single entry and \"Back\" gets enabled"
+        );
+    }
+
+    /// A `--new-window` argument tab (#3153) carries its mark onto the `Settle` of its first
+    /// listing, so the worker asks the FS whether it names a file; a background tab without the
+    /// mark does not pay that lookup.
+    ///
+    /// Fails when: `refresh_listing_request` does not copy `Tab::file_opens_parent` (the file is
+    /// listed as a folder again), or copies something that is true for every deferred tab.
+    #[test]
+    fn a_new_window_argument_tab_refreshes_as_a_settle_that_asks_the_kind() {
+        let mut state = create_test_state();
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.deferred_settle = true;
+        tab.file_opens_parent = true;
+
+        let req = NavigationController::refresh_listing_request(tab, None);
+        assert_eq!(req.kind, NavKind::Settle);
+        assert!(
+            req.file_opens_parent,
+            "the first listing of a --new-window argument should ask whether it is a file"
+        );
+
+        tab.file_opens_parent = false;
+        let req = NavigationController::refresh_listing_request(tab, None);
+        assert_eq!(req.kind, NavKind::Settle);
+        assert!(
+            !req.file_opens_parent,
+            "an ordinary background tab should not pay the lookup"
         );
     }
 

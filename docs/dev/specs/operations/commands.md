@@ -7267,8 +7267,10 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   startup, only when the setting is "Dual Pane".
 - **Trigger**: "File > New Window" in the menu bar and the command palette `new-window`. There is no
   default key (it can be assigned in `[keybindings]`). The command line
-  `nextfiler.exe --new-window <path…>` (`-n` also works) makes the running instance open a new window.
-  Without a path, it opens at the same place as at startup. The command-line switch `--tray` is added by the automatic start at sign-in.
+  `nextfiler.exe --new-window <path…>` (`-n` also works) makes the running instance open a new window
+  (when nothing is running, the first window gets these tabs). Each path becomes one tab; a path that
+  names a file — local or remote — opens its parent folder with the file selected, while a folder
+  opens as itself and an archive opens as its contents. Without a path, it opens at the same place as at startup. The command-line switch `--tray` is added by the automatic start at sign-in.
   Only when started without a path, if tray storage is in effect, it starts with the first window kept
   hidden, and if there is a running instance, it does nothing (when a path or `--new-window` is attached,
   it is the same as without the switch). For details, see [Settings 1.32](configuration.md#132-resident-operation-resident).

@@ -195,11 +195,22 @@ impl WindowState {
                 providers.clone(),
                 shared.tab_decoration_manager.clone(),
             );
-            p.active_tab_mut().attrs = start.tabs[0].attrs;
+            // A `--new-window` argument that may name a file (#3153) defers its first listing to a
+            // `Settle` that asks the FS (`Tab::file_opens_parent`) — the active tab too: it is not
+            // listed synchronously at startup (`apply_initial_listing` skips it), so the mark is
+            // dropped by that `Settle`'s completion and does not linger into its next refresh.
+            let apply = |t: &mut super::tab::Tab, tab: &StartupTab| {
+                t.attrs = tab.attrs;
+                if tab.file_opens_parent {
+                    t.deferred_settle = true;
+                    t.file_opens_parent = true;
+                }
+            };
+            apply(p.active_tab_mut(), &start.tabs[0]);
             for tab in start.tabs.iter().skip(1) {
                 let index = p.add_tab(tab.path.clone());
                 if let Some(t) = p.tabs.get_mut(index) {
-                    t.attrs = tab.attrs;
+                    apply(t, tab);
                 }
             }
             // The band (tab bar) does not exist yet at this point. The lock (#1395) is pushed in,
@@ -230,10 +241,12 @@ impl WindowState {
             // the spelling changes. If this is skipped, a startup that specified `C:\a.zip`
             // always fails with "listing a file as a directory".
             if !matches!(config.startup_location(), StartupLocation::Folder(_)) {
-                // The restored session (#3054). Only here: the tabs of `--new-window <paths>`
-                // (`WindowOpen::Tabs`, built by `make_pane` too) are places handed in from
-                // outside, and a `Settle` of an unregistered SharePoint URL among them would add
-                // it to the registered folders just by switching to it.
+                // The restored session (#3054). Only here: the tabs of `WindowOpen::Tabs` (built
+                // by `make_pane` too) are not a restored session. A `--new-window` argument that
+                // may name a file is marked in `make_pane` instead (#3153); its `Settle` registers
+                // the place (address history, jump list, a SharePoint library) exactly as the tab
+                // of a plain launch argument does (`open_argument_in_new_tab`), which reversed
+                // the PR#3131 decision to keep those tabs a `Replace`.
                 defer_background_first_listings(&mut pane);
                 return pane;
             }
@@ -266,9 +279,25 @@ impl WindowState {
                         let path = resolve_startup_folder(raw.path.clone(), |p| {
                             pane.active_tab().navigator.is_archive_file(p)
                         });
+                        // An argument read as an archive's own root is a place to enter (the
+                        // same rule as a fixed folder), so its tab has nothing left to ask
+                        // (#3153). A path further inside (`a.zip\report.txt`) may still name a
+                        // file and keeps the mark (PR#3169 review) — the second instance's
+                        // `arg_to_vpath` already hands it in as `Archive` with the mark on.
+                        let enters_archive_root = path != raw.path
+                            && matches!(
+                                &path,
+                                crate::domain::virtual_path::VirtualPath::Archive {
+                                    internal_path,
+                                    ..
+                                }
+                                    if internal_path.as_os_str().is_empty()
+                            );
+                        let file_opens_parent = raw.file_opens_parent && !enters_archive_root;
                         StartupTab {
                             path,
                             attrs: raw.attrs,
+                            file_opens_parent,
                         }
                     })
                     .collect();
@@ -571,7 +600,11 @@ fn startup_path_probe(
 /// background or by a tab set, which already do this when first shown. The SharePoint registration
 /// on the same path cannot fire here — only local physical tabs and tag lists are restored
 /// (`layout_controller::is_kept`). That holds only for the restored session, so this is called
-/// from the restore path alone and not for the tabs of `--new-window <paths>`.
+/// from the restore path alone and not for the tabs of `--new-window <paths>`. Of those, only an
+/// argument that may name a file is marked (`StartupTab::file_opens_parent`, #3153, in
+/// `make_pane`): its `Settle` is what lets the worker open the parent instead, and it is then
+/// registered like a plain launch argument, whose tab is opened with a `Settle` as well
+/// (`NavigationController::open_argument_in_new_tab`).
 ///
 /// **The active tab must stay unmarked**: it is listed synchronously at startup, which does not
 /// clear the mark, so a marked active tab would turn its next refresh (`F5`) into a `Settle`.

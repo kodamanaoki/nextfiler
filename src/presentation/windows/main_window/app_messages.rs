@@ -2324,8 +2324,8 @@ pub unsafe fn handle(
             // lands here whether it is a folder or a file, because the sender has no FS to ask
             // (#1078). Its tab's first listing asks the FS on the worker, and a file opens its
             // parent with the file focused instead (#3147). Which arguments pay that lookup is
-            // decided by `arg_kind_unknown`. `--new-window` builds its tabs elsewhere and is not
-            // covered yet (#3153).
+            // decided by `arg_kind_unknown`. `--new-window` tabs carry the same decision through
+            // `StartupTab::file_opens_parent` (#3153).
             IpcCommand::ShowFolders(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
@@ -2396,7 +2396,8 @@ pub unsafe fn handle(
     /// Reduces `--new-window <paths>` (#798) to the sequence of tabs to build the window with. With
     /// no paths, it is the startup decision of the config ([`WindowOpen::Startup`]). The
     /// interpretation of paths is the same [`arg_to_vpath`] as for `ShowFolders` (`https://` /
-    /// `gdrive://` also come in through the same entrance).
+    /// `gdrive://` also come in through the same entrance). File arguments are settled on the first
+    /// listing of their tab (#3153).
     fn ipc_new_window_open(state: &WindowState, paths: &[std::path::PathBuf]) -> WindowOpen {
         use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
         if paths.is_empty() {
@@ -2405,7 +2406,14 @@ pub unsafe fn handle(
         let pane_index = state.ui.pane_manager.active_pane_index();
         let tabs: Vec<_> = paths
             .iter()
-            .map(|path| StartupTab::unlocked(arg_to_vpath(state, pane_index, path)))
+            .map(|path| {
+                let vpath = arg_to_vpath(state, pane_index, path);
+                let kind_unknown =
+                    crate::infrastructure::single_instance::new_window_arg_kind_unknown(
+                        path, &vpath,
+                    );
+                StartupTab::argument(vpath, kind_unknown)
+            })
             .collect();
         WindowOpen::Tabs(StartupTabs {
             tabs,

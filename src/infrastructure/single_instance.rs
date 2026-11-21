@@ -48,6 +48,8 @@ use windows::core::PCWSTR;
 /// physical paths are uniformly sent as "places that can be opened" regardless of kind. The
 /// receiver settles a file among them (#3147): the first listing of such a tab asks the file
 /// system on a worker and opens the parent with the file selected ([`arg_kind_unknown`]).
+/// `NewWindow` is returned before any `is_dir`, so its tabs settle a file the same way for physical
+/// arguments too ([`new_window_arg_kind_unknown`], #3153).
 pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
     F: Fn(&PathBuf) -> bool,
@@ -377,8 +379,22 @@ where
 /// [`VirtualPath::Physical`] in [`virtual_path_from_arg`], and a physical argument that did pass
 /// `is_dir` is known to be a folder. Two non-physical forms are locations by construction and are
 /// left out: pseudo roots (`drives://`, `cloud://` …, `Physical` with a scheme) and searches.
+///
+/// The `--new-window` sibling is [`new_window_arg_kind_unknown`], which also covers physical
+/// arguments.
 pub fn arg_kind_unknown(path: &Path, vpath: &VirtualPath) -> bool {
-    is_non_physical_arg(path)
+    is_non_physical_arg(path) && new_window_arg_kind_unknown(path, vpath)
+}
+
+/// Whether a `--new-window` argument, opened as `vpath`, may still name a file, so the first
+/// listing of its tab has to ask the file system (#3153).
+///
+/// [`classify_paths_with`] returns `NewWindow` before any `is_dir`, so unlike [`arg_kind_unknown`]
+/// (`ShowFolders`, #3147) **physical arguments are included**. Left out are the locations by
+/// construction: a bare server UNC (`\\HOST`, [`unc_server_root`]), searches, and pseudo roots
+/// (`Physical` with a scheme).
+pub fn new_window_arg_kind_unknown(path: &Path, vpath: &VirtualPath) -> bool {
+    unc_server_root(path).is_none()
         && !matches!(vpath, VirtualPath::Search { .. })
         && !matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
@@ -1032,6 +1048,50 @@ mod tests {
         }
         for arg in [
             r"C:\data",
+            r"\\HOST",
+            "drives://",
+            "cloud://",
+            "search://file:///C:/dir?q=foo",
+        ] {
+            assert!(!unknown(arg), "{arg} must not be asked");
+        }
+    }
+
+    /// `--new-window` asks the file system for every argument that is not a location by
+    /// construction — physical ones too, because `NewWindow` is returned before any `is_dir`
+    /// (#3153).
+    ///
+    /// Fails when: physical arguments are excluded (the `ShowFolders` predicate reused, so
+    /// `--new-window C:\data\a.txt` opens the file as a folder again), or a pseudo root / search /
+    /// server UNC pays a lookup it cannot answer.
+    #[test]
+    fn new_window_arg_kind_unknown_includes_physical_arguments() {
+        let unknown = |arg: &str| {
+            let path = Path::new(arg);
+            new_window_arg_kind_unknown(path, &virtual_path_from_arg(path, no_archives))
+        };
+        for arg in [
+            r"C:\data\a.txt",
+            r"C:\data",
+            "sftp://user@host:22/srv/data/f.txt",
+            "file:///C:/data/a.txt",
+            "shell:Desktop",
+        ] {
+            assert!(unknown(arg), "{arg} must be asked");
+        }
+        // A SharePoint document can be passed as well, so a SharePoint argument is asked too; its
+        // first listing is then a `Settle` and registers the library like a plain launch argument
+        // does (the decision taken in #3153 over PR#3131's `Replace`).
+        let sharepoint = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
+        assert!(
+            matches!(
+                virtual_path_from_arg(Path::new(sharepoint), no_archives),
+                VirtualPath::SharePoint { .. }
+            ),
+            "precondition: the URL is read as SharePoint"
+        );
+        assert!(unknown(sharepoint), "a SharePoint argument must be asked");
+        for arg in [
             r"\\HOST",
             "drives://",
             "cloud://",

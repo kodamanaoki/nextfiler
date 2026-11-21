@@ -879,7 +879,13 @@ impl DirectoryListingController {
         // visible only right after startup and vanish at the first re-listing. The rule is put on
         // the sink (`list_current_visible`) so that the descent of recursive listings (search,
         // flattening) is narrowed by the same rule (#2338).
-        let listed = if Self::defers_initial_listing(tab.navigator.get_current_path()) {
+        // A `--new-window` argument that may name a file (#3153, `Tab::file_opens_parent`) is not
+        // listed here either: listing it would treat a file as a folder, and only the worker may
+        // ask a remote what it is (an unreachable one would hold `WM_CREATE`). The reopen after
+        // the HWND is settled submits its `Settle` with the file check.
+        let listed = if tab.file_opens_parent
+            || Self::defers_initial_listing(tab.navigator.get_current_path())
+        {
             None
         } else {
             let visibility = Self::resolve_visibility(state, tab.navigator.get_current_path());
@@ -890,7 +896,7 @@ impl DirectoryListingController {
             Some(Ok(items)) => items,
             None => {
                 log::info!(
-                    "Network path, so the synchronous listing at startup is skipped (reopen after the HWND is settled)"
+                    "Network path or --new-window argument, so the synchronous listing at startup is skipped (reopen after the HWND is settled)"
                 );
                 state.ui.pane_manager.panes[pane_index]
                     .active_tab_mut()
@@ -913,7 +919,8 @@ impl DirectoryListingController {
         // #1405: A failed startup (handed over to the reopen) does not look up the cursor memory —
         // `items` is empty so there is no position to restore, and the reopen's listing
         // (`NavKind::Replace`) will not pass through here again (the memory read in
-        // `handle_list_dir_complete` excludes `Replace`).
+        // `handle_list_dir_complete` excludes `Replace`). A skipped `--new-window` argument
+        // (#3153) reopens with a `Settle` instead, whose completion looks the memory up itself.
         let remembered = if failed {
             None
         } else {
@@ -2213,6 +2220,9 @@ impl DirectoryListingController {
         let deferred_first_listing =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
+        // The `--new-window` argument mark (#3153) belongs to the same first listing: once a
+        // listing has landed, the tab's location is settled and later listings ask nothing.
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].file_opens_parent = false;
         // Between the worker sorting and the result reaching here, natural order (#1357) may have
         // been switched in the settings dialog. `None` (a fixed-layout synthetic listing) is not in
         // name order to begin with, so it is not touched.
@@ -5632,12 +5642,53 @@ mod tests {
         );
     }
 
+    /// The synchronous listing at startup skips a `--new-window` argument that may name a file
+    /// (#3153, `Tab::file_opens_parent`) and hands it to the reopen after the HWND is settled,
+    /// whose `Settle` asks the FS on the worker.
+    ///
+    /// Fails when: the tab is listed here — a file is listed as a folder, and a remote argument is
+    /// listed inside `WM_CREATE`, where an unreachable server holds the window back.
+    #[test]
+    fn apply_initial_listing_skips_a_new_window_argument_tab() {
+        let mut state =
+            create_test_state_with_fs(Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
+                "C:\\",
+            ])));
+        let (items, placeholder) = attach_mock_list_view_observed(&mut state);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.deferred_settle = true;
+            tab.file_opens_parent = true;
+        }
+
+        DirectoryListingController::apply_initial_listing(&mut state, 0);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            tab.initial_listing_failed,
+            "the tab should be handed to the reopen after the HWND is settled"
+        );
+        assert!(
+            tab.deferred_settle && tab.file_opens_parent,
+            "the reopen must still be the Settle that asks the kind"
+        );
+        // `MockFileSystem` returns one `dummy.txt` for a folder that could be listed.
+        assert!(
+            items.lock().unwrap().iter().all(|i| i.name != "dummy.txt"),
+            "the argument must not be listed synchronously"
+        );
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
+    }
+
     /// The background tab's mark `deferred_settle` (#2054) is dropped **when the listing
     /// succeeds** and kept on failure (PR#2058 review P2). If it were dropped on failure, the F5
     /// after a NAS outage would become a `Replace` and that place would end up not in the history.
     #[test]
     fn handle_list_dir_complete_drops_the_deferred_settle_mark_only_on_success() {
-        fn mark_after(result: Result<(), AppError>) -> bool {
+        // `(deferred_settle, file_opens_parent)` after the completion. The `--new-window`
+        // argument mark (#3153) follows the same rule: a failed first listing keeps asking on the
+        // retry, a landed one never asks again.
+        fn mark_after(result: Result<(), AppError>) -> (bool, bool) {
             let mut state = create_test_state();
             let fs = state.services.file_system.clone();
             let window = HWND(std::ptr::null_mut());
@@ -5646,6 +5697,7 @@ mod tests {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
             tab.in_flight_listing = Some(job);
             tab.deferred_settle = true;
+            tab.file_opens_parent = true;
             let path = VirtualPath::from_physical(PathBuf::from("C:\\bg"));
 
             DirectoryListingController::handle_list_dir_complete(
@@ -5666,16 +5718,19 @@ mod tests {
                     }),
                 },
             );
-            state.ui.pane_manager.panes[0].active_tab().deferred_settle
+            let tab = state.ui.pane_manager.panes[0].active_tab();
+            (tab.deferred_settle, tab.file_opens_parent)
         }
 
-        assert!(
+        assert_eq!(
             mark_after(Err(AppError::PermissionDenied("C:\\bg".to_string()))),
+            (true, true),
             "on failure the mark is kept (the next re-listing becomes a retry of the history \
              registration)"
         );
-        assert!(
-            !mark_after(Ok(())),
+        assert_eq!(
+            mark_after(Ok(())),
+            (false, false),
             "on success the mark is dropped (later F5s are Replace)"
         );
     }

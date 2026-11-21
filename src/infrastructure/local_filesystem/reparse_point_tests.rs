@@ -529,3 +529,48 @@ fn copy_and_move_of_a_junction_keep_the_link_target() {
 
     fx.assert_target_dir_intact("copy/move of a junction");
 }
+
+/// As a location, a file symbolic link is a file and a folder link stays a folder (PR#3169
+/// review): a `--new-window` argument naming a file link opens its parent with the link selected,
+/// as the plain launch does, while `get_item` keeps the link type the scans rely on.
+///
+/// Fails when: `location_item` returns `Symlink` for a file link again (the link is listed as a
+/// folder and the listing fails), or turns a junction / directory link into a file.
+#[test]
+fn location_item_reads_a_file_link_as_a_file_and_a_folder_link_as_a_folder() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let fs = LocalFileSystem::new();
+
+    let junction = fx.root.join("J_location");
+    make_junction(&junction, &fx.target_dir);
+    assert_eq!(
+        fs.location_item(&junction).unwrap().file_type,
+        FileType::Directory,
+        "a junction is a folder"
+    );
+
+    let dir_link = fx.root.join("DS_location");
+    if try_dir_symlink(&dir_link, &fx.target_dir) {
+        assert_eq!(
+            fs.location_item(&dir_link).unwrap().file_type,
+            FileType::Directory,
+            "a directory symbolic link is a folder"
+        );
+    }
+
+    let file_link = fx.root.join("FS_location.txt");
+    if !try_file_symlink(&file_link, &fx.target_file) {
+        return;
+    }
+    assert_eq!(
+        fs.get_item(&file_link).unwrap().file_type,
+        FileType::Symlink,
+        "precondition: get_item keeps the link type"
+    );
+    assert_eq!(
+        fs.location_item(&file_link).unwrap().file_type,
+        FileType::File,
+        "a file symbolic link is a file as a location"
+    );
+}
