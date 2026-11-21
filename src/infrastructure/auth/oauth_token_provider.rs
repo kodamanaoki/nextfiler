@@ -690,11 +690,13 @@ impl OAuthTokenProvider {
             .await
             .map_err(|e| unavailable(e.to_string().into()))?;
         let status = response.status();
+        // Read the raw bytes: `text()` would replace invalid UTF-8, letting a corrupted body parse
+        // as an OAuth refusal and delete the stored token.
         let body = response
-            .text()
+            .bytes()
             .await
             .map_err(|e| unavailable(e.to_string().into()))?;
-        let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             unavailable(ErrorDetail::with_diagnostic(
                 "error-detail-server-response-invalid",
                 format!("HTTP {status}: {e}"),
@@ -1038,6 +1040,34 @@ mod tests {
             r#"{"error":{"code":"invalid_grant","message":"m"}}"#,
         )
         .await;
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
+    // A body that is not valid UTF-8 is corrupted, not a verdict, even when it spells a refusal
+    // code: replacing the invalid bytes would make it parse as `invalid_grant`.
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_invalid_utf8_body_as_unavailable() {
+        let mut body = br#"{"error":"invalid_grant","error_description":""#.to_vec();
+        body.extend_from_slice(&[0xff, 0xfe]);
+        body.extend_from_slice(br#""}"#);
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+
+        let err = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("{}/token", server.url()),
+            TOKEN_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
 
         assert!(!err.is_rejected(), "{err}");
     }
