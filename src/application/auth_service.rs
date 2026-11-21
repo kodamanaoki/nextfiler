@@ -250,6 +250,12 @@ impl AuthService {
     }
 
     /// Sign out
+    ///
+    /// Called on the UI thread (the sign-out commands, a change of OAuth credentials), and waits
+    /// for the storage like every write: for a refresh worker's save (`storage_writes`) and for
+    /// another instance's file write (`DpapiTokenStorage`'s lock). Normally that is one file write;
+    /// it lasts only while another process is suspended holding the lock. Moving it off the UI
+    /// thread is #3181.
     pub fn logout(&self) -> Result<(), AppError> {
         let _writes = self.lock_storage_writes();
         *self.lock_token()? = None;
