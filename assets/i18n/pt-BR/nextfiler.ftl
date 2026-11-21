@@ -1574,6 +1574,7 @@ error-network-unreachable = Não foi possível alcançar o servidor { $server } 
 error-detail-migemo-loader-start-failed = Não foi possível iniciar o carregamento do dicionário
 error-detail-not-signed-in = Sem login
 error-detail-token-refresh-failed = Falha ao renovar o token. Entre novamente.
+error-detail-token-refresh-unavailable = Não foi possível acessar o serviço de entrada para renovar o token. Verifique a conexão de rede e tente novamente. ({$message})
 error-detail-no-refresh-token = Nenhum token de renovação disponível
 error-detail-background-refresh-failed = Falha na renovação do token em segundo plano: {$message}
 error-detail-browser-launch-failed = Falha ao iniciar o navegador

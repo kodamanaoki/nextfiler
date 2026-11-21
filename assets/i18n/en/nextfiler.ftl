@@ -1531,6 +1531,7 @@ error-network-unreachable = Cannot reach server { $server } (no response). Check
 error-detail-migemo-loader-start-failed = Could not start loading the dictionary
 error-detail-not-signed-in = Not signed in
 error-detail-token-refresh-failed = Failed to refresh the token. Please sign in again.
+error-detail-token-refresh-unavailable = Could not reach the sign-in service to refresh the token. Check the network connection and try again. ({$message})
 error-detail-no-refresh-token = No refresh token is available
 error-detail-background-refresh-failed = Background token refresh failed: {$message}
 error-detail-browser-launch-failed = Failed to launch the browser

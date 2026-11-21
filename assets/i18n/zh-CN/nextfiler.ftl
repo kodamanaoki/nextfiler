@@ -1392,6 +1392,7 @@ error-network-unreachable = 无法访问服务器 { $server }（无响应）。�
 error-detail-migemo-loader-start-failed = 无法开始加载词典
 error-detail-not-signed-in = 未登录
 error-detail-token-refresh-failed = 刷新令牌失败。请重新登录。
+error-detail-token-refresh-unavailable = 无法连接登录服务以刷新令牌。请检查网络连接后重试。（{$message}）
 error-detail-no-refresh-token = 没有可用的刷新令牌
 error-detail-background-refresh-failed = 后台刷新令牌失败：{$message}
 error-detail-browser-launch-failed = 无法启动浏览器

@@ -1496,6 +1496,7 @@ error-network-unreachable = サーバー { $server } に接続できません（
 error-detail-migemo-loader-start-failed = 辞書の読み込みを開始できませんでした
 error-detail-not-signed-in = 未認証です
 error-detail-token-refresh-failed = トークンのリフレッシュに失敗しました。再ログインしてください。
+error-detail-token-refresh-unavailable = トークンを更新するためにサインインサービスへ接続できませんでした。ネットワーク接続を確認してから、もう一度お試しください。（{$message}）
 error-detail-no-refresh-token = リフレッシュトークンがありません
 error-detail-background-refresh-failed = バックグラウンドリフレッシュ失敗: {$message}
 error-detail-browser-launch-failed = ブラウザーの起動に失敗しました

@@ -1427,6 +1427,7 @@ error-network-unreachable = 서버 { $server }에 연결할 수 없습니다(응
 error-detail-migemo-loader-start-failed = 사전 로드를 시작할 수 없습니다
 error-detail-not-signed-in = 로그인하지 않았습니다
 error-detail-token-refresh-failed = 토큰을 갱신하지 못했습니다. 다시 로그인하십시오.
+error-detail-token-refresh-unavailable = 토큰을 갱신하기 위해 로그인 서비스에 연결할 수 없습니다. 네트워크 연결을 확인한 후 다시 시도하십시오. ({$message})
 error-detail-no-refresh-token = 사용할 수 있는 새로 고침 토큰이 없습니다
 error-detail-background-refresh-failed = 백그라운드 토큰 갱신에 실패했습니다: {$message}
 error-detail-browser-launch-failed = 브라우저를 시작하지 못했습니다

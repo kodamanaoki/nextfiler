@@ -70,6 +70,11 @@ Google and Dropbox use a query parameter of the authorization request).
 |---|---|---|
 | `is_expired()` | `now >= expires_at` | Decide whether an existing token is usable when restoring a session |
 | `needs_refresh()` | `now + 10 minutes >= expires_at` | Decide whether to refresh ahead of time |
+| `AuthService::is_authenticated()` | a token is held, and it has a `refresh_token` or `is_expired()` is false | Whether the windows show the service as signed in |
+
+An expired token with a `refresh_token` stays in memory only when its refresh could not reach the
+token endpoint (§3): it is still the user's session and counts as signed in until a refresh renews
+it or the endpoint refuses it (#3173).
 
 The expiry margin is set to 10 minutes because the standard lifetime of an access token is 60 minutes, and the margin avoids the risk of the token expiring in the middle of an API call.
 
@@ -124,11 +129,27 @@ get_access_token() called
                     ├─ refresh succeeded → storage.save() (continues even if it fails)
                     │                    → update memory → Ok(new_access_token)
                     │
-                    └─ refresh failed → current_token = None
-                                      → Err(AuthenticationError) <- sign-in required again
+                    ├─ RefreshError::Rejected → current_token = None → announce the lost session
+                    │                         → Err(token-refresh-failed) <- sign-in required again
+                    │
+                    └─ RefreshError::Unavailable → keep the token, announce nothing
+                            ├─ access token not expired yet → Ok(old access_token)
+                            └─ expired → Err(token-refresh-unavailable)
 ```
 
-`get_access_token()` holds the `Mutex<Option<AuthToken>>` until the refresh completes, so concurrent calls never run the refresh twice.
+Refreshes run one at a time behind the refresh gate, so concurrent calls never run the refresh
+twice; each re-reads the token after the gate. A call that waited at the gate while a refresh
+failed with `Unavailable` returns that error without sending its own request (#3173): offline, or
+behind a connection that never answers, the waiters would otherwise each wait out
+`TOKEN_REQUEST_TIMEOUT` in turn. The first call after the failure tries the network again.
+
+Only a definitive refusal ends a running session. A network blip — no network after resuming
+from sleep, a VPN switch, a 5xx, the request timeout — keeps it (#3173): the refresh is due 10
+minutes before the expiry, so the operation usually goes on with the old access token, and once it
+has expired the operation fails with a "could not reach the sign-in service" message while the
+windows still show the service as signed in. The next refresh that gets through — a later call or
+the next tick of the background refresh — renews it. There is no dedicated status icon for an
+unreachable service.
 
 ---
 
@@ -144,11 +165,11 @@ It is called periodically from a thread other than the UI thread to prevent the 
 
 | Return value | Meaning |
 |---|---|
-| `Ok(false)` | No refresh needed (the token is valid) |
+| `Ok(false)` | Nothing done: no session, no refresh needed, another refresh holds the gate, or the token endpoint could not be reached (`Unavailable`: the session is kept for the next tick, #3173) |
 | `Ok(true)` | Refresh succeeded |
-| `Err(...)` | Not authenticated / no refresh_token / HTTP failure (the session is discarded) |
+| `Err(...)` | The token endpoint refused the refresh (`Rejected`), or an expired token has no refresh_token (the session is discarded) |
 
-`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server.
+`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` drops and announces the session; `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again.
 
 ---
 
@@ -179,8 +200,8 @@ storage.load()
 Only a definitive refusal by the token endpoint (`Rejected`, see [oauth.md §2](oauth.md)) deletes
 the stored token. Any other failure — no network yet at startup, a timeout, a 5xx — keeps it, so
 the next startup restores the session instead of forcing a new sign-in (#3167). The refreshes of a
-running session (`get_access_token` / `force_refresh` / `try_background_refresh`) do not use the
-classification: they drop only the in-memory token and never touch the storage.
+running session (`get_access_token` / `force_refresh` / `try_background_refresh`) never touch the
+storage; they use the same classification for the in-memory token (§3, §4, #3173).
 
 Two consequences are accepted. After an `Unavailable` restore the service stays signed out for
 the rest of that run — nothing retries the restore, so the windows show it signed out while the

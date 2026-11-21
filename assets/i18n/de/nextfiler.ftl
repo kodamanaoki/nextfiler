@@ -1531,6 +1531,7 @@ error-network-unreachable = Der Server { $server } ist nicht erreichbar (keine A
 error-detail-migemo-loader-start-failed = Das Laden des Wörterbuchs konnte nicht gestartet werden
 error-detail-not-signed-in = Nicht angemeldet
 error-detail-token-refresh-failed = Das Token konnte nicht aktualisiert werden. Bitte melden Sie sich erneut an.
+error-detail-token-refresh-unavailable = Der Anmeldedienst war zum Aktualisieren des Tokens nicht erreichbar. Prüfen Sie die Netzwerkverbindung und versuchen Sie es erneut. ({$message})
 error-detail-no-refresh-token = Es ist kein Aktualisierungstoken verfügbar
 error-detail-background-refresh-failed = Die Token-Aktualisierung im Hintergrund ist fehlgeschlagen: {$message}
 error-detail-browser-launch-failed = Der Browser konnte nicht gestartet werden
