@@ -506,39 +506,81 @@ impl AuthService {
         }
     }
 
+    /// What [`get_access_token`](Self::get_access_token) does with a token that has **no refresh
+    /// token** (pCloud, or a Microsoft token issued without `offline_access`), whose access token
+    /// is `access_token` and which had `expired` when it was read (#3162). Called with the token
+    /// lock released.
+    ///
+    /// Nothing can renew it, so being due for a refresh means nothing: it is handed out until it
+    /// actually expires, as the background refresh keeps it (#3142) and as `is_authenticated`
+    /// counts it. Refusing it for the last 10 minutes failed every operation with "not signed in"
+    /// while the status icon still read "connected". Once it has expired it is dropped — only that
+    /// token, from memory; the restore at startup clears the dead stored one — and the loss is
+    /// announced once, as a refused refresh announces it (#3151). If another route dropped or
+    /// replaced it meanwhile, that route reported whatever there was to report.
+    fn serve_without_refresh_token(
+        &self,
+        access_token: String,
+        expired: bool,
+    ) -> Result<String, AppError> {
+        if !expired {
+            return Ok(access_token);
+        }
+        if !self.replace_if_current(&access_token, None)? {
+            return Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-not-signed-in",
+            )));
+        }
+        let lapsed =
+            AppError::AuthenticationError(ErrorDetail::key("error-detail-no-refresh-token"));
+        self.notify_session_lost(&lapsed);
+        Err(lapsed)
+    }
+
     /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
-        {
-            let guard = self.lock_token()?;
-            if let Some(token) = &*guard
-                && !token.needs_refresh()
-                && !debug_refresh_forced()
-            {
-                return Ok(token.access_token.clone());
-            }
-        }
-        // Due for a refresh: one at a time, and decided again on the token found after the gate
-        // (a refresh that ran while this one waited has already renewed it).
-        let seen_unavailable = self.unavailable_count();
-        let _gate = self.lock_refresh_gate();
-        let (rt, refreshed_access_token) = {
+        let unrenewable = {
             let guard = self.lock_token()?;
             match &*guard {
+                // No refresh to wait for at the gate (#3162).
+                Some(token) if token.refresh_token.is_none() => {
+                    Some((token.access_token.clone(), token.is_expired()))
+                }
                 Some(token) if !token.needs_refresh() && !debug_refresh_forced() => {
                     return Ok(token.access_token.clone());
                 }
-                Some(token) => (token.refresh_token.clone(), token.access_token.clone()),
+                _ => None,
+            }
+        };
+        if let Some((access_token, expired)) = unrenewable {
+            return self.serve_without_refresh_token(access_token, expired);
+        }
+        // Due for a refresh: one at a time, and decided again on the token found after the gate
+        // (a refresh that ran while this one waited has already renewed it, or a new sign-in
+        // replaced it — possibly with a token that has no refresh token).
+        let seen_unavailable = self.unavailable_count();
+        let _gate = self.lock_refresh_gate();
+        let (refresh_token, refreshed_access_token) = {
+            let guard = self.lock_token()?;
+            match &*guard {
+                Some(token) => match &token.refresh_token {
+                    None => {
+                        let (access_token, expired) =
+                            (token.access_token.clone(), token.is_expired());
+                        drop(guard);
+                        return self.serve_without_refresh_token(access_token, expired);
+                    }
+                    Some(_) if !token.needs_refresh() && !debug_refresh_forced() => {
+                        return Ok(token.access_token.clone());
+                    }
+                    Some(rt) => (rt.clone(), token.access_token.clone()),
+                },
                 None => {
                     return Err(AppError::AuthenticationError(ErrorDetail::key(
                         "error-detail-not-signed-in",
                     )));
                 }
             }
-        };
-        let Some(refresh_token) = rt else {
-            return Err(AppError::AuthenticationError(ErrorDetail::key(
-                "error-detail-not-signed-in",
-            )));
         };
         // A refresh that ran while this one waited, or a moment ago, could not reach the token
         // endpoint: this one would not either, so it does not send another request (#3173, #3164).
@@ -1457,9 +1499,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_access_token_no_refresh_token_returns_error() {
-        // refresh_token=None + needs_refresh()=true → AuthenticationError
+    /// Signs in with [`MockNoRefreshTokenProvider`] and counts the session-lost announcements.
+    fn signed_in_without_refresh_token(expired: bool) -> (AuthService, Arc<Mutex<usize>>) {
         let config = AuthConfig {
             client_id: "c".to_string(),
             client_secret: None,
@@ -1468,18 +1509,73 @@ mod tests {
             service_type: ServiceType::SharePoint,
         };
         let svc = AuthService::new(
-            Arc::new(MockNoRefreshTokenProvider { expired: false }),
+            Arc::new(MockNoRefreshTokenProvider { expired }),
             Arc::new(MockStorage::default()),
             config,
         );
         svc.start_login(None).unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&count);
+        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+        (svc, count)
+    }
 
-        let result = svc.get_access_token();
+    /// **A token without a refresh token is handed out until it expires** (#3162). Refused once
+    /// it was within the 10-minute refresh margin, every operation failed with "not signed in"
+    /// for those 10 minutes while the token still worked and the status icon read "connected".
+    #[test]
+    fn get_access_token_without_refresh_token_returns_it_until_expiry() {
+        let (svc, losses) = signed_in_without_refresh_token(false);
 
-        assert!(
-            matches!(result, Err(AppError::AuthenticationError(_))),
-            "AuthenticationError should be returned when refresh_token is None"
+        assert_eq!(svc.get_access_token().unwrap(), "token");
+        assert_eq!(*losses.lock().unwrap(), 0);
+        assert!(svc.is_authenticated().unwrap());
+    }
+
+    /// **Once a token without a refresh token has expired, the on-demand route drops it and
+    /// announces the loss once** (#3162). Kept instead, the windows kept showing the service as
+    /// connected until the background refresh noticed; announced on every call, each operation
+    /// would tear the windows' file systems down again.
+    #[test]
+    fn get_access_token_without_refresh_token_drops_and_announces_once_at_expiry() {
+        let (svc, losses) = signed_in_without_refresh_token(true);
+
+        match svc.get_access_token() {
+            Err(AppError::AuthenticationError(detail)) => {
+                assert_eq!(detail, ErrorDetail::key("error-detail-no-refresh-token"))
+            }
+            other => panic!("expected the lapsed-token error, got {other:?}"),
+        }
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(!svc.is_authenticated().unwrap());
+
+        assert!(matches!(
+            svc.get_access_token(),
+            Err(AppError::AuthenticationError(_))
+        ));
+        assert_eq!(
+            *losses.lock().unwrap(),
+            1,
+            "announced again on a plain not-signed-in"
         );
+    }
+
+    /// **A lapsed token the background refresh dropped after the operation read it is not
+    /// announced again** (#3162). `get_access_token` reads the token, releases the lock and only
+    /// then drops it; the background refresh can drop it in between and reports that drop itself
+    /// (`TokenRefreshFailed`), so a second announcement would tear the windows down twice. The
+    /// interleaving is reproduced by calling the drop with the token read before the background
+    /// refresh ran.
+    #[test]
+    fn lapsed_token_dropped_by_the_background_refresh_meanwhile_is_not_announced() {
+        let (svc, losses) = signed_in_without_refresh_token(true);
+
+        assert!(svc.try_background_refresh().is_err());
+        assert!(
+            svc.serve_without_refresh_token("token".to_string(), true)
+                .is_err()
+        );
+        assert_eq!(*losses.lock().unwrap(), 0);
     }
 
     #[test]

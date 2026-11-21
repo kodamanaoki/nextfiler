@@ -299,7 +299,8 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
         Ok(AuthToken {
             access_token: "expiring_token".to_string(),
             refresh_token: None, // no refresh token
-            expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
+            // Already expired: one that has not is handed out until it does (#3162).
+            expires_at: Some(SystemTime::now() - Duration::from_secs(1)),
             user_email: None,
             organization_name: None,
             user_display_name: None,
@@ -314,8 +315,7 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
     }
 }
 
-// When the token is close to expiring and no refresh token exists, an AuthenticationError is
-// returned
+// When the token has expired and no refresh token exists, an AuthenticationError is returned
 #[tokio::test]
 async fn test_list_directory_no_refresh_token_returns_auth_error() {
     let auth_service = auth_service_with_provider(
