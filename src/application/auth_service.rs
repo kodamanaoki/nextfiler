@@ -262,13 +262,16 @@ impl AuthService {
     /// How many refreshes have failed without reaching the token endpoint so far; read **before**
     /// waiting at the gate and passed to [`unavailable_since`](Self::unavailable_since) after it.
     fn unavailable_count(&self) -> u64 {
+        let count = self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count;
+        // Counted only once the value is read: a test that waits for this sees the read done.
         #[cfg(test)]
         self.unavailable_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.unavailable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .count
+        count
     }
 
     /// The error of a refresh that failed without reaching the token endpoint after `seen` was
@@ -352,17 +355,13 @@ impl AuthService {
         // (a refresh that ran while this one waited has already renewed it).
         let seen_unavailable = self.unavailable_count();
         let _gate = self.lock_refresh_gate();
-        let (rt, refreshed_access_token, still_valid) = {
+        let (rt, refreshed_access_token) = {
             let guard = self.lock_token()?;
             match &*guard {
                 Some(token) if !token.needs_refresh() && !debug_refresh_forced_to_fail() => {
                     return Ok(token.access_token.clone());
                 }
-                Some(token) => (
-                    token.refresh_token.clone(),
-                    token.access_token.clone(),
-                    !token.is_expired(),
-                ),
+                Some(token) => (token.refresh_token.clone(), token.access_token.clone()),
                 None => {
                     return Err(AppError::AuthenticationError(ErrorDetail::key(
                         "error-detail-not-signed-in",
@@ -400,11 +399,23 @@ impl AuthService {
         };
         // The token endpoint could not be reached and the session is kept. The refresh is due
         // 10 minutes before the expiry, so the access token usually still works: the operation
-        // goes on with it, and a later call tries the refresh again.
-        if still_valid {
-            return Ok(refreshed_access_token);
+        // goes on with it, and a later call tries the refresh again. Decided on the token held
+        // **now**: the request may have taken up to the timeout, so the token may have expired
+        // meanwhile, or a sign-out or a new sign-in replaced it — then, as in
+        // `adopt_refreshed_token`, the old account's token is not handed to the operation.
+        let guard = self.lock_token()?;
+        match &*guard {
+            Some(token) if token.access_token == refreshed_access_token => {
+                if token.is_expired() {
+                    Err(unavailable)
+                } else {
+                    Ok(refreshed_access_token)
+                }
+            }
+            _ => Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-not-signed-in",
+            ))),
         }
-        Err(unavailable)
     }
 
     /// Forces a refresh when the token has become invalid, such as on a 401 response from the
@@ -2469,6 +2480,35 @@ mod transient_tests {
             "the waiter sent its own request"
         );
         assert_eq!(*f.losses.lock().unwrap(), 0);
+    }
+
+    /// A sign-in that lands while an unavailable refresh is on the network replaces the session:
+    /// the operation must not go on with the old account's access token, still-valid or not.
+    #[test]
+    fn unavailable_refresh_does_not_hand_back_a_replaced_token() {
+        let f = signed_in(DUE, &[Outcome::Unavailable], true);
+        let call = {
+            let svc = Arc::clone(&f.svc);
+            std::thread::spawn(move || svc.get_access_token())
+        };
+        while *f.provider.calls.lock().unwrap() == 0 {
+            std::thread::yield_now();
+        }
+        // Another account signs in while the request is on the network.
+        *f.svc.lock_token().unwrap() = Some(token("other-account-at", 3600));
+        f.provider.release();
+
+        match call.join().unwrap() {
+            Err(AppError::AuthenticationError(ErrorDetail::Localized {
+                key: "error-detail-not-signed-in",
+                ..
+            })) => {}
+            other => panic!("handed back the replaced session's token: {other:?}"),
+        }
+        assert_eq!(
+            held_access_token(&f.svc).as_deref(),
+            Some("other-account-at")
+        );
     }
 
     /// A failure recorded for one session is not handed to a caller refreshing another: a sign-in
