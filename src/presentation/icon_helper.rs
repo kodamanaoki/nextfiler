@@ -66,11 +66,26 @@ fn tab_icon_source(path: &str, is_network: bool) -> TabIconSource {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`get_tab_icon`] ran on this thread, so a test can tell that a route made
+    /// no shell call (#3176).
+    static TAB_ICON_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of [`get_tab_icon`] calls on the current thread so far.
+#[cfg(test)]
+pub(crate) fn tab_icon_fetches_for_test() -> usize {
+    TAB_ICON_FETCHES.with(std::cell::Cell::get)
+}
+
 /// Gets the icon for tab display.
 ///
 /// The return value is an `HICON` owned by the caller.
 /// Release it with `DestroyIcon` after adding it to the ImageList.
 pub fn get_tab_icon(path: &VirtualPath) -> HICON {
+    #[cfg(test)]
+    TAB_ICON_FETCHES.with(|count| count.set(count.get() + 1));
     unsafe {
         match path {
             VirtualPath::Physical(p) => {
