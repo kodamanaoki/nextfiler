@@ -778,7 +778,10 @@ Detailed specification: [Undo / Redo](../architecture/undo_redo.md)
   the right-click in the tree's "Drives" section (the drive pressed). All of them merge into
   `EjectController::start`, which first releases NextFiler's own watch handle and then requests
   `CM_Request_Device_Eject` on a background thread (a refusal due to use is retried a few times at short
-  intervals). The result is announced with a toast, and the reason for failure appears there too. A
+  intervals). The result is announced with a toast, and the reason for failure appears there too. The
+  toast names the drive by the display name the tree shows (`USB DISK (E:)`, or the drive type and
+  letter when there is no label), captured by the background removability check before the removal
+  starts, because by then the drive has left the tree and the drive bar (#3061). A
   drive that was removed successfully disappears from the display through the existing
   `WM_DEVICECHANGE` handling.
 - A folder can be **mounted as a drive letter** (#1414; equivalent to `subst`). It is a means to hand a
