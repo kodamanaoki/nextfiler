@@ -1,6 +1,7 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, RefreshError, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
@@ -28,9 +29,16 @@ pub struct AuthService {
     /// The last refresh that could not reach the token endpoint (#3173). A refresh that waited at
     /// the gate while one failed this way **for the same token** returns the same error instead of
     /// sending its own request — offline, or behind a connection that never answers, the waiters
-    /// would otherwise each wait for the request timeout in turn. Counted rather than timed, so the
-    /// first call after the failure (with nobody waiting) tries the network again.
+    /// would otherwise each wait for the request timeout in turn. A call that comes **after** the
+    /// failure also returns it, for [`unavailable_retry_after`](Self::unavailable_retry_after)
+    /// (#3164): one operation calls the API several times in a row, and each call would otherwise
+    /// send its own request and wait out the timeout again (a Google Drive listing took 2 × 60 s
+    /// behind an endpoint that never answers). Past that, the next on-demand call tries again, and
+    /// the background refresh is not held back at all.
     unavailable: Mutex<UnavailableRecord>,
+    /// How long a refresh that could not reach the token endpoint is reused by the on-demand
+    /// routes ([`UNAVAILABLE_RETRY_AFTER`]; a test sets zero to retry at once).
+    unavailable_retry_after: Duration,
     /// Orders this service's changes of **memory and storage together** (#3174 review): each
     /// change takes it, updates the in-memory token under the token lock, releases that lock, and
     /// then writes the storage — so the storage always ends in the state of the last change, and a
@@ -53,9 +61,16 @@ pub struct AuthService {
 struct UnavailableRecord {
     /// How many refreshes have failed without reaching the token endpoint.
     count: u64,
-    /// The access token of the session the last of them was for, and the error it gave.
-    last: Option<(String, ErrorDetail)>,
+    /// The access token of the session the last of them was for, the error it gave, and when.
+    last: Option<(String, ErrorDetail, Instant)>,
 }
+
+/// How long the on-demand refreshes reuse a refresh that could not reach the token endpoint
+/// instead of sending their own (#3164). As long as the request timeout, so behind an endpoint
+/// that never answers an operation waits for it at most about once a minute, and a network that
+/// came back is tried within a minute (the background refresh every `TOKEN_REFRESH_INTERVAL`
+/// tries regardless).
+const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// What [`AuthService::set_session_lost_listener`] takes. It runs on whichever thread hit the
 /// failure (a file-operation or listing worker), never with the token lock held, and is given
@@ -132,6 +147,7 @@ impl AuthService {
             session_lost_listener: OnceLock::new(),
             refresh_gate: Mutex::new(()),
             unavailable: Mutex::new(UnavailableRecord::default()),
+            unavailable_retry_after: UNAVAILABLE_RETRY_AFTER,
             storage_writes: Mutex::new(()),
             #[cfg(test)]
             unavailable_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -398,17 +414,19 @@ impl AuthService {
         count
     }
 
-    /// The error of a refresh that failed without reaching the token endpoint after `seen` was
-    /// read (while this caller waited at the gate), if one did **for the token this caller is about
-    /// to refresh** (#3173). A failure for another session — one a sign-in or a successful refresh
-    /// has replaced since — says nothing about this one.
+    /// The error of a refresh that failed without reaching the token endpoint, if one did **for
+    /// the token this caller is about to refresh** and either after `seen` was read (while this
+    /// caller waited at the gate, #3173) or less than
+    /// [`unavailable_retry_after`](Self::unavailable_retry_after) ago (#3164). A failure for
+    /// another session — one a sign-in or a successful refresh has replaced since — says nothing
+    /// about this one.
     fn unavailable_since(&self, seen: u64, access_token: &str) -> Option<AppError> {
         let record = self.unavailable.lock().unwrap_or_else(|e| e.into_inner());
-        if record.count == seen {
-            return None;
-        }
         match &record.last {
-            Some((failed_for, detail)) if failed_for == access_token => {
+            Some((failed_for, detail, at))
+                if failed_for == access_token
+                    && (record.count != seen || at.elapsed() < self.unavailable_retry_after) =>
+            {
                 Some(AppError::AuthenticationError(detail.clone()))
             }
             _ => None,
@@ -432,7 +450,7 @@ impl AuthService {
         };
         let mut record = self.unavailable.lock().unwrap_or_else(|e| e.into_inner());
         record.count = record.count.wrapping_add(1);
-        record.last = Some((access_token.to_string(), detail.clone()));
+        record.last = Some((access_token.to_string(), detail.clone(), Instant::now()));
         AppError::AuthenticationError(detail)
     }
 
@@ -498,8 +516,8 @@ impl AuthService {
                 "error-detail-not-signed-in",
             )));
         };
-        // A refresh that ran while this one waited could not reach the token endpoint: this one
-        // would not either, so it does not send another request (#3173).
+        // A refresh that ran while this one waited, or a moment ago, could not reach the token
+        // endpoint: this one would not either, so it does not send another request (#3173, #3164).
         let unavailable = match self.unavailable_since(seen_unavailable, &refreshed_access_token) {
             Some(e) => e,
             None => match self.refresh_on_demand(&refresh_token) {
@@ -564,7 +582,8 @@ impl AuthService {
             // The token lock is not held across the refresh, so the token may have moved on
             // meanwhile (#3151): a new sign-in stored one, or a sign-out dropped it. Whatever this
             // refresh brings back only replaces the token it was for.
-            // A refresh that ran while this one waited could not reach the token endpoint (#3173).
+            // A refresh that ran while this one waited, or a moment ago, could not reach the token
+            // endpoint (#3173, #3164).
             if let Some(e) = self.unavailable_since(seen_unavailable, &refreshed_access_token) {
                 return Err(e);
             }
@@ -2398,14 +2417,15 @@ mod restore_tests {
     }
 
     /// The case of the issue: the network is down at startup and comes back later in the same
-    /// run. The first operation fails without losing the session; the next one renews it — no
-    /// restart and no new sign-in.
+    /// run. The first operation fails without losing the session; the next one past the retry
+    /// interval (#3164; zero here) renews it — no restart and no new sign-in.
     #[test]
     fn restored_session_recovers_after_unavailable_refresh() {
-        let f = fixture(
+        let mut f = fixture(
             expired_with_refresh_token(),
             &[Outcome::Unavailable, Outcome::Renewed],
         );
+        f.svc.unavailable_retry_after = std::time::Duration::ZERO;
         assert!(f.svc.try_restore_session().unwrap());
 
         assert!(f.svc.get_access_token().is_err());
@@ -2745,6 +2765,16 @@ mod transient_tests {
     /// `outcomes` (held until [`ScriptedProvider::release`] when `held`), and a listener counting
     /// the announced losses.
     fn signed_in(expires_in_secs: i64, outcomes: &[Outcome], held: bool) -> Fixture {
+        signed_in_retrying_after(expires_in_secs, outcomes, held, UNAVAILABLE_RETRY_AFTER)
+    }
+
+    /// [`signed_in`], with the on-demand routes reusing an unavailable refresh for `retry_after`.
+    fn signed_in_retrying_after(
+        expires_in_secs: i64,
+        outcomes: &[Outcome],
+        held: bool,
+        retry_after: Duration,
+    ) -> Fixture {
         let provider = Arc::new(ScriptedProvider {
             expires_in_secs,
             outcomes: Mutex::new(outcomes.iter().copied().collect()),
@@ -2752,7 +2782,7 @@ mod transient_tests {
             held: Mutex::new(held),
             released: std::sync::Condvar::new(),
         });
-        let svc = Arc::new(AuthService::new(
+        let mut svc = AuthService::new(
             provider.clone(),
             Arc::new(MemoryStorage::default()),
             AuthConfig {
@@ -2762,7 +2792,9 @@ mod transient_tests {
                 scopes: vec![],
                 service_type: ServiceType::SharePoint,
             },
-        ));
+        );
+        svc.unavailable_retry_after = retry_after;
+        let svc = Arc::new(svc);
         svc.start_login(None).unwrap();
         let losses = Arc::new(Mutex::new(0usize));
         let counted = Arc::clone(&losses);
@@ -2920,14 +2952,56 @@ mod transient_tests {
         }
     }
 
-    /// When the network comes back, the next call refreshes and adopts the new token.
+    /// When the network comes back, the next call past the retry interval refreshes and adopts the
+    /// new token.
     #[test]
     fn unavailable_refresh_recovers_on_the_next_call() {
-        let f = signed_in(EXPIRED, &[Outcome::Unavailable, Outcome::Renewed], false);
+        let f = signed_in_retrying_after(
+            EXPIRED,
+            &[Outcome::Unavailable, Outcome::Renewed],
+            false,
+            Duration::ZERO,
+        );
 
         assert_unavailable_error(f.svc.get_access_token());
         assert_eq!(f.svc.get_access_token().unwrap(), "renewed-at");
         assert_eq!(*f.provider.calls.lock().unwrap(), 2);
+    }
+
+    /// **The calls right after an unavailable refresh do not send their own** (#3164): one
+    /// operation calls the API several times in a row, and behind an endpoint that never answers
+    /// each call would wait out the request timeout again (a Google Drive listing took 2 × 60 s).
+    /// A still-valid token goes on being handed out; an expired one fails at once.
+    #[test]
+    fn calls_right_after_an_unavailable_refresh_do_not_retry_it() {
+        let due = signed_in(DUE, &[Outcome::Unavailable, Outcome::Renewed], false);
+        for _ in 0..3 {
+            assert_eq!(due.svc.get_access_token().unwrap(), "login-at");
+        }
+        assert_unavailable_error(due.svc.force_refresh());
+        assert_eq!(
+            *due.provider.calls.lock().unwrap(),
+            1,
+            "a call right after the failure sent its own request"
+        );
+
+        let expired = signed_in(EXPIRED, &[Outcome::Unavailable, Outcome::Renewed], false);
+        assert_unavailable_error(expired.svc.get_access_token());
+        assert_unavailable_error(expired.svc.get_access_token());
+        assert_eq!(*expired.provider.calls.lock().unwrap(), 1);
+        assert_eq!(*expired.losses.lock().unwrap(), 0);
+    }
+
+    /// The background refresh is not held back by an on-demand one that could not reach the
+    /// endpoint: it is what renews the session once the network is back.
+    #[test]
+    fn background_refresh_retries_right_after_an_unavailable_one() {
+        let f = signed_in(EXPIRED, &[Outcome::Unavailable, Outcome::Renewed], false);
+
+        assert_unavailable_error(f.svc.get_access_token());
+        assert!(f.svc.try_background_refresh().unwrap());
+        assert_eq!(held_access_token(&f.svc).as_deref(), Some("renewed-at"));
+        assert_eq!(f.svc.get_access_token().unwrap(), "renewed-at");
     }
 
     /// A call that waited at the gate while a refresh failed to reach the endpoint does not send
@@ -3003,7 +3077,7 @@ mod transient_tests {
     /// or a successful refresh replaced the token meanwhile, and its refresh may well get through.
     #[test]
     fn an_unavailable_failure_is_reused_only_for_the_same_token() {
-        let f = signed_in(DUE, &[], false);
+        let f = signed_in_retrying_after(DUE, &[], false, Duration::ZERO);
         let seen = f.svc.unavailable_count();
         f.svc.record_unavailable(
             "test",
