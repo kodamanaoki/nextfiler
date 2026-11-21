@@ -403,13 +403,14 @@ pub fn is_ejectable(drive_root: &Path) -> bool {
 ///   serial number is derived from the port, so the same model swapped in on the same port has
 ///   the same ID. The mount manager gives each volume its own GUID, so the swap shows there.
 ///
-/// What remains indistinguishable is a byte-identical clone (same model, no serial, same volume)
-/// swapped in on the same port within the few seconds of a removal.
+/// Both are required: when either cannot be read, the identity cannot be confirmed and nothing is
+/// requested (two failed lookups are not evidence of the same device). What remains
+/// indistinguishable is a byte-identical clone (same model, no serial, same volume) swapped in on
+/// the same port within the few seconds of a removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectTarget {
     device_id: String,
-    /// `None` when the volume has no GUID name (then only the device is compared).
-    volume: Option<String>,
+    volume: String,
 }
 
 /// The device instance ID of `devinst`. `None` if it cannot be obtained (the node is gone).
@@ -435,15 +436,18 @@ fn volume_name_of(drive_root: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len])).filter(|v| !v.is_empty())
 }
 
-/// The identity of what `drive_root` points to now, given its resolved node.
+/// The identity of what `drive_root` points to now, given its resolved node. `None` when either the
+/// instance ID or the volume GUID name cannot be read — the identity is then unconfirmed.
 fn identify(drive_root: &Path, devinst: u32) -> Option<EjectTarget> {
     Some(EjectTarget {
         device_id: device_id_of(devinst)?,
-        volume: volume_name_of(drive_root),
+        volume: volume_name_of(drive_root)?,
     })
 }
 
-/// Resolves the device that `drive_root` is on now and pins it for [`request_eject`].
+/// Resolves the device that `drive_root` is on now and pins it for [`request_eject`]. Fails
+/// (`EjectFailure::Other`) when its identity cannot be read, so that nothing is requested for a
+/// device that later checks could not tell apart.
 ///
 /// **I/O that can block. Do not call it from the UI thread (background threads only).**
 pub fn pin_eject_target(drive_root: &Path) -> Result<EjectTarget, EjectError> {
@@ -452,7 +456,9 @@ pub fn pin_eject_target(drive_root: &Path) -> Result<EjectTarget, EjectError> {
         identify(drive_root, devinst).ok_or_else(|| {
             EjectError::new(
                 EjectFailure::Other,
-                format!("no device instance ID for node {devinst}"),
+                format!(
+                    "the identity of node {devinst} cannot be read (instance ID or volume GUID name)"
+                ),
             )
         })
     })
@@ -471,19 +477,15 @@ pub fn still_points_to(drive_root: &Path, pinned: &EjectTarget) -> bool {
 }
 
 /// Whether what the letter points to now (`current`) is still the pinned device and volume. Pure.
+/// `current` is `None` when its identity could not be read, which never counts as a match.
 fn check_same_target(
     pinned: &EjectTarget,
     current: Option<&EjectTarget>,
 ) -> Result<(), EjectError> {
-    let same_volume = |a: &Option<String>, b: &Option<String>| match (a, b) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        (None, None) => true,
-        _ => false,
-    };
     match current {
         Some(now)
             if now.device_id.eq_ignore_ascii_case(&pinned.device_id)
-                && same_volume(&now.volume, &pinned.volume) =>
+                && now.volume.eq_ignore_ascii_case(&pinned.volume) =>
         {
             Ok(())
         }
@@ -544,20 +546,21 @@ pub fn request_eject(drive_root: &Path, pinned: &EjectTarget) -> Result<(), Ejec
 mod tests {
     use super::*;
 
-    fn target(device_id: &str, volume: Option<&str>) -> EjectTarget {
+    fn target(device_id: &str, volume: &str) -> EjectTarget {
         EjectTarget {
             device_id: device_id.to_string(),
-            volume: volume.map(str::to_string),
+            volume: volume.to_string(),
         }
     }
 
     /// A request goes only to the device and volume the removal was started for (#3061). Another
     /// device on the letter, the same model swapped in on the same port (same instance ID, another
-    /// volume), and a node that is gone are all refused without a request.
+    /// volume), and an identity that could not be read (`None`: the node is gone, or its instance
+    /// ID or volume GUID name failed to read) are all refused without a request.
     #[test]
     fn check_same_target_accepts_only_the_pinned_device_and_volume() {
         let vol_a = r"\\?\Volume{aaaa}\";
-        let pinned = target(r"USBSTOR\DISK&VEN_X\5&1&0", Some(vol_a));
+        let pinned = target(r"USBSTOR\DISK&VEN_X\5&1&0", vol_a);
         let fails = |now: Option<&EjectTarget>| {
             check_same_target(&pinned, now).map_err(|e| e.failure) == Err(EjectFailure::Other)
         };
@@ -565,30 +568,23 @@ mod tests {
         assert!(
             check_same_target(
                 &pinned,
-                Some(&target(
-                    r"usbstor\disk&ven_x\5&1&0",
-                    Some(r"\\?\volume{AAAA}\")
-                ))
+                Some(&target(r"usbstor\disk&ven_x\5&1&0", r"\\?\volume{AAAA}\"))
             )
             .is_ok(),
             "IDs and volume names are compared case-insensitively"
         );
         assert!(
-            fails(Some(&target(r"USBSTOR\DISK&VEN_Y\9&0", Some(vol_a)))),
+            fails(Some(&target(r"USBSTOR\DISK&VEN_Y\9&0", vol_a))),
             "another device"
         );
         assert!(
             fails(Some(&target(
                 r"USBSTOR\DISK&VEN_X\5&1&0",
-                Some(r"\\?\Volume{bbbb}\")
+                r"\\?\Volume{bbbb}\"
             ))),
             "same port-derived instance ID, another volume"
         );
-        assert!(
-            fails(Some(&target(r"USBSTOR\DISK&VEN_X\5&1&0", None))),
-            "the volume vanished"
-        );
-        assert!(fails(None), "the pinned node is gone");
+        assert!(fails(None), "an unreadable identity is not a match");
     }
 
     #[test]
