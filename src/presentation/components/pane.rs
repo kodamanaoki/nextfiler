@@ -646,10 +646,11 @@ impl Pane {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        // Without a tab bar there is nothing to update, and the icon must not be fetched: it is a
-        // shell call, and a pane without a tab bar is a unit test's, on a thread with no COM
-        // apartment. Parallel shell calls there let COM unload `thumbcache.dll` under another
-        // test's call (#3176), and the icon handle would leak besides.
+        // Without a tab bar there is nothing to update, so the icon is not fetched: it is a shell
+        // call whose handle nobody would take over (it leaked). A pane gets its tab bar later
+        // during startup and `sync_tabs` then builds every heading, icon included. Unit tests
+        // reach this route on threads with no COM apartment, where the shell call is what
+        // crashed them (#3176).
         if self.tab_control.is_none() {
             return;
         }
@@ -977,10 +978,10 @@ mod tests {
     }
 
     /// **A pane without a tab bar fetches no tab icon when a label is refreshed** (#3176). The
-    /// fetch is a shell call, and the tests that sweep or rebind background tabs reach this
-    /// route on threads with no COM apartment. Run in parallel, those calls let COM unload
-    /// `thumbcache.dll` under another test's call and killed the test binary with
-    /// `0xC0000005` about half the time.
+    /// fetch is a shell call whose handle nobody takes over, and the tests that sweep or rebind
+    /// background tabs reached it on threads with no COM apartment, where parallel calls let COM
+    /// unload `thumbcache.dll` under another test's call. A test build's `get_tab_icon` no longer
+    /// calls the shell, so this counts the calls rather than relying on that.
     #[test]
     fn refreshing_a_label_without_a_tab_bar_fetches_no_icon() {
         let mut pane = create_dummy_pane();

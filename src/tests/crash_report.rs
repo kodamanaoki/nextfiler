@@ -21,7 +21,6 @@
 //!   dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with the exception code,
 //!   so the run still fails; only the dump line is missing.
 //!
-//!
 //! A vectored handler also reports every access violation **first-chance**, before any frame
 //! can handle it, as a `*** first-chance exception` line and the same `*** in` line (#3176). A
 //! fault inside a shell or COM call can be caught there and end the process with the same code
@@ -270,7 +269,8 @@ struct CurrentThreadName;
 impl ThreadName for CurrentThreadName {
     fn write_to(self, out: &mut impl fmt::Write) -> fmt::Result {
         // SAFETY: the pseudo handle of the current thread is always valid. The returned buffer
-        // is leaked on purpose: the process is about to die.
+        // is leaked on purpose: the process is about to die, or this is one of the few
+        // first-chance reports (`FIRST_CHANCE_REPORTS`), whose buffers are not worth a free.
         match unsafe { GetThreadDescription(GetCurrentThread()) } {
             // SAFETY: on success the pointer is a NUL-terminated wide string.
             Ok(p) if !p.is_null() => write_wide_or_placeholder(out, unsafe { p.as_wide() }),
@@ -403,6 +403,8 @@ fn unloaded_module_at(address: usize) -> Option<(UnloadedName, usize)> {
     const SIZE: usize = 8;
     const SEQUENCE: usize = 16;
     const NAME: usize = 28;
+    // The offsets above are those of the 64-bit layout, the only targets this crate builds for.
+    const _: () = assert!(std::mem::size_of::<usize>() == 8);
     let mut element_size: *mut u32 = std::ptr::null_mut();
     let mut element_count: *mut u32 = std::ptr::null_mut();
     let mut trace: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -920,7 +922,7 @@ mod tests {
     #[test]
     fn a_handled_access_violation_is_reported_first_chance() {
         let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args([
                 "--ignored",
                 "--exact",
@@ -929,13 +931,29 @@ mod tests {
             ])
             .env(BAD_READ_ENV, "1")
             .stdin(std::process::Stdio::null())
-            .output()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Read stderr on a thread of its own, so that the wait below keeps its deadline even if
+        // the child hangs with the pipe open.
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+            text
+        });
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 60_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            panic!("the child run did not end within 60 s");
+        }
+        let status = child.wait().unwrap();
+        let stderr = reader.join().unwrap();
         assert!(
-            output.status.success(),
-            "the child run failed with {}: {stderr}",
-            output.status
+            status.success(),
+            "the child run failed with {status}: {stderr}"
         );
         let first = stderr
             .lines()
@@ -977,7 +995,9 @@ mod tests {
     /// `thumbcache.dll` after COM unloaded it, and the report said `(no module)`). A copy of a
     /// system DLL under a name nothing else loads is loaded and freed, so its unload is in the
     /// loader's trace. The trace is read directly: going through `describe_address` would depend
-    /// on no other test loading a module into the freed range in between.
+    /// on no other test loading a module into the freed range in between. A module that another
+    /// test loads and unloads in that range within these few lines would still be named instead;
+    /// that window is accepted.
     ///
     /// Fails when: the trace is not read, an entry's fields are read at the wrong offsets, or the
     /// name keeps its trailing NULs.

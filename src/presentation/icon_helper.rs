@@ -86,6 +86,13 @@ pub(crate) fn tab_icon_fetches_for_test() -> usize {
 pub fn get_tab_icon(path: &VirtualPath) -> HICON {
     #[cfg(test)]
     TAB_ICON_FETCHES.with(|count| count.set(count.get() + 1));
+    // A unit test's tab bar is a mock that drops the icon, and its thread has no COM apartment.
+    // The shell calls below, run there in parallel, let COM unload `thumbcache.dll` under another
+    // test's call and killed the test binary with 0xC0000005 (#3176), so a test build fetches
+    // nothing. `cfg!` rather than `#[cfg]` keeps the shell path compiled and checked.
+    if cfg!(test) {
+        return HICON::default();
+    }
     unsafe {
         match path {
             VirtualPath::Physical(p) => {
