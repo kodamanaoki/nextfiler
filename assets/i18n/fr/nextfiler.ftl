@@ -1546,6 +1546,7 @@ error-network-unreachable = Impossible de joindre le serveur { $server } (aucune
 error-detail-migemo-loader-start-failed = Impossible de démarrer le chargement du dictionnaire
 error-detail-not-signed-in = Non connecté
 error-detail-token-refresh-failed = Échec de l'actualisation du jeton. Veuillez vous reconnecter.
+error-detail-token-refresh-unavailable = Impossible de joindre le service de connexion pour actualiser le jeton. Vérifiez la connexion réseau et réessayez. ({$message})
 error-detail-no-refresh-token = Aucun jeton d'actualisation n'est disponible
 error-detail-background-refresh-failed = Échec de l'actualisation du jeton en arrière-plan : {$message}
 error-detail-browser-launch-failed = Échec du lancement du navigateur

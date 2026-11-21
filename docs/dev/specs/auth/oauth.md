@@ -198,9 +198,10 @@ POST to the token endpoint
     ├─ send failure / body is not JSON ─────────────→ Err(Unavailable)
     │
     ├─ JSON has `error`
-    │       ├─ status is not 5xx and `error` is one of
-    │       │  invalid_grant / invalid_client / unauthorized_client ──→ Err(Rejected)
-    │       └─ otherwise (temporarily_unavailable, a 5xx, a non-string `error`) ──→ Err(Unavailable)
+    │       ├─ status is 5xx or 429, or `error` is
+    │       │  temporarily_unavailable / server_error ──────────────→ Err(Unavailable)
+    │       ├─ `error` is invalid_grant / invalid_client / unauthorized_client ──→ Err(Rejected)
+    │       └─ otherwise (interaction_required, invalid_scope, a non-string `error`) ──→ Err(Declined)
     │
     ├─ status is not 2xx (no OAuth `error`) ────────→ Err(Unavailable)
     │
@@ -215,8 +216,11 @@ In either case, the user information is then fetched again (ignored on failure) 
 
 The failure is a `RefreshError` (`domain::auth`) so that the caller can tell a dead refresh token
 from an unreachable endpoint (#3167). `Rejected` is reserved for the RFC 6749 §5.2 codes in
-`REFRESH_REJECTION_CODES`; everything else, including a failure to drive the request at all, is
-`Unavailable`, which keeps the stored token. Before #3167 a non-2xx answer without an OAuth `error`
+`REFRESH_REJECTION_CODES`, and only it deletes the stored token. `Unavailable` — a failure to
+drive the request at all, a 5xx or 429, or a code in `REFRESH_TRANSIENT_CODES` — means the same
+request may succeed later, and only it keeps a running session (#3173). `Declined` is any other
+answer with an `error`: the stored token is kept, but a running session ends, because retrying
+would fail the same way while the user was told to check the network. Before #3167 a non-2xx answer without an OAuth `error`
 was read as a token with an empty access token.
 
 PKCE is used only in the authorization code flow, so refresh does not send `code_verifier`.

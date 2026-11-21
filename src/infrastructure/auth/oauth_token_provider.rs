@@ -43,10 +43,14 @@ enum ImplicitRequest {
 
 /// The OAuth error codes of a token endpoint that definitively refuse a refresh (RFC 6749 §5.2):
 /// the refresh token is invalid, expired or revoked, or the client is not accepted. Any other code
-/// (`temporarily_unavailable`, `server_error`, a provider-specific one) keeps the stored token
-/// (#3167).
+/// keeps the stored token (#3167).
 const REFRESH_REJECTION_CODES: &[&str] =
     &["invalid_grant", "invalid_client", "unauthorized_client"];
+
+/// The OAuth error codes that say the endpoint cannot answer **for now** (RFC 6749 §4.1.2.1):
+/// the same refresh may succeed later, so a running session is kept (#3173). Any other code that
+/// is not a rejection is [`RefreshError::Declined`]: retrying will not cure it.
+const REFRESH_TRANSIENT_CODES: &[&str] = &["temporarily_unavailable", "server_error"];
 
 #[derive(Default)]
 pub struct OAuthTokenProvider;
@@ -679,8 +683,9 @@ impl OAuthTokenProvider {
             secret_owned = secret.clone();
             params.push(("client_secret", secret_owned.as_str()));
         }
-        // Every failure is `Unavailable` unless the endpoint definitively refused the refresh token
-        // or the client: only a rejection lets the caller delete the stored token (#3167).
+        // Every failure is `Unavailable` unless the endpoint answered with a refusal: only a
+        // rejection lets the caller delete the stored token (#3167), and only an unavailable
+        // refresh keeps a running session (#3173).
         let unavailable =
             |detail: ErrorDetail| RefreshError::Unavailable(AppError::AuthenticationError(detail));
         let response = client
@@ -712,14 +717,18 @@ impl OAuthTokenProvider {
                 "error-detail-sign-in-failed",
                 format!("{}: {}", error, desc),
             ));
-            let rejected = !status.is_server_error()
-                && error
-                    .as_str()
-                    .is_some_and(|code| REFRESH_REJECTION_CODES.contains(&code));
-            return Err(if rejected {
+            let code = error.as_str();
+            let temporary = status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || code.is_some_and(|code| REFRESH_TRANSIENT_CODES.contains(&code));
+            return Err(if temporary {
+                RefreshError::Unavailable(err)
+            } else if code.is_some_and(|code| REFRESH_REJECTION_CODES.contains(&code)) {
                 RefreshError::Rejected(err)
             } else {
-                RefreshError::Unavailable(err)
+                // An answer, but not one of the codes above (a provider-specific code such as
+                // `interaction_required`, `invalid_scope`, or an `error` that is not a string).
+                RefreshError::Declined(err)
             });
         }
         if !status.is_success() {
@@ -1031,9 +1040,9 @@ mod tests {
     }
 
     // Only a string `error` is an OAuth error code; an object (the shape of Graph API errors) is
-    // not a verdict on the refresh token.
+    // not a verdict on the refresh token, but it is an answer: retrying will not cure it (#3173).
     #[tokio::test]
-    async fn test_exchange_refresh_token_classifies_non_string_error_as_unavailable() {
+    async fn test_exchange_refresh_token_classifies_non_string_error_as_declined() {
         let err = exchange_against(
             400,
             "application/json",
@@ -1041,7 +1050,37 @@ mod tests {
         )
         .await;
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(matches!(err, RefreshError::Declined(_)), "{err}");
+    }
+
+    // A refusal the user can cure only by signing in again (Microsoft's conditional access): a
+    // running session must not keep retrying it as a network failure (#3173), and the stored
+    // token is not proven dead either (#3167).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_other_oauth_error_as_declined() {
+        for code in ["interaction_required", "invalid_scope", "invalid_request"] {
+            let err = exchange_against(
+                400,
+                "application/json",
+                &format!(r#"{{"error":"{code}","error_description":"d"}}"#),
+            )
+            .await;
+
+            assert!(matches!(err, RefreshError::Declined(_)), "{code}: {err}");
+        }
+    }
+
+    // Too many requests is a "not now", whatever code comes with it (#3173).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_429_as_unavailable() {
+        let err = exchange_against(
+            429,
+            "application/json",
+            r#"{"error":"invalid_request","error_description":"slow down"}"#,
+        )
+        .await;
+
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // A body that is not valid UTF-8 is corrupted, not a verdict, even when it spells a refusal
@@ -1069,7 +1108,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // A gateway's HTML error page says nothing about the refresh token (#3167).
@@ -1077,7 +1116,7 @@ mod tests {
     async fn test_exchange_refresh_token_classifies_5xx_html_as_unavailable() {
         let err = exchange_against(503, "text/html", "<html>Service Unavailable</html>").await;
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // An OAuth error answered with a 5xx is not a verdict on the token even with a rejection code.
@@ -1085,7 +1124,7 @@ mod tests {
     async fn test_exchange_refresh_token_classifies_5xx_oauth_error_as_unavailable() {
         let err = exchange_against(500, "application/json", r#"{"error":"invalid_grant"}"#).await;
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     #[tokio::test]
@@ -1097,7 +1136,7 @@ mod tests {
         )
         .await;
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // A non-success answer without an OAuth error used to be read as a token with an empty access
@@ -1107,7 +1146,7 @@ mod tests {
      {
         let err = exchange_against(429, "application/json", r#"{"message":"slow down"}"#).await;
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // A token endpoint that accepts the connection and never answers (a half-open TCP after sleep
@@ -1132,7 +1171,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     // The failure observed on 2026-11-21: the request never reached the token endpoint (#3167).
@@ -1153,7 +1192,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(!err.is_rejected(), "{err}");
+        assert!(err.is_unavailable(), "{err}");
     }
 
     #[test]
