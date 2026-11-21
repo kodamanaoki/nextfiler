@@ -1,7 +1,6 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
@@ -14,65 +13,18 @@ pub struct AuthService {
     /// Told when an on-demand refresh fails and drops the session (#3151); see
     /// [`set_session_lost_listener`](Self::set_session_lost_listener).
     session_lost_listener: OnceLock<SessionLostListener>,
-    /// The background refresh on the network, if any: when it started and its number (#3142).
-    /// A second one started meanwhile skips instead of sending the same refresh token again: the
-    /// primary window can close while its refresh is running, and the window promoted in its
-    /// place ticks on its own schedule. For a single-use refresh token (Box) the second request
-    /// would get `invalid_grant`, and if it came back first it would drop the session.
+    /// Lets one token refresh run at a time — background, on-demand and forced alike (#3142
+    /// review). Each one re-reads the token after taking the gate, so a refresh that waited
+    /// behind another finds the new token and does not send the refresh token that the other one
+    /// already used. For a single-use refresh token (Box) the second request would get
+    /// `invalid_grant` and drop the session, and the token the first one brought back would then
+    /// not be stored (`replace_if_current`). The background refresh does not wait: when the gate
+    /// is taken it skips (the next tick, or the refresh holding the gate, covers it).
     ///
-    /// The refresh request has no timeout (the provider's HTTP client sets none), so one that
-    /// never returns must not hold the slot for good: after
-    /// [`BACKGROUND_REFRESH_TAKEOVER`] the next tick starts anew. The number keeps the late
-    /// return of the stale one from clearing the slot of the refresh that took over.
-    background_refresh: Mutex<BackgroundRefreshSlot>,
-}
-
-/// How long a background refresh holds its slot before the next tick takes over (#3142). Far
-/// longer than a refresh takes, so a slow one is not doubled; shorter than the 10-minute refresh
-/// margin, so a hung one still leaves a tick to refresh before the token expires.
-const BACKGROUND_REFRESH_TAKEOVER: Duration = Duration::from_secs(3 * 60);
-
-/// See [`AuthService::background_refresh`].
-#[derive(Default)]
-struct BackgroundRefreshSlot {
-    running: Option<(Instant, u64)>,
-    last_id: u64,
-}
-
-impl BackgroundRefreshSlot {
-    /// Takes the slot for a refresh starting at `now`, returning its number, or `None` while
-    /// another refresh holds it and has not been running for [`BACKGROUND_REFRESH_TAKEOVER`].
-    fn begin(&mut self, now: Instant) -> Option<u64> {
-        if let Some((started, _)) = self.running
-            && now.saturating_duration_since(started) < BACKGROUND_REFRESH_TAKEOVER
-        {
-            return None;
-        }
-        self.last_id += 1;
-        self.running = Some((now, self.last_id));
-        Some(self.last_id)
-    }
-
-    /// Releases the slot if refresh `id` still holds it (a refresh taken over leaves it alone).
-    fn end(&mut self, id: u64) {
-        if self.running.is_some_and(|(_, running)| running == id) {
-            self.running = None;
-        }
-    }
-}
-
-/// Releases the [`AuthService::background_refresh`] slot when the refresh that took it returns.
-struct BackgroundRefreshRunning<'a> {
-    slot: &'a Mutex<BackgroundRefreshSlot>,
-    id: u64,
-}
-
-impl Drop for BackgroundRefreshRunning<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut slot) = self.slot.lock() {
-            slot.end(self.id);
-        }
-    }
+    /// Held across the network request; every request of the provider has a timeout
+    /// (`oauth_token_provider::TOKEN_REQUEST_TIMEOUT`), so a request with no answer ends. Never
+    /// taken while the token lock is held (the order is gate, then token).
+    refresh_gate: Mutex<()>,
 }
 
 /// What [`AuthService::set_session_lost_listener`] takes. It runs on whichever thread hit the
@@ -108,7 +60,7 @@ impl AuthService {
             config: RwLock::new(config),
             current_token: Mutex::new(None),
             session_lost_listener: OnceLock::new(),
-            background_refresh: Mutex::new(BackgroundRefreshSlot::default()),
+            refresh_gate: Mutex::new(()),
         }
     }
 
@@ -254,43 +206,70 @@ impl AuthService {
             .refresh(&self.config_snapshot(), refresh_token)
     }
 
+    /// Takes [`refresh_gate`](Self::refresh_gate), waiting for a refresh that holds it. A gate
+    /// poisoned by a panicking refresh is taken anyway: it guards no data.
+    fn lock_refresh_gate(&self) -> MutexGuard<'_, ()> {
+        self.refresh_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
-        let mut guard = self.lock_token()?;
-        if let Some(ref token) = *guard {
-            if !token.needs_refresh() && !debug_refresh_forced_to_fail() {
+        {
+            let guard = self.lock_token()?;
+            if let Some(token) = &*guard
+                && !token.needs_refresh()
+                && !debug_refresh_forced_to_fail()
+            {
                 return Ok(token.access_token.clone());
             }
-            // Attempt a refresh
-            if let Some(ref rt) = token.refresh_token {
-                match self.refresh_on_demand(rt) {
-                    Ok(new_token) => {
-                        let _ = self.storage.save(&new_token);
-                        let at = new_token.access_token.clone();
-                        *guard = Some(new_token);
-                        return Ok(at);
-                    }
-                    Err(e) => {
-                        // The lock is held across the refresh, so the token dropped here is the
-                        // one that was refreshed: nothing can have replaced it meanwhile.
-                        *guard = None;
-                        drop(guard);
-                        self.notify_session_lost(&e);
-                        return Err(AppError::AuthenticationError(ErrorDetail::key(
-                            "error-detail-token-refresh-failed",
-                        )));
-                    }
+        }
+        // Due for a refresh: one at a time, and decided again on the token found after the gate
+        // (a refresh that ran while this one waited has already renewed it).
+        let _gate = self.lock_refresh_gate();
+        let (rt, refreshed_access_token) = {
+            let guard = self.lock_token()?;
+            match &*guard {
+                Some(token) if !token.needs_refresh() && !debug_refresh_forced_to_fail() => {
+                    return Ok(token.access_token.clone());
+                }
+                Some(token) => (token.refresh_token.clone(), token.access_token.clone()),
+                None => {
+                    return Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-not-signed-in",
+                    )));
                 }
             }
+        };
+        let Some(refresh_token) = rt else {
+            return Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-not-signed-in",
+            )));
+        };
+        match self.refresh_on_demand(&refresh_token) {
+            Ok(new_token) => {
+                let at = new_token.access_token.clone();
+                // A sign-in or a sign-out can land while the request is on the network (they do
+                // not take the gate); only the token this refresh was for is replaced.
+                self.replace_if_current(&refreshed_access_token, Some(new_token))?;
+                Ok(at)
+            }
+            Err(e) => {
+                if self.replace_if_current(&refreshed_access_token, None)? {
+                    self.notify_session_lost(&e);
+                }
+                Err(AppError::AuthenticationError(ErrorDetail::key(
+                    "error-detail-token-refresh-failed",
+                )))
+            }
         }
-        Err(AppError::AuthenticationError(ErrorDetail::key(
-            "error-detail-not-signed-in",
-        )))
     }
 
     /// Forces a refresh when the token has become invalid, such as on a 401 response from the
     /// server. Attempts a refresh immediately regardless of the result of `needs_refresh()`.
     pub fn force_refresh(&self) -> Result<String, AppError> {
+        // One at a time (see `refresh_gate`); the token is read after the gate, so a refresh that
+        // ran meanwhile is not repeated with the refresh token it already used.
+        let _gate = self.lock_refresh_gate();
         let (rt, refreshed_access_token) = {
             let guard = self.lock_token()?;
             match &*guard {
@@ -303,10 +282,9 @@ impl AuthService {
             }
         };
         if let Some(refresh_token) = rt {
-            // The lock is not held across the refresh, so the token may have moved on meanwhile
-            // (#3151): another refresh stored a new one, a new sign-in did, or a failed refresh
-            // dropped it and announced the loss. Whatever this refresh brings back only replaces
-            // the token it was for.
+            // The token lock is not held across the refresh, so the token may have moved on
+            // meanwhile (#3151): a new sign-in stored one, or a sign-out dropped it. Whatever this
+            // refresh brings back only replaces the token it was for.
             match self.refresh_on_demand(&refresh_token) {
                 Ok(new_token) => {
                     let at = new_token.access_token.clone();
@@ -336,39 +314,29 @@ impl AuthService {
 
     /// Attempts a token refresh in the background
     /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed — no
-    /// session is held, the token is not near its expiry, or the refresh failed after the token it
-    /// was for had already been replaced (nothing was lost).
+    /// session is held, the token is not near its expiry, another refresh is running, or the
+    /// refresh failed after the token it was for had already been replaced (nothing was lost).
     ///
     /// No session is not an error (#3142): the refresh timer runs on every window from its
     /// creation and ticks for every service whether or not it is signed in, so a signed-out
     /// service is the normal case of a tick, not a lost session to report.
     ///
     /// For the same reason a failure is reported **once**: the `Err` of a failed refresh drops the
-    /// token it was for, so the next tick finds no session. A token without a refresh token cannot be refreshed and
-    /// is kept until it actually expires; then it is dropped and `error-detail-no-refresh-token`
-    /// is returned. Before #3142 the failure handling stopped the timer instead, which also left
-    /// the service without a refresh after the next sign-in.
+    /// token it was for, so the next tick finds no session. A token without a refresh token
+    /// cannot be refreshed and is kept until it actually expires; then it is dropped and
+    /// `error-detail-no-refresh-token` is returned. Before #3142 the failure handling stopped the
+    /// timer instead, which also left the service without a refresh after the next sign-in.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
-        // One at a time (see `background_refresh`); a skipped one changes nothing.
-        let Some(id) = self
-            .background_refresh
-            .lock()
-            .map_err(|_| {
-                AppError::InternalError(ErrorDetail::with_diagnostic(
-                    "error-detail-unexpected-state",
-                    "Mutex poisoned",
-                ))
-            })?
-            .begin(Instant::now())
-        else {
-            return Ok(false);
-        };
-        let _running = BackgroundRefreshRunning {
-            slot: &self.background_refresh,
-            id,
+        // One at a time (see `refresh_gate`), without waiting: while another refresh runs —
+        // on-demand, forced, or a background one of the window that was primary — this tick
+        // changes nothing.
+        let _gate = match self.refresh_gate.try_lock() {
+            Ok(gate) => gate,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(false),
         };
 
-        // Phase of checking the current token state (minimizing the lock)
+        // Phase of checking the current token state (minimizing the token lock)
         let (rt, refreshed_access_token, expired) = {
             let guard = self.lock_token()?;
             match &*guard {
@@ -386,24 +354,23 @@ impl AuthService {
             }
         };
 
-        // Phase of running the refresh (the lock is not held)
+        // Phase of running the refresh (the token lock is not held)
         if let Some(refresh_token) = rt {
             match self
                 .provider
                 .refresh(&self.config_snapshot(), &refresh_token)
             {
                 Ok(new_token) => {
-                    // Only over the token it refreshed: an on-demand refresh may have dropped it
-                    // meanwhile and announced the loss, and bringing it back here would leave the
-                    // windows torn down over a live session (#3151).
+                    // Only over the token it refreshed: a sign-in or a sign-out may have landed
+                    // meanwhile (#3151).
                     self.replace_if_current(&refreshed_access_token, Some(new_token))?;
                     Ok(true)
                 }
                 Err(e) => {
                     // Discard the session on failure — but only the one this refresh was for. If
-                    // a new sign-in (or an on-demand refresh) stored another token meanwhile, the
-                    // stale failure is not reported at all: the caller would tear the windows
-                    // down over that live session (#3151 review).
+                    // a new sign-in stored another token meanwhile, the stale failure is not
+                    // reported at all: the caller would tear the windows down over that live
+                    // session (#3151 review).
                     if !self.replace_if_current(&refreshed_access_token, None)? {
                         return Ok(false);
                     }
@@ -1625,32 +1592,161 @@ mod tests {
         assert!(matches!(svc.try_background_refresh(), Ok(true)));
         assert_eq!(*provider.refreshes.lock().unwrap(), 1);
         assert_eq!(svc.get_access_token().unwrap(), "late-at");
-        // The slot is released once the refresh returns.
-        assert!(svc.background_refresh.lock().unwrap().running.is_none());
+        // The gate is released once the refresh returns.
+        assert!(svc.refresh_gate.try_lock().is_ok());
     }
 
-    /// **A background refresh that never returns is taken over after a while, and its late
-    /// return leaves the new one's slot alone** (#3142, self-review). The refresh request has no
-    /// timeout; without the takeover one hung request would stop that service's background
-    /// refresh until a restart.
+    /// **A background tick skips while an on-demand refresh is on the network** (#3142 review).
+    /// A file operation refreshing a restored Box session and the tick would otherwise send the
+    /// same single-use refresh token; the provider here fails every refresh after the first, so a
+    /// second refresh that were sent would return an error instead of `Ok(false)`.
     #[test]
-    fn a_hung_background_refresh_is_taken_over() {
-        let mut slot = BackgroundRefreshSlot::default();
-        let t0 = Instant::now();
-        let hung = slot.begin(t0).expect("the first refresh takes the slot");
-        assert_eq!(
-            slot.begin(t0 + Duration::from_secs(60)),
-            None,
-            "doubled a running refresh"
-        );
-        let next = slot
-            .begin(t0 + BACKGROUND_REFRESH_TAKEOVER)
-            .expect("a hung refresh was never taken over");
-        // The hung one returns late: the slot stays with the one that took over.
-        slot.end(hung);
-        assert_eq!(slot.begin(t0 + BACKGROUND_REFRESH_TAKEOVER), None);
-        slot.end(next);
-        assert!(slot.begin(t0 + BACKGROUND_REFRESH_TAKEOVER).is_some());
+    fn a_background_refresh_skips_while_an_on_demand_one_is_running() {
+        let provider = Arc::new(MockLateSuccessProvider {
+            service: OnceLock::new(),
+            refreshes: Mutex::new(0),
+            meanwhile: |svc| {
+                assert!(
+                    matches!(svc.try_background_refresh(), Ok(false)),
+                    "a background refresh was sent during an on-demand one"
+                );
+            },
+        });
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            client_secret: None,
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = Arc::new(AuthService::new(
+            Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
+            Arc::new(MockStorage::default()),
+            config,
+        ));
+        provider.service.set(Arc::downgrade(&svc)).unwrap();
+        svc.start_login(None).unwrap();
+
+        assert_eq!(svc.get_access_token().unwrap(), "late-at");
+        assert_eq!(*provider.refreshes.lock().unwrap(), 1);
+    }
+
+    /// Records the refresh tokens it is sent and hands out a new pair each time. Its first
+    /// refresh tells `entered` and then waits for `release`, so a test can start another refresh
+    /// while that one is on the network.
+    struct MockBlockingRefreshProvider {
+        sent: Mutex<Vec<String>>,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl AuthTokenProvider for MockBlockingRefreshProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(AuthToken {
+                access_token: "at-0".to_string(),
+                refresh_token: Some("rt-0".to_string()),
+                // Due for a refresh.
+                expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            let n = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(refresh_token.to_string());
+                sent.len()
+            };
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+            }
+            Ok(AuthToken {
+                access_token: format!("at-{n}"),
+                refresh_token: Some(format!("rt-{n}")),
+                expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                user_display_name: None,
+                user_email: None,
+                organization_name: None,
+            })
+        }
+    }
+
+    /// **An on-demand or forced refresh that starts while another refresh is on the network waits
+    /// for it and does not resend its refresh token** (#3142 review). With a single-use refresh
+    /// token (Box) the resent one gets `invalid_grant`, drops the session, and the token the first
+    /// refresh brings back is then not stored. Here the background refresh is held on the
+    /// network while the second route starts.
+    #[test]
+    fn a_refresh_started_during_another_waits_and_never_resends_its_token() {
+        type Route = fn(&AuthService) -> Result<String, AppError>;
+        let routes: [(&str, Route); 2] = [
+            ("get_access_token", |svc| svc.get_access_token()),
+            ("force_refresh", |svc| svc.force_refresh()),
+        ];
+        for (route, run) in routes {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let provider = Arc::new(MockBlockingRefreshProvider {
+                sent: Mutex::new(Vec::new()),
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(release_rx),
+            });
+            let config = AuthConfig {
+                client_id: "c".to_string(),
+                client_secret: None,
+                tenant_id: "t".to_string(),
+                scopes: vec![],
+                service_type: ServiceType::SharePoint,
+            };
+            let svc = Arc::new(AuthService::new(
+                Arc::clone(&provider) as Arc<dyn AuthTokenProvider>,
+                Arc::new(MockStorage::default()),
+                config,
+            ));
+            svc.start_login(None).unwrap();
+
+            let background = {
+                let svc = Arc::clone(&svc);
+                std::thread::spawn(move || svc.try_background_refresh())
+            };
+            entered_rx.recv().unwrap(); // the background refresh is on the network
+            let second = {
+                let svc = Arc::clone(&svc);
+                std::thread::spawn(move || run(&svc))
+            };
+            // Give the second route the time to reach the provider if nothing held it back. A
+            // slow machine only makes this test weaker, never wrong.
+            std::thread::sleep(Duration::from_millis(200));
+            release_tx.send(()).unwrap();
+
+            assert!(matches!(background.join().unwrap(), Ok(true)), "{route}");
+            let second = second.join().unwrap();
+            assert!(second.is_ok(), "{route}: {second:?}");
+            let sent = provider.sent.lock().unwrap().clone();
+            let mut unique = sent.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                sent.len(),
+                "{route}: a refresh token was resent: {sent:?}"
+            );
+            assert!(
+                svc.is_authenticated().unwrap(),
+                "{route}: the session was dropped"
+            );
+        }
     }
 
     /// Its first refresh runs `meanwhile` on the service (another refresh landing while this one
@@ -1706,12 +1802,11 @@ mod tests {
         }
     }
 
-    /// **A refresh that succeeds after the session was dropped and announced does not bring it
-    /// back** (#3151 review). The windows have already cleared the file system and redrawn their
-    /// icons; storing the late token would make the service authenticated again with nothing to
-    /// tell them, so their icons and file systems would stay off over a live session. Both
-    /// lock-free refreshes are checked: `force_refresh` (two 401 retries at once) and the
-    /// background one.
+    /// **A refresh that succeeds after the session was dropped does not bring it back** (#3151
+    /// review). Since the refresh gate (#3142 review) no other refresh can drop it meanwhile, but
+    /// a sign-out can: the user gave the account up, and the windows have already set its tabs
+    /// aside; storing the late token would sign it back in behind their backs. Both refreshes
+    /// that run without the token lock are checked: `force_refresh` and the background one.
     #[test]
     fn a_late_refresh_success_does_not_revive_a_dropped_session() {
         type Route = fn(&AuthService) -> bool;
@@ -1726,8 +1821,8 @@ mod tests {
                 service: OnceLock::new(),
                 refreshes: Mutex::new(0),
                 meanwhile: |svc| {
-                    // An on-demand refresh that fails, drops the token and announces it.
-                    let _ = svc.force_refresh();
+                    // A sign-out while the refresh is on the network.
+                    svc.logout().unwrap();
                 },
             });
             let config = AuthConfig {
@@ -1752,11 +1847,14 @@ mod tests {
             assert!(run(&svc), "{route}: the late refresh itself succeeded");
 
             assert!(!svc.is_authenticated().unwrap(), "{route}: revived");
-            assert_eq!(*count.lock().unwrap(), 1, "{route}");
             assert_eq!(
-                storage.load().unwrap().unwrap().access_token,
-                "login-at",
-                "{route}: the late token was saved over the dropped session"
+                *count.lock().unwrap(),
+                0,
+                "{route}: a sign-out is not a loss"
+            );
+            assert!(
+                storage.load().unwrap().is_none(),
+                "{route}: the late token was saved over the signed-out session"
             );
         }
     }
