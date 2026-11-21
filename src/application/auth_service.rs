@@ -430,7 +430,7 @@ impl AuthService {
                     // the session instead of forcing a new sign-in (#3167).
                     Err(e) if e.is_rejected() => {
                         log::warn!(
-                            "Session restore: the refresh was rejected ({}). Clearing the storage.",
+                            "Session restore: refresh failed ({}). Clearing the storage.",
                             e
                         );
                         let _ = self.storage.clear();
@@ -1922,6 +1922,9 @@ mod tests {
 #[cfg(test)]
 mod restore_tests {
     //! Session restore keeps the stored token unless the server definitively refused it (#3167).
+    //!
+    //! Kept apart from `tests`: no test there covers `try_restore_session`, and these need a
+    //! storage that counts `clear` calls, which none of the mocks there does.
 
     use super::*;
     use crate::domain::auth::ServiceType;

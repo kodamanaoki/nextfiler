@@ -170,10 +170,17 @@ storage.load()
                     │
                     ├─ has refresh_token → try to refresh
                     │       ├─ success → storage.save() → update memory → Ok(true)
-                    │       └─ failure → storage.clear() → Ok(false)
+                    │       ├─ RefreshError::Rejected → storage.clear() → Ok(false)
+                    │       └─ RefreshError::Unavailable → keep the storage → Ok(false)
                     │
                     └─ no refresh_token → storage.clear() → Ok(false)
 ```
+
+Only a definitive refusal by the token endpoint (`Rejected`, see [oauth.md §2](oauth.md)) deletes
+the stored token. Any other failure — no network yet at startup, a timeout, a 5xx — keeps it, so
+the next startup restores the session instead of forcing a new sign-in (#3167). The refreshes of a
+running session (`get_access_token` / `force_refresh` / `try_background_refresh`) do not use the
+classification: they drop only the in-memory token and never touch the storage.
 
 ---
 

@@ -678,22 +678,25 @@ impl OAuthTokenProvider {
         }
         // Every failure is `Unavailable` unless the endpoint definitively refused the refresh token
         // or the client: only a rejection lets the caller delete the stored token (#3167).
-        let unavailable = |message: String| {
-            RefreshError::Unavailable(AppError::AuthenticationError(message.into()))
-        };
+        let unavailable =
+            |detail: ErrorDetail| RefreshError::Unavailable(AppError::AuthenticationError(detail));
         let response = client
             .post(token_url)
             .form(&params)
             .send()
             .await
-            .map_err(|e| unavailable(e.to_string()))?;
+            .map_err(|e| unavailable(e.to_string().into()))?;
         let status = response.status();
         let body = response
             .text()
             .await
-            .map_err(|e| unavailable(e.to_string()))?;
-        let json: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| unavailable(format!("HTTP {status}: {e}")))?;
+            .map_err(|e| unavailable(e.to_string().into()))?;
+        let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            unavailable(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("HTTP {status}: {e}"),
+            ))
+        })?;
 
         if let Some(error) = json.get("error") {
             let desc = json
@@ -715,7 +718,10 @@ impl OAuthTokenProvider {
             });
         }
         if !status.is_success() {
-            return Err(unavailable(format!("HTTP {status} without an OAuth error")));
+            return Err(unavailable(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("HTTP {status}"),
+            )));
         }
 
         let expires_in = json
@@ -1002,6 +1008,32 @@ mod tests {
         .await;
 
         assert!(err.is_rejected(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_unauthorized_client_as_rejected() {
+        let err = exchange_against(
+            400,
+            "application/json",
+            r#"{"error":"unauthorized_client","error_description":"not allowed"}"#,
+        )
+        .await;
+
+        assert!(err.is_rejected(), "{err}");
+    }
+
+    // Only a string `error` is an OAuth error code; an object (the shape of Graph API errors) is
+    // not a verdict on the refresh token.
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_non_string_error_as_unavailable() {
+        let err = exchange_against(
+            400,
+            "application/json",
+            r#"{"error":{"code":"invalid_grant","message":"m"}}"#,
+        )
+        .await;
+
+        assert!(!err.is_rejected(), "{err}");
     }
 
     // A gateway's HTML error page says nothing about the refresh token (#3167).
