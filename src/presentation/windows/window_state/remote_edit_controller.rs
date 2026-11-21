@@ -105,8 +105,9 @@ pub struct PendingEditFetch {
 
 /// A fetched copy waiting to be launched (#3082): numbered, but no watch and no editor yet.
 ///
-/// Carried by `ShellLaunch::RemoteEdit` from the fetch's completion handler (which holds
-/// `WindowState`) to the launch through the `edit` verb (which must not). Dropping it without
+/// Queued in the window state (`RemoteEditState::queued`) by the fetch's completion handler
+/// (which holds `WindowState`) and taken out by the launch through the `edit` verb (which must
+/// not hold it), named by the id that `ShellLaunch::RemoteEdit` carries. Dropping it without
 /// starting a session removes the folder ([`SessionDirGuard`]) — the window gone before the
 /// delivery, a failed watch, a failed or declined launch.
 pub struct RemoteEditLaunch {
@@ -251,6 +252,17 @@ pub struct RemoteEditState {
     /// Running write-back jobs. On completion they are passed to
     /// [`RemoteEditSession::on_upload_done`].
     pending_upload: HashMap<JobId, RemoteEditId>,
+    /// Launches through the `edit` verb waiting for their posted delivery (#3082). The post
+    /// carries only the id: a message still queued when the window is destroyed is discarded by
+    /// the system, and a payload it owned would never be dropped. Held here, the launch goes with
+    /// the window state and its guard removes the fetched copy.
+    queued: HashMap<RemoteEditId, RemoteEditLaunch>,
+    /// Launches whose shell call is running, with the last save notification the watcher posted
+    /// meanwhile (`None` until one arrives). The watch starts before the launch, and its
+    /// notifications are dispatched inside the shell call — before the session is registered.
+    /// They are already debounced, so the registration takes the last one as a save; reading the
+    /// copy there instead could catch an editor halfway through a write (PR #3168 review P2).
+    launching: HashMap<RemoteEditId, Option<ContentHash>>,
 }
 
 impl RemoteEditState {
@@ -368,13 +380,44 @@ impl RemoteEditController {
                     .map(Some)
                 });
                 if let Some(started) = started {
-                    Self::register(state, window, started);
+                    // `CreateProcessW` dispatched nothing, so no save notification was missed.
+                    Self::register(state, window, started, None);
                 }
             }
-            None => FileExecuteController::post_shell_launch(
-                window,
-                super::file_execute_controller::ShellLaunch::RemoteEdit(Box::new(launch)),
-            ),
+            None => {
+                state.ui.remote_edits.queued.insert(id, launch);
+                FileExecuteController::post_shell_launch(
+                    window,
+                    super::file_execute_controller::ShellLaunch::RemoteEdit(id),
+                );
+            }
+        }
+    }
+
+    /// Takes a queued launch out of the window state for its delivery, and marks it as running so
+    /// that the save notifications dispatched inside the shell call are kept. `None` when it is
+    /// not there (nothing to launch).
+    pub(crate) fn take_queued(
+        state: &mut WindowState,
+        id: RemoteEditId,
+    ) -> Option<RemoteEditLaunch> {
+        let edits = &mut state.ui.remote_edits;
+        let launch = edits.queued.remove(&id)?;
+        edits.launching.insert(id, None);
+        Some(launch)
+    }
+
+    /// After the shell call of a launch returned, with the window still there: ends the running
+    /// mark and registers the session if the editor started, with the save made meanwhile.
+    pub(crate) fn finish_launch(
+        state: &mut WindowState,
+        window: HWND,
+        id: RemoteEditId,
+        started: Option<StartedRemoteEdit>,
+    ) {
+        let early_save = state.ui.remote_edits.launching.remove(&id).flatten();
+        if let Some(started) = started {
+            Self::register(state, window, started, early_save);
         }
     }
 
@@ -530,15 +573,20 @@ impl RemoteEditController {
     /// registered (the window was closed while the shell ran) goes through the `Drop` of
     /// [`ActiveRemoteEdit`], the same as closing the window during an edit.
     ///
-    /// The watch runs from before the launch, but a save notification it posts **before this
-    /// registration** finds no session in [`Self::on_saved`] and is dropped — the shell's call
-    /// dispatches posted messages while it runs (#3082), and a slow handler (DDE) can outlast the
-    /// debounce wait. So the copy is read once here: a save already made is asked about now, not
-    /// left to the next save or the editor's exit.
-    pub(crate) fn register(state: &mut WindowState, window: HWND, started: StartedRemoteEdit) {
+    /// `early_save` is the last save notification the watcher posted before the registration
+    /// (kept in `launching` by [`Self::on_saved`]): the shell's call dispatches posted messages
+    /// while it runs (#3082), and a slow handler (DDE) can outlast the debounce wait. It is asked
+    /// about now, not left to the next save or the editor's exit. The copy is **not** read here —
+    /// only the watcher's debounced observation counts as a finished save.
+    fn register(
+        state: &mut WindowState,
+        window: HWND,
+        started: StartedRemoteEdit,
+        early_save: Option<ContentHash>,
+    ) {
         let StartedRemoteEdit { id, mut edit } = started;
         let message = crate::fl!("toast-remote-edit-started", name = edit.name.as_str());
-        let early_save = hash_file(&edit.local).map(|hash| edit.session.on_saved(hash));
+        let early_save = early_save.map(|hash| edit.session.on_saved(hash));
         state.ui.remote_edits.active.insert(id, edit);
         Self::show_toast(state, ToastOptions::info(message));
         if let Some(SaveDecision::Ask(hash)) = early_save {
@@ -553,7 +601,12 @@ impl RemoteEditController {
         id: RemoteEditId,
         hash: ContentHash,
     ) {
-        let Some(edit) = state.ui.remote_edits.active.get_mut(&id) else {
+        let edits = &mut state.ui.remote_edits;
+        let Some(edit) = edits.active.get_mut(&id) else {
+            // A save during the launch: kept for the registration (`launching`).
+            if let Some(last) = edits.launching.get_mut(&id) {
+                *last = Some(hash);
+            }
             return;
         };
         match edit.session.on_saved(hash) {
@@ -939,13 +992,20 @@ mod tests {
         }
     }
 
-    /// A window closed after the launch was posted but before it was delivered never reaches the
-    /// shell, and the launch's folder is removed (`run_shell_launch`'s first stage, #3082).
+    /// A window destroyed while the posted launch is still queued leaves no fetched copy behind
+    /// (PR #3168 review P2).
     ///
-    /// **Fails when**: the first stage stops dropping the launch (the folder stays until the
-    /// startup sweep) or calls the shell for a window that is gone.
+    /// The system discards a message still queued for a destroyed window, so whatever the post
+    /// owned would never be dropped. The launch therefore waits in the window state and goes with
+    /// it. The hook-free scaffold stands in for the order of the queue: the window goes before
+    /// the launch is delivered (`simulate_window_destroyed`), then its state is dropped, as
+    /// `WM_DESTROY` does.
+    ///
+    /// **Fails when**: the launch travels inside the post again (the state does not hold it, so
+    /// the copy survives the state), the first stage calls the shell for a closed window, or the
+    /// queued launch stops removing its folder when dropped.
     #[test]
-    fn a_window_closed_before_the_posted_launch_removes_the_folder() {
+    fn a_window_destroyed_with_the_launch_queued_removes_the_folder() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::modal_pump::{simulate_window_destroyed, with_modal_pump};
         use std::cell::Cell;
@@ -977,26 +1037,36 @@ mod tests {
             "the shell was called for a closed window"
         );
         assert!(state.ui.remote_edits.active.is_empty());
+        assert_eq!(
+            state.ui.remote_edits.queued.len(),
+            1,
+            "the undelivered launch is not held by the window state"
+        );
+        drop(state);
         assert!(
             !session_dir.exists(),
-            "the undelivered launch left its folder"
+            "the launch left its folder when the window state went"
         );
     }
 
-    /// A save made while the shell's call was still running is asked about at registration
-    /// (#3082 self-review). The watch is set up before the launch, but its notification arrives
-    /// before the session is registered and `on_saved` drops it; the registration reads the copy
-    /// once so that the save is not left waiting for the next one or the editor's exit. An
-    /// untouched copy asks nothing (the control).
+    /// A save the watcher reported while the shell's call was still running is asked about at
+    /// registration; a copy that changed **without** a report is not (PR #3168 review P2).
     ///
-    /// **Fails when**: the registration stops reading the copy (the early save is asked about
-    /// only later, or never with an editor that hands over and keeps running).
+    /// The watch is set up before the launch, and its notification is dispatched inside the
+    /// shell call, before the session is registered. That notification is debounced, so it is a
+    /// finished save. Reading the copy at the registration instead could catch an editor halfway
+    /// through a write, and a confirmed write-back of that content would overwrite the remote.
+    /// The hook stands in for both: it rewrites the copy, and in one case also delivers the
+    /// watcher's notification as the shell's loop would.
+    ///
+    /// **Fails when**: the notification during the launch is dropped (no question until the next
+    /// save or the exit), or the registration reads the copy itself (an unreported change asks).
     #[test]
-    fn a_save_made_during_the_launch_is_asked_about_at_registration() {
+    fn only_a_reported_save_during_the_launch_is_asked_about_at_registration() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
-        use crate::tests::modal_pump::with_modal_pump;
+        use crate::tests::modal_pump::{installed_state, with_modal_pump};
 
-        for saved in [false, true] {
+        for reported in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (pending, _session_dir) = fetched(dir.path(), None);
             let (mut state, dialogs) =
@@ -1004,8 +1074,13 @@ mod tests {
 
             test_edit_verb::with(
                 move |local: &Path| {
-                    if saved {
-                        std::fs::write(local, b"edited while the shell ran").unwrap();
+                    std::fs::write(local, b"edited while the shell ran").unwrap();
+                    if reported {
+                        // The watcher's debounced post, dispatched inside the shell call. No
+                        // borrow of the state is alive here (that is the point of #3082).
+                        let state = unsafe { &mut *installed_state().unwrap() };
+                        let hash = hash_file(local).unwrap();
+                        RemoteEditController::on_saved(state, HWND::default(), 0, hash);
                     }
                     Ok(None)
                 },
@@ -1016,11 +1091,15 @@ mod tests {
                 },
             );
 
-            assert_eq!(state.ui.remote_edits.active.len(), 1, "saved={saved}");
+            assert_eq!(state.ui.remote_edits.active.len(), 1, "reported={reported}");
+            assert!(
+                state.ui.remote_edits.launching.is_empty(),
+                "reported={reported}: the running mark was left behind"
+            );
             assert_eq!(
                 dialogs.confirm_calls.lock().unwrap().len(),
-                usize::from(saved),
-                "saved={saved}: the write-back question does not match"
+                usize::from(reported),
+                "reported={reported}: the write-back question does not match"
             );
         }
     }

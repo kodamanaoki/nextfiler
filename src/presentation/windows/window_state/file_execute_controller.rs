@@ -268,8 +268,10 @@ pub enum ShellLaunch {
         pending: super::remote_open_controller::PendingOpenFetch,
     },
     /// A remote file's fetched copy for editing (#1458), launched through the `edit` verb when no
-    /// `[editor] command` is set (#3082).
-    RemoteEdit(Box<super::remote_edit_controller::RemoteEditLaunch>),
+    /// `[editor] command` is set (#3082). Only the id travels: the launch itself waits in the
+    /// window state, so that a window destroyed with this post still queued does not leave the
+    /// fetched copy behind (a discarded post would never drop what it owned).
+    RemoteEdit(super::remote_edit_controller::RemoteEditId),
 }
 
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
@@ -497,7 +499,7 @@ impl FileExecuteController {
                     Err(AppError::OperationCancelled),
                 );
             }
-            // A remote edit's launch removes its folder when dropped here.
+            // A remote edit's queued launch went with the window state.
             return;
         }
         // --- 2. During the shell's dialog: zero borrows ---
@@ -537,9 +539,17 @@ impl FileExecuteController {
                 // The fetch's completion handler did not move the focus either (as before).
                 (toast.is_some(), toast, false)
             }
-            ShellLaunch::RemoteEdit(launch) => {
+            ShellLaunch::RemoteEdit(id) => {
+                // The launch is taken out of the state with a borrow that ends before the call.
                 // The watch, the launch and the cleanup of a failure or a cancel need no state.
-                remote_edit = super::RemoteEditController::start_by_edit_verb(window, *launch);
+                let queued = unsafe { popup_host::state_of(window) }
+                    .and_then(|state| super::RemoteEditController::take_queued(state, id));
+                remote_edit = queued.map(|launch| {
+                    (
+                        id,
+                        super::RemoteEditController::start_by_edit_verb(window, launch),
+                    )
+                });
                 // Always "accomplished" for a command sequence (#1536): the step's work was the
                 // fetch job, whose outcome the sequence already counts. Before #3082 the launch
                 // was not posted and a failed or declined one did not stop the sequence; reporting
@@ -558,8 +568,8 @@ impl FileExecuteController {
         if launched {
             super::CommandSequenceController::on_modal_accomplished(state);
         }
-        if let Some(started) = remote_edit {
-            super::RemoteEditController::register(state, window, started);
+        if let Some((id, started)) = remote_edit {
+            super::RemoteEditController::finish_launch(state, window, id, started);
         }
         if let Some(message) = toast {
             super::RemoteOpenController::show_opened_toast(state, message);
