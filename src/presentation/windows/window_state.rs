@@ -110,7 +110,7 @@ pub use duplicate_finder_controller::{DuplicateFinderController, PendingDuplicat
 pub use eject_controller::EjectController;
 pub use file_execute_controller::FileExecuteController;
 pub use file_operation_controller::FileOperationController;
-pub use file_ops_properties::FilePropertiesController;
+pub use file_ops_properties::{FilePropertiesController, PropertiesId, QueuedProperties};
 pub use file_verify_controller::{FileVerifyController, PendingVerify};
 pub use folder_bar_controller::FolderBarController;
 pub use folder_compare_controller::{FolderCompareController, PendingCompareMark, ShownListing};

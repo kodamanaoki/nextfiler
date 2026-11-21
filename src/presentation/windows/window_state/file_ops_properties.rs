@@ -7,6 +7,7 @@ use crate::domain::timestamp_shift::TimestampShift;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::property_dialog::PropertyDialog;
 use crate::presentation::dialogs::timestamp_dialog::{TimestampChangeSpec, TimestampDialog};
+use crate::presentation::windows::window_state::file_execute_controller::ShellLaunch;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::undo_controller::{
     AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
@@ -31,6 +32,37 @@ fn post_modal(
 }
 
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+
+/// Names a property sheet waiting in [`QueuedProperties`] for its posted delivery (#3170).
+pub type PropertiesId = u64;
+
+/// The property sheets posted but not yet delivered (`state.ui.queued_properties`, #3170).
+///
+/// The post ([`ShellLaunch::Properties`]) carries only the id. A message still queued when the
+/// window is destroyed is discarded by the system, and a payload the post owned would never be
+/// dropped (PR #3175 review P3); held here, the FS and the path go with the window state.
+#[derive(Default)]
+pub struct QueuedProperties {
+    next_id: PropertiesId,
+    queued: std::collections::HashMap<PropertiesId, (Arc<dyn FileSystem>, PathBuf)>,
+}
+
+impl QueuedProperties {
+    /// Takes a queued request out for its delivery. `None` when it is not there.
+    pub(crate) fn take(&mut self, id: PropertiesId) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
+        self.queued.remove(&id)
+    }
+
+    /// How many requests are waiting (for tests).
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Whether no request is waiting.
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+}
 
 pub struct FilePropertiesController;
 
@@ -129,18 +161,34 @@ impl FilePropertiesController {
     /// For an FS without shell capability (cloud / connection / inside an archive) it **does not
     /// stay unresponsive** but reports "unsupported" in a toast, and it also reports a failed
     /// launch instead of swallowing it (#1123).
+    ///
+    /// **The shell is not called here** (#3170). Every caller holds `&mut WindowState`, and
+    /// `ShellExecuteExW` dispatches the messages posted to this thread during the *Properties*
+    /// verb even though it shows nothing modal (measured on 2026-11-21: 1,242 to 23,179 deliveries
+    /// in a 7 to 67 ms call), so a posted `WM_CLOSE` would free the state under the borrow. The
+    /// call is posted ([`ShellLaunch::Properties`]) and made with no borrow; the capability is
+    /// checked here first because the "unsupported" toast needs the state.
     fn show_path_properties(
         state: &mut WindowState,
         fs: &Arc<dyn FileSystem>,
         path: PathBuf,
         window: HWND,
     ) {
-        let Some(shell_fs) = fs.as_shell_actionable() else {
+        if fs.as_shell_actionable().is_none() {
             Self::toast_warn(state, crate::fl!("toast-properties-unsupported"));
             return;
-        };
-        if let Err(e) = shell_fs.show_properties(&path, Some(window.0 as isize)) {
-            Self::notify_error(window, &e);
+        }
+        // The request waits in the window state and the post carries only its id (see
+        // [`QueuedProperties`]).
+        let queue = &mut state.ui.queued_properties;
+        let id = queue.next_id;
+        queue.next_id += 1;
+        queue.queued.insert(id, (fs.clone(), path));
+        if !super::FileExecuteController::post_shell_launch(window, ShellLaunch::Properties(id)) {
+            // Nothing will come for it (a full queue): drop it now rather than keep it until the
+            // window closes. The key then does nothing, as for the other posted launches.
+            log::warn!("cannot post the property sheet; dropping it: id={id}");
+            state.ui.queued_properties.queued.remove(&id);
         }
     }
 
@@ -1083,6 +1131,120 @@ mod tests {
         );
     }
 
+    /// #3170: the property sheet is opened **after every entry point has returned**, i.e. with no
+    /// borrow of `WindowState` alive.
+    ///
+    /// `ShellExecuteExW` dispatches the messages posted to the calling thread during the
+    /// *Properties* verb (measured: over a thousand deliveries in a 7 ms call), so a posted
+    /// `WM_CLOSE` would free the state that the entry point still held. The hook runs inside the
+    /// shell call and notes whether the entry point had already returned; a synchronous call made
+    /// under the borrow, as before #3170, runs it before that.
+    #[test]
+    fn the_property_sheet_is_opened_after_the_entry_point_returned() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Entry = fn(&mut WindowState, HWND);
+        let entries: [(&str, Entry); 3] = [
+            ("list", |s, w| {
+                FilePropertiesController::handle_show_file_properties(s, 0, w)
+            }),
+            ("tree", |s, w| {
+                FilePropertiesController::handle_show_tree_properties(s, w)
+            }),
+            ("ipc", |s, w| {
+                FilePropertiesController::handle_show_arg_properties(s, Path::new("C:\\dir"), w)
+            }),
+        ];
+        for (name, entry) in entries {
+            let returned = Arc::new(AtomicBool::new(false));
+            let seen_inside = Arc::new(std::sync::Mutex::new(None::<bool>));
+            let hook = {
+                let returned = returned.clone();
+                let seen_inside = seen_inside.clone();
+                move || *seen_inside.lock().unwrap() = Some(returned.load(Ordering::SeqCst))
+            };
+            let pane_fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\dir"])
+                    .shell_actionable()
+                    .on_shell_dialog(hook),
+            );
+            let (mut state, _local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
+            focus_single_item(&mut state, file_item("dir", "C:\\dir"));
+            select_single_tree_node(
+                &mut state,
+                VirtualPath::from_physical(PathBuf::from("C:\\dir")),
+                file_item("dir", "C:\\dir"),
+            );
+
+            with_modal_pump(&mut state, |s, w| {
+                entry(s, w);
+                returned.store(true, Ordering::SeqCst);
+            });
+
+            assert_eq!(
+                shown_properties(&pane_fs),
+                vec![PathBuf::from("C:\\dir")],
+                "{name}: the property sheet was not opened"
+            );
+            assert_eq!(
+                *seen_inside.lock().unwrap(),
+                Some(true),
+                "{name}: the shell was called before the entry point returned (under its borrow \
+                 of `WindowState`)"
+            );
+        }
+    }
+
+    /// #3170 (PR #3175 review P3): the FS and the path of a posted property sheet wait in the
+    /// window state, not in the post, and **nothing stays queued** once the post is delivered or
+    /// could not be made.
+    ///
+    /// A message still queued when the window is destroyed is discarded by the system, so a
+    /// payload owned by the post would never be dropped; held in the state, it goes with the
+    /// window. **Fails when**: the material rides on the post again (the queue stays empty while
+    /// the post waits), the delivery does not take it out, or a failed post leaves it queued until
+    /// the window closes.
+    #[test]
+    fn a_property_sheet_request_waits_in_the_state_and_leaves_it() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, _local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
+        focus_single_item(&mut state, file_item("a.txt", "C:\\a.txt"));
+
+        // Delivered: waiting in the state until the delivery, gone after it.
+        let queued_before_delivery = with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w);
+            s.ui.queued_properties.len()
+        });
+        assert_eq!(
+            queued_before_delivery, 1,
+            "the posted request does not wait in the window state"
+        );
+        assert_eq!(shown_properties(&pane_fs), vec![PathBuf::from("C:\\a.txt")]);
+        assert!(
+            state.ui.queued_properties.is_empty(),
+            "the delivered request stayed queued"
+        );
+
+        // The post failed: dropped at once. A handle that is not a window makes `PostMessageW`
+        // fail the same way a full queue does (a null one would post to the thread's queue).
+        let not_a_window = HWND(0x7fff_fff0 as *mut _);
+        // SAFETY: `IsWindow` only checks the handle.
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(not_a_window)) }
+                .as_bool()
+        );
+        FilePropertiesController::handle_show_file_properties(&mut state, 0, not_a_window);
+        assert!(
+            state.ui.queued_properties.is_empty(),
+            "the request stayed queued after its post failed"
+        );
+        assert_eq!(
+            shown_properties(&pane_fs).len(),
+            1,
+            "a request whose post failed was shown"
+        );
+    }
+
     /// #1123: If launching the property sheet fails, it is reported, not swallowed.
     ///
     /// With `toast_manager` unset, `ErrorPresenter` falls back to a dialog, so "whether a
@@ -1122,7 +1284,9 @@ mod tests {
             file_item("dir", "C:\\dir"),
         );
 
-        FilePropertiesController::handle_show_tree_properties(&mut state, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_tree_properties(s, w)
+        });
 
         assert_eq!(
             shown_properties(&pane_fs),
@@ -1544,11 +1708,9 @@ mod tests {
         let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\a.txt"]).shell_actionable());
         let (mut state, local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
 
-        FilePropertiesController::handle_show_arg_properties(
-            &mut state,
-            Path::new("C:\\a.txt"),
-            null_window(),
-        );
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_arg_properties(s, Path::new("C:\\a.txt"), w)
+        });
 
         assert_eq!(
             shown_properties(&pane_fs),

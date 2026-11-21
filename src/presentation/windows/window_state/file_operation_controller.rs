@@ -2123,6 +2123,7 @@ mod tests {
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
             remote_edits: Default::default(),
+            queued_properties: Default::default(),
             remote_opens: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),

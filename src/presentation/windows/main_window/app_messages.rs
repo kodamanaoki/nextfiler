@@ -2378,7 +2378,8 @@ pub unsafe fn handle(
             }
             // Open the property sheet of each item (the shell's properties verb). The
             // interpretation of paths with a scheme and the resolution of the FS are on the
-            // controller side (#1078 / #1123).
+            // controller side (#1078 / #1123). The sheets are posted (#3170), so they open after
+            // the window is brought to the front, and come up above it.
             IpcCommand::ShowItemProperties(paths) => {
                 for path in paths {
                     FilePropertiesController::handle_show_arg_properties(state, &path, hwnd);

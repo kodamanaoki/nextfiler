@@ -449,6 +449,62 @@ fn an_execute_step_moves_on_unless_the_warning_was_cancelled() {
     }
 }
 
+/// An `information` step moves on once the property sheet opened, and stops when it failed to
+/// (#3170).
+///
+/// Since #3170 the *Properties* verb is posted like `execute` (the shell dispatches posted
+/// messages during the call), so the step is a modal delivery that starts no job, and read by the
+/// rule for closed dialogs alone it would stop the sequence even when the sheet opened. A failure
+/// stops it through the delivery of its error notification (a counted modal that starts nothing),
+/// as it did before #3170 when the call was synchronous.
+#[test]
+fn an_information_step_moves_on_unless_the_sheet_failed() {
+    use crate::tests::mocks::{CallLog, MockFileSystem};
+
+    for fails in [false, true] {
+        let desc = if fails { "failed" } else { "opened" };
+        let mut setup = TestSetup::new();
+        let calls = seed(&mut setup);
+        let shell = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        if fails {
+            shell.set_error(
+                std::path::PathBuf::from("C:\\a.txt"),
+                "ShellExecuteExW failed".to_string(),
+            );
+        }
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(shell.clone());
+        start(&mut setup, &["information", "select-all"]);
+
+        advance_pumped(&mut setup);
+        assert!(
+            shell
+                .get_calls()
+                .contains(&CallLog::ShowProperties(std::path::PathBuf::from(
+                    "C:\\a.txt"
+                ))),
+            "{desc}: the step did not reach the shell: {:?}",
+            shell.get_calls()
+        );
+        advance(&mut setup);
+
+        if fails {
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: the sequence remained after the property sheet failed"
+            );
+            assert!(!selected_all(&calls), "{desc}: the next step ran");
+        } else {
+            assert!(
+                selected_all(&calls),
+                "{desc}: the sequence stopped although the property sheet opened"
+            );
+        }
+    }
+}
+
 /// When the window is closed inside the security warning of an `execute` or `edit` step, the
 /// delivery must not write to the sequence (#3073) — the counterpart of
 /// [`a_window_closed_inside_a_steps_shell_dialog_leaves_the_sequence_untouched`]. Reporting the
@@ -458,7 +514,8 @@ fn a_window_closed_inside_a_launch_steps_warning_leaves_the_sequence_untouched()
     use crate::tests::mocks::{CallLog, MockFileSystem};
     use crate::tests::modal_pump::simulate_window_destroyed;
 
-    for step in ["execute", "edit"] {
+    // `information` since #3170: no warning, but the shell dispatches posted messages during it.
+    for step in ["execute", "edit", "information"] {
         let mut setup = TestSetup::new();
         let calls = seed(&mut setup);
         let shell = Arc::new(
@@ -477,7 +534,8 @@ fn a_window_closed_inside_a_launch_steps_warning_leaves_the_sequence_untouched()
         let path = std::path::PathBuf::from("C:\\a.txt");
         let reached = match step {
             "execute" => CallLog::Execute(path),
-            _ => CallLog::Edit(path),
+            "edit" => CallLog::Edit(path),
+            _ => CallLog::ShowProperties(path),
         };
         assert!(
             shell.get_calls().contains(&reached),

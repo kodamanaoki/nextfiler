@@ -580,6 +580,9 @@ pub struct UIState {
     /// looks this entry up and opens the fetched copy by its association on success, or deletes
     /// the temporary directory otherwise.
     pub remote_opens: crate::presentation::windows::window_state::RemoteOpenState,
+    /// The property sheets waiting for their posted delivery (#3170). The post carries only the
+    /// id, so a request still queued when the window is destroyed goes with this state.
+    pub queued_properties: crate::presentation::windows::window_state::QueuedProperties,
     /// For each running pre-confirmation scan job of a conditional deletion (#2240), the
     /// collection target and the registered name / condition. The completion notification
     /// (`op_type = COLLECT_FILTERED_DELETE`) looks this entry up and shows the confirmation

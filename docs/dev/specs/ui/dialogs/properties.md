@@ -11,7 +11,7 @@ File information, attributes, and timestamps are each split into a separate key 
 
 | Key | Action | Route | Implementation |
 | --- | --- | --- | --- |
-| **I** | Show file information | `handle_show_file_properties` → `show_path_properties` | The **native** property sheet of the Windows shell |
+| **I** | Show file information | `handle_show_file_properties` → `show_path_properties` → (posted) `run_shell_launch` | The **native** property sheet of the Windows shell |
 | **A** | Change attributes in bulk | `handle_show_properties` | The custom `PropertyDialog` (tri-state attribute checkboxes) |
 | **T** | Change timestamps in bulk | `handle_update_timestamp` | The custom `TimestampDialog` (three date-time pickers) |
 
@@ -29,9 +29,16 @@ the corresponding item is disabled, and for an FS that supports none of it, a to
 
 ## 2. Showing file information (I key)
 
-When the file system returns `as_shell_actionable()`, `show_path_properties` calls
+When the file system returns `as_shell_actionable()`, `show_path_properties` posts
+`ShellLaunch::Properties`, and its delivery target `FileExecuteController::run_shell_launch` calls
 `ShellActionFileSystem::show_properties(path, hwnd)` and shows the **standard Windows property sheet**
 (the same dialog as Explorer's).
+
+The merge point only checks the capability (the "unsupported" toast needs the window state); the shell is
+called **with no borrow of `WindowState`** (#3170). The sheet is modeless and shows nothing modal on the
+calling thread, but `ShellExecuteExW` dispatches the messages posted to it during the call (measured on
+2026-11-21: 1,242 to 23,179 deliveries in a 7 to 67 ms call), so a posted `WM_CLOSE` would free the state
+the entry point held. A launch failure is reported from the delivery target, which needs no state.
 
 - It works only on an FS that can perform shell operations, such as the local file system
 - The content and the tab layout follow the OS property sheet (General, Security, Details, and so on)
@@ -75,8 +82,8 @@ the node's own path rather than from the active pane's FS. `Navigator` chooses t
 whichever pane's router is used.
 
 For an FS without shell capability (cloud / connection-type / inside an archive), instead of **doing nothing**, a toast
-(`toast-properties-unsupported`) reports that it is unsupported, and a failure to resolve the FS or to launch the property sheet is
-passed to `ErrorPresenter` (a toast or a modal, depending on the severity).
+(`toast-properties-unsupported`) reports that it is unsupported, and a failure to resolve the FS (at the entry point) or to launch the
+property sheet (at the delivery target) is posted to `ErrorPresenter` (a toast or a modal, depending on the severity).
 
 ---
 

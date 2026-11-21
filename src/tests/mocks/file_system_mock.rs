@@ -232,8 +232,9 @@ pub struct MockFileSystem {
     pub shell_restore_unconfirmed: bool,
     /// Called inside the three shell-run Recycle Bin operations (`delete_recycle_bin_items` /
     /// `restore_items` / `empty_recycle_bin`) and inside `execute` / `edit` (the security warning
-    /// of a file with the Mark of the Web, #3073), standing in for what the shell's nested message
-    /// loop may do while its dialog is up — such as the main window being closed (#3047).
+    /// of a file with the Mark of the Web, #3073) and `show_properties` (posted messages are
+    /// dispatched during the call, #3170), standing in for what the shell's nested message loop
+    /// may do while its dialog is up — such as the main window being closed (#3047).
     pub shell_dialog_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// When true, `empty_recycle_bin` finds the Recycle Bin already empty (nothing deleted, and
     /// `nothing_to_delete` set, #3047).
@@ -1607,6 +1608,8 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ShowProperties(path.to_path_buf()));
+        // `ShellExecuteExW` dispatches posted messages during the *Properties* verb too (#3170).
+        self.run_shell_dialog_hook();
         // Makes a launch failure reproducible (in production `ShellExecuteExW` returns FALSE,
         // #1514). Whether the caller swallows the failure cannot be told from the record alone
         // (#1123).

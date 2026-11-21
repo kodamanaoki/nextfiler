@@ -99,7 +99,8 @@
 //! same body ([`SHELL_LAUNCH_METHODS`]) — the trait object is always taken out that way. The
 //! warning is not even needed (#3082): `ShellExecuteExW` dispatches posted messages on the calling
 //! thread with a plain handler too, so the remote edit's direct call of the `edit` verb is an
-//! origin by its name ([`SHELL_LAUNCH_FUNCTIONS`]).
+//! origin by its name ([`SHELL_LAUNCH_FUNCTIONS`]). The *Properties* verb shows nothing modal
+//! either and is counted with the launches for the same reason (#3170).
 
 use std::collections::BTreeSet;
 
@@ -131,7 +132,11 @@ const SHELL_DIALOG_METHODS: [&str; 3] = [
 /// The methods of `ShellActionFileSystem` that can show the shell's security warning for a file
 /// with the Mark of the Web (#3073). Picked up only where the body also takes the capability out
 /// with [`SHELL_ACTIONABLE`], since `.execute(` alone also hits a dialog's `self.execute(window)`.
-const SHELL_LAUNCH_METHODS: [&str; 2] = [".execute(", ".edit("];
+///
+/// The *Properties* verb shows no warning, but `ShellExecuteExW` dispatches posted messages during
+/// it all the same (#3170, measured on 2026-11-21: 1,242 to 23,179 deliveries in a 7 to 67 ms call
+/// for a file, a folder, a drive root and the Recycle Bin).
+const SHELL_LAUNCH_METHODS: [&str; 3] = [".execute(", ".edit(", ".show_properties("];
 
 /// How the shell capability is taken out of a `FileSystem` (the receiver of
 /// [`SHELL_LAUNCH_METHODS`]).
@@ -528,6 +533,22 @@ fn the_scanner_seeds_shell_launches() {
     assert!(
         remote_edit.contains("launch_by_edit_verb"),
         "the remote edit's `edit` verb is not an origin: {remote_edit:?}"
+    );
+
+    // The *Properties* verb taken out of the capability (#3170). Its call site is in
+    // `run_shell_launch` today, already asserted above, so a stand-in pins the pattern itself.
+    let properties = Func {
+        file: "dummy.rs".to_string(),
+        impl_ty: Some("FilePropertiesController".to_string()),
+        name: "show_path_properties".to_string(),
+        signature: " fn show_path_properties(state: &mut WindowState) {".to_string(),
+        body: "if let Some(shell_fs) = fs.as_shell_actionable() {\n\
+               shell_fs.show_properties(&path, hwnd);\n}\n"
+            .to_string(),
+    };
+    assert!(
+        opens_shell_dialog(&properties),
+        "the shell's *Properties* verb is not an origin"
     );
 
     let dialog_like = Func {
