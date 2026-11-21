@@ -279,9 +279,21 @@ impl WindowState {
                         let path = resolve_startup_folder(raw.path.clone(), |p| {
                             pane.active_tab().navigator.is_archive_file(p)
                         });
-                        // An argument read as an archive is a place to enter (the same rule as
-                        // a fixed folder), so its tab has nothing left to ask (#3153).
-                        let file_opens_parent = raw.file_opens_parent && path == raw.path;
+                        // An argument read as an archive's own root is a place to enter (the
+                        // same rule as a fixed folder), so its tab has nothing left to ask
+                        // (#3153). A path further inside (`a.zip\report.txt`) may still name a
+                        // file and keeps the mark (PR#3169 review) — the second instance's
+                        // `arg_to_vpath` already hands it in as `Archive` with the mark on.
+                        let enters_archive_root = path != raw.path
+                            && matches!(
+                                &path,
+                                crate::domain::virtual_path::VirtualPath::Archive {
+                                    internal_path,
+                                    ..
+                                }
+                                    if internal_path.as_os_str().is_empty()
+                            );
+                        let file_opens_parent = raw.file_opens_parent && !enters_archive_root;
                         StartupTab {
                             path,
                             attrs: raw.attrs,

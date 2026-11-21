@@ -197,6 +197,20 @@ impl FileSystem for LocalFileSystem {
         query::get_item(path)
     }
 
+    /// A local `Symlink` is a link that is not a folder: a link to a folder (a directory symbolic
+    /// link, a junction) carries `FILE_ATTRIBUTE_DIRECTORY` and is classified as `Directory`. As a
+    /// location it is therefore a file (PR#3169 review), so a launch argument naming a file
+    /// symbolic link opens its parent with the link selected — what the plain launch does, whose
+    /// `is_dir` does not pass a file link (`ShowItems`). `get_item` keeps `Symlink`, which the
+    /// scans and copies rely on not to follow the link.
+    fn location_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        let mut item = query::get_item(path)?;
+        if item.file_type == crate::domain::file_system::FileType::Symlink {
+            item.file_type = crate::domain::file_system::FileType::File;
+        }
+        Ok(item)
+    }
+
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         query::real_case_path(path)
     }

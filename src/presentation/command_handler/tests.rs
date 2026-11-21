@@ -621,6 +621,53 @@ fn new_window_archive_argument_drops_the_file_mark() {
     );
 }
 
+/// A `--new-window` argument naming an item inside an archive (`a.zip\inner.txt`) keeps the file
+/// mark after the first instance reads it as `Archive` (PR#3169 review): it may name a file, and
+/// only the worker's lookup can open the archive root with it selected.
+///
+/// Fails when: the mark is dropped for every argument the archive reading changed — the inner
+/// file is then listed as a folder in the first instance, while the second instance (whose
+/// `arg_to_vpath` hands in `Archive` already) asks.
+#[test]
+fn new_window_argument_inside_an_archive_keeps_the_file_mark() {
+    use crate::presentation::windows::window_state::WindowOpen;
+    use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("a.zip");
+    {
+        let file = std::fs::File::create(&zip).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let open = WindowOpen::Tabs(StartupTabs {
+        tabs: vec![StartupTab::argument(
+            VirtualPath::from_physical(zip.join("inner.txt")),
+            true,
+        )],
+        active_index: 0,
+    });
+
+    let state = window_state_opened_with(open);
+
+    let tab = state.ui.pane_manager.panes[0].active_tab();
+    assert!(
+        matches!(
+            tab.navigator.get_current_path(),
+            VirtualPath::Archive { internal_path, .. } if !internal_path.as_os_str().is_empty()
+        ),
+        "precondition: the argument is read as a path inside the archive, got {:?}",
+        tab.navigator.get_current_path()
+    );
+    assert!(
+        tab.file_opens_parent && tab.deferred_settle,
+        "an item inside an archive may name a file and must still be asked"
+    );
+}
+
 /// Builds a `WindowState` the way a new window is built, opening `open` in the left pane.
 fn window_state_opened_with(
     open: crate::presentation::windows::window_state::WindowOpen,
