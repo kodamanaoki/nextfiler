@@ -646,6 +646,14 @@ impl Pane {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        // Without a tab bar there is nothing to update, so the icon is not fetched: it is a shell
+        // call whose handle nobody would take over (it leaked). A pane gets its tab bar later
+        // during startup and `sync_tabs` then builds every heading, icon included. Unit tests
+        // reach this route on threads with no COM apartment, where the shell call is what
+        // crashed them (#3176).
+        if self.tab_control.is_none() {
+            return;
+        }
         let name = self.tab_caption(tab);
         let color = self.tab_color(tab);
         let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
@@ -967,6 +975,27 @@ mod tests {
             Arc::new(TabDecorationManager::new()),
         );
         (pane, fs, shell_fs)
+    }
+
+    /// **A pane without a tab bar fetches no tab icon when a label is refreshed** (#3176). The
+    /// fetch is a shell call whose handle nobody takes over, and the tests that sweep or rebind
+    /// background tabs reached it on threads with no COM apartment, where parallel calls let COM
+    /// unload `thumbcache.dll` under another test's call. A test build's `get_tab_icon` no longer
+    /// calls the shell, so this counts the calls rather than relying on that.
+    #[test]
+    fn refreshing_a_label_without_a_tab_bar_fetches_no_icon() {
+        let mut pane = create_dummy_pane();
+        assert!(pane.tab_control.is_none());
+        let before = crate::presentation::icon_helper::tab_icon_fetches_for_test();
+
+        pane.refresh_tab_label(0);
+        pane.update_active_tab_text();
+
+        assert_eq!(
+            crate::presentation::icon_helper::tab_icon_fetches_for_test(),
+            before,
+            "no shell call without a tab bar"
+        );
     }
 
     #[test]

@@ -21,10 +21,19 @@
 //!   dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with the exception code,
 //!   so the run still fails; only the dump line is missing.
 //!
+//! A vectored handler also reports every access violation **first-chance**, before any frame
+//! can handle it, as a `*** first-chance exception` line and the same `*** in` line (#3176). A
+//! fault inside a shell or COM call can be caught there and end the process with the same code
+//! while the filter never runs; those runs then leave only these two lines. An address in a
+//! module that has been unloaded is named as `unloaded module.dll+offset (unverified)` from the
+//! loader's unload trace, which is what code COM unloaded under a running call looks like. The
+//! trace is read without the loader's lock, so the name is a candidate, not a fact.
+//!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
 //! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
-//! a stack buffer with no other API call. The second resolves the module (loader lock) and reads
-//! the thread description, which `GetThreadDescription` allocates on the heap. The minidump comes
+//! a stack buffer with no other API call. The second names the module and the thread with system
+//! calls into stack buffers, taking no lock and allocating nothing (the first-chance handler runs
+//! it on a thread that may recover, so it must not wait for the loader lock). The minidump comes
 //! last. A step that hangs or faults costs only the lines after it. The dump's deadline covers
 //! only the wait for the helper: starting it takes `std`'s process-creation lock and allocates,
 //! so a fault on a thread that held either can still hang there.
@@ -38,22 +47,18 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWithThreadInfo,
-    MiniDumpWithUnloadedModules, MiniDumpWriteDump, SetUnhandledExceptionFilter,
+    AddVectoredExceptionHandler, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
+    MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, ReadProcessMemory,
+    SetUnhandledExceptionFilter,
 };
-use windows::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
-};
+use windows::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    GetThreadDescription, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-    TerminateProcess, WaitForSingleObject,
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, TerminateProcess, WaitForSingleObject,
 };
-use windows::core::PCWSTR;
 
 /// `EXCEPTION_CONTINUE_SEARCH`: let the default handling (WER, process exit) proceed.
 const CONTINUE_SEARCH: i32 = 0;
@@ -81,6 +86,8 @@ extern "C" fn install() {
     // other filter; a DLL loaded later (a shell extension) could still replace it, which
     // `crash_filter_is_installed_before_any_test_runs` reports with the replacing module.
     unsafe { SetUnhandledExceptionFilter(Some(on_unhandled_exception)) };
+    // SAFETY: registering a vectored handler has no preconditions; it is never removed.
+    unsafe { AddVectoredExceptionHandler(1, Some(on_first_chance)) };
     // SAFETY: registers a plain `extern "C"` function with the CRT; it runs on a normal exit
     // (`main` returning), not on `ExitProcess` or a crash.
     unsafe { atexit(exit_with_the_crash_code) };
@@ -121,6 +128,54 @@ extern "C" fn exit_with_the_crash_code() {
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
+/// `STATUS_ACCESS_VIOLATION`, the only code the first-chance handler reports.
+const ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+/// How many first-chance access violations are reported per process; later ones are dropped,
+/// so a loop of handled faults cannot flood the output.
+const FIRST_CHANCE_REPORTS: u32 = 4;
+
+/// The first-chance access violations reported so far.
+static FIRST_CHANCE_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// The vectored handler: reports an access violation before any frame handles it (#3176).
+///
+/// A fault inside a shell or COM call can be caught by a handler in that call, which then ends
+/// the process with the same `0xC0000005` without the unhandled-exception filter ever running;
+/// `fs_invalidation_controller`'s crashes left nothing in 11 of 11 runs that way. This sees the
+/// fault first, so such a run still names the faulting module and test. It also sees faults that
+/// are handled and harmless, which is why the line says "first-chance": a run that passes may
+/// print one. A full `cargo test --lib` printed none (13,024 tests, 2026-11-21). It writes the
+/// same two lines as the filter's first steps, with no lock and no allocation (see
+/// [`write_location`]), and nothing heavier; the dump is left to the
+/// filter.
+unsafe extern "system" fn on_first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes a valid `EXCEPTION_POINTERS` for the faulting thread.
+    let (code, address) = unsafe {
+        match info.as_ref().and_then(|p| p.ExceptionRecord.as_ref()) {
+            Some(record) => (
+                record.ExceptionCode.0 as u32,
+                record.ExceptionAddress as usize,
+            ),
+            None => (0, 0),
+        }
+    };
+    if code != ACCESS_VIOLATION
+        || FIRST_CHANCE_SEEN.fetch_add(1, Ordering::SeqCst) >= FIRST_CHANCE_REPORTS
+    {
+        return CONTINUE_SEARCH;
+    }
+    // SAFETY: no preconditions.
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut line = StackLine::new();
+    let _ = write_first_chance_line(&mut line, code, address, tid);
+    write_stderr(line.as_bytes());
+    let mut line = StackLine::new();
+    let _ = write_detail_line(&mut line, address, CurrentThreadName);
+    write_stderr(line.as_bytes());
+    CONTINUE_SEARCH
+}
+
 /// The installed filter. Kept `pub(crate)` so the test below can compare against it.
 pub(crate) unsafe extern "system" fn on_unhandled_exception(
     info: *const EXCEPTION_POINTERS,
@@ -144,8 +199,8 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
     let _ = write_fault_line(&mut line, code, address, tid);
     write_stderr(line.as_bytes());
 
-    // 2. The module and the thread name. Resolving the module takes the loader lock and
-    //    `GetThreadDescription` allocates, so this may not get out; line 1 already did.
+    // 2. The module and the thread name, read by system calls into stack buffers (no lock, no
+    //    heap). A corrupt structure can still fault here; line 1 already got out.
     let mut line = StackLine::new();
     let _ = write_detail_line(&mut line, address, CurrentThreadName);
     write_stderr(line.as_bytes());
@@ -209,14 +264,77 @@ trait ThreadName {
 /// empty.
 struct CurrentThreadName;
 
+windows_core::link!("ntdll.dll" "system" fn NtQueryInformationThread(
+    thread: HANDLE,
+    class: u32,
+    info: *mut core::ffi::c_void,
+    length: u32,
+    returned: *mut u32
+) -> i32);
+
+windows_core::link!("ntdll.dll" "system" fn NtQueryVirtualMemory(
+    process: HANDLE,
+    address: *const core::ffi::c_void,
+    class: u32,
+    info: *mut core::ffi::c_void,
+    length: usize,
+    returned: *mut usize
+) -> i32);
+
+/// `THREADINFOCLASS::ThreadNameInformation`: a `UNICODE_STRING` with the description.
+const THREAD_NAME_INFORMATION: u32 = 38;
+
+/// `MEMORY_INFORMATION_CLASS::MemoryMappedFilenameInformation`: a `UNICODE_STRING` with the
+/// NT path of the file mapped at an address.
+const MEMORY_MAPPED_FILENAME_INFORMATION: u32 = 2;
+
+/// A stack buffer for an NT query that returns a `UNICODE_STRING` followed by its characters.
+#[repr(C, align(8))]
+struct UnicodeStringBuffer([u8; 2048]);
+
+impl UnicodeStringBuffer {
+    fn new() -> Self {
+        Self([0; 2048])
+    }
+
+    /// The string the query wrote. The 64-bit `UNICODE_STRING` holds `Length` (bytes) at 0, and
+    /// the query puts the characters right after it, at 16. Its `Buffer` field is not used: it
+    /// holds the address the buffer had during the query, and the buffer may have moved since
+    /// (it is returned by value). `None` if the length does not fit.
+    fn as_wide(&self) -> Option<&[u16]> {
+        const TEXT: usize = 16;
+        let bytes = u16::from_le_bytes([self.0[0], self.0[1]]) as usize;
+        if !bytes.is_multiple_of(2) || TEXT + bytes > self.0.len() {
+            return None;
+        }
+        // SAFETY: the range lies inside the buffer, which is 8-aligned, so `TEXT` is aligned
+        // for `u16`.
+        Some(unsafe {
+            std::slice::from_raw_parts(self.0.as_ptr().add(TEXT) as *const u16, bytes / 2)
+        })
+    }
+}
+
 impl ThreadName for CurrentThreadName {
+    /// Reads the description with a system call into a stack buffer: no heap and no lock, so
+    /// the first-chance handler can call it on a thread that holds either (#3176 review;
+    /// `GetThreadDescription` allocates its result on the heap).
     fn write_to(self, out: &mut impl fmt::Write) -> fmt::Result {
-        // SAFETY: the pseudo handle of the current thread is always valid. The returned buffer
-        // is leaked on purpose: the process is about to die.
-        match unsafe { GetThreadDescription(GetCurrentThread()) } {
-            // SAFETY: on success the pointer is a NUL-terminated wide string.
-            Ok(p) if !p.is_null() => write_wide_or_placeholder(out, unsafe { p.as_wide() }),
-            _ => out.write_char('?'),
+        let mut buffer = UnicodeStringBuffer::new();
+        // SAFETY: the pseudo handle of the current thread is always valid; the buffer and its
+        // length are passed together.
+        let status = unsafe {
+            NtQueryInformationThread(
+                GetCurrentThread(),
+                THREAD_NAME_INFORMATION,
+                buffer.0.as_mut_ptr().cast(),
+                buffer.0.len() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        match (status >= 0).then(|| buffer.as_wide()).flatten() {
+            Some(name) => write_wide_or_placeholder(out, name),
+            None => out.write_char('?'),
         }
     }
 }
@@ -249,6 +367,19 @@ fn write_fault_line(out: &mut impl fmt::Write, code: u32, address: usize, tid: u
     )
 }
 
+/// `*** first-chance exception 0xC0000005 at 0x7ff612345678 (tid 42)`: formatting only.
+fn write_first_chance_line(
+    out: &mut impl fmt::Write,
+    code: u32,
+    address: usize,
+    tid: u32,
+) -> fmt::Result {
+    writeln!(
+        out,
+        "\n*** first-chance exception {code:#010X} at {address:#x} (tid {tid})"
+    )
+}
+
 /// `*** in module.dll+0x1234 on thread 'name'`.
 fn write_detail_line(
     out: &mut impl fmt::Write,
@@ -262,32 +393,191 @@ fn write_detail_line(
     out.write_str("'\n")
 }
 
-/// `module.dll+0x1234` for an address inside a loaded module, the bare address otherwise.
+/// `module.dll+0x1234` for an address inside a loaded module, `unloaded module.dll+0x1234
+/// (unverified)` for one inside a module unloaded since, the bare address otherwise.
+///
+/// Every step is a system call into a stack buffer: no loader lock and no heap (#3176 review).
+/// The first-chance handler runs on a thread that may hold either while another thread waits
+/// for it under the loader lock, and the fault it reports may be one the thread recovers from,
+/// so waiting here for the loader lock (`GetModuleHandleExW`) could hang a healthy run.
 fn write_location(out: &mut impl fmt::Write, address: usize) -> fmt::Result {
-    let mut module = HMODULE::default();
-    // SAFETY: `FROM_ADDRESS` reads `lpmodulename` as an address and does not dereference it;
-    // `UNCHANGED_REFCOUNT` leaves nothing to release.
-    let found = unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(address as *const u16),
-            &mut module,
+    if let Some((base, name)) = mapped_image_at(address)
+        && let Some(path) = name.as_wide()
+    {
+        let name_start = path
+            .iter()
+            .rposition(|&c| c == u16::from(b'\\'))
+            .map_or(0, |i| i + 1);
+        write_wide(out, &path[name_start..])?;
+        return write!(out, "+{:#x}", address - base);
+    }
+    match unloaded_module_at(address) {
+        Some((name, offset)) => {
+            // A candidate, not a fact: the slot may have been half rewritten (see
+            // `copy_own_memory_stable`), so the line says so.
+            out.write_str("unloaded ")?;
+            write_wide(out, name.as_slice())?;
+            write!(out, "+{offset:#x} (unverified)")
+        }
+        None => write!(out, "{address:#x} (no module)"),
+    }
+}
+
+/// The base of the image mapped at `address` and the NT path of its file, from the memory
+/// manager rather than the loader's module list. An image's allocation base is its load
+/// address.
+fn mapped_image_at(address: usize) -> Option<(usize, UnicodeStringBuffer)> {
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: the out-buffer and its size are passed together; any address may be queried.
+    let written = unsafe {
+        VirtualQuery(
+            Some(address as *const core::ffi::c_void),
+            &mut region,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 || region.Type != MEM_IMAGE || region.AllocationBase.is_null() {
+        return None;
+    }
+    let base = region.AllocationBase as usize;
+    let mut name = UnicodeStringBuffer::new();
+    // SAFETY: the buffer and its length are passed together.
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            GetCurrentProcess(),
+            base as *const core::ffi::c_void,
+            MEMORY_MAPPED_FILENAME_INFORMATION,
+            name.0.as_mut_ptr().cast(),
+            name.0.len(),
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some((base, name))
+}
+
+/// Copies `out.len()` bytes at `address` of this process through the kernel. Memory the loader
+/// may be writing on another thread is read this way, not through a Rust reference or pointer,
+/// which would be a data race (#3176 review). A torn copy is possible; the caller compares two.
+fn copy_own_memory(address: usize, out: &mut [u8]) -> bool {
+    let mut read = 0usize;
+    // SAFETY: the destination and its length are passed together; the kernel validates the
+    // source range and fails instead of faulting.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const core::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            Some(&mut read),
         )
     }
-    .is_ok();
-    if !found {
-        return write!(out, "{address:#x} (no module)");
+    .is_ok()
+        && read == out.len()
+}
+
+/// [`copy_own_memory`] twice, accepting the bytes only when both copies agree, so an entry that
+/// the loader was rewriting between them is skipped rather than half read. It cannot tell a
+/// record the loader paused in the middle of writing (both copies then agree on the half-written
+/// state), so a name read this way is a candidate: the report marks it `(unverified)` (#3176
+/// review).
+fn copy_own_memory_stable(address: usize, out: &mut [u8]) -> bool {
+    let mut second = [0u8; 128];
+    let Some(second) = second.get_mut(..out.len()) else {
+        return false;
+    };
+    copy_own_memory(address, out) && copy_own_memory(address, second) && *out == *second
+}
+
+windows_core::link!("ntdll.dll" "system" fn RtlGetUnloadEventTraceEx(
+    element_size: *mut *mut u32,
+    element_count: *mut *mut u32,
+    event_trace: *mut *mut core::ffi::c_void
+));
+
+/// The name the loader recorded for an image, as `RTL_UNLOAD_EVENT_TRACE.ImageName` holds it.
+type ImageName = [u16; 32];
+
+/// A module name that stops at its NUL, without allocating.
+struct UnloadedName {
+    name: ImageName,
+    len: usize,
+}
+
+impl UnloadedName {
+    fn as_slice(&self) -> &[u16] {
+        &self.name[..self.len]
     }
-    let mut buf = [0u16; 1024];
-    // SAFETY: `module` was just resolved and the buffer length is passed by the wrapper.
-    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    let path = &buf[..len];
-    let name_start = path
-        .iter()
-        .rposition(|&c| c == u16::from(b'\\'))
-        .map_or(0, |i| i + 1);
-    write_wide(out, &path[name_start..])?;
-    write!(out, "+{:#x}", address - module.0 as usize)
+}
+
+/// The module that last occupied `address` before it was unloaded, and the offset inside it,
+/// from the loader's ring of the last unloads (`RtlGetUnloadEventTraceEx`). Code that COM
+/// unloaded while a shell call was still in it shows up as an address in no module (#3176:
+/// `thumbcache.dll`); this names it. The loader writes the trace under its own lock, which a
+/// fault handler must not wait for, so every value is copied through the kernel
+/// ([`copy_own_memory_stable`]) with no lock and no allocation.
+fn unloaded_module_at(address: usize) -> Option<(UnloadedName, usize)> {
+    // `RTL_UNLOAD_EVENT_TRACE`: BaseAddress, SizeOfImage, Sequence, TimeDateStamp, CheckSum,
+    // ImageName[32], Version[2]. The element size comes from ntdll, so a longer entry in a later
+    // Windows still lines up.
+    const BASE: usize = 0;
+    const SIZE: usize = 8;
+    const SEQUENCE: usize = 16;
+    const NAME: usize = 28;
+    // The offsets above are those of the 64-bit layout, the only targets this crate builds for.
+    const _: () = assert!(std::mem::size_of::<usize>() == 8);
+    let mut element_size: *mut u32 = std::ptr::null_mut();
+    let mut element_count: *mut u32 = std::ptr::null_mut();
+    let mut trace: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: the three out-pointers are valid; ntdll fills them with pointers to its own
+    // variables, which live as long as the process.
+    unsafe { RtlGetUnloadEventTraceEx(&mut element_size, &mut element_count, &mut trace) };
+    if element_size.is_null() || element_count.is_null() || trace.is_null() {
+        return None;
+    }
+    // `event_trace` receives the address of ntdll's variable that points to the array, not the
+    // array itself (measured: its first 8 bytes are a heap address).
+    let mut size = [0u8; 4];
+    let mut count = [0u8; 4];
+    let mut array = [0u8; 8];
+    if !copy_own_memory_stable(element_size as usize, &mut size)
+        || !copy_own_memory_stable(element_count as usize, &mut count)
+        || !copy_own_memory_stable(trace as usize, &mut array)
+    {
+        return None;
+    }
+    let (size, count, array) = (
+        u32::from_le_bytes(size) as usize,
+        u32::from_le_bytes(count) as usize,
+        usize::from_le_bytes(array),
+    );
+    let mut entry = [0u8; 128];
+    if array == 0 || size < NAME + std::mem::size_of::<ImageName>() || size > entry.len() {
+        return None;
+    }
+    let entry = &mut entry[..size];
+    let mut found: Option<(u32, UnloadedName, usize)> = None;
+    for i in 0..count {
+        if !copy_own_memory_stable(array + i * size, entry) {
+            continue;
+        }
+        let usize_at = |o: usize| usize::from_le_bytes(entry[o..o + 8].try_into().unwrap());
+        let (base, image_size) = (usize_at(BASE), usize_at(SIZE));
+        let sequence = u32::from_le_bytes(entry[SEQUENCE..SEQUENCE + 4].try_into().unwrap());
+        let mut name: ImageName = [0; 32];
+        for (k, c) in name.iter_mut().enumerate() {
+            *c = u16::from_le_bytes([entry[NAME + 2 * k], entry[NAME + 2 * k + 1]]);
+        }
+        if base == 0 || address < base || address - base >= image_size {
+            continue;
+        }
+        // The same range can hold several unloads; the latest one is the module that was there.
+        if found.as_ref().is_some_and(|(seen, _, _)| *seen >= sequence) {
+            continue;
+        }
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        found = Some((sequence, UnloadedName { name, len }, address - base));
+    }
+    found.map(|(_, name, offset)| (name, offset))
 }
 
 /// `describe_address` as a `String`, for messages outside the filter.
@@ -449,6 +739,7 @@ fn dump_process(pid: u32, tid: u32, info: usize, path: &Path) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::NTSTATUS;
     use windows::Win32::System::Diagnostics::Debug::{
         CONTEXT, EXCEPTION_RECORD, RtlCaptureContext,
@@ -512,6 +803,13 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(line.as_bytes()).unwrap(),
             "*** in 0x0 (no module) on thread 'tests::some::test'\n"
+        );
+
+        let mut line = StackLine::new();
+        write_first_chance_line(&mut line, 0xC000_0005, 0x7ff6_1234_5678, 42).unwrap();
+        assert_eq!(
+            std::str::from_utf8(line.as_bytes()).unwrap(),
+            "\n*** first-chance exception 0xC0000005 at 0x7ff612345678 (tid 42)\n"
         );
 
         let mut line = StackLine::new();
@@ -736,5 +1034,171 @@ mod tests {
         if let Ok(code) = std::env::var(MARK_CRASH_ENV) {
             mark_crashed(code.parse().unwrap());
         }
+    }
+
+    /// The thread name is read from the system call's stack buffer: a named thread reports its
+    /// name, which is the test name on a libtest thread.
+    ///
+    /// Fails when: the `UNICODE_STRING` in the buffer is read at the wrong offsets, or the query
+    /// class is wrong (the line would then read `?`).
+    #[test]
+    fn the_current_thread_name_is_read_from_a_stack_buffer() {
+        let name = std::thread::Builder::new()
+            .name("nf3176-name-probe".to_string())
+            .spawn(|| {
+                let mut out = String::new();
+                CurrentThreadName.write_to(&mut out).unwrap();
+                out
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(name, "nf3176-name-probe");
+    }
+
+    /// The report runs inside exception handlers, the first-chance one on a thread that may
+    /// recover, so it calls nothing that takes the loader lock or allocates its result on the
+    /// heap (#3176 review): waiting there for the loader lock could hang a healthy run.
+    ///
+    /// Fails when: one of these calls comes back into this file.
+    #[test]
+    fn names_are_resolved_without_the_loader_lock_or_the_heap() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/crash_report.rs");
+        let text = std::fs::read_to_string(&file).unwrap();
+        // Split so that these lines are not call sites themselves.
+        for call in [
+            concat!("GetModuleHandleEx", "W("),
+            concat!("GetModuleFileName", "W("),
+            concat!("GetThreadDescription", "("),
+        ] {
+            assert!(
+                !text.contains(call),
+                "{call} is called in {}",
+                file.display()
+            );
+        }
+    }
+
+    /// Set on the child run of `a_handled_access_violation_is_reported_first_chance`.
+    const BAD_READ_ENV: &str = "NEXTFILER_TEST_BAD_READ";
+
+    /// **An access violation that a frame handles is still reported** (#3176). The crashes of
+    /// `fs_invalidation_controller` faulted inside a shell call that caught the fault and ended
+    /// the process itself, so the filter never ran and the run left nothing. `IsBadReadPtr`
+    /// faults on its own `__try` and returns `TRUE`, the same shape without the crash. It runs in
+    /// a child process so that a plain run does not print the line.
+    ///
+    /// Fails when: the vectored handler is not registered, or does not write the two lines.
+    #[test]
+    fn a_handled_access_violation_is_reported_first_chance() {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::crash_report::tests::child_run_that_reads_a_bad_pointer",
+                "--test-threads=1",
+            ])
+            .env(BAD_READ_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Read stderr on a thread of its own, so that the wait below keeps its deadline even if
+        // the child hangs with the pipe open.
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+            text
+        });
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 60_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            panic!("the child run did not end within 60 s");
+        }
+        let status = child.wait().unwrap();
+        let stderr = reader.join().unwrap();
+        assert!(
+            status.success(),
+            "the child run failed with {status}: {stderr}"
+        );
+        let first = stderr
+            .lines()
+            .position(|l| l.starts_with("*** first-chance exception 0xC0000005 at 0x"))
+            .unwrap_or_else(|| panic!("no first-chance line in: {stderr}"));
+        let detail = stderr.lines().nth(first + 1).unwrap_or_default();
+        assert!(
+            detail.starts_with("*** in ") && !detail.contains("(no module)"),
+            "the line after the first-chance line does not name a module: {detail:?}"
+        );
+    }
+
+    /// Run only by `a_handled_access_violation_is_reported_first_chance`, in a process of its
+    /// own; does nothing in a plain `--ignored` run.
+    #[test]
+    #[ignore = "run in a child process by a_handled_access_violation_is_reported_first_chance"]
+    fn child_run_that_reads_a_bad_pointer() {
+        use windows::Win32::System::Memory::{
+            IsBadReadPtr, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc,
+            VirtualFree,
+        };
+        if std::env::var_os(BAD_READ_ENV).is_none() {
+            return;
+        }
+        // SAFETY: a fresh no-access page; `IsBadReadPtr` handles the fault reading it raises,
+        // and the page is released afterwards.
+        unsafe {
+            let page = VirtualAlloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            assert!(!page.is_null(), "VirtualAlloc failed");
+            assert!(
+                IsBadReadPtr(Some(page), 1).as_bool(),
+                "the page was readable"
+            );
+            VirtualFree(page, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    /// **An address in an unloaded module is named with its offset** (#3176: the crash was in
+    /// `thumbcache.dll` after COM unloaded it, and the report said `(no module)`). A copy of a
+    /// system DLL under a name nothing else loads is loaded and freed, so its unload is in the
+    /// loader's trace. The trace is read directly: going through `describe_address` would depend
+    /// on no other test loading a module into the freed range in between. A module that another
+    /// test loads and unloads in that range within these few lines would still be named instead;
+    /// that window is accepted.
+    ///
+    /// Fails when: the trace is not read, an entry's fields are read at the wrong offsets, or the
+    /// name keeps its trailing NULs.
+    #[test]
+    fn an_unloaded_module_is_named_with_its_offset() {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let source = Path::new(&system).join("System32").join("msimg32.dll");
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: no preconditions.
+        let name = format!("nf3176_{}.dll", unsafe { GetCurrentProcessId() });
+        let copy = dir.path().join(&name);
+        std::fs::copy(&source, &copy).unwrap();
+        let wide: Vec<u16> = copy
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: a NUL-terminated path to a copy of a system DLL; freed right after.
+        let base = unsafe {
+            let module = LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())).unwrap();
+            let base = module.0 as usize;
+            FreeLibrary(module).unwrap();
+            base
+        };
+
+        let (unloaded, offset) =
+            unloaded_module_at(base + 0x1000).expect("the unload is not in the loader's trace");
+        assert_eq!(String::from_utf16_lossy(unloaded.as_slice()), name);
+        assert_eq!(offset, 0x1000);
     }
 }
