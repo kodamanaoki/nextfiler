@@ -3,7 +3,9 @@ use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::credential::DpapiCredentialStore;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
@@ -32,24 +34,26 @@ pub struct DpapiTokenStorage {
     lock_name: Vec<u16>,
 }
 
-/// How long a save or a check-and-clear waits for another instance holding the lock of the same
-/// key. Each holds it only for one file read or write; past this the operation goes on unlocked
-/// (a save) or does nothing (a clear), rather than hang a refresh.
-const STORAGE_LOCK_TIMEOUT_MS: u32 = 10_000;
-
-/// A named mutex held around every write of one key's file (#3174 review).
+/// A named mutex held around **every write** of one key's file — a save, a clear, the write-back
+/// of the legacy-format migration — and around the check-and-clear of a refused refresh token
+/// (#3174 review).
 ///
 /// The file is shared by every NextFiler instance (`%APPDATA%\nextfiler`). A refused refresh
 /// clears it only while it still holds the refused refresh token
-/// ([`TokenStorage::clear_if_refresh_token`]); without a lock shared with `save`, another instance
-/// could store the token its own refresh just brought back between that check and the clear, and
-/// the clear would delete a working sign-in (with Box's single-use refresh tokens, that other
-/// refresh is what gets this one refused). The kernel mutex is recursive per thread, so a load
-/// that migrates the legacy format (a save) inside the check does not deadlock.
+/// ([`TokenStorage::clear_if_refresh_token`]); without a lock shared with every write, another
+/// instance could store the token its own refresh just brought back between that check and the
+/// clear, and the clear would delete a working sign-in (with Box's single-use refresh tokens, that
+/// other refresh is what gets this one refused).
+///
+/// The wait has no time limit: a write that went on without the lock would reopen exactly that
+/// gap. A holder keeps the lock only for one file read or write, and a holder that exits abandons
+/// it (the next one takes it), so only a process suspended while holding it can hold up the others.
+/// The kernel mutex is recursive per thread, so a load inside the check (which may migrate the
+/// legacy format, a write) does not deadlock.
 struct StorageLock(HANDLE);
 
 impl StorageLock {
-    /// Takes the lock named `name`, or `None` if it cannot be created or is not released in time.
+    /// Takes the lock named `name`, waiting for its holder; `None` only if it cannot be created.
     fn acquire(name: &[u16]) -> Option<Self> {
         let handle = match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
             Ok(h) => h,
@@ -58,13 +62,13 @@ impl StorageLock {
                 return None;
             }
         };
-        let waited = unsafe { WaitForSingleObject(handle, STORAGE_LOCK_TIMEOUT_MS) };
+        let waited = unsafe { WaitForSingleObject(handle, INFINITE) };
         // An abandoned mutex (its holder exited mid-write) is owned now; the file is rewritten as a
         // whole, so there is no half state to repair.
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
             Some(Self(handle))
         } else {
-            log::warn!("Token storage lock was not released in time ({waited:?})");
+            log::warn!("Token storage lock could not be waited for ({waited:?})");
             let _ = unsafe { CloseHandle(handle) };
             None
         }
@@ -139,7 +143,8 @@ impl DpapiTokenStorage {
 
 impl TokenStorage for DpapiTokenStorage {
     fn save(&self, token: &AuthToken) -> Result<(), AppError> {
-        // Saved even when the lock cannot be had: losing a fresh sign-in is worse than the race.
+        // Only a lock that cannot even be created lets a save go on without it: losing a fresh
+        // sign-in would be worse than the race.
         let _lock = StorageLock::acquire(&self.lock_name);
         self.store.save(&Credential::Oauth(token.clone()))
     }
@@ -151,8 +156,22 @@ impl TokenStorage for DpapiTokenStorage {
         let Some((token, needs_migration)) = Self::parse_token_bytes(&bytes)? else {
             return Ok(None);
         };
-        // If it was the legacy format, write it back in the new format (Credential::Oauth) (lazy migration).
-        if needs_migration && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
+        if !needs_migration {
+            return Ok(Some(token));
+        }
+        // The legacy format is written back in the new one (Credential::Oauth) (lazy migration) —
+        // under the lock, and only if the file **still** holds the legacy token once the lock is
+        // had (#3174 review): another instance may have stored a new token or cleared a refused
+        // one since the read above, and writing the old one back would overwrite the new token or
+        // bring the cleared one back.
+        let _lock = StorageLock::acquire(&self.lock_name);
+        let Some(bytes) = self.store.load_bytes()? else {
+            return Ok(None);
+        };
+        let Some((token, still_legacy)) = Self::parse_token_bytes(&bytes)? else {
+            return Ok(None);
+        };
+        if still_legacy && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
             log::warn!("Failed to migrate legacy OAuth token to Credential format: {e}");
         }
         Ok(Some(token))
@@ -363,5 +382,50 @@ mod tests {
         assert_eq!(storage.load().unwrap(), Some(sample_token()));
         assert!(storage.clear_if_refresh_token("rt").unwrap());
         assert_eq!(storage.load().unwrap(), None);
+    }
+
+    /// The legacy-format write-back does not overwrite a token another instance stored after the
+    /// legacy one was read (#3174 review): the migration re-reads under the lock and writes back
+    /// only what is still legacy.
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_migration_keeps_a_token_stored_meanwhile_with_real_dpapi() {
+        use crate::infrastructure::dpapi_crypto;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.dat");
+        let name = lock_name(&format!("test-migration-{}", std::process::id()));
+        let legacy_json = serde_json::to_vec(&sample_token()).unwrap();
+        std::fs::write(&path, dpapi_crypto::encrypt(&legacy_json).unwrap()).unwrap();
+
+        // "Another instance" holds the lock while the load reads the legacy file.
+        let held = StorageLock::acquire(&name).unwrap();
+        let reader = {
+            let (path, name) = (path.clone(), name.clone());
+            std::thread::spawn(move || {
+                let storage = DpapiTokenStorage {
+                    store: DpapiCredentialStore::with_path(path),
+                    lock_name: name,
+                };
+                storage.load().unwrap()
+            })
+        };
+        // Let the reader read the legacy bytes and reach the lock before the new token lands.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let newer = AuthToken {
+            access_token: "newer-at".to_string(),
+            refresh_token: Some("newer-rt".to_string()),
+            ..sample_token()
+        };
+        DpapiCredentialStore::with_path(path.clone())
+            .save(&Credential::Oauth(newer.clone()))
+            .unwrap();
+        drop(held);
+
+        assert_eq!(reader.join().unwrap(), Some(newer.clone()));
+        let bytes = dpapi_crypto::decrypt(&std::fs::read(&path).unwrap()).unwrap();
+        match serde_json::from_slice::<Credential>(&bytes).unwrap() {
+            Credential::Oauth(stored) => assert_eq!(stored, newer, "the migration overwrote it"),
+            other => panic!("unexpected credential {:?}", other.kind()),
+        }
     }
 }

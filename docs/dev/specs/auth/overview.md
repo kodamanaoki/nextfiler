@@ -208,7 +208,8 @@ A refusal clears the storage **only while it still holds the refused refresh tok
 is shared by every instance, and another one may have refreshed first and stored a token that
 works — with a single-use refresh token (Box), that refresh is exactly what gets this one's
 refused. The check and the clear (`TokenStorage::clear_if_refresh_token`) run under a named mutex
-per storage key that every save takes too, so across processes a token another instance stores
+per storage key that every write takes too (a save, a clear, the write-back of the legacy-format
+migration; each waits for it without a time limit), so across processes a token another instance stores
 is either cleared before it lands (and then lands) or seen by the check and kept; within one
 process they also run under the token lock, like every write of the storage (sign-in and sign-out
 included). Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
