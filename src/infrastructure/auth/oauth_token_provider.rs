@@ -29,6 +29,16 @@ fn token_client(timeout: Duration) -> reqwest::Client {
         .expect("an HTTP client with a timeout should be creatable")
 }
 
+/// A refusal from the endpoint of `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` (#3164 self-review), read
+/// as `Unavailable`: that endpoint is not the provider, so its answer says nothing about the
+/// refresh token, and a refusal would clear the stored sign-in that every instance shares.
+fn refusal_kept_as_unavailable(e: RefreshError) -> RefreshError {
+    match e {
+        RefreshError::Rejected(e) | RefreshError::Declined(e) => RefreshError::Unavailable(e),
+        unavailable @ RefreshError::Unavailable(_) => unavailable,
+    }
+}
+
 /// The classification of one connection that arrived in the token flow
 /// ([`OAuthTokenProvider::classify_implicit_request`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -357,17 +367,18 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// Returns the URL the refresh token is exchanged at: the token endpoint, unless a debug build
-    /// is pointed elsewhere by `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` (#3164) — an endpoint that
-    /// accepts and never answers checks on a real machine that a refresh with no answer ends with
-    /// [`TOKEN_REQUEST_TIMEOUT`]. Only the refresh: the sign-in exchanges keep the real endpoint.
-    fn refresh_endpoint_url(config: &AuthConfig) -> String {
+    /// The endpoint a debug build is told to exchange refresh tokens at instead of the token
+    /// endpoint, `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` (#3164): one that accepts and never answers
+    /// checks on a real machine that a refresh with no answer ends with
+    /// [`TOKEN_REQUEST_TIMEOUT`]. It applies to every refresh (on-demand, forced and background)
+    /// of every service, and only to the refresh: the sign-in exchanges keep the real endpoint.
+    fn debug_refresh_url() -> Option<String> {
         #[cfg(debug_assertions)]
         if let Ok(url) = std::env::var("NEXTFILER_DEBUG_TOKEN_REFRESH_URL") {
             log::warn!("Token refresh sent to {url} (NEXTFILER_DEBUG_TOKEN_REFRESH_URL)");
-            return url;
+            return Some(url);
         }
-        Self::token_endpoint_url(config)
+        None
     }
 
     /// Returns the authorization endpoint URL.
@@ -660,10 +671,18 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
     ) -> Result<AuthToken, RefreshError> {
-        let token_url = Self::refresh_endpoint_url(config);
-        let mut token =
+        let debug_url = Self::debug_refresh_url();
+        let token_url = debug_url
+            .clone()
+            .unwrap_or_else(|| Self::token_endpoint_url(config));
+        let exchanged =
             Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
-                .await?;
+                .await;
+        let mut token = if debug_url.is_some() {
+            exchanged.map_err(refusal_kept_as_unavailable)
+        } else {
+            exchanged
+        }?;
 
         // Fetch the user info (a failure is ignored because the token itself is still valid).
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
@@ -939,6 +958,24 @@ mod tests {
         let err = result.expect_err("a request with no answer must not succeed");
         assert!(err.is_timeout(), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// **A refusal from the debug refresh endpoint keeps the stored sign-in** (#3164 self-review):
+    /// the endpoint is not the provider, and a `Rejected` would let the caller clear the token
+    /// that every instance shares.
+    #[test]
+    fn a_refusal_from_the_debug_refresh_endpoint_is_unavailable() {
+        let e = || AppError::AuthenticationError(ErrorDetail::key("error-detail-sign-in-failed"));
+        for refusal in [RefreshError::Rejected(e()), RefreshError::Declined(e())] {
+            assert!(matches!(
+                refusal_kept_as_unavailable(refusal),
+                RefreshError::Unavailable(_)
+            ));
+        }
+        assert!(matches!(
+            refusal_kept_as_unavailable(RefreshError::Unavailable(e())),
+            RefreshError::Unavailable(_)
+        ));
     }
 
     #[tokio::test]
