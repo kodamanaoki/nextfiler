@@ -625,8 +625,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tabs: paths
                     .iter()
                     .map(|p| {
-                        nextfiler::presentation::windows::window_state::startup_tabs::StartupTab::unlocked(
-                            single_instance::virtual_path_from_arg(p, |_| false),
+                        let vpath = single_instance::virtual_path_from_arg(p, |_| false);
+                        let kind_unknown = single_instance::new_window_arg_kind_unknown(p, &vpath);
+                        nextfiler::presentation::windows::window_state::startup_tabs::StartupTab::argument(
+                            vpath,
+                            kind_unknown,
                         )
                     })
                     .collect(),

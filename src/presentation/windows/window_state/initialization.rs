@@ -269,6 +269,7 @@ impl WindowState {
                         StartupTab {
                             path,
                             attrs: raw.attrs,
+                            file_opens_parent: raw.file_opens_parent,
                         }
                     })
                     .collect();
