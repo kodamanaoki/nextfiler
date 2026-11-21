@@ -33,6 +33,37 @@ fn post_modal(
 
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 
+/// Names a property sheet waiting in [`QueuedProperties`] for its posted delivery (#3170).
+pub type PropertiesId = u64;
+
+/// The property sheets posted but not yet delivered (`state.ui.queued_properties`, #3170).
+///
+/// The post ([`ShellLaunch::Properties`]) carries only the id. A message still queued when the
+/// window is destroyed is discarded by the system, and a payload the post owned would never be
+/// dropped (PR #3175 review P3); held here, the FS and the path go with the window state.
+#[derive(Default)]
+pub struct QueuedProperties {
+    next_id: PropertiesId,
+    queued: std::collections::HashMap<PropertiesId, (Arc<dyn FileSystem>, PathBuf)>,
+}
+
+impl QueuedProperties {
+    /// Takes a queued request out for its delivery. `None` when it is not there.
+    pub(crate) fn take(&mut self, id: PropertiesId) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
+        self.queued.remove(&id)
+    }
+
+    /// How many requests are waiting (for tests).
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Whether no request is waiting.
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+}
+
 pub struct FilePropertiesController;
 
 impl FilePropertiesController {
@@ -147,15 +178,18 @@ impl FilePropertiesController {
             Self::toast_warn(state, crate::fl!("toast-properties-unsupported"));
             return;
         }
-        // Nothing to clean up when the post fails (a full queue): it carries only the FS and the
-        // path. The key then does nothing, as for the other posted launches (`ShellLaunch::Open`).
-        super::FileExecuteController::post_shell_launch(
-            window,
-            ShellLaunch::Properties {
-                fs: fs.clone(),
-                target: path,
-            },
-        );
+        // The request waits in the window state and the post carries only its id (see
+        // [`QueuedProperties`]).
+        let queue = &mut state.ui.queued_properties;
+        let id = queue.next_id;
+        queue.next_id += 1;
+        queue.queued.insert(id, (fs.clone(), path));
+        if !super::FileExecuteController::post_shell_launch(window, ShellLaunch::Properties(id)) {
+            // Nothing will come for it (a full queue): drop it now rather than keep it until the
+            // window closes. The key then does nothing, as for the other posted launches.
+            log::warn!("cannot post the property sheet; dropping it: id={id}");
+            state.ui.queued_properties.queued.remove(&id);
+        }
     }
 
     /// The attribute-change dialog (`A` key, #939). Changes in bulk, with 3 states, the attributes
@@ -1159,6 +1193,56 @@ mod tests {
                  of `WindowState`)"
             );
         }
+    }
+
+    /// #3170 (PR #3175 review P3): the FS and the path of a posted property sheet wait in the
+    /// window state, not in the post, and **nothing stays queued** once the post is delivered or
+    /// could not be made.
+    ///
+    /// A message still queued when the window is destroyed is discarded by the system, so a
+    /// payload owned by the post would never be dropped; held in the state, it goes with the
+    /// window. **Fails when**: the material rides on the post again (the queue stays empty while
+    /// the post waits), the delivery does not take it out, or a failed post leaves it queued until
+    /// the window closes.
+    #[test]
+    fn a_property_sheet_request_waits_in_the_state_and_leaves_it() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, _local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
+        focus_single_item(&mut state, file_item("a.txt", "C:\\a.txt"));
+
+        // Delivered: waiting in the state until the delivery, gone after it.
+        let queued_before_delivery = with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_file_properties(s, 0, w);
+            s.ui.queued_properties.len()
+        });
+        assert_eq!(
+            queued_before_delivery, 1,
+            "the posted request does not wait in the window state"
+        );
+        assert_eq!(shown_properties(&pane_fs), vec![PathBuf::from("C:\\a.txt")]);
+        assert!(
+            state.ui.queued_properties.is_empty(),
+            "the delivered request stayed queued"
+        );
+
+        // The post failed: dropped at once. A handle that is not a window makes `PostMessageW`
+        // fail the same way a full queue does (a null one would post to the thread's queue).
+        let not_a_window = HWND(0x7fff_fff0 as *mut _);
+        // SAFETY: `IsWindow` only checks the handle.
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(not_a_window)) }
+                .as_bool()
+        );
+        FilePropertiesController::handle_show_file_properties(&mut state, 0, not_a_window);
+        assert!(
+            state.ui.queued_properties.is_empty(),
+            "the request stayed queued after its post failed"
+        );
+        assert_eq!(
+            shown_properties(&pane_fs).len(),
+            1,
+            "a request whose post failed was shown"
+        );
     }
 
     /// #1123: If launching the property sheet fails, it is reported, not swallowed.

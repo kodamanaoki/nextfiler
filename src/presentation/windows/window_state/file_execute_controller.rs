@@ -272,11 +272,10 @@ pub enum ShellLaunch {
     /// fetched copy behind (a discarded post would never drop what it owned).
     RemoteEdit(super::remote_edit_controller::RemoteEditId),
     /// The OS property sheet of an item (`I` in the list or the tree, IPC `ShowItemProperties`,
-    /// #3170). `target` is already in the form the FS takes (the boundary form, #963).
-    Properties {
-        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        target: std::path::PathBuf,
-    },
+    /// #3170). Only the id travels: the FS and the path wait in the window state
+    /// ([`QueuedProperties`](super::QueuedProperties)), so that a window destroyed with this post
+    /// still queued does not leave them behind.
+    Properties(super::PropertiesId),
 }
 
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
@@ -506,7 +505,8 @@ impl FileExecuteController {
                     Err(AppError::OperationCancelled),
                 );
             }
-            // A remote edit's queued launch went with the window state.
+            // A remote edit's queued launch and a queued property sheet went with the window
+            // state.
             return;
         }
         // --- 2. During the shell's dialog: zero borrows ---
@@ -564,7 +564,13 @@ impl FileExecuteController {
                 // was never shown. A real failure is reported by its own notification.
                 (true, None, false)
             }
-            ShellLaunch::Properties { fs, target } => {
+            ShellLaunch::Properties(id) => {
+                // Taken out of the state with a borrow that ends before the call.
+                let Some((fs, target)) = (unsafe { popup_host::state_of(window) })
+                    .and_then(|state| state.ui.queued_properties.take(id))
+                else {
+                    return;
+                };
                 // A failure is reported with no state. For a command sequence this delivery
                 // always counts as done (there is no cancel: the sheet is modeless); a failure
                 // still stops the sequence, through the delivery of its error notification — a
