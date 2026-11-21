@@ -850,6 +850,51 @@ mod tests {
         assert!(!probe("C:\\work\\notes.txt"), "not an archive extension");
     }
 
+    /// An archive on a host judged unreachable is not looked up and is not an archive (#3171):
+    /// the lookup runs on the UI thread and blocks for about 21 seconds there. A reachable or
+    /// undecided host is looked up as before.
+    ///
+    /// Fails when: the reachability guard in `LocalSchemeProvider::is_archive_file` is removed
+    /// (the unreachable case finds the file and returns `true`), or it is applied to every verdict
+    /// (the reachable case returns `false`).
+    #[test]
+    fn physical_archive_on_an_unreachable_host_is_not_looked_up() {
+        use crate::infrastructure::network_reachability::{Reachability, with_probe_override};
+        let archive = r"\\10.255.255.1\share\a.zip";
+        let router = FileSystemRouter::new(
+            Arc::new(MockFileSystem::new(vec![archive])),
+            Arc::new(MockFileSystem::new(vec![])),
+            Arc::new(super::CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
+            crate::infrastructure::mega_filesystem::MegaConnections::for_test(),
+            crate::infrastructure::wpd_filesystem::WpdDevices::for_test(),
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider)],
+        );
+        let path = VirtualPath::Physical(PathBuf::from(archive));
+        let probe = |reach: Reachability| {
+            with_probe_override(move |_| reach, || router.is_archive_file(&path))
+        };
+
+        assert!(
+            !probe(Reachability::Unreachable),
+            "an unreachable host is not looked up"
+        );
+        assert!(
+            probe(Reachability::Reachable),
+            "a reachable host is looked up as before"
+        );
+        assert!(
+            probe(Reachability::Unknown),
+            "an undecided host is looked up as before"
+        );
+    }
+
     #[test]
     fn archive_no_provider_returns_error() {
         let router = make_router(None);
