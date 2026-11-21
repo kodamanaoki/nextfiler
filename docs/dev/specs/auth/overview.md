@@ -145,10 +145,12 @@ Refreshes run one at a time behind the refresh gate, so concurrent calls never r
 twice; each re-reads the token after the gate. A call that waited at the gate while a refresh
 failed with `Unavailable` returns that error without sending its own request (#3173): offline, or
 behind a connection that never answers, the waiters would otherwise each wait out
-`TOKEN_REQUEST_TIMEOUT` in turn. A call that starts within `UNAVAILABLE_RETRY_AFTER` (60 seconds)
-of the failure returns it too (#3164): one operation calls the API several times in a row, and
-each call would otherwise wait out the timeout again. The first on-demand call past that interval
-tries the network again; the background refresh is not held back.
+`TOKEN_REQUEST_TIMEOUT` in turn. When the failed request waited for an answer (`SLOW_UNAVAILABLE`,
+5 seconds or more), a call that starts within `UNAVAILABLE_RETRY_AFTER` (60 seconds) of the
+failure returns it too (#3164): one operation calls the API several times in a row, and each call
+would otherwise wait out the timeout again. A failure that came back at once is not reused, and
+the first on-demand call past the interval tries the network again; the background refresh is
+never held back.
 
 Only an answer from the token endpoint (`Rejected` or `Declined`, see [oauth.md §2](oauth.md)) ends
 a running session. A network blip — no network after resuming
@@ -177,7 +179,7 @@ It is called periodically from a thread other than the UI thread to prevent the 
 | `Ok(true)` | Refresh succeeded |
 | `Err(...)` | The token endpoint refused the refresh (`Rejected`: the session is discarded and the stored token cleared, #3174; `Declined`: the session is discarded, the stored token kept), or an expired token has no refresh_token (the session is discarded) |
 
-`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session (`Rejected` also clears the stored token); `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 past `UNAVAILABLE_RETRY_AFTER` tries the refresh again.
+`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session (`Rejected` also clears the stored token); `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again (after `UNAVAILABLE_RETRY_AFTER` if the failed request waited for an answer).
 
 ---
 
