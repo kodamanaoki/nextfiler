@@ -26,11 +26,13 @@
 //!
 //! The post that carries a sweep to the other windows ([`HeldFsChange`]) also carries the cloud
 //! sign-in state changes that move no tab — a sign-in and a session lost to a failed token
-//! refresh. The receiving window only refreshes its cloud status icons for those (#3141), as it
-//! does after sweeping for a sign-out.
+//! refresh. The receiving window refreshes its cloud status icons for those (#3141), as it does
+//! after sweeping for a sign-out. A sign-in and a sign-out of OneDrive / Microsoft 365 also reset
+//! the tree's OneDrive nodes, whose labels and paths depend on the sign-in (#3152); a lost
+//! session leaves them, like the tabs.
 
 use super::tab::Tab;
-use super::{NavigationController, StatusUiController, WindowState};
+use super::{NavigationController, StatusUiController, TreeController, WindowState};
 use crate::application::removable_drives::drive_letter_of_path;
 use crate::domain::auth::ServiceType;
 use crate::domain::connection_profile::ConnectionProfile;
@@ -213,7 +215,8 @@ fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option
 /// side is [`FsInvalidationController::apply`].
 ///
 /// The kinds that change a cloud sign-in state (a sign-out, a sign-in, a lost session) also make
-/// the receiving window refresh its cloud status icons (#3141).
+/// the receiving window refresh its cloud status icons (#3141), and a sign-in or sign-out of
+/// OneDrive / Microsoft 365 resets its tree's OneDrive nodes (#3152).
 ///
 /// [`AppMessage::HeldFsChanged`]: crate::presentation::windows::main_window::app_message::AppMessage::HeldFsChanged
 #[derive(Debug, Clone)]
@@ -225,8 +228,10 @@ pub enum HeldFsChange {
     LoggedOut(ServiceType),
     /// Endpoints were re-registered (#2877; rebound in place).
     Reconnected(Vec<ConnectionProfile>),
-    /// A cloud service was signed in to (#3141). No tab moves; the window only refreshes its
-    /// cloud status icons, which read the shared authentication service.
+    /// A cloud service was signed in to (#3141). No tab moves; the window refreshes its cloud
+    /// status icons, which read the shared authentication service, and for OneDrive / Microsoft
+    /// 365 it resets the tree's OneDrive nodes, which were listed with the sign-in placeholders
+    /// (#3152).
     SignedIn(ServiceType),
     /// A cloud service's session was lost by a failed background token refresh (#3141). Unlike
     /// [`LoggedOut`](Self::LoggedOut) the tabs stay put (the reason is in
@@ -311,14 +316,22 @@ impl FsInvalidationController {
             HeldFsChange::Reconnected(reconnected) => {
                 Self::rebind_in_place(state, reconnected, None);
             }
-            HeldFsChange::SignedIn(_) | HeldFsChange::SessionLost(_) => {
+            HeldFsChange::SignedIn(service) => {
+                StatusUiController::update_status_bar(state);
+                // The window that signed in rebuilds its own OneDrive nodes in
+                // `on_*_login_success`; this one still shows the sign-in placeholders (#3152).
+                TreeController::refresh_onedrive_root_after_auth_change(state, window, *service);
+            }
+            HeldFsChange::SessionLost(_) => {
+                // The tree is left as it is, like the tabs (see `handle_token_refresh_failed`).
                 StatusUiController::update_status_bar(state);
             }
         }
     }
 
     /// Tells the other windows that `service` was signed in to in `window`, so that their cloud
-    /// status icons follow (#3141). The window where it happened refreshes its own.
+    /// status icons (#3141) and, for OneDrive / Microsoft 365, their tree's OneDrive nodes
+    /// (#3152) follow. The window where it happened refreshes its own.
     pub fn notify_signed_in(window: HWND, service: ServiceType) {
         Self::post_to_other_windows(window, &HeldFsChange::SignedIn(service));
     }
@@ -464,6 +477,10 @@ impl FsInvalidationController {
     }
 
     /// The sweep of [`invalidate_logged_out`](Self::invalidate_logged_out) for this window only.
+    ///
+    /// It also resets the tree's OneDrive nodes, which were built while signed in (#3152). Every
+    /// sign-out route — the menus, a credentials change, and the post the other windows receive —
+    /// comes through here, so none of them can forget it.
     fn sweep_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
         Self::invalidate(state, window, &FsInvalidation::CloudService(service));
         if service == ServiceType::SharePoint {
@@ -473,6 +490,7 @@ impl FsInvalidationController {
                 &FsInvalidation::CloudService(ServiceType::OneDriveBusiness),
             );
         }
+        TreeController::refresh_onedrive_root_after_auth_change(state, window, service);
     }
 
     /// Resets one background tab to `dest` (without listing).
@@ -1068,6 +1086,185 @@ mod tests {
         deliver_posted(&mut other);
 
         assert_eq!(cloud_icons_of(&other), [false; 6]);
+    }
+
+    /// A window whose tree has the OneDrive root expanded with its children listed under the
+    /// authentication state of that moment (the Personal sign-in placeholder) — the state a
+    /// sign-in or sign-out elsewhere leaves stale (#3152). Returns the window and the root node.
+    fn window_with_listed_onedrive_root() -> (WindowState, usize) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::infrastructure::onedrive_root_filesystem::{
+            ONEDRIVE_PERSONAL_PATH, ONEDRIVE_ROOT_PATH,
+        };
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+        let dir = |name: &str, path: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let mut state = create_test_state();
+        let tree = MockTreeView::new(vec![dir("OneDrive", ONEDRIVE_ROOT_PATH)]);
+        let root = tree.root_nodes()[0];
+        let children =
+            tree.set_children(root, vec![dir("OneDrive Personal", ONEDRIVE_PERSONAL_PATH)]);
+        tree.expand_node(root);
+        let item_map = &mut state.ui.tree_view_state.item_map;
+        item_map.insert(root, VirtualPath::from_string(ONEDRIVE_ROOT_PATH));
+        item_map.insert(
+            children[0],
+            VirtualPath::from_string(ONEDRIVE_PERSONAL_PATH),
+        );
+        state.ui.tree_view_state.view = Some(Box::new(tree));
+        (state, root)
+    }
+
+    /// Whether the OneDrive root is back to unlisted, so that the next expansion lists its
+    /// children under the current authentication state.
+    fn onedrive_root_is_unlisted(state: &WindowState, root: usize) -> bool {
+        let tree = state.ui.tree_view_state.view.as_ref().expect("a test tree");
+        !tree.is_node_loaded(root)
+            && tree.node_children(root).is_empty()
+            && state.ui.tree_view_state.item_map.len() == 1
+    }
+
+    /// **Signing in to OneDrive in one window resets the OneDrive tree nodes of the other
+    /// windows** (#3152). Only the window that signed in rebuilds its own in
+    /// `on_odp_login_success`; without the reset in `apply`, the other window keeps the sign-in
+    /// placeholder, and selecting it does nothing because the service is already signed in.
+    #[test]
+    fn sign_in_resets_the_onedrive_tree_root_of_other_windows() {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::OneDrivePersonal);
+        deliver_posted(&mut other);
+
+        assert!(onedrive_root_is_unlisted(&other, root));
+    }
+
+    /// **Signing out of OneDrive resets the OneDrive tree nodes of every window, the one where it
+    /// happened included** (#3152). Before, no window did: they all kept the signed-in user's
+    /// node and real URL.
+    #[test]
+    fn sign_out_resets_the_onedrive_tree_root_of_every_window() {
+        take_posted();
+        let (mut origin, origin_root) = window_with_listed_onedrive_root();
+        let (mut other, other_root) = window_with_listed_onedrive_root();
+
+        FsInvalidationController::invalidate_logged_out(
+            &mut origin,
+            ORIGIN,
+            ServiceType::OneDrivePersonal,
+        );
+        deliver_posted(&mut other);
+
+        assert!(
+            onedrive_root_is_unlisted(&origin, origin_root),
+            "the window that signed out"
+        );
+        assert!(
+            onedrive_root_is_unlisted(&other, other_root),
+            "the other window"
+        );
+    }
+
+    /// The Microsoft 365 sign-in and sign-out report as SharePoint, whose authentication also
+    /// opens OneDrive for Business, so they reset the OneDrive nodes too (#3152).
+    #[test]
+    fn microsoft365_sign_in_and_out_reset_the_onedrive_tree_root() {
+        take_posted();
+        let (mut signed_in, signed_in_root) = window_with_listed_onedrive_root();
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::SharePoint);
+        deliver_posted(&mut signed_in);
+        assert!(
+            onedrive_root_is_unlisted(&signed_in, signed_in_root),
+            "sign-in"
+        );
+
+        let (mut origin, origin_root) = window_with_listed_onedrive_root();
+        FsInvalidationController::invalidate_logged_out(
+            &mut origin,
+            ORIGIN,
+            ServiceType::SharePoint,
+        );
+        take_posted();
+        assert!(onedrive_root_is_unlisted(&origin, origin_root), "sign-out");
+    }
+
+    /// A sign-in state change of a service the OneDrive nodes are not built from leaves them
+    /// listed: resetting them would collapse an expanded OneDrive root for nothing (#3152).
+    #[test]
+    fn other_services_leave_the_onedrive_tree_root_listed() {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::Dropbox);
+        deliver_posted(&mut other);
+        assert!(!onedrive_root_is_unlisted(&other, root), "Dropbox sign-in");
+
+        let (mut origin, origin_root) = window_with_listed_onedrive_root();
+        FsInvalidationController::invalidate_logged_out(&mut origin, ORIGIN, ServiceType::Dropbox);
+        take_posted();
+        assert!(
+            !onedrive_root_is_unlisted(&origin, origin_root),
+            "Dropbox sign-out"
+        );
+    }
+
+    /// Locks the tree selection (#1898) on the OneDrive root's first child, or on the root itself
+    /// with `on_root`, and returns whether the lock survives a OneDrive sign-in in another window.
+    fn lock_survives_a_sign_in_elsewhere(on_root: bool) -> bool {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+        {
+            let tree = other.ui.tree_view_state.view.as_ref().expect("a test tree");
+            let target = if on_root {
+                root
+            } else {
+                tree.node_children(root)[0]
+            };
+            tree.select_node(target);
+        }
+        other.ui.tree_view_state.locked = true;
+
+        FsInvalidationController::notify_signed_in(ORIGIN, ServiceType::OneDrivePersonal);
+        deliver_posted(&mut other);
+
+        assert!(onedrive_root_is_unlisted(&other, root));
+        TreeController::is_locked(&other)
+    }
+
+    /// **A reset that removes the node the tree selection is locked on clears the lock** (#3152,
+    /// #1898), as a diff that removes it does. Left locked, the tree would stop following the pane
+    /// with the selection moved up to the OneDrive root, and Enter would open the root.
+    #[test]
+    fn a_reset_that_removes_the_locked_node_clears_the_tree_lock() {
+        assert!(!lock_survives_a_sign_in_elsewhere(false));
+    }
+
+    /// A lock on the OneDrive root itself survives the reset: the root stays, so the lock still
+    /// has its target (the control of the test above).
+    #[test]
+    fn a_lock_on_the_onedrive_root_itself_survives_the_reset() {
+        assert!(lock_survives_a_sign_in_elsewhere(true));
+    }
+
+    /// **A session lost to a failed token refresh leaves the OneDrive tree nodes listed** (#3152),
+    /// like the tabs: it is not the user's intention and can follow a temporary network hiccup
+    /// (`handle_token_refresh_failed`). Pins that `SessionLost` is not folded into the `SignedIn`
+    /// arm.
+    #[test]
+    fn session_loss_leaves_the_onedrive_tree_root_listed() {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+        FsInvalidationController::notify_session_lost(ORIGIN, ServiceType::OneDrivePersonal);
+        deliver_posted(&mut other);
+        assert!(!onedrive_root_is_unlisted(&other, root));
     }
 
     /// A sign-in and a lost session are posted to every other window and not to the one where

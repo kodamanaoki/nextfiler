@@ -2778,7 +2778,21 @@ impl TreeController {
     /// Returns a cloud root and the like to "unexpanded, unloaded, no children" (the bookkeeping is
     /// also cleaned). A replacement for the native TreeView's "delete_children + dummy
     /// re-insertion". It is populated again on re-expansion.
+    ///
+    /// A listing of the node itself that is still running is dropped too (#3152). Its completion
+    /// carries the children of the state before the reset — a OneDrive root listed before a
+    /// sign-in or sign-out — and `handle_tree_expansion_complete` would attach them to the reset
+    /// node, since its JobId still matches. The entry left behind would also make
+    /// `apply_pending_expansions` treat the node as being listed and never list it again.
     fn collapse_to_unloaded(state: &mut WindowState, h_item: NodeHandle) {
+        let running = state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .remove(&h_item);
+        if let (Some(id), Some(jm)) = (running, state.services.job_manager.as_ref()) {
+            jm.request_cancel(id);
+        }
         Self::clear_tree_subtree_state(state, h_item);
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.reset_node_children(h_item);
@@ -3792,6 +3806,66 @@ impl TreeController {
         state.ui.tree_view_state.ignore_selection_change = true;
         Self::collapse_to_unloaded(state, h_od);
         state.ui.tree_view_state.ignore_selection_change = false;
+    }
+
+    /// Resets the OneDrive root when `service`'s sign-in state changed and it is one of the
+    /// services its children are built from (#3152).
+    ///
+    /// The Personal / Business children carry the authentication state of the moment they were
+    /// listed (the user's label and real URL, or the sign-in placeholder), so a sign-in or a
+    /// sign-out leaves them stale until they are listed again. SharePoint counts too: its one
+    /// authentication opens OneDrive for Business. The other cloud roots are left alone — their
+    /// children do not depend on the sign-in, and a node selected while signed out asks for a
+    /// sign-in anyway.
+    ///
+    /// The root is left collapsed, not listed again: an expanded OneDrive root of a window that
+    /// did not sign in closes, the same as every cloud root does on a bookmark change
+    /// ([`refresh_cloud_roots`](Self::refresh_cloud_roots)). Listing it again would query the
+    /// Business drive in every open window for a tree that may never be looked at.
+    ///
+    /// If the tree selection is locked (#1898) on a node below the root, the reset removes the
+    /// lock's target, so the lock is cleared and the tree realigned to the current location — the
+    /// same as when the locked node vanishes in a diff (`restore_selection_after_diff`). Left
+    /// locked, the tree would stop following the pane with the selection moved up to the root,
+    /// and Enter would open the root instead of the node that was chosen.
+    pub fn refresh_onedrive_root_after_auth_change(
+        state: &mut WindowState,
+        hwnd: HWND,
+        service: ServiceType,
+    ) {
+        if !matches!(
+            service,
+            ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness | ServiceType::SharePoint
+        ) {
+            return;
+        }
+        let loses_locked_selection =
+            Self::is_locked(state) && Self::selection_is_below_onedrive_root(state);
+        Self::refresh_onedrive_root_children(state);
+        if loses_locked_selection && Self::set_locked(state, hwnd, false) {
+            super::StatusUiController::update_status_info(state);
+        }
+    }
+
+    /// Whether the selected tree node is a descendant (not the root itself) of the OneDrive root,
+    /// i.e. one that [`refresh_onedrive_root_children`](Self::refresh_onedrive_root_children)
+    /// removes.
+    fn selection_is_below_onedrive_root(state: &WindowState) -> bool {
+        let od_root = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
+        let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
+            return false;
+        };
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return false;
+        };
+        let mut node = tv.selected_node().and_then(|n| tv.node_parent(n));
+        while let Some(n) = node {
+            if n == h_od {
+                return true;
+            }
+            node = tv.node_parent(n);
+        }
+        false
     }
 
     /// Gets the path of the item selected in the tree view
@@ -5678,6 +5752,41 @@ mod tests {
         assert_ne!(
             fresh, stale,
             "the submission record that never arrives remains, and the child load was not resubmitted"
+        );
+    }
+
+    /// **Resetting a node to unloaded drops its listing that is still running** (#3152). The
+    /// completion carries the children of the state before the reset (a OneDrive root listed
+    /// before a sign-in or sign-out elsewhere); with the JobId left registered it would be attached
+    /// to the reset node, and the entry would keep `apply_pending_expansions` from listing it
+    /// again.
+    #[test]
+    fn collapsing_to_unloaded_drops_the_running_listing() {
+        let (mut state, roots) = pending_expansion_with_unloaded_parent();
+        TreeController::apply_pending_expansions(&mut state, HWND(std::ptr::null_mut()));
+        let running = state.ui.tree_view_state.in_flight_expansions[&roots[0]];
+
+        TreeController::collapse_to_unloaded(&mut state, roots[0]);
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&roots[0]),
+            "the running listing is still registered"
+        );
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            roots[0] as isize,
+            running,
+            Ok(vec![dir_item(r"C:\__nextfiler_1456__\stale")]),
+        );
+        let tree = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            tree.node_children(roots[0]).is_empty() && !tree.is_node_loaded(roots[0]),
+            "the completion from before the reset was attached"
         );
     }
 

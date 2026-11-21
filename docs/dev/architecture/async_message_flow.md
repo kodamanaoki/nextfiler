@@ -256,7 +256,7 @@ sequenceDiagram
     alt Dialog completed (success)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS (the background refresh needs no timer here, #3142)<br/>→ LayoutController::restore_active_pane_focus()
+        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141;<br/>for OneDrive / Microsoft 365 also their tree's OneDrive nodes, #3152)<br/>→ Initialize the FS (the background refresh needs no timer here, #3142)<br/>→ LayoutController::restore_active_pane_focus()
     else Dialog completed (failure)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
