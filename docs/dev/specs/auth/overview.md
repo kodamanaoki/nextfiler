@@ -240,10 +240,10 @@ refresh; that refresh is refused, the windows fall back to signed out through th
 announcement (#3151), and the stored token is cleared so the next startup does not repeat it. A
 refusal forced by the debug flag `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` drops only the in-memory
 token and keeps the storage. The flag's content `due` forces a real on-demand refresh instead, and
-`NEXTFILER_DEBUG_TOKEN_REFRESH_URL` sends every refresh exchange (with the real refresh token) to
-another endpoint, so a refresh with no answer can be checked on a real machine. Unlike the forced
-refusal, `due` sends a real request; a refusal from the overriding endpoint is read as
-`Unavailable`, so it never clears the storage either (#3164; see
+`NEXTFILER_DEBUG_TOKEN_REFRESH_URL` sends every refresh exchange to another endpoint, so a refresh
+with no answer can be checked on a real machine. That endpoint must be a loopback URL, gets a
+dummy refresh token and no client secret, and whatever it answers is read as `Unavailable`, so it
+never replaces or clears the stored sign-in (#3164; see
 [async_message_flow.md](../../architecture/async_message_flow.md)).
 
 ---

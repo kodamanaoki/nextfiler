@@ -29,13 +29,24 @@ fn token_client(timeout: Duration) -> reqwest::Client {
         .expect("an HTTP client with a timeout should be creatable")
 }
 
-/// A refusal from the endpoint of `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` (#3164 self-review), read
-/// as `Unavailable`: that endpoint is not the provider, so its answer says nothing about the
-/// refresh token, and a refusal would clear the stored sign-in that every instance shares.
-fn refusal_kept_as_unavailable(e: RefreshError) -> RefreshError {
-    match e {
-        RefreshError::Rejected(e) | RefreshError::Declined(e) => RefreshError::Unavailable(e),
-        unavailable @ RefreshError::Unavailable(_) => unavailable,
+/// The refresh token a debug build sends to `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` instead of the
+/// real one (#3164 review): measuring a request with no answer needs no credentials.
+const DEBUG_REFRESH_TOKEN: &str = "nextfiler-debug-refresh-token";
+
+/// Whether `url` is `http(s)` to a loopback address — the only place a debug build sends its
+/// refresh to (#3164 review), so a mistyped variable cannot send a request off the machine.
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -375,10 +386,44 @@ impl OAuthTokenProvider {
     fn debug_refresh_url() -> Option<String> {
         #[cfg(debug_assertions)]
         if let Ok(url) = std::env::var("NEXTFILER_DEBUG_TOKEN_REFRESH_URL") {
-            log::warn!("Token refresh sent to {url} (NEXTFILER_DEBUG_TOKEN_REFRESH_URL)");
             return Some(url);
         }
         None
+    }
+
+    /// The refresh of a debug build pointed at `url` by `NEXTFILER_DEBUG_TOKEN_REFRESH_URL`
+    /// (#3164 review). It only measures how the request ends, so it **never carries the real
+    /// credentials and never succeeds**: the form holds a dummy refresh token and no client
+    /// secret, a URL off the machine is not contacted at all, and whatever the endpoint answers —
+    /// a token, a refusal, or nothing until `timeout` — comes back as `Unavailable`. Adopting an
+    /// answer would overwrite the session in memory and in the storage every instance shares;
+    /// a refusal would clear it.
+    async fn debug_refresh(config: &AuthConfig, url: &str, timeout: Duration) -> RefreshError {
+        let unavailable =
+            |detail: ErrorDetail| RefreshError::Unavailable(AppError::AuthenticationError(detail));
+        if !is_loopback_url(url) {
+            log::warn!("NEXTFILER_DEBUG_TOKEN_REFRESH_URL is not a loopback URL; not sent: {url}");
+            return unavailable(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("debug refresh URL is not a loopback URL: {url}"),
+            ));
+        }
+        log::warn!("Token refresh sent to {url} (NEXTFILER_DEBUG_TOKEN_REFRESH_URL)");
+        let config = AuthConfig {
+            client_secret: None,
+            ..config.clone()
+        };
+        match Self::exchange_refresh_token(&config, DEBUG_REFRESH_TOKEN, url, timeout).await {
+            Err(
+                RefreshError::Unavailable(e)
+                | RefreshError::Rejected(e)
+                | RefreshError::Declined(e),
+            ) => RefreshError::Unavailable(e),
+            Ok(_) => unavailable(ErrorDetail::with_diagnostic(
+                "error-detail-server-operation-failed",
+                format!("the debug refresh endpoint answered with a token; not adopted: {url}"),
+            )),
+        }
     }
 
     /// Returns the authorization endpoint URL.
@@ -671,18 +716,13 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
     ) -> Result<AuthToken, RefreshError> {
-        let debug_url = Self::debug_refresh_url();
-        let token_url = debug_url
-            .clone()
-            .unwrap_or_else(|| Self::token_endpoint_url(config));
-        let exchanged =
+        if let Some(url) = Self::debug_refresh_url() {
+            return Err(Self::debug_refresh(config, &url, TOKEN_REQUEST_TIMEOUT).await);
+        }
+        let token_url = Self::token_endpoint_url(config);
+        let mut token =
             Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
-                .await;
-        let mut token = if debug_url.is_some() {
-            exchanged.map_err(refusal_kept_as_unavailable)
-        } else {
-            exchanged
-        }?;
+                .await?;
 
         // Fetch the user info (a failure is ignored because the token itself is still valid).
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
@@ -960,22 +1000,119 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// **A refusal from the debug refresh endpoint keeps the stored sign-in** (#3164 self-review):
-    /// the endpoint is not the provider, and a `Rejected` would let the caller clear the token
-    /// that every instance shares.
+    /// The debug refresh goes only to the machine itself (#3164 review).
     #[test]
-    fn a_refusal_from_the_debug_refresh_endpoint_is_unavailable() {
-        let e = || AppError::AuthenticationError(ErrorDetail::key("error-detail-sign-in-failed"));
-        for refusal in [RefreshError::Rejected(e()), RefreshError::Declined(e())] {
-            assert!(matches!(
-                refusal_kept_as_unavailable(refusal),
-                RefreshError::Unavailable(_)
-            ));
+    fn debug_refresh_url_must_be_loopback() {
+        for url in [
+            "http://127.0.0.1:48999/token",
+            "http://localhost:1/token",
+            "https://[::1]/token",
+            "http://127.1.2.3/token",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
         }
-        assert!(matches!(
-            refusal_kept_as_unavailable(RefreshError::Unavailable(e())),
-            RefreshError::Unavailable(_)
-        ));
+        for url in [
+            "https://oauth2.googleapis.com/token",
+            "http://192.168.0.10/token",
+            "http://localhost.example.com/token",
+            "ftp://127.0.0.1/token",
+            "127.0.0.1:48999",
+            "",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
+    }
+
+    /// Answers one request with `status` and `body` and hands back the request it received.
+    async fn answer_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read the head, then the body up to its Content-Length.
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length || n == 0 {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (url, served)
+    }
+
+    /// **The debug refresh never adopts an answer and never sends the real credentials** (#3164
+    /// review). A token it adopted would overwrite the session in memory and in the shared
+    /// storage; a refusal would clear it; and the real refresh token or client secret would leave
+    /// through a mistyped URL.
+    #[tokio::test]
+    async fn debug_refresh_never_adopts_an_answer_nor_sends_credentials() {
+        let mut config = google_test_config();
+        config.client_secret = Some("real-client-secret".to_string());
+        let answers = [
+            (
+                "200 OK",
+                r#"{"access_token":"debug-at","refresh_token":"debug-rt","expires_in":3600}"#,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            ),
+        ];
+        for (status, body) in answers {
+            let (url, served) = answer_once(status, body).await;
+
+            let err = OAuthTokenProvider::debug_refresh(&config, &url, TOKEN_REQUEST_TIMEOUT).await;
+
+            assert!(
+                matches!(err, RefreshError::Unavailable(_)),
+                "{status}: {err}"
+            );
+            let request = served.await.unwrap();
+            assert!(request.contains(DEBUG_REFRESH_TOKEN), "{request}");
+            assert!(!request.contains("client_secret"), "{request}");
+            assert!(!request.contains("real-client-secret"), "{request}");
+        }
+    }
+
+    /// A debug refresh URL off the machine is not contacted at all.
+    #[tokio::test]
+    async fn debug_refresh_off_the_machine_is_not_sent() {
+        let started = std::time::Instant::now();
+        let err = OAuthTokenProvider::debug_refresh(
+            &google_test_config(),
+            "https://oauth2.googleapis.com/token",
+            TOKEN_REQUEST_TIMEOUT,
+        )
+        .await;
+        assert!(matches!(err, RefreshError::Unavailable(_)), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a request was sent"
+        );
     }
 
     #[tokio::test]
