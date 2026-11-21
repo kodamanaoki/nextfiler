@@ -8,10 +8,12 @@
 //!
 //! Since construction is funneled through one place, settings that should apply to every client
 //! also live here. Currently, besides registering the ring provider, it carries the retry
-//! policy for the connect stage ([`retry_policy`]).
+//! policy for the connect stage ([`retry_policy`]), and the timeouts of the cloud file systems'
+//! clients ([`cloud_api_client`] / [`cloud_upload_client`], #3184).
 //! Calling `reqwest::Client::builder()` directly drops both, so always go through [`builder`].
 
 use std::sync::Once;
+use std::time::Duration;
 
 static INIT: Once = Once::new();
 
@@ -42,6 +44,76 @@ pub(crate) fn new_client() -> reqwest::Client {
     builder()
         .build()
         .expect("an HTTP client with the default configuration should be creatable")
+}
+
+/// The limit on establishing a connection to a cloud vendor's API (#3184).
+pub(crate) const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a cloud vendor's API may stay silent before a request fails (#3184).
+///
+/// The same 60 s as the token requests (#3142), which leaves room for the slow answers some
+/// operations legitimately take (a large folder's delete, a search).
+pub(crate) const CLOUD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The slowest upload rate that the deadline of [`upload_timeout`] still lets through, in bytes per
+/// second (64 kbit/s).
+const MIN_UPLOAD_RATE: u64 = 8 * 1024;
+
+/// The client of a cloud file system's requests that carry no large body: listings, metadata and
+/// downloads (#3184).
+///
+/// `read_timeout` is an idle timeout **only for the response body**: it is reset by every read, so
+/// a large download that keeps receiving is never cut off. That makes it right here and wrong for
+/// uploads — see [`cloud_upload_client`].
+pub(crate) fn cloud_api_client() -> reqwest::Client {
+    cloud_api_client_with(CLOUD_CONNECT_TIMEOUT, CLOUD_IDLE_TIMEOUT)
+}
+
+/// [`cloud_api_client`] with the limits given (tests shorten them).
+pub(crate) fn cloud_api_client_with(connect: Duration, idle: Duration) -> reqwest::Client {
+    builder()
+        .connect_timeout(connect)
+        .read_timeout(idle)
+        .build()
+        .expect("an HTTP client with timeouts should be creatable")
+}
+
+/// The client of a cloud file system's uploads (#3184).
+///
+/// It has **no** `read_timeout`: from the start of a request until the response headers, reqwest
+/// runs that timeout as one fixed deadline that the body being sent does not reset (measured: an
+/// upload streamed over 3 s failed at 1 s with `read_timeout(1 s)`). An upload longer than the
+/// idle limit would be cut off while it is still sending.
+///
+/// Instead the whole request is bounded: by [`CLOUD_IDLE_TIMEOUT`] by default, which suits the
+/// small requests of an upload (opening a session), and by [`upload_timeout`] of the body's length
+/// on every request that carries one — `RequestBuilder::timeout` replaces the client's default.
+/// A body request that forgets the override fails at the idle limit instead of hanging.
+pub(crate) fn cloud_upload_client() -> reqwest::Client {
+    cloud_upload_client_with(CLOUD_CONNECT_TIMEOUT, CLOUD_IDLE_TIMEOUT)
+}
+
+/// [`cloud_upload_client`] with the limits given (tests shorten them).
+pub(crate) fn cloud_upload_client_with(connect: Duration, idle: Duration) -> reqwest::Client {
+    builder()
+        .connect_timeout(connect)
+        .timeout(idle)
+        .build()
+        .expect("an HTTP client with timeouts should be creatable")
+}
+
+/// The deadline of one upload request whose body is `body_len` bytes: the idle allowance for the
+/// answer plus the time the body takes at [`MIN_UPLOAD_RATE`].
+///
+/// Set it with `RequestBuilder::timeout` on every request of [`cloud_upload_client`] that carries
+/// a body.
+pub(crate) fn upload_timeout(body_len: u64) -> Duration {
+    upload_timeout_with(CLOUD_IDLE_TIMEOUT, body_len)
+}
+
+/// [`upload_timeout`] with the idle allowance given (tests shorten it).
+pub(crate) fn upload_timeout_with(idle: Duration, body_len: u64) -> Duration {
+    idle + Duration::from_secs(body_len.div_ceil(MIN_UPLOAD_RATE))
 }
 
 /// A policy that retries only connections for which a local port could not be allocated (#1692).
@@ -149,6 +221,12 @@ fn has_local_socket_shortage(err: Option<&(dyn std::error::Error + 'static)>) ->
     }
     false
 }
+
+#[cfg(test)]
+pub(crate) mod test_servers;
+
+#[cfg(test)]
+mod timeout_tests;
 
 #[cfg(test)]
 mod tests {
