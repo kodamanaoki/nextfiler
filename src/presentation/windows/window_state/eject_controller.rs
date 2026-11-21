@@ -197,7 +197,6 @@ impl EjectController {
         result: Result<(), EjectError>,
     ) {
         let root = drive.display();
-        let key = eject_toast_key(&result);
         match &result {
             // On success, "ejecting" is left. It comes off with the `WM_DEVICECHANGE` when the
             // drive vanishes.
@@ -213,18 +212,7 @@ impl EjectController {
                 );
             }
         }
-        let name = result
-            .as_ref()
-            .err()
-            .and_then(|e| e.veto_name.as_deref())
-            .unwrap_or_default();
-        let message = eject_message(key, label, name);
-        let options = if result.is_ok() {
-            ToastOptions::success(message)
-        } else {
-            ToastOptions::error(message)
-        };
-        Self::toast(state, options);
+        Self::toast(state, finished_toast(label, &result));
     }
 
     /// Re-establishes this window's and the other windows' watching to the current policy.
@@ -276,11 +264,17 @@ fn probe_ejectable_drives() {
             let path = std::path::Path::new(root);
             let letter = device_eject::drive_letter_of(path)?;
             let node = device_eject::resolve_eject_target(path).ok()?;
-            // A removable drive with no media must fail at once instead of asking for a disk.
-            let name =
+            // A drive being removed keeps the name captured before: reading the shell name opens
+            // its file system, and an open overlapping the removal request could make it be
+            // refused as "in use" (any device event re-runs this probe mid-removal).
+            let name = if removable_drives::is_ejecting_path(path) {
+                removable_drives::display_name(letter)
+            } else {
+                // A removable drive with no media must fail at once instead of asking for a disk.
                 crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
                     crate::infrastructure::drives_root_filesystem::shell_display_name(root)
-                });
+                })
+            };
             Some((letter, node, name))
         })
         .collect();
@@ -329,6 +323,22 @@ fn toast_label(letter: char) -> String {
 fn drive_label(letter: char, name: Option<String>) -> String {
     name.filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("{}:", letter.to_ascii_uppercase()))
+}
+
+/// The toast that reports the result, naming the drive by `label` — the name captured before the
+/// removal, never one rebuilt from the vanished drive (#3061).
+fn finished_toast(label: &str, result: &Result<(), EjectError>) -> ToastOptions {
+    let name = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.veto_name.as_deref())
+        .unwrap_or_default();
+    let message = eject_message(eject_toast_key(result), label, name);
+    if result.is_ok() {
+        ToastOptions::success(message)
+    } else {
+        ToastOptions::error(message)
+    }
 }
 
 /// The i18n key corresponding to a result (a pure function).
@@ -422,19 +432,44 @@ mod tests {
     }
 
     /// `start` reads the name from the judgment cache (the wiring of [`drive_label`]). Uses letters
-    /// (V/W) that no other test touches, since the cache is process-wide.
+    /// (X/Y) that no other test touches, since the cache is process-wide.
     #[test]
     fn toast_label_reads_the_probe_cache() {
         let _cache = lock_cache();
         removable_drives::set_ejectable([
-            ('V', 43, Some("STICK (V:)".to_string())),
-            ('W', 44, None),
+            ('X', 43, Some("STICK (X:)".to_string())),
+            ('Y', 44, None),
         ]);
-        let named = toast_label('V');
-        let bare = toast_label('W');
+        let named = toast_label('X');
+        let bare = toast_label('Y');
         removable_drives::set_ejectable(std::iter::empty());
-        assert_eq!(named, "STICK (V:)");
-        assert_eq!(bare, "W:");
+        assert_eq!(named, "STICK (X:)");
+        assert_eq!(bare, "Y:");
+    }
+
+    /// The result toast names the drive by the label carried from `start`, for success and for
+    /// every refusal. If `on_finished` went back to rebuilding the name from the vanished drive's
+    /// root, the toast would again say only the letter (the regression of #3061).
+    #[test]
+    fn finished_toast_names_the_drive_by_the_carried_label() {
+        crate::tests::i18n::init_i18n();
+        let label = "USB DISK (E:)";
+        let results = [
+            Ok(()),
+            err(EjectFailure::InUse, Some("app.exe")),
+            err(EjectFailure::InUse, None),
+            err(EjectFailure::NotRemovable, None),
+            err(EjectFailure::Rejected, None),
+            err(EjectFailure::Other, None),
+        ];
+        for result in results {
+            let toast = finished_toast(label, &result);
+            assert!(
+                toast.message.contains(label),
+                "{result:?}: {}",
+                toast.message
+            );
+        }
     }
 
     /// On failure, the watching of **all letters** excluded at the start is restored, and on
