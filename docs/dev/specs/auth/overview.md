@@ -130,7 +130,8 @@ get_access_token() called
                     ├─ refresh succeeded → storage.save() (continues even if it fails)
                     │                    → update memory → Ok(new_access_token)
                     │
-                    ├─ RefreshError::Rejected / Declined → current_token = None
+                    ├─ RefreshError::Rejected → current_token = None → storage.clear()
+                    ├─ RefreshError::Declined → current_token = None (the storage is kept)
                     │                         → announce the lost session
                     │                         → Err(token-refresh-failed) <- sign-in required again
                     │
@@ -170,9 +171,9 @@ It is called periodically from a thread other than the UI thread to prevent the 
 |---|---|
 | `Ok(false)` | Nothing done: no session, no refresh needed, another refresh holds the gate, or the token endpoint could not be reached (`Unavailable`: the session is kept for the next tick, #3173) |
 | `Ok(true)` | Refresh succeeded |
-| `Err(...)` | The token endpoint refused the refresh (`Rejected` / `Declined`), or an expired token has no refresh_token (the session is discarded) |
+| `Err(...)` | The token endpoint refused the refresh (`Rejected`: the session is discarded and the stored token cleared, #3174; `Declined`: the session is discarded, the stored token kept), or an expired token has no refresh_token (the session is discarded) |
 
-`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session; `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again.
+`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session (`Rejected` also clears the stored token); `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again.
 
 ---
 
@@ -184,34 +185,36 @@ App starts
     ▼
 storage.load()
     │
-    ├─ None ───────────────────────────────→ Ok(false) (not signed in)
+    ├─ None ───────────────────────────────────────→ Ok(false) (not signed in)
     │
     └─ Some(token)
             │
-            ├─ is_expired() == false ──────→ load into memory → Ok(true)
+            ├─ not expired, or expired with a refresh_token → load into memory → Ok(true)
             │
-            └─ is_expired() == true
-                    │
-                    ├─ has refresh_token → try to refresh
-                    │       ├─ success → storage.save() → update memory → Ok(true)
-                    │       ├─ RefreshError::Rejected → storage.clear() → Ok(false)
-                    │       └─ RefreshError::Declined / Unavailable → keep the storage → Ok(false)
-                    │
-                    └─ no refresh_token → storage.clear() → Ok(false)
+            └─ expired with no refresh_token ──────→ storage.clear() → Ok(false)
 ```
 
-Only a definitive refusal by the token endpoint (`Rejected`, see [oauth.md §2](oauth.md)) deletes
-the stored token. Any other failure — no network yet at startup, a timeout, a 5xx — keeps it, so
-the next startup restores the session instead of forcing a new sign-in (#3167). The refreshes of a
-running session (`get_access_token` / `force_refresh` / `try_background_refresh`) never touch the
-storage; they use the same classification for the in-memory token (§3, §4, #3173).
+The restore **never contacts the token endpoint** (#3174). An expired token with a refresh token
+is loaded as it is and counts as a held session (`is_authenticated()`), so the file systems are
+created and the windows show the service signed in from the first window on. The first operation
+that needs a token (§3) or the next tick of the background refresh (§4) renews it, with the same
+handling as any running session: a network failure keeps it and the next try renews it; a definitive
+refusal (`Rejected`, see [oauth.md §2](oauth.md)) drops it, clears the stored token, and announces
+the lost session to the windows; a `Declined` refresh drops and announces it but keeps the stored
+token.
 
-Two consequences are accepted. After an `Unavailable` restore the service stays signed out for
-the rest of that run — nothing retries the restore, so the windows show it signed out while the
-stored token waits for the next startup (signing in again simply overwrites it). And because the
-restore runs synchronously before the first window, a network that drops packets without an answer
-delays every startup by up to `TOKEN_REQUEST_TIMEOUT` (60 seconds) per expired service until it
-recovers; before #3167 the first failure deleted the token, so only one startup waited.
+Before #3174 the restore refreshed an expired token itself, synchronously on the main thread before
+the first window and one service after another. A network that dropped packets without an answer
+held every startup for up to `TOKEN_REQUEST_TIMEOUT` (60 seconds) per expired service, and a
+refresh that could not reach the endpoint left the service signed out for the rest of the run with
+nothing to retry it (#3167 had made it keep the stored token for the next startup).
+
+The cost accepted instead: a stored token whose refresh token the server has already revoked
+(changed password, removed app access) shows the service signed in at startup until its first
+refresh; that refresh is refused, the windows fall back to signed out through the lost-session
+announcement (#3151), and the stored token is cleared so the next startup does not repeat it. A
+refusal forced by the debug flag `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` drops only the in-memory
+token and keeps the storage.
 
 ---
 
