@@ -1,4 +1,4 @@
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
+use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, RefreshError, ServiceType};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::auth::oauth_callback_page::{self, CallbackOutcome};
 use base64::Engine;
@@ -40,6 +40,13 @@ enum ImplicitRequest {
     /// An authorization response. The outcome is decided.
     Done(CallbackOutcome),
 }
+
+/// The OAuth error codes of a token endpoint that definitively refuse a refresh (RFC 6749 §5.2):
+/// the refresh token is invalid, expired or revoked, or the client is not accepted. Any other code
+/// (`temporarily_unavailable`, `server_error`, a provider-specific one) keeps the stored token
+/// (#3167).
+const REFRESH_REJECTION_CODES: &[&str] =
+    &["invalid_grant", "invalid_client", "unauthorized_client"];
 
 #[derive(Default)]
 pub struct OAuthTokenProvider;
@@ -633,7 +640,7 @@ impl OAuthTokenProvider {
     async fn refresh_token_async(
         config: &AuthConfig,
         refresh_token: &str,
-    ) -> Result<AuthToken, AppError> {
+    ) -> Result<AuthToken, RefreshError> {
         let token_url = Self::token_endpoint_url(config);
         let mut token = Self::exchange_refresh_token(config, refresh_token, &token_url).await?;
 
@@ -655,7 +662,7 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
         token_url: &str,
-    ) -> Result<AuthToken, AppError> {
+    ) -> Result<AuthToken, RefreshError> {
         let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let scope = config.scopes.join(" ");
         let mut params = vec![
@@ -669,26 +676,46 @@ impl OAuthTokenProvider {
             secret_owned = secret.clone();
             params.push(("client_secret", secret_owned.as_str()));
         }
+        // Every failure is `Unavailable` unless the endpoint definitively refused the refresh token
+        // or the client: only a rejection lets the caller delete the stored token (#3167).
+        let unavailable = |message: String| {
+            RefreshError::Unavailable(AppError::AuthenticationError(message.into()))
+        };
         let response = client
             .post(token_url)
             .form(&params)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-        let json: serde_json::Value = response
-            .json()
+            .map_err(|e| unavailable(e.to_string()))?;
+        let status = response.status();
+        let body = response
+            .text()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+            .map_err(|e| unavailable(e.to_string()))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| unavailable(format!("HTTP {status}: {e}")))?;
 
         if let Some(error) = json.get("error") {
             let desc = json
                 .get("error_description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+            let err = AppError::AuthenticationError(ErrorDetail::with_diagnostic(
                 "error-detail-sign-in-failed",
                 format!("{}: {}", error, desc),
-            )));
+            ));
+            let rejected = !status.is_server_error()
+                && error
+                    .as_str()
+                    .is_some_and(|code| REFRESH_REJECTION_CODES.contains(&code));
+            return Err(if rejected {
+                RefreshError::Rejected(err)
+            } else {
+                RefreshError::Unavailable(err)
+            });
+        }
+        if !status.is_success() {
+            return Err(unavailable(format!("HTTP {status} without an OAuth error")));
         }
 
         let expires_in = json
@@ -830,8 +857,13 @@ impl AuthTokenProvider for OAuthTokenProvider {
         })
     }
 
-    fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError> {
-        Self::block_on_dedicated(Self::refresh_token_async(config, refresh_token))
+    fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, RefreshError> {
+        // A failure to drive the refresh at all (no runtime, a panic) says nothing about the
+        // refresh token, so it is `Unavailable`.
+        Self::block_on_dedicated(async {
+            Ok(Self::refresh_token_async(config, refresh_token).await)
+        })
+        .map_err(RefreshError::Unavailable)?
     }
 }
 
@@ -922,26 +954,112 @@ mod tests {
         assert_eq!(token.refresh_token.as_deref(), Some("old-refresh"));
     }
 
-    #[tokio::test]
-    async fn test_exchange_refresh_token_error_response() {
+    /// Exchanges against a mock token endpoint answering `status` with `body`.
+    async fn exchange_against(status: usize, content_type: &str, body: &str) -> RefreshError {
         let mut server = Server::new_async().await;
         let _m = server
             .mock("POST", "/token")
-            .with_status(400)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"error":"invalid_grant","error_description":"expired"}"#)
+            .with_status(status)
+            .with_header("content-type", content_type)
+            .with_body(body)
             .create_async()
             .await;
 
-        let err = OAuthTokenProvider::exchange_refresh_token(
+        OAuthTokenProvider::exchange_refresh_token(
             &google_test_config(),
             "old-refresh",
             &format!("{}/token", server.url()),
         )
         .await
+        .unwrap_err()
+    }
+
+    // The refusal of a dead refresh token is the only answer that lets session restore delete the
+    // stored token (#3167).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_invalid_grant_as_rejected() {
+        let err = exchange_against(
+            400,
+            "application/json",
+            r#"{"error":"invalid_grant","error_description":"expired"}"#,
+        )
+        .await;
+
+        assert!(err.is_rejected(), "{err}");
+        assert!(matches!(
+            err.into_app_error(),
+            AppError::AuthenticationError(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_invalid_client_as_rejected() {
+        let err = exchange_against(
+            401,
+            "application/json",
+            r#"{"error":"invalid_client","error_description":"unknown client"}"#,
+        )
+        .await;
+
+        assert!(err.is_rejected(), "{err}");
+    }
+
+    // A gateway's HTML error page says nothing about the refresh token (#3167).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_5xx_html_as_unavailable() {
+        let err = exchange_against(503, "text/html", "<html>Service Unavailable</html>").await;
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
+    // An OAuth error answered with a 5xx is not a verdict on the token even with a rejection code.
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_5xx_oauth_error_as_unavailable() {
+        let err = exchange_against(500, "application/json", r#"{"error":"invalid_grant"}"#).await;
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_temporarily_unavailable_as_unavailable() {
+        let err = exchange_against(
+            400,
+            "application/json",
+            r#"{"error":"temporarily_unavailable","error_description":"try later"}"#,
+        )
+        .await;
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
+    // A non-success answer without an OAuth error used to be read as a token with an empty access
+    // token; it is a failure that keeps the stored token.
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_error_status_without_oauth_error_as_unavailable()
+     {
+        let err = exchange_against(429, "application/json", r#"{"message":"slow down"}"#).await;
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
+    // The failure observed on 2026-11-21: the request never reached the token endpoint (#3167).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_send_failure_as_unavailable() {
+        // A port that was bound and released: nothing listens there, so the connection is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind an ephemeral port")
+            .port();
+
+        let err = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("http://127.0.0.1:{port}/token"),
+        )
+        .await
         .unwrap_err();
 
-        assert!(matches!(err, AppError::AuthenticationError(_)));
+        assert!(!err.is_rejected(), "{err}");
     }
 
     #[test]
@@ -969,14 +1087,17 @@ mod tests {
             .build()
             .unwrap();
         let result = rt.block_on(async {
-            OAuthTokenProvider::block_on_dedicated(OAuthTokenProvider::exchange_refresh_token(
-                &config,
-                "old-refresh",
-                &token_url,
-            ))
+            OAuthTokenProvider::block_on_dedicated(async {
+                Ok(
+                    OAuthTokenProvider::exchange_refresh_token(&config, "old-refresh", &token_url)
+                        .await,
+                )
+            })
         });
 
-        let token = result.expect("the refresh should succeed without panicking");
+        let token = result
+            .expect("the refresh should run without panicking")
+            .expect("the refresh should succeed");
         assert_eq!(token.access_token, "fresh-access");
     }
 
