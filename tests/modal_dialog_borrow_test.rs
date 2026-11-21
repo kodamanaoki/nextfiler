@@ -96,7 +96,10 @@
 //! of the Web, `ShellExecuteExW` shows "Open File - Security Warning" and waits in a nested
 //! message loop (measured for the default verb and for `edit`). Those names are common (`execute`
 //! is also a dialog's own method), so they count only together with `as_shell_actionable` in the
-//! same body ([`SHELL_LAUNCH_METHODS`]) — the trait object is always taken out that way.
+//! same body ([`SHELL_LAUNCH_METHODS`]) — the trait object is always taken out that way. The
+//! warning is not even needed (#3082): `ShellExecuteExW` dispatches posted messages on the calling
+//! thread with a plain handler too, so the remote edit's direct call of the `edit` verb is an
+//! origin by its name ([`SHELL_LAUNCH_FUNCTIONS`]).
 
 use std::collections::BTreeSet;
 
@@ -133,6 +136,12 @@ const SHELL_LAUNCH_METHODS: [&str; 2] = [".execute(", ".edit("];
 /// How the shell capability is taken out of a `FileSystem` (the receiver of
 /// [`SHELL_LAUNCH_METHODS`]).
 const SHELL_ACTIONABLE: &str = "as_shell_actionable()";
+
+/// The shell's `edit` verb called directly, not through the capability: the launch of a remote
+/// edit, which needs the process handle (#3082). `ShellExecuteExW` dispatches posted messages on
+/// the calling thread even when it shows nothing (measured with a plain `NOTEPAD.EXE %1`
+/// handler). The name is distinctive, so it counts on its own.
+const SHELL_LAUNCH_FUNCTIONS: [&str; 1] = ["shell_edit_tracked("];
 
 /// The mark of `IFileDialog::Show`. **Both** `.Show(` and a type name are needed.
 const FILE_DIALOG_SHOW: &str = ".Show(";
@@ -189,6 +198,7 @@ fn opens_os_modal(f: &Func) -> bool {
 fn opens_shell_dialog(f: &Func) -> bool {
     let body = f.ui_body();
     SHELL_DIALOG_METHODS.iter().any(|m| body.contains(m))
+        || SHELL_LAUNCH_FUNCTIONS.iter().any(|m| body.contains(m))
         || (body.contains(SHELL_ACTIONABLE)
             && SHELL_LAUNCH_METHODS.iter().any(|m| body.contains(m)))
 }
@@ -508,6 +518,17 @@ fn the_scanner_seeds_shell_launches() {
             "`{name}` hands an item to the shell but is not an origin: {seeded:?}"
         );
     }
+    // The launch of a remote edit through the `edit` verb (#3082).
+    let remote_edit: BTreeSet<&str> = funcs
+        .iter()
+        .filter(|f| f.file.ends_with("window_state/remote_edit_controller.rs"))
+        .filter(|f| opens_shell_dialog(f))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(
+        remote_edit.contains("launch_by_edit_verb"),
+        "the remote edit's `edit` verb is not an origin: {remote_edit:?}"
+    );
 
     let dialog_like = Func {
         file: "dummy.rs".to_string(),

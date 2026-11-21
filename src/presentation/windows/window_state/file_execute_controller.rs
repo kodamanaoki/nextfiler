@@ -245,6 +245,13 @@ fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<
 /// The *Properties* verb is not here: its sheet is modeless and the call returns at once
 /// (measured the same day, 74 ms with the sheet still open).
 ///
+/// The warning is not the only way in (#3082): `ShellExecuteExW` dispatches the messages posted to
+/// the calling thread even when it shows nothing — measured on 2026-11-21 with the `edit` verb of
+/// a `.bat` without the Mark of the Web (`NOTEPAD.EXE %1`), 202 posted messages delivered during
+/// an 85 ms call. This undoes the reason the *Properties* verb was left out above: returning in
+/// 74 ms is time enough for the same dispatch. Its call under the borrow is not re-examined here
+/// and remains a known gap.
+///
 /// **The target is fixed at the time of the press.**
 pub enum ShellLaunch {
     /// The default verb of an item (`X` / Enter / double-click / *Open*, and the local referent
@@ -260,6 +267,11 @@ pub enum ShellLaunch {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pending: super::remote_open_controller::PendingOpenFetch,
     },
+    /// A remote file's fetched copy for editing (#1458), launched through the `edit` verb when no
+    /// `[editor] command` is set (#3082). Only the id travels: the launch itself waits in the
+    /// window state, so that a window destroyed with this post still queued does not leave the
+    /// fetched copy behind (a discarded post would never drop what it owned).
+    RemoteEdit(super::remote_edit_controller::RemoteEditId),
 }
 
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
@@ -445,12 +457,14 @@ impl FileExecuteController {
         }
     }
 
-    /// Posts a hand-over to the shell (#3073). See [`ShellLaunch`].
-    pub(crate) fn post_shell_launch(window: HWND, launch: ShellLaunch) {
+    /// Posts a hand-over to the shell (#3073). See [`ShellLaunch`]. Returns whether the post was
+    /// queued (`PostMessageW` fails when the thread's queue is full): a caller that keeps the
+    /// launch's material elsewhere cleans it up on `false` (#3082).
+    pub(crate) fn post_shell_launch(window: HWND, launch: ShellLaunch) -> bool {
         post_app_message(
             window,
             AppMessage::ShowModalDialog(ModalDialogKind::ShellLaunch(launch)),
-        );
+        )
     }
 
     /// Hands an item to the shell to open or edit it (the delivery target of
@@ -487,10 +501,12 @@ impl FileExecuteController {
                     Err(AppError::OperationCancelled),
                 );
             }
+            // A remote edit's queued launch went with the window state.
             return;
         }
         // --- 2. During the shell's dialog: zero borrows ---
         let hwnd = Some(window.0 as isize);
+        let mut remote_edit = None;
         let (launched, toast, refocus) = match launch {
             ShellLaunch::Open { fs, target } => {
                 // The result is not reported (as before #3073). For a command sequence only a
@@ -525,16 +541,37 @@ impl FileExecuteController {
                 // The fetch's completion handler did not move the focus either (as before).
                 (toast.is_some(), toast, false)
             }
+            ShellLaunch::RemoteEdit(id) => {
+                // The launch is taken out of the state with a borrow that ends before the call.
+                // The watch, the launch and the cleanup of a failure or a cancel need no state.
+                let queued = unsafe { popup_host::state_of(window) }
+                    .and_then(|state| super::RemoteEditController::take_queued(state, id));
+                remote_edit = queued.map(|launch| {
+                    (
+                        id,
+                        super::RemoteEditController::start_by_edit_verb(window, launch),
+                    )
+                });
+                // Always "accomplished" for a command sequence (#1536): the step's work was the
+                // fetch job, whose outcome the sequence already counts. Before #3082 the launch
+                // was not posted and a failed or declined one did not stop the sequence; reporting
+                // it as not launched here would stop it as "after the dialog" for a dialog that
+                // was never shown. A real failure is reported by its own notification.
+                (true, None, false)
+            }
         };
         // --- 3. After the shell returned: take the borrow again ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
-            log::info!(
-                "the window was closed during the shell's security warning; skipping the follow-up"
-            );
+            // A started remote edit is dropped unregistered, as when the window closes during an
+            // edit (its `Drop` stops the watch and keeps a copy with unsaved changes).
+            log::info!("the window was closed during the shell call; skipping the follow-up");
             return;
         };
         if launched {
             super::CommandSequenceController::on_modal_accomplished(state);
+        }
+        if let Some((id, started)) = remote_edit {
+            super::RemoteEditController::finish_launch(state, window, id, started);
         }
         if let Some(message) = toast {
             super::RemoteOpenController::show_opened_toast(state, message);
