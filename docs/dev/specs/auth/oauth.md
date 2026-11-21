@@ -195,7 +195,14 @@ refresh(config, refresh_token)
 POST to the token endpoint
     grant_type=refresh_token, client_id, scope, refresh_token [, client_secret]
     │
-    ├─ response has error ──────────→ Err(AuthenticationError)
+    ├─ send failure / body is not JSON ─────────────→ Err(Unavailable)
+    │
+    ├─ JSON has `error`
+    │       ├─ status is not 5xx and `error` is one of
+    │       │  invalid_grant / invalid_client / unauthorized_client ──→ Err(Rejected)
+    │       └─ otherwise (temporarily_unavailable, a 5xx, a non-string `error`) ──→ Err(Unavailable)
+    │
+    ├─ status is not 2xx (no OAuth `error`) ────────→ Err(Unavailable)
     │
     └─ response has access_token
             │
@@ -205,6 +212,12 @@ POST to the token endpoint
 ```
 
 In either case, the user information is then fetched again (ignored on failure) and a new `AuthToken` is returned.
+
+The failure is a `RefreshError` (`domain::auth`) so that the caller can tell a dead refresh token
+from an unreachable endpoint (#3167). `Rejected` is reserved for the RFC 6749 §5.2 codes in
+`REFRESH_REJECTION_CODES`; everything else, including a failure to drive the request at all, is
+`Unavailable`, which keeps the stored token. Before #3167 a non-2xx answer without an OAuth `error`
+was read as a token with an empty access token.
 
 PKCE is used only in the authorization code flow, so refresh does not send `code_verifier`.
 `client_secret` is added only when it is `Some`, as in the authorization code flow.
