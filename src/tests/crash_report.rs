@@ -965,7 +965,10 @@ mod tests {
         unsafe {
             let page = VirtualAlloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
             assert!(!page.is_null(), "VirtualAlloc failed");
-            assert!(IsBadReadPtr(Some(page), 1).as_bool(), "the page was readable");
+            assert!(
+                IsBadReadPtr(Some(page), 1).as_bool(),
+                "the page was readable"
+            );
             VirtualFree(page, 0, MEM_RELEASE).unwrap();
         }
     }
