@@ -2272,10 +2272,12 @@ mod transient_tests {
     }
 
     fn assert_unavailable_error(result: Result<String, AppError>) {
+        // The key is matched as a pattern: it is the detail's catalog key, not a translated message.
         match result {
-            Err(AppError::AuthenticationError(ErrorDetail::Localized { key, .. })) => {
-                assert_eq!(key, "error-detail-token-refresh-unavailable")
-            }
+            Err(AppError::AuthenticationError(ErrorDetail::Localized {
+                key: "error-detail-token-refresh-unavailable",
+                ..
+            })) => {}
             other => panic!("expected the unavailable error: {other:?}"),
         }
     }
@@ -2339,7 +2341,9 @@ mod transient_tests {
     /// A refused refresh is still a lost session on every route.
     #[test]
     fn rejected_refresh_still_drops_and_notifies() {
-        let routes: [(&str, fn(&AuthService) -> bool); 3] = [
+        /// Runs one refresh route and says whether it failed.
+        type Route = fn(&AuthService) -> bool;
+        let routes: [(&str, Route); 3] = [
             ("get_access_token", |svc| svc.get_access_token().is_err()),
             ("force_refresh", |svc| svc.force_refresh().is_err()),
             ("background", |svc| svc.try_background_refresh().is_err()),
