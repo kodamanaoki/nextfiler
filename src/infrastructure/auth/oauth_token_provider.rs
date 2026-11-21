@@ -642,7 +642,9 @@ impl OAuthTokenProvider {
         refresh_token: &str,
     ) -> Result<AuthToken, RefreshError> {
         let token_url = Self::token_endpoint_url(config);
-        let mut token = Self::exchange_refresh_token(config, refresh_token, &token_url).await?;
+        let mut token =
+            Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
+                .await?;
 
         // Fetch the user info (a failure is ignored because the token itself is still valid).
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
@@ -662,8 +664,9 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
         token_url: &str,
+        timeout: Duration,
     ) -> Result<AuthToken, RefreshError> {
-        let client = token_client(TOKEN_REQUEST_TIMEOUT);
+        let client = token_client(timeout);
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
@@ -927,6 +930,7 @@ mod tests {
             &google_test_config(),
             "old-refresh",
             &format!("{}/token", server.url()),
+            TOKEN_REQUEST_TIMEOUT,
         )
         .await
         .unwrap();
@@ -953,6 +957,7 @@ mod tests {
             &google_test_config(),
             "old-refresh",
             &format!("{}/token", server.url()),
+            TOKEN_REQUEST_TIMEOUT,
         )
         .await
         .unwrap();
@@ -975,6 +980,7 @@ mod tests {
             &google_test_config(),
             "old-refresh",
             &format!("{}/token", server.url()),
+            TOKEN_REQUEST_TIMEOUT,
         )
         .await
         .unwrap_err()
@@ -1074,6 +1080,31 @@ mod tests {
         assert!(!err.is_rejected(), "{err}");
     }
 
+    // A token endpoint that accepts the connection and never answers (a half-open TCP after sleep
+    // or a VPN switch) ends in the request timeout, which says nothing about the refresh token.
+    #[tokio::test]
+    async fn test_exchange_refresh_token_classifies_timeout_as_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream); // keep it open, answer nothing
+            }
+        });
+
+        let err = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("http://{addr}/token"),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(!err.is_rejected(), "{err}");
+    }
+
     // The failure observed on 2026-11-21: the request never reached the token endpoint (#3167).
     #[tokio::test]
     async fn test_exchange_refresh_token_classifies_send_failure_as_unavailable() {
@@ -1087,6 +1118,7 @@ mod tests {
             &google_test_config(),
             "old-refresh",
             &format!("http://127.0.0.1:{port}/token"),
+            TOKEN_REQUEST_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -1120,10 +1152,13 @@ mod tests {
             .unwrap();
         let result = rt.block_on(async {
             OAuthTokenProvider::block_on_dedicated(async {
-                Ok(
-                    OAuthTokenProvider::exchange_refresh_token(&config, "old-refresh", &token_url)
-                        .await,
+                Ok(OAuthTokenProvider::exchange_refresh_token(
+                    &config,
+                    "old-refresh",
+                    &token_url,
+                    TOKEN_REQUEST_TIMEOUT,
                 )
+                .await)
             })
         });
 

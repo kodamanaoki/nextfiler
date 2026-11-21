@@ -182,6 +182,13 @@ the next startup restores the session instead of forcing a new sign-in (#3167). 
 running session (`get_access_token` / `force_refresh` / `try_background_refresh`) do not use the
 classification: they drop only the in-memory token and never touch the storage.
 
+Two consequences are accepted. After an `Unavailable` restore the service stays signed out for
+the rest of that run — nothing retries the restore, so the windows show it signed out while the
+stored token waits for the next startup (signing in again simply overwrites it). And because the
+restore runs synchronously before the first window, a network that drops packets without an answer
+delays every startup by up to `TOKEN_REQUEST_TIMEOUT` (60 seconds) per expired service until it
+recovers; before #3167 the first failure deleted the token, so only one startup waited.
+
 ---
 
 ## 6. Token persistence with DPAPI
