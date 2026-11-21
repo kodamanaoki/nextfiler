@@ -119,11 +119,15 @@ get_access_token() called
     │
     ├─ no token ─────────────────────────────→ Err(AuthenticationError)
     │
+    ├─ no refresh_token (pCloud; Microsoft without offline_access) — the margin does not apply (#3162)
+    │       ├─ not expired yet ───────────────→ Ok(access_token)
+    │       └─ expired → current_token = None (the storage is kept; the restore clears it)
+    │                  → announce the lost session (unless another route dropped it first)
+    │                  → Err(no-refresh-token) <- sign-in required again
+    │
     ├─ needs_refresh() == false ──────────────→ Ok(access_token)
     │
     └─ needs_refresh() == true
-            │
-            ├─ no refresh_token ──────────────→ Err(AuthenticationError)
             │
             └─ has refresh_token
                     │
