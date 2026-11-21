@@ -1,4 +1,4 @@
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
+use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, RefreshError, TokenStorage};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
@@ -202,8 +202,11 @@ impl AuthService {
                 "error-detail-token-refresh-failed",
             )));
         }
+        // A running session drops its token on any failure, so the classification is not needed
+        // here; only session restore deletes the stored token, and only on a rejection (#3167).
         self.provider
             .refresh(&self.config_snapshot(), refresh_token)
+            .map_err(RefreshError::into_app_error)
     }
 
     /// Takes [`refresh_gate`](Self::refresh_gate), waiting for a refresh that holds it. A gate
@@ -373,6 +376,7 @@ impl AuthService {
             match self
                 .provider
                 .refresh(&self.config_snapshot(), &refresh_token)
+                .map_err(RefreshError::into_app_error)
             {
                 Ok(new_token) => {
                     // Only over the token it refreshed: a sign-in or a sign-out may have landed
@@ -421,12 +425,22 @@ impl AuthService {
                         *self.lock_token()? = Some(new_token);
                         return Ok(true);
                     }
-                    Err(e) => {
+                    // Only a definitive refusal proves the stored token dead. A transient failure
+                    // (no network yet, a timeout, a 5xx) keeps it, so the next startup can restore
+                    // the session instead of forcing a new sign-in (#3167).
+                    Err(e) if e.is_rejected() => {
                         log::warn!(
                             "Session restore: refresh failed ({}). Clearing the storage.",
                             e
                         );
                         let _ = self.storage.clear();
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Session restore: refresh failed ({}). Keeping the storage for a later \
+                             restore.",
+                            e
+                        );
                     }
                 }
             } else {
@@ -516,7 +530,7 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             Ok(self.token.clone())
         }
     }
@@ -854,7 +868,7 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             Ok(self.refreshed_token.clone())
         }
     }
@@ -1001,7 +1015,7 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             if self.refresh_delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(self.refresh_delay_ms));
             }
@@ -1041,7 +1055,7 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             unreachable!("refresh_token is None, so this must not be called")
         }
     }
@@ -1359,10 +1373,10 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             if self.fails {
-                return Err(AppError::AuthenticationError(ErrorDetail::key(
-                    "error-detail-token-refresh-failed",
+                return Err(RefreshError::Rejected(AppError::AuthenticationError(
+                    ErrorDetail::key("error-detail-token-refresh-failed"),
                 )));
             }
             Ok(AuthToken {
@@ -1504,11 +1518,11 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             let svc = self.service.get().and_then(|weak| weak.upgrade()).unwrap();
             svc.start_login(None).unwrap();
-            Err(AppError::AuthenticationError(ErrorDetail::key(
-                "error-detail-token-refresh-failed",
+            Err(RefreshError::Rejected(AppError::AuthenticationError(
+                ErrorDetail::key("error-detail-token-refresh-failed"),
             )))
         }
     }
@@ -1675,7 +1689,7 @@ mod tests {
             &self,
             _config: &AuthConfig,
             refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             let n = {
                 let mut sent = self.sent.lock().unwrap();
                 sent.push(refresh_token.to_string());
@@ -1792,15 +1806,15 @@ mod tests {
             &self,
             _config: &AuthConfig,
             _refresh_token: &str,
-        ) -> Result<AuthToken, AppError> {
+        ) -> Result<AuthToken, RefreshError> {
             let first = {
                 let mut refreshes = self.refreshes.lock().unwrap();
                 *refreshes += 1;
                 *refreshes == 1
             };
             if !first {
-                return Err(AppError::AuthenticationError(ErrorDetail::key(
-                    "error-detail-token-refresh-failed",
+                return Err(RefreshError::Rejected(AppError::AuthenticationError(
+                    ErrorDetail::key("error-detail-token-refresh-failed"),
                 )));
             }
             let svc = self.service.get().and_then(|weak| weak.upgrade()).unwrap();
@@ -1902,5 +1916,120 @@ mod tests {
         assert!(svc.try_background_refresh().is_err());
         assert!(!svc.is_authenticated().unwrap());
         assert_eq!(*count.lock().unwrap(), 0, "announced a background failure");
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    //! Session restore keeps the stored token unless the server definitively refused it (#3167).
+    //!
+    //! Kept apart from `tests`: no test there covers `try_restore_session`, and these need a
+    //! storage that counts `clear` calls, which none of the mocks there does.
+
+    use super::*;
+    use crate::domain::auth::ServiceType;
+    use std::time::{Duration, SystemTime};
+
+    /// A provider whose refresh fails with the error `make_error` builds.
+    struct MockRestoreFailureProvider {
+        make_error: fn() -> RefreshError,
+    }
+
+    impl AuthTokenProvider for MockRestoreFailureProvider {
+        fn login(&self, _: &AuthConfig, _: Option<isize>) -> Result<AuthToken, AppError> {
+            unreachable!("session restore does not sign in")
+        }
+
+        fn refresh(&self, _: &AuthConfig, _: &str) -> Result<AuthToken, RefreshError> {
+            Err((self.make_error)())
+        }
+    }
+
+    /// An in-memory storage that counts its `clear` calls.
+    #[derive(Default)]
+    struct RecordingStorage {
+        stored: Mutex<Option<AuthToken>>,
+        clears: Mutex<usize>,
+    }
+
+    impl TokenStorage for RecordingStorage {
+        fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(self.stored.lock().unwrap().clone())
+        }
+
+        fn clear(&self) -> Result<(), AppError> {
+            *self.clears.lock().unwrap() += 1;
+            *self.stored.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn expired_token() -> AuthToken {
+        AuthToken {
+            access_token: "stale-at".to_string(),
+            refresh_token: Some("rt".to_string()),
+            expires_at: Some(SystemTime::now() - Duration::from_secs(60)),
+            user_display_name: None,
+            user_email: None,
+            organization_name: None,
+        }
+    }
+
+    /// Restores from a storage holding an expired token, with a refresh failing as `make_error`.
+    fn restore_with(make_error: fn() -> RefreshError) -> (bool, Arc<RecordingStorage>) {
+        let storage = Arc::new(RecordingStorage::default());
+        storage.save(&expired_token()).unwrap();
+        let svc = AuthService::new(
+            Arc::new(MockRestoreFailureProvider { make_error }),
+            storage.clone(),
+            AuthConfig {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+                tenant_id: String::new(),
+                scopes: vec![],
+                service_type: ServiceType::GoogleDrive,
+            },
+        );
+        let restored = svc.try_restore_session().unwrap();
+        assert!(!svc.is_authenticated().unwrap());
+        (restored, storage)
+    }
+
+    // The failure observed on 2026-11-21: the token request could not be sent at startup. The
+    // stored token must survive it, or a flaky network at startup signs the user out.
+    #[test]
+    fn restore_keeps_storage_when_refresh_is_unavailable() {
+        let (restored, storage) = restore_with(|| {
+            RefreshError::Unavailable(AppError::AuthenticationError(
+                "error sending request for url (https://oauth2.googleapis.com/token)".into(),
+            ))
+        });
+
+        assert!(!restored);
+        assert_eq!(*storage.clears.lock().unwrap(), 0, "cleared the storage");
+        assert_eq!(
+            storage.load().unwrap().map(|t| t.access_token).as_deref(),
+            Some("stale-at"),
+        );
+    }
+
+    // A refresh token the server refused is dead: keeping it would only fail again at every start.
+    #[test]
+    fn restore_clears_storage_when_refresh_is_rejected() {
+        let (restored, storage) = restore_with(|| {
+            RefreshError::Rejected(AppError::AuthenticationError(ErrorDetail::with_diagnostic(
+                "error-detail-sign-in-failed",
+                "\"invalid_grant\": Token has been expired or revoked.",
+            )))
+        });
+
+        assert!(!restored);
+        assert_eq!(*storage.clears.lock().unwrap(), 1);
+        assert!(storage.load().unwrap().is_none());
     }
 }

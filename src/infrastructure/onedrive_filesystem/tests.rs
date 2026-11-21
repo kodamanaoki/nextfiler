@@ -305,7 +305,11 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
             user_display_name: None,
         })
     }
-    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
+    fn refresh(
+        &self,
+        _config: &AuthConfig,
+        _refresh_token: &str,
+    ) -> Result<AuthToken, crate::domain::auth::RefreshError> {
         unreachable!("it should not be called because refresh_token is None")
     }
 }
