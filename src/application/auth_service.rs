@@ -31,6 +31,17 @@ pub struct AuthService {
     /// would otherwise each wait for the request timeout in turn. Counted rather than timed, so the
     /// first call after the failure (with nobody waiting) tries the network again.
     unavailable: Mutex<UnavailableRecord>,
+    /// Orders this service's changes of **memory and storage together** (#3174 review): each
+    /// change takes it, updates the in-memory token under the token lock, releases that lock, and
+    /// then writes the storage — so the storage always ends in the state of the last change, and a
+    /// sign-in stored meanwhile is never cleared by a refused refresh's check-and-clear.
+    ///
+    /// The token lock itself is **never held across a storage call**. The storage may wait for
+    /// another instance's lock (`DpapiTokenStorage`'s named mutex) and for file I/O, and the token
+    /// lock is what the UI thread reads (`is_authenticated` while a menu opens): held across a
+    /// storage wait, a refresh worker would freeze the windows. The order is refresh gate, then
+    /// this, then the token lock; nothing takes this while holding the token lock.
+    storage_writes: Mutex<()>,
     /// How many times [`unavailable_count`](Self::unavailable_count) was read, so a test can tell
     /// that a caller has read it and is about to wait at the gate.
     #[cfg(test)]
@@ -100,6 +111,7 @@ impl AuthService {
             session_lost_listener: OnceLock::new(),
             refresh_gate: Mutex::new(()),
             unavailable: Mutex::new(UnavailableRecord::default()),
+            storage_writes: Mutex::new(()),
             #[cfg(test)]
             unavailable_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -139,21 +151,32 @@ impl AuthService {
     /// undo that sign-in; bringing a dropped one back would leave the windows torn down over a
     /// live session. The access token tells the sessions apart: every refresh and sign-in issues
     /// a new one, while some providers keep the refresh token. A stored replacement is saved too,
-    /// so the storage never resurrects a session the memory has moved past.
+    /// under [`storage_writes`](Self::storage_writes), so the storage never resurrects a session
+    /// the memory has moved past.
     fn replace_if_current(
         &self,
         refreshed: &str,
         replacement: Option<AuthToken>,
     ) -> Result<bool, AppError> {
-        let mut guard = self.lock_token()?;
-        if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
-            return Ok(false);
+        let _writes = self.lock_storage_writes();
+        {
+            let mut guard = self.lock_token()?;
+            if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
+                return Ok(false);
+            }
+            *guard = replacement.clone();
         }
         if let Some(token) = &replacement {
             let _ = self.storage.save(token);
         }
-        *guard = replacement;
         Ok(true)
+    }
+
+    /// Takes [`storage_writes`](Self::storage_writes); poisoned or not, it guards no data.
+    fn lock_storage_writes(&self) -> MutexGuard<'_, ()> {
+        self.storage_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_token(&self) -> Result<MutexGuard<'_, Option<AuthToken>>, AppError> {
@@ -217,19 +240,19 @@ impl AuthService {
         }
         let token = self.provider.login(&config, parent)?;
         let cloned = token.clone();
-        // Saved under the token lock, like every other write of the storage: a refused refresh
-        // clears the storage under that lock (`drop_refused`), and a save outside it could land
-        // just before that clear and lose this sign-in on disk (#3174).
-        let mut guard = self.lock_token()?;
+        // Ordered with every other change of this service (`storage_writes`): a refused refresh's
+        // check-and-clear cannot run between this save and the memory update and lose this
+        // sign-in on disk (#3174). A save failure is reported before the memory changes.
+        let _writes = self.lock_storage_writes();
         self.storage.save(&token)?;
-        *guard = Some(token);
+        *self.lock_token()? = Some(token);
         Ok(cloned)
     }
 
     /// Sign out
     pub fn logout(&self) -> Result<(), AppError> {
-        let mut guard = self.lock_token()?;
-        *guard = None;
+        let _writes = self.lock_storage_writes();
+        *self.lock_token()? = None;
         self.storage.clear()
     }
 
@@ -249,8 +272,8 @@ impl AuthService {
     /// (`%APPDATA%\nextfiler`), and another one may have refreshed meanwhile and stored a token
     /// that works — with a single-use refresh token (Box) that is exactly what makes this one's
     /// refresh token refused. The DPAPI storage runs that check-and-clear and every save under
-    /// one lock across processes; in this process both also run under the token lock, so a
-    /// sign-in stored meanwhile is never cleared.
+    /// one lock across processes; in this process both also run under
+    /// [`storage_writes`](Self::storage_writes), so a sign-in stored meanwhile is never cleared.
     ///
     /// `refused_refresh_token` is `None` when no refresh token was sent — a failure forced by
     /// `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG`: only the memory is dropped, since the storage is
@@ -263,11 +286,14 @@ impl AuthService {
     ) -> Result<Option<AppError>, AppError> {
         let dead = failure.is_rejected();
         let cause = failure.into_app_error();
-        let mut guard = self.lock_token()?;
-        if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
-            return Ok(None);
+        let _writes = self.lock_storage_writes();
+        {
+            let mut guard = self.lock_token()?;
+            if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
+                return Ok(None);
+            }
+            *guard = None;
         }
-        *guard = None;
         match refused_refresh_token {
             // Declined: the session ends, the stored sign-in stays.
             _ if !dead => {}
@@ -655,9 +681,21 @@ impl AuthService {
         let Some(token) = self.storage.load()? else {
             return Ok(false);
         };
-        if token.is_expired() && token.refresh_token.is_none() {
-            log::warn!("Session restore: expired with no refresh_token. Clearing the storage.");
-            let _ = self.storage.clear();
+        let dead = |t: &AuthToken| t.is_expired() && t.refresh_token.is_none();
+        if dead(&token) {
+            // Without waiting for another instance that holds the storage: this runs before the
+            // first window, and a dead token left there is cleared at a later startup (#3174
+            // review). Cleared only while it is still that dead token.
+            match self.storage.clear_if_unlocked(&dead) {
+                Ok(true) => {
+                    log::warn!("Session restore: expired with no refresh_token. Storage cleared.")
+                }
+                Ok(false) => log::warn!(
+                    "Session restore: expired with no refresh_token; the storage is busy or has \
+                     changed, so it is left for a later startup"
+                ),
+                Err(e) => log::warn!("Session restore: clearing the dead token failed: {e}"),
+            }
             return Ok(false);
         }
         if token.is_expired() {
@@ -2484,6 +2522,80 @@ mod restore_tests {
         assert_eq!(f.clears(), 0);
         assert_eq!(f.stored_access_token().as_deref(), Some("fresh-at"));
         assert!(f.svc.is_authenticated().unwrap());
+    }
+
+    /// A storage whose `save` blocks until released: stands in for another instance holding the
+    /// storage lock, or file I/O that stalls.
+    struct StalledSaveStorage {
+        stored: Mutex<Option<AuthToken>>,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl TokenStorage for StalledSaveStorage {
+        fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            *self.stored.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(self.stored.lock().unwrap().clone())
+        }
+
+        fn clear(&self) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    /// While a refresh's save waits on the storage, what the UI thread reads (`is_authenticated`
+    /// when a menu opens) does not wait with it (#3174 review): the token lock is never held
+    /// across a storage call.
+    #[test]
+    fn storage_wait_of_a_refresh_does_not_block_reading_the_session() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage = Arc::new(StalledSaveStorage {
+            stored: Mutex::new(Some(expired_with_refresh_token())),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let svc = Arc::new(AuthService::new(
+            Arc::new(ScriptedProvider {
+                outcomes: Mutex::new([Outcome::Renewed].into_iter().collect()),
+                calls: Mutex::new(0),
+            }),
+            storage,
+            AuthConfig {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+                tenant_id: String::new(),
+                scopes: vec![],
+                service_type: ServiceType::GoogleDrive,
+            },
+        ));
+        assert!(svc.try_restore_session().unwrap());
+
+        let refresher = {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || svc.try_background_refresh())
+        };
+        entered_rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the refresh never reached the save");
+
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || read_tx.send(svc.is_authenticated().unwrap()).unwrap())
+        };
+        let read = read_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
+        release_tx.send(()).unwrap();
+        assert_eq!(read, Ok(true), "reading the session waited for the storage");
+        reader.join().unwrap();
+        assert!(refresher.join().unwrap().unwrap());
     }
 
     /// With no refresh token an expired token cannot come back: it is cleared, as before.

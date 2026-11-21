@@ -552,6 +552,21 @@ pub trait TokenStorage: Send + Sync {
         }
         Ok(holds)
     }
+
+    /// Clears the storage while the stored token still satisfies `still`, **without waiting** for
+    /// another instance that holds the storage, and says whether it did (#3174 review). For the
+    /// restore at startup, which runs before the first window: a dead token left there is cleared
+    /// at a later startup instead of holding this one up.
+    ///
+    /// The default never waits (it has nothing to wait for); a storage shared across processes
+    /// overrides it to give up when its lock is taken.
+    fn clear_if_unlocked(&self, still: &dyn Fn(&AuthToken) -> bool) -> Result<bool, AppError> {
+        let holds = self.load()?.is_some_and(|t| still(&t));
+        if holds {
+            self.clear()?;
+        }
+        Ok(holds)
+    }
 }
 
 mod system_time_serde {

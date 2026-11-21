@@ -209,10 +209,14 @@ is shared by every instance, and another one may have refreshed first and stored
 works — with a single-use refresh token (Box), that refresh is exactly what gets this one's
 refused. The check and the clear (`TokenStorage::clear_if_refresh_token`) run under a named mutex
 per storage key that every write takes too (a save, a clear, the write-back of the legacy-format
-migration; each waits for it without a time limit), so across processes a token another instance stores
-is either cleared before it lands (and then lands) or seen by the check and kept; within one
-process they also run under the token lock, like every write of the storage (sign-in and sign-out
-included). Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+migration), so across processes a token another instance stores is either cleared before it lands
+(and then lands) or seen by the check and kept. Within one process every change of a service's
+token runs in one order for memory and storage (`AuthService::storage_writes`), and the token lock
+that the UI thread reads (`is_authenticated` when a menu opens) is never held across a storage
+call, so a refresh waiting on the storage does not freeze the windows. The restore at startup does
+not wait either: a load leaves the legacy-format migration for a later load while another instance
+holds the lock, and the clear of a dead token (expired, no refresh token) is left for a later
+startup (`TokenStorage::clear_if_unlocked`). Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
