@@ -256,6 +256,7 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
             &CloudHttp {
                 client: &client,
                 upload_client: &client,
+                transfer_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -341,6 +342,7 @@ async fn assert_list_page_maps_entries<P: CloudProvider>(case: &RestCloudProvide
             &CloudHttp {
                 client: &client,
                 upload_client: &client,
+                transfer_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -452,6 +454,7 @@ async fn assert_create_file_returns_id<P: CloudProvider>(case: &RestCloudProvide
             &CloudHttp {
                 client: &client,
                 upload_client: &client,
+                transfer_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -487,6 +490,7 @@ async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
             &CloudHttp {
                 client: &client,
                 upload_client: &client,
+                transfer_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -565,6 +569,7 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
             &CloudHttp {
                 client: &client,
                 upload_client: &client,
+                transfer_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -611,8 +616,8 @@ pub(crate) fn serve_blocking(
 /// A call that hangs (a client without a timeout) must fail the test instead of hanging it, so
 /// the wait is guarded: when `f` has not finished within `ASYNC_RESULT_TIMEOUT` the test panics.
 /// The guard is only "do not hang"; the limit under test is asserted by the caller against the
-/// returned elapsed time (#1689). That is told apart
-/// from "the client gave up by itself", which the caller asserts against the (shorter) limit.
+/// returned elapsed time (#1689). That tells "the guard ended the call" (a hang) apart from "the
+/// client gave up by itself" (the behavior under test).
 pub(crate) fn finish_within_guard<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> (T, Duration) {

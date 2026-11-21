@@ -27,7 +27,7 @@ use std::path::Path;
 pub fn open_read(http: &CloudHttp<'_>, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
     let file_id = extract_file_id(path);
     let url = format!("{}/files/{}/content", http.base_url, file_id);
-    let request = http.client.get(&url).bearer_auth(http.token);
+    let request = http.transfer_client.get(&url).bearer_auth(http.token);
 
     // The check runs on the download thread (`'static`), so pass owned values rather than a
     // borrow of `CloudHttp`.

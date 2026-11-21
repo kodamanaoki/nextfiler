@@ -19,6 +19,21 @@ pub(crate) enum Reply {
     },
     /// Answers 200 with `len` bytes of body, one byte every `every`.
     Trickle { len: usize, every: Duration },
+    /// Answers 200 with a body that is announced as longer than what is sent: a few bytes, then
+    /// silence while the connection stays open (a download that stops in the middle).
+    StallBody,
+    /// Answers by the path of the request: the first route whose `prefix` the path starts with
+    /// (a `404` with no body when none does).
+    Routes(Vec<Route>),
+}
+
+/// One path of [`Reply::Routes`].
+#[derive(Clone)]
+pub(crate) struct Route {
+    pub prefix: &'static str,
+    pub delay: Duration,
+    pub status: u16,
+    pub body: String,
 }
 
 /// Starts an endpoint on `127.0.0.1` that serves every connection with `reply`, and returns its
@@ -39,10 +54,32 @@ pub(crate) async fn serve(reply: Reply) -> String {
 }
 
 async fn handle(mut stream: TcpStream, reply: Reply) {
-    if read_request(&mut stream).await.is_none() {
+    let Some(path) = read_request(&mut stream).await else {
         return;
-    }
+    };
     match reply {
+        Reply::StallBody => {
+            let head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nxxxxx";
+            let _ = stream.write_all(head.as_bytes()).await;
+            let mut sink = [0u8; 1024];
+            while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+        }
+        Reply::Routes(routes) => {
+            let (delay, status, body) = routes
+                .iter()
+                .find(|r| path.starts_with(r.prefix))
+                .map_or((Duration::ZERO, 404, String::new()), |r| {
+                    (r.delay, r.status, r.body.clone())
+                });
+            tokio::time::sleep(delay).await;
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+        }
         Reply::Silent => {
             // Hold the connection without answering; the client's drop closes it.
             let mut sink = [0u8; 1024];
@@ -76,9 +113,9 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
     }
 }
 
-/// Reads one request to its end (by `content-length`, or to the last chunk of a chunked body).
-/// `None` when the client went away first.
-async fn read_request(stream: &mut TcpStream) -> Option<()> {
+/// Reads one request to its end (by `content-length`, or to the last chunk of a chunked body) and
+/// returns its path with the query. `None` when the client went away first.
+async fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut data = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     let head_end = loop {
@@ -89,6 +126,12 @@ async fn read_request(stream: &mut TcpStream) -> Option<()> {
         data.extend_from_slice(&buf[..n]);
     };
     let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    let path = String::from_utf8_lossy(&data[..head_end])
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
     let content_length = head
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
@@ -102,7 +145,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<()> {
             None => true,
         };
         if done {
-            return Some(());
+            return Some(path);
         }
         let n = stream.read(&mut buf).await.ok().filter(|&n| n > 0)?;
         data.extend_from_slice(&buf[..n]);

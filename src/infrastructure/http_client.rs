@@ -51,20 +51,35 @@ pub(crate) const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a cloud vendor's API may stay silent before a request fails (#3184).
 ///
-/// The same 60 s as the token requests (#3142), which leaves room for the slow answers some
-/// operations legitimately take (a large folder's delete, a search).
+/// The same 60 s as the token requests (#3142). An operation whose answer the server computes for
+/// longer — a recursive delete or a copy of a whole folder — does not go through this limit; see
+/// [`HEAVY_OPERATION_TIMEOUT`].
 pub(crate) const CLOUD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The deadline of a request the server answers only once it has finished work proportional to a
+/// folder's contents (a recursive delete, a folder copy or move), sent on
+/// [`cloud_transfer_client`] with `RequestBuilder::timeout` (#3184).
+///
+/// Failing such a request at the idle limit would report a failure for an operation the server
+/// goes on to complete, so it gets a generous bound instead: long enough for a large folder, short
+/// enough that a dead connection still ends.
+pub(crate) const HEAVY_OPERATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The slowest upload rate that the deadline of [`upload_timeout`] still lets through, in bytes per
 /// second (64 kbit/s).
 const MIN_UPLOAD_RATE: u64 = 8 * 1024;
 
-/// The client of a cloud file system's requests that carry no large body: listings, metadata and
-/// downloads (#3184).
+/// The client of a cloud file system's small requests: listings and metadata (#3184).
 ///
-/// `read_timeout` is an idle timeout **only for the response body**: it is reset by every read, so
-/// a large download that keeps receiving is never cut off. That makes it right here and wrong for
-/// uploads — see [`cloud_upload_client`].
+/// `read_timeout` bounds the wait for the headers (as one fixed deadline) and each wait for the
+/// next piece of the body. It is wrong for the two kinds of transfer:
+///
+/// - **Uploads** — the header deadline runs while the body is still being sent; see
+///   [`cloud_upload_client`].
+/// - **Streamed downloads** — the body timer runs from the last piece handed out, not from when
+///   the next one is asked for, so a consumer that blocks for longer (a copy whose destination is
+///   sending a chunk on a slow uplink) fails the download although data keeps arriving. Downloads
+///   go through [`cloud_transfer_client`] and are bounded per piece of network wait instead.
 pub(crate) fn cloud_api_client() -> reqwest::Client {
     cloud_api_client_with(CLOUD_CONNECT_TIMEOUT, CLOUD_IDLE_TIMEOUT)
 }
@@ -102,11 +117,34 @@ pub(crate) fn cloud_upload_client_with(connect: Duration, idle: Duration) -> req
         .expect("an HTTP client with timeouts should be creatable")
 }
 
+/// The client of a cloud file system's downloads and heavy operations (#3184).
+///
+/// It has only a connect timeout, so **every request on it must carry its own bound**:
+///
+/// - a streamed download is bounded by
+///   [`spawn_streaming_download`](crate::infrastructure::cloud_primitives::spawn_streaming_download),
+///   which allows [`CLOUD_IDLE_TIMEOUT`] for the headers and for each wait on the network — the
+///   time the consumer takes is not counted;
+/// - a heavy operation carries `RequestBuilder::timeout(HEAVY_OPERATION_TIMEOUT)`.
+pub(crate) fn cloud_transfer_client() -> reqwest::Client {
+    cloud_transfer_client_with(CLOUD_CONNECT_TIMEOUT)
+}
+
+/// [`cloud_transfer_client`] with the connect limit given (tests shorten it).
+pub(crate) fn cloud_transfer_client_with(connect: Duration) -> reqwest::Client {
+    builder()
+        .connect_timeout(connect)
+        .build()
+        .expect("an HTTP client with a connect timeout should be creatable")
+}
+
 /// The deadline of one upload request whose body is `body_len` bytes: the idle allowance for the
 /// answer plus the time the body takes at [`MIN_UPLOAD_RATE`].
 ///
 /// Set it with `RequestBuilder::timeout` on every request of [`cloud_upload_client`] that carries
-/// a body.
+/// a body. It is a bound, not a stall detector: a 4 MiB chunk gets about 9.5 minutes, a 20 MiB
+/// single upload about 43 minutes. A single request whose body is a whole file of any size (pCloud)
+/// would get hours, so that one also watches its body for a stall of [`CLOUD_IDLE_TIMEOUT`].
 pub(crate) fn upload_timeout(body_len: u64) -> Duration {
     upload_timeout_with(CLOUD_IDLE_TIMEOUT, body_len)
 }

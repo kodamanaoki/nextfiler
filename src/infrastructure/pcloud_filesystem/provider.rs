@@ -254,9 +254,17 @@ impl PCloudProvider {
         method: &str,
         params: &[(&str, &str)],
         put_body: Option<&[u8]>,
+        heavy: bool,
     ) -> Result<serde_json::Value, AppError> {
         let url = build_url(base, method, params);
         let request = match put_body {
+            // A heavy operation (a recursive delete) may be worked on by the server for long
+            // before it answers, so it goes without a `read_timeout` and is bounded as a whole
+            // (#3184).
+            None if heavy => http
+                .transfer_client
+                .get(url)
+                .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT),
             None => http.client.get(url),
             // A 0-byte body is not sent with PUT (see [`empty_upload_form`]).
             Some([]) => {
@@ -309,7 +317,21 @@ impl PCloudProvider {
         params: &[(&str, &str)],
         subject: &str,
     ) -> Result<serde_json::Value, AppError> {
-        self.api_request(http, method, params, subject, None).await
+        self.api_request(http, method, params, subject, None, false)
+            .await
+    }
+
+    /// [`api_call`](Self::api_call) for an operation the server may work on for a long time
+    /// before answering (`deletefolderrecursive`) (#3184).
+    async fn api_call_heavy(
+        &self,
+        http: &CloudHttp<'_>,
+        method: &str,
+        params: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        self.api_request(http, method, params, subject, None, true)
+            .await
     }
 
     /// The body of [`api_call`](Self::api_call). If `put_body` is `Some` it is a `PUT` (for small
@@ -322,20 +344,27 @@ impl PCloudProvider {
         params: &[(&str, &str)],
         subject: &str,
         put_body: Option<&[u8]>,
+        heavy: bool,
     ) -> Result<serde_json::Value, AppError> {
         // If `CloudHttp.base_url` is not empty, **pin to that host** (region resolution is not
         // used). The product's `base_url()` is empty, so this normally has no effect; it is used as
         // a seam for tests (the common harness passes the URL of mockito).
         if let Some(base) = self.pinned_base(http) {
-            let value = self.send(http, base, method, params, put_body).await?;
+            let value = self
+                .send(http, base, method, params, put_body, heavy)
+                .await?;
             return check_result(method, value, subject);
         }
         if let Some(base) = self.cached_base(http.token) {
-            let value = self.send(http, &base, method, params, put_body).await?;
+            let value = self
+                .send(http, &base, method, params, put_body, heavy)
+                .await?;
             return check_result(method, value, subject);
         }
         for base in &self.hosts {
-            let value = self.send(http, base, method, params, put_body).await?;
+            let value = self
+                .send(http, base, method, params, put_body, heavy)
+                .await?;
             if result_code(&value).is_some_and(is_auth_error) {
                 continue; // Wrong region (or a really invalid token) → the next candidate
             }
@@ -575,6 +604,7 @@ impl CloudProvider for PCloudProvider {
                 ],
                 &subject,
                 Some(&[][..]),
+                false,
             )
             .await
             .map_err(|e| conflict_named(e, base_name))?;
@@ -657,9 +687,17 @@ impl CloudProvider for PCloudProvider {
             IdKind::File => ("deletefile", "fileid"),
             IdKind::Folder => ("deletefolderrecursive", "folderid"),
         };
-        self.api_call(http, method, &[(key, &number)], &subject)
-            .await
-            .map(|_| ())
+        match kind {
+            IdKind::File => {
+                self.api_call(http, method, &[(key, &number)], &subject)
+                    .await
+            }
+            IdKind::Folder => {
+                self.api_call_heavy(http, method, &[(key, &number)], &subject)
+                    .await
+            }
+        }
+        .map(|_| ())
     }
 
     /// `deletefolder` stops at 2006 if the folder is not empty (`PCloudError`). A file id is
@@ -787,7 +825,7 @@ impl CloudProvider for PCloudProvider {
             self.call_as(http, "getfilelink", &[("fileid", &number)], &subject)
                 .await
         })??;
-        super::reader::open_read(http.client, &link)
+        super::reader::open_read(http.transfer_client, &link)
     }
 
     /// Overwrites the content of an existing file **keeping the same fileid**. Gets the parent folder

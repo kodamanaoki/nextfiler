@@ -2663,6 +2663,7 @@ async fn untrash_folder_stops_on_cancel() {
     let http = CloudHttp {
         client: &client,
         upload_client: &client,
+        transfer_client: &client,
         base_url: &url,
         token: "dummy_token",
     };
@@ -3251,4 +3252,46 @@ fn dropbox_upload_survives_a_reply_slower_than_the_idle_timeout() {
         writer.flush().map_err(|e| e.to_string())
     });
     result.expect("Dropbox simple upload: the slow reply should be waited for");
+}
+
+/// A delete the server works on for longer than the API client's idle limit must still succeed.
+#[test]
+fn dropbox_delete_v2_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(200, "{}"));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let token = fs.get_token().map_err(|e| e.to_string())?;
+        let http = fs.http(&token);
+        crate::infrastructure::async_utils::block_on_async(
+            DropboxProvider::create().delete_one(&http, &home_url("a.txt")),
+        )
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    });
+    result.expect("Dropbox delete_v2: the slow reply should be waited for");
+}
+
+/// The upload-session route (start, then finish) carries the per-request deadline on every
+/// request: with the size above one chunk, each of the two requests is answered after 2 s.
+#[test]
+fn dropbox_session_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(200, r#"{"session_id":"S1"}"#));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let size = 4 * 1024 * 1024 + 1;
+        let mut writer = fs
+            .open_write(&home_url("big.bin"), Some(size as u64), None, None)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&vec![b'x'; size])
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    });
+    result.expect("Dropbox session upload: the slow replies should be waited for");
 }

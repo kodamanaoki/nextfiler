@@ -31,6 +31,7 @@ macro_rules! http {
         CloudHttp {
             client: &$client,
             upload_client: &$client,
+            transfer_client: &$client,
             base_url: &$url,
             token: "dummy_token",
         }

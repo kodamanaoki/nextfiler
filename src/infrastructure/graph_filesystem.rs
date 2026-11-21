@@ -226,6 +226,9 @@ pub struct GraphFileSystem<P: GraphProvider> {
     /// The client of the requests that carry an upload body (no `read_timeout`, see
     /// [`http_client::cloud_upload_client`], #3184).
     pub(crate) upload_client: reqwest::Client,
+    /// The client of the downloads (no `read_timeout`; the download loop bounds each wait itself,
+    /// see [`http_client::cloud_transfer_client`], #3184).
+    pub(crate) transfer_client: reqwest::Client,
     pub(crate) base_url: String,
     /// Cache of sharing link URL → canonical webUrl (for BackSpace navigation)
     pub(crate) sharing_url_cache: RwLock<HashMap<String, String>>,
@@ -351,6 +354,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             auth_service,
             client: crate::infrastructure::http_client::cloud_api_client(),
             upload_client: crate::infrastructure::http_client::cloud_upload_client(),
+            transfer_client: crate::infrastructure::http_client::cloud_transfer_client(),
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
             sharing_url_cache: RwLock::new(HashMap::new()),
             provider,
@@ -369,6 +373,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         self.client = crate::infrastructure::http_client::cloud_api_client_with(connect, idle);
         self.upload_client =
             crate::infrastructure::http_client::cloud_upload_client_with(connect, idle);
+        self.transfer_client =
+            crate::infrastructure::http_client::cloud_transfer_client_with(connect);
         self
     }
 

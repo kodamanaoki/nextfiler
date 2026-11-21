@@ -56,11 +56,28 @@ pub(super) async fn post_json(
         .map_err(|e| AppError::DropboxError(e.to_string().into()))
 }
 
+/// [`post_json`] for an operation the server may work on for a long time before answering (a
+/// recursive delete): it has no `read_timeout` and waits up to `HEAVY_OPERATION_TIMEOUT` (#3184).
+async fn post_json_heavy(
+    http: &CloudHttp<'_>,
+    endpoint: &str,
+    body: serde_json::Value,
+) -> Result<reqwest::Response, AppError> {
+    http.transfer_client
+        .post(format!("{}/{}", http.base_url, endpoint))
+        .bearer_auth(http.token)
+        .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::DropboxError(e.to_string().into()))
+}
+
 /// `files/delete_v2` (sent to the trash). Returns the successful response as is (`trash_one` reads
 /// the `metadata`).
 async fn delete_v2(http: &CloudHttp<'_>, path: &Path) -> Result<reqwest::Response, AppError> {
     let api_path = url_to_api_path(&path.to_string_lossy())?;
-    let resp = post_json(
+    let resp = post_json_heavy(
         http,
         "files/delete_v2",
         serde_json::json!({ "path": api_path }),
@@ -600,9 +617,10 @@ impl CloudProvider for DropboxProvider {
             "autorename": false,
         });
         let resp = http
-            .client
+            .transfer_client
             .post(format!("{}/files/move_v2", http.base_url))
             .bearer_auth(http.token)
+            .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
             .json(&body)
             .send()
             .await
@@ -811,9 +829,10 @@ impl CloudProvider for DropboxProvider {
             "autorename": false,
         });
         let resp = http
-            .client
+            .transfer_client
             .post(format!("{}/files/copy_v2", http.base_url))
             .bearer_auth(http.token)
+            .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
             .json(&body)
             .send()
             .await
@@ -845,9 +864,10 @@ impl CloudProvider for DropboxProvider {
             "autorename": false,
         });
         let resp = http
-            .client
+            .transfer_client
             .post(format!("{}/files/move_v2", http.base_url))
             .bearer_auth(http.token)
+            .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
             .json(&body)
             .send()
             .await

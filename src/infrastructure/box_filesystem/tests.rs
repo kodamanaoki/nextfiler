@@ -32,6 +32,7 @@ macro_rules! http {
         CloudHttp {
             client: &$client,
             upload_client: &$client,
+            transfer_client: &$client,
             base_url: &$url,
             token: "dummy_token",
         }
@@ -3348,4 +3349,49 @@ fn box_upload_survives_a_reply_slower_than_the_idle_timeout() {
         writer.flush().map_err(|e| e.to_string())
     });
     result.expect("Box multipart: the slow reply should be waited for");
+}
+
+/// A delete that the server works on for longer than the API client's idle limit must still
+/// succeed: it goes through the transfer client with its own overall deadline.
+#[test]
+fn box_delete_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(200, "{}"));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let token = fs.get_token().map_err(|e| e.to_string())?;
+        let http = fs.http(&token);
+        crate::infrastructure::async_utils::block_on_async(
+            BoxProvider::create().delete_one(&http, Path::new("box://F1")),
+        )
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    });
+    result.expect("Box delete: the slow reply should be waited for");
+}
+
+/// Likewise for a copy.
+#[test]
+fn box_copy_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(201, "{}"));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let token = fs.get_token().map_err(|e| e.to_string())?;
+        let http = fs.http(&token);
+        crate::infrastructure::async_utils::block_on_async(BoxProvider::create().copy_one(
+            &http,
+            Path::new("box://F1"),
+            Path::new("box://D1"),
+            None,
+            None,
+        ))
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    });
+    result.expect("Box copy: the slow reply should be waited for");
 }

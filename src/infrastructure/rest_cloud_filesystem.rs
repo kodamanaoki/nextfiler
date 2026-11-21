@@ -50,6 +50,8 @@ pub struct CloudHttp<'a> {
     pub client: &'a reqwest::Client,
     /// The client of the requests that carry an upload body (#3184).
     pub upload_client: &'a reqwest::Client,
+    /// The client of the downloads and the heavy synchronous operations (#3184).
+    pub transfer_client: &'a reqwest::Client,
     pub base_url: &'a str,
     pub token: &'a str,
 }
@@ -620,6 +622,8 @@ pub struct RestCloudFileSystem<P: CloudProvider> {
     client: reqwest::Client,
     /// The client of the requests that carry an upload body (no `read_timeout`, #3184).
     upload_client: reqwest::Client,
+    /// The client of the downloads and the heavy operations (connect limit only, #3184).
+    transfer_client: reqwest::Client,
     base_url: String,
     /// The mapping from sharing-link URL → resolved canonical path (#1806).
     ///
@@ -639,6 +643,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             auth_service,
             client: crate::infrastructure::http_client::cloud_api_client(),
             upload_client: crate::infrastructure::http_client::cloud_upload_client(),
+            transfer_client: crate::infrastructure::http_client::cloud_transfer_client(),
             base_url,
             sharing_url_cache: RwLock::new(HashMap::new()),
         }
@@ -662,6 +667,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.client = crate::infrastructure::http_client::cloud_api_client_with(connect, idle);
         self.upload_client =
             crate::infrastructure::http_client::cloud_upload_client_with(connect, idle);
+        self.transfer_client =
+            crate::infrastructure::http_client::cloud_transfer_client_with(connect);
         self
     }
 
@@ -694,6 +701,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         CloudHttp {
             client: &self.client,
             upload_client: &self.upload_client,
+            transfer_client: &self.transfer_client,
             base_url: &self.base_url,
             token,
         }
