@@ -4059,6 +4059,41 @@ mod tests {
         assert_eq!(Navigator::file_argument_target(&path, &fs).unwrap(), None);
     }
 
+    /// A local physical path takes the same decision on the real `LocalFileSystem` (#3153): a
+    /// `--new-window` argument is not checked with `is_dir` by the sender, so a local file reaches
+    /// this lookup too and must open its parent with the file focused, while a folder stays.
+    ///
+    /// Fails when: the local file system does not answer `location_item` with a file kind (the
+    /// file is listed as a folder again), or the parent / name is not the physical one.
+    #[test]
+    fn file_argument_target_redirects_a_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("a.txt");
+        std::fs::write(&file_path, b"x").unwrap();
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+
+        let target =
+            Navigator::file_argument_target(&VirtualPath::from_physical(file_path.clone()), &fs)
+                .unwrap()
+                .expect("a local file should be redirected");
+        assert_eq!(
+            target.parent,
+            VirtualPath::from_physical(fs.canonicalize_path(dir.path()))
+        );
+        assert_eq!(target.name, "a.txt");
+
+        assert_eq!(
+            Navigator::file_argument_target(
+                &VirtualPath::from_physical(dir.path().to_path_buf()),
+                &fs
+            )
+            .unwrap(),
+            None,
+            "a local folder stays a location"
+        );
+    }
+
     /// A folder, a kind that is not settled as a file, a failed lookup, and a file whose parent is
     /// another kind of location all keep the argument as a location (#3147). A search location is
     /// never looked up.

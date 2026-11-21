@@ -195,11 +195,22 @@ impl WindowState {
                 providers.clone(),
                 shared.tab_decoration_manager.clone(),
             );
-            p.active_tab_mut().attrs = start.tabs[0].attrs;
+            // A `--new-window` argument that may name a file (#3153) defers its first listing to a
+            // `Settle` that asks the FS (`Tab::file_opens_parent`) — the active tab too: it is not
+            // listed synchronously at startup (`apply_initial_listing` skips it), so the mark is
+            // dropped by that `Settle`'s completion and does not linger into its next refresh.
+            let apply = |t: &mut super::tab::Tab, tab: &StartupTab| {
+                t.attrs = tab.attrs;
+                if tab.file_opens_parent {
+                    t.deferred_settle = true;
+                    t.file_opens_parent = true;
+                }
+            };
+            apply(p.active_tab_mut(), &start.tabs[0]);
             for tab in start.tabs.iter().skip(1) {
                 let index = p.add_tab(tab.path.clone());
                 if let Some(t) = p.tabs.get_mut(index) {
-                    t.attrs = tab.attrs;
+                    apply(t, tab);
                 }
             }
             // The band (tab bar) does not exist yet at this point. The lock (#1395) is pushed in,
@@ -233,7 +244,8 @@ impl WindowState {
                 // The restored session (#3054). Only here: the tabs of `--new-window <paths>`
                 // (`WindowOpen::Tabs`, built by `make_pane` too) are places handed in from
                 // outside, and a `Settle` of an unregistered SharePoint URL among them would add
-                // it to the registered folders just by switching to it.
+                // it to the registered folders just by switching to it. (An argument that may name
+                // a file is marked in `make_pane` instead, #3153.)
                 defer_background_first_listings(&mut pane);
                 return pane;
             }
@@ -266,10 +278,13 @@ impl WindowState {
                         let path = resolve_startup_folder(raw.path.clone(), |p| {
                             pane.active_tab().navigator.is_archive_file(p)
                         });
+                        // An argument read as an archive is a place to enter (the same rule as
+                        // a fixed folder), so its tab has nothing left to ask (#3153).
+                        let file_opens_parent = raw.file_opens_parent && path == raw.path;
                         StartupTab {
                             path,
                             attrs: raw.attrs,
-                            file_opens_parent: raw.file_opens_parent,
+                            file_opens_parent,
                         }
                     })
                     .collect();
@@ -572,7 +587,11 @@ fn startup_path_probe(
 /// background or by a tab set, which already do this when first shown. The SharePoint registration
 /// on the same path cannot fire here — only local physical tabs and tag lists are restored
 /// (`layout_controller::is_kept`). That holds only for the restored session, so this is called
-/// from the restore path alone and not for the tabs of `--new-window <paths>`.
+/// from the restore path alone and not for the tabs of `--new-window <paths>`. Of those, only an
+/// argument that may name a file is marked (`StartupTab::file_opens_parent`, #3153, in
+/// `make_pane`): its `Settle` is what lets the worker open the parent instead, and it is then
+/// registered like a plain launch argument, whose tab is opened with a `Settle` as well
+/// (`NavigationController::open_argument_in_new_tab`).
 ///
 /// **The active tab must stay unmarked**: it is listed synchronously at startup, which does not
 /// clear the mark, so a marked active tab would turn its next refresh (`F5`) into a `Settle`.

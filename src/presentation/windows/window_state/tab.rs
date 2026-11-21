@@ -207,6 +207,16 @@ pub struct Tab {
     /// [`NavigationController::refresh_listing_request`]:
     ///     crate::presentation::windows::window_state::NavigationController::refresh_listing_request
     pub deferred_settle: bool,
+    /// The location came from a `--new-window` argument whose kind is unknown (#3153,
+    /// `StartupTab::file_opens_parent`): it may name a file. Set only together with
+    /// [`deferred_settle`](Self::deferred_settle), and its first listing — the `Settle` built by
+    /// `NavigationController::refresh_listing_request` — carries
+    /// `NavigationRequest::file_opens_parent`, so the worker asks the FS and opens the parent with
+    /// the file focused instead. While it is set, the synchronous listing at startup skips the tab
+    /// (`DirectoryListingController::apply_initial_listing`): that listing would list a file as a
+    /// folder, and a remote one would block `WM_CREATE`. Lowered with `deferred_settle`, only when a
+    /// listing succeeds.
+    pub file_opens_parent: bool,
     /// The held filter (#1347). A matching word that is kept even when moving to another folder.
     /// If `Some`,
     /// [`OmnibarController::on_model_rebuilt`](crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt)
@@ -622,6 +632,7 @@ impl Tab {
             pending_inline_rename: None,
             initial_listing_failed: false,
             deferred_settle: false,
+            file_opens_parent: false,
             held_filter: None,
             attrs: TabAttributes::default(),
             pending_drive_fallback: None,

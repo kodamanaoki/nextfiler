@@ -506,10 +506,126 @@ fn restored_background_tabs_defer_their_first_listing_at_startup() {
 /// SharePoint URL among them would add it to the registered folders just by switching to it.
 #[test]
 fn new_window_tabs_do_not_defer_their_first_listing() {
-    use crate::application::job_manager as jm;
-    use crate::presentation::windows::window_state::WindowNotifiers;
     use crate::presentation::windows::window_state::WindowOpen;
     use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
+
+    let open = WindowOpen::Tabs(StartupTabs {
+        tabs: vec![
+            StartupTab::unlocked(VirtualPath::from_string("C:\\test_dir")),
+            StartupTab::unlocked(VirtualPath::from_string("C:\\other_dir")),
+        ],
+        active_index: 0,
+    });
+
+    let state = window_state_opened_with(open);
+
+    let pane = &state.ui.pane_manager.panes[0];
+    assert_eq!(pane.tabs.len(), 2, "precondition: both tabs were opened");
+    assert!(
+        pane.tabs.iter().all(|t| !t.deferred_settle),
+        "a tab handed in by --new-window should not defer its first listing"
+    );
+}
+
+/// A `--new-window` argument that may name a file (`StartupTab::file_opens_parent`, #3153) defers
+/// its first listing to a `Settle` that asks the FS — the active tab as well as a background one —
+/// while an argument known to be a location stays unmarked.
+///
+/// Fails when: the mark does not reach the `Tab` (the file is listed as a folder again), the
+/// active tab is left out (it is the tab the first window shows), or an unmarked tab is marked
+/// (it would pay a lookup and register a SharePoint URL just by being switched to).
+#[test]
+fn new_window_argument_tabs_defer_a_settle_that_asks_the_kind() {
+    use crate::presentation::windows::window_state::WindowOpen;
+    use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
+
+    let open = WindowOpen::Tabs(StartupTabs {
+        tabs: vec![
+            StartupTab::argument(VirtualPath::from_string("C:\\test_dir\\a.txt"), true),
+            StartupTab::argument(VirtualPath::from_string("C:\\other_dir"), false),
+            StartupTab::argument(VirtualPath::from_string("C:\\test_dir\\b.txt"), true),
+        ],
+        active_index: 0,
+    });
+
+    let state = window_state_opened_with(open);
+
+    let pane = &state.ui.pane_manager.panes[0];
+    assert_eq!(
+        pane.active_tab_index(),
+        0,
+        "precondition: tabs[0] is active"
+    );
+    let marks: Vec<(String, bool, bool)> = pane
+        .tabs
+        .iter()
+        .map(|t| {
+            (
+                t.navigator.get_current_path().address_bar_path(),
+                t.deferred_settle,
+                t.file_opens_parent,
+            )
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        vec![
+            ("C:\\test_dir\\a.txt".to_string(), true, true),
+            ("C:\\other_dir".to_string(), false, false),
+            ("C:\\test_dir\\b.txt".to_string(), true, true),
+        ],
+        "only the arguments that may name a file should defer a Settle that asks the kind"
+    );
+}
+
+/// A `--new-window` argument read as an archive is a place to enter (the same rule as a fixed
+/// folder), so its tab drops the file mark and is not looked up (#3153).
+///
+/// Fails when: the mark survives the archive reading — the zip tab would pay a lookup and be
+/// skipped by the synchronous listing for nothing.
+#[test]
+fn new_window_archive_argument_drops_the_file_mark() {
+    use crate::presentation::windows::window_state::WindowOpen;
+    use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("a.zip");
+    {
+        let file = std::fs::File::create(&zip).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let open = WindowOpen::Tabs(StartupTabs {
+        tabs: vec![StartupTab::argument(VirtualPath::from_physical(zip), true)],
+        active_index: 0,
+    });
+
+    let state = window_state_opened_with(open);
+
+    let tab = state.ui.pane_manager.panes[0].active_tab();
+    assert!(
+        matches!(
+            tab.navigator.get_current_path(),
+            VirtualPath::Archive { .. }
+        ),
+        "precondition: the zip argument is read as the archive's root, got {:?}",
+        tab.navigator.get_current_path()
+    );
+    assert!(
+        !tab.file_opens_parent && !tab.deferred_settle,
+        "an archive argument is a place to enter and has nothing to ask"
+    );
+}
+
+/// Builds a `WindowState` the way a new window is built, opening `open` in the left pane.
+fn window_state_opened_with(
+    open: crate::presentation::windows::window_state::WindowOpen,
+) -> WindowState {
+    use crate::application::job_manager as jm;
+    use crate::presentation::windows::window_state::WindowNotifiers;
 
     let setup = TestSetup::new();
     let shared = setup
@@ -531,22 +647,7 @@ fn new_window_tabs_do_not_defer_their_first_listing() {
         metadata_scan: Arc::new(jm::NoopMetadataScanNotifier),
         info_metadata: Arc::new(jm::NoopInfoMetadataNotifier),
     };
-    let open = WindowOpen::Tabs(StartupTabs {
-        tabs: vec![
-            StartupTab::unlocked(VirtualPath::from_string("C:\\test_dir")),
-            StartupTab::unlocked(VirtualPath::from_string("C:\\other_dir")),
-        ],
-        active_index: 0,
-    });
-
-    let state = WindowState::with_shared(&AppConfig::default(), shared, notifiers, open);
-
-    let pane = &state.ui.pane_manager.panes[0];
-    assert_eq!(pane.tabs.len(), 2, "precondition: both tabs were opened");
-    assert!(
-        pane.tabs.iter().all(|t| !t.deferred_settle),
-        "a tab handed in by --new-window should not defer its first listing"
-    );
+    WindowState::with_shared(&AppConfig::default(), shared, notifiers, open)
 }
 
 /// "New Window" (#798) does not build the window but ends by posting `AppMessage::OpenWindow`.
