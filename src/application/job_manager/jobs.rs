@@ -6301,11 +6301,13 @@ impl SyncScanJob {
             self.compare_content,
         );
         let mut entries = out.entries;
-        // Only right-only rows can become deletions, so only they are asked whether the Recycle Bin
-        // can take the item (#3072). `classify_level` is pure and leaves the flag false.
+        // Only rows with a right item can become deletions (right-only, #3072) or overwrites (a
+        // same-kind counterpart, #3088), so only they are asked whether the Recycle Bin can take
+        // the item. Left-only rows have no target and are never marked here. `classify_level` is
+        // pure and leaves the flag false.
         if let Some(writable) = self.target_fs.as_writable() {
             for entry in &mut entries {
-                if let (None, Some(target)) = (&entry.source, &entry.target) {
+                if let Some(target) = &entry.target {
                     entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
                 }
             }
@@ -6484,6 +6486,15 @@ impl SetAsideCount {
 ///
 /// With the per-row change of direction (#1383), it also carries right-to-left copies
 /// ([`SyncDirection::ToSource`]).
+///
+/// Before a mirror overwrites right-side files in place, the versions it is about to replace are
+/// **copied** into one Virtual Trash set-aside unit (#3088), on every location (an overwrite never
+/// goes to the Windows Recycle Bin), so that the replaced version can be restored from the Virtual
+/// Trash. The right file is never deleted for this: the overwrite itself is unchanged (in place,
+/// pre-approved), so a failed or cancelled run leaves no right file missing. With the Virtual
+/// Trash setting off (`virtual_trash` is `None`) nothing is set aside and files are overwritten as
+/// before. If the copy-aside fails, exceeds the limit, or the deletions that follow fail, the
+/// unit is discarded and the sync stops before any right file was overwritten.
 pub struct SyncApplyJob {
     pub plan: SyncPlan,
     pub source_fs: Arc<dyn FileSystem>,
@@ -6579,6 +6590,66 @@ impl SyncApplyJob {
         )?;
         done.fetch_add(paths.len(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Copies the right-side versions a mirror is about to overwrite into one Virtual Trash
+    /// set-aside unit (#3088) and returns the unit's path. `Ok(None)` when nothing needs to be set
+    /// aside: the Virtual Trash setting is off, or the plan overwrites nothing. The right files are
+    /// not touched; on any failure (including the limit and cancellation) the unit is already
+    /// discarded when the error returns.
+    fn copy_replaced_versions(
+        &self,
+        ctx: &JobContext,
+        progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+        done: &AtomicUsize,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let Some(policy) = self.virtual_trash.as_ref() else {
+            return Ok(None);
+        };
+        if self.plan.set_asides.is_empty() {
+            return Ok(None);
+        }
+        let paths: Vec<PathBuf> = self
+            .plan
+            .set_asides
+            .iter()
+            .map(|d| d.target.to_fs_path())
+            .collect();
+        let names: Vec<String> = self
+            .plan
+            .set_asides
+            .iter()
+            .map(|d| d.target.file_name().unwrap_or_default())
+            .collect();
+        // The copy reports counts that are not a running total (see `SetAsideCount`).
+        let count = SetAsideCount::new(paths.len());
+        let set_aside_progress = |info: ProgressInfo| {
+            progress(ProgressInfo {
+                processed_items: count.observe(info.processed_items),
+                ..info
+            });
+        };
+        // A context of its own so that the count bar stays a running total and no undo
+        // information leaks into this job's slots.
+        let inner_ctx = JobContext {
+            job_id: ctx.job_id,
+            progress: &set_aside_progress,
+            cancellation_token: ctx.cancellation_token,
+            ui: ctx.ui,
+            archive_password: ctx.archive_password,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        let unit = super::virtual_trash_jobs::copy_into_virtual(
+            &inner_ctx,
+            policy,
+            &self.target_fs,
+            &paths,
+            &names,
+            self.hwnd,
+        )?;
+        done.fetch_add(paths.len(), Ordering::Relaxed);
+        Ok(unit)
     }
 
     /// Transfers the differences (the default is left to right; with the per-row change of
@@ -6681,7 +6752,14 @@ impl FileJob for SyncApplyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let total = self.plan.total();
+        // The copies aside are counted too when they are made (only with the Virtual Trash on), so
+        // the running count never exceeds the total (#3088).
+        let aside = if self.virtual_trash.is_some() {
+            self.plan.set_asides.len()
+        } else {
+            0
+        };
+        let total = self.plan.total() + aside;
         // Each `copy_items` / `delete_items` counts only what it received, from 0, so passing
         // that through as is would make the count bar roll back every time the destination
         // changes. Add the completed count to turn it into a running number for the whole job.
@@ -6694,10 +6772,20 @@ impl FileJob for SyncApplyJob {
                 ..info
             });
         };
-        // Run the deletions first. In a kind mismatch (replacing the directory on the right with a
+        // First copy the versions the overwrites will replace into the Virtual Trash (#3088): this
+        // changes nothing on the right, so a failure here stops the sync with nothing to undo.
+        let unit = self.copy_replaced_versions(ctx, &report, &done)?;
+        // Run the deletions next. In a kind mismatch (replacing the directory on the right with a
         // same-named file from the left), if the order were reversed, the deletion would take away
         // the file that was just put in place.
-        self.delete_extras(ctx, &report, &done)?;
+        if let Err(e) = self.delete_extras(ctx, &report, &done) {
+            // Nothing was overwritten yet, so the copies aside would only be clutter.
+            if let (Some(policy), Some(unit)) = (self.virtual_trash.as_ref(), unit.as_deref()) {
+                super::virtual_trash_jobs::discard_set_aside_unit(policy, unit);
+            }
+            return Err(e);
+        }
+        // A failure from here on keeps the unit: some overwrites may already have happened.
         self.copy_differences(ctx, &report, &done)
     }
 

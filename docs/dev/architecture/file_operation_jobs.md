@@ -464,6 +464,10 @@ The set-aside is handled at the head of the group, and on failure it exits with 
 convention of writing the results before exiting. It has no effect on permanent deletion
 (`permanent`).
 
+Folder sync (`SyncApplyJob`) also uses the container: `copy_into_virtual` makes the same set-aside
+unit by **copying** (`CopyJob`) the right-side versions a mirror is about to overwrite, before any
+change, and discards the whole unit on failure (#3088); the overwrite itself stays in place.
+
 #### The manifest, the list, permanent deletion, and restoring from the restore screen (#2714)
 
 - **The original location in the manifest** — each item gets a `location` (the canonical URL that

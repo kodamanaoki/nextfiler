@@ -2593,6 +2593,7 @@ sync-preview-skipped-links = {" "}(liens ignorés : {$count})
 sync-preview-unreadable = {" "}/ dossiers illisibles et non analysés : {$count}
 sync-preview-unreadable-files = {" "}/ fichiers illisibles, contenu non comparé : {$count}
 sync-preview-untrashable = {" "}/ conservés, impossible de les mettre à la Corbeille : {$count}
+sync-preview-overwrite-no-copy = {" "}/ remplacés sans copie, corbeille virtuelle désactivée : {$count}
 sync-preview-execute = Exécuter(&R)
 toast-folder-size-no-target = Aucun élément sélectionné à mesurer
 toast-file-type-summary-none = Il n'y a rien à résumer

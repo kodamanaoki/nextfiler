@@ -344,14 +344,20 @@ opens the same dialog. From the menu or the palette it opens even for a single i
   replaces a newer destination file when its size or contents differ.
 - Junctions and symbolic links are not entered and not synchronized; the preview counts them. The
   source and destination cannot be the same folder or one inside the other.
-- A synchronization is **not recorded for Undo**, because it mixes copies and deletions. Deletions
-  in Mirror mode go to the Recycle Bin on a local fixed drive, and to the Virtual Trash on a
-  network share, a removable drive or a connected server, the same as a normal delete. If the
-  Virtual Trash is turned off, deletions there are **permanent**. An item the Recycle Bin cannot
-  take (a path of 260 characters or more, or a name Windows cannot handle, such as one ending in a
-  period) is not deleted at all: the preview shows it as "Keep (no Recycle Bin)" and counts it in
-  the summary. When such an item is a folder that a file of the same name would replace, that file
-  is kept from being copied too.
+- A synchronization is **not recorded for Undo**, because it mixes copies and deletions.
+  Deletions in Mirror mode go to the Recycle Bin on a local fixed drive, and to the Virtual Trash
+  on a network share, a removable drive or a connected server, the same as a normal delete. If the
+  Virtual Trash is turned off, deletions there are **permanent**. A destination file that Mirror
+  replaces is first **copied** into the Virtual Trash, on every drive, and you can restore it from
+  the Virtual Trash; the file itself is then overwritten in place. With the Virtual Trash turned
+  off it is replaced as before, and the preview's summary says how many files will be overwritten
+  without a copy. A file that cannot be set aside (a path of 260 characters or more, or a name
+  Windows cannot handle, such as one ending in a period) is not deleted or replaced at all: the
+  preview shows it as "Keep (no Recycle Bin)" and counts it in the summary. When such an
+  item is a folder that a file of the same name would replace, that file is kept from being copied
+  too. If the replaced files would exceed the Virtual Trash limit, the whole synchronization stops
+  before anything changes. Update mode, and rows copied to the left, replace files in place
+  without making a copy.
 
 ### Finding duplicate files
 

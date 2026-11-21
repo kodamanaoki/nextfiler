@@ -2684,7 +2684,7 @@ sync-preview-op-copy-back = ← Copy
 sync-preview-op-overwrite-back = ← Overwrite
 sync-preview-op-delete = Delete
 sync-preview-op-none = (nothing)
-# A right-only row a mirror would delete, but whose item cannot go to the Recycle Bin (a path of 260+ characters, a name the shell cannot address); it is kept instead (#3072).
+# A row whose right item a mirror would delete (right-only, #3072) or overwrite (#3088), but which cannot go to the Recycle Bin (a path of 260+ characters, a name the shell cannot address); it is kept instead.
 sync-preview-op-keep-untrashable = Keep (no Recycle Bin)
 # Mark for rows whose action was changed from the default per row (#1383).
 sync-preview-manual-mark = {" "}*
@@ -2709,6 +2709,11 @@ sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
 sync-preview-unreadable-files = {" "}/ {$count} file(s) could not be read; content not compared
 sync-preview-untrashable = {" "}/ {$count} kept: can't go to the Recycle Bin
+# Appended to the summary when a mirror will overwrite files without copying the old versions into the virtual trash, because the virtual trash is off (#3088).
+sync-preview-overwrite-no-copy = { $count ->
+    [one] {" "}/ { $count } file overwritten without a copy: the virtual trash is off
+   *[other] {" "}/ { $count } files overwritten without a copy: the virtual trash is off
+}
 sync-preview-execute = &Run
 
 # Folder size calculation (#39)

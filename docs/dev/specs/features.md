@@ -555,7 +555,13 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   differences in either mirror or update mode. The scan result does not depend on the mode, so
   switching the mode on the preview screen does not cause a rescan. The mirror's deletions go to
   the Recycle Bin, or to the Virtual Trash where there is none; an item the Recycle Bin cannot take
-  (a path of 260 characters or more) is kept, not deleted, and the preview says so (#3072).
+  (a path of 260 characters or more) is kept, not deleted, and the preview says so (#3072). The
+  right-side version a left-to-right mirror copy overwrites is first **copied** into the Virtual
+  Trash (on every location, as one set-aside unit before any change), then overwritten in place as
+  before, so it can be restored from the Virtual Trash; with the Virtual Trash off nothing is
+  copied, and the preview summary says how many files are overwritten without a copy. A row whose
+  right file cannot go to the Recycle Bin is kept, not overwritten. If the replaced versions exceed
+  the Virtual Trash limit, or cannot all be copied, the sync stops before anything changes. Update mode and right-to-left rows overwrite in place without a copy (#3088).
 - **Handling of links (junctions / symbolic links)**: delete, permanent delete and timestamp change
   target **only the link itself** and do not touch the entity it points to (the same when you delete a
   folder that contains a link). A copy duplicates the entity the link points to, and a move within the

@@ -353,6 +353,17 @@ impl FolderSyncController {
         let options = state.ui.ui_components.sync_options.unwrap_or_default();
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
+        // The Virtual Trash policy the preview describes is the one the apply job runs with
+        // (#3088). It is taken once, here: the settings can change while the preview is open (a
+        // `SettingsChanged` from another window is handled inside the modal loop), and reading it
+        // again after the modal would run "overwrite without a copy" under a preview that never
+        // said so. Read here also so that no borrow of `WindowState` crosses the modal.
+        let virtual_trash = state
+            .services
+            .job_manager
+            .as_ref()
+            .and_then(|m| m.virtual_trash());
+        let overwrites_set_aside = virtual_trash.is_some();
 
         // --- 2. While modal: zero borrows of `WindowState` ---
         let outcome = dialog_service.show_sync_preview_dialog(
@@ -368,6 +379,7 @@ impl FolderSyncController {
                 // that cannot be written (a read-only archive, etc.), block it in the preview
                 // (#1383).
                 source_writable: pending.source_fs.as_writable().is_some(),
+                overwrites_set_aside,
             },
             h_font,
         );
@@ -446,7 +458,8 @@ impl FolderSyncController {
                 pending.target_fs,
                 Some(window.into()),
                 pending.timestamp_tolerance,
-                jm.virtual_trash(),
+                // The policy the preview was shown with, not a fresh read (see above).
+                virtual_trash,
             )
         });
     }

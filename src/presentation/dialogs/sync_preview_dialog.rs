@@ -303,6 +303,9 @@ struct DialogState {
     /// Whether the left (the sync source) can be written. If false, ← is blocked
     /// ([`apply_choice`]).
     source_writable: bool,
+    /// Whether the apply job copies the versions a mirror overwrites into the Virtual Trash
+    /// (#3088). If false, the summary says how many overwrites go without a copy.
+    overwrites_set_aside: bool,
     /// The plan built from the current mode, options and overrides. It is returned as it is on OK.
     plan: SyncPlan,
     result: SyncPreviewOutcome,
@@ -606,7 +609,11 @@ impl DialogState {
     }
 
     fn refresh_summary(&self, window: HWND) {
-        set_control_text(window, ID_SUMMARY, &summary_text(&self.plan, &self.scan));
+        set_control_text(
+            window,
+            ID_SUMMARY,
+            &summary_text(&self.plan, &self.scan, self.overwrites_set_aside),
+        );
         unsafe {
             if let Ok(btn) = GetDlgItem(Some(window), id::ID_OK) {
                 // Do not let a plan in which nothing happens be run (only the progress dialog would
@@ -631,7 +638,10 @@ impl DialogState {
 ///
 /// Rows kept because their item cannot go to the Recycle Bin (#3072) are counted too, since
 /// otherwise the right would silently stay different from the left.
-pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
+///
+/// When `overwrites_set_aside` is false (the Virtual Trash is off) and the mirror overwrites
+/// right-side files, their count is appended: those versions are replaced without a copy (#3088).
+pub fn summary_text(plan: &SyncPlan, scan: &SyncScan, overwrites_set_aside: bool) -> String {
     let back = plan
         .copies
         .iter()
@@ -650,6 +660,12 @@ pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
         text.push_str(&crate::fl!(
             "sync-preview-untrashable",
             count = plan.kept_untrashable
+        ));
+    }
+    if !overwrites_set_aside && !plan.set_asides.is_empty() {
+        text.push_str(&crate::fl!(
+            "sync-preview-overwrite-no-copy",
+            count = plan.set_asides.len()
         ));
     }
     if scan.unreadable > 0 {
@@ -777,6 +793,9 @@ pub struct SyncPreviewRequest<'a> {
     /// Whether the file system of the left (the sync source) can be written
     /// (`as_writable().is_some()`). If false, ← is blocked.
     pub source_writable: bool,
+    /// Whether the apply job will copy the versions a mirror overwrites into the Virtual Trash,
+    /// i.e. the Virtual Trash policy is on (#3088).
+    pub overwrites_set_aside: bool,
 }
 
 pub struct SyncPreviewDialog {
@@ -809,6 +828,7 @@ impl SyncPreviewDialog {
             options,
             overrides: request.overrides,
             source_writable: request.source_writable,
+            overwrites_set_aside: request.overwrites_set_aside,
             plan: SyncPlan::default(),
             result: SyncPreviewOutcome::Cancel,
             h_font,
@@ -1200,7 +1220,7 @@ mod tests {
         crate::tests::i18n::init_i18n();
         // Right → left rewrites the data of the left. Mixed into "N to copy", it could not be read
         // that the left changes.
-        let text = summary_text(&plan(), &SyncScan::default());
+        let text = summary_text(&plan(), &SyncScan::default(), true);
         let forward = crate::fl!("sync-preview-summary", copies = 1usize, deletes = 1usize);
         assert!(text.starts_with(&forward), "{text}");
         assert!(text.contains(&crate::fl!("sync-preview-summary-back", count = 1usize)));
@@ -1209,19 +1229,23 @@ mod tests {
             copies: plan().copies[..1].to_vec(),
             ..plan()
         };
-        assert_eq!(summary_text(&forward_only, &SyncScan::default()), forward);
+        assert_eq!(
+            summary_text(&forward_only, &SyncScan::default(), true),
+            forward
+        );
     }
 
     #[test]
     fn summary_mentions_skipped_links_only_when_there_are_any() {
         let scan = SyncScan::default();
-        let plain = summary_text(&plan(), &scan);
+        let plain = summary_text(&plan(), &scan, true);
         let with_links = summary_text(
             &plan(),
             &SyncScan {
                 skipped_links: 2,
                 ..SyncScan::default()
             },
+            true,
         );
         assert!(with_links.starts_with(&plain));
         assert!(with_links.len() > plain.len());
@@ -1256,13 +1280,13 @@ mod tests {
     fn summary_mentions_untrashable_rows_only_when_there_are_any() {
         crate::tests::i18n::init_i18n();
         let scan = SyncScan::default();
-        let none = summary_text(&plan(), &scan);
+        let none = summary_text(&plan(), &scan, true);
         assert!(!none.contains(&crate::fl!("sync-preview-untrashable", count = 1usize)));
         let kept = SyncPlan {
             kept_untrashable: 2,
             ..plan()
         };
-        let text = summary_text(&kept, &scan);
+        let text = summary_text(&kept, &scan, true);
         assert!(text.contains(&crate::fl!("sync-preview-untrashable", count = 2usize)));
     }
 
@@ -1271,13 +1295,14 @@ mod tests {
         // While there is a branch that could not be read, this list is not the whole picture of
         // the sync target. It is always appended. (The wording itself belongs to i18n, so here
         // only the fact that "the count line is added" is checked.)
-        let plain = summary_text(&plan(), &SyncScan::default());
+        let plain = summary_text(&plan(), &SyncScan::default(), true);
         let with_unreadable = summary_text(
             &plan(),
             &SyncScan {
                 unreadable: 3,
                 ..SyncScan::default()
             },
+            true,
         );
         assert!(with_unreadable.starts_with(&plain));
         assert!(with_unreadable.len() > plain.len());
@@ -1291,6 +1316,7 @@ mod tests {
                 unreadable_files: 1,
                 ..SyncScan::default()
             },
+            true,
         );
         assert!(with_files.starts_with(&with_unreadable));
         assert!(with_files.len() > with_unreadable.len());
@@ -1304,8 +1330,29 @@ mod tests {
                 skipped_links: 2,
                 ..SyncScan::default()
             },
+            true,
         );
         assert!(with_both.starts_with(&with_unreadable));
         assert!(with_both.len() > with_unreadable.len());
+    }
+
+    /// Fails when: the note is missing while the Virtual Trash is off and the mirror overwrites
+    /// files, shows although the overwrites are copied aside, or shows with nothing to overwrite.
+    #[test]
+    fn summary_notes_overwrites_without_a_copy() {
+        crate::tests::i18n::init_i18n();
+        let scan = SyncScan::default();
+        let with_overwrites = SyncPlan {
+            set_asides: vec![SyncDelete {
+                target: vpath(r"D:\dst\upd.txt"),
+                relative: "upd.txt".to_string(),
+                is_dir: false,
+            }],
+            ..plan()
+        };
+        let note = crate::fl!("sync-preview-overwrite-no-copy", count = 1usize);
+        assert!(summary_text(&with_overwrites, &scan, false).contains(&note));
+        assert!(!summary_text(&with_overwrites, &scan, true).contains(&note));
+        assert!(!summary_text(&plan(), &scan, false).contains(&note));
     }
 }

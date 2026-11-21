@@ -1136,3 +1136,110 @@ fn restore_job_passes_origins_to_restore_trashed() {
     let batches = mock.restored_items.lock().unwrap().clone();
     assert_eq!(batches[0][0].src, PathBuf::from("key://1"));
 }
+
+// ---- Names that collide in the local folder, and the copy-aside (#3088) ----
+
+use super::super::virtual_trash_jobs::{copy_into_virtual, trash_into_virtual, unfinished_names};
+use crate::application::job_manager::TransferReport;
+use crate::domain::file_system::{UnfinishedItem, UnfinishedKind};
+
+/// A mock holding `/r/a.txt` ("lower") and `/r/A.txt` ("UPPER"): names that differ only by case,
+/// as on a case-sensitive file system.
+fn case_pair() -> (Arc<MockFileSystem>, Arc<dyn FileSystem>) {
+    let mock = MockFileSystem::new(vec![]);
+    mock.set_virtual_trash_support(true);
+    mock.set_read_data(PathBuf::from("/r/a.txt"), b"lower".to_vec());
+    mock.set_read_data(PathBuf::from("/r/A.txt"), b"UPPER".to_vec());
+    let mock = Arc::new(mock);
+    let fs: Arc<dyn FileSystem> = mock.clone();
+    (mock, fs)
+}
+
+/// Asserts that each manifest item's `<group>\<name>` exists in `entry` with its own bytes, and
+/// that the two items sit in different groups.
+fn assert_case_pair_stored_apart(entry: &Path) {
+    let manifest =
+        Manifest::from_toml(&std::fs::read_to_string(entry.join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert_eq!(manifest.items.len(), 2);
+    assert_ne!(
+        manifest.items[0].group, manifest.items[1].group,
+        "names that collide locally must not share a group"
+    );
+    for item in &manifest.items {
+        let stored = entry.join(item.group.to_string()).join(&item.name);
+        let expected: &[u8] = if item.name == "a.txt" {
+            b"lower"
+        } else {
+            b"UPPER"
+        };
+        assert_eq!(
+            std::fs::read(&stored).unwrap_or_default(),
+            expected,
+            "{} must be stored with its own bytes",
+            stored.display()
+        );
+    }
+}
+
+/// Runs `f` with a fresh job context (COM initialized, nothing cancelled).
+fn with_ctx<T>(f: impl FnOnce(&JobContext) -> T) -> T {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    f(&ctx)
+}
+
+/// Two items of one parent whose names differ only by case are stored in different groups of the
+/// unit, by both the copy variant and the move variant, so neither overwrites the other in the
+/// local folder. Fails when they share a group (one copy is lost while both sources count as
+/// carried), when a stored file has the other item's bytes, or when a manifest item's
+/// `<group>\<name>` does not exist.
+#[test]
+fn set_aside_unit_separates_names_that_collide_locally() {
+    let paths = [PathBuf::from("/r/a.txt"), PathBuf::from("/r/A.txt")];
+    let names = ["a.txt".to_string(), "A.txt".to_string()];
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (_mock, fs) = case_pair();
+    let unit =
+        with_ctx(|ctx| copy_into_virtual(ctx, &policy(&root, 1024), &fs, &paths, &names, None))
+            .expect("the copy succeeds")
+            .expect("a unit is made");
+    assert_case_pair_stored_apart(&unit);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (_mock, fs) = case_pair();
+    let (outcome, res) =
+        with_ctx(|ctx| trash_into_virtual(ctx, &policy(&root, 1024), &fs, &paths, &names, None));
+    res.expect("the move succeeds");
+    assert_eq!(outcome.trashed.len(), 2);
+    assert_case_pair_stored_apart(&entries(&root)[0]);
+}
+
+/// A row left unfinished by the copy (what a failed verification produces) is read as a problem
+/// by the copy-aside, and an empty report is not. Fails when `unfinished_names` ignores the rows,
+/// which would let a broken copy count as success before the original is overwritten.
+#[test]
+fn copy_into_virtual_fails_on_a_verification_problem() {
+    let report = TransferReport {
+        unfinished: vec![UnfinishedItem::from_path(
+            PathBuf::from("/r/a.txt"),
+            UnfinishedKind::Unknown,
+        )],
+        ..Default::default()
+    };
+    assert_eq!(unfinished_names(&report), vec!["a.txt".to_string()]);
+    assert!(unfinished_names(&TransferReport::default()).is_empty());
+}

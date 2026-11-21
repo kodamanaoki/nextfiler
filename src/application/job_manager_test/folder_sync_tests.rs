@@ -790,11 +790,14 @@ fn untrashable_tree() -> Arc<MockFileSystem> {
     fs
 }
 
-/// Fails when: the scan job does not ask the right FS `can_move_to_trash` for right-only rows,
-/// marks rows that have a left counterpart, or marks the wrong row.
+/// Fails when: the scan job does not ask the right FS `can_move_to_trash` for both kinds of rows
+/// with a right item (right-only rows, #3072, and rows with a same-kind counterpart a mirror would
+/// overwrite, #3088), marks a left-only row, or marks the wrong row.
 #[test]
-fn sync_scan_marks_target_only_rows_the_recycle_bin_cannot_take() {
+fn sync_scan_marks_rows_with_a_target_the_recycle_bin_cannot_take() {
     let fs = untrashable_tree();
+    // The counterpart of `same.txt` cannot go to the Recycle Bin either.
+    fs.set_untrashable(PathBuf::from(r"C:\dst\same.txt"));
     let scan = scan(&fs);
     let flag = |relative: &str| {
         scan.entries
@@ -805,12 +808,13 @@ fn sync_scan_marks_target_only_rows_the_recycle_bin_cannot_take() {
     };
     assert!(flag("long.txt"), "the untrashable right-only row is marked");
     assert!(!flag("gone.txt"), "a trashable right-only row is not");
-    assert!(!flag("new.txt"), "a row with a source is never marked");
-    assert!(!flag("same.txt"), "a row with a source is never marked");
+    assert!(!flag("new.txt"), "a row without a target is never marked");
+    assert!(flag("same.txt"), "the untrashable counterpart is marked");
 }
 
 /// Fails when: the plan or the apply step hands the untrashable path to a deletion (it would be
-/// deleted permanently and silently), or the trashable sibling is no longer deleted.
+/// deleted permanently and silently), or the trashable sibling is no longer deleted. The replaced
+/// `same.txt` is never deleted either: an overwrite goes in place (#3088).
 #[test]
 fn sync_mirror_never_deletes_an_untrashable_target() {
     let fs = untrashable_tree();
@@ -826,6 +830,136 @@ fn sync_mirror_never_deletes_an_untrashable_target() {
         })
         .collect();
     assert_eq!(deleted, vec![PathBuf::from(r"C:\dst\gone.txt")]);
+}
+
+/// A layout with `upd.txt` on both sides: the left one is at 100, the right one at `right_mtime`.
+fn overwrite_tree(right_mtime: u64) -> Arc<MockFileSystem> {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("upd.txt", r"C:\src", 10, 100)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("upd.txt", r"C:\dst", 10, right_mtime)],
+    );
+    fs
+}
+
+/// Whether `calls` hold a deletion (Recycle Bin or permanent) of the right FS.
+fn has_delete_call(calls: &[CallLog]) -> bool {
+    calls.iter().any(|c| {
+        matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_)
+        )
+    })
+}
+
+/// Fails when: a mirror (with the Virtual Trash on, right older or newer) does not copy the old
+/// version of the replaced file into ONE Virtual Trash unit (old bytes at `0\upd.txt`, manifest
+/// `original` = the right path), deletes the right file at all (it must be overwritten in place),
+/// stops copying it pre-approved, or the count bar goes back or runs past the total (#3088).
+#[test]
+fn sync_mirror_copies_the_replaced_version_aside_and_overwrites_in_place() {
+    for right_mtime in [50, 500] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("virtual-trash");
+        let fs = overwrite_tree(right_mtime);
+        fs.set_read_data(PathBuf::from(r"C:\dst\upd.txt"), b"old".to_vec());
+        let mut job = apply_job(&fs, SyncMode::Mirror);
+        assert_eq!(job.plan.set_asides.len(), 1, "right mtime {right_mtime}");
+        job.virtual_trash = Some(set_aside_policy(&root));
+
+        let (res, _, seen) = run_recording_progress(&job);
+        res.expect("the sync succeeds");
+
+        let entries = set_aside_entries(&root);
+        assert_eq!(entries.len(), 1, "one unit, right mtime {right_mtime}");
+        assert_eq!(
+            std::fs::read(entries[0].join("0").join("upd.txt")).unwrap(),
+            b"old"
+        );
+        let manifest = crate::domain::virtual_trash::Manifest::from_toml(
+            &std::fs::read_to_string(entries[0].join(crate::domain::virtual_trash::MANIFEST_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.items.len(), 1);
+        assert_eq!(manifest.items[0].original, r"C:\dst\upd.txt");
+
+        let calls = fs.get_calls();
+        assert!(!has_delete_call(&calls), "no deletion at all: {calls:?}");
+        assert!(calls.contains(&CallLog::CopyItems(
+            vec![PathBuf::from(r"C:\src\upd.txt")],
+            PathBuf::from(r"C:\dst")
+        )));
+        assert_eq!(*fs.copy_preapproved.lock().unwrap(), vec![true]);
+        let total = job.plan.total() + job.plan.set_asides.len();
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "the count bar must not decrease: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|&n| n <= total),
+            "the count must not exceed the total {total}: {seen:?}"
+        );
+    }
+}
+
+/// Fails when: with the Virtual Trash off (no policy) a mirror sets anything aside or deletes the
+/// right file, or stops overwriting it as before (#3088).
+#[test]
+fn sync_mirror_without_a_virtual_trash_overwrites_as_before() {
+    let fs = overwrite_tree(50);
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert!(job.virtual_trash.is_none());
+    assert!(run_job(&job).0.is_ok());
+    let calls = fs.get_calls();
+    assert!(!has_delete_call(&calls), "{calls:?}");
+    assert!(calls.contains(&CallLog::CopyItems(
+        vec![PathBuf::from(r"C:\src\upd.txt")],
+        PathBuf::from(r"C:\dst")
+    )));
+}
+
+/// Fails when: update mode sets the replaced version aside (it overwrites in place as before, even
+/// with the Virtual Trash on), deletes anything, or stops copying.
+#[test]
+fn sync_update_overwrites_without_setting_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = overwrite_tree(50);
+    fs.set_read_data(PathBuf::from(r"C:\dst\upd.txt"), b"old".to_vec());
+    let mut job = apply_job(&fs, SyncMode::Update);
+    job.virtual_trash = Some(set_aside_policy(&root));
+    assert!(run_recording_progress(&job).0.is_ok());
+    assert!(set_aside_entries(&root).is_empty(), "nothing is set aside");
+    let calls = fs.get_calls();
+    assert!(!has_delete_call(&calls), "{calls:?}");
+    assert!(calls.contains(&CallLog::CopyItems(
+        vec![PathBuf::from(r"C:\src\upd.txt")],
+        PathBuf::from(r"C:\dst")
+    )));
+}
+
+/// Fails when: a mirror overwrites a right-side file that the Recycle Bin cannot take (the
+/// replaced version would be lost) instead of keeping it (#3088).
+#[test]
+fn sync_mirror_never_overwrites_an_untrashable_target() {
+    let fs = overwrite_tree(50);
+    fs.set_untrashable(PathBuf::from(r"C:\dst\upd.txt"));
+    let job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!(job.plan.kept_untrashable, 1);
+    assert!(run_job(&job).0.is_ok());
+    let calls = fs.get_calls();
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_) | CallLog::CopyItems(..)
+        )),
+        "{calls:?}"
+    );
 }
 
 /// Fails when: the scan marks only the right row of a kind mismatch whose right item cannot go to
@@ -1117,4 +1251,122 @@ fn sync_apply_job_without_a_policy_deletes_as_before() {
             )]))
     );
     assert!(undo.is_none());
+}
+
+/// Fails when: a mirror whose replaced versions exceed the Virtual Trash limit changes anything
+/// (sets aside, deletes the right-only file, or copies) instead of stopping with the limit error
+/// before anything changes (#3088).
+#[test]
+fn sync_apply_job_stops_before_anything_when_replaced_versions_exceed_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let mut policy = set_aside_policy(&root);
+    policy.max_bytes = 1;
+    let fs = overwrite_tree(50);
+    fs.set_virtual_trash_support(true);
+    fs.set_read_data(PathBuf::from(r"C:\dst\upd.txt"), b"old-content".to_vec());
+    // A right-only file, so the plan also holds a deletion that must not happen.
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("upd.txt", r"C:\dst", 10, 50),
+            file("gone.txt", r"C:\dst", 0, 100),
+        ],
+    );
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!((job.plan.deletes.len(), job.plan.set_asides.len()), (1, 1));
+    job.virtual_trash = Some(policy);
+
+    let (res, _, _) = run_recording_progress(&job);
+    assert!(
+        matches!(res, Err(AppError::VirtualTrashTooLarge { .. })),
+        "{res:?}"
+    );
+    assert!(set_aside_entries(&root).is_empty(), "nothing is set aside");
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_) | CallLog::CopyItems(..)
+        )),
+        "nothing is deleted or copied: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// Fails when: a replaced version that cannot be read (no data for the mock's right file) leaves a
+/// partly filled unit behind, or the sync goes on to delete or overwrite instead of stopping with
+/// the copy error before anything on the right changes (#3088).
+#[test]
+fn sync_apply_job_stops_before_anything_when_a_replaced_version_cannot_be_copied_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = overwrite_tree(50);
+    fs.set_virtual_trash_support(true);
+    // No `set_read_data` for `C:\dst\upd.txt`: reading it for the copy fails.
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("upd.txt", r"C:\dst", 10, 50),
+            file("gone.txt", r"C:\dst", 0, 100),
+        ],
+    );
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!((job.plan.deletes.len(), job.plan.set_asides.len()), (1, 1));
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, _) = run_recording_progress(&job);
+    assert!(res.is_err(), "the sync must stop with an error: {res:?}");
+    assert!(
+        !matches!(res, Err(AppError::VirtualTrashTooLarge { .. })),
+        "the failure is the copy's, not the limit: {res:?}"
+    );
+    assert!(
+        set_aside_entries(&root).is_empty(),
+        "the half-filled unit is discarded"
+    );
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_) | CallLog::CopyItems(..)
+        )),
+        "nothing is deleted or copied: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// Fails when: the deletions failing (after the replaced versions were copied aside) leaves the
+/// unit behind although nothing was overwritten, or the sync goes on to copy (#3088).
+#[test]
+fn sync_apply_job_discards_the_set_aside_when_the_deletions_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("virtual-trash");
+    let fs = overwrite_tree(50);
+    // The deletion goes to `delete_items` (not the Virtual Trash), where it is made to fail.
+    fs.set_virtual_trash_support(false);
+    fs.set_read_data(PathBuf::from(r"C:\dst\upd.txt"), b"old".to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("upd.txt", r"C:\dst", 10, 50),
+            file("gone.txt", r"C:\dst", 0, 100),
+        ],
+    );
+    fs.set_error(PathBuf::from(r"C:\dst\gone.txt"), "locked".to_string());
+    let mut job = apply_job(&fs, SyncMode::Mirror);
+    assert_eq!((job.plan.deletes.len(), job.plan.set_asides.len()), (1, 1));
+    job.virtual_trash = Some(set_aside_policy(&root));
+
+    let (res, _, _) = run_recording_progress(&job);
+    assert!(res.is_err(), "the deletion error is returned: {res:?}");
+    assert!(
+        set_aside_entries(&root).is_empty(),
+        "the unit is discarded: nothing was overwritten"
+    );
+    assert!(
+        !fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::CopyItems(..))),
+        "nothing is copied: {:?}",
+        fs.get_calls()
+    );
 }

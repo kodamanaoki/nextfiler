@@ -2462,6 +2462,7 @@ sync-preview-skipped-links = {" "}(링크 {$count}개 건너뜀)
 sync-preview-unreadable = {" "}/ 폴더 {$count}개를 읽을 수 없어 스캔하지 않았습니다
 sync-preview-unreadable-files = {" "}/ 파일 {$count}개를 읽을 수 없어 내용을 비교하지 않았습니다
 sync-preview-untrashable = {" "}/ 휴지통으로 보낼 수 없어 {$count}개 유지
+sync-preview-overwrite-no-copy = {" "}/ 가상 휴지통이 꺼져 있어 {$count}개를 복사본 없이 덮어씀
 sync-preview-execute = 실행(&R)
 toast-folder-size-no-target = 크기를 측정할 항목이 선택되지 않았습니다
 toast-file-type-summary-none = 요약할 항목이 없습니다

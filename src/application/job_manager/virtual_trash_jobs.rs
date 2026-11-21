@@ -32,6 +32,14 @@
 //! - A failure of the cleanup does not stop the delete (log only). The cleanup is not an operation
 //!   the user asked for.
 //!
+//! # The copy variant (#3088)
+//!
+//! [`copy_into_virtual`] fills a set-aside unit of the same shape by **copying** instead of moving.
+//! A folder sync uses it to keep the right-side versions its mirror is about to overwrite in
+//! place: the right files stay where they are, and the unit can be restored from the restore
+//! screen like any other (a restore onto the newer file goes through the normal conflict
+//! question). It is all or nothing — a failure or cancellation discards the whole unit.
+//!
 //! [`WritableFileSystem::supports_virtual_trash`]: crate::domain::file_system::WritableFileSystem::supports_virtual_trash
 //! [`is_expired`]: crate::domain::virtual_trash::is_expired
 
@@ -76,28 +84,8 @@ pub(super) fn trash_into_virtual(
     hwnd: Option<isize>,
 ) -> (VirtualTrashOutcome, Result<(), AppError>) {
     let none = VirtualTrashOutcome::default();
-    // 1. The limit. Measure it **before moving anything**.
-    match measure_within(fs.as_ref(), paths, policy.max_bytes, ctx) {
-        Ok(true) => {}
-        Ok(false) => {
-            let limit = format!("{} MiB", policy.max_bytes / (1024 * 1024));
-            return (
-                none,
-                Err(AppError::VirtualTrashTooLarge {
-                    names: summarize_names(names.iter()),
-                    limit,
-                }),
-            );
-        }
-        Err(e) => return (none, Err(e)),
-    }
-
-    // 2. Cleanup of expired ones. Finish it before creating the container (so as not to involve
-    // this time's set-aside unit).
-    purge_expired(policy, std::time::SystemTime::now());
-
-    // 3. The container of the set-aside unit and the manifest.
-    let (entry, mut manifest) = match prepare_entry(policy, fs.as_ref(), paths, names) {
+    // 1-3. The limit, the cleanup of expired units, and the container with its manifest.
+    let (entry, mut manifest) = match begin_unit(ctx, policy, fs, paths, names) {
         Ok(v) => v,
         Err(e) => return (none, Err(e)),
     };
@@ -201,6 +189,136 @@ pub(super) fn trash_into_virtual(
     (outcome, result)
 }
 
+/// The first three steps shared by [`trash_into_virtual`] and [`copy_into_virtual`]: measure
+/// against the limit, clean up expired units, and create the container with its manifest. Nothing
+/// is carried before this returns.
+fn begin_unit(
+    ctx: &JobContext,
+    policy: &VirtualTrashPolicy,
+    fs: &Arc<dyn FileSystem>,
+    paths: &[PathBuf],
+    names: &[String],
+) -> Result<(PathBuf, Manifest), AppError> {
+    // 1. The limit. Measure it **before moving anything**.
+    if !measure_within(fs.as_ref(), paths, policy.max_bytes, ctx)? {
+        let limit = format!("{} MiB", policy.max_bytes / (1024 * 1024));
+        return Err(AppError::VirtualTrashTooLarge {
+            names: summarize_names(names.iter()),
+            limit,
+        });
+    }
+
+    // 2. Cleanup of expired ones. Finish it before creating the container (so as not to involve
+    // this time's set-aside unit).
+    purge_expired(policy, std::time::SystemTime::now());
+
+    // 3. The container of the set-aside unit and the manifest.
+    prepare_entry(policy, fs.as_ref(), paths, names)
+}
+
+/// **Copies** `paths` (all items of `fs`) into a new set-aside unit and returns the unit's path
+/// (`None` when `paths` is empty). The sources are left untouched (#3088: the right-side versions
+/// a mirror is about to overwrite are kept here before the in-place overwrite).
+///
+/// It is all or nothing. If the limit is exceeded nothing is created
+/// ([`AppError::VirtualTrashTooLarge`]); if the copy fails, is cancelled, or not every path
+/// landed, the whole unit is permanently deleted from the Virtual Trash folder and an error is
+/// returned — the caller has changed nothing yet, so a half-filled unit would only mislead the
+/// restore screen. `ctx` should be an inner context: its `transfer_undo` / `transfer_report` are
+/// taken and cleared here.
+pub(super) fn copy_into_virtual(
+    ctx: &JobContext,
+    policy: &VirtualTrashPolicy,
+    fs: &Arc<dyn FileSystem>,
+    paths: &[PathBuf],
+    names: &[String],
+    hwnd: Option<isize>,
+) -> Result<Option<PathBuf>, AppError> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let (entry, manifest) = begin_unit(ctx, policy, fs, paths, names)?;
+    let sources: Vec<TransferSource> = paths
+        .iter()
+        .zip(names)
+        .zip(&manifest.items)
+        .flat_map(|((path, name), item)| {
+            TransferSource::all_from(vec![path.clone()], vec![name.clone()], fs)
+                .into_iter()
+                .map(|s| s.with_rel_segments(vec![item.group.to_string()]))
+        })
+        .collect();
+    let job = CopyJob {
+        items: sources,
+        dest: entry.clone(),
+        dest_fs: policy.local_fs.clone(),
+        hwnd,
+        // The set-aside destination is a private local folder, so the permissions stay at the OS
+        // default.
+        acl: Default::default(),
+        // So that items come back with their original times when restored.
+        preserve_dir_timestamps: true,
+        // It copies into a new container, so no collision occurs. If one does, lean toward
+        // asking.
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: policy.verify,
+    };
+    let result = job.execute(ctx);
+    let info = ctx.transfer_undo.borrow_mut().take();
+    // With verification on, a content mismatch or an unreadable copy comes back as an unfinished
+    // row while the source stays in `info`, so the report must be read, not discarded.
+    let report = ctx.transfer_report.borrow_mut().take();
+    let unverified = report.as_ref().map(unfinished_names).unwrap_or_default();
+
+    let missing: Vec<&String> = paths
+        .iter()
+        .zip(names)
+        .filter(|(path, _)| {
+            !info
+                .as_ref()
+                .is_some_and(|i| i.items.iter().any(|(src, _)| same_path(src, path)))
+        })
+        .map(|(_, name)| name)
+        .collect();
+    let error = match result {
+        Err(e) => Some(e),
+        // The job said Ok but some path did not land: the unit would not hold every replaced
+        // version, so it is not trusted. `ItemsNotTransferred` is the existing "these items were
+        // not carried" error of the transfer jobs.
+        Ok(()) if !missing.is_empty() => {
+            Some(AppError::ItemsNotTransferred(summarize_names(missing)))
+        }
+        // The copy landed but did not pass verification (or part of it did not arrive): the
+        // replaced version is not safely kept, so the unit is not trusted either.
+        Ok(()) if !unverified.is_empty() => {
+            Some(AppError::ItemsNotTransferred(summarize_names(&unverified)))
+        }
+        Ok(()) => None,
+    };
+    match error {
+        Some(e) => {
+            discard_local(policy, std::slice::from_ref(&entry));
+            Err(e)
+        }
+        None => Ok(Some(entry)),
+    }
+}
+
+/// The names of the rows a transfer left unfinished (a failed verification included). Empty means
+/// nothing is known to be wrong with the copy.
+pub(super) fn unfinished_names(
+    report: &crate::application::job_manager::TransferReport,
+) -> Vec<String> {
+    report.unfinished.iter().map(|u| u.name.clone()).collect()
+}
+
+/// Permanently deletes a set-aside unit made by [`copy_into_virtual`] whose purpose is gone (the
+/// sync stopped before overwriting anything). A failure is only logged.
+pub(super) fn discard_set_aside_unit(policy: &VirtualTrashPolicy, entry: &Path) {
+    discard_local(policy, &[entry.to_path_buf()]);
+}
+
 /// The spelling at submission time that corresponds to the source `src` of the results.
 fn submitted_spelling<'a>(paths: &'a [PathBuf], src: &Path) -> Option<&'a PathBuf> {
     paths.iter().find(|p| same_path(p, src))
@@ -281,18 +399,31 @@ fn prepare_entry(
         None,
     )?;
 
-    // The number per parent. Assigned in order of appearance.
-    let mut parents: Vec<PathBuf> = Vec::new();
+    // The number per parent, with a further split when names would collide in the local folder.
+    // Items with the same parent share a group, but a group is one local folder
+    // `<unit>\<group>\`: two names that the local file system treats as the same (`a.txt` /
+    // `A.txt` from a case-sensitive FS) would overwrite each other there, so such an item takes
+    // the first group of its parent without a colliding name, or opens a new one.
+    let equivalence = policy.local_fs.name_equivalence();
+    // Per group: its parent and the name keys already assigned to it.
+    let mut groups: Vec<(PathBuf, std::collections::HashSet<String>)> = Vec::new();
     let items: Vec<ManifestItem> = paths
         .iter()
         .zip(names)
         .map(|(path, name)| {
             let (parent, _) = split_child(path);
-            let group = match parents.iter().position(|p| *p == parent) {
-                Some(i) => i,
+            let key = equivalence.name_key(name);
+            let found = groups
+                .iter()
+                .position(|(p, keys)| *p == parent && !keys.contains(&key));
+            let group = match found {
+                Some(i) => {
+                    groups[i].1.insert(key);
+                    i
+                }
                 None => {
-                    parents.push(parent);
-                    parents.len() - 1
+                    groups.push((parent, std::collections::HashSet::from([key])));
+                    groups.len() - 1
                 }
             };
             ManifestItem {

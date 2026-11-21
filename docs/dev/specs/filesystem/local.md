@@ -315,7 +315,11 @@ more is deleted without a question either way. So:
   (the source deletion after a cross-file-system move, Undo removing copies, `UndoLinksJob`) is
   still deleted permanently and silently.
 - Folder sync (#3072) asks `can_move_to_trash` during the scan and keeps (never deletes) a
-  right-only item the Recycle Bin cannot take; the preview shows it as kept.
+  right-only item the Recycle Bin cannot take; the preview shows it as kept. The same check
+  covers the existing right-side file a left-to-right mirror copy would overwrite (#3088): if it
+  cannot go to the Recycle Bin the row is kept, not overwritten (one preview rule). The overwrite
+  itself does not take the deletion route: the old version is copied into the Virtual Trash and
+  the file is overwritten in place (§5.4).
 
 ### 5.3 Results and partial failure
 
@@ -337,7 +341,9 @@ On a UNC path, a network drive or a removable drive (`GetDriveTypeW` is `DRIVE_R
 `DRIVE_REMOVABLE`) the shell would delete permanently. `supports_virtual_trash` answers `true`
 there, and the delete job sets the items aside into NextFiler's Virtual Trash instead of calling
 `delete_items` (#1434; [File Operation Jobs](../../architecture/file_operation_jobs.md#delete-jobs-and-the-virtual-trash-1434)).
-The mirror's deletions of folder sync take the same route (#3072).
+The mirror's deletions of folder sync take the same route (#3072). The right-side versions its
+left-to-right copies overwrite do not: on every drive, local fixed drives included, they are
+**copied** into the Virtual Trash before the in-place overwrite (#3088).
 
 ---
 

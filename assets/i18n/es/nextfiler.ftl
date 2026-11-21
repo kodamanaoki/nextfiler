@@ -2588,6 +2588,7 @@ sync-preview-skipped-links = {" "}(vínculos omitidos: {$count})
 sync-preview-unreadable = {" "}/ carpetas que no se pudieron leer y no se examinaron: {$count}
 sync-preview-unreadable-files = {" "}/ archivos que no se pudieron leer y cuyo contenido no se comparó: {$count}
 sync-preview-untrashable = {" "}/ conservados porque no pueden ir a la Papelera: {$count}
+sync-preview-overwrite-no-copy = {" "}/ sobrescritos sin copia porque la papelera virtual está desactivada: {$count}
 sync-preview-execute = Ejecutar(&R)
 toast-folder-size-no-target = No hay elementos seleccionados para medir
 toast-file-type-summary-none = No hay nada que resumir
