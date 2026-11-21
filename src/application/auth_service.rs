@@ -2346,7 +2346,8 @@ mod restore_tests {
     /// show the service signed in until its first use failed again.
     #[test]
     fn restored_session_rejected_on_first_refresh_clears_storage() {
-        let routes: [(&str, fn(&AuthService) -> bool); 3] = [
+        type Route = fn(&AuthService) -> bool;
+        let routes: [(&str, Route); 3] = [
             ("get_access_token", |svc| svc.get_access_token().is_err()),
             ("force_refresh", |svc| svc.force_refresh().is_err()),
             ("background", |svc| svc.try_background_refresh().is_err()),
@@ -2369,7 +2370,8 @@ mod restore_tests {
     /// keeps the stored token on every route: the refresh token may still be valid (#3173).
     #[test]
     fn restored_session_declined_on_first_refresh_keeps_storage() {
-        let routes: [(&str, fn(&AuthService) -> bool); 3] = [
+        type Route = fn(&AuthService) -> bool;
+        let routes: [(&str, Route); 3] = [
             ("get_access_token", |svc| svc.get_access_token().is_err()),
             ("force_refresh", |svc| svc.force_refresh().is_err()),
             ("background", |svc| svc.try_background_refresh().is_err()),
