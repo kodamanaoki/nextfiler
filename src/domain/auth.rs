@@ -489,8 +489,9 @@ pub trait AuthTokenProvider: Send + Sync {
 /// session ends and the user signs in again, while the stored token is kept.
 #[derive(Debug)]
 pub enum RefreshError {
-    /// The token endpoint definitively refused the refresh token or the client (OAuth
-    /// `invalid_grant` / `invalid_client` / `unauthorized_client`).
+    /// The token endpoint definitively refused the refresh token itself (OAuth `invalid_grant`).
+    /// A refusal of the client (`invalid_client` / `unauthorized_client`) is
+    /// [`Declined`](Self::Declined): the refresh token may work once the client is put right.
     Rejected(AppError),
     /// The token endpoint answered with an error that is neither a definitive refusal nor a
     /// temporary one; retrying the same request will not succeed (#3173).
@@ -535,6 +536,37 @@ pub trait TokenStorage: Send + Sync {
     fn save(&self, token: &AuthToken) -> Result<(), AppError>;
     fn load(&self) -> Result<Option<AuthToken>, AppError>;
     fn clear(&self) -> Result<(), AppError>;
+
+    /// Clears the storage **only while it holds `refresh_token`**, and says whether it did
+    /// (#3174). For a refresh token the endpoint refused: the storage may be shared with other
+    /// instances, and one of them may have refreshed and stored a working token meanwhile.
+    ///
+    /// The default checks and clears without excluding a concurrent [`save`](Self::save); a
+    /// storage shared across processes overrides it to run both under one lock with `save`.
+    fn clear_if_refresh_token(&self, refresh_token: &str) -> Result<bool, AppError> {
+        let holds = self
+            .load()?
+            .is_some_and(|t| t.refresh_token.as_deref() == Some(refresh_token));
+        if holds {
+            self.clear()?;
+        }
+        Ok(holds)
+    }
+
+    /// Clears the storage while the stored token still satisfies `still`, **without waiting** for
+    /// another instance that holds the storage, and says whether it did (#3174 review). For the
+    /// restore at startup, which runs before the first window: a dead token left there is cleared
+    /// at a later startup instead of holding this one up.
+    ///
+    /// The default never waits (it has nothing to wait for); a storage shared across processes
+    /// overrides it to give up when its lock is taken.
+    fn clear_if_unlocked(&self, still: &dyn Fn(&AuthToken) -> bool) -> Result<bool, AppError> {
+        let holds = self.load()?.is_some_and(|t| still(&t));
+        if holds {
+            self.clear()?;
+        }
+        Ok(holds)
+    }
 }
 
 mod system_time_serde {

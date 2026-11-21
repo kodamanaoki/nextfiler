@@ -2,6 +2,11 @@ use crate::domain::auth::{AuthToken, TokenStorage};
 use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::credential::DpapiCredentialStore;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+};
+use windows::core::PCWSTR;
 
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
 pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
@@ -24,6 +29,79 @@ pub const STORAGE_KEY_PCLOUD: &str = "pcloud_token";
 /// sign-ins are preserved.
 pub struct DpapiTokenStorage {
     store: DpapiCredentialStore,
+    /// The name of the cross-process lock of this key (NUL-terminated UTF-16); see
+    /// [`StorageLock`].
+    lock_name: Vec<u16>,
+}
+
+/// A named mutex held around **every write** of one key's file — a save, a clear, the write-back
+/// of the legacy-format migration — and around the check-and-clear of a refused refresh token
+/// (#3174 review).
+///
+/// The file is shared by every NextFiler instance (`%APPDATA%\nextfiler`). A refused refresh
+/// clears it only while it still holds the refused refresh token
+/// ([`TokenStorage::clear_if_refresh_token`]); without a lock shared with every write, another
+/// instance could store the token its own refresh just brought back between that check and the
+/// clear, and the clear would delete a working sign-in (with Box's single-use refresh tokens, that
+/// other refresh is what gets this one refused).
+///
+/// The wait has no time limit: a write that went on without the lock would reopen exactly that
+/// gap. A holder keeps the lock only for one file read or write, and a holder that exits abandons
+/// it (the next one takes it), so only a process suspended while holding it can hold up the others.
+/// The kernel mutex is recursive per thread, so a load inside the check (which may migrate the
+/// legacy format, a write) does not deadlock.
+struct StorageLock(HANDLE);
+
+impl StorageLock {
+    /// Takes the lock named `name`, waiting for its holder; `None` only if it cannot be created.
+    fn acquire(name: &[u16]) -> Option<Self> {
+        Self::acquire_within(name, INFINITE)
+    }
+
+    /// Takes the lock named `name` only if it is free now (or already held by this thread);
+    /// `None` if another holder has it. For the reads on the startup path (#3174 review).
+    fn try_acquire(name: &[u16]) -> Option<Self> {
+        Self::acquire_within(name, 0)
+    }
+
+    fn acquire_within(name: &[u16], timeout_ms: u32) -> Option<Self> {
+        let handle = match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+            Ok(h) => h,
+            Err(e) => {
+                log::warn!("Token storage lock could not be created: {e}");
+                return None;
+            }
+        };
+        let waited = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        // An abandoned mutex (its holder exited mid-write) is owned now; the file is rewritten as a
+        // whole, so there is no half state to repair.
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            Some(Self(handle))
+        } else {
+            if timeout_ms != 0 {
+                log::warn!("Token storage lock could not be waited for ({waited:?})");
+            }
+            let _ = unsafe { CloseHandle(handle) };
+            None
+        }
+    }
+}
+
+impl Drop for StorageLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// The lock name of `key`: one per file, in this session's namespace.
+fn lock_name(key: &str) -> Vec<u16> {
+    format!("Local\\NextFiler.TokenStorage.{key}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 impl Default for DpapiTokenStorage {
@@ -40,6 +118,7 @@ impl DpapiTokenStorage {
     pub fn with_key(key: &str) -> Self {
         Self {
             store: DpapiCredentialStore::with_key(key),
+            lock_name: lock_name(key),
         }
     }
 
@@ -76,6 +155,9 @@ impl DpapiTokenStorage {
 
 impl TokenStorage for DpapiTokenStorage {
     fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+        // Only a lock that cannot even be created lets a save go on without it: losing a fresh
+        // sign-in would be worse than the race.
+        let _lock = StorageLock::acquire(&self.lock_name);
         self.store.save(&Credential::Oauth(token.clone()))
     }
 
@@ -86,15 +168,64 @@ impl TokenStorage for DpapiTokenStorage {
         let Some((token, needs_migration)) = Self::parse_token_bytes(&bytes)? else {
             return Ok(None);
         };
-        // If it was the legacy format, write it back in the new format (Credential::Oauth) (lazy migration).
-        if needs_migration && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
+        if !needs_migration {
+            return Ok(Some(token));
+        }
+        // The legacy format is written back in the new one (Credential::Oauth) (lazy migration) —
+        // under the lock, and only if the file **still** holds the legacy token once the lock is
+        // had (#3174 review): another instance may have stored a new token or cleared a refused
+        // one since the read above, and writing the old one back would overwrite the new token or
+        // bring the cleared one back. A load must not wait (the restore at startup reads before the
+        // first window): when another instance holds the lock, the token read above is returned
+        // and the migration is left for a later load.
+        let Some(_lock) = StorageLock::try_acquire(&self.lock_name) else {
+            return Ok(Some(token));
+        };
+        let Some(bytes) = self.store.load_bytes()? else {
+            return Ok(None);
+        };
+        let Some((token, still_legacy)) = Self::parse_token_bytes(&bytes)? else {
+            return Ok(None);
+        };
+        if still_legacy && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
             log::warn!("Failed to migrate legacy OAuth token to Credential format: {e}");
         }
         Ok(Some(token))
     }
 
     fn clear(&self) -> Result<(), AppError> {
+        let _lock = StorageLock::acquire(&self.lock_name);
         self.store.delete()
+    }
+
+    /// The check and the clear run under the lock every [`save`](Self::save) takes, so a token
+    /// another instance stores meanwhile is either cleared before it lands (and then lands) or
+    /// seen by the check and kept. Without the lock nothing is cleared.
+    fn clear_if_refresh_token(&self, refresh_token: &str) -> Result<bool, AppError> {
+        let Some(_lock) = StorageLock::acquire(&self.lock_name) else {
+            return Ok(false);
+        };
+        let holds = self
+            .load()?
+            .is_some_and(|t| t.refresh_token.as_deref() == Some(refresh_token));
+        if holds {
+            self.store.delete()?;
+        }
+        Ok(holds)
+    }
+
+    /// Gives up at once when another instance holds the lock (the restore at startup must not wait
+    /// for it); otherwise the check and the clear run under it, as in
+    /// [`clear_if_refresh_token`](Self::clear_if_refresh_token).
+    fn clear_if_unlocked(&self, still: &dyn Fn(&AuthToken) -> bool) -> Result<bool, AppError> {
+        let Some(_lock) = StorageLock::try_acquire(&self.lock_name) else {
+            return Ok(false);
+        };
+        let holds = self.load()?.is_some_and(|t| still(&t));
+        if holds {
+            self.store.delete()?;
+        }
+        Ok(holds)
     }
 }
 
@@ -225,6 +356,7 @@ mod tests {
 
         let storage = DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(path.clone()),
+            lock_name: lock_name("test-legacy-migration"),
         };
         // It must be readable.
         assert_eq!(storage.load().unwrap(), Some(sample_token()));
@@ -235,5 +367,118 @@ mod tests {
             serde_json::from_slice::<Credential>(&bytes).unwrap(),
             Credential::Oauth(_)
         ));
+    }
+
+    /// The lock of one key is held across threads and processes alike (a kernel mutex): while
+    /// one holder has it, another waits, and gets it once it is released (#3174 review).
+    #[test]
+    fn storage_lock_excludes_another_holder_until_released() {
+        let name = lock_name(&format!("test-lock-{}", std::process::id()));
+        let held = StorageLock::acquire(&name).expect("first holder");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter_name = name.clone();
+        let waiter = std::thread::spawn(move || {
+            let lock = StorageLock::acquire(&waiter_name);
+            tx.send(lock.is_some()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the second holder got the lock while the first held it"
+        );
+
+        drop(held);
+        assert!(
+            rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .unwrap(),
+            "the second holder did not get the lock after the release"
+        );
+        waiter.join().unwrap();
+    }
+
+    /// The check-and-clear against a real file: another token is kept, the refused one is cleared.
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_clear_if_refresh_token_with_real_dpapi() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DpapiTokenStorage {
+            store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
+            lock_name: lock_name(&format!("test-clear-if-{}", std::process::id())),
+        };
+        storage.save(&sample_token()).unwrap();
+
+        assert!(!storage.clear_if_refresh_token("another-rt").unwrap());
+        assert_eq!(storage.load().unwrap(), Some(sample_token()));
+        assert!(storage.clear_if_refresh_token("rt").unwrap());
+        assert_eq!(storage.load().unwrap(), None);
+    }
+
+    /// While another instance holds the lock, a load neither waits for it nor writes the legacy
+    /// token back (#3174 review): the restore at startup reads before the first window. The token
+    /// that instance stores meanwhile is kept, and a later load migrates what is there.
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_load_does_not_wait_or_write_back_while_another_holds_the_lock_with_real_dpapi() {
+        use crate::infrastructure::dpapi_crypto;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.dat");
+        let name = lock_name(&format!("test-migration-{}", std::process::id()));
+        let legacy_json = serde_json::to_vec(&sample_token()).unwrap();
+        std::fs::write(&path, dpapi_crypto::encrypt(&legacy_json).unwrap()).unwrap();
+        let storage_at = |path: &std::path::Path, name: &[u16]| DpapiTokenStorage {
+            store: DpapiCredentialStore::with_path(path.to_path_buf()),
+            lock_name: name.to_vec(),
+        };
+
+        // "Another instance" holds the lock; the load on another thread must return meanwhile.
+        let held = StorageLock::acquire(&name).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = {
+            let storage = storage_at(&path, &name);
+            std::thread::spawn(move || tx.send(storage.load().unwrap()).unwrap())
+        };
+        let read = rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the load waited for the lock");
+        reader.join().unwrap();
+        assert_eq!(read, Some(sample_token()));
+
+        // The holder stores a newer token: no write-back of the legacy one lands over it.
+        let newer = AuthToken {
+            access_token: "newer-at".to_string(),
+            refresh_token: Some("newer-rt".to_string()),
+            ..sample_token()
+        };
+        DpapiCredentialStore::with_path(path.clone())
+            .save(&Credential::Oauth(newer.clone()))
+            .unwrap();
+        drop(held);
+        assert_eq!(storage_at(&path, &name).load().unwrap(), Some(newer));
+    }
+
+    /// The restore's clear of a dead token gives up while another instance holds the lock, and
+    /// clears once it is free (#3174 review).
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_clear_if_unlocked_gives_up_while_another_holds_the_lock_with_real_dpapi() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = lock_name(&format!("test-clear-unlocked-{}", std::process::id()));
+        let storage = std::sync::Arc::new(DpapiTokenStorage {
+            store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
+            lock_name: name.clone(),
+        });
+        storage.save(&sample_token()).unwrap();
+
+        let held = StorageLock::acquire(&name).unwrap();
+        let other = std::sync::Arc::clone(&storage);
+        let busy = std::thread::spawn(move || other.clear_if_unlocked(&|_| true).unwrap())
+            .join()
+            .unwrap();
+        assert!(!busy, "cleared while another held the lock");
+        drop(held);
+
+        assert!(storage.clear_if_unlocked(&|_| true).unwrap());
+        assert_eq!(storage.load().unwrap(), None);
     }
 }
