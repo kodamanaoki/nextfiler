@@ -7,6 +7,7 @@ use crate::domain::timestamp_shift::TimestampShift;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::property_dialog::PropertyDialog;
 use crate::presentation::dialogs::timestamp_dialog::{TimestampChangeSpec, TimestampDialog};
+use crate::presentation::windows::window_state::file_execute_controller::ShellLaunch;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::undo_controller::{
     AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
@@ -129,19 +130,31 @@ impl FilePropertiesController {
     /// For an FS without shell capability (cloud / connection / inside an archive) it **does not
     /// stay unresponsive** but reports "unsupported" in a toast, and it also reports a failed
     /// launch instead of swallowing it (#1123).
+    ///
+    /// **The shell is not called here** (#3170). Every caller holds `&mut WindowState`, and
+    /// `ShellExecuteExW` dispatches the messages posted to this thread during the *Properties*
+    /// verb even though it shows nothing modal (measured on 2026-11-21: 1,242 to 23,179 deliveries
+    /// in a 7 to 67 ms call), so a posted `WM_CLOSE` would free the state under the borrow. The
+    /// call is posted ([`ShellLaunch::Properties`]) and made with no borrow; the capability is
+    /// checked here first because the "unsupported" toast needs the state.
     fn show_path_properties(
         state: &mut WindowState,
         fs: &Arc<dyn FileSystem>,
         path: PathBuf,
         window: HWND,
     ) {
-        let Some(shell_fs) = fs.as_shell_actionable() else {
+        if fs.as_shell_actionable().is_none() {
             Self::toast_warn(state, crate::fl!("toast-properties-unsupported"));
             return;
-        };
-        if let Err(e) = shell_fs.show_properties(&path, Some(window.0 as isize)) {
-            Self::notify_error(window, &e);
         }
+        // Nothing to clean up when the post fails: it carries only the FS and the path.
+        super::FileExecuteController::post_shell_launch(
+            window,
+            ShellLaunch::Properties {
+                fs: fs.clone(),
+                target: path,
+            },
+        );
     }
 
     /// The attribute-change dialog (`A` key, #939). Changes in bulk, with 3 states, the attributes
@@ -1083,6 +1096,70 @@ mod tests {
         );
     }
 
+    /// #3170: the property sheet is opened **after every entry point has returned**, i.e. with no
+    /// borrow of `WindowState` alive.
+    ///
+    /// `ShellExecuteExW` dispatches the messages posted to the calling thread during the
+    /// *Properties* verb (measured: over a thousand deliveries in a 7 ms call), so a posted
+    /// `WM_CLOSE` would free the state that the entry point still held. The hook runs inside the
+    /// shell call and notes whether the entry point had already returned; a synchronous call made
+    /// under the borrow, as before #3170, runs it before that.
+    #[test]
+    fn the_property_sheet_is_opened_after_the_entry_point_returned() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Entry = fn(&mut WindowState, HWND);
+        let entries: [(&str, Entry); 3] = [
+            ("list", |s, w| {
+                FilePropertiesController::handle_show_file_properties(s, 0, w)
+            }),
+            ("tree", |s, w| {
+                FilePropertiesController::handle_show_tree_properties(s, w)
+            }),
+            ("ipc", |s, w| {
+                FilePropertiesController::handle_show_arg_properties(s, Path::new("C:\\dir"), w)
+            }),
+        ];
+        for (name, entry) in entries {
+            let returned = Arc::new(AtomicBool::new(false));
+            let seen_inside = Arc::new(std::sync::Mutex::new(None::<bool>));
+            let hook = {
+                let returned = returned.clone();
+                let seen_inside = seen_inside.clone();
+                move || *seen_inside.lock().unwrap() = Some(returned.load(Ordering::SeqCst))
+            };
+            let pane_fs = Arc::new(
+                MockFileSystem::new(vec!["C:\\dir"])
+                    .shell_actionable()
+                    .on_shell_dialog(hook),
+            );
+            let (mut state, _local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
+            focus_single_item(&mut state, file_item("dir", "C:\\dir"));
+            select_single_tree_node(
+                &mut state,
+                VirtualPath::from_physical(PathBuf::from("C:\\dir")),
+                file_item("dir", "C:\\dir"),
+            );
+
+            with_modal_pump(&mut state, |s, w| {
+                entry(s, w);
+                returned.store(true, Ordering::SeqCst);
+            });
+
+            assert_eq!(
+                shown_properties(&pane_fs),
+                vec![PathBuf::from("C:\\dir")],
+                "{name}: the property sheet was not opened"
+            );
+            assert_eq!(
+                *seen_inside.lock().unwrap(),
+                Some(true),
+                "{name}: the shell was called before the entry point returned (under its borrow \
+                 of `WindowState`)"
+            );
+        }
+    }
+
     /// #1123: If launching the property sheet fails, it is reported, not swallowed.
     ///
     /// With `toast_manager` unset, `ErrorPresenter` falls back to a dialog, so "whether a
@@ -1122,7 +1199,9 @@ mod tests {
             file_item("dir", "C:\\dir"),
         );
 
-        FilePropertiesController::handle_show_tree_properties(&mut state, null_window());
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_tree_properties(s, w)
+        });
 
         assert_eq!(
             shown_properties(&pane_fs),
@@ -1544,11 +1623,9 @@ mod tests {
         let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\a.txt"]).shell_actionable());
         let (mut state, local_fs, _dialogs) = state_with_distinct_local_fs(pane_fs.clone());
 
-        FilePropertiesController::handle_show_arg_properties(
-            &mut state,
-            Path::new("C:\\a.txt"),
-            null_window(),
-        );
+        with_modal_pump(&mut state, |s, w| {
+            FilePropertiesController::handle_show_arg_properties(s, Path::new("C:\\a.txt"), w)
+        });
 
         assert_eq!(
             shown_properties(&pane_fs),

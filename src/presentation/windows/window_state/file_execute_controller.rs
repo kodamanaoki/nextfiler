@@ -242,15 +242,14 @@ fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<
 /// and waits in a nested message loop on the calling thread — measured on 2026-11-15 for the
 /// default verb (`.bat`) and for the `edit` verb (`.bat` / `.vbs`). Closing the main window
 /// inside it frees the `WindowState` before the call returns, so the call is made with no borrow.
-/// The *Properties* verb is not here: its sheet is modeless and the call returns at once
-/// (measured the same day, 74 ms with the sheet still open).
 ///
 /// The warning is not the only way in (#3082): `ShellExecuteExW` dispatches the messages posted to
 /// the calling thread even when it shows nothing — measured on 2026-11-21 with the `edit` verb of
 /// a `.bat` without the Mark of the Web (`NOTEPAD.EXE %1`), 202 posted messages delivered during
-/// an 85 ms call. This undoes the reason the *Properties* verb was left out above: returning in
-/// 74 ms is time enough for the same dispatch. Its call under the borrow is not re-examined here
-/// and remains a known gap.
+/// an 85 ms call. The *Properties* verb, whose sheet is modeless and whose call returns at once,
+/// was left out by #3073 for that reason, and is here since #3170: measured the same day, 1,242 to
+/// 23,179 posted messages delivered during a 7 to 67 ms call (a file, a folder, a drive root, the
+/// Recycle Bin).
 ///
 /// **The target is fixed at the time of the press.**
 pub enum ShellLaunch {
@@ -272,6 +271,12 @@ pub enum ShellLaunch {
     /// window state, so that a window destroyed with this post still queued does not leave the
     /// fetched copy behind (a discarded post would never drop what it owned).
     RemoteEdit(super::remote_edit_controller::RemoteEditId),
+    /// The OS property sheet of an item (`I` in the list or the tree, IPC `ShowItemProperties`,
+    /// #3170). `target` is already in the form the FS takes (the boundary form, #963).
+    Properties {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        target: std::path::PathBuf,
+    },
 }
 
 /// The reasons `E` (edit) cannot open (#1886 / #1490).
@@ -467,8 +472,8 @@ impl FileExecuteController {
         )
     }
 
-    /// Hands an item to the shell to open or edit it (the delivery target of
-    /// [`ModalDialogKind::ShellLaunch`], #3073).
+    /// Hands an item to the shell to open or edit it, or to show its property sheet (the delivery
+    /// target of [`ModalDialogKind::ShellLaunch`], #3073 / #3170).
     ///
     /// For a file with the Mark of the Web the shell's security warning runs **a nested message
     /// loop on this thread**, in which `WM_CLOSE` is processed: `DestroyWindow` → `WM_DESTROY`
@@ -557,6 +562,21 @@ impl FileExecuteController {
                 // was not posted and a failed or declined one did not stop the sequence; reporting
                 // it as not launched here would stop it as "after the dialog" for a dialog that
                 // was never shown. A real failure is reported by its own notification.
+                (true, None, false)
+            }
+            ShellLaunch::Properties { fs, target } => {
+                // A failure is reported with no state. For a command sequence this delivery
+                // always counts as done (there is no cancel: the sheet is modeless); a failure
+                // still stops the sequence, through the delivery of its error notification — a
+                // counted modal that closes without starting anything, as before #3170, when the
+                // call was synchronous. The focus is not moved (as before; the sheet takes it).
+                let result = match fs.as_shell_actionable() {
+                    Some(shell_fs) => shell_fs.show_properties(&target, hwnd),
+                    None => Err(AppError::ExternalOpenUnavailable),
+                };
+                if let Err(error) = result {
+                    Self::notify_error(window, &error);
+                }
                 (true, None, false)
             }
         };
