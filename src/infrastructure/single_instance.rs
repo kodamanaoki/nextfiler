@@ -544,6 +544,15 @@ pub fn command_from_args() -> (IpcCommand, LaunchSwitches, Vec<String>) {
 /// The testable body of [`command_from_args`]. `unreachable_host` is asked only for network paths
 /// (the decision and the host name come from one resolution); a `Some(host)` is recorded and
 /// treated as `Reachability::Unreachable` by [`arg_is_dir`].
+///
+/// A network argument with an archive-extension component is asked **whatever the command**
+/// (#3171). The receiving window decides whether that component is an archive file, on its UI
+/// thread, and it skips the lookup only for a host already known to be unreachable
+/// (`LocalSchemeProvider::is_archive_file`). `--new-window` never reaches [`arg_is_dir`], and
+/// `ShowItems` stops asking at the first file, so without this the receiving window would spend
+/// the probe budget itself — on a running window, as a stall. Asked here, a second instance pays
+/// the budget and hands the verdict over with the other hosts. A network argument without such a
+/// component is not asked for `--new-window`: its listing already checks on the worker.
 fn classify_args_with(
     paths: Vec<PathBuf>,
     switches: LaunchSwitches,
@@ -553,30 +562,38 @@ fn classify_args_with(
 ) -> (IpcCommand, Vec<String>) {
     use crate::infrastructure::network_reachability::Reachability;
     let hosts = std::cell::RefCell::new(Vec::<String>::new());
+    let check = |p: &Path| match unreachable_host(p) {
+        Some(host) => {
+            let mut hosts = hosts.borrow_mut();
+            // An empty host (the mapping came off mid-probe) carries nothing to seed.
+            if !host.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                hosts.push(host);
+            }
+            Reachability::Unreachable
+        }
+        None => Reachability::Unknown,
+    };
+    for path in paths
+        .iter()
+        .filter(|p| is_network(p) && has_archive_component(p))
+    {
+        check(path);
+    }
     let command = classify_paths_with(
         paths,
-        |p| {
-            arg_is_dir(
-                p,
-                is_network(p),
-                |p| match unreachable_host(p) {
-                    Some(host) => {
-                        let mut hosts = hosts.borrow_mut();
-                        // An empty host (the mapping came off mid-probe) carries nothing to seed.
-                        if !host.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-                        {
-                            hosts.push(host);
-                        }
-                        Reachability::Unreachable
-                    }
-                    None => Reachability::Unknown,
-                },
-                &is_dir,
-            )
-        },
+        |p| arg_is_dir(p, is_network(p), &check, &is_dir),
         switches,
     );
     (command, hosts.into_inner())
+}
+
+/// Whether any component of `path` has an archive extension — the components the receiving side
+/// asks the file system about ([`VirtualPath::from_physical_resolving_archives`] cuts off by
+/// extension first).
+fn has_archive_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        crate::domain::archive_provider::is_archive_extension(&c.as_os_str().to_string_lossy())
+    })
 }
 
 /// Whether to treat an argv path as a folder (#1376).
@@ -681,6 +698,64 @@ mod tests {
         );
         assert!(hosts.is_empty());
         assert!(matches!(cmd, IpcCommand::ShowItems(_)));
+    }
+
+    /// A network argument with an archive component is asked about whatever the command, so a
+    /// running window that receives it finds the verdict cached instead of probing on its UI
+    /// thread (#3171): `--new-window` never asks `is_dir`, and `ShowItems` stops at the first file.
+    /// Other arguments of `--new-window` are not asked — their listing checks on the worker.
+    ///
+    /// Fails when: the archive pre-check in `classify_args_with` is removed (`h1` / `h2` are
+    /// missing), or it asks every network argument (`plain` is asked).
+    #[test]
+    fn classify_probes_network_archive_arguments() {
+        let host_of = |p: &Path| {
+            p.to_string_lossy()
+                .trim_start_matches('\\')
+                .split('\\')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let lookup = |p: &Path| {
+            asked.borrow_mut().push(host_of(p));
+            Some(host_of(p))
+        };
+        let is_network = |p: &Path| p.to_string_lossy().starts_with(r"\\");
+
+        let (cmd, hosts) = classify_args_with(
+            vec![
+                PathBuf::from(r"\\h1\share\a.zip"),
+                PathBuf::from(r"\\plain\share\dir"),
+                PathBuf::from(r"C:\work\b.zip"),
+            ],
+            LaunchSwitches {
+                new_window: true,
+                ..Default::default()
+            },
+            is_network,
+            lookup,
+            |_| panic!("--new-window never asks is_dir"),
+        );
+        assert!(matches!(cmd, IpcCommand::NewWindow(_)));
+        assert_eq!(hosts, vec!["h1".to_string()]);
+        assert_eq!(*asked.borrow(), vec!["h1".to_string()]);
+
+        // `ShowItems`: the first argument is a file, so `all` stops before the second one.
+        asked.borrow_mut().clear();
+        let (cmd, hosts) = classify_args_with(
+            vec![
+                PathBuf::from(r"C:\work\notes.txt"),
+                PathBuf::from(r"\\h2\share\a.zip\y.txt"),
+            ],
+            LaunchSwitches::default(),
+            is_network,
+            lookup,
+            |_| false,
+        );
+        assert!(matches!(cmd, IpcCommand::ShowItems(_)));
+        assert_eq!(hosts, vec!["h2".to_string()]);
     }
 
     /// An unreachable network argument is treated as a folder without touching `is_dir`.
