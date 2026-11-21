@@ -368,7 +368,7 @@ impl RemoteEditController {
                     .map(Some)
                 });
                 if let Some(started) = started {
-                    Self::register(state, started);
+                    Self::register(state, window, started);
                 }
             }
             None => FileExecuteController::post_shell_launch(
@@ -529,11 +529,21 @@ impl RemoteEditController {
     /// Registers a started session with the window and tells the user. A session that is never
     /// registered (the window was closed while the shell ran) goes through the `Drop` of
     /// [`ActiveRemoteEdit`], the same as closing the window during an edit.
-    pub(crate) fn register(state: &mut WindowState, started: StartedRemoteEdit) {
-        let StartedRemoteEdit { id, edit } = started;
+    ///
+    /// The watch runs from before the launch, but a save notification it posts **before this
+    /// registration** finds no session in [`Self::on_saved`] and is dropped — the shell's call
+    /// dispatches posted messages while it runs (#3082), and a slow handler (DDE) can outlast the
+    /// debounce wait. So the copy is read once here: a save already made is asked about now, not
+    /// left to the next save or the editor's exit.
+    pub(crate) fn register(state: &mut WindowState, window: HWND, started: StartedRemoteEdit) {
+        let StartedRemoteEdit { id, mut edit } = started;
         let message = crate::fl!("toast-remote-edit-started", name = edit.name.as_str());
+        let early_save = hash_file(&edit.local).map(|hash| edit.session.on_saved(hash));
         state.ui.remote_edits.active.insert(id, edit);
         Self::show_toast(state, ToastOptions::info(message));
+        if let Some(SaveDecision::Ask(hash)) = early_save {
+            Self::post_ask(window, id, hash);
+        }
     }
 
     /// The temporary copy was saved (posted from the watcher thread).
@@ -926,6 +936,92 @@ mod tests {
                 assert_eq!(active, 1, "the open window should get the session");
                 assert!(session_dir.exists(), "a running session keeps its copy");
             }
+        }
+    }
+
+    /// A window closed after the launch was posted but before it was delivered never reaches the
+    /// shell, and the launch's folder is removed (`run_shell_launch`'s first stage, #3082).
+    ///
+    /// **Fails when**: the first stage stops dropping the launch (the folder stays until the
+    /// startup sweep) or calls the shell for a window that is gone.
+    #[test]
+    fn a_window_closed_before_the_posted_launch_removes_the_folder() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::modal_pump::{simulate_window_destroyed, with_modal_pump};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pending, session_dir) = fetched(dir.path(), None);
+        let mut state = create_test_state();
+        let shell_calls = Rc::new(Cell::new(0));
+
+        let hook = {
+            let shell_calls = shell_calls.clone();
+            move |_: &Path| {
+                shell_calls.set(shell_calls.get() + 1);
+                Ok(None)
+            }
+        };
+        test_edit_verb::with(hook, || {
+            with_modal_pump(&mut state, |s, w| {
+                RemoteEditController::on_fetch_complete(s, w, pending, &Ok(()));
+                // The window goes before the queue reaches the posted launch.
+                simulate_window_destroyed();
+            })
+        });
+
+        assert_eq!(
+            shell_calls.get(),
+            0,
+            "the shell was called for a closed window"
+        );
+        assert!(state.ui.remote_edits.active.is_empty());
+        assert!(
+            !session_dir.exists(),
+            "the undelivered launch left its folder"
+        );
+    }
+
+    /// A save made while the shell's call was still running is asked about at registration
+    /// (#3082 self-review). The watch is set up before the launch, but its notification arrives
+    /// before the session is registered and `on_saved` drops it; the registration reads the copy
+    /// once so that the save is not left waiting for the next one or the editor's exit. An
+    /// untouched copy asks nothing (the control).
+    ///
+    /// **Fails when**: the registration stops reading the copy (the early save is asked about
+    /// only later, or never with an editor that hands over and keeps running).
+    #[test]
+    fn a_save_made_during_the_launch_is_asked_about_at_registration() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::modal_pump::with_modal_pump;
+
+        for saved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pending, _session_dir) = fetched(dir.path(), None);
+            let (mut state, dialogs) =
+                create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+
+            test_edit_verb::with(
+                move |local: &Path| {
+                    if saved {
+                        std::fs::write(local, b"edited while the shell ran").unwrap();
+                    }
+                    Ok(None)
+                },
+                || {
+                    with_modal_pump(&mut state, |s, w| {
+                        RemoteEditController::on_fetch_complete(s, w, pending, &Ok(()))
+                    })
+                },
+            );
+
+            assert_eq!(state.ui.remote_edits.active.len(), 1, "saved={saved}");
+            assert_eq!(
+                dialogs.confirm_calls.lock().unwrap().len(),
+                usize::from(saved),
+                "saved={saved}: the write-back question does not match"
+            );
         }
     }
 

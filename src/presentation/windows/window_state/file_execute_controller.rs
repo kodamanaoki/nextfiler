@@ -248,7 +248,9 @@ fn first_failure(results: impl Iterator<Item = Result<(), AppError>>) -> Result<
 /// The warning is not the only way in (#3082): `ShellExecuteExW` dispatches the messages posted to
 /// the calling thread even when it shows nothing — measured on 2026-11-21 with the `edit` verb of
 /// a `.bat` without the Mark of the Web (`NOTEPAD.EXE %1`), 202 posted messages delivered during
-/// an 85 ms call.
+/// an 85 ms call. This undoes the reason the *Properties* verb was left out above: returning in
+/// 74 ms is time enough for the same dispatch. Its call under the borrow is not re-examined here
+/// and remains a known gap.
 ///
 /// **The target is fixed at the time of the press.**
 pub enum ShellLaunch {
@@ -538,23 +540,26 @@ impl FileExecuteController {
             ShellLaunch::RemoteEdit(launch) => {
                 // The watch, the launch and the cleanup of a failure or a cancel need no state.
                 remote_edit = super::RemoteEditController::start_by_edit_verb(window, *launch);
-                (remote_edit.is_some(), None, false)
+                // Always "accomplished" for a command sequence (#1536): the step's work was the
+                // fetch job, whose outcome the sequence already counts. Before #3082 the launch
+                // was not posted and a failed or declined one did not stop the sequence; reporting
+                // it as not launched here would stop it as "after the dialog" for a dialog that
+                // was never shown. A real failure is reported by its own notification.
+                (true, None, false)
             }
         };
         // --- 3. After the shell returned: take the borrow again ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             // A started remote edit is dropped unregistered, as when the window closes during an
             // edit (its `Drop` stops the watch and keeps a copy with unsaved changes).
-            log::info!(
-                "the window was closed during the shell's security warning; skipping the follow-up"
-            );
+            log::info!("the window was closed during the shell call; skipping the follow-up");
             return;
         };
         if launched {
             super::CommandSequenceController::on_modal_accomplished(state);
         }
         if let Some(started) = remote_edit {
-            super::RemoteEditController::register(state, started);
+            super::RemoteEditController::register(state, window, started);
         }
         if let Some(message) = toast {
             super::RemoteOpenController::show_opened_toast(state, message);
