@@ -238,18 +238,27 @@ impl AuthService {
     /// meanwhile (#3151).
     ///
     /// A `Rejected` refresh (`invalid_grant`, ...) also **clears the storage** (#3174): it proves
-    /// the stored refresh token dead, and since the restore at startup no longer refreshes (it
+    /// the refused refresh token dead, and since the restore at startup no longer refreshes (it
     /// loads the stored token as it is), the running refreshes are the only place that learns of
     /// it; kept on disk, every startup would show the service as signed in until its first use
     /// failed again. A `Declined` one keeps the storage: the refresh token may still be valid
-    /// (#3173). The storage is cleared under the token lock, so a sign-in stored meanwhile (also
-    /// under it) is never cleared.
+    /// (#3173).
     ///
-    /// A failure forced by `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` drops only the memory: the
-    /// refresh token was never sent, and the storage is the real sign-in shared by every instance.
+    /// Only **the refused refresh token** is cleared: the storage is shared by every instance
+    /// (`%APPDATA%\nextfiler`), and another one may have refreshed meanwhile and stored a token
+    /// that works — with a single-use refresh token (Box) that is exactly what makes this one's
+    /// refresh token refused. So the storage is read first and cleared only while it still holds
+    /// `refused_refresh_token`. In this process the check and the clear run under the token lock,
+    /// like every write of the storage, so a sign-in stored meanwhile is never cleared; across
+    /// processes a save landing between the read and the clear is not excluded.
+    ///
+    /// `refused_refresh_token` is `None` when no refresh token was sent — a failure forced by
+    /// `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG`: only the memory is dropped, since the storage is
+    /// the real sign-in.
     fn drop_refused(
         &self,
         refreshed: &str,
+        refused_refresh_token: Option<&str>,
         failure: RefreshError,
     ) -> Result<Option<AppError>, AppError> {
         let dead = failure.is_rejected();
@@ -259,16 +268,31 @@ impl AuthService {
             return Ok(None);
         }
         *guard = None;
-        if !dead {
+        match refused_refresh_token {
             // Declined: the session ends, the stored sign-in stays.
-        } else if debug_refresh_forced_to_fail() {
-            log::warn!("Refused refresh forced by the debug flag: the storage is kept");
-        } else {
-            log::warn!(
-                "{:?} token refresh was refused; clearing the stored token",
-                self.config_snapshot().service_type
-            );
-            let _ = self.storage.clear();
+            _ if !dead => {}
+            None => log::warn!("Refused refresh forced by the debug flag: the storage is kept"),
+            Some(refused) => {
+                let stored_is_refused = self
+                    .storage
+                    .load()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.refresh_token.as_deref() == Some(refused));
+                if stored_is_refused {
+                    log::warn!(
+                        "{:?} token refresh was refused; clearing the stored token",
+                        self.config_snapshot().service_type
+                    );
+                    let _ = self.storage.clear();
+                } else {
+                    log::warn!(
+                        "{:?} token refresh was refused, but the storage holds another token; it \
+                         is kept",
+                        self.config_snapshot().service_type
+                    );
+                }
+            }
         }
         Ok(Some(cause))
     }
@@ -291,18 +315,26 @@ impl AuthService {
     }
 
     /// The refresh of the on-demand routes ([`get_access_token`](Self::get_access_token) and
-    /// [`force_refresh`](Self::force_refresh)). Debug builds can make it fail without contacting
-    /// the provider (see [`debug_forced_refresh_failure`]).
-    fn refresh_on_demand(&self, refresh_token: &str) -> Result<AuthToken, RefreshError> {
+    /// [`force_refresh`](Self::force_refresh)), with the refresh token **if it was sent** (for
+    /// [`drop_refused`](Self::drop_refused)). Debug builds can make it fail without contacting
+    /// the provider (see [`debug_forced_refresh_failure`]); then nothing was sent. Decided here,
+    /// once, rather than by reading the flag file again later: it may be created or removed
+    /// meanwhile.
+    fn refresh_on_demand<'a>(
+        &self,
+        refresh_token: &'a str,
+    ) -> (Result<AuthToken, RefreshError>, Option<&'a str>) {
         if let Some(failure) = debug_forced_refresh_failure() {
             log::warn!(
                 "Token refresh forced to fail by NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG ({})",
                 failure
             );
-            return Err(failure);
+            return (Err(failure), None);
         }
-        self.provider
-            .refresh(&self.config_snapshot(), refresh_token)
+        let result = self
+            .provider
+            .refresh(&self.config_snapshot(), refresh_token);
+        (result, Some(refresh_token))
     }
 
     /// How many refreshes have failed without reaching the token endpoint so far; read **before**
@@ -427,14 +459,14 @@ impl AuthService {
             None => match self.refresh_on_demand(&refresh_token) {
                 // A sign-in or a sign-out can land while the request is on the network (they do
                 // not take the gate); only the token this refresh was for is replaced.
-                Ok(new_token) => {
+                (Ok(new_token), _) => {
                     return self.adopt_refreshed_token(&refreshed_access_token, new_token);
                 }
-                Err(RefreshError::Unavailable(e)) => {
+                (Err(RefreshError::Unavailable(e)), _) => {
                     self.record_unavailable("on-demand", &refreshed_access_token, &e)
                 }
-                Err(failure) => {
-                    if let Some(e) = self.drop_refused(&refreshed_access_token, failure)? {
+                (Err(failure), sent) => {
+                    if let Some(e) = self.drop_refused(&refreshed_access_token, sent, failure)? {
                         self.notify_session_lost(&e);
                     }
                     return Err(AppError::AuthenticationError(ErrorDetail::key(
@@ -491,17 +523,19 @@ impl AuthService {
                 return Err(e);
             }
             match self.refresh_on_demand(&refresh_token) {
-                Ok(new_token) => self.adopt_refreshed_token(&refreshed_access_token, new_token),
+                (Ok(new_token), _) => {
+                    self.adopt_refreshed_token(&refreshed_access_token, new_token)
+                }
                 // The server refused the access token, but the refresh token may still be valid:
                 // the session is kept, and the next 401 tries the refresh again (#3173).
-                Err(RefreshError::Unavailable(e)) => {
+                (Err(RefreshError::Unavailable(e)), _) => {
                     Err(self.record_unavailable("forced", &refreshed_access_token, &e))
                 }
-                Err(failure) => {
+                (Err(failure), sent) => {
                     // Announce the loss only when this refresh dropped the token: announcing it
                     // over a token stored meanwhile would tear down the windows' file system of a
                     // live session.
-                    if let Some(e) = self.drop_refused(&refreshed_access_token, failure)? {
+                    if let Some(e) = self.drop_refused(&refreshed_access_token, sent, failure)? {
                         self.notify_session_lost(&e);
                     }
                     Err(AppError::AuthenticationError(ErrorDetail::key(
@@ -582,7 +616,9 @@ impl AuthService {
                     // a new sign-in stored another token meanwhile, the stale failure is not
                     // reported at all: the caller would tear the windows down over that live
                     // session (#3151 review).
-                    let Some(e) = self.drop_refused(&refreshed_access_token, failure)? else {
+                    let Some(e) =
+                        self.drop_refused(&refreshed_access_token, Some(&refresh_token), failure)?
+                    else {
                         return Ok(false);
                     };
                     Err(AppError::AuthenticationError(ErrorDetail::Localized {
@@ -2267,6 +2303,19 @@ mod restore_tests {
         token("stale-at", Some("rt"), -60)
     }
 
+    type Route = fn(&AuthService) -> bool;
+
+    /// The three refresh routes, each run once against a refresh that is refused, with how many
+    /// losses it announces to the listener: the on-demand ones announce, the background one
+    /// reports through its `Err` (`TokenRefreshFailed`) instead.
+    fn refusing_routes() -> [(&'static str, Route, usize); 3] {
+        [
+            ("get_access_token", |svc| svc.get_access_token().is_err(), 1),
+            ("force_refresh", |svc| svc.force_refresh().is_err(), 1),
+            ("background", |svc| svc.try_background_refresh().is_err(), 0),
+        ]
+    }
+
     /// The restore holds an expired session without a token request: one sent here ran on the
     /// main thread before the first window and waited up to the request timeout per service on a
     /// network that never answered; and returning `false` left the service signed out.
@@ -2332,6 +2381,8 @@ mod restore_tests {
             f.svc.is_authenticated().unwrap(),
             "a network blip signed out"
         );
+        assert_eq!(f.clears(), 0, "cleared the storage");
+        assert_eq!(f.stored_access_token().as_deref(), Some("stale-at"));
 
         assert!(
             f.svc.try_background_refresh().unwrap(),
@@ -2346,13 +2397,7 @@ mod restore_tests {
     /// show the service signed in until its first use failed again.
     #[test]
     fn restored_session_rejected_on_first_refresh_clears_storage() {
-        type Route = fn(&AuthService) -> bool;
-        let routes: [(&str, Route); 3] = [
-            ("get_access_token", |svc| svc.get_access_token().is_err()),
-            ("force_refresh", |svc| svc.force_refresh().is_err()),
-            ("background", |svc| svc.try_background_refresh().is_err()),
-        ];
-        for (route, run) in routes {
+        for (route, run, announced) in refusing_routes() {
             let f = fixture(expired_with_refresh_token(), &[Outcome::Rejected]);
             assert!(f.svc.try_restore_session().unwrap());
 
@@ -2363,6 +2408,43 @@ mod restore_tests {
             );
             assert_eq!(f.clears(), 1, "{route}: storage clears");
             assert!(f.stored_access_token().is_none(), "{route}: kept on disk");
+            assert_eq!(
+                *f.losses.lock().unwrap(),
+                announced,
+                "{route}: announcements"
+            );
+        }
+    }
+
+    /// Another instance shares the storage (`%APPDATA%\nextfiler`) and may have refreshed first,
+    /// storing a token that works — with a single-use refresh token (Box), that refresh is what
+    /// gets this one's refused. Only the refused refresh token is cleared: clearing whatever the
+    /// storage holds would sign every instance out at the next startup.
+    #[test]
+    fn rejected_refresh_keeps_a_token_another_instance_stored() {
+        for (route, run, announced) in refusing_routes() {
+            let f = fixture(expired_with_refresh_token(), &[Outcome::Rejected]);
+            assert!(f.svc.try_restore_session().unwrap());
+            f.storage
+                .save(&token("other-instance-at", Some("rt-other"), 3600))
+                .unwrap();
+
+            assert!(run(&f.svc), "{route}: did not fail");
+            assert!(
+                !f.svc.is_authenticated().unwrap(),
+                "{route}: still signed in"
+            );
+            assert_eq!(f.clears(), 0, "{route}: cleared the other instance's token");
+            assert_eq!(
+                f.stored_access_token().as_deref(),
+                Some("other-instance-at"),
+                "{route}"
+            );
+            assert_eq!(
+                *f.losses.lock().unwrap(),
+                announced,
+                "{route}: announcements"
+            );
         }
     }
 
@@ -2370,13 +2452,7 @@ mod restore_tests {
     /// keeps the stored token on every route: the refresh token may still be valid (#3173).
     #[test]
     fn restored_session_declined_on_first_refresh_keeps_storage() {
-        type Route = fn(&AuthService) -> bool;
-        let routes: [(&str, Route); 3] = [
-            ("get_access_token", |svc| svc.get_access_token().is_err()),
-            ("force_refresh", |svc| svc.force_refresh().is_err()),
-            ("background", |svc| svc.try_background_refresh().is_err()),
-        ];
-        for (route, run) in routes {
+        for (route, run, announced) in refusing_routes() {
             let f = fixture(expired_with_refresh_token(), &[Outcome::Declined]);
             assert!(f.svc.try_restore_session().unwrap());
 
@@ -2387,6 +2463,11 @@ mod restore_tests {
             );
             assert_eq!(f.clears(), 0, "{route}: cleared the storage");
             assert_eq!(f.stored_access_token().as_deref(), Some("stale-at"));
+            assert_eq!(
+                *f.losses.lock().unwrap(),
+                announced,
+                "{route}: announcements"
+            );
         }
     }
 
@@ -2400,7 +2481,12 @@ mod restore_tests {
         *f.svc.lock_token().unwrap() = Some(fresh);
 
         let refusal = RefreshError::Rejected(AppError::AuthenticationError("invalid_grant".into()));
-        assert!(f.svc.drop_refused("stale-at", refusal).unwrap().is_none());
+        assert!(
+            f.svc
+                .drop_refused("stale-at", Some("rt"), refusal)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(f.clears(), 0);
         assert_eq!(f.stored_access_token().as_deref(), Some("fresh-at"));
         assert!(f.svc.is_authenticated().unwrap());

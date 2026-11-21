@@ -130,7 +130,8 @@ get_access_token() called
                     ├─ refresh succeeded → storage.save() (continues even if it fails)
                     │                    → update memory → Ok(new_access_token)
                     │
-                    ├─ RefreshError::Rejected → current_token = None → storage.clear()
+                    ├─ RefreshError::Rejected → current_token = None
+                    │                         → storage.clear() if it still holds that refresh token
                     ├─ RefreshError::Declined → current_token = None (the storage is kept)
                     │                         → announce the lost session
                     │                         → Err(token-refresh-failed) <- sign-in required again
@@ -202,6 +203,13 @@ handling as any running session: a network failure keeps it and the next try ren
 refusal (`Rejected`, see [oauth.md §2](oauth.md)) drops it, clears the stored token, and announces
 the lost session to the windows; a `Declined` refresh drops and announces it but keeps the stored
 token.
+
+A refusal clears the storage **only while it still holds the refused refresh token**. The storage
+is shared by every instance, and another one may have refreshed first and stored a token that
+works — with a single-use refresh token (Box), that refresh is exactly what gets this one's
+refused. Within one process the check and the clear run under the token lock, like every write of
+the storage (sign-in and sign-out included), so a sign-in stored meanwhile is never cleared;
+across processes a save landing between the check and the clear is not excluded.
 
 Before #3174 the restore refreshed an expired token itself, synchronously on the main thread before
 the first window and one service after another. A network that dropped packets without an answer
