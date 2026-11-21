@@ -194,6 +194,7 @@ async fn upload(
             .put(url)
             // The length is required. A stream has no length, so it is set explicitly.
             .header(reqwest::header::CONTENT_LENGTH, len)
+            .timeout(crate::infrastructure::http_client::upload_timeout(len))
             .body(reqwest::Body::wrap_stream(stream))
     };
     let resp = request

@@ -27,7 +27,9 @@ pub(crate) async fn serve(reply: Reply) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port should be bindable");
-    let addr = listener.local_addr().expect("a bound listener has an address");
+    let addr = listener
+        .local_addr()
+        .expect("a bound listener has an address");
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(handle(stream, reply.clone()));
@@ -61,9 +63,8 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
             let _ = stream.write_all(body.as_bytes()).await;
         }
         Reply::Trickle { len, every } => {
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
-            );
+            let head =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n");
             let _ = stream.write_all(head.as_bytes()).await;
             for _ in 0..len {
                 tokio::time::sleep(every).await;

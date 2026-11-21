@@ -32,7 +32,7 @@ pub fn open_write(
 ) -> Result<Box<dyn Write + Send>, AppError> {
     let file_id = extract_file_id(path);
     let token = http.token.to_string();
-    let client = http.client.clone();
+    let client = http.upload_client.clone();
     let upload_base = upload_base(http.base_url);
 
     let use_session = size_hint.is_some_and(|s| s > CHUNK_THRESHOLD);
@@ -117,6 +117,7 @@ async fn do_simple_upload(
     url: &str,
     bytes: Vec<u8>,
 ) -> io::Result<()> {
+    let bytes_len = bytes.len() as u64;
     let form = reqwest::multipart::Form::new()
         .text("attributes", "{}")
         .part(
@@ -126,6 +127,9 @@ async fn do_simple_upload(
     let resp = client
         .post(url)
         .bearer_auth(token)
+        .timeout(crate::infrastructure::http_client::upload_timeout(
+            bytes_len,
+        ))
         .multipart(form)
         .send()
         .await

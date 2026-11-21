@@ -26,7 +26,7 @@ pub fn open_write(
 ) -> Result<Box<dyn Write + Send>, AppError> {
     let file_id = extract_file_id(path);
     let token = http.token.to_string();
-    let client = http.client.clone();
+    let client = http.upload_client.clone();
     // base_url=".../drive/v3". Uploads go under "/upload/drive/v3", so the suffix is removed.
     // In tests the mock URL does not contain "/drive/v3", so it is used as it is.
     let upload_base = http.base_url.replace("/drive/v3", "");
@@ -107,6 +107,9 @@ async fn do_simple_put(
     let resp = client
         .patch(url)
         .bearer_auth(token)
+        .timeout(crate::infrastructure::http_client::upload_timeout(
+            bytes.len() as u64,
+        ))
         .body(bytes)
         .send()
         .await

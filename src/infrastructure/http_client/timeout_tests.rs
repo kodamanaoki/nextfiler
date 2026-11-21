@@ -70,7 +70,11 @@ async fn read_timeout_cuts_an_upload_that_is_still_sending() {
         .await
         .expect_err("a 3 s upload should be cut off by read_timeout(1 s)");
     assert!(err.is_timeout(), "{err:?}");
-    assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A server that accepts and never answers fails the request within the idle limit, instead of
@@ -85,7 +89,11 @@ async fn api_client_fails_a_silent_server_within_the_idle_timeout() {
         .expect("the request should end on its own, not by the test's guard");
     let err = result.expect_err("a silent server should fail the request");
     assert!(err.is_timeout(), "{err:?}");
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A download whose body keeps arriving for longer than the idle limit is not cut off: the limit
@@ -140,7 +148,11 @@ async fn upload_client_ends_a_silent_server_by_the_deadline() {
     let err = result.expect_err("a silent server should fail the upload");
     assert!(err.is_timeout(), "{err:?}");
     // 1 s of idle allowance + 1 s for 1 KiB at the minimum rate.
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A request on the upload client that forgets the override is still bounded, by the client's

@@ -223,6 +223,9 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
 pub struct GraphFileSystem<P: GraphProvider> {
     pub(crate) auth_service: Arc<AuthService>,
     pub(crate) client: reqwest::Client,
+    /// The client of the requests that carry an upload body (no `read_timeout`, see
+    /// [`http_client::cloud_upload_client`], #3184).
+    pub(crate) upload_client: reqwest::Client,
     pub(crate) base_url: String,
     /// Cache of sharing link URL → canonical webUrl (for BackSpace navigation)
     pub(crate) sharing_url_cache: RwLock<HashMap<String, String>>,
@@ -346,7 +349,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     pub fn with_provider(auth_service: Arc<AuthService>, provider: P) -> Self {
         Self {
             auth_service,
-            client: crate::infrastructure::http_client::new_client(),
+            client: crate::infrastructure::http_client::cloud_api_client(),
+            upload_client: crate::infrastructure::http_client::cloud_upload_client(),
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
             sharing_url_cache: RwLock::new(HashMap::new()),
             provider,
@@ -356,6 +360,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// Replaces the base URL for tests.
     pub fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
+        self
+    }
+
+    /// Rebuilds both clients with shortened timeouts for tests (#3184).
+    #[cfg(test)]
+    pub(crate) fn with_http_timeouts(mut self, connect: Duration, idle: Duration) -> Self {
+        self.client = crate::infrastructure::http_client::cloud_api_client_with(connect, idle);
+        self.upload_client =
+            crate::infrastructure::http_client::cloud_upload_client_with(connect, idle);
         self
     }
 
@@ -2329,7 +2342,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             let task_future = upload::background_simple_put_task(
                 bytes_rx,
                 result_tx,
-                self.client.clone(),
+                self.upload_client.clone(),
                 access_token,
                 content_url,
             );
@@ -2361,7 +2374,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             rx,
             result_tx,
             ack_tx,
-            self.client.clone(),
+            self.upload_client.clone(),
             upload_url,
             size_hint,
             progress_callback,

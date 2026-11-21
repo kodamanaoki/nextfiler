@@ -2662,6 +2662,7 @@ async fn untrash_folder_stops_on_cancel() {
     let url = server.url();
     let http = CloudHttp {
         client: &client,
+        upload_client: &client,
         base_url: &url,
         token: "dummy_token",
     };
@@ -3211,4 +3212,43 @@ fn create_file_does_not_map_other_409_to_already_exists() {
 fn declares_exclusive_create() {
     let server = Server::new();
     assert!(create_test_fs(&server.url()).supports_exclusive_create());
+}
+
+// ─── Timeouts of the cloud clients (#3184) ────────────────────────────────────
+
+use crate::infrastructure::http_client::test_servers::Reply;
+use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+
+/// A reply that arrives later than the shortened idle limit (1 s) of these tests.
+fn slow_reply(status: u16, body: &str) -> Reply {
+    Reply::After {
+        delay: std::time::Duration::from_secs(2),
+        status,
+        body: body.to_string(),
+    }
+}
+
+/// An upload whose answer arrives later than the idle limit must still succeed: the upload
+/// client has no `read_timeout`, and the request carries its own deadline from the body length.
+/// With the listing client (`read_timeout` 1 s) the reply at 2 s would be cut off.
+#[test]
+fn dropbox_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(200, r#"{}"#));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let mut writer = fs
+            .open_write(
+                Path::new("https://www.dropbox.com/home/a.txt"),
+                Some(5),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        writer.write_all(b"hello").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    });
+    result.expect("Dropbox simple upload: the slow reply should be waited for");
 }

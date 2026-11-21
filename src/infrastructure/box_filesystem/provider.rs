@@ -460,6 +460,7 @@ async fn multipart_upload(
         .as_ref()
         .and_then(|a| a["name"].as_str())
         .map(str::to_string);
+    let bytes_len = bytes.len() as u64;
     let mut form = reqwest::multipart::Form::new();
     if let Some(attrs) = attributes {
         form = form.text("attributes", attrs.to_string());
@@ -469,9 +470,12 @@ async fn multipart_upload(
         reqwest::multipart::Part::bytes(bytes).file_name("file"),
     );
     let resp = http
-        .client
+        .upload_client
         .post(url)
         .bearer_auth(http.token)
+        .timeout(crate::infrastructure::http_client::upload_timeout(
+            bytes_len,
+        ))
         .multipart(form)
         .send()
         .await

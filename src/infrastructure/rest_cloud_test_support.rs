@@ -255,6 +255,7 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
         .update_modified_time(
             &CloudHttp {
                 client: &client,
+                upload_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -339,6 +340,7 @@ async fn assert_list_page_maps_entries<P: CloudProvider>(case: &RestCloudProvide
         .list_page(
             &CloudHttp {
                 client: &client,
+                upload_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -449,6 +451,7 @@ async fn assert_create_file_returns_id<P: CloudProvider>(case: &RestCloudProvide
         .create_file(
             &CloudHttp {
                 client: &client,
+                upload_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -483,6 +486,7 @@ async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
         .copy_one(
             &CloudHttp {
                 client: &client,
+                upload_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -560,6 +564,7 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
         .copy_one(
             &CloudHttp {
                 client: &client,
+                upload_client: &client,
                 base_url: &url,
                 token: "dummy_token",
             },
@@ -581,4 +586,40 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
     if preserves {
         plain.assert_async().await;
     }
+}
+
+// ─── Helpers for the timeout tests of the cloud clients (#3184) ───────────────
+
+/// Starts a loopback endpoint that misbehaves in time (see
+/// [`crate::infrastructure::http_client::test_servers`]) on a runtime of its own, and returns the
+/// runtime (keep it alive for the test's duration) with the base URL.
+///
+/// The file-system level API uses `block_on_async` internally, so these tests are synchronous
+/// `#[test]`s, and the endpoint cannot live on a test-owned `#[tokio::test]` runtime.
+pub(crate) fn serve_blocking(
+    reply: crate::infrastructure::http_client::test_servers::Reply,
+) -> (tokio::runtime::Runtime, String) {
+    let rt = tokio::runtime::Runtime::new().expect("a runtime for the loopback endpoint");
+    let url = rt.block_on(crate::infrastructure::http_client::test_servers::serve(
+        reply,
+    ));
+    (rt, url)
+}
+
+/// Runs `f` on a helper thread and returns its result with the time it took.
+///
+/// A call that hangs (a client without a timeout) must fail the test instead of hanging it, so
+/// the wait is guarded: when `f` has not finished within 10 s the test panics. That is told apart
+/// from "the client gave up by itself", which the caller asserts against the (shorter) limit.
+pub(crate) fn finish_within_guard<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> (T, Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let value = f();
+        let _ = tx.send((value, started.elapsed()));
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the call hung: the client has no timeout of its own")
 }

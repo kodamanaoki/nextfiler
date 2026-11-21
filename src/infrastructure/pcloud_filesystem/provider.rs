@@ -273,9 +273,12 @@ impl PCloudProvider {
                     .body(form)
             }
             Some(bytes) => http
-                .client
+                .upload_client
                 .put(url)
                 .header(reqwest::header::CONTENT_LENGTH, bytes.len())
+                .timeout(crate::infrastructure::http_client::upload_timeout(
+                    bytes.len() as u64,
+                ))
                 .body(bytes.to_vec()),
         };
         let resp = request
@@ -826,7 +829,7 @@ impl CloudProvider for PCloudProvider {
         })??;
         super::writer::open_write(
             super::writer::UploadTarget {
-                client: http.client.clone(),
+                client: http.upload_client.clone(),
                 token: http.token.to_string(),
                 base,
                 parent_folder_id: parent,

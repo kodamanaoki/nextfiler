@@ -54,6 +54,7 @@ macro_rules! http {
     ($client:expr) => {
         CloudHttp {
             client: &$client,
+            upload_client: &$client,
             base_url: "",
             token: "dummy_token",
         }
@@ -61,6 +62,7 @@ macro_rules! http {
     ($client:expr, $token:expr) => {
         CloudHttp {
             client: &$client,
+            upload_client: &$client,
             base_url: "",
             token: $token,
         }
@@ -1966,4 +1968,40 @@ async fn move_conflict_without_new_name_keeps_a_name() {
         AppError::AlreadyExists(name) => assert!(!name.is_empty(), "the name is empty"),
         other => panic!("should be AlreadyExists: {other:?}"),
     }
+}
+
+// ─── Timeouts of the cloud clients (#3184) ────────────────────────────────────
+
+/// The streamed `PUT uploadfile` must wait for an answer that arrives later than the idle limit
+/// of the upload client: the request carries its own deadline from the body length
+/// (`upload_timeout`). It drives [`writer::open_write`] with an upload client, as
+/// `PCloudProvider::open_write` builds the target (`stat` comes first there, and one endpoint
+/// that answers every request slowly cannot serve it).
+#[test]
+fn pcloud_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::After {
+        delay: Duration::from_secs(2),
+        status: 200,
+        body: r#"{"result":0,"metadata":[{"id":"f1","name":"a.txt","isfolder":false}]}"#
+            .to_string(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let target = writer::UploadTarget {
+            client: crate::infrastructure::http_client::cloud_upload_client_with(
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            ),
+            token: "dummy_token".to_string(),
+            base: url,
+            parent_folder_id: 0,
+            name: "a.txt".to_string(),
+            subject: "pcloud://f1".to_string(),
+        };
+        let mut w = writer::open_write(target, None, None).map_err(|e| e.to_string())?;
+        w.write_all(b"hello").map_err(|e| e.to_string())?;
+        w.flush().map_err(|e| e.to_string())
+    });
+    result.expect("pCloud streamed PUT: the slow reply should be waited for");
 }
