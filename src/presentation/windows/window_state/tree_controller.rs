@@ -3794,6 +3794,24 @@ impl TreeController {
         state.ui.tree_view_state.ignore_selection_change = false;
     }
 
+    /// Resets the OneDrive root when `service`'s sign-in state changed and it is one of the
+    /// services its children are built from (#3152).
+    ///
+    /// The Personal / Business children carry the authentication state of the moment they were
+    /// listed (the user's label and real URL, or the sign-in placeholder), so a sign-in or a
+    /// sign-out leaves them stale until they are listed again. SharePoint counts too: its one
+    /// authentication opens OneDrive for Business. The other cloud roots are left alone — their
+    /// children do not depend on the sign-in, and a node selected while signed out asks for a
+    /// sign-in anyway.
+    pub fn refresh_onedrive_root_after_auth_change(state: &mut WindowState, service: ServiceType) {
+        if matches!(
+            service,
+            ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness | ServiceType::SharePoint
+        ) {
+            Self::refresh_onedrive_root_children(state);
+        }
+    }
+
     /// Gets the path of the item selected in the tree view
     pub fn get_tree_selected_path(state: &WindowState) -> Option<PathBuf> {
         let tv = state.ui.tree_view_state.view.as_ref()?;
