@@ -357,6 +357,19 @@ impl OAuthTokenProvider {
         }
     }
 
+    /// Returns the URL the refresh token is exchanged at: the token endpoint, unless a debug build
+    /// is pointed elsewhere by `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` (#3164) — an endpoint that
+    /// accepts and never answers checks on a real machine that a refresh with no answer ends with
+    /// [`TOKEN_REQUEST_TIMEOUT`]. Only the refresh: the sign-in exchanges keep the real endpoint.
+    fn refresh_endpoint_url(config: &AuthConfig) -> String {
+        #[cfg(debug_assertions)]
+        if let Ok(url) = std::env::var("NEXTFILER_DEBUG_TOKEN_REFRESH_URL") {
+            log::warn!("Token refresh sent to {url} (NEXTFILER_DEBUG_TOKEN_REFRESH_URL)");
+            return url;
+        }
+        Self::token_endpoint_url(config)
+    }
+
     /// Returns the authorization endpoint URL.
     fn auth_endpoint_url(config: &AuthConfig) -> String {
         match config.service_type {
@@ -647,7 +660,7 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
     ) -> Result<AuthToken, RefreshError> {
-        let token_url = Self::token_endpoint_url(config);
+        let token_url = Self::refresh_endpoint_url(config);
         let mut token =
             Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
                 .await?;

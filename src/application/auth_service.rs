@@ -62,39 +62,60 @@ struct UnavailableRecord {
 /// the provider's error (the cause: a network error, `invalid_grant`, ...).
 pub type SessionLostListener = Box<dyn Fn(&AppError) + Send + Sync>;
 
-/// The failure a debug build is told to give the on-demand token refresh, if any (#3151).
+/// What a debug build is told to do with the on-demand token refresh; see
+/// [`debug_forced_refresh`].
+#[derive(Debug)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+enum ForcedRefresh {
+    /// Treat the token as due and refresh it through the provider (#3164): with
+    /// `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` pointing at an endpoint that never answers, the real
+    /// request and its timeout run on the operations' path.
+    Due,
+    /// Treat the token as due and fail the refresh without contacting the provider.
+    Fail(RefreshError),
+}
+
+/// What a debug build is told to do with the on-demand token refresh, if anything (#3151).
 ///
 /// `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` names a file; **while that file exists**, the
-/// on-demand routes treat the token as due for a refresh and fail it without contacting the
-/// provider. A file rather than the variable itself, so the failure can be switched on after
-/// several windows are open. The file's content picks the kind (#3173): `unavailable` fails as if
-/// the token endpoint could not be reached, anything else as a refusal. The stored token is left
-/// alone (the on-demand failure only drops the in-memory one), and the background refresh and the
-/// session restore at startup are not affected.
-fn debug_forced_refresh_failure() -> Option<RefreshError> {
+/// on-demand routes treat the token as due for a refresh. A file rather than the variable itself,
+/// so it can be switched on after several windows are open. The file's content picks what happens
+/// ([`parse_forced_refresh`]). The stored token is left alone (a forced failure only drops the
+/// in-memory one), and the background refresh and the session restore at startup are not affected.
+fn debug_forced_refresh() -> Option<ForcedRefresh> {
     #[cfg(debug_assertions)]
     if let Some(flag) = std::env::var_os("NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG") {
         let flag = std::path::Path::new(&flag);
         if flag.exists() {
-            let unavailable = std::fs::read_to_string(flag)
-                .is_ok_and(|kind| kind.trim().eq_ignore_ascii_case("unavailable"));
-            let e = AppError::AuthenticationError(ErrorDetail::key(
-                "error-detail-token-refresh-failed",
+            return Some(parse_forced_refresh(
+                &std::fs::read_to_string(flag).unwrap_or_default(),
             ));
-            return Some(if unavailable {
-                RefreshError::Unavailable(e)
-            } else {
-                RefreshError::Rejected(e)
-            });
         }
     }
     None
 }
 
-/// Whether a debug build is told to fail the on-demand token refresh; see
-/// [`debug_forced_refresh_failure`].
-fn debug_refresh_forced_to_fail() -> bool {
-    debug_forced_refresh_failure().is_some()
+/// The meaning of the flag file's content: `due` refreshes through the provider (#3164),
+/// `unavailable` fails as if the token endpoint could not be reached (#3173), anything else fails
+/// as a refusal.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn parse_forced_refresh(content: &str) -> ForcedRefresh {
+    let kind = content.trim();
+    if kind.eq_ignore_ascii_case("due") {
+        return ForcedRefresh::Due;
+    }
+    let e = AppError::AuthenticationError(ErrorDetail::key("error-detail-token-refresh-failed"));
+    ForcedRefresh::Fail(if kind.eq_ignore_ascii_case("unavailable") {
+        RefreshError::Unavailable(e)
+    } else {
+        RefreshError::Rejected(e)
+    })
+}
+
+/// Whether a debug build is told to treat the token as due for an on-demand refresh; see
+/// [`debug_forced_refresh`].
+fn debug_refresh_forced() -> bool {
+    debug_forced_refresh().is_some()
 }
 
 impl AuthService {
@@ -343,14 +364,13 @@ impl AuthService {
     /// The refresh of the on-demand routes ([`get_access_token`](Self::get_access_token) and
     /// [`force_refresh`](Self::force_refresh)), with the refresh token **if it was sent** (for
     /// [`drop_refused`](Self::drop_refused)). Debug builds can make it fail without contacting
-    /// the provider (see [`debug_forced_refresh_failure`]); then nothing was sent. Decided here,
-    /// once, rather than by reading the flag file again later: it may be created or removed
-    /// meanwhile.
+    /// the provider (see [`debug_forced_refresh`]); then nothing was sent. Decided here, once,
+    /// rather than by reading the flag file again later: it may be created or removed meanwhile.
     fn refresh_on_demand<'a>(
         &self,
         refresh_token: &'a str,
     ) -> (Result<AuthToken, RefreshError>, Option<&'a str>) {
-        if let Some(failure) = debug_forced_refresh_failure() {
+        if let Some(ForcedRefresh::Fail(failure)) = debug_forced_refresh() {
             log::warn!(
                 "Token refresh forced to fail by NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG ({})",
                 failure
@@ -450,7 +470,7 @@ impl AuthService {
             let guard = self.lock_token()?;
             if let Some(token) = &*guard
                 && !token.needs_refresh()
-                && !debug_refresh_forced_to_fail()
+                && !debug_refresh_forced()
             {
                 return Ok(token.access_token.clone());
             }
@@ -462,7 +482,7 @@ impl AuthService {
         let (rt, refreshed_access_token) = {
             let guard = self.lock_token()?;
             match &*guard {
-                Some(token) if !token.needs_refresh() && !debug_refresh_forced_to_fail() => {
+                Some(token) if !token.needs_refresh() && !debug_refresh_forced() => {
                     return Ok(token.access_token.clone());
                 }
                 Some(token) => (token.refresh_token.clone(), token.access_token.clone()),
@@ -2763,6 +2783,38 @@ mod transient_tests {
             .unwrap()
             .as_ref()
             .map(|t| t.access_token.clone())
+    }
+
+    /// **`due` in the debug flag file refreshes through the provider instead of failing** (#3164):
+    /// the real request, and its timeout against an endpoint that never answers, is what the flag
+    /// is set for. Read as a failure, the real-machine check of the timeout would measure nothing.
+    #[test]
+    fn forced_refresh_flag_due_refreshes_instead_of_failing() {
+        for content in ["due", "DUE\r\n", "  due  "] {
+            assert!(
+                matches!(parse_forced_refresh(content), ForcedRefresh::Due),
+                "{content:?}"
+            );
+        }
+    }
+
+    /// The failing kinds of the flag file keep their meaning next to `due` (#3173): `unavailable`
+    /// keeps the session, anything else is a refusal.
+    #[test]
+    fn forced_refresh_flag_failure_kinds_are_unchanged() {
+        assert!(matches!(
+            parse_forced_refresh("unavailable\n"),
+            ForcedRefresh::Fail(RefreshError::Unavailable(_))
+        ));
+        for content in ["", "refuse", "due later"] {
+            assert!(
+                matches!(
+                    parse_forced_refresh(content),
+                    ForcedRefresh::Fail(RefreshError::Rejected(_))
+                ),
+                "{content:?}"
+            );
+        }
     }
 
     fn assert_unavailable_error(result: Result<String, AppError>) {
