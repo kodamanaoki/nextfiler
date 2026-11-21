@@ -13,6 +13,21 @@ const PCLOUD_CALLBACK_ADDR: &str = "127.0.0.1:48486";
 /// The upper limit for waiting on the read of one connection at the token flow's entry
 /// ([`OAuthTokenProvider::serve_implicit_connection`]).
 const IMPLICIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The upper limit of one request to an authorization or user-info endpoint (#3142). The token
+/// refreshes are serialized per service (`AuthService`'s refresh gate) and the on-demand one runs
+/// on the file operations' path, so a request with no answer (a half-open connection after resume
+/// from sleep) must end: without a limit it held the gate, and every operation of the service
+/// waiting on it, until a restart. Far longer than an answer takes.
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The HTTP client of every request this provider sends: the common settings plus a timeout
+/// ([`TOKEN_REQUEST_TIMEOUT`]; tests pass a short one).
+fn token_client(timeout: Duration) -> reqwest::Client {
+    crate::infrastructure::http_client::builder()
+        .timeout(timeout)
+        .build()
+        .expect("an HTTP client with a timeout should be creatable")
+}
 
 /// The classification of one connection that arrived in the token flow
 /// ([`OAuthTokenProvider::classify_implicit_request`]).
@@ -297,7 +312,7 @@ impl OAuthTokenProvider {
     async fn fetch_pcloud_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         for host in crate::domain::auth::PCLOUD_API_HOSTS {
             let response = client
                 .get(format!("https://{host}/userinfo"))
@@ -361,7 +376,7 @@ impl OAuthTokenProvider {
     ) -> Result<AuthToken, AppError> {
         let token_url = Self::token_endpoint_url(config);
 
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
@@ -458,7 +473,7 @@ impl OAuthTokenProvider {
     async fn fetch_dropbox_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let response = client
             .post("https://api.dropboxapi.com/2/users/get_current_account")
             .bearer_auth(access_token)
@@ -491,7 +506,7 @@ impl OAuthTokenProvider {
     async fn fetch_box_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let response = client
             .get("https://api.box.com/2.0/users/me?fields=name,login")
             .bearer_auth(access_token)
@@ -519,7 +534,7 @@ impl OAuthTokenProvider {
     async fn fetch_google_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let response = client
             .get("https://www.googleapis.com/oauth2/v2/userinfo")
             .bearer_auth(access_token)
@@ -546,7 +561,7 @@ impl OAuthTokenProvider {
         base_url: &str,
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let url = format!(
             "{}/me?$select=displayName,mail,userPrincipalName,companyName",
             base_url
@@ -641,7 +656,7 @@ impl OAuthTokenProvider {
         refresh_token: &str,
         token_url: &str,
     ) -> Result<AuthToken, AppError> {
-        let client = crate::infrastructure::http_client::new_client();
+        let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
@@ -833,6 +848,30 @@ mod tests {
             scopes: vec!["scope-a".to_string()],
             service_type: ServiceType::GoogleDrive,
         }
+    }
+
+    /// **A request the server never answers ends with an error** (#3142 review). The refresh
+    /// gate is held across the request, so a request without a limit would block the service's
+    /// refreshes and its file operations until a restart. The server here accepts the connection
+    /// and never answers.
+    #[tokio::test]
+    async fn token_client_gives_up_on_a_server_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream); // keep it open, answer nothing
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = token_client(Duration::from_millis(300))
+            .post(format!("http://{addr}/token"))
+            .send()
+            .await;
+        let err = result.expect_err("a request with no answer must not succeed");
+        assert!(err.is_timeout(), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]

@@ -149,14 +149,6 @@ impl NetworkHandler {
                 log::error!("Microsoft 365 logout failed: {}", e);
             }
 
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("Token refresh timer stopped on Microsoft 365 logout");
-
             state.services.cloud_fs.set_sharepoint(None);
             state.services.cloud_fs.set_onedrive_business(None);
             // Setting the slot to `None` leaves the tabs holding the old `Arc`, so they are set
@@ -621,14 +613,6 @@ impl NetworkHandler {
                 log::error!("OneDrive Personal logout failed: {}", e);
             }
 
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("OneDrive Personal token refresh timer stopped on logout");
-
             state.services.cloud_fs.set_onedrive_personal(None);
             FsInvalidationController::invalidate_logged_out(
                 state,
@@ -760,14 +744,6 @@ impl NetworkHandler {
                 log::error!("Dropbox logout failed: {}", e);
             }
 
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("Dropbox token refresh timer stopped on logout");
-
             state.services.cloud_fs.set_dropbox(None);
             FsInvalidationController::invalidate_logged_out(state, window, ServiceType::Dropbox);
 
@@ -780,14 +756,6 @@ impl NetworkHandler {
             if let Err(e) = auth.logout() {
                 log::error!("Google Drive logout failed: {}", e);
             }
-
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("Google Drive token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_google_drive(None);
             FsInvalidationController::invalidate_logged_out(
@@ -844,14 +812,6 @@ impl NetworkHandler {
                 log::error!("Box logout failed: {}", e);
             }
 
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("Box token refresh timer stopped on logout");
-
             state.services.cloud_fs.set_box_storage(None);
             FsInvalidationController::invalidate_logged_out(state, window, ServiceType::Box);
 
@@ -889,14 +849,6 @@ impl NetworkHandler {
             if let Err(e) = auth.logout() {
                 log::error!("pCloud logout failed: {}", e);
             }
-
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(window),
-                    crate::presentation::constants::timer::PCLOUD_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            log::info!("pCloud token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_pcloud(None);
             FsInvalidationController::invalidate_logged_out(state, window, ServiceType::PCloud);

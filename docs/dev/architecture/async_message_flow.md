@@ -104,7 +104,7 @@ remote editing, tag cleanup and settings load failures).
 | `LoginError` | `(ServiceType, AppError)` | Post | Cloud sign-in failed (carries the actual error and is shown with `ErrorPresenter`, #687) |
 | `TokenRefreshed` | `ServiceType` | Post | Background token refresh succeeded (common to all services, #687) |
 | `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | Background token refresh failed (common to all services, #687) |
-| `OnDemandSessionLost` | `ServiceType` | Post | An on-demand token refresh inside a file system failed and dropped the session; posted to **every** window by the `AuthService` session-lost listener (#3151). Each window clears the file system and redraws its own status bar (nothing is relayed; the refresh timer is left running), unless the session is live again by then (a stale report) |
+| `OnDemandSessionLost` | `ServiceType` | Post | An on-demand token refresh inside a file system failed and dropped the session; posted to **every** window by the `AuthService` session-lost listener (#3151). Each window clears the file system and redraws its own status bar (nothing is relayed), unless the session is live again by then (a stale report) |
 | `KeyEvent` | `{ vkey }` | Send | Relay of a key event to the main window. Sent by `KeyEventFilter` itself (Alt bindings, #1037), the global handler and the per-control handlers (list / tree / address bar / filter input / command input) |
 | `CloseTab` | `{ pane_index, tab_index }` | Send | Tab close request |
 | `TabSelected` | `{ pane_index, tab_index }` | Send | Tab selection event |
@@ -138,10 +138,10 @@ remote editing, tag cleanup and settings load failures).
 
 > Authentication expresses the service kind with the `ServiceType` payload and is consolidated into four variants:
 > sign-in success / failure and token refresh success / failure (#687). The receiver dispatches on the service kind and derives
-> the timer ID, the file system to clear, and the tree expansion / navigation upon sign-in success. The sign-in to ODB (OneDrive for Business)
+> the file system to clear, and the tree expansion / navigation upon sign-in success. The sign-in to ODB (OneDrive for Business)
 > uses the `AuthService` shared with SharePoint in the same tenant, so `LoginSuccess(OneDriveBusiness)` does not flow, and
-> `LoginSuccess(SharePoint)` enables both SP and ODB. Only the token refresh of
-> `ServiceType::OneDriveBusiness` runs on an independent timer (#612).
+> `LoginSuccess(SharePoint)` enables both SP and ODB. The token refresh of that shared instance is reported as
+> `ServiceType::SharePoint`: one timer refreshes every authentication instance once per tick (#3142, section 4).
 
 ### Independent message (outside the consolidation)
 
@@ -256,7 +256,7 @@ sequenceDiagram
     alt Dialog completed (success)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
-        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS, start the timer (SetTimer)<br/>→ LayoutController::restore_active_pane_focus()
+        UI->>UI: Post HeldFsChanged(SignedIn) to the other windows (their cloud status icons, #3141)<br/>→ Initialize the FS (the background refresh needs no timer here, #3142)<br/>→ LayoutController::restore_active_pane_focus()
     else Dialog completed (failure)
         OA->>OA: Receive the result with thread::join()
         OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
@@ -285,23 +285,41 @@ sequenceDiagram
     participant UI as UI thread
     participant T as Refresh thread
 
-    Timer->>UI: WM_TIMER (periodic tick)
-    UI->>T: std::thread::spawn()<br/>AuthService::try_background_refresh()
+    Timer->>UI: WM_TIMER (periodic tick, TOKEN_REFRESH_TIMER_ID)
+    UI->>UI: Only the primary window goes on (#798)
+    UI->>T: std::thread::spawn() per authentication instance<br/>AuthService::try_background_refresh()
     T->>T: Check the token expiry and refresh
     alt Success
         T-->>UI: post_app_message(AppMessage::TokenRefreshed(service))
         UI->>UI: StatusUiController::update_status_bar()
     else Failure
         T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(service, err))
-        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs() (set the FS handle to None)<br/>→ KillTimer()<br/>→ StatusUiController::update_status_bar()<br/>→ Post HeldFsChanged(SessionLost) to the other windows (their cloud status icons, #3141)
-    else No refresh needed
+        UI->>UI: handle_token_refresh_failed()<br/>→ clear_service_fs() (set the FS handle to None)<br/>→ StatusUiController::update_status_bar()<br/>→ Post HeldFsChanged(SessionLost) to the other windows (their cloud status icons, #3141)
+    else No refresh needed (or no session held)
         T->>T: (do nothing)
     end
 ```
 
-The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released, with the provider's error (the listener logs it). The listener posts `OnDemandSessionLost` to **every** window, and each one clears the file system and redraws its status bar (#3151). The refresh timer is left running: if the user signs in again — in any window — before its next tick, the tick refreshes the new session; if not, it finds no token and the failure route above stops it. Stopping it at once would leave no background refresh after a sign-in from a non-primary window, which starts a timer only on itself (#3142). Every window rather than one that relays it: a relay could close between the post and its handling, and then no window would ever hear of the loss, since the next `get_access_token` finds no token and announces nothing. The background route does not tell the listener, which would handle the same loss twice.
+One timer serves every service (#3142). Every main window sets it in `WM_CREATE` and keeps it until
+`WM_DESTROY`; only the primary window acts on a tick, and it refreshes every authentication
+instance (SharePoint and OneDrive for Business share one), whether or not that instance holds a
+session — a signed-out one returns `Ok(false)`. Sign-in, sign-out, a failed refresh and a session
+restored at startup therefore never start or stop a timer: they change the shared authentication
+service, and the next tick of whichever window is primary sees it.
 
-The token can move on while a refresh is on the network, so the results are checked against it. `force_refresh` and `try_background_refresh` hold no lock there, and whatever they bring back — a new token, or the drop on failure — only replaces the token they refreshed (the same access token; some providers keep the refresh token). So a concurrent refresh or a new sign-in is not overwritten, and a refresh that succeeds after a failed on-demand one dropped and announced the session does not bring it back behind the windows' backs. A failed `force_refresh` announces the loss only if it dropped the token, and a failed background refresh whose token was already replaced returns `Ok(false)` rather than an error, so no `TokenRefreshFailed` is posted over the new session. And each window drops an `OnDemandSessionLost` whose service is signed in again by the time it is handled — tearing it down would clear the file system and stop the timer of a live session.
+Every refresh of one authentication instance — background, on-demand (`get_access_token`) and forced
+(`force_refresh`) — goes through one refresh gate (#3142 review), and reads the token again once it holds
+it. A refresh that waited behind another therefore finds the renewed token instead of resending the
+refresh token the other one used: with a single-use refresh token (Box) the resent request would get
+`invalid_grant` and drop the session. The background refresh does not wait at the gate: while it is taken
+(a file operation's refresh, or the refresh of a primary window that closed mid-refresh), the tick returns
+`Ok(false)`. The gate is held across the network request, so every request of the token provider has a
+timeout (`TOKEN_REQUEST_TIMEOUT`, 60 seconds): a request with no answer ends instead of holding the gate,
+and the service's file operations waiting on it, until a restart.
+
+The token is also refreshed **on demand**, inside a file system on a worker thread: `AuthService::get_access_token` when the token is due, and `force_refresh` on a 401. A failure there drops the in-memory token just the same, but the file system cannot reach a window, so `AuthService` tells the session-lost listener that `register_session_lost_listeners` gave it at startup (`main.rs`), once the token lock is released, with the provider's error (the listener logs it). The listener posts `OnDemandSessionLost` to **every** window, and each one clears the file system and redraws its status bar (#3151). The refresh timer is not touched (it is shared by every service, #3142): its next tick finds no token and does nothing until the user signs in again, in any window. Every window rather than one that relays it: a relay could close between the post and its handling, and then no window would ever hear of the loss, since the next `get_access_token` finds no token and announces nothing. The background route does not tell the listener, which would handle the same loss twice.
+
+The token can move on while a refresh is on the network, so the results are checked against it. The refreshes do not hold the token lock there (only the refresh gate, which sign-in and sign-out do not take), and whatever they bring back — a new token, or the drop on failure — only replaces the token they refreshed (the same access token; some providers keep the refresh token). So a new sign-in is not overwritten, and a refresh that succeeds after a sign-out does not sign the account back in behind the windows' backs; an on-demand or forced refresh whose token was not adopted also does not hand it to the waiting file operation, which fails with `error-detail-not-signed-in` instead of acting on the account the user left. A failed `force_refresh` announces the loss only if it dropped the token, and a failed background refresh whose token was already replaced returns `Ok(false)` rather than an error, so no `TokenRefreshFailed` is posted over the new session. And each window drops an `OnDemandSessionLost` whose service is signed in again by the time it is handled — tearing it down would clear the file system of a live session.
 
 To check this on a real machine (debug builds only), set `NEXTFILER_DEBUG_FAIL_TOKEN_REFRESH_FLAG` to a file path: while that file exists, the on-demand refresh fails without contacting the provider, so the failure can be switched on after several windows are open. The stored token is not touched, and the background refresh and the session restore at startup ignore the flag.
 
