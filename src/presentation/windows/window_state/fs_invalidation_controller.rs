@@ -26,8 +26,10 @@
 //!
 //! The post that carries a sweep to the other windows ([`HeldFsChange`]) also carries the cloud
 //! sign-in state changes that move no tab — a sign-in and a session lost to a failed token
-//! refresh. The receiving window only refreshes its cloud status icons for those (#3141), as it
-//! does after sweeping for a sign-out.
+//! refresh. The receiving window refreshes its cloud status icons for those (#3141), as it does
+//! after sweeping for a sign-out. A sign-in and a sign-out of OneDrive / Microsoft 365 also reset
+//! the tree's OneDrive nodes, whose labels and paths depend on the sign-in (#3152); a lost
+//! session leaves them, like the tabs.
 
 use super::tab::Tab;
 use super::{NavigationController, StatusUiController, TreeController, WindowState};
@@ -213,7 +215,8 @@ fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option
 /// side is [`FsInvalidationController::apply`].
 ///
 /// The kinds that change a cloud sign-in state (a sign-out, a sign-in, a lost session) also make
-/// the receiving window refresh its cloud status icons (#3141).
+/// the receiving window refresh its cloud status icons (#3141), and a sign-in or sign-out of
+/// OneDrive / Microsoft 365 resets its tree's OneDrive nodes (#3152).
 ///
 /// [`AppMessage::HeldFsChanged`]: crate::presentation::windows::main_window::app_message::AppMessage::HeldFsChanged
 #[derive(Debug, Clone)]
@@ -327,7 +330,8 @@ impl FsInvalidationController {
     }
 
     /// Tells the other windows that `service` was signed in to in `window`, so that their cloud
-    /// status icons follow (#3141). The window where it happened refreshes its own.
+    /// status icons (#3141) and, for OneDrive / Microsoft 365, their tree's OneDrive nodes
+    /// (#3152) follow. The window where it happened refreshes its own.
     pub fn notify_signed_in(window: HWND, service: ServiceType) {
         Self::post_to_other_windows(window, &HeldFsChange::SignedIn(service));
     }
@@ -1210,6 +1214,19 @@ mod tests {
             !onedrive_root_is_unlisted(&origin, origin_root),
             "Dropbox sign-out"
         );
+    }
+
+    /// **A session lost to a failed token refresh leaves the OneDrive tree nodes listed** (#3152),
+    /// like the tabs: it is not the user's intention and can follow a temporary network hiccup
+    /// (`handle_token_refresh_failed`). Pins that `SessionLost` is not folded into the `SignedIn`
+    /// arm.
+    #[test]
+    fn session_loss_leaves_the_onedrive_tree_root_listed() {
+        take_posted();
+        let (mut other, root) = window_with_listed_onedrive_root();
+        FsInvalidationController::notify_session_lost(ORIGIN, ServiceType::OneDrivePersonal);
+        deliver_posted(&mut other);
+        assert!(!onedrive_root_is_unlisted(&other, root));
     }
 
     /// A sign-in and a lost session are posted to every other window and not to the one where
