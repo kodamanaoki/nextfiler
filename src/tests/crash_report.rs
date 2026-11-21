@@ -25,8 +25,9 @@
 //! can handle it, as a `*** first-chance exception` line and the same `*** in` line (#3176). A
 //! fault inside a shell or COM call can be caught there and end the process with the same code
 //! while the filter never runs; those runs then leave only these two lines. An address in a
-//! module that has been unloaded is named as `unloaded module.dll+offset` from the loader's
-//! unload trace, which is what code COM unloaded under a running call looks like.
+//! module that has been unloaded is named as `unloaded module.dll+offset (unverified)` from the
+//! loader's unload trace, which is what code COM unloaded under a running call looks like. The
+//! trace is read without the loader's lock, so the name is a candidate, not a fact.
 //!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
 //! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
@@ -392,8 +393,8 @@ fn write_detail_line(
     out.write_str("'\n")
 }
 
-/// `module.dll+0x1234` for an address inside a loaded module, `unloaded module.dll+0x1234` for
-/// one inside a module unloaded since, the bare address otherwise.
+/// `module.dll+0x1234` for an address inside a loaded module, `unloaded module.dll+0x1234
+/// (unverified)` for one inside a module unloaded since, the bare address otherwise.
 ///
 /// Every step is a system call into a stack buffer: no loader lock and no heap (#3176 review).
 /// The first-chance handler runs on a thread that may hold either while another thread waits
@@ -412,9 +413,11 @@ fn write_location(out: &mut impl fmt::Write, address: usize) -> fmt::Result {
     }
     match unloaded_module_at(address) {
         Some((name, offset)) => {
+            // A candidate, not a fact: the slot may have been half rewritten (see
+            // `copy_own_memory_stable`), so the line says so.
             out.write_str("unloaded ")?;
             write_wide(out, name.as_slice())?;
-            write!(out, "+{offset:#x}")
+            write!(out, "+{offset:#x} (unverified)")
         }
         None => write!(out, "{address:#x} (no module)"),
     }
@@ -473,7 +476,10 @@ fn copy_own_memory(address: usize, out: &mut [u8]) -> bool {
 }
 
 /// [`copy_own_memory`] twice, accepting the bytes only when both copies agree, so an entry that
-/// the loader was rewriting between them is skipped rather than half read.
+/// the loader was rewriting between them is skipped rather than half read. It cannot tell a
+/// record the loader paused in the middle of writing (both copies then agree on the half-written
+/// state), so a name read this way is a candidate: the report marks it `(unverified)` (#3176
+/// review).
 fn copy_own_memory_stable(address: usize, out: &mut [u8]) -> bool {
     let mut second = [0u8; 128];
     let Some(second) = second.get_mut(..out.len()) else {
