@@ -35,12 +35,11 @@ pub struct DpapiTokenStorage {
 }
 
 /// A named mutex held around **every write** of one key's file — a save, a clear, the write-back
-/// of the legacy-format migration — and around the check-and-clear of a refused refresh token
-/// (#3174 review).
+/// of the legacy-format migration — and around the check-and-clear of a refused token (#3174
+/// review, #3187).
 ///
 /// The file is shared by every NextFiler instance (`%APPDATA%\nextfiler`). A refused refresh
-/// clears it only while it still holds the refused refresh token
-/// ([`TokenStorage::clear_if_refresh_token`]); without a lock shared with every write, another
+/// clears it only while it still holds the refused token ([`TokenStorage::clear_if`]); without a lock shared with every write, another
 /// instance could store the token its own refresh just brought back between that check and the
 /// clear, and the clear would delete a working sign-in (with Box's single-use refresh tokens, that
 /// other refresh is what gets this one refused).
@@ -201,13 +200,11 @@ impl TokenStorage for DpapiTokenStorage {
     /// The check and the clear run under the lock every [`save`](Self::save) takes, so a token
     /// another instance stores meanwhile is either cleared before it lands (and then lands) or
     /// seen by the check and kept. Without the lock nothing is cleared.
-    fn clear_if_refresh_token(&self, refresh_token: &str) -> Result<bool, AppError> {
+    fn clear_if(&self, still: &dyn Fn(&AuthToken) -> bool) -> Result<bool, AppError> {
         let Some(_lock) = StorageLock::acquire(&self.lock_name) else {
             return Ok(false);
         };
-        let holds = self
-            .load()?
-            .is_some_and(|t| t.refresh_token.as_deref() == Some(refresh_token));
+        let holds = self.load()?.is_some_and(|t| still(&t));
         if holds {
             self.store.delete()?;
         }
@@ -216,7 +213,7 @@ impl TokenStorage for DpapiTokenStorage {
 
     /// Gives up at once when another instance holds the lock (the restore at startup must not wait
     /// for it); otherwise the check and the clear run under it, as in
-    /// [`clear_if_refresh_token`](Self::clear_if_refresh_token).
+    /// [`clear_if`](Self::clear_if).
     fn clear_if_unlocked(&self, still: &dyn Fn(&AuthToken) -> bool) -> Result<bool, AppError> {
         let Some(_lock) = StorageLock::try_acquire(&self.lock_name) else {
             return Ok(false);
@@ -400,7 +397,7 @@ mod tests {
     /// The check-and-clear against a real file: another token is kept, the refused one is cleared.
     #[test]
     #[ignore = "Requires Windows DPAPI access for the current interactive user"]
-    fn test_clear_if_refresh_token_with_real_dpapi() {
+    fn test_clear_if_with_real_dpapi() {
         let dir = tempfile::tempdir().unwrap();
         let storage = DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
@@ -408,9 +405,10 @@ mod tests {
         };
         storage.save(&sample_token()).unwrap();
 
-        assert!(!storage.clear_if_refresh_token("another-rt").unwrap());
+        let holds = |rt: &'static str| move |t: &AuthToken| t.refresh_token.as_deref() == Some(rt);
+        assert!(!storage.clear_if(&holds("another-rt")).unwrap());
         assert_eq!(storage.load().unwrap(), Some(sample_token()));
-        assert!(storage.clear_if_refresh_token("rt").unwrap());
+        assert!(storage.clear_if(&holds("rt")).unwrap());
         assert_eq!(storage.load().unwrap(), None);
     }
 

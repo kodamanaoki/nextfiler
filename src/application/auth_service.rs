@@ -325,7 +325,7 @@ impl AuthService {
     /// refusal of the client (`invalid_client`, a client secret not yet updated) included.
     ///
     /// Only **the refused refresh token** is cleared
-    /// ([`TokenStorage::clear_if_refresh_token`]): the storage is shared by every instance
+    /// ([`TokenStorage::clear_if`]): the storage is shared by every instance
     /// (`%APPDATA%\nextfiler`), and another one may have refreshed meanwhile and stored a token
     /// that works — with a single-use refresh token (Box) that is exactly what makes this one's
     /// refresh token refused. The DPAPI storage runs that check-and-clear and every save under
@@ -355,7 +355,10 @@ impl AuthService {
             // Declined: the session ends, the stored sign-in stays.
             _ if !dead => {}
             None => log::warn!("Refused refresh forced by the debug flag: the storage is kept"),
-            Some(refused) => match self.storage.clear_if_refresh_token(refused) {
+            Some(refused) => match self
+                .storage
+                .clear_if(&|t| t.refresh_token.as_deref() == Some(refused))
+            {
                 Ok(true) => log::warn!(
                     "{:?} token refresh was refused; the stored token was cleared",
                     self.config_snapshot().service_type
@@ -372,6 +375,54 @@ impl AuthService {
             },
         }
         Ok(Some(cause))
+    }
+
+    /// Tells the service that the server refused `access_token` — pCloud's `result: 2094` /
+    /// `1000`, a 401 the forced refresh cannot cure — and drops the session **if that token is
+    /// still the current one and has no refresh token** (#3187). Says whether it dropped it.
+    ///
+    /// Nothing can renew such a token, so it is dead: kept, every operation failed while the
+    /// status icon and the menu showed the service as connected until the local expiry (one year
+    /// for pCloud, `PCLOUD_TOKEN_LIFETIME`). A token with a refresh token is left alone: the
+    /// refresh decides whether that session is over.
+    ///
+    /// As a refused refresh does ([`drop_refused`](Self::drop_refused)), it also **clears the
+    /// storage** — only while the storage still holds this token ([`TokenStorage::clear_if`]):
+    /// kept there, the restore at startup would bring the dead token back as connected, and
+    /// another instance may have stored a new sign-in meanwhile. Memory and storage change under
+    /// [`storage_writes`](Self::storage_writes) like every other change of them, and the loss is
+    /// announced once, after both locks are released: an operation that hits the refusal after
+    /// another one dropped the token finds it gone and announces nothing.
+    pub fn reject_unrenewable(&self, access_token: &str) -> bool {
+        let writes = self.lock_storage_writes();
+        {
+            let Ok(mut guard) = self.lock_token() else {
+                return false;
+            };
+            match &*guard {
+                Some(t) if t.access_token == access_token && t.refresh_token.is_none() => {
+                    *guard = None
+                }
+                _ => return false,
+            }
+        }
+        let service = self.config_snapshot().service_type;
+        match self.storage.clear_if(&|t| t.access_token == access_token) {
+            Ok(true) => log::warn!(
+                "{service:?} refused a token that cannot be renewed; the stored token was cleared"
+            ),
+            Ok(false) => log::warn!(
+                "{service:?} refused a token that cannot be renewed, but the storage holds another \
+                 token; it is kept"
+            ),
+            Err(e) => log::warn!(
+                "{service:?} refused a token that cannot be renewed; clearing the stored token \
+                 failed: {e}"
+            ),
+        }
+        drop(writes);
+        self.notify_session_lost(&AppError::Unauthorized);
+        true
     }
 
     /// Whether a session is held: a token that has not expired, or one that has but can still be
@@ -676,6 +727,13 @@ impl AuthService {
                 }
             }
         } else {
+            // The server refused a token nothing can renew (#3187): the session is over. The
+            // token checked is the one held now, not necessarily the one the refused request
+            // carried — a new sign-in landing between the 401 and this call would be dropped.
+            // The callers (SharePoint's 401 retry) do not pass the token they sent, and a
+            // Microsoft token without a refresh token is not issued in practice (the scopes
+            // always ask for `offline_access`), so that window is accepted.
+            self.reject_unrenewable(&refreshed_access_token);
             Err(AppError::AuthenticationError(ErrorDetail::key(
                 "error-detail-no-refresh-token",
             )))
@@ -1495,6 +1553,118 @@ mod tests {
             0,
             "refresh() must not be called when there is a valid token"
         );
+    }
+
+    /// A session signed in with a token that has no refresh token (it expires in 5 minutes), its
+    /// storage, and the count of its session-lost announcements (#3187).
+    fn unrenewable_session() -> (AuthService, Arc<MockStorage>, Arc<Mutex<usize>>) {
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            client_secret: None,
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::PCloud,
+        };
+        let storage = Arc::new(MockStorage::default());
+        let svc = AuthService::new(
+            Arc::new(MockNoRefreshTokenProvider { expired: false }),
+            Arc::clone(&storage) as Arc<dyn TokenStorage>,
+            config,
+        );
+        svc.start_login(None).unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&count);
+        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+        (svc, storage, count)
+    }
+
+    fn stored_access_token(storage: &MockStorage) -> Option<String> {
+        storage.load().unwrap().map(|t| t.access_token)
+    }
+
+    /// **A forced refresh of a token without a refresh token drops it and announces the loss
+    /// once** (#3187). It only returned `no-refresh-token` before: the server had refused the
+    /// token (a 401), nothing could renew it, and the service still read "connected" while every
+    /// operation failed. The storage is cleared too, or the next startup restores the dead token.
+    #[test]
+    fn force_refresh_without_refresh_token_drops_it_and_announces_once() {
+        let (svc, storage, losses) = unrenewable_session();
+
+        match svc.force_refresh() {
+            Err(AppError::AuthenticationError(detail)) => {
+                assert_eq!(detail, ErrorDetail::key("error-detail-no-refresh-token"))
+            }
+            other => panic!("expected the no-refresh-token error, got {other:?}"),
+        }
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(!svc.is_authenticated().unwrap());
+        assert_eq!(stored_access_token(&storage), None);
+
+        assert!(svc.force_refresh().is_err());
+        assert_eq!(*losses.lock().unwrap(), 1, "announced again with no session");
+    }
+
+    /// **A refused token without a refresh token is dropped and announced once, however many
+    /// operations hit the refusal** (#3187): the second finds it gone.
+    #[test]
+    fn reject_unrenewable_drops_and_announces_once() {
+        let (svc, storage, losses) = unrenewable_session();
+
+        assert!(svc.reject_unrenewable("token"));
+        assert!(!svc.reject_unrenewable("token"));
+
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(!svc.is_authenticated().unwrap());
+        assert_eq!(stored_access_token(&storage), None);
+    }
+
+    /// **A refusal of a token the session has moved past drops nothing** (#3187): a new sign-in
+    /// landed while the refused request was on the network, and dropping it would sign the user
+    /// out of a working session.
+    #[test]
+    fn reject_unrenewable_keeps_a_token_signed_in_meanwhile() {
+        let (svc, storage, losses) = unrenewable_session();
+
+        assert!(!svc.reject_unrenewable("token-of-the-previous-sign-in"));
+
+        assert_eq!(*losses.lock().unwrap(), 0);
+        assert!(svc.is_authenticated().unwrap());
+        assert_eq!(stored_access_token(&storage).as_deref(), Some("token"));
+    }
+
+    /// **The storage is cleared only while it holds the refused token** (#3187): it is shared by
+    /// every instance, and another one may have stored a new sign-in meanwhile.
+    #[test]
+    fn reject_unrenewable_keeps_a_token_another_instance_stored() {
+        let (svc, storage, losses) = unrenewable_session();
+        let mut other = storage.load().unwrap().unwrap();
+        other.access_token = "stored-by-another-instance".to_string();
+        storage.save(&other).unwrap();
+
+        assert!(svc.reject_unrenewable("token"));
+
+        assert_eq!(*losses.lock().unwrap(), 1);
+        assert!(!svc.is_authenticated().unwrap());
+        assert_eq!(
+            stored_access_token(&storage).as_deref(),
+            Some("stored-by-another-instance")
+        );
+    }
+
+    /// **A token with a refresh token is not dropped by a refusal** (#3187): its refresh decides
+    /// whether the session is over.
+    #[test]
+    fn reject_unrenewable_keeps_a_token_with_refresh_token() {
+        let svc = make_service("at", ServiceType::Dropbox);
+        svc.start_login(None).unwrap();
+        let losses = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&losses);
+        svc.set_session_lost_listener(Box::new(move |_| *counted.lock().unwrap() += 1));
+
+        assert!(!svc.reject_unrenewable("at"));
+
+        assert_eq!(*losses.lock().unwrap(), 0);
+        assert!(svc.is_authenticated().unwrap());
     }
 
     /// Signs in with [`MockNoRefreshTokenProvider`] and counts the session-lost announcements.
