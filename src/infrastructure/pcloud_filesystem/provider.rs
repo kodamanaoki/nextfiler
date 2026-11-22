@@ -2,6 +2,7 @@ use super::models::{
     FileLink, IdKind, MetadataResponse, PCloudEntry, ROOT_DISPLAY_NAME, ROOT_ID, UploadResponse,
     extract_id, format_id, item_path, parse_id,
 };
+use crate::application::auth_service::AuthService;
 use crate::domain::auth::PCLOUD_API_HOSTS;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, TimestampSupport};
@@ -207,9 +208,23 @@ pub struct PCloudProvider {
     pub(super) hosts: Vec<String>,
     /// The resolved regions (token → base URL).
     resolved: RwLock<HashMap<String, String>>,
+    /// Where a refused token is reported (#3187). `None` for a provider built without a service
+    /// (`create()`, provider-level tests); `RestCloudFileSystem::new` plugs it in.
+    auth: Option<Arc<AuthService>>,
 }
 
 impl PCloudProvider {
+    /// Reports `token` as dead when `result` is [`AppError::Unauthorized`] (pCloud tokens have no
+    /// refresh token, so a refusal cannot be recovered from) and returns `result` unchanged.
+    fn report_refusal<T>(&self, token: &str, result: Result<T, AppError>) -> Result<T, AppError> {
+        if matches!(result, Err(AppError::Unauthorized))
+            && let Some(auth) = &self.auth
+        {
+            auth.reject_unrenewable(token);
+        }
+        result
+    }
+
     /// The pin by `CloudHttp.base_url` (no pin if it is empty).
     fn pinned_base<'h>(&self, http: &'h CloudHttp<'_>) -> Option<&'h str> {
         (!http.base_url.is_empty()).then_some(http.base_url)
@@ -337,7 +352,26 @@ impl PCloudProvider {
     /// The body of [`api_call`](Self::api_call). If `put_body` is `Some` it is a `PUT` (for small
     /// uploads; `create_file`). **Writes go through the same rule** — if region resolution were
     /// scattered, reads and writes would end up picking different hosts.
+    ///
+    /// An `Unauthorized` leaving here is the server's refusal (a wrong region is retried inside,
+    /// and a cached host already accepted this token), so it is reported to the auth service
+    /// (#3187).
     async fn api_request(
+        &self,
+        http: &CloudHttp<'_>,
+        method: &str,
+        params: &[(&str, &str)],
+        subject: &str,
+        put_body: Option<&[u8]>,
+        heavy: bool,
+    ) -> Result<serde_json::Value, AppError> {
+        let result = self
+            .api_request_inner(http, method, params, subject, put_body, heavy)
+            .await;
+        self.report_refusal(http.token, result)
+    }
+
+    async fn api_request_inner(
         &self,
         http: &CloudHttp<'_>,
         method: &str,
@@ -479,7 +513,12 @@ impl CloudProvider for PCloudProvider {
                 .map(|h| format!("https://{h}"))
                 .collect(),
             resolved: RwLock::new(HashMap::new()),
+            auth: None,
         }
+    }
+
+    fn attach_auth(&mut self, auth: &Arc<AuthService>) {
+        self.auth = Some(Arc::clone(auth));
     }
 
     /// **Returns empty** (i.e. no pin). The region is decided per token by
@@ -873,6 +912,7 @@ impl CloudProvider for PCloudProvider {
                 parent_folder_id: parent,
                 name,
                 subject,
+                auth: self.auth.clone(),
             },
             progress_callback,
             cancellation_token,

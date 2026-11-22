@@ -1601,7 +1601,11 @@ mod tests {
         assert_eq!(stored_access_token(&storage), None);
 
         assert!(svc.force_refresh().is_err());
-        assert_eq!(*losses.lock().unwrap(), 1, "announced again with no session");
+        assert_eq!(
+            *losses.lock().unwrap(),
+            1,
+            "announced again with no session"
+        );
     }
 
     /// **A refused token without a refresh token is dropped and announced once, however many
