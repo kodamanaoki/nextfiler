@@ -51,6 +51,9 @@ struct DriveMockFs {
     /// The selection of export formats (#1885). In the implementation it corresponds to the value
     /// read from `ExportFormatCell`.
     formats: GoogleExportFormats,
+    /// When set, `open_export` behaves like a Vids download whose operation never finishes: it
+    /// returns only once the `cancelled` it was handed answers `true` (#3079).
+    waits_until_cancelled: bool,
 }
 
 impl DriveMockFs {
@@ -60,7 +63,14 @@ impl DriveMockFs {
             natives: Mutex::new(HashMap::new()),
             exports: Mutex::new(Vec::new()),
             formats: GoogleExportFormats::default(),
+            waits_until_cancelled: false,
         }
+    }
+
+    /// Makes `open_export` wait for the caller's cancellation (#3079).
+    fn waiting_until_cancelled(mut self) -> Self {
+        self.waits_until_cancelled = true;
+        self
     }
 
     /// Replaces the selection of export formats (#1885).
@@ -169,7 +179,13 @@ impl ExportableFileSystem for DriveMockFs {
         &self,
         path: &Path,
         plan: &ExportPlan,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+        if self.waits_until_cancelled {
+            // Bounded so that a job that never passes its cancellation fails instead of hanging.
+            crate::tests::wait::until(cancelled, "the job's cancellation reaching open_export");
+            return Err(AppError::OperationCancelled);
+        }
         self.exports
             .lock()
             .unwrap()
@@ -1060,4 +1076,114 @@ fn streaming_copy_does_not_collect_converted_items() {
     );
     assert_eq!(pairs[0].src, PathBuf::from("gdrive://BIN"));
     assert_eq!(pairs[0].dest, PathBuf::from("C:\\dest\\写真.jpg"));
+}
+
+/// **A cancellation reaches the wait for a prepared export** (#3079). A Google Vids copy waits
+/// for Drive's download operation before a byte can be read; if the job did not hand its
+/// cancellation down, cancelling would do nothing until the operation's deadline (minutes).
+///
+/// The mock waits until the `cancelled` it is handed answers `true`, and panics after
+/// `ASYNC_RESULT_TIMEOUT` otherwise — a job that passes `|| false` fails here.
+#[test]
+fn cancelling_during_an_export_wait_stops_the_copy() {
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
+    inner.set_item_name(PathBuf::from("gdrive://DOC"), "記録");
+    let src = Arc::new(
+        DriveMockFs::new(inner)
+            .with_native("gdrive://DOC", GoogleNativeKind::Vids, EXPORTED)
+            .waiting_until_cancelled(),
+    );
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    // Raised from the progress callback, i.e. once the job has started working on the item.
+    let progress = |_: ProgressInfo| cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DOC")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &progress,
+        Some(&cancel),
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "the copy must end as cancelled: {result:?}"
+    );
+    assert_eq!(
+        dest.get_write_data(Path::new("C:\\dest\\記録.mp4")),
+        None,
+        "nothing may be written for an item cancelled before its content was ready"
+    );
+}
+
+/// **A cancellation that came while the export was prepared stops the item before the
+/// destination is opened, even when the export still answered** (PR#3189 review P2).
+///
+/// The source mock ignores `cancelled` and returns its reader, as Drive does when the last poll
+/// or the `downloadUri` answers after the user cancelled. The existing `記録.mp4` is chosen to be
+/// overwritten; an overwrite opens it with truncation, so a job that went on to `open_write`
+/// would empty it before the transfer loop noticed the cancellation.
+#[test]
+fn a_cancellation_during_the_export_keeps_the_existing_destination() {
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
+    inner.set_item_name(PathBuf::from("gdrive://DOC"), "記録");
+    let src = Arc::new(DriveMockFs::new(inner).with_native(
+        "gdrive://DOC",
+        GoogleNativeKind::Vids,
+        EXPORTED,
+    ));
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\記録.mp4"]));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    // Raised once the job reports the item, i.e. while its export is being opened.
+    let progress = |_: ProgressInfo| cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DOC")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &progress,
+        Some(&cancel),
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "the copy must end as cancelled: {result:?}"
+    );
+    let touched: Vec<_> = dest
+        .get_calls()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c,
+                CallLog::OpenWrite(..) | CallLog::CreateFile(..) | CallLog::Rename(..)
+            )
+        })
+        .collect();
+    assert!(
+        touched.is_empty(),
+        "the destination must not be opened, created or set aside after a cancellation: {touched:?}"
+    );
 }

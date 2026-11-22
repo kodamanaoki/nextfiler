@@ -219,7 +219,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | `size` | `size` | Bytes. **It is returned for native formats too** (measured 2026-08-26: 25403 for a document, 15836 to 33592 for spreadsheets). The statement here that "native formats are `0`" was wrong (#1868). However, **it is not the amount of body bytes** — it is vastly different from the actual byte count of `export` (exporting the same document to docx gives 3,032,344 bytes = about 119 times). It is `0` for folders (there is no `size` field). **The progress and size hint of export (5.3.1, #1874) do not use this value, and take the `Content-Length` of the `export` response** |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` conversion |
 | `createdTime` | `created` | The creation time (#1748). RFC 3339 → `SystemTime` conversion. Returned only when requested by including it in `fields` |
-| `mimeType` | `subkind` | Puts `ItemSubkind::GoogleNative(kind)` on the native formats that can be exported (`…apps.document` / `.spreadsheet` / `.presentation` / `.drawing` / `.script` / `.video`) (#1874). **A shortcut gets the referent's kind**. Native formats that cannot be exported (`…apps.form` / `.site` / `.map` / `.jam` / `.fusiontable`, and Google Vids `…apps.vid`, for which `files.export` answers 403 — measured in #3066) get `ItemSubkind::GoogleApp(kind)`, which carries the kind for the icon (#3066): `export_plan` stays `None` and copying still stops at the diagnosis of #1868. Being a subkind, it also makes the edit command refuse the item as not writable (as for the exportable kinds) instead of failing at the fetch. Ordinary files and folders are `None`. The MIME → subkind → icon extension (`.gdoc`, `.gform`, …, as registered by Drive for desktop) correspondence is the single table `GOOGLE_FILE_TYPES` in `domain::google_export` |
+| `mimeType` | `subkind` | Puts `ItemSubkind::GoogleNative(kind)` on the native formats that can be exported (`…apps.document` / `.spreadsheet` / `.presentation` / `.drawing` / `.script` (#1874), and Google Vids `…apps.vid`, which is carried out through `files.download` (#3079, 5.3.2)). **A shortcut gets the referent's kind**. Native formats that cannot be exported (`…apps.form` / `.site` / `.map` / `.jam` / `.fusiontable`) get `ItemSubkind::GoogleApp(kind)`, which carries the kind for the icon (#3066): `export_plan` stays `None` and copying still stops at the diagnosis of #1868. Being a subkind, it also makes the edit command refuse the item as not writable (as for the exportable kinds) instead of failing at the fetch. Ordinary files and folders are `None`. The MIME → subkind → icon extension (`.gdoc`, `.gform`, …, as registered by Drive for desktop) correspondence is the single table `GOOGLE_FILE_TYPES` in `domain::google_export` |
 | `id` | `path` (PathBuf) | Stored in the `gdrive://{id}` form so that it can be passed as is to subsequent operations |
 | `trashed` | (material for the `get_metadata` determination) | Whether it is in the trash (#2165). In a listing it is always `false` because `q` filters first. `GET /files/{id}` returns 200 even for an item in the trash, so `get_metadata` maps it to `PathNotFound` when this is `true` (5.1). **A descendant whose parent went into the trash is also `true`** |
 
@@ -435,7 +435,7 @@ GET /files/{id}/export?mimeType={format to export}
 | `application/vnd.google-apps.presentation` | **pptx** / odp / pdf / txt | `export_presentation` |
 | `application/vnd.google-apps.drawing` | **png** / pdf / jpg / svg | `export_drawing` |
 | `application/vnd.google-apps.script` | json (**no choice**) | — |
-| `application/vnd.google-apps.video` | mp4 (**no choice**) | — |
+| `application/vnd.google-apps.vid` (Google Vids) | mp4 (**no choice**; through `files.download`, 5.3.2) | — |
 
 The correspondence between each format's `mimeType` and its extension is held by the `ExportFormatSpec` constants of `domain::google_export`.
 The `mimeType` of the URL fired and the extension of the name created at the destination **come from the same single value** — with separate spellings,
@@ -445,7 +445,7 @@ all four kinds, but its spelling exists in only one place, the `PDF` constant.
 Because there is a **separate type per kind** (`DocumentFormat` / `SpreadsheetFormat` / `PresentationFormat` /
 `DrawingFormat`), a combination such as choosing `epub` for a spreadsheet cannot be written.
 `GoogleNativeKind::spec` only looks up the corresponding field from the kind, and has no arm that
-rejects an invalid combination at run time. Apps Script and `…apps.video` have no choice, because Drive returns only one format
+rejects an invalid combination at run time. Apps Script and Vids have no choice, because Drive returns only one format
 (no combo box with a single option is shown).
 
 **The default is Drive's own download default** = the fixed values of #1874, so the output of a user who writes no setting
@@ -528,6 +528,76 @@ become the definite answer "an empty file", and the drop target judges progress 
 The form that checks in advance is not adopted (it would fire `export` once per selected item, which is no different from downloading
 everything at the moment the drag starts). At the stage where the body is requested the response states its length, so
 it is put into `IStream::Stat`.
+
+### 5.3.2 Google Vids through `files.download` (#3079)
+
+Drive lists Google Vids as `application/vnd.google-apps.vid` (measured in #3066) and answers
+`files.export` for it with 403 "Google Vids does not support files.export. Use files.download".
+Its plan therefore carries `ExportRoute::Download` (`domain::file_system`), decided in the same
+`GOOGLE_FILE_TYPES` row as the name and the format, and `reader::open_export` takes that route:
+
+```text
+POST /files/{id}/download?mimeType=video/mp4      (empty body, Content-Length: 0)
+  → Operation { name, done, response.downloadUri | error }
+GET  /operations/{name}                           (until done)
+GET  {downloadUri}                                → the MP4
+```
+
+- `Content-Length: 0` is set by hand: reqwest sends none for an empty body.
+- The operation is polled with a backoff of 1 → 2 → 4 → 8 → 10 s (capped). An operation already
+  `done` in the first answer is not polled.
+- `done` absent, `null` (shown in Drive's guide for a first answer) and `false` all mean "not done".
+- **Cancellation.** The wait can take minutes before a byte can be read, so
+  `ExportableFileSystem::open_export` receives a `cancelled` check that is asked every 200 ms —
+  **also while a request is in flight**: the idle limit of the cloud clients (#3184) ends a silent
+  connection only after a minute, which a cancelled copy must not wait out, so every
+  blocking call of the route — the operation requests (with the remaining time as their timeout),
+  the shortcut lookup and the wait for the `downloadUri` response headers — runs on its own
+  thread and the caller waits on it in 200 ms slices (PR#3189 review). **Giving up drops the
+  request** (the thread's `select!` drops the future, closing the connection; for the
+  `downloadUri`, `cloud_primitives::spawn_streaming_download_sized_until` does the same until the
+  headers are checked, and the body then streams as usual), so cancelled or retried copies do not
+  pile up threads and connections. The download thread keeps watching the give-up notice while
+  it waits for the first body chunk, so giving up in the same instant the headers are handed
+  over still drops the request. **Every token of the route, the first included, is fetched within
+  the same budget** (`RestCloudFileSystem::open_export` hands this route an `http` without a
+  token), and no Drive request is sent once the wait has stopped; a token request given up on
+  cannot be dropped midway and ends by its own bounds. **One budget covers the
+  whole `open_export`**: the first attempt, the shortcut lookup and the retry on the target share
+  the deadline, and a request that failed by its own timeout reads as the deadline, not as a
+  refused start. The copy job passes its cancellation token and
+  checks it once more after `open_export` returns, before the destination is opened — an answer
+  that arrived after the cancellation must not let an overwrite truncate the existing file. A drop
+  target / paste target cannot cancel and passes `|| false`.
+- **Deadline.** An operation not done 15 minutes after it was started fails with
+  `GoogleDriveError` ("download operation not done after 900s"), which bounds the drop target's
+  wait in `GetData`. **The copy job gets the same deadline although it can cancel**: the wait
+  shows no byte progress, so an operation stuck on Drive's side would leave a job that looks
+  alive and never ends. 15 minutes is far above the measurement below; if a real Vids hits it,
+  the deadline becomes a parameter of the caller instead of being raised for the drop target too.
+  A failed operation is reported with the server's `code` / `message`.
+- **Every request after the first asks for a current token** (`CloudProvider::open_export`
+  receives `fresh_token`). The token handed in at the start is guaranteed only down to the
+  10-minute refresh margin, which the 15-minute deadline outlives.
+- The poll URL takes the id after the last `operations/` of `name` (Drive documents `name` only
+  as *ending in* `operations/{id}`). **Measured 2026-11-22:** `name` is a bare opaque id of 436
+  URL-safe Base64 characters (`A-Za-z0-9-_=`, no `operations/` prefix), so it goes into the path
+  as is.
+- **Measured 2026-11-22 (a short Vids, 13,744-byte MP4):** the first answer of `files.download`
+  was already `done` in all 4 copies (0 polls, 0.7–1.0 s), and the `downloadUri` was on a Google
+  host (the token was sent). The polling and cancelling of a long render were therefore exercised
+  only by the tests.
+- **The bearer token goes to the `downloadUri` only on Google's hosts over HTTPS**
+  (`googleapis.com`, `*.googleusercontent.com`, `*.google.com`) or the API's own origin — the URI
+  is read from a response body.
+- **A shortcut is retried only when the first request failed.** A cancellation or a failed /
+  overdue operation is the answer for the item; retrying on a target would start the wait again.
+- The total is the `Content-Length` of the `downloadUri` response, as for `export`.
+
+`application/vnd.google-apps.video` ("Google Drive video" in Drive's MIME type guide) is **not**
+Google Vids, which #1874 assumed. No file of that type was ever seen and its MP4 export was never
+shown to work, so it is not in the table (#3079): such an item is an ordinary file and stops at the
+diagnosis of #1868.
 
 ### 5.4 Upload (`open_write`)
 

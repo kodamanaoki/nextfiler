@@ -46,6 +46,10 @@ use std::time::SystemTime;
 /// The token is obtained only once per operation and reused in the hot loop (each item of
 /// delete/copy/move). `base_url` is the base URL of the API (additional URLs such as Dropbox's
 /// content side are held by the provider itself).
+/// A source of current access tokens that can be called from another thread (#3079): a route
+/// that waits for the server bounds the token request too, so it runs it off the waiting thread.
+pub type FreshToken = Arc<dyn Fn() -> Result<String, AppError> + Send + Sync>;
+
 pub struct CloudHttp<'a> {
     pub client: &'a reqwest::Client,
     /// The client of the requests that carry an upload body (#3184).
@@ -442,11 +446,17 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// The `Option<u64>` in the return value is the actual number of bytes the response claimed
     /// (`Content-Length`). If it cannot be obtained, `None` — **do not fill it in with the
     /// listing's `size`** (for Drive's native formats the orders of magnitude differ).
+    ///
+    /// `fresh_token` answers a current access token. A route that waits for the server to
+    /// prepare the content (Google Vids, #3079) can outlive the token in `http`, whose remaining
+    /// lifetime is only guaranteed down to the refresh margin, so it asks for one per request.
     fn open_export(
         &self,
         _http: &CloudHttp<'_>,
         _path: &Path,
         _plan: &ExportPlan,
+        _cancelled: &dyn Fn() -> bool,
+        _fresh_token: &FreshToken,
     ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
         Err(AppError::Unsupported)
     }
@@ -1856,10 +1866,22 @@ impl<P: CloudProvider> ExportableFileSystem for RestCloudFileSystem<P> {
         &self,
         path: &Path,
         plan: &ExportPlan,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
-        let token = self.get_token()?;
+        // A route that waits for the server (Google Vids, #3079) takes **every** token from
+        // `fresh_token` inside its own bounded wait — a refresh due right at the start would
+        // otherwise hold the call past its cancellation (PR#3189 review P2). Its `http` carries
+        // no token; the provider must not send one from it.
+        let token = match plan.route {
+            crate::domain::file_system::ExportRoute::Export => self.get_token()?,
+            crate::domain::file_system::ExportRoute::Download => String::new(),
+        };
         let http = self.http(&token);
-        self.provider.open_export(&http, path, plan)
+        // The same source as `get_token`, owned so that it can run on another thread.
+        let auth = self.auth_service.clone();
+        let fresh_token: FreshToken = Arc::new(move || auth.get_access_token());
+        self.provider
+            .open_export(&http, path, plan, cancelled, &fresh_token)
     }
 }
 

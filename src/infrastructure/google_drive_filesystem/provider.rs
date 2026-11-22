@@ -997,8 +997,10 @@ impl CloudProvider for GoogleDriveProvider {
         http: &CloudHttp<'_>,
         path: &Path,
         plan: &ExportPlan,
+        cancelled: &dyn Fn() -> bool,
+        fresh_token: &crate::infrastructure::rest_cloud_filesystem::FreshToken,
     ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
-        super::reader::open_export(http, path, plan)
+        super::reader::open_export(http, path, plan, cancelled, fresh_token)
     }
 
     fn open_write(
