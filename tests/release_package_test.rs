@@ -436,6 +436,19 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
         gate < pack,
         "the supply-chain gate runs after the zip is made"
     );
+    // What is packed must be built from the lock the gate checked, by the script itself (PR#3210
+    // review). An exe left in target/release by an older build, or one passed in from elsewhere,
+    // would ship the dependencies the gate never saw.
+    let build = invocation(&["cargo build", "--release", "--locked"])
+        .expect("package_release.ps1 no longer builds the release itself with --locked");
+    assert!(
+        gate < build && build < pack,
+        "package_release.ps1 must run the gate, then build, then pack"
+    );
+    assert!(
+        !script.contains("[string]$ExePath") && !script.contains("[string]$GeneratorPath"),
+        "package_release.ps1 accepts an executable from outside its own build again"
+    );
     assert!(
         workflow.lines().any(|line| {
             let line = line.trim_start();

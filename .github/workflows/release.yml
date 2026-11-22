@@ -24,21 +24,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-release-
 
-      # `nextfiler.exe` and the license notice generator (`gen_third_party_licenses.exe`) are
-      # bins of the same crate, so this one run builds both.
-      - name: Build
-        run: cargo build --verbose --release
-
       # The packaging script runs the supply-chain gate (`cargo deny check`, #3203) before it
-      # assembles anything, so the tool has to be there. The version is pinned so that a new
+      # builds anything, so the tool has to be there. The version is pinned so that a new
       # cargo-deny release cannot change what the gate accepts in the middle of a release.
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny --version 0.22.0
 
-      # Assemble the zip, then list its contents and check them (#1513). The list of contents
-      # is packaging/contents.txt, and if developer documentation or agent settings are mixed
-      # in, this step fails.
-      - name: Package
+      # Gate, build and pack in one script: the gate checks Cargo.lock, then the script runs
+      # `cargo build --release --locked` itself (both `nextfiler.exe` and the license notice
+      # generator) and packs only that build's output, so the checked lock and the shipped exe
+      # cannot come from different builds. It also lists the zip's contents and checks them
+      # against packaging/contents.txt (#1513).
+      - name: Build and package
         shell: pwsh
         run: |
           ./packaging/package_release.ps1 -Version '${{ github.ref_name }}'

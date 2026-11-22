@@ -132,15 +132,12 @@ Tag push (v*)
     ↓
 [release.yml]
     ↓
-Run cargo build --release on a windows-latest runner
-    ↓
-Produce target/release/nextfiler.exe and gen_third_party_licenses.exe
-(gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
-    ↓
-Install cargo-deny (pinned version)
+Install cargo-deny (pinned version) on a windows-latest runner
     ↓
 packaging/package_release.ps1
   ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
+  ├ Run cargo build --release --locked: target/release/nextfiler.exe and gen_third_party_licenses.exe
+  │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
@@ -191,10 +188,12 @@ placed in the source of each crate) are all there**, so it fails without waiting
 
 You can also build the same zip locally. A tag is not needed, but `cargo-deny` and network
 access are (the script runs the supply-chain gate first, and the advisory database is fetched),
-and the zip is not made while the gate fails.
+and the zip is not made while the gate fails. The script builds the release itself
+(`cargo build --release --locked`) and packs only that build's output, so the checked
+`Cargo.lock` and the packed executable always come from the same checkout; an executable left in
+`target\release` from an earlier build is never packed on its own.
 
 ```powershell
-cargo build --release
 pwsh packaging/package_release.ps1
 ```
 
@@ -288,9 +287,10 @@ If the automatic build fails because of GitHub Actions usage limits or the like,
 ### Step 1: Run the release build and packaging locally
 
 Build on a Windows environment (PowerShell) and assemble the zip with the same script as the workflow.
+The script runs the gate, then `cargo build --release --locked`, then packs that build's output —
+do not build separately and do not upload an executable from another build.
 
 ```powershell
-cargo build --release
 pwsh packaging/package_release.ps1 -Version v0.2.0
 ```
 

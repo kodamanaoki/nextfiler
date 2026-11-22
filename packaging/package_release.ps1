@@ -10,23 +10,17 @@
     made locally — **if it could be checked only by pushing a tag, the only time it could be
     confirmed on a real machine would be "after it has been handed out".**
 
-        cargo build --release
         pwsh packaging/package_release.ps1
 
     It first runs the supply-chain gate (`cargo deny check`, #3203), so cargo-deny and network
     access (for the advisory database) are required, and no zip is made while the gate fails.
+    It then builds the release itself (`cargo build --release --locked`) from the same checkout and
+    packs only what that build produced, so the zip cannot carry an executable built from a
+    different Cargo.lock than the one that was checked.
 
 .PARAMETER Version
     The version that goes into the name of the zip. When omitted, the version in Cargo.toml
     with `v` in front of it.
-
-.PARAMETER ExePath
-    The executable to bundle. When omitted, target/release/nextfiler.exe.
-
-.PARAMETER GeneratorPath
-    The generator of the license notice. When omitted, it looks for
-    target/release/gen_third_party_licenses.exe and, if that is missing, builds it with
-    `cargo run`.
 
 .PARAMETER OutDir
     Where to put the zip and the working directory. When omitted, target/release/package.
@@ -34,8 +28,6 @@
 [CmdletBinding()]
 param(
     [string]$Version,
-    [string]$ExePath,
-    [string]$GeneratorPath,
     [string]$OutDir
 )
 
@@ -70,12 +62,23 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passed'
 
-if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe' }
-if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
-if (-not $GeneratorPath) { $GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe' }
+# --- Build from the checked Cargo.lock --------------------------------------------
+#
+# The gate checks this checkout's Cargo.lock, so the artifacts must come from a build of the same
+# checkout, made here. Packing whatever exe happens to be in target/release would let a stale
+# binary through: a dependency fix lands, the rebuild fails, and the old exe — built with the
+# vulnerable crate — is packed after a gate that passed on the fixed lock. `--locked` refuses a
+# build that would change Cargo.lock, and a failed build stops here before anything is packed.
+& cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
+}
 
-if (-not (Test-Path -LiteralPath $ExePath)) {
-    throw "the executable is missing: $ExePath (run cargo build --release first)"
+$ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe'
+$GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe'
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
+foreach ($built in @($ExePath, $GeneratorPath)) {
+    if (-not (Test-Path -LiteralPath $built)) { throw "the release build did not produce $built" }
 }
 
 # --- The C runtime must be statically linked (#2824) ----------------------------
@@ -246,13 +249,7 @@ if ($collisions.Count -gt 0) {
 # --- Generate the third-party license notice ------------------------------------
 
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
-if (Test-Path -LiteralPath $GeneratorPath) {
-    & $GeneratorPath $noticePath $repoRoot
-}
-else {
-    Write-Host "the generator is missing, so build it with cargo run: $GeneratorPath"
-    & cargo run --quiet --release --bin gen_third_party_licenses -- $noticePath $repoRoot
-}
+& $GeneratorPath $noticePath $repoRoot
 if ($LASTEXITCODE -ne 0) { throw "generating the license notice failed (exit code $LASTEXITCODE)" }
 if (-not (Test-Path -LiteralPath $noticePath)) { throw 'the license notice was not generated' }
 
