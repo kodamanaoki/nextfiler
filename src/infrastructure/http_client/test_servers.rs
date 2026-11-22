@@ -19,9 +19,9 @@ pub(crate) enum Reply {
     },
     /// Answers 200 with `len` bytes of body, one byte every `every`.
     Trickle { len: usize, every: Duration },
-    /// Answers 200 with a body that is announced as longer than what is sent: a few bytes, then
-    /// silence while the connection stays open (a download that stops in the middle).
-    StallBody,
+    /// Answers `status` with a body that is announced as longer than what is sent: a few bytes,
+    /// then silence while the connection stays open (a body that stops in the middle).
+    StallBody { status: u16 },
     /// Answers by the path of the request: the first route whose `prefix` the path starts with
     /// (a `404` with no body when none does).
     Routes(Vec<Route>),
@@ -58,8 +58,11 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
         return;
     };
     match reply {
-        Reply::StallBody => {
-            let head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nxxxxx";
+        Reply::StallBody { status } => {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\
+                 connection: close\r\n\r\n{{\"res"
+            );
             let _ = stream.write_all(head.as_bytes()).await;
             let mut sink = [0u8; 1024];
             while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}

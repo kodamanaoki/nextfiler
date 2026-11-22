@@ -170,7 +170,7 @@ impl futures_core::Stream for SpoolStream {
 /// for a large file). A stalled connection is caught by watching the body stream's progress: if
 /// nothing is pulled for `idle` (the wait for the answer after the last piece included), the
 /// request fails (#3184).
-async fn upload(
+pub(super) async fn upload(
     target: UploadTarget,
     file: File,
     len: u64,
@@ -217,21 +217,29 @@ async fn upload(
             .timeout(crate::infrastructure::http_client::upload_timeout(len))
             .body(reqwest::Body::wrap_stream(stream))
     };
-    let resp = fail_on_stall(request.bearer_auth(&target.token).send(), &clock, idle)
+    // The read of the answer's body is inside the watch too: `send()` completes at the headers,
+    // and a body that stops after them would otherwise wait out the rest of the overall cap.
+    let exchange = async {
+        let resp = request
+            .bearer_auth(&target.token)
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::PCloudError(ErrorDetail::with_diagnostic(
+                    "error-detail-upload-failed",
+                    format!("uploadfile: {e}"),
+                ))
+            })?;
+        read_json(resp, "uploadfile").await
+    };
+    let value = fail_on_stall(exchange, &clock, idle)
         .await
         // The body stopped moving (or the answer did not come) for the idle limit.
         .map_err(|_| {
             AppError::Io(
                 ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut),
             )
-        })?
-        .map_err(|e| {
-            AppError::PCloudError(ErrorDetail::with_diagnostic(
-                "error-detail-upload-failed",
-                format!("uploadfile: {e}"),
-            ))
-        })?;
-    let value = read_json(resp, "uploadfile").await?;
+        })??;
     let value = check_result("uploadfile", value, &target.subject)?;
     let parsed: UploadResponse = serde_json::from_value(value).map_err(|e| {
         AppError::PCloudError(ErrorDetail::with_diagnostic(

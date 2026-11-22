@@ -677,7 +677,7 @@ fn streamed_download_fails_when_the_headers_never_come() {
 /// Likewise for a body that stops in the middle: the read ends with `TimedOut`.
 #[test]
 fn streamed_download_fails_when_the_body_stops() {
-    let (_rt, url) = serve_blocking(Reply::StallBody);
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
     let (result, elapsed) = finish_within_guard(move || {
         let (mut reader, _) = spawn_streaming_download_sized_with_idle(
             cloud_transfer_client_with(Duration::from_secs(5)).get(url),
@@ -687,6 +687,34 @@ fn streamed_download_fails_when_the_body_stops() {
         .map_err(|_| io::ErrorKind::Other)?;
         let mut all = Vec::new();
         reader.read_to_end(&mut all).map_err(|e| e.kind())
+    });
+    assert_eq!(result, Err(io::ErrorKind::TimedOut));
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// An error response whose body stops after the headers still ends the download: the response
+/// check reads that body for the message (as the providers' checks do), and the read is bounded
+/// by the idle limit like every other wait on the network.
+#[test]
+fn streamed_download_fails_when_an_error_body_stops() {
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 500 });
+    let (result, elapsed) = finish_within_guard(move || {
+        spawn_streaming_download_sized_with_idle(
+            cloud_transfer_client_with(Duration::from_secs(5)).get(url),
+            |r| async move {
+                if r.status().is_success() {
+                    return Ok(r);
+                }
+                let message = r.text().await.unwrap_or_default();
+                Err(AppError::Io(io::Error::other(message)))
+            },
+            DOWNLOAD_IDLE,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            AppError::Io(io) => io.kind(),
+            _ => io::ErrorKind::Other,
+        })
     });
     assert_eq!(result, Err(io::ErrorKind::TimedOut));
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");

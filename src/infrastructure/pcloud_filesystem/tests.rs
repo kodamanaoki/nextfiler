@@ -2008,6 +2008,49 @@ fn pcloud_upload_survives_a_reply_slower_than_the_idle_timeout() {
     result.expect("pCloud streamed PUT: the slow reply should be waited for");
 }
 
+/// The answer to `uploadfile` is read inside the stall watch: a server that sends the headers and
+/// the start of the JSON and then stops fails the upload by the idle limit, not by the overall cap
+/// (which is hours for a large file).
+#[test]
+fn pcloud_upload_fails_when_the_answer_body_stops() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
+    let (result, elapsed) = finish_within_guard(move || {
+        let target = writer::UploadTarget {
+            client: crate::infrastructure::http_client::cloud_upload_client_with(
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            ),
+            token: "dummy_token".to_string(),
+            base: url,
+            parent_folder_id: 0,
+            name: "a.txt".to_string(),
+            subject: "pcloud://f1".to_string(),
+        };
+        let mut spool = tempfile::tempfile().expect("a temporary file");
+        spool.write_all(b"hello").expect("write the spool");
+        std::io::Seek::rewind(&mut spool).expect("rewind the spool");
+        crate::infrastructure::async_utils::block_on_async(writer::upload(
+            target,
+            spool,
+            5,
+            None,
+            None,
+            Duration::from_secs(1),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    match result {
+        Err(AppError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+        other => panic!("should fail with a timeout: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should fail by the idle limit, took {elapsed:?}"
+    );
+}
+
 /// Deleting a folder is worked on by the server for as long as it takes: it goes through the
 /// transfer client with its own overall deadline instead of the API client's idle limit.
 #[test]

@@ -205,16 +205,26 @@ where
                     return;
                 }
             };
-            let mut response = match sent {
-                Ok(r) => match check(r).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.into()));
-                        return;
-                    }
-                },
+            // `check` may read the body (an error response's message), and the client has no
+            // read timeout, so that read is bounded here too.
+            let checked = match sent {
+                Ok(r) => tokio::time::timeout(idle, check(r)).await,
                 Err(e) => {
                     let _ = ready_tx.send(Err(AppError::Io(io::Error::other(e))));
+                    return;
+                }
+            };
+            let mut response = match checked {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(e.into()));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err(AppError::Io(
+                        ErrorDetail::key("error-detail-server-timeout")
+                            .into_io(io::ErrorKind::TimedOut),
+                    )));
                     return;
                 }
             };
