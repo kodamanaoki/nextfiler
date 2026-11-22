@@ -1,6 +1,8 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
+use crate::infrastructure::archive_entry_name::spells_dot_segments;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -175,10 +177,6 @@ fn open_reader_with<'a, O: SourceOpener>(
     Ok((reader, failure))
 }
 
-fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/")
-}
-
 impl SevenZArchiveProvider {
     /// Opens `archive_path` through an [`ArchiveSource`].
     ///
@@ -212,25 +210,31 @@ impl ArchiveProvider for SevenZArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
-        let entries = reader
-            .archive()
-            .files
-            .iter()
-            .map(|e| {
+        // Plain spellings before dot spellings (stable), so a consumer that takes the first of a
+        // duplicated path agrees with the reads (#3078).
+        let mut files: Vec<_> = reader.archive().files.iter().collect();
+        files.sort_by_key(|e| spells_dot_segments(e.name()));
+        let entries = files
+            .into_iter()
+            .filter_map(|e| {
                 let path = normalize_path(e.name());
+                // A bare `.` entry is the root itself (#3078).
+                if path.is_empty() {
+                    return None;
+                }
                 let last_modified = if e.has_last_modified_date {
                     Some(SystemTime::from(e.last_modified_date()))
                 } else {
                     None
                 };
-                ArchiveEntry {
+                Some(ArchiveEntry {
                     name: path.clone(),
                     path,
                     is_dir: e.is_directory(),
                     size: e.size(),
                     compressed_size: e.compressed_size,
                     last_modified,
-                }
+                })
             })
             .collect();
 
@@ -246,20 +250,20 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
-        let target_dir = target_dir.trim_end_matches('/').to_string();
         let target_prefix = if target_dir.is_empty() {
             String::new()
         } else {
             format!("{}/", target_dir)
         };
 
-        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = reader
-            .archive()
-            .files
-            .iter()
+        // Plain spellings before dot spellings (stable), so the first-wins fold below keeps the
+        // entry whose spelling equals the request (#3078).
+        let mut files: Vec<_> = reader.archive().files.iter().collect();
+        files.sort_by_key(|e| spells_dot_segments(e.name()));
+        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = files
+            .into_iter()
             .filter_map(|e| {
                 let path = normalize_path(e.name());
-                let path = path.trim_end_matches('/').to_string();
                 if path.is_empty() {
                     return None;
                 }
@@ -349,7 +353,6 @@ impl ArchiveProvider for SevenZArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
-        let path_str = path_str.trim_end_matches('/').to_string();
 
         // **The root answers "present" without opening the archive** (the same order as gz / xz /
         // zst / lz4 / cab / iso).
@@ -368,8 +371,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
         Ok(reader.archive().files.iter().any(|e| {
             let name = normalize_path(e.name());
-            let name_trimmed = name.trim_end_matches('/');
-            name_trimmed == path_str || name.starts_with(&dir_prefix)
+            name == path_str || name.starts_with(&dir_prefix)
         }))
     }
 
@@ -518,12 +520,20 @@ fn read_wanted_entries(
         }
     };
 
-    // Normalized name -> file_index (the first one wins; the same rule as `find_original_name`).
+    // Normalized name -> file_index (plain spellings first, then the first of each kind wins; the
+    // same rule as `find_original_name`).
     let mut by_name: HashMap<String, usize> = HashMap::new();
-    for (file_index, file) in archive.files.iter().enumerate() {
-        by_name
-            .entry(normalize_path(file.name()))
-            .or_insert(file_index);
+    for dotted in [false, true] {
+        for (file_index, file) in archive.files.iter().enumerate() {
+            if spells_dot_segments(file.name()) != dotted {
+                continue;
+            }
+            let name = normalize_path(file.name());
+            // A bare `.` entry is the root, not an entry a request can name (#3078).
+            if !name.is_empty() {
+                by_name.entry(name).or_insert(file_index);
+            }
+        }
     }
 
     // block -> (file_index -> requested indices).
@@ -664,11 +674,17 @@ fn find_original_name<R: Read + Seek>(
     reader: &ArchiveReader<R>,
     path_str: &str,
 ) -> Result<String, AppError> {
-    reader
-        .archive()
-        .files
+    let files = &reader.archive().files;
+    // A bare `.` entry normalizes to the root, which is never an entry to read (#3078). An entry
+    // spelled exactly like the request wins over one that matches only after dropping `.`
+    // segments (PR #3195); otherwise the first match wins.
+    let matches = |e: &&sevenz_rust2::ArchiveEntry| {
+        !path_str.is_empty() && normalize_path(e.name()) == path_str
+    };
+    files
         .iter()
-        .find(|e| normalize_path(e.name()) == path_str)
+        .find(|e| matches(e) && !spells_dot_segments(e.name()))
+        .or_else(|| files.iter().find(matches))
         .map(|e| e.name().to_string())
         .ok_or_else(|| {
             AppError::ArchiveError(ErrorDetail::key_with(
@@ -1849,5 +1865,142 @@ mod tests {
         assert!(matches!(got[1], Err(AppError::ArchiveError(_))));
         assert_eq!(got[2].as_ref().unwrap(), b"payload");
         assert_eq!(got[3].as_ref().unwrap(), b"payload");
+    }
+
+    /// Entries written with a `./` prefix (Windows' `tar.exe -a -cf x.7z .`) show the same tree
+    /// as the plain spelling (#3078). Fails if the `.` segments are not dropped (everything
+    /// lands below a `.` directory) or the bare `.` entry is not skipped in `list_entries`.
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dot.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+            writer
+                .push_archive_entry::<Cursor<Vec<u8>>>(SzEntry::new_directory("."), None)
+                .expect("push .");
+            writer
+                .push_archive_entry::<Cursor<Vec<u8>>>(SzEntry::new_directory("./folder"), None)
+                .expect("push ./folder");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./hello.txt"),
+                    Some(Cursor::new(b"Hello World".to_vec())),
+                )
+                .expect("push ./hello.txt");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./folder/inner.txt"),
+                    Some(Cursor::new(b"Inner".to_vec())),
+                )
+                .expect("push ./folder/inner.txt");
+            writer.finish().expect("finish");
+        }
+
+        // Premise: the archive really keeps the `./` spelling.
+        let raw = ArchiveReader::open(&archive_path, Password::empty()).expect("open");
+        let raw_names: Vec<&str> = raw.archive().files.iter().map(|f| f.name()).collect();
+        assert!(
+            raw_names.contains(&"./hello.txt") && raw_names.contains(&"."),
+            "premise: raw names lost the ./ spelling: {raw_names:?}"
+        );
+
+        let provider = SevenZArchiveProvider::default();
+        let mut root: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        root.sort();
+        assert_eq!(
+            root,
+            vec![
+                ("folder".to_string(), true),
+                ("hello.txt".to_string(), false)
+            ]
+        );
+
+        let sub: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .expect("list_directory(folder)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(sub, vec![("inner.txt".to_string(), false)]);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
+        assert!(entries.iter().any(|e| e.path == "hello.txt"));
+        assert!(entries.iter().any(|e| e.path == "folder/inner.txt"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.path.is_empty() && e.path != "." && !e.path.starts_with("./")),
+            "a `.` segment leaked into the listing: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("hello.txt"), None)
+                .expect("read_entry"),
+            b"Hello World"
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .expect("exists")
+        );
+
+        // The bare `./` entry normalizes to the root, which is not a readable entry.
+        let root = provider.read_entry(&archive_path, Path::new(""), None);
+        assert!(
+            matches!(&root, Err(AppError::ArchiveError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
+            "reading the root should be not-found: {root:?}"
+        );
+    }
+
+    /// When an archive stores `./report.txt` and then `report.txt`, the entry whose spelling
+    /// equals the request wins over the dot spelling in listings and reads (#3078, PR #3195).
+    /// Fails if the first-stored dot spelling wins.
+    #[test]
+    fn plain_spelling_wins_over_dot_spelling() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("both.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./report.txt"),
+                    Some(Cursor::new(b"dotted!".to_vec())),
+                )
+                .expect("push ./report.txt");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("report.txt"),
+                    Some(Cursor::new(b"plain".to_vec())),
+                )
+                .expect("push report.txt");
+            writer.finish().expect("finish");
+        }
+
+        let provider = SevenZArchiveProvider::default();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)");
+        let reports: Vec<_> = root.iter().filter(|e| e.name == "report.txt").collect();
+        assert_eq!(reports.len(), 1, "{root:?}");
+        assert_eq!(reports[0].size, 5);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("report.txt"), None)
+                .expect("read_entry"),
+            b"plain"
+        );
+        let got = collect_entries(&provider, &archive_path, &["report.txt"], 1024);
+        assert_eq!(got[0].as_ref().unwrap(), b"plain");
     }
 }

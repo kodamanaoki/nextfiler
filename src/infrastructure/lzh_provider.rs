@@ -1,6 +1,7 @@
 use crate::application::archive_encoding::ArchiveEncoding;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 use crate::infrastructure::code_page::CodePageDecoder;
 use crate::infrastructure::dos_time;
 use crate::infrastructure::local_filesystem::archive_source::{
@@ -216,12 +217,6 @@ fn decode_lzh_path(header: &delharc::LhaHeader, decoder: &CodePageDecoder) -> St
         // Level 0/1: header.filename stores the full path
         decode_path_bytes(&header.filename, decoder)
     }
-}
-
-/// Normalizes an archive-internal path (converts backslashes to slashes and removes the trailing
-/// slash).
-fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
 /// Whether the entry is a directory. **Decided only by the compression method `-lhd-`** (the same
@@ -2497,5 +2492,71 @@ mod tests {
             "the root became \"does not exist\""
         );
         assert_eq!(consumed.get(), STRIPE_HEADER, "the root is not scanned");
+    }
+
+    /// Entries written with a `./` prefix show the same tree as the plain spelling (#3078).
+    /// `decode_path_bytes` already drops the `.` components, so this guards that layer: it fails
+    /// if both the decoder and `normalize_entry_path` stop dropping them.
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("dot.lzh");
+        std::fs::write(
+            &archive_path,
+            build_lzh(&[
+                (b"./hello.txt", b"Hello World"),
+                (b"./folder/inner.txt", b"Inner"),
+            ]),
+        )
+        .expect("write");
+
+        let provider = LzhArchiveProvider::default();
+        let mut root: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        root.sort();
+        assert_eq!(
+            root,
+            vec![
+                ("folder".to_string(), true),
+                ("hello.txt".to_string(), false)
+            ]
+        );
+
+        let sub: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .expect("list_directory(folder)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(sub, vec![("inner.txt".to_string(), false)]);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
+        assert!(entries.iter().any(|e| e.path == "hello.txt"));
+        assert!(entries.iter().any(|e| e.path == "folder/inner.txt"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.path.is_empty() && e.path != "." && !e.path.starts_with("./")),
+            "a `.` segment leaked into the listing: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("hello.txt"), None)
+                .expect("read_entry"),
+            b"Hello World"
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .expect("exists")
+        );
     }
 }

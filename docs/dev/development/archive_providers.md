@@ -1186,7 +1186,7 @@ The path rules that every provider must follow:
 | Separator | Paths inside an archive always use `/` (convert `\` to `/`) |
 | Trailing slash | Strip the trailing `/` from the path passed to `list_directory` before comparing |
 | Root | An empty string or `"."` represents the root |
-| `.` segments | Drop `.` segments from entry names (`./a` → `a`, a bare `./` is the root itself); `..` and names that merely start with `.` stay. `tar -cf x.tar -C dir .` writes every entry with a `./` prefix. Only the tar provider does this so far (#3050); the other providers have not been checked against `./`-prefixed archives |
+| `.` segments | Drop `.` segments from entry names (`./a` → `a`, a bare `./` is the root itself); `..` and names that merely start with `.` stay. `tar -cf x.tar -C dir .` writes every entry with a `./` prefix. Windows' `tar.exe -a` writes the prefix into 7z (and zip) as well. The tar, 7z, rar and lzh providers share `archive_entry_name::normalize_entry_path` (#3050, #3078); lzh's `decode_path_bytes` already drops `.` and `..` while decoding. If a 7z or rar stores both `./a` and `a`, the entry spelled exactly like the request wins over the dot spelling (`spells_dot_segments`), the first of each kind otherwise. The zip provider does not drop them yet (#3193) |
 | Implicit directories | Infer parent directories from file paths and return them as entries with `is_dir: true` |
 | Deduplication | Use a `HashSet<String>` so that entries with the same name are not duplicated |
 

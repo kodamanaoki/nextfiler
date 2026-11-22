@@ -1,6 +1,8 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
+use crate::infrastructure::archive_entry_name::spells_dot_segments;
 // `unrar`'s `file_time` is an MS-DOS date/time bit string (u32). It is a local time with no
 // time zone information, so `dos_bits_to_system_time` interprets it as a local time (#1154).
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
@@ -128,9 +130,9 @@ impl RarArchiveProvider {
     }
 }
 
-/// Skips an entry that is not needed in a bulk read (#2640). In a solid archive this means
-/// extracting the body, so tests count the calls to confirm that "no unneeded extraction is
-/// done".
+/// Skips an entry that is not needed in a read (#2640; the single read too since #3078). In a
+/// solid archive this means extracting the body, so tests count the calls to confirm that "no
+/// unneeded extraction is done".
 fn skip_entry(
     header: OpenArchive<Process, CursorBeforeFile>,
 ) -> Result<OpenArchive<Process, CursorBeforeHeader>, UnrarError> {
@@ -169,10 +171,6 @@ type UnrarGuard = MutexGuard<'static, ()>;
 /// broken, so it continues.
 fn lock_unrar() -> UnrarGuard {
     UNRAR.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
 // This provider's entry scan (`Archive::new` / `with_password`, opening directly from the path)
@@ -562,27 +560,35 @@ impl ArchiveProvider for RarArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let (unrar, archive) = self.open_for_listing(archive_path)?;
 
-        let mut entries = Vec::new();
+        // The flag marks a dot spelling; plain spellings are put first below (#3078).
+        let mut entries: Vec<(bool, ArchiveEntry)> = Vec::new();
         for result in archive {
             let header = result.map_err(|e| classify(e, archive_path))?;
-            let name = normalize_path(&header.filename.to_string_lossy());
+            let raw_name = header.filename.to_string_lossy();
+            let name = normalize_path(&raw_name);
             if name.is_empty() {
                 continue;
             }
-            entries.push(ArchiveEntry {
-                name: name.clone(),
-                path: name,
-                is_dir: header.is_directory(),
-                size: header.unpacked_size,
-                compressed_size: 0,
-                last_modified: dos_bits_to_system_time(header.file_time),
-            });
+            entries.push((
+                spells_dot_segments(&raw_name),
+                ArchiveEntry {
+                    name: name.clone(),
+                    path: name,
+                    is_dir: header.is_directory(),
+                    size: header.unpacked_size,
+                    compressed_size: 0,
+                    last_modified: dos_bits_to_system_time(header.file_time),
+                },
+            ));
         }
         drop(unrar);
         // A normal end of the scan does not mean "read to the end" (a cut in the middle of a body
         // is folded into `None`).
         ensure_not_truncated(archive_path, cancel)?;
-        Ok(entries)
+        // Plain spellings before dot spellings (stable), so a consumer that takes the first of a
+        // duplicated path agrees with the reads (#3078).
+        entries.sort_by_key(|(dotted, _)| *dotted);
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
     }
 
     fn list_directory(
@@ -601,15 +607,19 @@ impl ArchiveProvider for RarArchiveProvider {
         };
 
         let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
+        // Parallel to `raw_entries`: whether the header name spells `.` segments (#3078).
+        let mut dotted_flags: Vec<bool> = Vec::new();
         for result in archive {
             let header = result.map_err(|e| classify(e, archive_path))?;
-            let path = normalize_path(&header.filename.to_string_lossy());
+            let raw_name = header.filename.to_string_lossy();
+            let path = normalize_path(&raw_name);
             if path.is_empty() {
                 continue;
             }
             if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
                 continue;
             }
+            dotted_flags.push(spells_dot_segments(&raw_name));
             raw_entries.push((
                 path,
                 header.is_directory(),
@@ -619,6 +629,13 @@ impl ArchiveProvider for RarArchiveProvider {
         }
         drop(unrar);
         ensure_not_truncated(archive_path, cancel)?;
+
+        // Plain spellings before dot spellings (stable), so the first-wins fold below keeps the
+        // entry whose spelling equals the request (#3078).
+        let mut order: Vec<usize> = (0..raw_entries.len()).collect();
+        order.sort_by_key(|&i| dotted_flags[i]);
+        let mut slots: Vec<_> = raw_entries.into_iter().map(Some).collect();
+        let raw_entries: Vec<_> = order.into_iter().filter_map(|i| slots[i].take()).collect();
 
         let mut entries = raw_entries
             .into_iter()
@@ -782,6 +799,51 @@ impl ArchiveProvider for RarArchiveProvider {
 }
 
 impl RarArchiveProvider {
+    /// Picks, for each of `names` (normalized), the raw header name a read should take: a plain
+    /// spelling wins over a dot spelling (`./a`), and the first of each kind wins otherwise
+    /// (#3078, PR #3195). A name with no entry is absent from the result.
+    ///
+    /// It walks the headers in listing mode, which never extracts a body, so deciding the
+    /// spelling costs no decompression even in a solid archive.
+    fn resolve_spellings<'n>(
+        &self,
+        archive_path: &Path,
+        names: impl IntoIterator<Item = &'n String>,
+    ) -> Result<HashMap<String, String>, AppError> {
+        let names: std::collections::HashSet<&str> =
+            names.into_iter().map(String::as_str).collect();
+        // Normalized name -> (raw name, whether it is a dot spelling).
+        let mut picks: HashMap<String, (String, bool)> = HashMap::new();
+        let (unrar, archive) = self.open_for_listing(archive_path)?;
+        for result in archive {
+            let header = result.map_err(|e| classify(e, archive_path))?;
+            let raw_name = header.filename.to_string_lossy().into_owned();
+            let name = normalize_path(&raw_name);
+            if name.is_empty() || !names.contains(name.as_str()) {
+                continue;
+            }
+            let dotted = spells_dot_segments(&raw_name);
+            let replace = match picks.get(&name) {
+                None => true,
+                Some((_, picked_dotted)) => *picked_dotted && !dotted,
+            };
+            if replace {
+                picks.insert(name, (raw_name, dotted));
+                // Once every name has a plain pick nothing later can change the answer, so stop:
+                // a broken header further on must not fail a read that has its entry (PR #3195
+                // P3).
+                if picks.len() == names.len() && picks.values().all(|(_, dotted)| !dotted) {
+                    break;
+                }
+            }
+        }
+        drop(unrar);
+        Ok(picks
+            .into_iter()
+            .map(|(name, (raw_name, _))| (name, raw_name))
+            .collect())
+    }
+
     /// Reads the entry's contents. If `limit` is `Some`, an entry whose declared extracted size
     /// exceeds the limit is made an error without being read.
     fn read_entry_limited(
@@ -793,54 +855,85 @@ impl RarArchiveProvider {
     ) -> Result<Vec<u8>, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
 
-        let (unrar, mut cursor) = self.open_for_processing(archive_path)?;
-
+        // An entry spelled exactly like the request wins over one that matches only after `.`
+        // segments are dropped (#3078, PR #3195). The first pass takes only a plain spelling. At
+        // the first dot spelling it stops **without skipping it** — a solid skip extracts the
+        // body — and the header-only listing decides which spelling to read
+        // (`resolve_spellings`); the second pass then matches that raw name exactly, so the size
+        // check still runs on the target's header before any extraction.
+        let mut target: Option<Option<String>> = None;
         loop {
-            let header = cursor
-                .read_header()
-                .map_err(|e| classify(e, archive_path))?;
+            let (unrar, mut cursor) = self.open_for_processing(archive_path)?;
+            let mut needs_resolve = false;
 
-            match header {
-                None => break,
-                Some(header) => {
-                    let name = normalize_path(&header.entry().filename.to_string_lossy());
-                    if name == path_str {
-                        let unpacked_size = header.entry().unpacked_size;
-                        if let Some(limit) = limit
-                            && unpacked_size > limit
-                        {
-                            // "Over the limit" is conveyed by type (#1094). Mixed into a generic
-                            // `ArchiveError`, the caller could not tell the excess from
-                            // corruption and so on, and could not convert it into wording per
-                            // use.
-                            log::debug!(
-                                "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
-                                 the unrar crate cannot yield only the first bytes"
-                            );
-                            return Err(AppError::ArchiveEntryTooLarge(path_str));
+            loop {
+                let header = cursor
+                    .read_header()
+                    .map_err(|e| classify(e, archive_path))?;
+
+                match header {
+                    None => break,
+                    Some(header) => {
+                        let raw_name = header.entry().filename.to_string_lossy().into_owned();
+                        let name = normalize_path(&raw_name);
+                        // A bare `./` header normalizes to the root, which is never an entry to
+                        // read.
+                        if !name.is_empty() && name == path_str {
+                            let take = match &target {
+                                None => !spells_dot_segments(&raw_name),
+                                Some(resolved) => resolved.as_deref() == Some(raw_name.as_str()),
+                            };
+                            if !take && target.is_none() {
+                                needs_resolve = true;
+                                drop(header);
+                                break;
+                            }
+                            if take {
+                                let unpacked_size = header.entry().unpacked_size;
+                                if let Some(limit) = limit
+                                    && unpacked_size > limit
+                                {
+                                    // "Over the limit" is conveyed by type (#1094). Mixed into a
+                                    // generic `ArchiveError`, the caller could not tell the
+                                    // excess from corruption and so on, and could not convert it
+                                    // into wording per use.
+                                    log::debug!(
+                                        "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
+                                         the unrar crate cannot yield only the first bytes"
+                                    );
+                                    return Err(AppError::ArchiveEntryTooLarge(path_str));
+                                }
+                                let (data, _) =
+                                    header.read().map_err(|e| classify(e, archive_path))?;
+                                return Ok(data);
+                            }
                         }
-                        let (data, _) = header.read().map_err(|e| classify(e, archive_path))?;
-                        return Ok(data);
+                        cursor = skip_entry(header).map_err(|e| classify(e, archive_path))?;
                     }
-                    cursor = header.skip().map_err(|e| classify(e, archive_path))?;
                 }
             }
-        }
 
-        drop(unrar);
-        ensure_not_truncated(archive_path, cancel)?;
-        Err(AppError::ArchiveError(ErrorDetail::key_with(
-            "error-detail-archive-entry-not-found",
-            vec![("path", path_str.to_string())],
-        )))
+            drop(unrar);
+            if needs_resolve {
+                let mut resolved = self.resolve_spellings(archive_path, [&path_str])?;
+                target = Some(resolved.remove(&path_str));
+                continue;
+            }
+            ensure_not_truncated(archive_path, cancel)?;
+            return Err(AppError::ArchiveError(ErrorDetail::key_with(
+                "error-detail-archive-entry-not-found",
+                vec![("path", path_str.to_string())],
+            )));
+        }
     }
 
     /// The substance of [`ArchiveProvider::read_entries_bounded`] (#2640). The rules are in its
     /// doc.
     ///
-    /// If the archive has several entries with the same name, the first wins (the same as
-    /// `read_entry_limited`). If there are several requests for the same path, the same contents
-    /// are delivered to every index.
+    /// If the archive has several entries with the same name, an entry spelled exactly like the
+    /// request wins over one that matches only after `.` segments are dropped, and among entries
+    /// of the same kind the first wins (the same as `read_entry_limited`; #3078). If there are
+    /// several requests for the same path, the same contents are delivered to every index.
     fn read_wanted_entries(
         &self,
         archive_path: &Path,
@@ -867,6 +960,13 @@ impl RarArchiveProvider {
                 .or_default()
                 .push(i);
         }
+
+        // Until `resolved` is filled, only plain spellings are taken; the first dot spelling of a
+        // wanted name stops the pass without skipping it (a solid skip extracts the body), and
+        // the header-only listing then picks the raw name to read for every remaining request
+        // (#3078, PR #3195). Afterwards a header is taken only when its raw name is that pick.
+        let mut resolved: Option<HashMap<String, String>> = None;
+        let mut needs_resolve = false;
 
         loop {
             if is_cancelled() {
@@ -905,8 +1005,22 @@ impl RarArchiveProvider {
                         return;
                     }
                 };
-                let name = normalize_path(&header.entry().filename.to_string_lossy());
-                let Some(indices) = wanted.remove(&name) else {
+                let raw_name = header.entry().filename.to_string_lossy().into_owned();
+                let name = normalize_path(&raw_name);
+                // A bare `./` header is the root, not an entry a request can name.
+                let take = !name.is_empty()
+                    && wanted.contains_key(&name)
+                    && match &resolved {
+                        None => !spells_dot_segments(&raw_name),
+                        Some(picks) => picks.get(&name) == Some(&raw_name),
+                    };
+                if !take && resolved.is_none() && wanted.contains_key(&name) && !name.is_empty() {
+                    needs_resolve = true;
+                    drop(header);
+                    break true;
+                }
+                let found = if take { wanted.remove(&name) } else { None };
+                let Some(indices) = found else {
                     match skip_entry(header) {
                         Ok(next) => cursor = next,
                         Err(e) => {
@@ -978,6 +1092,16 @@ impl RarArchiveProvider {
             };
             drop(unrar);
 
+            if needs_resolve {
+                needs_resolve = false;
+                match self.resolve_spellings(archive_path, wanted.keys()) {
+                    Ok(picks) => resolved = Some(picks),
+                    Err(e) => {
+                        fail_undelivered(on_entry, &mut delivered, &all, e);
+                        return;
+                    }
+                }
+            }
             if reopen {
                 continue;
             }
@@ -2328,5 +2452,256 @@ mod tests {
             "should say truncated, not not found: {:?}",
             results[0]
         );
+    }
+
+    /// Appends one RAR4 stored (method 0x30) file header and its body to `out`. The header CRC is
+    /// the low 16 bits of the CRC32 over the header from offset 2.
+    fn push_rar4_file(out: &mut Vec<u8>, name: &str, body: &[u8], is_dir: bool) {
+        let flags: u16 = if is_dir { 0x80E0 } else { 0x8000 };
+        let mut header = vec![0u8, 0, 0x74];
+        header.extend_from_slice(&flags.to_le_bytes());
+        header.extend_from_slice(&((32 + name.len()) as u16).to_le_bytes());
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes()); // pack size
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes()); // unpacked size
+        header.push(2); // host OS: Win32
+        header.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+        header.extend_from_slice(&0x5A21_0000u32.to_le_bytes()); // MS-DOS date-time
+        header.push(if is_dir { 20 } else { 29 }); // unpack version
+        header.push(0x30); // method: stored
+        header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        header.extend_from_slice(&(if is_dir { 0x10u32 } else { 0x20 }).to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        let crc = (crc32fast::hash(&header[2..]) & 0xFFFF) as u16;
+        header[..2].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(body);
+    }
+
+    /// Entries written with a `./` prefix show the same tree as the plain spelling (#3078).
+    /// Fails if the `.` segments are not dropped (everything lands below a `.` directory).
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        // main header: CRC / 0x73 / flags 0 / size 13 / 6 reserved bytes
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        // A bare `.` directory, the way `tar -C dir .`-style writers record the root itself.
+        push_rar4_file(&mut bytes, ".", b"", true);
+        push_rar4_file(&mut bytes, "./folder", b"", true);
+        push_rar4_file(&mut bytes, "./hello.txt", b"Hello World", false);
+        push_rar4_file(&mut bytes, "./folder/inner.txt", b"Inner", false);
+        // ENDARC: CRC / 0x7b / flags 0x4000 / size 7
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("dot.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+
+        // Premise: unrar hands the `.` prefix over (the separator may come back as `\` on Windows).
+        {
+            let _guard = lock_unrar();
+            let raw_names: Vec<String> = Archive::new(&archive_path)
+                .open_for_listing()
+                .expect("open_for_listing")
+                .map(|h| h.expect("header").filename.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                raw_names
+                    .iter()
+                    .all(|n| n == "." || n.starts_with("./") || n.starts_with(".\\")),
+                "premise: raw names lost the ./ spelling: {raw_names:?}"
+            );
+            assert_eq!(raw_names.len(), 4, "{raw_names:?}");
+            assert_eq!(raw_names[0], ".", "premise: the bare root entry survives");
+        }
+
+        let provider = RarArchiveProvider::default();
+        let mut root: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        root.sort();
+        assert_eq!(
+            root,
+            vec![
+                ("folder".to_string(), true),
+                ("hello.txt".to_string(), false)
+            ]
+        );
+
+        let sub: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .expect("list_directory(folder)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(sub, vec![("inner.txt".to_string(), false)]);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
+        assert!(entries.iter().any(|e| e.path == "hello.txt"));
+        assert!(entries.iter().any(|e| e.path == "folder/inner.txt"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.path.is_empty() && e.path != "." && !e.path.starts_with("./")),
+            "a `.` segment leaked into the listing: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("hello.txt"), None)
+                .expect("read_entry"),
+            b"Hello World"
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .expect("exists")
+        );
+
+        // The bare `./` entry normalizes to the root, which is not a readable entry.
+        let root = provider.read_entry(&archive_path, Path::new(""), None);
+        assert!(
+            matches!(&root, Err(AppError::ArchiveError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
+            "reading the root should be not-found: {root:?}"
+        );
+
+        // The batch read finds a dot-only entry through its second pass.
+        let (got, _) = read_batch(&provider, &archive_path, &["hello.txt"], 1024, None);
+        assert_eq!(got[0].as_ref().unwrap(), b"Hello World");
+    }
+
+    /// Deciding the spelling stops as soon as every requested name has a plain pick, so a broken
+    /// header further on does not fail a read whose entry was found (PR #3195 P3). Fails if
+    /// `resolve_spellings` walks to the end.
+    #[test]
+    fn resolving_the_spelling_stops_before_a_later_broken_header() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./report.txt", b"dotted!", false);
+        push_rar4_file(&mut bytes, "report.txt", b"plain", false);
+        let broken = bytes.len();
+        push_rar4_file(&mut bytes, "later.txt", b"later", false);
+        bytes[broken] ^= 0xFF; // break the header CRC of `later.txt`
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("broken_tail.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+        let provider = RarArchiveProvider::default();
+
+        // Premise: a walk to the end fails on the broken header.
+        let listing = provider.list_entries(&archive_path, None);
+        assert!(
+            listing.is_err(),
+            "premise: the broken header should fail a full walk: {listing:?}"
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("report.txt"), None)
+                .expect("read_entry"),
+            b"plain"
+        );
+        let (got, _) = read_batch(&provider, &archive_path, &["report.txt"], 1024, None);
+        assert_eq!(got[0].as_ref().unwrap(), b"plain");
+    }
+
+    /// A dot spelling that is the only match and is over the limit is answered from its header,
+    /// without skipping it first (PR #3195 P2): a solid skip extracts the body, holding `UNRAR`
+    /// meanwhile. Fails if the first pass skips the dot spelling to look for a plain one.
+    #[test]
+    fn over_limit_dot_spelling_is_not_skipped_before_the_size_error() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./large.bin", &[b'x'; 64], false);
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("large.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+        let provider = RarArchiveProvider::default();
+
+        SKIPS.with(|n| n.set(0));
+        let single = provider.read_entry_bounded(&archive_path, Path::new("large.bin"), 16, None);
+        assert!(
+            matches!(&single, Err(AppError::ArchiveEntryTooLarge(_))),
+            "{single:?}"
+        );
+        assert_eq!(SKIPS.with(|n| n.get()), 0, "single read skipped the target");
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(&provider, &archive_path, &["large.bin"], 16, None);
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(SKIPS.with(|n| n.get()), 0, "batch read skipped the target");
+    }
+
+    /// When an archive stores `./report.txt` and then `report.txt`, the entry whose spelling
+    /// equals the request wins over the dot spelling in listings and reads (#3078, PR #3195).
+    /// Fails if the first-stored dot spelling wins.
+    #[test]
+    fn plain_spelling_wins_over_dot_spelling() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./report.txt", b"dotted!", false);
+        push_rar4_file(&mut bytes, "report.txt", b"plain", false);
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("both.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+
+        let provider = RarArchiveProvider::default();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)");
+        let reports: Vec<_> = root.iter().filter(|e| e.name == "report.txt").collect();
+        assert_eq!(reports.len(), 1, "{root:?}");
+        assert_eq!(reports[0].size, 5);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("report.txt"), None)
+                .expect("read_entry"),
+            b"plain"
+        );
+        let (got, _) = read_batch(&provider, &archive_path, &["report.txt"], 1024, None);
+        assert_eq!(got[0].as_ref().unwrap(), b"plain");
     }
 }
