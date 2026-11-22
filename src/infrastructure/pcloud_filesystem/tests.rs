@@ -2177,6 +2177,36 @@ fn listing_refused_with_2095_revoked_drops_the_session() {
     assert_eq!(losses.load(Ordering::SeqCst), 1);
 }
 
+/// **A revoked token is a refusal at the first host that says so** (#3187 review). Treated as a
+/// possible wrong region, the next host was tried, and its network error (a timeout, a 503)
+/// replaced the refusal: the dead session and its stored token stayed.
+#[test]
+fn revoked_token_is_refused_without_trying_the_other_region() {
+    let mut first = Server::new();
+    let mut second = Server::new();
+    let _revoked = first
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(r#"{"result":2095,"error":"Revoked 'access_token' provided"}"#)
+        .create();
+    let other_region = second
+        .mock("GET", listfolder_pattern(0))
+        .with_status(503)
+        .expect(0)
+        .create();
+    let (auth, losses) = counting_auth();
+    let mut fs = PCloudFileSystem::new(Arc::clone(&auth));
+    fs.provider_mut().hosts = vec![first.url(), second.url()];
+
+    assert!(matches!(
+        collect_directory(&fs, Path::new("pcloud://d0")),
+        Err(AppError::Unauthorized)
+    ));
+    other_region.assert();
+    assert!(!auth.is_authenticated().unwrap());
+    assert_eq!(losses.load(Ordering::SeqCst), 1);
+}
+
 /// The upload does not go through `api_request`, so it reports a refusal itself.
 #[test]
 fn upload_refused_with_2094_drops_the_session() {

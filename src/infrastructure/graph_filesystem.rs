@@ -1381,13 +1381,16 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
+        // The token the request is about to carry, so a 401 drops that one and not a sign-in
+        // that landed meanwhile (#3187 review).
+        let sent = self.auth_service.current_access_token().unwrap_or_default();
         let result = block_on_async(self.list_directory_async(path))?;
         // On receiving a 401, refresh and retry in a synchronous context that does not use
         // block_in_place (SharePoint only).
         let items = if P::should_refresh_on_unauthorized()
             && matches!(result, Err(AppError::Unauthorized))
         {
-            self.auth_service.force_refresh()?;
+            self.auth_service.force_refresh(&sent)?;
             block_on_async(self.list_directory_async(path))??
         } else {
             result?
@@ -1543,6 +1546,8 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
         let mut next_link: Option<String> = None;
         loop {
             check_cancellation(cancel)?;
+            // The token this page's request carries (see `list_directory`).
+            let sent = self.auth_service.current_access_token().unwrap_or_default();
             let page = block_on_async(self.search_page_async(
                 base,
                 needle,
@@ -1563,7 +1568,7 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             // excessive.
             let (items, next) = match page {
                 Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
-                    self.auth_service.force_refresh()?;
+                    self.auth_service.force_refresh(&sent)?;
                     block_on_async(self.search_page_async(
                         base,
                         needle,

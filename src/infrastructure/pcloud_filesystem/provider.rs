@@ -37,6 +37,15 @@ const RESULT_ALREADY_EXISTS: i64 = 2004;
 /// against cycles and abnormal responses).
 const MAX_ANCESTOR_DEPTH: usize = 128;
 
+/// Whether an authentication failure may only mean that the token was sent to the other region
+/// (2094 is measured to; 1000 is treated alike): the region resolution then tries the next host.
+/// A revoked token (2095) is refused outright, whichever host answers it (#3187 review): trying
+/// the next host would let that host's network error replace the refusal, and the dead session
+/// would stay.
+fn may_be_wrong_region(result: i64) -> bool {
+    result == RESULT_INVALID_TOKEN || result == RESULT_LOGIN_REQUIRED
+}
+
 /// Whether the `result` of a pCloud API response is an authentication failure.
 fn is_auth_error(result: i64) -> bool {
     matches!(
@@ -324,7 +333,8 @@ impl PCloudProvider {
     /// - If the host of that token is already resolved, the request goes to **that host only**.
     ///   2094 / 1000 / 2095 is [`AppError::Unauthorized`] (no retry).
     /// - If it is unresolved, the candidates are tried in turn with **the actual request itself**,
-    ///   and on an authentication failure (2094 / 1000 / 2095) the next candidate is tried. When anything
+    ///   and on an authentication failure that may mean a wrong region (2094 / 1000) the next
+    ///   candidate is tried; a revoked token (2095) is a refusal at once. When anything
     ///   else comes back, that result is returned, and the candidate is cached **only on success**.
     ///   If every candidate fails authentication the result is [`AppError::Unauthorized`]. A wrong
     ///   region is rejected at the authentication stage and has no side effect, so this retry is
@@ -405,7 +415,7 @@ impl PCloudProvider {
             let value = self
                 .send(http, base, method, params, put_body, heavy)
                 .await?;
-            if result_code(&value).is_some_and(is_auth_error) {
+            if result_code(&value).is_some_and(may_be_wrong_region) {
                 continue; // Wrong region (or a really invalid token) → the next candidate
             }
             // **Cache only on success.** "A wrong region is always 2094 at the authentication
