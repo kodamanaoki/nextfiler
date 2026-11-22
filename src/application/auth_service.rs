@@ -381,7 +381,7 @@ impl AuthService {
     }
 
     /// Tells the service that the server refused `access_token` — pCloud's `result: 2094` /
-    /// `1000`, a 401 the forced refresh cannot cure — and drops the session **if that token is
+    /// `1000` / `2095` (revoked), a 401 the forced refresh cannot cure — and drops the session **if that token is
     /// still the current one and has no refresh token** (#3187). Says whether it dropped it.
     ///
     /// Nothing can renew such a token, so it is dead: kept, every operation failed while the

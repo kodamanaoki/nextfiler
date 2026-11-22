@@ -2151,6 +2151,32 @@ fn listing_refused_with_2094_drops_the_session_and_announces_once() {
     assert_eq!(losses.load(Ordering::SeqCst), 1, "announced exactly once");
 }
 
+/// **A token whose app access was revoked is answered `2095`, not `2094`** (measured on the real
+/// service, #3187): it is a refusal too, so the session is dropped. Mapped to a plain
+/// `PCloudError` before, the operation failed with the raw message and the service stayed
+/// connected.
+#[test]
+fn listing_refused_with_2095_revoked_drops_the_session() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(
+            r#"{"result":2095,"error":"Revoked 'access_token' provided, you need to re-authorize the application."}"#,
+        )
+        .create();
+    let (auth, losses) = counting_auth();
+    let mut fs = PCloudFileSystem::new(Arc::clone(&auth));
+    fs.provider_mut().hosts = vec![server.url()];
+
+    assert!(matches!(
+        collect_directory(&fs, Path::new("pcloud://d0")),
+        Err(AppError::Unauthorized)
+    ));
+    assert!(!auth.is_authenticated().unwrap());
+    assert_eq!(losses.load(Ordering::SeqCst), 1);
+}
+
 /// The upload does not go through `api_request`, so it reports a refusal itself.
 #[test]
 fn upload_refused_with_2094_drops_the_session() {

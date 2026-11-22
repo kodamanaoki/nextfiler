@@ -23,6 +23,9 @@ use std::time::SystemTime;
 const RESULT_INVALID_TOKEN: i64 = 2094;
 /// Log in required (no token / the token has expired).
 const RESULT_LOGIN_REQUIRED: i64 = 1000;
+/// "Revoked 'access_token' provided, you need to re-authorize the application." — what a token
+/// whose app access the user revoked gets (measured 2026-11-22, #3187; not 2094).
+const RESULT_REVOKED_TOKEN: i64 = 2095;
 /// File not found.
 const RESULT_FILE_NOT_FOUND: i64 = 2009;
 /// Directory does not exist.
@@ -36,7 +39,10 @@ const MAX_ANCESTOR_DEPTH: usize = 128;
 
 /// Whether the `result` of a pCloud API response is an authentication failure.
 fn is_auth_error(result: i64) -> bool {
-    result == RESULT_INVALID_TOKEN || result == RESULT_LOGIN_REQUIRED
+    matches!(
+        result,
+        RESULT_INVALID_TOKEN | RESULT_LOGIN_REQUIRED | RESULT_REVOKED_TOKEN
+    )
 }
 
 /// Builds an `AppError` from the `result` (0 = success) and `error` of the response body.
@@ -45,7 +51,7 @@ fn is_auth_error(result: i64) -> bool {
 /// pCloud returns HTTP 200 even on failure, so the decision is made here rather than from the HTTP
 /// status.
 ///
-/// - 2094 / 1000 → [`AppError::Unauthorized`]
+/// - 2094 / 1000 / 2095 → [`AppError::Unauthorized`]
 /// - 2009 / 2005 → [`AppError::PathNotFound`] (`subject` is the `pcloud://…` spelling)
 /// - 2004 → [`AppError::AlreadyExists`]. This matches Box's `item_name_in_use` (409) and Dropbox's
 ///   `path/conflict`, which are both mapped to the same `AlreadyExists` for the creation kinds
@@ -316,9 +322,9 @@ impl PCloudProvider {
     /// are done here.
     ///
     /// - If the host of that token is already resolved, the request goes to **that host only**.
-    ///   2094 / 1000 is [`AppError::Unauthorized`] (no retry).
+    ///   2094 / 1000 / 2095 is [`AppError::Unauthorized`] (no retry).
     /// - If it is unresolved, the candidates are tried in turn with **the actual request itself**,
-    ///   and on an authentication failure (2094 / 1000) the next candidate is tried. When anything
+    ///   and on an authentication failure (2094 / 1000 / 2095) the next candidate is tried. When anything
     ///   else comes back, that result is returned, and the candidate is cached **only on success**.
     ///   If every candidate fails authentication the result is [`AppError::Unauthorized`]. A wrong
     ///   region is rejected at the authentication stage and has no side effect, so this retry is
